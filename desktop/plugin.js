@@ -1039,8 +1039,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp-count { white-space: nowrap; }
 .fc2-sp-note { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
 /* The Merge Gate evidence: label above its word, three columns; only a served ok cell's word is green. */
-.fc2-sp-cells[data-stage="merge_gate"] { display: grid; grid-template-columns: repeat(3, max-content); justify-content: start; column-gap: 12px; }
-.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell { display: grid; grid-template-columns: auto auto; column-gap: 4px; align-items: center; }
+.fc2-sp-cells[data-stage="merge_gate"] { align-items: start; gap: 2px 12px; }
+.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell { display: grid; grid-template-columns: auto minmax(0, auto); column-gap: 4px; align-items: center; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > span:not(.fc2-tone):not(.fc2-cell-v) { grid-row: 1; grid-column: 1 / -1; }
 .fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > .fc2-tone { grid-row: 2; }
 .fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > .fc2-cell-v { grid-row: 2; }
@@ -7763,14 +7763,16 @@ function useCardClock(active) {
 
 // src/desktop/views/workstreams/Rounds.tsx
 import { jsx as jsx33, jsxs as jsxs29 } from "react/jsx-runtime";
-function CardTime({ active, anchor }) {
-  const now = useCardClock(anchor !== null);
-  if (active === null && anchor === null)
+var liveAnchor = (running, anchor) => running ? anchor : null;
+function CardTime({ active, anchor, running }) {
+  const ticking = liveAnchor(running, anchor);
+  const now = useCardClock(ticking !== null);
+  if (active === null && ticking === null)
     return null;
-  const live = anchor === null ? 0 : Math.max(0, (now - anchor) / 1000);
+  const live = ticking === null ? 0 : Math.max(0, (now - ticking) / 1000);
   return /* @__PURE__ */ jsx33("span", {
     className: "fc2-timer",
-    "data-live": anchor === null ? "false" : "true",
+    "data-live": ticking === null ? "false" : "true",
     children: fmtDur((active ?? 0) + live)
   });
 }
@@ -7815,7 +7817,8 @@ function CardRow({ card }) {
       }, "vd") : null,
       /* @__PURE__ */ jsx33(CardTime, {
         active: card.active_seconds,
-        anchor: card.anchor_epoch_ms
+        anchor: card.anchor_epoch_ms,
+        running: card.status === "running"
       }, "time")
     ]
   });
@@ -8012,7 +8015,8 @@ function LaneGlyph2({ lane, taxonomy, check }) {
   });
 }
 function LaneTime({ lane }) {
-  if (lane.active === null && lane.anchor === null)
+  const running = lane.status === "running";
+  if (lane.active === null && liveAnchor(running, lane.anchor) === null)
     return /* @__PURE__ */ jsx36("span", {
       className: "fc2-timer",
       "data-live": "false",
@@ -8021,7 +8025,8 @@ function LaneTime({ lane }) {
     });
   return /* @__PURE__ */ jsx36(CardTime, {
     active: lane.active,
-    anchor: lane.anchor
+    anchor: lane.anchor,
+    running
   });
 }
 function LaneRow({ lane, taxonomy, check }) {
@@ -8871,10 +8876,11 @@ var IDLE2 = {
 var framingIdle = (step) => IDLE2[`${step.phase}:${step.status === "pending" ? "queued" : step.status}`] ?? null;
 function StepTime({ step }) {
   const latest = step.latest;
-  if (step.status === "running" && latest !== null && latest.anchor_epoch_ms !== null)
+  if (step.status === "running" && latest?.status === "running" && latest.anchor_epoch_ms !== null)
     return /* @__PURE__ */ jsx38(CardTime, {
       active: latest.active_seconds,
-      anchor: latest.anchor_epoch_ms
+      anchor: latest.anchor_epoch_ms,
+      running: true
     });
   return step.wall_seconds === null ? null : /* @__PURE__ */ jsx38("span", {
     className: "fc2-timer",
@@ -9035,7 +9041,8 @@ function ActiveRow({ active }) {
         }, "v"),
         /* @__PURE__ */ jsx38(CardTime, {
           active: active.active_seconds,
-          anchor: active.anchor_epoch_ms
+          anchor: active.anchor_epoch_ms,
+          running: true
         }, "time")
       ]
     })

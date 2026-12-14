@@ -1707,6 +1707,64 @@ class TestCdpPipeLaunch(unittest.TestCase):
         self.assertIn("libnss3.so", str(raised.exception))
 
 
+class TestFocusProbeCli(unittest.TestCase):
+    """`capture_readme_media_focus.main` in process: the renderers it probes, its JSON report on stdout and `--out`, and
+    its exit status (0 all pass, 1 any renderer fails, 2 no browser, argparse's 2 for an unknown renderer)."""
+
+    def setUp(self) -> None:
+        self.mod = _focus_module()
+        self.probed: list[tuple[str, str]] = []
+        self.verdicts = {"shim": True, "real": True}
+
+        def probe(react: str, chrome: str) -> dict[str, Any]:
+            self.probed.append((react, chrome))
+            return {"browser": "Fake/1", "journeys": {}, "controls": {}, "pass": self.verdicts[react]}
+
+        for target, value in ((self.mod, ("probe", probe)), (self.mod.media, ("find_chrome", lambda: "/opt/chrome"))):
+            patcher = mock.patch.object(target, *value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_main(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.mod.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_both_renderers_pass_prints_and_writes_one_report_and_exits_0(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "nested" / "focus.json"
+            code, out, err = self.run_main("--out", str(dest))
+            written = json.loads(dest.read_text(encoding="utf-8"))
+        self.assertEqual((code, err, self.probed), (0, "", [("shim", "/opt/chrome"), ("real", "/opt/chrome")]))
+        self.assertEqual(json.loads(out), written)
+        self.assertEqual((written["pass"], written["scenes"], written["panes"], sorted(written["renderers"])),
+                         (True, list(self.mod.JOURNEY_SCENES), list(self.mod.PANES), ["real", "shim"]))
+
+    def test_one_failing_renderer_fails_the_report_and_exits_1(self):
+        self.verdicts["real"] = False
+        code, out, _ = self.run_main()
+        report = json.loads(out)
+        self.assertEqual((code, report["pass"], report["renderers"]["shim"]["pass"], report["renderers"]["real"]["pass"]), (1, False, True, False))
+
+    def test_a_single_renderer_probes_only_it(self):
+        self.verdicts["shim"] = False
+        code, out, _ = self.run_main("--react", "shim")
+        self.assertEqual((code, [r for r, _ in self.probed], sorted(json.loads(out)["renderers"])), (1, ["shim"], ["shim"]))
+
+    def test_no_browser_exits_2_with_the_reason_and_probes_nothing(self):
+        with mock.patch.object(self.mod.media, "find_chrome", side_effect=FileNotFoundError("no Chrome/Chromium found")):
+            code, out, err = self.run_main()
+        self.assertEqual((code, out, err, self.probed), (2, "", "Error: no Chrome/Chromium found\n", []))
+
+    def test_an_unknown_renderer_is_a_usage_error(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.run_main("--react", "preact")
+        self.assertEqual((raised.exception.code, self.probed), (2, []))
+
+
 class TestKeyboardFocusInChromium(unittest.TestCase):
     """Native CDP key events drive `desktop/plugin.js` through the capture shim and the host's real React reconciler:
     the rail's keyboard-only verification flow keeps one visible focus, and both renderers settle the focus controls
@@ -1807,6 +1865,60 @@ class TestRailTwoColumnGeometryInChromium(unittest.TestCase):
                 stages = [i for i, o in enumerate(order) if o.startswith("stage:")]
                 self.assertEqual(stages, list(range(stages[0], stages[0] + 4)))
                 self.assertEqual(order[stages[-1] + 1:stages[-1] + 4], ["run", "earlier-rounds", "detail-link"])
+
+
+class TestRailClocksAndGateEvidenceInChromium(unittest.TestCase):
+    """The real `desktop/plugin.js` under the shim and the host's real React: only the running lane ticks while queued
+    lanes served stale execution anchors keep their recorded time (a genuine 0s too), folded and open; and failing
+    Merge Gate evidence (CI Failed, Reviews Changes requested, Branch Conflicts) reflows whole, never clipped or
+    scrolling sideways, dark and light, from 260px past 560px with the side layout kept."""
+
+    PANES = (260, 280, 320, 480, 559, 560, 561)
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        mod = _focus_module()
+        try:
+            chrome = mod.media.find_chrome()
+        except FileNotFoundError as exc:
+            raise unittest.SkipTest(str(exc)) from exc
+        cls.clocks: dict[tuple[str, int], dict[str, Any]] = {}
+        cls.gate: list[dict[str, Any]] = []
+        for react in ("shim", "real"):
+            httpd, base = mod.media._start_capture_server(mod.media.harness_handler(react))
+            page = mod.CdpPipe(chrome, 1400, 1600)
+            try:
+                page.open_page()
+                for pane in (320, 560):
+                    cls.clocks[(react, pane)] = mod.run_clocks(page, base, pane)
+                cls.gate += [{**r, "react": react} for theme in ("dark", "light")
+                             for r in mod.run_geometry(page, base, theme, (1340, 1560), cls.PANES, "verify-blocked")]
+            finally:
+                page.close()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_only_the_running_lane_ticks_folded_and_open(self):
+        frozen = [["t_41c5b", "17s", "false"], ["t_41d5a", "0s", "false"]]
+        for (react, pane), reads in self.clocks.items():
+            with self.subTest(react=react, pane=pane):
+                self.assertEqual(sorted(reads), ["folded@0", "folded@2200", "open@0", "open@2200"])
+                for where in ("folded", "open"):
+                    before, after = reads[f"{where}@0"], reads[f"{where}@2200"]
+                    done = [["t_41c5a", "2m 14s", "false"]] if where == "open" else []
+                    self.assertEqual((before[:-1], after[:-1]), (done + frozen, done + frozen))
+                    self.assertEqual([before[-1][0], before[-1][2], after[-1][2]], ["t_41d5b", "true", "true"])
+                    self.assertNotEqual(before[-1][1], after[-1][1])
+
+    def test_failing_gate_evidence_reflows_whole_at_every_width_and_theme(self):
+        self.assertEqual({(r["react"], r["theme"], r["pane"]) for r in self.gate}, {("shim", t, p) for t in ("dark", "light") for p in self.PANES} | {("real", t, p) for t in ("dark", "light") for p in self.PANES})
+        for r in self.gate:
+            with self.subTest(react=r["react"], theme=r["theme"], pane=r["pane"]):
+                self.assertEqual((r["rail"]["w"], r["scroll_x"], r["clipped"], r["layout"]), (r["pane"], False, [], "side" if r["pane"] >= 560 else None))
+                self.assertEqual([c["text"] for c in r["gate_cells"]], ["CIFailed", "ReviewsChanges requested", "BranchConflicts"])
+                self.assertEqual([c["overflow"] for c in r["gate_cells"]], [False] * 3)
+                host = r["main"] if r["layout"] == "side" else r["rail"]
+                self.assertTrue(all(host["x"] - 0.5 <= c["box"]["x"] and c["box"]["r"] <= host["r"] + 0.5 for c in r["gate_cells"]), r["gate_cells"])
 
 
 def _git_status(repo: Path) -> list[str]:

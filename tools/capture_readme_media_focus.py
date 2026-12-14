@@ -327,7 +327,7 @@ GEOMETRY_JS = r"""(() => {
   const peek = body?.querySelector('.fc2-sp-peek[data-stage="ai_verification"]') ?? null;
   const row = body?.querySelector('[data-action="stage"][data-stage="ai_verification"]') ?? null;
   const edge = rail.getBoundingClientRect();
-  const clipped = [...rail.querySelectorAll('button, a, .fc2-ln, .fc2-lanes-h, .fc2-sp-cells')].filter(el => {
+  const clipped = [...rail.querySelectorAll('button, a, .fc2-ln, .fc2-lanes-h, .fc2-sp-cells, .fc2-cell')].filter(el => {
     const r = el.getBoundingClientRect();
     const host = el.closest('.fc2-u-main, .fc2-u-side, .fc2-rail').getBoundingClientRect();
     return r.width > 0 && (r.left < Math.max(edge.left, host.left) - 0.5 || r.right > Math.min(edge.right, host.right) + 0.5);
@@ -338,14 +338,17 @@ GEOMETRY_JS = r"""(() => {
     wide: rail.dataset.wide, layout: body?.dataset.layout ?? null, main: box(main), side: box(side), row: box(row), peek: box(peek),
     expanded: row?.getAttribute('aria-expanded') ?? null, peek_in_side: !!(peek && side?.contains(peek)), peek_in_row: !!peek?.closest('.fc2-sp-stage'),
     consensus_in_main: !!main?.querySelector('[data-stage="ai_verification"] .fc2-sp-cells'), lanes: box(peek?.querySelector('.fc2-lanes')),
-    lane_rows: peek ? peek.querySelectorAll('.fc2-ln').length : 0, theme: document.documentElement.dataset.theme ?? 'dark', clipped, order };
+    lane_rows: peek ? peek.querySelectorAll('.fc2-ln').length : 0, theme: document.documentElement.dataset.theme ?? 'dark', clipped, order,
+    gate_cells: [...(body?.querySelectorAll('[data-stage="merge_gate"] .fc2-cell') ?? [])].map(el => ({ text: el.textContent.trim(), box: box(el),
+      overflow: el.scrollWidth > el.clientWidth + 0.5 })) };
 })()"""
 
 
-def run_geometry(page: CdpPipe, base: str, theme: str, viewport: tuple[int, int], panes: tuple[int, ...]) -> list[dict[str, Any]]:
+def run_geometry(page: CdpPipe, base: str, theme: str, viewport: tuple[int, int], panes: tuple[int, ...],
+                 scene: str = "verify-pending") -> list[dict[str, Any]]:
     """The open Unit with AI Verification open, measured at each pane width in turn (one page, live resizes)."""
     page.send("Emulation.setDeviceMetricsOverride", {"width": viewport[0], "height": viewport[1], "deviceScaleFactor": 1, "mobile": False})
-    page.goto(f"{base}/__harness/sidebar.html?scene=verify-pending&theme={theme}")
+    page.goto(f"{base}/__harness/sidebar.html?scene={scene}&theme={theme}")
     rows: list[dict[str, Any]] = []
     for pane in panes:
         page.evaluate(f"document.documentElement.style.setProperty('--hd-pane-w', '{pane}px')")
@@ -355,6 +358,28 @@ def run_geometry(page: CdpPipe, base: str, theme: str, viewport: tuple[int, int]
             page.settle(150)
         rows.append({"pane": pane, "viewport": list(viewport), **page.evaluate(GEOMETRY_JS)})
     return rows
+
+
+# Every AI Verification lane timer (`[lane id, text, data-live]`) in the folded live strip or the open detail.
+TIMERS_JS = r"""((where) => {
+  const root = document.querySelector(where === 'open' ? '.fc2-sp-peek[data-stage="ai_verification"]' : 'li[data-stage="ai_verification"] .fc2-sp-live');
+  return root ? [...root.querySelectorAll('.fc2-ln')].map(ln => { const t = ln.querySelector('.fc2-timer'); return [ln.dataset.id, t?.textContent ?? null, t?.dataset.live ?? null]; }) : null;
+})"""
+
+
+def run_clocks(page: CdpPipe, base: str, pane: int, wait_ms: int = 2200) -> dict[str, list[list[Any]]]:
+    """`verify-stale`'s lane timers folded then open, each read before and after `wait_ms` of real ticking."""
+    page.goto(f"{base}/__harness/sidebar.html?scene=verify-stale&pane={pane}")
+    row = "document.querySelector('[data-action=\"stage\"][data-stage=\"ai_verification\"]')"
+    out: dict[str, list[list[Any]]] = {}
+    for where in ("folded", "open"):
+        if (page.evaluate(f"{row}.getAttribute('aria-expanded')") == "true") != (where == "open"):
+            page.evaluate(f"{row}.click()")
+            page.settle(150)
+        out[f"{where}@0"] = page.evaluate(f"{TIMERS_JS}({json.dumps(where)})")
+        page.settle(wait_ms)
+        out[f"{where}@{wait_ms}"] = page.evaluate(f"{TIMERS_JS}({json.dumps(where)})")
+    return out
 
 
 def probe(react: str, chrome: str) -> dict[str, Any]:

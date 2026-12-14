@@ -8,7 +8,7 @@ import { CHEVRON } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
 import { fmtDur, groupBy } from '../../pure/formatters'
 import type { CardV2, RoundV2, TaxonomyResponse, UnitDetailV2 } from '../../types/api.generated'
-import { CardTime } from '../workstreams/Rounds'
+import { CardTime, liveAnchor } from '../workstreams/Rounds'
 
 export type Tax = TaxonomyResponse | null
 
@@ -72,10 +72,11 @@ function LaneGlyph({ lane, taxonomy, check }: { lane: LaneView; taxonomy: Tax; c
   return <ToneGlyph tone={!check && lane.status === 'done' ? 'ok' : 'muted'} />
 }
 
-/** The served timer (live only while its served anchor runs), else `—` named as unavailable. */
+/** The served timer (live only on a running lane), else `—` named as unavailable. */
 function LaneTime({ lane }: { lane: LaneView }) {
-  if (lane.active === null && lane.anchor === null) return <span className="fc2-timer" data-live="false" aria-label="Duration unavailable">{'\u2014'}</span>
-  return <CardTime active={lane.active} anchor={lane.anchor} />
+  const running = lane.status === 'running'
+  if (lane.active === null && liveAnchor(running, lane.anchor) === null) return <span className="fc2-timer" data-live="false" aria-label="Duration unavailable">{'\u2014'}</span>
+  return <CardTime active={lane.active} anchor={lane.anchor} running={running} />
 }
 
 export function LaneRow({ lane, taxonomy, check }: { lane: LaneView; taxonomy: Tax; check: boolean }) {

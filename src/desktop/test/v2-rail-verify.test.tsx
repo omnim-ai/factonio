@@ -165,6 +165,33 @@ describe('rail verification clarity', () => {
     expect(STYLES).toMatch(/prefers-reduced-motion: reduce\) \{[^}]*\{[^}]*\}\s*\.fc2-spin \{ animation: none; \}/)
   })
 
+  test('only a running lane ticks: queued lanes with stale served anchors keep their recorded time (genuine 0 included) or —, folded and open', () => {
+    const STALE = NOW - 1_000_000
+    const ticks: (() => void)[] = []
+    const interval = spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void) => { ticks.push(fn); return 0 }) as unknown as typeof setInterval)
+    try {
+      const ls = [card('ca', 'verify-code', 'done', 'pass', 'gpt', 134, STALE), card('da', 'verify-behavior', 'ready', null, 'gpt', 0, STALE),
+        card('cb', 'verify-code', 'ready', null, 'grok', 17, STALE), card('db', 'verify-behavior', 'running', null, 'grok', 0, NOW - 37_000), card('ex', 'verify-code', 'todo', null, 'xai', null, STALE)]
+      const unit = detailUnit({ state: 'running', panel: panelOf(ls, 'pending', { expected_lanes: 5 }), rounds: [...EARLIER, round(5, [build('b5'), ...ls], null)], stage_flow: flow('running', 'pass') })
+      for (const width of WIDTHS) {
+        const m = open(unit, width)
+        const times = (state: string) => {
+          if (state === 'open') openStage(m, 'ai_verification')
+          const root = state === 'open' ? get(body(m), hasCls('fc2-sp-peek')) : get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-live'))
+          return findAll(root, hasCls('fc2-ln')).map(h => [h.node.props['data-id'], normText(get(h.node, hasCls('fc2-timer'))), get(h.node, hasCls('fc2-timer')).props['data-live']])
+        }
+        expect([width, times('folded')]).toEqual([width, [['cb', '17s', 'false'], ['ex', '—', 'false'], ['da', '0s', 'false'], ['db', '37s', 'true']]])
+        clock?.mockReturnValue(NOW + 3_000)
+        for (const t of ticks) t()
+        expect([width, times('folded')]).toEqual([width, [['cb', '17s', 'false'], ['ex', '—', 'false'], ['da', '0s', 'false'], ['db', '40s', 'true']]])
+        expect([width, times('open')]).toEqual([width, [['ca', '2m 14s', 'false'], ['cb', '17s', 'false'], ['ex', '—', 'false'], ['da', '0s', 'false'], ['db', '40s', 'true']]])
+        clock?.mockReturnValue(NOW)
+      }
+    } finally {
+      interval.mockRestore()
+    }
+  })
+
   test('Merge Gate: green evidence with ready_to_land false is Not ready to land (never passed); ready reads Passed', () => {
     for (const width of WIDTHS) {
       const m = open(detailUnit(), width)

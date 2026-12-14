@@ -7,7 +7,8 @@ lanes, and the panel-less `plain` and `fastpath` Units.
 
 from __future__ import annotations
 
-# The scene names (`?scene=verify-<name>`), in capture order; `VERIFY` below serves each.
+# The README scene names (`?scene=verify-<name>`), in capture order; `VERIFY` below serves each, plus the QA-only
+# `blocked` (failing Merge Gate evidence) and `stale` (queued lanes served with stale execution anchors).
 VERIFY_SCENES = ("pending", "running", "pass", "disagreement", "failure", "missing", "plain", "fastpath")
 
 VERIFY_SCENES_JS = r"""
@@ -43,6 +44,11 @@ const MECH = [...['python3 tools/run_tests.py', 'uvx ruff check .', 'uvx mypy', 
   'node --check desktop/plugin.js', 'python3 tools/check_repo_integrity.py'].map((n, i) => railCheck('harness', n, 'pass', 20 + i * 9)), railCheck('formal', 'Formal', 'pass', 12)];
 const CI = ['test-core', 'test-desktop', 'lint', 'mutation', 'typecheck', 'media'].map((n, i) => railCheck('ci', n, 'pass', 120 + i * 31));
 const vGate = (ready) => ({ ...railGate('pass', VHEAD), snapshot_ms: secsAgo(120), ready_to_land: ready });
+/** A failing gate with the longest served evidence words. */
+const BLOCKED_GATE = { ...railGate('fail', VHEAD), snapshot_ms: secsAgo(120), ready_to_land: false, cells: [{ key: 'ci', label: 'CI', state: 'bad', value: 'Failed' },
+  { key: 'reviews', label: 'Reviews', state: 'bad', value: 'Changes requested' }, { key: 'branch', label: 'Branch', state: 'bad', value: 'Conflicts' }] };
+/** A queued lane still served an execution anchor `1000` seconds old (and its recorded `secs`). */
+const staleLane = (lane, secs) => ({ ...lane, active_seconds: secs, anchor_epoch_ms: secsAgo(1000) });
 const stageRow = (stage, label, status, from, to) => ({ stage, label, status, started_ms: from === null ? null : secsAgo(from), ended_ms: to === null ? null : secsAgo(to) });
 /** The four served stages: Build, Mechanical Verification, AI Verification `[from, to]` and the Merge Gate. */
 const vFlow = (ai, aiFrom, aiTo, gate) => [stageRow('build', 'Build', 'pass', 1500, 1239), stageRow('mechanical_verification', 'Mechanical Verification', 'pass', 1230, 1100),
@@ -78,18 +84,24 @@ const VERIFY = {
     lanes: [...PASSED, codeLane('grok', 'done', 'pass', 1085, 108)], consensus: 'inconclusive', ai: 'warn', aiTo: 902, gate: true }),
   plain: () => ({ unit: { state: 'running', badge: 'Verifying', tone: 'info', status_line: 'AI Verification · Code 1/1 · Behavior 0/1', live_anchors_ms: [] },
     lanes: [vCard('t_41c5a', 'verify-code', 'done', 'gpt', 'pass', 1090, 134), vCard('t_41d5b', 'verify-behavior', 'ready', 'grok', null, null)], ai: 'pending', aiTo: null, gate: false }),
+  blocked: () => ({ unit: { state: 'attention', badge: 'Blocked', tone: 'bad', status_line: 'Merge Gate · Branch Conflicts' },
+    lanes: [...PASSED, codeLane('grok', 'done', 'pass', 1085, 108), behaviorLane('grok', 'done', 'pass', 1084, 167)], consensus: 'pass', ai: 'pass', aiTo: 902, gate: true,
+    gateState: 'fail', gateServed: BLOCKED_GATE }),
+  stale: () => ({ unit: { state: 'running', badge: 'Running', tone: 'info', status_line: 'AI Verification · 1 of 4 lanes decided', live: 37 },
+    lanes: [PASSED[0], staleLane(behaviorLane('gpt', 'ready', null, null), 0), staleLane(codeLane('grok', 'ready', null, null), 17), behaviorLane('grok', 'running', null, 37, null)],
+    consensus: 'pending', ai: 'running', aiTo: null, gate: true }),
   fastpath: () => ({ unit: { state: 'done', badge: 'Verified', tone: 'ok', status_line: 'Verified · ready to land' }, fast: true,
     lanes: [vCard('t_41c5a', 'verify-code', 'done', 'gpt', 'pass', 1090, 134)], ai: 'pass', aiTo: 956, gate: true, ready: true }),
 };
 
 function verifyState(name) {
   const s = VERIFY[name]();
-  const flow = vFlow(s.ai, s.lanes.some(l => l.active_seconds !== null) ? 1090 : null, s.aiTo, s.gate ? 'pass' : 'pending');
+  const flow = vFlow(s.ai, s.lanes.some(l => l.active_seconds !== null) ? 1090 : null, s.aiTo, s.gate ? s.gateState ?? 'pass' : 'pending');
   // The unit clock: the newest round's current attempts (ended ones summed; a running one anchors the live part).
-  const active = [NEWEST_BUILD, ...s.lanes].reduce((n, c) => n + (c.anchor_epoch_ms === null ? c.active_seconds ?? 0 : 0), 0);
+  const active = [NEWEST_BUILD, ...s.lanes].reduce((n, c) => n + (c.status === 'running' ? 0 : c.active_seconds ?? 0), 0);
   const unit = railUnit(VU, 'Restore the search filter', s.unit.state, flow.map(f => f.status), { change: VCHANGE, active_seconds: active, ...s.unit });
   const panel = s.consensus ? vPanel(s.lanes, s.consensus, 4, s.panel) : null;
-  const served = { stage_flow: flow, fast_path: s.fast === true, checks: [...MECH, ...(s.gate ? CI : [])], merge_gate: s.gate ? vGate(s.ready === true) : null,
+  const served = { stage_flow: flow, fast_path: s.fast === true, checks: [...MECH, ...(s.gate ? CI : [])], merge_gate: s.gate ? s.gateServed ?? vGate(s.ready === true) : null,
     rounds: [...EARLIER, vRound(5, [NEWEST_BUILD, ...s.lanes], 1500, null)], panel, actions: [...(panel ? [RECHECK] : []), ...(s.gate ? [REFRESH] : [])] };
   const status = s.need ? 'needs_you' : s.unit.state === 'done' ? 'waiting' : s.ai === 'fail' || s.ai === 'warn' ? 'attention' : s.unit.state === 'running' ? 'in_progress' : 'waiting';
   const ws = railWs(VW, 'Search filters', status, [unit], { needs_you_count: s.need ? 1 : 0, framing: { define: 'done', design: 'done' },
