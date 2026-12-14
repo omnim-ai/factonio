@@ -34,6 +34,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 from capture_readme_media_mock import SHARED_MOCK_DATA_JS
+from capture_readme_media_verify import VERIFY_SCENES
 from capture_readme_media_scenes import (
     DASHBOARD_HTML,
     RAIL_LAYOUT_HTML,
@@ -352,6 +353,11 @@ QA_STATIC_CAPTURES = {
         # `?theme=light` serves the GitHub Light host tokens on every page.
         ("sidebar-320-calm-light.png", "sidebar.html?pane=320&scene=calm&popover=1&theme=light", 1100, 1560),
         ("sidebar-320-blocking-light.png", "sidebar.html?pane=320&scene=blocking&theme=light", 1100, 1560),
+        # The open Unit's verification states (`?scene=verify-<name>`): all eight at 320 px, `pending` narrow, wide, light.
+        *((f"sidebar-320-verify-{n}.png", f"sidebar.html?pane=320&scene=verify-{n}", 1100, 1560) for n in VERIFY_SCENES),
+        ("sidebar-260-verify-pending.png", "sidebar.html?pane=260&scene=verify-pending", 1040, 1560),
+        ("sidebar-560-verify-pending.png", "sidebar.html?pane=560&scene=verify-pending", 1340, 1560),
+        ("sidebar-320-verify-pending-light.png", "sidebar.html?pane=320&scene=verify-pending&theme=light", 1100, 1560),
     ),
     "dashboard": (
         ("dashboard-calm.png", "dashboard.html?scene=calm", 1440, 1160),
