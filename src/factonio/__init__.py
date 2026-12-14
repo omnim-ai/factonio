@@ -38,7 +38,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     )
     from .runtime.watchdog import run_watchdog_tick
     from .repos import worktree_hooks
-    from .orchestrator import pause as workstream_pause
+    from .orchestrator import pause as workstream_pause, pause_reconcile
     from .trail import add_written_listener
     from .adapters import register_builtin_adapters
 
@@ -264,8 +264,8 @@ def _register_worktree_hooks(ctx: Any) -> None:
 def _register_pause_hooks(ctx: Any) -> None:
     """Workstream pause enforcement: hold queued Cards each tick and completion, park a claim that slipped through."""
     ctx.register_hook("kanban_task_claimed", workstream_pause.on_task_claimed)
-    ctx.register_hook("kanban_task_completed", workstream_pause.on_task_completed)
-    ctx.register_hook("on_kanban_dispatch_tick", workstream_pause.on_dispatch_tick)
+    ctx.register_hook("kanban_task_completed", pause_reconcile.on_task_completed)
+    ctx.register_hook("on_kanban_dispatch_tick", pause_reconcile.on_dispatch_tick)
 
 
 def _register_blueprints(ctx: Any) -> None:

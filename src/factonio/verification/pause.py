@@ -71,14 +71,35 @@ def _held_verdict(card: Mapping[str, Any]) -> tuple[str, Optional[str]]:
     return ("release", None) if current == target else ("invalidate", INVALIDATED_REASON)
 
 
-def _missing_verification(build: Mapping[str, Any], verified: frozenset[str]) -> tuple[str, Optional[str]]:
+def verification_key(fact: Mapping[str, Any], head: Any) -> Optional[tuple[Any, ...]]:
+    """The identity a Verification run is de-duplicated on: ``(repo, target kind, target, unit, head)``, ``None``
+    without a full head or a target. Workstream is implicit: callers only compare facts of one Workstream."""
+    sha = _head(head)
+    if sha is None:
+        return None
+    number = fact.get("pr_number")
+    if isinstance(number, int) and not isinstance(number, bool):
+        target: tuple[str, Any] = ("pr", number)
+    elif isinstance(fact.get("branch"), str) and fact["branch"]:
+        target = ("branch", fact["branch"])
+    else:
+        return None
+    repo = fact.get("repo")
+    return (repo.lower() if isinstance(repo, str) else None, *target, fact.get("unit"), sha)
+
+
+def _verified_keys(verified: Any) -> frozenset[tuple[Any, ...]]:
+    return frozenset(k for k in (verification_key(v, v.get("head_sha")) for v in verified or ()) if k is not None)
+
+
+def _missing_verification(build: Mapping[str, Any], verified: frozenset[tuple[Any, ...]]) -> tuple[str, Optional[str]]:
     """``(start | skip | unknown | no_target, reason)`` for one Build that finished during the pause."""
     if not build.get("branch") and build.get("pr_number") is None:
         return "no_target", None
     current = _head(build.get("current_head"))
     if current is None:
         return "unknown", f"the branch head of finished build {build.get('card_id')} cannot be resolved"
-    return ("skip", None) if current in verified else ("start", None)
+    return ("skip", None) if verification_key(build, current) in verified else ("start", None)
 
 
 def _plan_held(held: Sequence[Mapping[str, Any]], plan: dict[str, Any]) -> None:
@@ -92,7 +113,8 @@ def _plan_held(held: Sequence[Mapping[str, Any]], plan: dict[str, Any]) -> None:
             plan["released"].append(card["card_id"])
 
 
-def _plan_builds(builds: Sequence[Mapping[str, Any]], verified: frozenset[str], plan: dict[str, Any]) -> None:
+def _plan_builds(builds: Sequence[Mapping[str, Any]], verified: frozenset[tuple[Any, ...]], plan: dict[str, Any]
+                 ) -> None:
     for build in builds:
         verdict, reason = _missing_verification(build, verified)
         if verdict == "unknown":
@@ -111,7 +133,7 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
 
     ``facts``: ``readable`` (every store read), ``held`` (``card_id``, ``phase``, ``target_head``,
     ``current_head``), ``finished_builds`` (``card_id``, ``branch``, ``pr_number``, ``current_head``, ...),
-    ``verified_heads`` (heads a live Verification Card already targets), ``blocked`` (``card_id``,
+    ``verified`` (``repo``, ``branch`` / ``pr_number``, ``unit``, ``head_sha`` of each live Code Check), ``blocked`` (``card_id``,
     ``block_reason``) and ``pending_decisions``. Resume approves nothing: pending decisions are only reported.
     """
     plan: dict[str, Any] = {"released": [], "invalidated": [], "start": [], "unblock": [], "unknown": [],
@@ -119,8 +141,7 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     if facts.get("readable") is not True:
         plan["unknown"].append(str(facts.get("unreadable") or "the board, Trail or registry cannot be read"))
     _plan_held(facts.get("held") or (), plan)
-    verified = frozenset(h for h in (_head(v) for v in facts.get("verified_heads") or ()) if h)
-    _plan_builds(facts.get("finished_builds") or (), verified, plan)
+    _plan_builds(facts.get("finished_builds") or (), _verified_keys(facts.get("verified")), plan)
     plan["unblock"] = [c["card_id"] for c in facts.get("blocked") or ()
                        if str(c.get("block_reason") or "").startswith(PAUSE_BLOCK_PREFIX)]
     pending = facts.get("pending_decisions")
@@ -132,6 +153,34 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
         plan["next_steps"].append(f"{pending} owner decision(s) are still waiting; resuming approved none of them.")
     plan["state_unknown"] = bool(plan["unknown"])
     return plan
+
+
+def recovery_starts(items: Sequence[Mapping[str, Any]], facts: Mapping[str, Any]
+                    ) -> tuple[list[dict[str, Any]], list[str]]:
+    """Which planned Verification starts (``items``: a resume row's ``to_start``) still run, revalidated against live
+    ``facts``: ``still_resumed`` (that resume row is still the newest), ``attempted`` (Build Card ids this resume
+    already started), ``done_builds`` (Build Card ids still done), ``live_heads`` (``card_id`` -> current branch
+    head) and ``verified``. ``(start, notes)``: an item whose Build is gone, whose head moved or cannot be resolved
+    never runs; one already attempted or verified is skipped silently."""
+    if facts.get("still_resumed") is not True:
+        return [], ["The workstream was paused again; its earlier resume starts nothing."] if items else []
+    verified, done = _verified_keys(facts.get("verified")), set(facts.get("done_builds") or ())
+    attempted = set(facts.get("attempted") or ())
+    heads: Mapping[str, Any] = facts.get("live_heads") or {}
+    start: list[dict[str, Any]] = []
+    notes: list[str] = []
+    for item in items:
+        card, planned = item.get("card_id"), _head(item.get("head_sha"))
+        if card in attempted:
+            continue
+        if card not in done:
+            notes.append(f"Build {card} is no longer done; its Verification was not started.")
+        elif planned is None or _head(heads.get(str(card))) != planned:
+            notes.append(f"Build {card} no longer has head {item.get('head_sha')}; no Verification ran for that "
+                         "stale commit.")
+        elif verification_key(item, planned) not in verified:
+            start.append(dict(item))
+    return start, notes
 
 
 def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict[str, Any]]:
@@ -154,5 +203,5 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
 __all__ = [
     "FORGE_DECISIONS", "HEAD_BOUND_PHASES", "INVALIDATED_REASON", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
     "RESUME_WORKSTREAM_DECISION", "TERMINAL_STATUSES", "forge_operations", "pause_refusal", "pause_state",
-    "refusal_for", "resume_plan",
+    "recovery_starts", "refusal_for", "resume_plan", "verification_key",
 ]

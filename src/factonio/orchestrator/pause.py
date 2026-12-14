@@ -2,8 +2,9 @@
 
 The Decision Trail decides whether a Workstream is paused (`verification.pause.pause_state`); the board enforces it.
 One unassigned, ``blocked`` hold Card per pause (``[pause] <workstream>``) parents every non-running, non-terminal Card
-of the Workstream, so Hermes's own dependency gate keeps them unstarted. Reconciliation links late Cards on every
-dispatch tick and Card completion, and the ``kanban_task_claimed`` hook parks a claim that slipped through. The board
+of the Workstream, so Hermes's own dependency gate keeps them unstarted. Reconciliation (`orchestrator.pause_reconcile`)
+links late Cards on every dispatch tick and Card completion, and the ``kanban_task_claimed`` hook parks a claim that
+slipped through. The board
 is written only through public `hermes_cli.kanban_db` functions; every decision is the pure core's. The owner actions
 (`pause_workstream`, `resume_workstream`) live in `orchestrator.pause_actions`.
 """
@@ -64,6 +65,15 @@ def holdable(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
 
 def _open_holds(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
     return [str(t["id"]) for t in tasks if _is_hold(t) and t["status"] not in TERMINAL_STATUSES]
+
+
+def hold_ids(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
+    return [str(t["id"]) for t in tasks if _is_hold(t)]
+
+
+def open_hold_ids(conn: sqlite3.Connection, workstream: str) -> list[str]:
+    """Open hold Cards; under a resumed Workstream one marks a resume that has not finished starting Verification."""
+    return _open_holds(workstream_tasks(conn, workstream))
 
 
 def _hold_key(conn: sqlite3.Connection, decision_id: str) -> str:
@@ -188,34 +198,13 @@ def pause_snapshot(workstream: str, *, board: Optional[str] = None) -> Optional[
 # --- reconciliation hooks -----------------------------------------------------------------------------------------
 
 
-def _open_hold_workstreams(conn: sqlite3.Connection) -> set[str]:
+def open_hold_workstreams(conn: sqlite3.Connection) -> set[str]:
     return {str(r[0]) for r in conn.execute(
         f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE idempotency_key LIKE ? "
         "AND status NOT IN ('done', 'archived')", (f"{HOLD_KEY_PREFIX}%",)).fetchall()}
 
 
-def reconcile_holds(*, board: Optional[str] = None) -> dict[str, list[str]]:
-    """Hold every queued Card of each paused Workstream and release the hold Cards a recorded resume left open (a
-    crash after the resume row). ``{held, released}`` Workstreams; idempotent, and a no-op (no lock, no board read)
-    when no Workstream was ever paused."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    out: dict[str, list[str]] = {"held": [], "released": []}
-    latest = all_latest_pause_rows()
-    if not latest:
-        return out
-    paused = {ws: row for ws, row in latest.items() if pause_state([row])["paused"]}
-    with board_lock(board), connect_closing(board=board) as conn:
-        for ws, row in sorted(paused.items()):
-            hold_cards(conn, ws, str(row["id"]))
-            out["held"].append(ws)
-        for ws in sorted(_open_hold_workstreams(conn) - set(paused)):
-            release_holds(conn, ws, summary=f"Workstream {ws} resumed")
-            out["released"].append(ws)
-    return out
-
-
-def _card_workstream(conn: sqlite3.Connection, task_id: Any) -> str:
+def card_workstream(conn: sqlite3.Connection, task_id: Any) -> str:
     row = conn.execute(f"SELECT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return str(row[0] or "") if row is not None else ""
 
@@ -229,7 +218,7 @@ def park_claim(task_id: str, run_id: Any, *, board: Optional[str] = None) -> boo
     if not any(pause_state([row])["paused"] for row in all_latest_pause_rows().values()):
         return False  # nothing paused: never touch the board
     with connect_closing(board=board) as conn:
-        workstream = _card_workstream(conn, task_id)
+        workstream = card_workstream(conn, task_id)
         if not workstream:
             return False
         state = latest_state(workstream)
@@ -243,7 +232,7 @@ def park_claim(task_id: str, run_id: Any, *, board: Optional[str] = None) -> boo
                                          reason=f"held by the pause of workstream {workstream} ({decision_id})"))
 
 
-def _hook_board(board: Any) -> Optional[str]:
+def hook_board(board: Any) -> Optional[str]:
     """The board a hook payload names, ``None`` for the current one: Hermes fires hooks with
     ``board=get_current_board()``, which would outrank a ``HERMES_KANBAN_DB`` pin in its own resolvers."""
     slug = board if isinstance(board, str) and board else None
@@ -254,7 +243,7 @@ def _hook_board(board: Any) -> Optional[str]:
     return None if slug == get_current_board() else slug
 
 
-def _hook(name: str, fn: Any, **kwargs: Any) -> None:
+def run_hook(name: str, fn: Any, **kwargs: Any) -> None:
     if getattr(_LOCAL, "held", False):  # fired by this module's own write: the caller already reconciles
         return
     try:
@@ -266,28 +255,5 @@ def _hook(name: str, fn: Any, **kwargs: Any) -> None:
 def on_task_claimed(**kwargs: Any) -> None:
     """`kanban_task_claimed`: park a claim of a paused Workstream."""
     if kwargs.get("task_id") and kwargs.get("run_id") is not None:
-        _hook("claim", park_claim, task_id=str(kwargs["task_id"]), run_id=kwargs["run_id"],
-              board=_hook_board(kwargs.get("board")))
-
-
-def _reconcile_card(task_id: str, board: Optional[str]) -> None:
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    if not any(pause_state([row])["paused"] for row in all_latest_pause_rows().values()):
-        return  # nothing paused: never touch the board
-    with connect_closing(board=board) as conn:
-        workstream = _card_workstream(conn, task_id)
-    if workstream and latest_state(workstream)["paused"]:
-        reconcile_holds(board=board)
-
-
-def on_task_completed(**kwargs: Any) -> None:
-    """`kanban_task_completed`: hold the Cards a completion just made ready in a paused Workstream."""
-    if kwargs.get("task_id"):
-        _hook("completed", _reconcile_card, task_id=str(kwargs["task_id"]), board=_hook_board(kwargs.get("board")))
-
-
-def on_dispatch_tick(**kwargs: Any) -> None:
-    """`on_kanban_dispatch_tick`: reconcile every pause (skipped on a dry run)."""
-    if not kwargs.get("dry_run"):
-        _hook("tick", reconcile_holds, board=_hook_board(kwargs.get("board")))
+        run_hook("claim", park_claim, task_id=str(kwargs["task_id"]), run_id=kwargs["run_id"],
+              board=hook_board(kwargs.get("board")))
