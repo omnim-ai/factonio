@@ -78,23 +78,30 @@ def _open_dir(path: Path, create: bool) -> int:
     fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for part in path.relative_to(base).parts:
-            if create:
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            st = os.fstat(fd)
-            if st.st_uid != os.getuid() or not stat.S_ISDIR(st.st_mode):
-                raise OSError(errno.EPERM, "store directory is not owned by the current user")
+            fd = _child(fd, part, create)
         if os.fstat(fd).st_mode & 0o077:
             raise OSError(errno.EPERM, "store directory is not private")
         return fd
     except BaseException:
         os.close(fd)
         raise
+
+
+def _child(fd: int, part: str, create: bool) -> int:
+    """The owned real directory ``part`` below ``fd`` (created ``0700`` when ``create``); ``fd`` is consumed on
+    success."""
+    if create:
+        try:
+            os.mkdir(part, 0o700, dir_fd=fd)
+        except FileExistsError:
+            pass
+    child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+    st = os.fstat(child)
+    if st.st_uid != os.getuid() or not stat.S_ISDIR(st.st_mode):
+        os.close(child)
+        raise OSError(errno.EPERM, "store directory is not owned by the current user")
+    os.close(fd)
+    return child
 
 
 def _read(fd: int, name: str) -> bytes:
@@ -132,6 +139,20 @@ def _names(fd: int, keep: int) -> list[str]:
     return [name for _, name in found[:keep]]
 
 
+def _decode_all(fd: int, head: Header, keep: int) -> tuple[list[Entry], list[str]]:
+    """``(entries head accepts, names of the refused files)`` of the newest ``keep`` entry files."""
+    entries, refused = [], []
+    for name in _names(fd, keep):
+        try:
+            entry = decode_entry(head, _read(fd, name))
+            if entry_name(entry.key) != name:
+                raise EntryError("entry stored under another key")
+            entries.append(entry)
+        except (OSError, EntryError):
+            refused.append(name)
+    return entries, refused
+
+
 def load(head: Header, keep: int, seed: Callable[[list[Entry]], int]) -> None:
     """Once per process and home: decode every entry ``head`` accepts and hand them to ``seed`` (which returns how
     many it could not use); every refused file is deleted. Never raises for a store problem."""
@@ -141,21 +162,13 @@ def load(head: Header, keep: int, seed: Callable[[list[Entry]], int]) -> None:
         _LOADED.add(head.home)
         path = store_dir(head.home)
         try:
-            if path is None:
-                return
-            fd = _open_dir(path, create=False)
+            fd = _open_dir(path, create=False) if path is not None else None
         except OSError:
+            fd = None
+        if fd is None:
             return
         try:
-            entries, refused = [], []
-            for name in _names(fd, keep):
-                try:
-                    entry = decode_entry(head, _read(fd, name))
-                    if entry_name(entry.key) != name:
-                        raise EntryError("entry stored under another key")
-                    entries.append(entry)
-                except (OSError, EntryError):
-                    refused.append(name)
+            entries, refused = _decode_all(fd, head, keep)
             for name in refused:
                 _unlink(fd, name)
             unused = seed(entries) if entries else 0

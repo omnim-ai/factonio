@@ -54,13 +54,15 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
+def _scalar(value: Any) -> bool:
+    if type(value) is float and not math.isfinite(value):
+        raise EntryError("non-finite float")
+    return value is None or type(value) in (bool, int, float, str)
+
+
 def _tag(value: Any) -> Any:
     kind = type(value)
-    if value is None or kind in (bool, int, str):
-        return value
-    if kind is float:
-        if not math.isfinite(value):
-            raise EntryError("non-finite float")
+    if _scalar(value):
         return value
     if kind is list:
         return [_tag(v) for v in value]
@@ -68,9 +70,7 @@ def _tag(value: Any) -> Any:
         return {"t": [_tag(v) for v in value]}
     if kind is frozenset:
         return {"s": sorted((_tag(v) for v in value), key=_canonical)}
-    if kind is dict:
-        if any(type(k) is not str for k in value):
-            raise EntryError("non-string mapping key")
+    if kind is dict and all(type(k) is str for k in value):
         return {"d": [[k, _tag(v)] for k, v in value.items()]}
     raise EntryError(f"unsupported type {kind.__name__}")
 
@@ -103,26 +103,30 @@ def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _members(body: list[Any]) -> frozenset[Any]:
+    try:
+        members = frozenset(body)
+    except TypeError:
+        raise EntryError("unhashable set member") from None
+    if len(members) != len(body):
+        raise EntryError("duplicate set member")
+    return members
+
+
+def _mapping(body: list[Any]) -> dict[str, Any]:
+    if any(type(p) is not list or len(p) != 2 or type(p[0]) is not str for p in body):
+        raise EntryError("a mapping holds [str, value] pairs")
+    return _object([(k, v) for k, v in body])
+
+
+_TAGS = {"t": tuple, "s": _members, "d": _mapping}
+
+
 def _tagged(pairs: list[tuple[str, Any]]) -> Any:
     """Tagged-JSON ``object_pairs_hook``: every object is exactly one known tag over an array."""
-    if len(pairs) != 1 or type(pairs[0][1]) is not list:
-        raise EntryError("an object must be exactly one tag over an array")
-    tag, body = pairs[0]
-    if tag == "t":
-        return tuple(body)
-    if tag == "s":
-        try:
-            members = frozenset(body)
-        except TypeError:
-            raise EntryError("unhashable set member") from None
-        if len(members) != len(body):
-            raise EntryError("duplicate set member")
-        return members
-    if tag == "d":
-        if any(type(p) is not list or len(p) != 2 or type(p[0]) is not str for p in body):
-            raise EntryError("a mapping holds [str, value] pairs")
-        return _object([(k, v) for k, v in body])
-    raise EntryError("unknown tag")
+    if len(pairs) != 1 or type(pairs[0][1]) is not list or pairs[0][0] not in _TAGS:
+        raise EntryError("an object must be exactly one known tag over an array")
+    return _TAGS[pairs[0][0]](pairs[0][1])
 
 
 _TAGGED_JSON = json.JSONDecoder(object_pairs_hook=_tagged, parse_float=_finite, parse_constant=_reject_constant)
@@ -191,8 +195,8 @@ def encode_entry(header: Header, entry: Entry) -> bytes:
     return raw
 
 
-def decode_entry(header: Header, raw: bytes) -> Entry:
-    """The `Entry` of ``raw`` when it is exactly what `encode_entry` wrote for ``header``, else `EntryError`."""
+def _body(header: Header, raw: bytes) -> str:
+    """The ``entry`` text of ``raw`` once its header is ``header``'s and its hash matches, else `EntryError`."""
     prefix = _prefix(header)
     start = len(prefix) + _SHA_LEN + len(_ENTRY_SEP)
     if len(raw) > MAX_ENTRY_BYTES or not raw.startswith(prefix) or not raw.endswith(b"}") \
@@ -202,9 +206,14 @@ def decode_entry(header: Header, raw: bytes) -> Entry:
     if hashlib.sha256(body).hexdigest().encode("ascii") != raw[len(prefix):len(prefix) + _SHA_LEN]:
         raise EntryError("payload hash mismatch")
     try:
-        text = body.decode("ascii")  # every entry is written ASCII-escaped
+        return body.decode("ascii")  # every entry is written ASCII-escaped
     except UnicodeDecodeError:
         raise EntryError("not ASCII JSON") from None
+
+
+def decode_entry(header: Header, raw: bytes) -> Entry:
+    """The `Entry` of ``raw`` when it is exactly what `encode_entry` wrote for ``header``, else `EntryError`."""
+    text = _body(header, raw)
     if not text.startswith("["):
         raise EntryError("an entry is [[key, version, grain], mode, payload]")
     meta, at = _parse(_TAGGED_JSON, text, 1)

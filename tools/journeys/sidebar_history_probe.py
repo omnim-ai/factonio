@@ -519,13 +519,9 @@ def dispatch(args: Any) -> dict[str, Any]:
         return seed(args.scale)
     if args.command == "_mutate":
         return mutate(args.change)
-    if args.command == "_read":
-        return trial(args.read_set, json.loads(args.expected), names=True)
-    if args.command == "_alive":
-        return alive(args.change, json.loads(args.expected))
-    if args.command == "controls":
-        return controls(args)
-    return directory_command(args)
+    children = {"_read": lambda: trial(args.read_set, json.loads(args.expected), names=True),
+                "_alive": lambda: alive(args.change, json.loads(args.expected)), "controls": lambda: controls(args)}
+    return children[args.command]() if args.command in children else directory_command(args)
 
 
 def main() -> int:
