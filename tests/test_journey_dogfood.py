@@ -301,8 +301,23 @@ class TestColdSidebarProbe(unittest.TestCase):
 class TestHistorySidebarProbe(unittest.TestCase):
     probe = PLUGIN_ROOT / "tools/journeys/sidebar_history_probe.py"
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.trace_env: dict[str, str] = {}
+        coverage = sys.modules.get("coverage")
+        current = coverage.Coverage.current() if coverage else None
+        if current is not None:
+            cls.trace = tempfile.TemporaryDirectory(prefix="factonio-history-coverage-")
+            cls.addClassCleanup(cls.trace.cleanup)
+            directory = Path(cls.trace.name)
+            config = directory / "coverage.ini"
+            config.write_text("[run]\nparallel = true\ndata_file = " + current.config.data_file + "\n")
+            (directory / "sitecustomize.py").write_text("import coverage\ncoverage.process_startup()\n")
+            cls.trace_env = {"COVERAGE_PROCESS_START": str(config),
+                             "PYTHONPATH": os.pathsep.join(filter(None, [str(directory), os.environ.get("PYTHONPATH")]))}
+
     def run_probe(self, *args: str, **env: str) -> dict[str, Any]:
-        result = subprocess.run([sys.executable, str(self.probe), *args], env=_env(**env), cwd=PLUGIN_ROOT,
+        result = subprocess.run([sys.executable, str(self.probe), *args], env=_env(**{**self.trace_env, **env}), cwd=PLUGIN_ROOT,
                                 capture_output=True, text=True, timeout=900, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
@@ -332,6 +347,26 @@ class TestHistorySidebarProbe(unittest.TestCase):
             self.assertTrue(all(s["outcome"] == "success" for s in j["samples"]), j)
             self.assertTrue(all(s["projected_workstreams"] == j["workload_scale"]["listed"] for s in j["samples"]), j)
         self.assertLess(raw["probe"]["wall_seconds"], 60)
+
+    def test_incomplete_read_sets_never_report_success(self) -> None:
+        from unittest.mock import patch
+        sys.path.insert(0, str(self.probe.parent))
+        import sidebar_history_probe as probe
+        status = {"counts": {"total": 1}}
+        page = {"workstreams": [{}], "has_more": False}
+        empty = {"workstreams": [], "has_more": False}
+        expected = {"listed": 1, "status_counts": {"total": 1},
+                    "inbox": {"needs_you": 0, "maintenance": 0, "handled": 0}}
+        responses = ([status, None], [status, {**page, "has_more": True}], [None, page],
+                     [status, empty], [{"counts": {"total": 2}}, page], [status, page, None],
+                     [status, {**page, "workstreams": [{}, {}]}, {"items": []}],
+                     [status, page, {"items": [{"lane": "needs_you"}]}])
+        for response in responses:
+            with self.subTest(response=response), patch.object(probe, "_get", side_effect=response):
+                self.assertIsNone(probe.read_set(None, expected, "complete"))
+        import history_workload as workload
+        with self.assertRaises(ValueError):
+            workload.distribution(1, 2)
 
     def test_repeated_new_workstreams_keep_physical_and_expected_counts_equal(self) -> None:
         import sqlite3
