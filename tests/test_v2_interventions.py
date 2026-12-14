@@ -587,6 +587,28 @@ class TestServedLines(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(served.served_text(value, roots=("/srv/acme",)))
 
+    def test_the_report_viewer_flags_a_source_cut_even_when_withholding_shortens_the_excerpt(self):
+        cap = 256 * 1024
+        with ti._home() as home:
+            run = home / "plugin-data" / "factonio" / "runs" / "ws-report"
+            run.mkdir(parents=True)
+            private = f"{home} private context {'x' * 8192}\n"
+            cases = {  # name: (source text, truncated, redacted)
+                "oversized, shortened by withholding": (private + "a" * (cap + 100) + "\nEND-OF-REPORT", True, True),
+                "exactly the limit, withheld": (private + "a" * (cap - len(private.encode())), False, True),
+                "exactly the limit": ("a" * (cap - 1) + "\n", False, False),
+                "one byte over the limit": ("a" * cap + "\n", True, False),
+                "complete and shorter, withheld": (private + "END-OF-REPORT\n", False, True),
+            }
+            for name, (text, truncated, redacted) in cases.items():
+                with self.subTest(name):
+                    (run / "investigation.md").write_text(text, encoding="utf-8")
+                    body = fx._client()[1].get(f"{fx.API}/workstreams/ws-report/report").json()
+                    self.assertEqual((body["truncated"], body["redacted"], body["size_bytes"]),
+                                     (truncated, redacted, len(text.encode())))
+                    self.assertNotIn(str(home), body["content"])
+                    self.assertEqual("END-OF-REPORT" in body["content"], "END-OF-REPORT" in text and not truncated)
+
 
 def _detail(**params: Any) -> tuple[int, dict[str, Any]]:
     item_id = params.pop("item_id")

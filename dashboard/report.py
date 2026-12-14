@@ -91,7 +91,8 @@ def workstream_report(workstream: str) -> Any:
         content=served.text,
         updated_at=datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
         size_bytes=int(st.st_size),
-        truncated=served.truncated,
+        # The source overflowed the bounded read even when withholding shortened the served excerpt.
+        truncated=served.truncated or len(data) > _REPORT_MAX_BYTES,
         redacted=served.withheld_lines > 0,
     )
     return result
