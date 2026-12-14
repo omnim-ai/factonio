@@ -196,6 +196,20 @@ class TestRestart(unittest.TestCase):
             self.assertEqual(_projected()[0], sorted(grains.GRAINS))  # a memo-cold rebuild, no store reload
             self.assertEqual(grains._RACES[0], races)
 
+    def test_a_memo_cold_rebuild_never_rewrites_what_this_process_wrote(self):
+        with _home() as home:
+            enrichment = _seed(home)
+            ws.load_scope(None)
+            files = {p.name: p.stat().st_ino for p in _store_dir().iterdir()}
+            memo.clear()
+            self.assertGreater(len(_projected()[0]), 0)
+            self.assertEqual({p.name: p.stat().st_ino for p in _store_dir().iterdir()}, files)
+            target = _store_dir() / codec.entry_name(("v2_workstream", enrichment.WORKSTREAM))
+            target.unlink()
+            _restart()  # a new process rewrites what it computes again
+            ws.load_scope(None)
+            self.assertTrue(target.exists())
+
     def test_import_and_process_start_touch_no_store(self):
         with _home() as home:
             import importlib

@@ -21,7 +21,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Hashable, Optional
 
 from ..config.config import get_root_hermes_home_path
 from .store_codec import MAX_ENTRY_BYTES, Entry, EntryError, Header, decode_entry, encode_entry, entry_name
@@ -33,6 +33,7 @@ _LOCK = threading.Lock()
 _LOADED: set[str] = set()
 _CODE: list[str] = []
 _CODE_LOCK = threading.Lock()
+_WRITTEN: dict[str, dict[str, tuple[Header, Hashable, Any]]] = {}  # store dir -> entry file -> what this process wrote
 STATS = {"used": 0, "rejected": 0}  # entries this process seeded into the memo / refused (deleted)
 
 
@@ -165,6 +166,8 @@ def load(head: Header, keep: int, seed: Callable[[list[Entry]], int]) -> None:
             return
         _LOADED.add(head.home)
         path = store_dir(head.home)
+        if path is not None:
+            _WRITTEN.pop(str(path), None)
         try:
             fd = _open_dir(path, create=False) if path is not None else None
         except OSError:
@@ -186,19 +189,24 @@ def load(head: Header, keep: int, seed: Callable[[list[Entry]], int]) -> None:
 
 def save(head: Header, entries: Iterable[Entry]) -> None:
     """Write each of ``entries`` atomically (temp file + rename, no fsync, last writer wins); never raises for a
-    store or encoding problem."""
+    store or encoding problem. An entry this process already wrote under the same header, version and grain since
+    it loaded the store holds the same bytes (one memo version, one value) and is not rewritten."""
     path = store_dir(head.home)
     if path is None:
+        return
+    written = _WRITTEN.setdefault(str(path), {})
+    pending = [(name, entry) for entry in entries if (name := _name(entry.key)) is not None
+               and written.get(name) != (head, entry.version, entry.grain)]
+    if not pending:
         return
     try:
         fd = _open_dir(path, create=True)
     except OSError:
         return
     try:
-        for entry in entries:
+        for name, entry in pending:
             try:
                 raw = encode_entry(head, entry)
-                name = entry_name(entry.key)
             except EntryError:
                 continue
             tmp = f".{name}.{secrets.token_hex(6)}.tmp"
@@ -210,10 +218,18 @@ def save(head: Header, entries: Iterable[Entry]) -> None:
                 finally:
                     os.close(out)
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+                written[name] = (head, entry.version, entry.grain)
             except OSError:
                 _unlink(fd, tmp)
     finally:
         os.close(fd)
+
+
+def _name(key: Hashable) -> Optional[str]:
+    try:
+        return entry_name(key)
+    except EntryError:
+        return None
 
 
 def _write_all(fd: int, raw: bytes) -> None:

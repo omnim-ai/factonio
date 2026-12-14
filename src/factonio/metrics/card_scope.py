@@ -5,6 +5,7 @@ Patchable seams (``list_arena_summaries``) are looked up on the `metrics` facade
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from collections.abc import Iterable, Mapping
@@ -153,7 +154,11 @@ def verdict_tally(conn: sqlite3.Connection, assignee: str, known: Optional[Mappi
     known = {k: share for k, share in (known or {}).items() if k}
     rejected, inconclusive = sum(s[1] for s in known.values()), sum(s[2] for s in known.values())
     keys = {k for k, share in known.items() if share[1] or share[2]}
-    for r in conn.execute(_VERDICT_CANDIDATES_SQL, (assignee, *_VERDICT_OUTCOMES)):
+    sql, params = _VERDICT_CANDIDATES_SQL, [assignee, *_VERDICT_OUTCOMES]
+    if known:  # their latest runs (and run metadata) are never read
+        sql += f" AND coalesce(t.{KANBAN_WORKSTREAM_COLUMN}, '') NOT IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(sorted(known)))
+    for r in conn.execute(sql, params):
         key = str(r["workstream"] or "")
         if key in known:
             continue
