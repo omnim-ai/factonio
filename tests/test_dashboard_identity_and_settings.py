@@ -666,6 +666,67 @@ class TestCountersignRoute(unittest.TestCase):
                 registry.write_text("{corrupt", encoding="utf-8")
                 self.assertEqual(post("/countersign", json=good).status_code, 503)
 
+    def test_specialist_countersign_fields_are_strict_and_owner_only(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+        from factonio import trail
+        from factonio.repos import add_repo
+        from factonio.repos import countersign as cs
+        from tests._repo_fixtures import _set_repo_field
+        from tests.test_countersign import _FakeForge
+        from tests.test_land_gate_wiring import POLICY, _finish, _review, _revision, _round
+
+        sha = "a" * 40
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_KANBAN_TASK", None)
+            (home / "dev" / "sample").mkdir(parents=True)
+            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+            _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+            cards = _round(POLICY)
+            _finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
+            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
+            good = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "expected_head_sha": sha,
+                    "specialist_reviewer_ids": ["sdk"], "policy_revision": _revision(POLICY),
+                    "why": "owner accepts the missing baseline"}
+
+            def rows() -> list[dict]:
+                return [r for r in trail.query_decisions(limit=50) if r["decision"] == "countersign_specialist"]
+
+            forge = _FakeForge()
+            with mock.patch.object(cs, "repo_forge", forge):
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                    self.assertEqual(post("/countersign", json=good).status_code, 403)
+                for bad in ({**good, "verify_card_ids": [cards["sdk"]]}, {**good, "panel_id": "vp_1"},
+                            {**good, "workstream": "t-sp"}, {**good, "change_id": "21"}, {**good, "change_id": True},
+                            {**good, "specialist_reviewer_ids": []}, {**good, "specialist_reviewer_ids": ["sdk", "sdk"]},
+                            {**good, "policy_revision": "x"}, {**good, "revoke": "d_1"},
+                            {k: v for k, v in good.items() if k != "expected_head_sha"}):
+                    with self.subTest(bad=bad):
+                        self.assertEqual(post("/countersign", json=bad).status_code, 422)
+                self.assertEqual(forge.calls, 0)
+                conflict = post("/countersign", json={**good, "specialist_reviewer_ids": ["maint"]})
+                self.assertEqual(conflict.status_code, 409, conflict.text)
+                expected = conflict.json()["detail"]["expected"]
+                self.assertEqual((expected["specialist_reviewer_ids"], expected["policy_revision"]),
+                                 (["sdk"], _revision(POLICY)))
+                self.assertEqual(rows(), [])
+                created = post("/countersign", json=good, headers={"Idempotency-Key": "sk-1"})
+                self.assertEqual(created.status_code, 201, created.text)
+                row = created.json()["countersign"]
+                self.assertEqual((row["actor"], row["evidence"]["reviewers"][0]["verdict"]), ("human", "inconclusive"))
+                replay = post("/countersign", json=good, headers={"Idempotency-Key": "sk-1"})
+                self.assertEqual((replay.status_code, replay.json()["replayed"]), (200, True))
+                self.assertEqual(_review({"pr_number": 21})["state"], "countersigned")
+                revoke = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "revoke": row["id"],
+                          "why": "baseline found"}
+                gone = post("/countersign", json=revoke)
+                self.assertEqual((gone.status_code, gone.json()["revoked"]["supersedes_id"]), (201, row["id"]))
+                self.assertEqual(post("/countersign", json=revoke).status_code, 409)
+                self.assertEqual(_review({"pr_number": 21})["state"], "blocked")
+                self.assertEqual(len(rows()), 2)
+
     def test_unavailable_trail_storage_is_503_before_any_forge_read(self):
         import shutil
 

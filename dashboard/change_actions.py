@@ -246,17 +246,56 @@ def land_change(payload: Any) -> Any:
 
 COUNTERSIGN_FIELDS = (
     "repo", "change_id", "expected_head_sha", "verify_card_ids", "panel_id", "why", "confirmed", "workstream", "revoke",
-    "idempotency_key",
+    "idempotency_key", "specialist_reviewer_ids", "policy_revision", "base_branch",
 )
+_SPECIALIST_FIELDS = ("specialist_reviewer_ids", "policy_revision", "base_branch")
+
+
+def _specialist_change_id(body: dict[str, Any]) -> Any:
+    """A specialist target: a JSON integer is a numbered Change, a string a branch (never digits only, so the two
+    never alias); the domain validates both."""
+    value = body.get("change_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    branch = validation.require_clean_str(body, "change_id", required=True)
+    if str(branch).isdigit():
+        raise validation.unprocessable("change_id: a Change number must be a JSON integer; a string names a branch.")
+    return branch
+
+
+def _revoke_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
+    """A revocation's target: as `_require_change_id`, plus a branch string on a numbered forge (a specialist
+    countersign of an unpublished branch)."""
+    if isinstance(body.get("change_id"), str) and _repos_forge.repo_forge_id(entry) != "local":
+        return _specialist_change_id(body)
+    return _require_change_id(body, entry)
+
+
+def _specialist_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[str]) -> dict[str, Any]:
+    why = validation.require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
+    if any(k in body for k in ("verify_card_ids", "panel_id", "workstream")):
+        raise validation.unprocessable("specialist_reviewer_ids excludes verify_card_ids, panel_id and workstream: a "
+                                       "specialist countersign never covers a built-in check.")
+    sha = validation.require_clean_str(body, "expected_head_sha", required=True)
+    base = validation.require_clean_str(body, "base_branch") if "base_branch" in body else None
+    return _repos.countersign_specialists(
+        str(entry["slug"]), _specialist_change_id(body), expected_head_sha=sha,
+        specialist_reviewer_ids=body.get("specialist_reviewer_ids"), policy_revision=body.get("policy_revision"),
+        base_branch=base, why=why, actor="human", idempotency_key=key,
+    )
 
 
 def _countersign_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[str]) -> dict[str, Any]:
-    """The domain call for a validated body (``revoke`` excludes the failing-set and head fields)."""
-    change_id = _require_change_id(body, entry)
+    """The domain call for a validated body (``revoke`` excludes the failing-set and head fields; the specialist
+    fields exclude the built-in ones)."""
+    if "revoke" not in body and any(k in body for k in _SPECIALIST_FIELDS):
+        return _specialist_call(body, entry, key)
+    change_id = _revoke_change_id(body, entry) if "revoke" in body else _require_change_id(body, entry)
     why = validation.require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
     if "revoke" in body:
-        if any(k in body for k in ("verify_card_ids", "panel_id", "expected_head_sha")):
-            raise validation.unprocessable("revoke excludes verify_card_ids, panel_id and expected_head_sha.")
+        if any(k in body for k in ("verify_card_ids", "panel_id", "expected_head_sha", *_SPECIALIST_FIELDS)):
+            raise validation.unprocessable("revoke excludes verify_card_ids, panel_id, expected_head_sha and the "
+                                           "specialist fields.")
         revoke = validation.require_clean_str(body, "revoke", required=True)
         return _repos.revoke_countersign(str(entry["slug"]), change_id, revoke, why=why, actor="human",
                                                      idempotency_key=key)
