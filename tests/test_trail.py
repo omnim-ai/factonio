@@ -540,14 +540,13 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
         from factonio import trail
 
         self.assertEqual(trail.RESERVED_SYSTEM_DECISIONS, frozenset({
-            "deterministic_verify", "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel",
+            "deterministic_verify", "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel", "pause_workstream",
             "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "close_change",
             "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "intervention_request", "blocker_recheck",
-            "close_workstream", "archive_workstream", "start_workstream", "pause_workstream", "resume_workstream",
-            "escaped_regression", "spawn_implement",
+            "close_workstream", "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement",
             "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
-            "skill_eval", "countersign_rejection", "journey_contract_acceptance", "role_drift"}))
+            "skill_eval", "countersign_rejection", "journey_contract_acceptance", "role_drift", "resume_workstream"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
                      "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "countersign_rejection",
                      " Countersign_Rejection\n", "COUNTERSIGN_REJECTION", " Intervention_Request ", "BLOCKER_RECHECK"):

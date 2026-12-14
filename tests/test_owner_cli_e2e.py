@@ -1,4 +1,5 @@
-"""Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`).
+"""Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`, `pause`,
+`resume`).
 
 The worker-context refusal controls always run, Kanban workers included (the worker-ancestor ones need Linux
 `/proc`). The owner-context flows (register ->
@@ -175,7 +176,7 @@ class TestWorkerContextRefusal(unittest.TestCase):
     def _assert_refused(self, h: _Hermes, run: Any, name: str) -> None:
         before = (_tree(h.data), _tree(h.repo), h.approvals())
         for argv in (("harness", "approve", h.slug), ("cache", "prune", "--deps", "--orphans", "--work",
-                                                       "--tool-caches")):
+                                                       "--tool-caches"), ("pause", "acme-ws"), ("resume", "acme-ws")):
             code, res = run(*argv)
             self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))
             self.assertIn("owner-only", res["error"], (name, argv))
@@ -283,6 +284,30 @@ class TestOwnerContextCli(unittest.TestCase):
             snapshots = [n for n in os.listdir(root / "deps") if len(n) == 64] if (root / "deps").is_dir() else []
             self.assertEqual(snapshots, [])
             self.assertEqual(sealed["status"] == "miss_sealed", any(kind == "deps" for kind, _ in removed))
+
+
+    def test_pause_holds_and_resume_releases_once_across_processes(self) -> None:
+        with _hermes() as h:
+            seed = ("from hermes_cli import kanban_db as kb\n"
+                    "from hermes_cli.kanban_db_connect import connect_closing\n"
+                    "with connect_closing() as c:\n"
+                    "    print(kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws',"
+                    " skills=['factonio:build']))\n")
+            card = subprocess.run([sys.executable, "-c", seed], env=h.env(), capture_output=True, text=True,
+                                  timeout=CLI_TIMEOUT, check=True).stdout.strip()
+            code, paused = h.run("pause", "acme-ws", "--why", "owner check")
+            self.assertEqual((code, paused["paused"], paused["held"]), (0, True, [card]), paused)
+            code, again = h.run("pause", "acme-ws")
+            self.assertEqual((code, again["already_paused"], again["decision_id"]), (0, True, paused["decision_id"]))
+            code, status = h.run("status", "--workstream", "acme-ws")
+            self.assertEqual((code, status["paused"], status["pause"]["held"]), (0, True, [card]), status)
+            code, resumed = h.run("resume", "acme-ws")
+            self.assertEqual((code, resumed["paused"], resumed["already_resumed"]), (0, False, False), resumed)
+            code, repeat = h.run("resume", "acme-ws")
+            self.assertEqual((code, repeat["already_resumed"], repeat["decision_id"]),
+                             (0, True, resumed["decision_id"]))
+            code, status = h.run("status", "--workstream", "acme-ws")
+            self.assertEqual((code, status["paused"]), (0, False), status)
 
 
 if __name__ == "__main__":

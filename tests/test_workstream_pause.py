@@ -109,6 +109,16 @@ class TestPauseCore(unittest.TestCase):
         self.assertEqual((plan["unblock"], plan["pending_decisions"]), (["t_x"], 2))
         self.assertTrue(any("approved none" in s for s in plan["next_steps"]))
 
+    def test_only_head_bound_cards_with_a_recorded_head_are_checked(self):
+        from factonio.verification.pause import resume_plan
+
+        held = [{"card_id": "t_b", "phase": "build", "target_head": SHA_A, "current_head": SHA_B},
+                {"card_id": "t_v", "phase": "verify-code", "target_head": None, "current_head": None}]
+        plan = resume_plan({"readable": True, "pending_decisions": 0, "held": held})
+        self.assertEqual((plan["released"], plan["invalidated"], plan["state_unknown"]), (["t_b", "t_v"], [], False))
+        self.assertEqual(resume_plan({"readable": False, "unreadable": "board gone", "pending_decisions": 0})["unknown"],
+                         ["board gone"])
+
     def test_resume_plan_starts_missing_verification_once(self):
         from factonio.verification.pause import resume_plan
 
@@ -143,10 +153,12 @@ class TestPauseCore(unittest.TestCase):
                 {"decision": "restack_change", "result": "continuous", "ts": "2026-01-03",
                  "evidence": {"new_head_sha": SHA_B}},
                 {"decision": "publish_change", "result": "published", "ts": "2025-12-31", "evidence": {}},
+                {"decision": "land_change", "result": "merged", "ts": "2026-01-01", "evidence": {}},
                 {"decision": "note", "result": "published", "ts": "2026-01-04", "evidence": {}}]
         self.assertEqual(forge_operations(rows, "2026-01-01"), [
             {"card_id": "t_1", "kind": "publish_change", "url": "https://x/pull/1", "head_sha": SHA_A},
-            {"card_id": None, "kind": "restack_change", "url": None, "head_sha": SHA_B}])
+            {"card_id": None, "kind": "restack_change", "url": None, "head_sha": SHA_B},
+            {"card_id": None, "kind": "land_change", "url": None, "head_sha": None}])
 
 
 class TestPauseDecisionsReserved(unittest.TestCase):
@@ -495,6 +507,13 @@ class TestPluginHooks(unittest.TestCase):
             self.assertIsNone(P.on_dispatch_tick(board=None))
         self.assertIsNone(P.on_dispatch_tick(dry_run=True))
         self.assertIsNone(P.on_task_claimed(task_id=None))
+
+    def test_the_current_board_slug_resolves_to_the_pinned_board(self):
+        from factonio.orchestrator import pause as P
+
+        with mock.patch("hermes_cli.kanban_db.get_current_board", return_value="default"):
+            self.assertEqual([P._hook_board(b) for b in ("default", None, "", 3, "other")],
+                             [None, None, None, None, "other"])
 
 
 if __name__ == "__main__":

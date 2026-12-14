@@ -18,7 +18,8 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-SUBMODULES = ("store", "live_progress", "decisions", "audit", "snapshots", "recall", "render", "countersign", "loosening_acceptance")
+SUBMODULES = ("store", "live_progress", "decisions", "audit", "snapshots", "recall", "render", "countersign", "loosening_acceptance",
+              "pause")
 
 # Every public name the monolithic `trail.py` exposed (incl. config/validators imports), plus private names callers use.
 LEGACY_PUBLIC = (
@@ -202,7 +203,7 @@ class TestPackageLayering(unittest.TestCase):
     def test_submodules_import_only_layer0_config_and_lower_trail_modules(self):
         allowed_external = {"config.config", "foundation.vocabulary", "foundation.validators"}
         order = ["trail.store", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
-                 "trail.countersign", "trail.loosening_acceptance"]
+                 "trail.countersign", "trail.loosening_acceptance", "trail.pause"]
         for name in SUBMODULES:
             deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}
