@@ -125,19 +125,22 @@ def block_reason(conn: sqlite3.Connection, task_id: str) -> str:
     return str((blocks[-1].payload or {}).get("reason") or "") if blocks else ""
 
 
+def pause_blocked(conn: sqlite3.Connection, tasks: Iterable[Mapping[str, Any]]) -> list[str]:
+    """Work Cards whose latest block is the pause's own (``workstream_paused:``): the only blocks resume undoes."""
+    return [str(t["id"]) for t in work_cards(tasks)
+            if t["status"] == "blocked" and block_reason(conn, t["id"]).startswith(PAUSE_BLOCK_PREFIX)]
+
+
 def release_holds(conn: sqlite3.Connection, workstream: str, *, summary: str) -> list[str]:
-    """Complete every open hold Card (Hermes's compare-and-set: one caller wins), then unblock the Cards that stopped
-    with a ``workstream_paused:`` reason; returns the unblocked Card ids."""
+    """Unblock the Cards that stopped with a ``workstream_paused:`` reason, then complete every open hold Card
+    (Hermes's compare-and-set: one caller wins); returns the unblocked Card ids. Unblocking first keeps the open hold
+    (and, after it, each remaining pause block) as the durable marker a crash at any step leaves for the next tick."""
     from hermes_cli import kanban_db
 
-    tasks = workstream_tasks(conn, workstream)
-    for hold_id in _open_holds(tasks):
+    unblocked = [card for card in pause_blocked(conn, workstream_tasks(conn, workstream))
+                 if kanban_db.unblock_task(conn, card)]
+    for hold_id in _open_holds(workstream_tasks(conn, workstream)):
         kanban_db.complete_task(conn, hold_id, result="resumed", summary=summary)
-    unblocked = []
-    for task in work_cards(tasks):
-        if task["status"] == "blocked" and block_reason(conn, task["id"]).startswith(PAUSE_BLOCK_PREFIX):
-            if kanban_db.unblock_task(conn, task["id"]):
-                unblocked.append(str(task["id"]))
     return unblocked
 
 

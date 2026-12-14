@@ -31,12 +31,21 @@ from .pause import (
     hold_cards,
     holdable,
     latest_state,
-    open_hold_ids,
     running_cards,
     work_cards,
     workstream_tasks,
 )
-from .pause_reconcile import evidence_of, finish_resume, live_head, repo_slug, target_fact, target_head, verified_checks
+from .pause_reconcile import (
+    evidence_of,
+    finish_resume,
+    live_head,
+    outstanding_starts,
+    repo_slug,
+    resume_due,
+    target_fact,
+    target_head,
+    verified_checks,
+)
 
 WHY_MAX_CHARS = 4000
 OWNER_ONLY = ("`hermes factonio {action}` is owner-only: run it outside the factonio worker profile and outside any "
@@ -107,7 +116,7 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
     return row, status == "written"
 
 def _finish_interrupted_resume(workstream: str, board: Optional[str]) -> None:
-    """A resume a crash left unfinished (hold still open) starts its Verification before a new pause supersedes it."""
+    """A resume that still owes work (`resume_due`) finishes it before a new pause supersedes it."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     try:
@@ -115,7 +124,7 @@ def _finish_interrupted_resume(workstream: str, board: Optional[str]) -> None:
         if state["paused"] or state["decision"] is None:
             return
         with connect_closing(board=board) as conn:
-            unfinished = bool(open_hold_ids(conn, workstream))
+            unfinished = resume_due(conn, workstream, state["decision"])
     except (sqlite3.Error, OSError):
         return  # the pause itself re-reads and refuses on an unreadable Trail
     if unfinished:
@@ -141,14 +150,17 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
         if not state["paused"] and not work_cards(tasks):
             return _refused(workstream, f"unknown workstream {workstream!r}: it has no Cards")
         running = running_cards(tasks)
+        carried = [] if state["paused"] else [str(i.get("card_id")) for i in
+                                               outstanding_starts(conn, workstream, state["decision"])]
         evidence = {"workstream": workstream, "running": running, "held": [str(t["id"]) for t in holdable(tasks)],
                     "pending_decisions": _pending_decisions(workstream),
                     "forge_operations": _forge_rows(workstream, _sent_since(tasks))}
         row, written = state["decision"], False
         if not state["paused"]:
-            row, written = record_pause_once(
+            row, written = record_pause_once(  # starts still pending are carried to the next resume
                 PAUSE_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
-                why=_why(f"Paused workstream {workstream}", clean_why), evidence=evidence, result="paused")
+                why=_why(f"Paused workstream {workstream}", clean_why), evidence={**evidence, "carried_starts": carried},
+                result="paused")
         _hold_id, held = hold_cards(conn, workstream, str(row["id"]))
     return {"ok": True, "workstream": workstream, "paused": True, "already_paused": not written,
             "decision_id": row["id"], **evidence, "held": held}
@@ -170,13 +182,16 @@ def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: str) 
     target = fact.pop("target")
     return {**fact, "current_head": live_head(target, repo) if target else None}
 
-def _resume_facts(conn: sqlite3.Connection, workstream: str, paused_at: str) -> dict[str, Any]:
+def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_row: Mapping[str, Any]) -> dict[str, Any]:
+    """Facts for `resume_plan`: Builds that finished during the pause plus those whose start the previous resume
+    still owed when this pause began (``carried_starts``)."""
     tasks = workstream_tasks(conn, workstream)
     runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
     repo = repo_slug(workstream)
-    since = int(parse_iso(paused_at).timestamp())  # Kanban stamps whole seconds
+    since = int(parse_iso(str(pause_row["ts"])).timestamp())  # Kanban stamps whole seconds
+    carried = {str(c) for c in evidence_of(pause_row).get("carried_starts") or ()}
     builds = [t for t in work_cards(tasks) if classify_phase(dict(t)) == "build" and t["status"] == "done"
-              and (t.get("completed_at") or 0) >= since]
+              and ((t.get("completed_at") or 0) >= since or str(t["id"]) in carried)]
     return {"readable": True, "held": _held_facts(tasks, runs, repo),
             "finished_builds": [_build_fact(b, list(runs.get(b["id"]) or []), repo) for b in builds],
             "verified": verified_checks(tasks, runs, repo),
@@ -209,8 +224,8 @@ def _locked_resume(workstream: str, why: Optional[str], actor: str, board: Optio
         try:
             state = latest_state(workstream)
             if not state["paused"]:
-                return None, state["decision"], False, bool(open_hold_ids(conn, workstream))
-            plan = resume_plan(_resume_facts(conn, workstream, str(state["decision"]["ts"])))
+                return None, state["decision"], False, resume_due(conn, workstream, state["decision"])
+            plan = resume_plan(_resume_facts(conn, workstream, state["decision"]))
         except (sqlite3.Error, OSError, ValueError) as exc:
             plan = {"state_unknown": True, "unknown": [str(exc)]}
         if plan["state_unknown"]:
@@ -234,9 +249,9 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", b
     "state_unknown"``, still paused) when any cannot be read. Archives held Verification for a head that moved,
     records ``resume_workstream``, starts missing Verification for each Build that finished meanwhile (matched by
     repository, target, Unit and live head), then completes the hold Card and unblocks Cards stopped by the pause.
-    Approves nothing. A repeat finishes only an interrupted resume (its hold still open), revalidating every start
-    against live state, and returns ``already_resumed: true`` with the same decision id; a finished resume replays
-    nothing."""
+    Approves nothing. A repeat finishes only what the resume still owes (an open hold, a pause block, a start whose
+    gate was pending), revalidating every start against live state, and returns ``already_resumed: true`` with the
+    same decision id; a finished resume replays nothing."""
     refusal, clean_why = _preflight(workstream, why, "resume")
     if refusal is not None:
         return refusal

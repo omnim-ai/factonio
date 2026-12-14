@@ -1,11 +1,13 @@
 """Pause reconciliation: hold paused Workstreams each tick and finish every resume a crash interrupted.
 
 A resume (`orchestrator.pause_actions`) writes its Trail row while its hold Card is still open, then finishes: it
-starts the planned missing Verification and only then completes the hold. An open hold under a resumed Workstream
-therefore marks a finish still due, and the dispatch tick, a Card completion or a repeated resume repeats it. Every
-start is revalidated (still resumed, Build still done, head unchanged, not yet attempted or verified) by the pure core
-(`verification.pause.recovery_starts`) under the Workstream's resume lock and recorded on the hold Card, so it runs
-at most once and never for a stale head. The board lock is never held while Verification starts (it takes it).
+starts the planned missing Verification, unblocks pause-owned blocks and only then completes the hold. An open hold,
+a remaining pause block or an unsettled planned start under a resumed Workstream marks a finish still due
+(`resume_due`), and the dispatch tick, a Card completion or a repeated resume repeats it. Every start is revalidated
+(still resumed, Build still done, head unchanged, not yet settled or verified) by the pure core
+(`verification.pause.recovery_starts`) under the Workstream's resume lock; only a created Card or a final refusal is
+recorded on the hold Card, so it runs at most once, never for a stale head, and a pending gate is retried. The board
+lock is never held while Verification starts (it takes it).
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from ..foundation.store_kanban import load_runs_by_task, resolve_kanban_db_path
 from ..trail import workstream_repos_from_trail
 from ..trail.pause import all_latest_pause_rows
 from ..verification.panel import card_targets, classify_phase, parse_unit_slug
-from ..verification.pause import pause_state, recovery_starts
+from ..verification.pause import pause_state, recovery_starts, start_outcome
 from .common import facade
 from .pause import (
     board_lock,
@@ -29,6 +31,7 @@ from .pause import (
     latest_state,
     open_hold_ids,
     open_hold_workstreams,
+    pause_blocked,
     release_holds,
     run_hook,
     work_cards,
@@ -101,23 +104,45 @@ def _resume_lock(board: Optional[str], workstream: str) -> Any:
 
 _STARTED_MARK = "factonio-resume-started"
 
-def _attempted(conn: sqlite3.Connection, tasks: list[dict[str, Any]], row_id: Any) -> list[str]:
-    """Build Card ids this resume already started Verification for: the marks `_mark_started` left on hold Cards."""
+def _settled(conn: sqlite3.Connection, tasks: list[dict[str, Any]], row_id: Any) -> list[str]:
+    """Build Card ids whose start this resume settled (started, refused, stale, gone or verified): the marks
+    `_mark_settled` left on the Workstream's hold Cards. A start still pending carries no mark and stays due."""
     from hermes_cli import kanban_db
 
     prefix = f"{_STARTED_MARK} {row_id} "
     return [c.body[len(prefix):].split()[0] for hold in hold_ids(tasks) for c in kanban_db.list_comments(conn, hold)
             if c.body.startswith(prefix) and c.body[len(prefix):].split()]
 
-def _mark_started(workstream: str, row_id: Any, card_id: str, outcome: str, board: Optional[str]) -> None:
-    """The durable record that this resume started (or tried) one Build's Verification: a comment on the open hold
-    Card, so a finish repeated after a crash never starts it again."""
+def _mark_settled(workstream: str, row_id: Any, card_id: str, outcome: str, board: Optional[str]) -> None:
+    """The durable record that this resume settled one Build's start: a comment on the newest hold Card (open or
+    already completed), so a finish repeated after a crash never starts it again."""
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect_closing
 
     with connect_closing(board=board) as conn:
-        for hold in open_hold_ids(conn, workstream)[:1]:
+        for hold in hold_ids(workstream_tasks(conn, workstream))[-1:]:
             kanban_db.add_comment(conn, hold, PLUGIN_ID, f"{_STARTED_MARK} {row_id} {card_id} {outcome}")
+
+def _planned(row: Optional[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [i for i in evidence_of(row).get("to_start") or () if isinstance(i, Mapping)] if row is not None else []
+
+def outstanding_starts(conn: sqlite3.Connection, workstream: str, row: Optional[Mapping[str, Any]]
+                       ) -> list[Mapping[str, Any]]:
+    """The resume row's planned starts not yet settled. shortcut: tracked on hold Cards only, so a Workstream whose
+    every hold Card was archived has none; upgrade to a Trail record if owners archive holds."""
+    items = _planned(row)
+    if not items or row is None:
+        return []
+    tasks = workstream_tasks(conn, workstream)
+    if not hold_ids(tasks):
+        return []
+    settled = set(_settled(conn, tasks, row.get("id")))
+    return [i for i in items if i.get("card_id") not in settled]
+
+def resume_due(conn: sqlite3.Connection, workstream: str, row: Optional[Mapping[str, Any]]) -> bool:
+    """A resumed Workstream still owes work: an open hold Card, a pause-owned block or an outstanding start."""
+    return bool(open_hold_ids(conn, workstream) or pause_blocked(conn, workstream_tasks(conn, workstream))
+                or outstanding_starts(conn, workstream, row))
 
 def _recovery_facts(workstream: str, row: Mapping[str, Any], items: list[Mapping[str, Any]], board: Optional[str]
                     ) -> dict[str, Any]:
@@ -127,7 +152,7 @@ def _recovery_facts(workstream: str, row: Mapping[str, Any], items: list[Mapping
     with connect_closing(board=board) as conn:
         tasks = workstream_tasks(conn, workstream)
         runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
-        attempted = _attempted(conn, tasks, row.get("id"))
+        attempted = _settled(conn, tasks, row.get("id"))
     repo = repo_slug(workstream)
     builds = {str(t["id"]): t for t in work_cards(tasks) if t["status"] == "done"}
     heads = {}
@@ -140,42 +165,64 @@ def _recovery_facts(workstream: str, row: Mapping[str, Any], items: list[Mapping
             "done_builds": list(builds),
             "live_heads": heads, "verified": verified_checks(tasks, runs, repo)}
 
+def _paused_or_unknown(workstream: str) -> bool:
+    try:
+        return bool(latest_state(workstream)["paused"])
+    except Exception:  # an unreadable Trail is no proof of a final refusal
+        return True
+
+def _spawn(workstream: str, item: Mapping[str, Any], board: Optional[str]) -> tuple[str, Mapping[str, Any]]:
+    """``(start_outcome, result)`` of one start; every gate stays in `spawn_verification_pair`."""
+    target: dict[str, Any] = ({"pr_number": item["pr_number"]} if item.get("pr_number") is not None else
+                              {"branch": item["branch"], "head_sha": item["head_sha"],
+                               "base_branch": item.get("base_branch")})
+    try:
+        res = facade().spawn_verification_pair(str(item.get("repo") or ""), workstream, impl_card_id=item["card_id"],
+                                               unit=item.get("unit"), board=board, **target)
+    except ValueError as exc:  # a validation refusal is final, unless a pause (or unreadable Trail) raced in
+        return ("retry" if _paused_or_unknown(workstream) else "refused"), {"error": str(exc)}
+    except Exception as exc:  # any other failure (I/O, forge) created nothing: the next tick retries
+        return "retry", {"error": str(exc)}
+    return start_outcome(res), res
+
+def _start_note(card_id: Any, outcome: str, res: Mapping[str, Any]) -> str:
+    why = res.get("error") or res.get("blocked_by") or "no Verification Card was created"
+    if outcome == "refused":
+        return f"Verification for build {card_id} was refused: {why}; nothing retries it."
+    return f"Verification for build {card_id} is waiting: {why}; the next dispatch tick retries."
+
 def _start_verification(workstream: str, row: Mapping[str, Any], board: Optional[str]
                         ) -> tuple[list[dict[str, Any]], list[str]]:
     """Start the resume row's planned Verification that is still due, revalidated against the live board, Trail and
-    branch heads under the Workstream's resume lock (a concurrent finisher waits, then finds the Cards)."""
-    items = [i for i in evidence_of(row).get("to_start") or () if isinstance(i, Mapping)]
+    branch heads under the Workstream's resume lock (a concurrent finisher waits, then finds the Cards). Only a
+    created Card, a final refusal or a settled verdict is marked; a pending gate stays due for the next tick."""
+    items = _planned(row)
     started: list[dict[str, Any]] = []
     with _resume_lock(board, workstream):
         try:
-            start, notes = recovery_starts(items, _recovery_facts(workstream, row, items, board))
+            start, settled, notes = recovery_starts(items, _recovery_facts(workstream, row, items, board))
         except (sqlite3.Error, OSError, ValueError) as exc:
             raise RuntimeError(f"the resume of {workstream} cannot be revalidated: {exc}") from None
+        for done in settled:
+            _mark_settled(workstream, row.get("id"), done["card_id"], done["outcome"], board)
         for item in start:
-            target: dict[str, Any] = ({"pr_number": item["pr_number"]} if item.get("pr_number") is not None else
-                                      {"branch": item["branch"], "head_sha": item["head_sha"],
-                                       "base_branch": item.get("base_branch")})
-            try:
-                res = facade().spawn_verification_pair(str(item.get("repo") or ""), workstream, impl_card_id=item["card_id"],
-                                              unit=item.get("unit"), board=board, **target)
-            except Exception as exc:
-                notes.append(f"Verification for build {item['card_id']} did not start: {exc}")
+            outcome, res = _spawn(workstream, item, board)
+            if outcome != "retry":
+                _mark_settled(workstream, row.get("id"), str(item["card_id"]), outcome, board)
+            if outcome != "started":
+                notes.append(_start_note(item["card_id"], outcome, res))
                 continue
-            _mark_started(workstream, row.get("id"), str(item["card_id"]), "started" if res.get("ok") else "blocked",
-                          board)
-            if res.get("ok"):
-                started.extend({"card_id": c, "phase": p} for c, p in (
-                    (res.get("verify_code_task_id"), "verify-code"), (res.get("verify_behavior_task_id"), "verify-behavior"))
-                    if c)
-            else:
-                notes.append(f"Verification for build {item['card_id']} is blocked: {res.get('error') or res.get('blocked_by')}")
+            started.extend({"card_id": c, "phase": p} for c, p in (
+                (res.get("verify_code_task_id"), "verify-code"), (res.get("verify_behavior_task_id"), "verify-behavior"))
+                if c)
     return started, notes
 
 def finish_resume(workstream: str, row: Optional[Mapping[str, Any]], board: Optional[str]
                   ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Finish a recorded resume: start its missing Verification, then complete the hold Card and unblock. Starting
-    comes first, so a crash at any step leaves the hold open and the next tick (or resume) repeats the finish;
-    once the hold is complete nothing replays. Called without the board lock (Verification takes it)."""
+    """Finish a recorded resume: start its outstanding Verification, then unblock pause-owned blocks and complete the
+    hold Card. Each step leaves its own durable marker until done (an unsettled start, a pause block, the open
+    hold), so the next tick (or resume) repeats exactly what a crash or a pending gate left; a newer pause keeps its
+    hold. Called without the board lock (Verification takes it)."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     try:
@@ -183,16 +230,17 @@ def finish_resume(workstream: str, row: Optional[Mapping[str, Any]], board: Opti
     except RuntimeError as exc:  # the hold stays open: the next tick (or resume) repeats the finish
         return [], [f"{exc}; the next dispatch tick retries."]
     with board_lock(board), connect_closing(board=board) as conn:
-        release_holds(conn, workstream, summary=f"Workstream {workstream} resumed"
-                      + (f" (decision {row.get('id')})" if row is not None else ""))
+        if not latest_state(workstream)["paused"]:
+            release_holds(conn, workstream, summary=f"Workstream {workstream} resumed"
+                          + (f" (decision {row.get('id')})" if row is not None else ""))
     return started, notes
 
-def evidence_of(row: Mapping[str, Any]) -> Mapping[str, Any]:
-    raw = row.get("evidence")
+def evidence_of(row: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
+    raw = row.get("evidence") if row is not None else None
     return raw if isinstance(raw, Mapping) else {}
 
 def reconcile_holds(*, board: Optional[str] = None) -> dict[str, list[str]]:
-    """Hold every queued Card of each paused Workstream, then finish each resume whose hold Card is still open.
+    """Hold every queued Card of each paused Workstream, then finish each resume that still owes work (`resume_due`).
     ``{held, released}`` Workstreams; idempotent, and a no-op (no lock, no board read) when no Workstream was ever
     paused."""
     from hermes_cli.kanban_db_connect import connect_closing
@@ -206,7 +254,8 @@ def reconcile_holds(*, board: Optional[str] = None) -> dict[str, list[str]]:
         for ws, row in sorted(paused.items()):
             hold_cards(conn, ws, str(row["id"]))
             out["held"].append(ws)
-        resumed = sorted(open_hold_workstreams(conn) - set(paused))
+        resumed = sorted({ws for ws, row in latest.items() if ws not in paused and resume_due(conn, ws, row)}
+                         | (open_hold_workstreams(conn) - set(paused)))
     for ws in resumed:
         finish_resume(ws, latest.get(ws), board)
         out["released"].append(ws)

@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -157,18 +158,31 @@ class TestPauseCore(unittest.TestCase):
 
         item = {"card_id": "t_a", "repo": "r", "branch": "f", "unit": "u", "head_sha": SHA_A}
         live = {"still_resumed": True, "done_builds": ["t_a"], "live_heads": {"t_a": SHA_A.upper()}, "verified": []}
-        self.assertEqual(recovery_starts([item], live), ([item], []))
+        self.assertEqual(recovery_starts([item], live), ([item], [], []))
         verified = [{"repo": "r", "branch": "f", "unit": "u", "head_sha": SHA_A}]
-        self.assertEqual(recovery_starts([item], {**live, "verified": verified}), ([], []))
-        for name, change, note in (("head moved", {"live_heads": {"t_a": SHA_B}}, "stale"),
-                                   ("head unknown", {"live_heads": {}}, "stale"),
-                                   ("build gone", {"done_builds": []}, "no longer done"),
-                                   ("paused again", {"still_resumed": False}, "paused again")):
+        self.assertEqual(recovery_starts([item], {**live, "verified": verified}),
+                         ([], [{"card_id": "t_a", "outcome": "verified"}], []))
+        self.assertEqual(recovery_starts([item], {**live, "attempted": ["t_a"]}), ([], [], []))
+        for name, change, note, settled in (
+                ("head moved", {"live_heads": {"t_a": SHA_B}}, "stale", [{"card_id": "t_a", "outcome": "stale"}]),
+                ("head unknown", {"live_heads": {}}, "retries", []),  # outstanding: the next tick retries
+                ("build gone", {"done_builds": []}, "no longer done", [{"card_id": "t_a", "outcome": "gone"}]),
+                ("paused again", {"still_resumed": False}, "paused again", [])):
             with self.subTest(name):
-                start, notes = recovery_starts([item], {**live, **change})
-                self.assertEqual(start, [])
+                start, done, notes = recovery_starts([item], {**live, **change})
+                self.assertEqual((start, done), ([], settled))
                 self.assertIn(note, notes[0])
-        self.assertEqual(recovery_starts([], {"still_resumed": False}), ([], []))
+        self.assertEqual(recovery_starts([], {"still_resumed": False}), ([], [], []))
+
+    def test_only_created_cards_or_a_failed_gate_settle_a_start(self):
+        from factonio.verification.pause import start_outcome
+
+        for res, outcome in (({"ok": True}, "started"), ({"ok": 1}, "retry"),
+                             ({"ok": False, "mechanical_verify_status": "fail"}, "refused"),
+                             ({"ok": False, "mechanical_verify_status": "pending"}, "retry"),
+                             ({"ok": False, "blocked_by": "mechanical_verification", "error": "CI pending"}, "retry")):
+            with self.subTest(res=res):
+                self.assertEqual(start_outcome(res), outcome)
 
     def test_any_unknown_fact_refuses(self):
         from factonio.verification.pause import resume_plan
@@ -442,6 +456,69 @@ class TestResumeIsIdempotent(unittest.TestCase):
             R.on_dispatch_tick()
             self.assertEqual(_status(queued), "todo")
 
+    @staticmethod
+    def _pause_blocked_cards() -> tuple[list[str], str]:
+        from hermes_cli import kanban_db as kb
+
+        with _board() as conn:
+            cards = [_create(conn, f"[build] stopped {i}") for i in range(2)]
+            other = _create(conn, "[build] owner question")
+            for card in cards:
+                kb.block_task(conn, card, kind="needs_input", reason=f"workstream_paused: feat@{SHA_A}")
+            kb.block_task(conn, other, kind="needs_input", reason="needs the owner's choice")
+        return cards, other
+
+    def test_a_crash_between_unblocks_is_finished_by_ticks_alone(self):
+        from hermes_cli import kanban_db as kb
+
+        from factonio.orchestrator import pause as P, pause_actions as A, pause_reconcile as R
+
+        real = kb.unblock_task
+        with isolated_hermes_home():
+            cards, other = self._pause_blocked_cards()
+            A.pause_workstream(WS)
+            calls: list[str] = []
+
+            def crash_on_second(conn: Any, task_id: str) -> bool:
+                calls.append(task_id)
+                if len(calls) == 2:
+                    raise RuntimeError("crash between unblocks")
+                return real(conn, task_id)
+
+            with mock.patch.object(kb, "unblock_task", side_effect=crash_on_second), \
+                    self.assertRaisesRegex(RuntimeError, "between unblocks"):
+                A.resume_workstream(WS)
+            with _board() as conn:
+                self.assertTrue(P.open_hold_ids(conn, WS))  # the hold outlives an unfinished unblock
+            self.assertEqual(sorted(_status(c) for c in cards), ["blocked", "todo"])
+            R.on_dispatch_tick()
+            self.assertEqual([_status(c) for c in [*cards, other]], ["ready", "ready", "blocked"])
+            with _board() as conn:
+                self.assertEqual(P.open_hold_ids(conn, WS), [])
+
+    def test_pause_blocks_left_after_hold_completion_are_finished_by_ticks_alone(self):
+        from hermes_cli import kanban_db as kb
+
+        from factonio.orchestrator import pause as P, pause_actions as A, pause_reconcile as R
+
+        with isolated_hermes_home():
+            cards, other = self._pause_blocked_cards()
+            A.pause_workstream(WS)
+            with mock.patch.object(kb, "unblock_task", side_effect=RuntimeError("crash before unblock")), \
+                    self.assertRaises(RuntimeError):
+                A.resume_workstream(WS)
+            with _board() as conn:  # the hold completes, then the process dies before any unblock
+                for hold in P.open_hold_ids(conn, WS):
+                    kb.complete_task(conn, hold, result="resumed", summary="crash")
+                self.assertEqual(P.open_hold_ids(conn, WS), [])
+            self.assertEqual({_status(c) for c in cards}, {"blocked"})
+            R.on_dispatch_tick()
+            self.assertEqual([_status(c) for c in [*cards, other]], ["ready", "ready", "blocked"])
+            again = A.resume_workstream(WS)
+            R.on_dispatch_tick()
+            self.assertEqual((again["already_resumed"], len(_rows("resume_workstream")), _status(other)),
+                             (True, 1, "blocked"))
+
 
 class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
     def test_moved_head_is_archived_current_head_released_and_missing_verification_started(self):
@@ -666,6 +743,62 @@ class TestResumeRecoversExactlyOnce(unittest.TestCase):
             A.resume_workstream(WS)
             self._ticks()
             self.assertEqual(len(ctx["calls"]), 1)
+
+    @staticmethod
+    def _gate(result: dict[str, Any]) -> Any:
+        return mock.patch("factonio.orchestrator.spawn_verification_pair", return_value=result)
+
+    PENDING = {"ok": False, "blocked_by": "mechanical_verification", "mechanical_verify_status": "pending",
+               "error": "CI still pending"}
+
+    def test_a_pending_gate_stays_due_and_starts_once_when_eligible(self):
+        from factonio.orchestrator import pause as P, pause_actions as A
+
+        with self._paused_with_finished_build() as ctx:
+            with self._gate(self.PENDING) as pending:
+                first = A.resume_workstream(WS)
+                self._ticks()
+                repeat = A.resume_workstream(WS)
+            self.assertEqual((first["started"], repeat["already_resumed"], ctx["calls"]), ([], True, []))
+            self.assertEqual(pending.call_count, 5)  # retried by every tick and repeat, never marked attempted
+            self.assertTrue(any("next dispatch tick retries" in n for n in first["next_steps"]), first["next_steps"])
+            self.assertEqual(_status(ctx["queued"]), "ready")  # a pending gate never keeps Cards held
+            with _board() as conn:
+                self.assertEqual(P.open_hold_ids(conn, WS), [])
+            self._ticks()  # the gate is eligible now: ticks alone start it, for the planned head and Unit
+            self.assertEqual([(c["head_sha"], c["unit"]) for c in ctx["calls"]], [(ctx["head"], "unit-a")])
+            again = A.resume_workstream(WS)
+            self._ticks()
+            self.assertEqual((again["started"], len(ctx["calls"])), ([], 1))
+
+    def test_a_failed_gate_is_final_and_never_retried(self):
+        from factonio.orchestrator import pause_actions as A
+
+        with self._paused_with_finished_build() as ctx:
+            with self._gate({"ok": False, "mechanical_verify_status": "fail", "error": "checks failed"}) as failed:
+                res = A.resume_workstream(WS)
+                self._ticks()
+                A.resume_workstream(WS)
+            self.assertEqual(failed.call_count, 1)
+            self.assertTrue(any("was refused: checks failed" in n for n in res["next_steps"]), res["next_steps"])
+            self._ticks()
+            self.assertEqual(ctx["calls"], [])
+
+    def test_a_pending_start_survives_a_new_pause_and_starts_once_after_it(self):
+        from factonio.orchestrator import pause_actions as A
+
+        with self._paused_with_finished_build() as ctx:
+            with self._gate(self.PENDING):
+                A.resume_workstream(WS)
+                time.sleep(1.1)  # Kanban stamps whole seconds: the Build finished before this second pause
+                self.assertTrue(A.pause_workstream(WS)["ok"])
+            self._ticks()  # paused: nothing starts
+            self.assertEqual(ctx["calls"], [])
+            res = A.resume_workstream(WS)
+            self._ticks()
+            A.resume_workstream(WS)
+            self.assertEqual([c["phase"] for c in res["started"]], ["verify-code"])
+            self.assertEqual([c["head_sha"] for c in ctx["calls"]], [ctx["head"]])
 
 
 class TestResumeGrantsNoApproval(unittest.TestCase):
