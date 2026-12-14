@@ -206,26 +206,12 @@ def save(head: Header, entries: Iterable[Entry], keep: int) -> None:
         fd = _open_dir(path, create=True)
     except OSError:
         return
-    fresh = set()
     try:
+        fresh = set()
         for name, entry in pending:
-            try:
-                raw = encode_entry(head, entry)
-            except EntryError:
-                continue
-            tmp = f".{name}.{secrets.token_hex(6)}.tmp"
-            try:
-                out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
-                              dir_fd=fd)
-                try:
-                    _write_all(out, raw)
-                finally:
-                    os.close(out)
-                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            if _write(fd, head, name, entry):
                 written[name] = (head, entry.version, entry.grain)
                 fresh.add(name)
-            except OSError:
-                _unlink(fd, tmp)
         if fresh:
             kept = set(_names(fd, keep, frozenset(fresh)))
             for name in [n for n in written if n not in kept]:
@@ -234,6 +220,26 @@ def save(head: Header, entries: Iterable[Entry], keep: int) -> None:
         pass
     finally:
         os.close(fd)
+
+
+def _write(fd: int, head: Header, name: str, entry: Entry) -> bool:
+    """Write ``entry`` as ``name`` below ``fd`` atomically; ``False`` (nothing left behind) when it cannot."""
+    try:
+        raw = encode_entry(head, entry)
+    except EntryError:
+        return False
+    tmp = f".{name}.{secrets.token_hex(6)}.tmp"
+    try:
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+        try:
+            _write_all(out, raw)
+        finally:
+            os.close(out)
+        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        return True
+    except OSError:
+        _unlink(fd, tmp)
+        return False
 
 
 def _name(key: Hashable) -> Optional[str]:
