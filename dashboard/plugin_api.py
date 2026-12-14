@@ -828,9 +828,6 @@ def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) 
     return _projection_inbox.scope_inbox(read, session_id is not None, _projection_repos.load_repos(), roots)
 
 
-_INBOX_ITEM_ID_RE = re.compile(r"[a-z_]+-[0-9a-f]{16}")
-
-
 @router.get("/v2/inbox/{item_id}")
 def v2_inbox_item(item_id: str, request: Request):
     """One served inbox item plus its full worker message (with ``truncated`` / ``withheld_lines``), the bound
@@ -843,7 +840,7 @@ def v2_inbox_item(item_id: str, request: Request):
     unreadable."""
     query = _v2_query(request, ("decisions_before", "prior_before"))
     before, after = query.get("decisions_before"), query.get("prior_before")
-    if not _INBOX_ITEM_ID_RE.fullmatch(item_id):
+    if not _projection_inbox.is_item_id(item_id):
         raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
     registry = _v2_store(_projection_repos.read_registry)
     roots = _projection_workstreams.host_roots(registry)

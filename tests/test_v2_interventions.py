@@ -638,6 +638,30 @@ def _detail(**params: Any) -> tuple[int, dict[str, Any]]:
     return res.status_code, res.json()
 
 
+_HEX16 = "0123456789abcdef"
+BAD_ITEM_IDS = ("", "-" + _HEX16, "reply_blocked-" + _HEX16.upper(), "reply-blocked-" + _HEX16, "Reply_blocked-" + _HEX16,
+                "reply_blocked-" + _HEX16[:15], "reply_blocked-" + _HEX16 + "0", "reply_blocked" + _HEX16,
+                "reply_blocked-" + _HEX16[:15] + "g", "reply_blocked--" + _HEX16, "reply_blocked-" + _HEX16 + "\n",
+                "é-" + _HEX16, "reply_blocked-" + "\uff10" * 16, "x" * 48 + "-" + _HEX16, "_" * 1_000_000)
+
+
+class TestItemIdShape(unittest.TestCase):
+    def test_every_minted_id_is_accepted_and_each_malformed_shape_rejected(self):
+        for kind in inbox.KINDS:
+            self.assertTrue(inbox.is_item_id(inbox.item_id(kind, ("ws", "t_1"))), kind)
+        self.assertTrue(inbox.is_item_id("_-" + _HEX16))
+        self.assertTrue(inbox.is_item_id("x" * 47 + "-" + _HEX16))  # exactly `ITEM_ID_MAX`
+        for bad in BAD_ITEM_IDS:
+            with self.subTest(bad=bad[:40]):
+                self.assertFalse(inbox.is_item_id(bad))
+
+    def test_a_million_character_id_is_rejected_in_constant_time(self):
+        import time
+        start = time.perf_counter()
+        self.assertFalse(inbox.is_item_id("_" * 1_000_000 + "-" + _HEX16))
+        self.assertLess(time.perf_counter() - start, 0.05)
+
+
 class TestInterventionDetail(unittest.TestCase):
     def test_answered_then_parked_card_serves_its_full_message_and_earlier_decision(self):
         from factonio import trail
@@ -724,6 +748,13 @@ class TestInterventionDetail(unittest.TestCase):
                 with self.subTest(item_id=item_id, params=params):
                     status, body = _detail(item_id=item_id, **params)
                     self.assertEqual((status, body.get("detail", {}).get("code")), code)
+            from urllib.parse import quote
+
+            # "" routes to `GET /v2/inbox` itself; the client caps a URL at 64 KiB
+            for bad in (*BAD_ITEM_IDS[1:-1], "_" * 60_000):
+                with self.subTest(bad=bad[:40]):
+                    status, body = _detail(item_id=quote(bad, safe=""))
+                    self.assertEqual((status, body["detail"]["code"]), (422, "invalid_request"))
             self.assertTrue(kanban_db.unblock_task(conn, "t_long"))
             self.assertEqual(_detail(item_id=items["t_long"]["id"])[0], 404)  # a closed item
             status = fx._client()[1].get(f"{fx.API}/status").json()
