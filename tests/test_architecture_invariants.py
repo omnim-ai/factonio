@@ -758,6 +758,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness.arch_starter": frozenset(),
     "harness.structure_starter": frozenset(),
     "metrics.otlp": frozenset(),
+    "metrics.build_progress": frozenset(),
     "verification.land_gate": frozenset(),
 }
 
@@ -940,6 +941,10 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
                 self.assertEqual(sorted(d for d in deps if d.startswith(V2_FORBIDDEN_IMPORTS)), [])
                 self.assertNotIn("subprocess", _all_imports(_source(mod)))
                 self.assertEqual(_v2_denied_refs([ast.parse(_source(mod))]), set())
+
+    def test_only_the_status_read_imports_the_build_progress_git_gatherer(self):
+        importers = sorted(m for m, s in SCANS.items() if "metrics.build_progress_evidence" in s.top | s.lazy)
+        self.assertEqual(importers, ["orchestrator.panel"])
 
     def test_v2_get_routes_reach_no_write_or_kick_helper(self):
         violations = _v2_route_violations(_source("dashboard.plugin_api"))
@@ -1231,7 +1236,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "stateful_core_audit", "harness_gap_report", "feature_flags",
               "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening"),
     **_domain("issue-intake", "issue_intake"),
-    **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
+    **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding"),
@@ -1242,7 +1247,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "local_landing_release", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "repos_facade", "stacked_prs", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc"),
-    **_domain("setup", "profile_and_models"),
+    **_domain("setup", "profile_and_models", "specialist_reviewers"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code"),
     **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),
 }
