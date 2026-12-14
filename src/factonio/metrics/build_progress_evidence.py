@@ -68,9 +68,13 @@ def _base(task: Mapping[str, Any], repos: dict[str, dict[str, Any]]) -> tuple[st
 
 def _diff_id(ws: Path, base_sha: str, commit: str) -> str:
     """Content id of the branch's own diff (merge-base to ``commit``): stable under rebase and squash, and
-    whitespace-sensitive (``--verbatim``; ``--stable`` strips whitespace, so ``"a b"`` -> ``"ab"`` would not count)."""
+    whitespace-sensitive (``--verbatim``; ``--stable`` strips whitespace, so ``"a b"`` -> ``"ab"`` would not count).
+    Zero context (patch-id already drops line numbers) keeps unrelated upstream edits and shifts out of the id; plumbing
+    ``diff-tree`` with explicit options keeps user diff settings out of it."""
     merge_base = _git_text(ws, ["merge-base", base_sha, commit])
-    diff = _git(ws, ["diff", "--no-ext-diff", "--no-textconv", "--full-index", merge_base, commit])
+    diff = _git(ws, ["diff-tree", "-r", "-p", "--unified=0", "--full-index", "--no-renames", "--no-ext-diff",
+                     "--no-textconv", "--no-color", "--diff-algorithm=myers", "--indent-heuristic",
+                     "--src-prefix=a/", "--dst-prefix=b/", "--no-relative", merge_base, commit])
     if not diff:
         return "empty"
     out = _git(ws, ["patch-id", "--verbatim"], input_bytes=diff).decode("ascii", "replace").split()

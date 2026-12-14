@@ -286,12 +286,12 @@ class TestBuildProgressExamples(_Case):
         self.assert_state(out, "changes_this_run", ["branch_changed_since_start", "worktree_created_by_run"])
         self.assertEqual((out["evidence"]["commits_beyond_base"], out["evidence"]["uncommitted_paths"]), (1, 0))
 
-    def _seeded(self, inherited: str = "y = 2\n") -> str:
+    def _seeded(self, inherited: str = "y = 2\n", files: Optional[dict[str, str]] = None) -> str:
         b = self.board
         _git(b.repo, "branch", "seed", b.base_ref)
         side = self.home / "dev" / "seed"
         _git(b.repo, "worktree", "add", "-q", str(side), "seed")
-        _commit(side, {"inherited.py": inherited}, "inherited")
+        _commit(side, files or {"inherited.py": inherited}, "inherited")
         _git(b.repo, "worktree", "remove", "--force", str(side))
         return b.card(branch="seed")
 
@@ -311,6 +311,30 @@ class TestBuildProgressExamples(_Case):
 
         _commit(b.ws(tid), {"new.py": "z = 3\n"}, "new work")
         self.assert_state(b.progress(tid), "changes_this_run", ["branch_changed_since_start", "worktree_created_by_run"])
+
+    def test_06_nearby_upstream_edits_and_diff_settings_keep_inherited_identity(self):
+        b = self.board
+        lines = "".join(f"{w}\n" for w in ("one", "two", "three", "four", "five", "six", "seven"))
+        _commit(b.repo, {"seven.txt": lines}, "seven lines")
+        _git(b.repo, "update-ref", b.base_ref, "HEAD")
+        tid = self._seeded(files={"seven.txt": lines.replace("four", "BRANCH")})
+        ws = b.ws(tid)
+        start = b.progress(tid)
+        self.assert_state(start, "inherited_changes_only", ["branch_unchanged_since_start", "worktree_created_by_run"])
+        side = self.home / "dev" / "side"
+        _git(b.repo, "worktree", "add", "-q", "--detach", str(side), b.base_ref)
+        for upstream in (lines.replace("one", "UPSTREAM"), "zero\n-1\n" + lines.replace("one", "UPSTREAM")):
+            _commit(side, {"seven.txt": upstream}, "upstream nearby edit")
+            _git(b.repo, "update-ref", b.base_ref, _git(side, "rev-parse", "HEAD"))
+            _git(ws, "rebase", "-q", b.base_ref)  # clean: only the diff context and line numbers move
+            out = b.progress(tid)
+            self.assertEqual((out["state"], out["key"]), (start["state"], start["key"]), out)
+        for key, value in (("diff.context", "9"), ("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"),
+                           ("diff.algorithm", "patience"), ("diff.renames", "copies"), ("diff.relative", "true"),
+                           ("color.ui", "always"), ("diff.indentHeuristic", "false"), ("diff.orderFile", "/dev/null"),
+                           ("diff.suppressBlankEmpty", "true"), ("diff.interHunkContext", "20")):
+            _git(ws, "config", key, value)
+        self.assertEqual(b.progress(tid)["key"], start["key"])
 
     def test_06_whitespace_only_amend_of_an_inherited_commit_is_a_change(self):
         b = self.board
