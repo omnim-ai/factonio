@@ -38,7 +38,7 @@ def _latest(card: Optional[Card], timers: Timers, roots: Sequence[str]) -> Optio
         return None
     view = card_view(card, timers, roots)
     return {"card_id": view["id"], "title": view["title"], "status": view["status"], "vendor": view["vendor"],
-            "model_short": view["model_short"], "active_seconds": view["active_seconds"] or 0,
+            "model_short": view["model_short"], "active_seconds": view["active_seconds"],
             "anchor_epoch_ms": view["anchor_epoch_ms"]}
 
 

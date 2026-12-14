@@ -609,7 +609,7 @@ class FramingActiveV2(_Wire):
     label: str
     vendor: Optional[str]
     model_short: Optional[str]
-    active_seconds: int = Field(ge=0)
+    active_seconds: Optional[int] = Field(ge=0)  # null: no recorded current attempt (no clock, never a zero)
     anchor_epoch_ms: Optional[int]
 
 
@@ -621,7 +621,7 @@ class FramingLatestV2(_Wire):
     status: str
     vendor: Optional[str]
     model_short: Optional[str]
-    active_seconds: int = Field(ge=0)
+    active_seconds: Optional[int] = Field(ge=0)  # null: no recorded current attempt (no clock, never a zero)
     anchor_epoch_ms: Optional[int]
 
 
@@ -647,13 +647,15 @@ def _check_focus(scope: str, marks: list[Optional[bool]]) -> None:
         raise ValueError("in_session is set on every row with focus_session (scope=global only), else null")
 
 
-def _check_unit_line(status_line: str, active_seconds: int, live_anchors_ms: list[int]) -> None:
+def _check_unit_line(status_line: str, active_seconds: Optional[int], live_anchors_ms: list[int]) -> None:
     _non_blank(status_line, "status_line")
     if len(status_line) > STATUS_LINE_MAX:
         raise ValueError(f"status_line must be at most {STATUS_LINE_MAX} characters")
     _non_negative(active_seconds, "active_seconds")
     if live_anchors_ms != sorted(live_anchors_ms):
         raise ValueError("live_anchors_ms must ascend")
+    if active_seconds is None and live_anchors_ms:
+        raise ValueError("an unavailable clock (active_seconds null) serves no live_anchors_ms")
 
 
 class _UnitFieldsV2(_Wire):
@@ -674,7 +676,7 @@ class UnitSummaryV2(_UnitFieldsV2):
     ``tone`` / ``change`` / ``featured_stage`` are the unit detail's own."""
 
     status_line: str  # the served phase sentence (non-blank, <= 80 chars)
-    active_seconds: int  # the unit detail's timers: live seconds = active_seconds + sum((now - a) / 1000)
+    active_seconds: Optional[int]  # the detail's timers: live = active_seconds + sum((now - a) / 1000); null: no clock
     live_anchors_ms: list[int]
     need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
 
@@ -852,12 +854,13 @@ class UnitDetailV2(_UnitFieldsV2):
     """One delivery unit of `GET /v2/workstreams/{workstream}` (unclipped: every round and card). Timers are
     integer seconds; ``live_anchors_ms`` holds the open-run start of every running card (parallel lanes each count),
     so live active seconds = ``active_seconds + sum((now - a) / 1000)``; ``anchor_epoch_ms`` is the earliest.
-    Timers and Build / AI Verification spans cover only the current attempts of the newest round's cards."""
+    Timers and Build / AI Verification spans cover only the current attempts of the newest round's cards;
+    ``active_seconds`` is null (with no live anchors) while any of them lacks its recorded current attempt."""
 
     fast_path: bool  # the governing receipt earned the Mechanical Checks-only fast path (display only)
     retry: Optional[RetryV2]; stage_flow: list[StageV2]; checks: list[CheckV2]; merge_gate: Optional[MergeGateV2]
     rounds: list[RoundV2]; panel: Optional[PanelV2]; countersign: Optional[CountersignV2]; actions: list[ActionV2]
-    active_seconds: int; wall_seconds: int = Field(ge=0); anchor_epoch_ms: Optional[int]; live_anchors_ms: list[int]
+    active_seconds: Optional[int]; wall_seconds: int = Field(ge=0); anchor_epoch_ms: Optional[int]; live_anchors_ms: list[int]
     status_line: str  # the served phase sentence (non-blank, <= 80 chars), the unit summary's own
     need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
 

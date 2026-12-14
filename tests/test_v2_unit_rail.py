@@ -108,7 +108,7 @@ class TestCurrentAttempt(unittest.TestCase):
         self.assertEqual(_stage(unit, "build"), ("pending", None, None))
         b2 = _card_of(unit, "t_b2")
         self.assertEqual((b2["active_seconds"], b2["anchor_epoch_ms"]), (None, None))
-        self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"]), (0, []))
+        self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"]), (0, []))  # known: nothing ran yet
 
     def test_a_restarted_card_carries_no_earlier_attempt_into_its_clocks(self):
         card = _card("t_b1", "build", "running", T0, pr=_pr(), completed_at=None)
@@ -131,10 +131,43 @@ class TestCurrentAttempt(unittest.TestCase):
         cards, _ = _retry_unit()
         unit = _unit(cards, {})
         self.assertEqual(_stage(unit, "build"), ("pass", None, None))
-        self.assertEqual((_card_of(unit, "t_b2")["active_seconds"], unit["active_seconds"]), (None, 0))
+        self.assertEqual((_card_of(unit, "t_b2")["active_seconds"], unit["active_seconds"]), (None, None))
         running = _card("t_b1", "build", "running", T0, pr=_pr(), completed_at=None)
         bare = _unit([running], {})
         self.assertEqual((_stage(bare, "build"), bare["live_anchors_ms"]), (("running", None, None), []))
+
+    def test_a_running_unit_without_timing_serves_no_clock_never_a_measured_zero(self):
+        running = _card("t_b1", "build", "running", T0, pr=_pr(), completed_at=None)
+        restarted = {"t_b1": [(T0 + 10, T0 + 5000)]}  # an earlier attempt only: the current one is unrecorded
+        for runs in ({}, restarted):
+            with self.subTest(runs=runs):
+                detail = _detail([running], runs)
+                unit, summary = detail["units"][0], ws.summary_of(detail, [])["units"][0]
+                self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"], unit["anchor_epoch_ms"]),
+                                 (None, [], None))
+                self.assertEqual((summary["active_seconds"], summary["live_anchors_ms"]), (None, []))
+        # One lane without evidence beside a ticking lane: no partial clock (it would undercount as measured).
+        b, vc = T0, T0 + 600
+        cards = [_card("t_b1", "build", "done", b, pr=_pr(), completed_at=b + 300),
+                 _card("t_vc", "verify-code", "running", vc, pr=_pr(), parents=["t_b1"], completed_at=None),
+                 _card("t_vb", "verify-behavior", "running", vc, pr=_pr(), parents=["t_b1"], completed_at=None)]
+        partial = _unit(cards, {"t_b1": [(b + 5, b + 300)], "t_vc": [(vc + 9, None)]})
+        self.assertEqual((partial["active_seconds"], partial["live_anchors_ms"]), (None, []))
+        self.assertEqual(_card_of(partial, "t_vc")["anchor_epoch_ms"], _ms(vc + 9))  # the lane keeps its own clock
+        # A measured zero stays a zero: an ended attempt of no length.
+        zero = _unit([{**running, "status": "done", "completed_at": T0 + 1}], {"t_b1": [(T0 + 1, T0 + 1)]})
+        self.assertEqual((zero["active_seconds"], zero["live_anchors_ms"]), (0, []))
+
+    def test_a_running_framing_card_without_timing_serves_no_clock(self):
+        define = _card("t_df", "define", "running", T0, completed_at=None)
+        for runs in ({}, {"t_df": [(T0, T0 + 40)]}):
+            with self.subTest(runs=runs):
+                detail = _detail([define], runs)
+                latest = detail["framing_steps"][0]["latest"]
+                self.assertEqual((latest["active_seconds"], latest["anchor_epoch_ms"]), (None, None))
+                active = ws.summary_of(detail, [])["framing_active"]
+                self.assertEqual((active["active_seconds"], active["anchor_epoch_ms"]), (None, None))
+                _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(detail, []))
 
     def test_ai_verification_lanes_time_their_own_current_runs_from_the_earliest_start(self):
         b, vc, vb = T0, T0 + 600, T0 + 610

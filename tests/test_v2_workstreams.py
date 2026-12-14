@@ -920,7 +920,7 @@ class TestUnitEnrichments(unittest.TestCase):
         self.assertEqual((idle["framing_active"], idle["framing_need"], idle["in_session"]), (None, None, None))
         fresh = ws.summary_of(ws.project_workstream(_facts([_card("t_df", "define", "running", T0, model="a/m")])), [])
         self.assertEqual(fresh["framing_active"], {"phase": "define", "label": "Define", "vendor": None,
-                                                   "model_short": "m", "active_seconds": 0, "anchor_epoch_ms": None})
+                                                   "model_short": "m", "active_seconds": None, "anchor_epoch_ms": None})
 
     def test_summary_needs_must_be_the_first_needs_you_items(self):
         cards = _verified_pr_unit()
@@ -984,7 +984,7 @@ class TestFramingSteps(unittest.TestCase):
                                             "vendor": "anthropic", "model_short": "claude-opus-5-5",
                                             "active_seconds": 0, "anchor_epoch_ms": 1_790_000_007_000})
         self.assertEqual(design["latest"], {"card_id": "t_ds", "title": "t_ds", "status": "ready",
-                                            "vendor": "openai", "model_short": "gpt-6.1", "active_seconds": 0,
+                                            "vendor": "openai", "model_short": "gpt-6.1", "active_seconds": None,
                                             "anchor_epoch_ms": None})
         self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]),
                          (1_790_000_007_000, None, None))  # its open run, never its creation

@@ -592,6 +592,11 @@ describe('unit Signal Spine', () => {
     expect(get(live, byAttr('data-glyph', 'spinner')).props['aria-label']).toBe('Running')
     expect(normText(section(tree, 'alpha'))).not.toContain('No delivery units yet.')
     expect(normText(get(section(tree, 'beta'), byAttr('data-unit', 'pr:7')))).toBe('Live one 1m 10s Build · opus ↗')
+    // Served unavailable execution time (null seconds, no anchor): both running rows show no clock, never a `0s`.
+    const unknown = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [{ ...framing, framing_active: { ...ACTIVE, active_seconds: null, anchor_epoch_ms: null } },
+      ws('beta', 'in_progress', [unit('pr:7', 'running', 'Live one', { status_line: 'Build · opus', active_seconds: null, live_anchors_ms: [] })])] } }) }).render()
+    expect([normText(get(section(unknown, 'alpha'), byAttr('aria-label', 'Framing in progress'))), normText(get(section(unknown, 'beta'), byAttr('data-unit', 'pr:7')))])
+      .toEqual(['Define acme · opus', 'Live one Build · opus ↗'])
     // REST log: every enabled read runs, and none is a workstream detail (live timers and framing included).
     for (const q of env.queries.filter(r => r.enabled)) {
       try { await q.fn?.({} as never) } catch { /* a stub answer is enough */ }

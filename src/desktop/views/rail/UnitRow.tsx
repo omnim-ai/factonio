@@ -31,10 +31,12 @@ const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 /** The served status line; a backend without `status_line` falls back to the served badge word (else nothing). */
 const lineOf = (u: UnitSummaryV2): string => text(u.status_line) || text(u.badge)
 
-/** Served timers present (a backend without them shows no timer). */
-const hasTimer = (u: UnitSummaryV2) => typeof u.active_seconds === 'number' && Array.isArray(u.live_anchors_ms)
+type TimedUnit = UnitSummaryV2 & { active_seconds: number }
 
-function UnitTime({ unit }: { unit: UnitSummaryV2 }) {
+/** A served clock (null `active_seconds`: execution time unavailable; a backend without timers): else no timer. */
+const hasTimer = (u: UnitSummaryV2): u is TimedUnit => typeof u.active_seconds === 'number' && Array.isArray(u.live_anchors_ms)
+
+function UnitTime({ unit }: { unit: TimedUnit }) {
   const text = fmtDur(liveSeconds(unit, useCardClock(unit.live_anchors_ms.length > 0)))
   return <span className="fc2-urow-time" title="Active time">{text}</span>
 }

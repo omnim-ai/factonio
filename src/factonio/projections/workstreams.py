@@ -76,7 +76,6 @@ from .workstream_units import (
     Policy,
     UNIT_STAGES,
     WorkstreamFacts,
-    attempt_timer,
     card_attempts,
     card_view,
     change_view,
@@ -90,6 +89,7 @@ from .workstream_units import (
     mv_receipt,
     panel_view,
     round_verdicts as round_verdicts,
+    round_clock,
     rounds_view,
     safe_card_id,
     served_panel_id as served_panel_id,
@@ -138,17 +138,17 @@ _AI_TALLIES: tuple[tuple[str, str], ...] = (("verify-code", "Code"), ("verify-be
 
 
 def unit_timers(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> dict[str, Any]:
-    """The unit's current-iteration clock: integer ``active_seconds`` of the ended current attempts of its newest
-    round's cards and every open one's start as ``live_anchors_ms`` (ascending; parallel lanes each count;
-    ``anchor_epoch_ms`` the earliest, else ``None``), so live time = ``active_seconds + sum(now - a)``, exactly the
-    sum of those cards' timers: earlier rounds, earlier attempts and queue gaps never count. ``wall_seconds`` stays
-    the unit's aggregate wall span over every round (``0`` before any completion)."""
+    """The unit's current-iteration clock, the `round_clock` of its newest round's cards: integer ``active_seconds``
+    of the ended current attempts and every open one's start as ``live_anchors_ms`` (ascending; parallel lanes each
+    count; ``anchor_epoch_ms`` the earliest, else ``None``), so live time = ``active_seconds + sum(now - a)``, exactly
+    the sum of those cards' timers: earlier rounds, earlier attempts and queue gaps never count, and missing evidence
+    serves ``active_seconds: None`` (no clock), never a zero. ``wall_seconds`` stays the unit's aggregate wall span
+    over every round (``0`` before any completion)."""
     rounds = unit_rounds(sorted(cards, key=chrono_key))
-    timers = [attempt_timer(attempts.get(str(c.get("id")), (None, None))) for c in (rounds[-1] if rounds else ())]
-    anchors = sorted(a for _, a in timers if a is not None)
+    active, anchors = round_clock(rounds[-1] if rounds else (), attempts)
     wall, _ = completion_durations(cards, [])
-    return {"active_seconds": sum(s for s, _ in timers if s is not None), "wall_seconds": wall or 0,
-            "anchor_epoch_ms": anchors[0] if anchors else None, "live_anchors_ms": anchors}
+    return {"active_seconds": active, "wall_seconds": wall or 0, "anchor_epoch_ms": anchors[0] if anchors else None,
+            "live_anchors_ms": anchors}
 
 
 def awaits_reply(card: Card) -> bool:
@@ -450,7 +450,7 @@ def framing_active(cards: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any
         return None
     card = running[-1]
     return {"phase": card["phase"], "label": _FRAMING_LABELS[card["phase"]], "vendor": card["vendor"],
-            "model_short": card["model_short"], "active_seconds": card["active_seconds"] or 0,
+            "model_short": card["model_short"], "active_seconds": card["active_seconds"],
             "anchor_epoch_ms": card["anchor_epoch_ms"]}
 
 

@@ -124,6 +124,16 @@ def attempts_span(cards: Sequence[Card], attempts: Mapping[str, Attempt], runnin
     return min((s for s, _ in spans if s is not None), default=None), ended
 
 
+def round_clock(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tuple[Optional[int], list[int]]:
+    """``(active_seconds, live_anchors_ms)`` summed over ``cards``' current attempts; a queued card has not run yet
+    and adds a known nothing. Unavailable ``(None, [])`` once any other card lacks its recorded current attempt, so
+    missing evidence never reads as a measured zero or lets a partial sum undercount."""
+    timers = [attempt_timer(attempts.get(str(c.get("id")), (None, None))) for c in cards if c.get("status") not in _QUEUED]
+    if any(active is None for active, _ in timers):
+        return None, []
+    return sum(active or 0 for active, _ in timers), sorted(a for _, a in timers if a is not None)
+
+
 # --- unit detail ----------------------------------------------------------------------------------------------
 
 
