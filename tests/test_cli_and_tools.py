@@ -1631,6 +1631,48 @@ class TestRailHeaderLayoutInChromium(unittest.TestCase):
                           ("normal", "clip", None, json.dumps([["dot", "true", True]]))})
         self.assertTrue(any(r["head"]["bottom"] - r["head"]["top"] > 28 for r in others if r["ws"] == "attn-long"))
 
+class TestKeyboardFocusInChromium(unittest.TestCase):
+    """Native CDP key events drive `desktop/plugin.js` through the capture shim and the host's real React reconciler:
+    the rail's keyboard-only verification flow keeps one visible focus, and both renderers settle the focus controls
+    (kept, removed, re-keyed, re-parented, blurred, effect-moved, disabled) the same expected way."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("capture_readme_media_focus", PLUGIN_ROOT / "tools" / "capture_readme_media_focus.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        try:
+            chrome = mod.media.find_chrome()
+        except FileNotFoundError as exc:
+            raise unittest.SkipTest(str(exc)) from exc
+        cls.mod = mod
+        cls.reports = {react: mod.probe(react, chrome) for react in ("shim", "real")}
+
+    def test_every_journey_step_keeps_a_visible_focus_in_both_renderers(self):
+        for react, report in self.reports.items():
+            self.assertEqual(set(report["journeys"]), {f"{s}@{p}" for s in self.mod.JOURNEY_SCENES for p in self.mod.PANES})
+            for journey, steps in report["journeys"].items():
+                self.assertEqual(len(steps), 8)
+                for step in steps:
+                    with self.subTest(react=react, journey=journey, step=step["step"]):
+                        self.assertTrue(step["ok"], step)
+
+    def test_real_react_keeps_the_very_same_disclosure_node_focused(self):
+        for journey, steps in self.reports["real"]["journeys"].items():
+            for step in (steps[i] for i in (1, 3, 4, 5, 6)):  # every Enter / Space and the refresh, never Tab / Escape
+                with self.subTest(journey=journey, step=step["step"]):
+                    self.assertTrue(step["focus"]["same_node"], step)
+
+    def test_both_renderers_settle_every_focus_control_as_expected(self):
+        expected = {**{c: e for c, (_, e) in self.mod.CONTROL_CASES.items()}, **self.mod.RERENDER_CASES}
+        for react, report in self.reports.items():
+            with self.subTest(react=react):
+                self.assertEqual({c: r["observed"] for c, r in report["controls"].items()}, expected)
+
+
 def _git_status(repo: Path) -> list[str]:
     proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(repo),
                           capture_output=True, text=True, check=True)
