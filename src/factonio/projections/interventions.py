@@ -209,6 +209,28 @@ def current_request_id(rows: Sequence[Mapping[str, Any]], card_id: str, run_id: 
     return None
 
 
+_CORRECTABLE_BLOCKS = {"blocked": "blocked", "block_loop_detected": "triage"}  # block event kind -> Card status
+
+
+def request_window(card: Mapping[str, Any], block: Optional[Mapping[str, Any]], latest_run: Any, run_id: int
+                   ) -> Optional[str]:
+    """Whether run ``run_id`` of ``card`` (its ``tasks`` row) may record a request now: ``"running"`` while it is the
+    Card's live current run; ``"blocked"`` (correction only: the run must already hold a request) while the Card is
+    still parked by that run's own ``needs_input`` block, i.e. ``block`` (the Card's newest ``blocked`` /
+    ``block_loop_detected`` event) carries ``run_id`` and kind ``needs_input``, ``run_id`` is the Card's newest run
+    (``latest_run``) and no run is live. Anything else (another, stale, resumed or closed run, an unrelated block):
+    ``None``."""
+    status = card.get("status")
+    if status == "running":
+        return "running" if card.get("current_run_id") == run_id else None
+    payload = block.get("payload") if block is not None else None
+    if (block is None or not isinstance(payload, Mapping) or card.get("current_run_id") is not None
+            or _CORRECTABLE_BLOCKS.get(str(block.get("kind"))) != status):
+        return None
+    same_run = _int(block.get("run_id")) and block["run_id"] == run_id and _int(latest_run) and latest_run == run_id
+    return "blocked" if same_run and payload.get("kind") == "needs_input" else None
+
+
 def factonio_card(skills: Sequence[str]) -> bool:
     """Whether a Card is a Factonio worker Card: it carries a bundled ``factonio:*`` skill."""
     return any(s.strip().lower().startswith("factonio:") for s in skills)

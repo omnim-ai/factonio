@@ -6,6 +6,7 @@ appends the reserved ``intervention_request`` Trail row.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -14,7 +15,8 @@ from typing import Any, Optional
 
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path, task_workstream
 from ..projections import interventions as iv
-from ..trail import log_decision, query_decisions_by_name
+from ..trail import query_decisions_by_name
+from ..trail.decisions import log_decision_superseding
 from ..verification.panel_parts.stamps import classify_phase, parse_json_list
 from .agent_tools_common import ToolSpec
 
@@ -27,6 +29,7 @@ _TRAIL_PHASES = {"define": "define", "design": "design", "build": "build", "veri
 
 # Per process (one worker run): Cards whose tool call the role-drift guard refused, and the handoff refusals so far.
 _STATE_LOCK = threading.Lock()
+_HANDOFF_LOCK = threading.Lock()
 _DRIFT_REFUSED: set[str] = set()
 _HANDOFF_REFUSALS: dict[str, int] = {}
 
@@ -46,15 +49,40 @@ def _env_run() -> Optional[int]:
     return iv.parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID"))
 
 
+_CARD_SQL = "SELECT id, title, status, skills, tenant AS workstream, current_run_id FROM tasks WHERE id = ?"
+
+
 def _card_row(card_id: str) -> Optional[dict[str, Any]]:
     """The worker's Card row (read-only), ``None`` when the store or the row is absent."""
     conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
     if conn is None:
         return None
     with closing(conn):
-        row = conn.execute("SELECT id, title, status, skills, tenant AS workstream, current_run_id FROM tasks "
-                           "WHERE id = ?", (card_id,)).fetchone()
+        row = conn.execute(_CARD_SQL, (card_id,)).fetchone()
     return dict(row) if row is not None else None
+
+
+def _card_facts(card_id: str) -> Optional[tuple[dict[str, Any], Optional[dict[str, Any]], Optional[int]]]:
+    """The Card row, its newest block event and its newest run id, from one read snapshot of ``kanban.db``."""
+    conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+    if conn is None:
+        return None
+    with closing(conn):
+        conn.execute("BEGIN")
+        row = conn.execute(_CARD_SQL, (card_id,)).fetchone()
+        if row is None:
+            return None
+        event = conn.execute("SELECT kind, run_id, payload FROM task_events WHERE task_id = ? AND kind IN "
+                             "('blocked', 'block_loop_detected') ORDER BY id DESC LIMIT 1", (card_id,)).fetchone()
+        latest = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (card_id,)).fetchone()[0]
+    block = None
+    if event is not None:
+        try:
+            payload = json.loads(event["payload"] or "null")
+        except ValueError:
+            payload = None
+        block = {"kind": event["kind"], "run_id": event["run_id"], "payload": payload}
+    return dict(row), block, latest
 
 
 def _request_rows() -> list[dict[str, Any]]:
@@ -66,33 +94,46 @@ def _request_rows() -> list[dict[str, Any]]:
 # --- the worker tool ------------------------------------------------------------------------------------------
 
 
-def _bound_card() -> tuple[str, int, dict[str, Any]]:
-    """The worker's own Card id, run id and row; ``PermissionError`` outside the Card's current worker run."""
+def _bound_card() -> tuple[str, int, dict[str, Any], str]:
+    """The worker's own Card id, run id, row and request window (`interventions.request_window`); ``PermissionError``
+    outside the Card's current worker run or its own ``needs_input`` block."""
     card_id, run_id = _env_card(), _env_run()
     if not card_id or run_id is None:
         raise PermissionError(f"{REQUEST_TOOL} runs only in a Kanban worker run (HERMES_KANBAN_TASK and "
                               "HERMES_KANBAN_RUN_ID); nothing was written.")
-    row = _card_row(card_id)
-    if row is None or row.get("status") != "running" or row.get("current_run_id") != run_id:
-        raise PermissionError(f"{REQUEST_TOOL}: Card {card_id} is not running in run {run_id}; nothing was written.")
-    return card_id, run_id, row
+    facts = _card_facts(card_id)
+    window = iv.request_window(facts[0], facts[1], facts[2], run_id) if facts is not None else None
+    if facts is None or window is None:
+        raise PermissionError(f"{REQUEST_TOOL}: Card {card_id} is not running in run {run_id} (nor blocked by that "
+                              "run's own needs_input block); nothing was written.")
+    return card_id, run_id, facts[0], window
 
 
 def tool_request_intervention(args: dict[str, Any], **_: Any) -> dict[str, Any]:
-    """Validate one owner request and append it as the Card's ``intervention_request`` for the current run (a second
-    request in the same run supersedes the first). Invalid input returns ``{ok: false, errors}`` and writes nothing."""
-    card_id, run_id, row = _bound_card()
+    """Validate one owner request and append it as the Card's ``intervention_request`` for the current run. A second
+    request of the same run supersedes the first, also after that run's own ``needs_input`` block (a correction).
+    Invalid input returns ``{ok: false, errors}`` and writes nothing."""
+    card_id, run_id, row, window = _bound_card()
     request, errors = iv.request_from_args(args, run_id)
     if request is None:
         return {"ok": False, "errors": errors, "written": False}
     workstream = task_workstream(row)
-    previous = iv.current_request_id(_request_rows(), card_id, run_id)
-    written = log_decision(iv.REQUEST_DECISION, phase=_TRAIL_PHASES.get(classify_phase(row)), actor="worker",
-                           card_id=card_id, workstream=workstream or None, why=request["headline"],
-                           result="recorded", evidence=request, supersedes_id=previous)
+    previous: list[Optional[str]] = [None]
+
+    def chain(rows: list[dict[str, Any]]) -> Optional[str]:
+        previous[0] = iv.current_request_id(rows, card_id, run_id)
+        if previous[0] is None and window == "blocked":
+            raise PermissionError(f"{REQUEST_TOOL}: run {run_id} of Card {card_id} recorded no request to correct "
+                                  "before its block; nothing was written.")
+        return previous[0]
+
+    written = log_decision_superseding(
+        iv.REQUEST_DECISION, chain=chain, phase=_TRAIL_PHASES.get(classify_phase(row)), actor="worker",
+        card_id=card_id, workstream=workstream or None, why=request["headline"], result="recorded", evidence=request)
     return {"ok": True, "request_id": written["id"], "card_id": card_id, "run_id": run_id, "kind": request["kind"],
-            "supersedes_id": previous,
-            "next": "Call kanban_block with kind \"needs_input\"; the owner sees this request, not only the reason."}
+            "supersedes_id": previous[0], "next": (
+                "Call kanban_block with kind \"needs_input\"; the owner sees this request, not only the reason."
+                if window == "running" else "The owner now sees this corrected request; the Card stays blocked.")}
 
 
 REQUEST_INTERVENTION_TOOL = ToolSpec(
@@ -101,7 +142,8 @@ REQUEST_INTERVENTION_TOOL = ToolSpec(
         "Worker only: record what the owner must decide (or the blocker only the owner can clear) before calling "
         "kanban_block with kind needs_input. Validated and bound to this Card's current run; invalid input returns "
         "{ok: false, errors} naming each field and writes nothing. Every string is one line. kind \"decision\": 2..6 "
-        "options and a recommendation; kind \"blocker\": neither. A second call in the same run replaces the first."),
+        "options and a recommendation; kind \"blocker\": neither. A second call in the same run replaces the first, also "
+        "after this run's own needs_input block."),
     parameters={
         "type": "object",
         "properties": {
@@ -140,27 +182,38 @@ def _has_request(card_id: str, run_id: int) -> tuple[bool, bool]:
     return factonio, iv.current_request_id(rows, card_id, run_id) is not None
 
 
+def _handoff_due(card_id: str, run_id: Optional[int], kind: Any) -> Optional[int]:
+    """The refusals so far when a check is due (`interventions.handoff_check_due`), else ``None``."""
+    with _STATE_LOCK:
+        drift_refused, refusals = card_id in _DRIFT_REFUSED, _HANDOFF_REFUSALS.get(card_id, 0)
+    due = iv.handoff_check_due(kind, run_id, drift_refused=drift_refused, refusals=refusals)
+    return refusals if due else None
+
+
 def handoff_directive(tool_name: str, args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for a worker's ``kanban_block``: refuse a ``needs_input`` block whose run recorded
-    no request (`interventions.decide_block_handoff`), at most `interventions.HANDOFF_MAX_REFUSALS` times per process.
-    Never refuses after a role-drift refusal, without a run id, or when the check itself fails."""
+    no request (`interventions.decide_block_handoff`), at most `interventions.HANDOFF_MAX_REFUSALS` times per process
+    even for overlapping calls. Never refuses after a role-drift refusal, without a run id, or when the check itself
+    fails; an exempt call returns before any lock or store read."""
     card_id = _env_card()
     if tool_name != HANDOFF_TOOL or not card_id:
         return None
     run_id = _env_run()
     kind = args.get("kind") if isinstance(args, dict) else None
-    with _STATE_LOCK:
-        drift_refused, refusals = card_id in _DRIFT_REFUSED, _HANDOFF_REFUSALS.get(card_id, 0)
-    if run_id is None or not iv.handoff_check_due(kind, run_id, drift_refused=drift_refused, refusals=refusals):
+    if run_id is None or _handoff_due(card_id, run_id, kind) is None:
         return None
-    try:
-        factonio, has_request = _has_request(card_id, run_id)
-    except Exception:  # the check is advisory: a failed read must never strand a worker that needs to block
-        logger.warning("kanban_block handoff check failed for %s; the block proceeds", card_id, exc_info=True)
-        return None
-    message = iv.decide_block_handoff(due=True, factonio=factonio, has_request=has_request, refusals=refusals)
-    if message is None:
-        return None
-    with _STATE_LOCK:
-        _HANDOFF_REFUSALS[card_id] = _HANDOFF_REFUSALS.get(card_id, 0) + 1
+    with _HANDOFF_LOCK:  # one due check at a time: the count read, the store reads and the increment are one step
+        refusals = _handoff_due(card_id, run_id, kind)
+        if refusals is None:
+            return None
+        try:
+            factonio, has_request = _has_request(card_id, run_id)
+        except Exception:  # the check is advisory: a failed read must never strand a worker that needs to block
+            logger.warning("kanban_block handoff check failed for %s; the block proceeds", card_id, exc_info=True)
+            return None
+        message = iv.decide_block_handoff(due=True, factonio=factonio, has_request=has_request, refusals=refusals)
+        if message is None:
+            return None
+        with _STATE_LOCK:
+            _HANDOFF_REFUSALS[card_id] = refusals + 1
     return {"action": "block", "message": message}

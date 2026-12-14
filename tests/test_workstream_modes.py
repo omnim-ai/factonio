@@ -943,8 +943,122 @@ class TestInterventionProducer(unittest.TestCase):
                 self.assertIn("nothing was written", out["error"])
         with connect_closing() as conn:
             self.assertTrue(kb.block_task(conn, card, reason="r", kind="needs_input"))
-        self.assertIn("is not running", self._request(card, run)["error"])
+        self.assertIn("recorded no request to correct", self._request(card, run)["error"])  # no generic permission
         self.assertEqual(self._rows(card), [])
+
+    def _fresh_request(self, card: str, run: Any, headline: str) -> dict:
+        """One `factonio_request_intervention` call from a fresh worker process with the plugin registered."""
+        import subprocess
+
+        code = ("import json, sys\nfrom hermes_cli.plugins import PluginManager\nfrom tools.registry import registry\n"
+                "mgr = PluginManager()\nmgr.discover_and_load(force=True)\nprint(json.dumps(json.loads(registry.dispatch("
+                "'factonio_request_intervention', json.loads(sys.argv[1]), scope=mgr.scope_key))))")
+        body = {"kind": "blocker", "headline": headline, "why": "Only the owner can grant it."}
+        env = {**os.environ, "HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run),
+               "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+        done = subprocess.run([sys.executable, "-c", code, json.dumps(body)], env=env, capture_output=True, text=True,
+                              timeout=120, check=True)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    def test_a_blocked_run_corrects_its_own_request_from_a_fresh_process_and_nothing_else_can(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.projections import memo
+        from tests.test_v2_workstreams import API, _client
+
+        def headline(cid: str) -> Any:
+            memo.clear()
+            items = _client()[1].get(f"{API}/v2/inbox").json()["items"]
+            return next(i["intervention"]["headline"] for i in items if i.get("card_id") == cid)
+
+        card, run = self._card()
+        first = self._request(card, run)
+        with connect_closing() as conn:
+            self.assertTrue(kb.block_task(conn, card, reason="r", kind="needs_input"))
+        before = _task(card)
+        self.assertEqual(headline(card), "Which cold cases must stay under 2 s?")
+        fixed = self._fresh_request(card, run, "Grant the deploy key")
+        self.assertEqual((fixed["ok"], fixed["supersedes_id"]), (True, first["request_id"]))
+        self.assertEqual(headline(card), "Grant the deploy key")
+        after = _task(card)
+        self.assertEqual((after.status, after.current_run_id, after.block_kind, after.block_recurrences),
+                         (before.status, before.current_run_id, before.block_kind, before.block_recurrences))
+        rows = self._rows(card)
+        self.assertEqual([(r["id"], r["superseded_by"]) for r in rows],
+                         [(fixed["request_id"], []), (first["request_id"], [fixed["request_id"]])])
+        other, other_run = self._card(2)  # an unrelated live Card cannot reach this one with its own run id
+        self.assertFalse(self._request(card, other_run)["ok"])
+        with connect_closing() as conn:  # resumed: a new run now owns the Card
+            self.assertTrue(kb.unblock_task(conn, card))
+            self.assertIsNotNone(kb.claim_task(conn, card))
+        self.assertIn("is not running in run", self._fresh_request(card, run, "Stale run")["error"])
+        with connect_closing() as conn:
+            self.assertTrue(kb.block_task(conn, other, reason="r", kind="capability"))  # not a needs_input block
+            self.assertTrue(kb.complete_task(conn, card, result="done", force=True))  # closed
+        self.assertFalse(self._request(other, other_run)["ok"])
+        self.assertFalse(self._request(card, run)["ok"])
+        self.assertEqual(len(self._rows(card)), 2)
+        self.assertEqual(self._rows(other), [])
+
+    def _shell(self) -> dict[str, Any]:
+        """The globals of the `agent_tools_intervention` module the loaded plugin's hook actually calls."""
+        (hook,) = self.mgr._hooks["pre_tool_call"]
+        return hook.__globals__["handoff_directive"].__globals__
+
+    def test_overlapping_requests_of_one_run_keep_one_unforked_chain(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        card, run = self._card()
+        shell, barrier = self._shell(), threading.Barrier(4)
+        validate = shell["iv"].request_from_args
+
+        def together(args: Any, run_id: int) -> Any:  # every call validated, then all race for the append
+            out = validate(args, run_id)
+            barrier.wait(timeout=15)
+            return out
+
+        with mock.patch.object(shell["iv"], "request_from_args", together), ThreadPoolExecutor(4) as pool:
+            outs = list(pool.map(lambda n: self._request(card, run, headline=f"Parallel {n}"), range(4)))
+        final = self._request(card, run, headline="Final correction")
+        rows = self._rows(card)
+        self.assertTrue(all(o["ok"] for o in outs + [final]))
+        self.assertEqual([r["id"] for r in rows if not r["is_superseded"]], [final["request_id"]])
+        self.assertEqual(sorted(o["supersedes_id"] is None for o in outs), [False, False, False, True])
+        chain = {r["id"]: r["supersedes_id"] for r in rows}
+        link, seen = final["request_id"], []
+        while link is not None:
+            seen.append(link)
+            link = chain[link]
+        self.assertEqual(sorted(seen), sorted(chain))  # one linear chain through every row, nothing rewritten
+        self.assertEqual([len(r["superseded_by"]) for r in rows], [0, 1, 1, 1, 1])
+
+    def test_overlapping_handoff_checks_refuse_at_most_twice_with_accurate_numbering(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        card, run = self._card()
+        shell, start = self._shell(), threading.Barrier(3)
+        read = shell["_has_request"]
+
+        def slow(*args: Any) -> Any:  # widen the window between the count read and the increment
+            time.sleep(0.2)
+            return read(*args)
+
+        def check(_: int) -> Any:
+            start.wait(timeout=15)
+            return shell["handoff_directive"]("kanban_block", {"reason": "r", "kind": "needs_input"})
+
+        with self._env(card, run), mock.patch.dict(shell, {"_has_request": slow}), ThreadPoolExecutor(3) as pool:
+            outs = list(pool.map(check, range(3)))
+        messages = sorted(o["message"][:52] for o in outs if o is not None)
+        self.assertEqual(messages, ["BLOCKED: kanban_block needs_input handoff (1 of 2): ",
+                                    "BLOCKED: kanban_block needs_input handoff (2 of 2): "])
+        self.assertEqual(self._block(card, run), [])
 
     def test_needs_input_block_is_refused_twice_without_a_request_then_proceeds(self):
         card, run = self._card()

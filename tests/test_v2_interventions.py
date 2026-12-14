@@ -131,6 +131,32 @@ class TestInterventionProducerCore(unittest.TestCase):
         self.assertIsNone(iv.current_request_id(others, "t_a", 3))
         self.assertEqual(iv.current_request_id([*others, row("d_new"), row("d_older")], "t_a", 3), "d_new")
 
+    def test_a_request_window_is_the_live_run_or_that_runs_own_needs_input_block(self):
+        def card(status: str = "blocked", current: Any = None) -> dict[str, Any]:
+            return {"status": status, "current_run_id": current}
+
+        def block(run: Any = 4, kind: str = "blocked", block_kind: Any = "needs_input") -> dict[str, Any]:
+            return {"kind": kind, "run_id": run, "payload": {"kind": block_kind, "reason": "r"}}
+
+        window = iv.request_window
+        self.assertEqual(window(card("running", 4), None, 4, 4), "running")
+        self.assertEqual(window(card("running", 4), block(), 4, 4), "running")
+        self.assertEqual(window(card(), block(), 4, 4), "blocked")
+        self.assertEqual(window(card("triage"), block(kind="block_loop_detected"), 4, 4), "blocked")
+        refused = {"another live run": (card("running", 5), block(), 5, 4),
+                   "stale block": (card(), block(3), 4, 4), "stale run": (card(), block(), 5, 4),
+                   "string run": (card(), block("4"), 4, 4), "no block": (card(), None, 4, 4),
+                   "unrelated block": (card(), block(block_kind="capability"), 4, 4),
+                   "untyped block": (card(), block(block_kind=None), 4, 4),
+                   "bad payload": (card(), {"kind": "blocked", "run_id": 4, "payload": None}, 4, 4),
+                   "resumed": (card("ready"), block(), 4, 4), "closed": (card("done"), block(), 4, 4),
+                   "archived": (card("archived"), block(), 4, 4),
+                   "kind mismatch": (card("triage"), block(), 4, 4),
+                   "loop vs blocked": (card(), block(kind="block_loop_detected"), 4, 4),
+                   "run still set": (card("blocked", 4), block(), 4, 4), "no latest run": (card(), block(), None, 4)}
+        for name, args in refused.items():
+            self.assertIsNone(window(*args), name)
+
     def test_run_ids_parse_strictly(self):
         for raw, want in (("12", 12), (" 3 ", 3), ("0", None), ("-1", None), ("1.0", None), ("", None), (None, None),
                           (5, None), ("\u0663", None)):
