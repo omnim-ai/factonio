@@ -284,7 +284,9 @@ def mutate(change: str) -> dict[str, Any]:
         if change == "card-event":
             kb.add_comment(conn, row["id"], "synthetic", "Synthetic changed history")
         elif change == "new-workstream":
-            card = kb.create_task(conn, title="[build] Synthetic new workstream", tenant="synthetic-added",
+            existing = {r[0] for r in conn.execute("SELECT DISTINCT tenant FROM tasks")}
+            added = next(f"synthetic-added-{i}" for i in itertools.count(1) if f"synthetic-added-{i}" not in existing)
+            card = kb.create_task(conn, title="[build] Synthetic new workstream", tenant=added,
                                   assignee="factonio", workspace_kind="scratch")
             kb.complete_task(conn, card, summary="Synthetic new completion", metadata={"phase": "build"},
                              fire_lifecycle_hook=False)
@@ -314,7 +316,7 @@ def mutate(change: str) -> dict[str, Any]:
         target.replace(source)
         affected = names
     elif change == "new-workstream":
-        affected = ["synthetic-added"]
+        affected = [added]
     return {"affected_workstreams": affected}
 
 

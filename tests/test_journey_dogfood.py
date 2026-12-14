@@ -319,9 +319,8 @@ class TestHistorySidebarProbe(unittest.TestCase):
                              (2000, "lt", {"min": 10, "warmup": 1, "max_failures": 0, "timeout_ms": 30000}))
             self.assertNotIn("ceiling", j)
 
-    def test_measure_smoke_or_ci_contract_pilot(self) -> None:
-        # The existing Ubuntu test job supplies the pilot without changing any workflow or live Harness hook.
-        scale = "contract" if os.environ.get("GITHUB_ACTIONS") == "true" else "smoke"
+    def test_measure_smoke(self) -> None:
+        scale = "smoke"
         with tempfile.TemporaryDirectory(prefix="factonio-history-measure-") as tmp:
             out = Path(tmp) / "evidence.json"
             self.run_probe("measure", "--scale", scale, "--out", str(out))
@@ -332,13 +331,69 @@ class TestHistorySidebarProbe(unittest.TestCase):
             self.assertEqual(len(j["samples"]), 10 if scale == "contract" else 1)
             self.assertTrue(all(s["outcome"] == "success" for s in j["samples"]), j)
             self.assertTrue(all(s["projected_workstreams"] == j["workload_scale"]["listed"] for s in j["samples"]), j)
-        if scale == "contract":
-            report = "HISTORY_CI_PILOT " + json.dumps(raw, sort_keys=True)
-            print(report, flush=True)
-            with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-                summary.write("## Sidebar history baseline\n\n```json\n" + report.removeprefix("HISTORY_CI_PILOT ") + "\n```\n")
-        else:
-            self.assertLess(raw["probe"]["wall_seconds"], 60)
+        self.assertLess(raw["probe"]["wall_seconds"], 60)
+
+    def test_repeated_new_workstreams_keep_physical_and_expected_counts_equal(self) -> None:
+        import sqlite3
+        with tempfile.TemporaryDirectory(prefix="factonio-history-repeat-") as tmp:
+            directory = Path(tmp)
+            self.run_probe("seed", "--scale", "smoke", "--dir", str(directory))
+            affected = []
+            for i in range(3):
+                result = self.run_probe("mutate", "--dir", str(directory), "--change", "new-workstream")
+                affected.extend(result["affected_workstreams"])
+                with sqlite3.connect(f"{(directory / 'home/kanban.db').as_uri()}?mode=ro", uri=True) as conn:
+                    physical = conn.execute("SELECT count(*), count(DISTINCT tenant) FROM tasks").fetchone()
+                expected = json.loads((directory / "expected.json").read_text())
+                self.assertEqual(physical, (expected["cards"], expected["workstreams"]))
+                self.assertEqual((expected["cards"], expected["listed"]), (13 + i, 4 + i))
+                self.assertEqual(self.run_probe("read", "--dir", str(directory))["outcome"], "success")
+            self.assertEqual(len(set(affected)), 3)
+
+    def test_failed_calibration_is_recorded_and_refused_without_a_ratio(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        sys.path.insert(0, str(self.probe.parent))
+        import sidebar_history_probe as probe
+        with tempfile.TemporaryDirectory(prefix="factonio-history-failed-calibration-") as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            out = root / "calibration.json"
+            for outcome, duration in (("failure", 0.0), ("timeout", 30000.0), ("success", 0.0)):
+                with self.subTest(outcome=outcome, duration=duration), patch.object(probe, "child", return_value={}), \
+                        patch.object(probe, "source_counts", return_value={}), \
+                        patch.object(probe, "take_samples", return_value=[{"outcome": outcome, "duration_ms": duration}]):
+                    with self.assertRaises(ValueError):
+                        probe.calibrate(SimpleNamespace(home=source, out=out, scale="smoke"))
+                    raw = json.loads(out.read_text())
+                    self.assertEqual(set(raw["read_sets"]), {"first-useful", "complete", "batch"})
+                    self.assertTrue(all(s["outcome"] == outcome for pair in raw["read_sets"].values()
+                                        for samples in pair.values() for s in samples))
+
+    def test_rebuild_uses_pristine_seed_even_after_restart_reads_write(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        sys.path.insert(0, str(self.probe.parent))
+        import sidebar_history_probe as probe
+        expected = {"listed": 3}
+        reads = []
+        def child(command: list[str], home: Path, cache: Path | None = None) -> dict[str, Any]:
+            if command[0] == "_seed":
+                home.mkdir(parents=True)
+                return expected
+            marker = home / "read-marker"
+            reads.append((home, marker.exists()))
+            marker.touch()
+            return {"outcome": "success", "duration_ms": 1.0}
+        with tempfile.TemporaryDirectory(prefix="factonio-history-pristine-") as tmp, patch.object(probe, "child", child):
+            out = Path(tmp) / "evidence.json"
+            probe.measure(SimpleNamespace(scale="smoke", only=None, home=None, out=out))
+        self.assertEqual(len(reads), 14)
+        self.assertEqual([seen for home, seen in reads if home.name == "trial"], [False] * 6)
+        restart_homes = {home for home, _ in reads if home.name != "trial"}
+        self.assertEqual(len(restart_homes), 2)
+        self.assertTrue(all(home.name != "home" for home in restart_homes))
 
     def test_home_is_copied_read_only_and_active_home_is_refused(self) -> None:
         import hashlib

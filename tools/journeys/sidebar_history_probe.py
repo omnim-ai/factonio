@@ -199,6 +199,9 @@ def case_journeys(case: str, by_id: dict[str, Any], home: Path, expected: dict[s
                   root: Path, smoke: bool, external: bool) -> list[dict[str, Any]]:
     cache = root / (case + "-cache")
     if case.startswith("restart"):
+        restart_home = root / case
+        copy_home(home, restart_home)
+        home = restart_home
         prepared = child(["_read", "--read-set", "complete", "--expected", json.dumps(expected)], home, cache)
         if prepared["outcome"] != "success":
             raise RuntimeError("earlier complete read failed")
@@ -266,6 +269,9 @@ def calibrate(args: Any) -> dict[str, Any]:
                 "read_sets": sets, "probe": host_facts(args.scale, started, True)}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+    if any(s["outcome"] != "success" or s["duration_ms"] <= 0
+           for pair in sets.values() for samples in pair.values() for s in samples):
+        raise ValueError("calibration contains failed, timed-out or nonpositive samples")
     return {"head_sha": evidence["head_sha"], "probe": evidence["probe"], "ratios": {
         k: statistics.median(s["duration_ms"] for s in v["generated"]) / statistics.median(s["duration_ms"] for s in v["frozen"])
         for k, v in sets.items()}}
