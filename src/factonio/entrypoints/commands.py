@@ -117,8 +117,10 @@ from .commands_workstreams import (
     build_close_change_parser,
     build_countersign_parser,
     build_land_change_parser,
+    build_pause_parser,
     build_publish_change_parser,
     build_restack_parser,
+    build_resume_parser,
     build_start_parser,
     build_status_parser,
     build_verify_parser,
@@ -127,7 +129,9 @@ from .commands_workstreams import (
     handle_archive,
     handle_change_gate,
     handle_close_change,
+    handle_pause,
     handle_restack,
+    handle_resume,
     handle_start,
     handle_status,
     handle_verify,
@@ -442,6 +446,22 @@ def _parser_archive(sub: Any) -> Any:
     return build_archive_parser(p)
 
 
+def _parser_pause(sub: Any) -> Any:
+    p = sub.add_parser(
+        "pause",
+        help="Owner-only: pause one Workstream at its next transition (running Cards finish, nothing new starts).",
+    )
+    return build_pause_parser(p)
+
+
+def _parser_resume(sub: Any) -> Any:
+    p = sub.add_parser(
+        "resume",
+        help="Owner-only: resume a paused Workstream from its current state (approves nothing).",
+    )
+    return build_resume_parser(p)
+
+
 def _parser_worktrees(sub: Any) -> Any:
     p = sub.add_parser(
         "worktrees",
@@ -751,6 +771,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("countersign", _parser_countersign, _handle_countersign),
     CommandSpec("close-change", _parser_close_change, handle_close_change),
     CommandSpec("archive", _parser_archive, handle_archive),
+    CommandSpec("pause", _parser_pause, handle_pause),
+    CommandSpec("resume", _parser_resume, handle_resume),
     CommandSpec("worktrees", _parser_worktrees, handle_worktrees),
     CommandSpec("cache", _parser_cache, handle_cache),
     CommandSpec("trail", _parser_trail, _handle_trail, json_help="Output the {decisions, summary, filters} JSON contract."),
@@ -770,7 +792,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|close-change|archive|restack-change|worktrees|cache"
+    "|land-change|countersign|close-change|archive|pause|resume|restack-change|worktrees|cache"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -800,7 +822,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, close-change, archive, restack-change, worktrees, cache, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, close-change, archive, pause, resume, restack-change, worktrees, cache, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

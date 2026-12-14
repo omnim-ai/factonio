@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..repos.worktrees import SIZE_NOTE, human_size
-from ..orchestrator import WORKSTREAM_MODES, spawn_verification_pair, start_workstream, workstream_status
+from ..orchestrator import (
+    WORKSTREAM_MODES,
+    pause_workstream,
+    resume_workstream,
+    spawn_verification_pair,
+    start_workstream,
+    workstream_status,
+)
 from ..repos import (
     RepoNotFoundError,
     archive_workstream,
@@ -200,6 +207,13 @@ def _print_status(res: dict[str, Any]) -> None:
         print(f"Warning: {res['settings_merge_method_error']}")
     else:
         print(f"Merge method (default_merge_method): {res.get('settings_merge_method')}")
+    if res.get("pause"):
+        pause = res["pause"]
+        print(f"Paused (decision {pause['decision_id']}): {len(pause['running'])} running, {len(pause['held'])} held, "
+              f"{pause['pending_decisions']} waiting for your decision. Resume: hermes factonio resume "
+              f"{res['workstream']}")
+    elif res.get("pause_error"):
+        print(f"Warning: {res['pause_error']}")
     for card in res["cards"][:20]:
         badge = target_badge(card)
         target = f" [{badge}]" if badge else ""
@@ -678,3 +692,66 @@ def _print_strip(res: dict[str, Any]) -> None:
     for err in res["kanban_errors"]:
         print(f"Kanban      {err}")
     print(f"\n{'Reclaimable' if res['dry_run'] else 'Reclaimed'}: {res['reclaimed_human']} ({SIZE_NOTE})")
+
+
+# --- owner pause / resume ---------------------------------------------------------------------------------------
+
+
+def build_pause_parser(p: Any) -> Any:
+    p.add_argument("workstream", help="Workstream to pause.")
+    p.add_argument("--why", default=None, help="Optional rationale recorded in the Decision Trail.")
+    return p
+
+
+def build_resume_parser(p: Any) -> Any:
+    p.add_argument("workstream", help="Paused Workstream to resume.")
+    p.add_argument("--why", default=None, help="Optional rationale recorded in the Decision Trail.")
+    return p
+
+
+def _ids(items: Any) -> str:
+    return ", ".join(str(i.get("card_id") if isinstance(i, dict) else i) for i in items or []) or "none"
+
+
+def _print_pause(res: dict[str, Any]) -> None:
+    head = "already paused" if res.get("already_paused") else "paused"
+    print(f"Workstream {res['workstream']} {head} (decision {res['decision_id']}).")
+    print(f"  still running: {_ids(res.get('running'))}")
+    print(f"  held: {_ids(res.get('held'))}")
+    print(f"  waiting for your decision: {res.get('pending_decisions')}")
+    sent = res.get("forge_operations") or []
+    print(f"  already sent to the forge: {len(sent)}")
+    for op in sent:
+        print(f"    {op.get('kind')} {op.get('url') or ''} (card {op.get('card_id') or '-'})".rstrip())
+    if sent:
+        print("  Factonio cannot recall what was already sent.")
+
+
+def _print_resume(res: dict[str, Any]) -> None:
+    head = "was already resumed; nothing else was started" if res.get("already_resumed") else "resumed"
+    print(f"Workstream {res['workstream']} {head} (decision {res.get('decision_id') or '-'}). No approval was given.")
+    print(f"  released: {_ids(res.get('released'))}")
+    print(f"  not run (out of date): {_ids(res.get('invalidated'))}")
+    print(f"  started: {_ids(res.get('started'))}")
+    print(f"  unblocked: {_ids(res.get('unblocked'))}")
+    print(f"  waiting for your decision: {res.get('pending_decisions')}")
+    for step in res.get("next_steps") or []:
+        print(f"  next: {step}")
+
+
+def _emit(res: dict[str, Any], as_json: bool, printer: Any) -> None:
+    if as_json:
+        emit_json(res)
+    elif res.get("ok"):
+        printer(res)
+    else:
+        print(f"Refused: {res.get('error')}", file=sys.stderr)
+    exit_unless(res.get("ok"))
+
+
+def handle_pause(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _emit(pause_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_pause)
+
+
+def handle_resume(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _emit(resume_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_resume)

@@ -27,6 +27,7 @@ from ..foundation.vocabulary import (
     JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
     TRAIL_SIGNALS,
+    WORKSTREAM_PAUSE_DECISIONS,
     canonical_or_legacy,
     contains_holdout_reference,
     scrub_public,
@@ -90,6 +91,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Bound to a Card's current block by run id (`projections.interventions`): only Factonio's own request tool and
     # the read-only blocker re-check write them, so no note can forge or supersede an owner-facing intervention.
     "intervention_request", "blocker_recheck",
+    # Owner-only: written by `hermes factonio pause` / `resume` (`orchestrator.pause`); the newest decides the pause.
+    *WORKSTREAM_PAUSE_DECISIONS,
 })
 
 

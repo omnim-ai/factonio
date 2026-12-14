@@ -52,6 +52,8 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("workstream_completed", "Workstream completed", "lifecycle", "key"),
     DecisionType("close_workstream", "Workstream closed", "lifecycle", "key"),
     DecisionType("archive_workstream", "Workstream archived", "lifecycle", "key"),
+    DecisionType("pause_workstream", "Workstream paused", "lifecycle", "key"),
+    DecisionType("resume_workstream", "Workstream resumed", "lifecycle", "key"),
     DecisionType("spawn_build", "Build spawned", "lifecycle", "routine", ("spawn_implement",)),
     DecisionType("spawn_verify", "Verification spawned", "lifecycle", "routine"),
     DecisionType("spawn_design", "Design spawned", "lifecycle", "routine"),
@@ -87,7 +89,7 @@ RESULTS: tuple[tuple[str, str], ...] = (
     ("inconclusive", "warn"), ("escalated", "warn"), ("needs_input", "warn"), ("pending", "warn"),
     ("pivot", "warn"), ("escape", "warn"), ("flaky", "warn"), ("not_reproduced", "warn"), ("tie", "warn"),
     ("harness_gap", "warn"), ("doc_drift", "warn"), ("revoked", "warn"), ("abandoned", "warn"),
-    ("spawned", "info"), ("recorded", "info"), ("queued", "info"), ("countersigned", "info"),
+    ("spawned", "info"), ("recorded", "info"), ("paused", "info"), ("resumed", "info"), ("queued", "info"), ("countersigned", "info"),
     ("actionable", "info"), ("no_action", "info"), ("superseded", "info"), ("archived", "info"),
     ("skipped", "muted"),
 )

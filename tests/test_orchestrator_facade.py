@@ -16,12 +16,13 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 SUBMODULES = (
     "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
-    "define_guardrails", "specialists",
+    "define_guardrails", "specialists", "pause", "pause_actions",
 )
 SEAMS = {
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "_format_impl_verification_contract",
     "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown", "load_panel_lanes",
     "summarize_panel", "expected_panel_lane_ids", "discover_harness", "auto_subscribe_task", "logger",
+    "spawn_verification_pair",
 }
 # Legacy private name -> (owning submodule, public definition).
 LEGACY_PRIVATE = {
@@ -51,6 +52,7 @@ PUBLIC = {
     "run_mechanical_verify": "mechanical_verify", "spawn_design_card": "design", "spawn_build_card": "build",
     "spawn_verification_pair": "verify", "start_workstream": "start", "verification_gap_section": "common",
     "workstream_closure_status": "guards", "workstream_status": "panel",
+    "pause_workstream": "pause_actions", "resume_workstream": "pause_actions",
 }
 # Names the former ``orchestrator.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {
@@ -124,12 +126,12 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import orchestrator
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
-        self.assertEqual(len(PUBLIC), 18)
+        self.assertEqual(len(PUBLIC), 20)
         self.assertEqual(len(reexports), 89)
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 123)
+        self.assertEqual(len(orchestrator.__all__), 125)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name
@@ -210,7 +212,8 @@ class TestSeamsGoThroughTheFacade(unittest.TestCase):
                 for name in names:
                     if name in SEAMS:
                         bound.setdefault(name, []).append(mod)
-        self.assertEqual(bound, {"logger": ["common"], "run_mechanical_verify": ["mechanical_verify"]})
+        self.assertEqual(bound, {"logger": ["common"], "run_mechanical_verify": ["mechanical_verify"],
+                                 "spawn_verification_pair": ["verify"]})
 
     def test_facade_attributes_are_seams_and_resolve_on_the_package(self):
         from factonio import orchestrator

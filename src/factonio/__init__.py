@@ -38,6 +38,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     )
     from .runtime.watchdog import run_watchdog_tick
     from .repos import worktree_hooks
+    from .orchestrator import pause as workstream_pause
     from .trail import add_written_listener
     from .adapters import register_builtin_adapters
 
@@ -260,6 +261,13 @@ def _register_worktree_hooks(ctx: Any) -> None:
     ctx.register_hook("on_kanban_worker_exited", worktree_hooks.on_worker_exited)
 
 
+def _register_pause_hooks(ctx: Any) -> None:
+    """Workstream pause enforcement: hold queued Cards each tick and completion, park a claim that slipped through."""
+    ctx.register_hook("kanban_task_claimed", workstream_pause.on_task_claimed)
+    ctx.register_hook("kanban_task_completed", workstream_pause.on_task_completed)
+    ctx.register_hook("on_kanban_dispatch_tick", workstream_pause.on_dispatch_tick)
+
+
 def _register_blueprints(ctx: Any) -> None:
     """Automation Blueprints; a host without blueprint support skips them individually."""
     for spec in _BLUEPRINT_SPECS:
@@ -299,7 +307,7 @@ def _register_unsupported_platform(ctx: Any, message: str) -> None:
 
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
-    live OTLP export hooks, card-exit worktree housekeeping hooks and blueprints."""
+    live OTLP export hooks, card-exit worktree housekeeping hooks, Workstream pause hooks and blueprints."""
     if UNSUPPORTED_PLATFORM_ERROR is not None:
         _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
         return
@@ -316,4 +324,5 @@ def register(ctx: Any) -> None:
     _register_summary_hooks(ctx)
     _register_otlp_hooks(ctx)
     _register_worktree_hooks(ctx)
+    _register_pause_hooks(ctx)
     _register_blueprints(ctx)

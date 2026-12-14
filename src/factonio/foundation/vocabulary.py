@@ -58,6 +58,10 @@ MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "det
 # `trail.db` decision name of an owner's exact acceptance of one Change's journey-contract loosening (reserved).
 JOURNEY_ACCEPTANCE_DECISION = "journey_contract_acceptance"
 JOURNEY_ACCEPTANCE_SCHEMA_VERSION = 1
+# `trail.db` decision names of an owner's Workstream pause / resume (reserved); the latest of the two is authoritative.
+PAUSE_WORKSTREAM_DECISION = "pause_workstream"
+RESUME_WORKSTREAM_DECISION = "resume_workstream"
+WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME_WORKSTREAM_DECISION)
 JOURNEY_ACCEPTANCE_ACTOR = "cli"  # only the owner CLI writes one
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 # Global `otlp_export` setting: which live pipeline-trace sinks run (`off` is the default).

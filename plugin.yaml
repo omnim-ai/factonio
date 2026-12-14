@@ -42,6 +42,7 @@ provides_tools:
 provides_hooks:
   - on_kanban_dispatch_tick
   - kanban_task_blocked
+  - kanban_task_claimed
   - kanban_task_completed
   - on_kanban_worker_exited
   - pre_tool_call

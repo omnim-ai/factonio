@@ -803,6 +803,12 @@ def load_views(session_id: Optional[str] = None, only: Optional[str] = None) -> 
     return load_scope(session_id, only).views
 
 
+def needs_you_total(workstream: str) -> int:
+    """The served ``needs_you_count`` of one workstream (``0`` when it has no live card); `StoreUnavailableError`
+    when a store cannot be read."""
+    return sum(int(detail["needs_you_count"]) for detail, _facts in load_views(only=workstream))
+
+
 class FocusRead(NamedTuple):
     """The chat-session part of a `ScopeRead` (`ScopeRead` field names, so either feeds `inbox.build_inbox`)."""
 

@@ -45,6 +45,7 @@ from .verify_cards import (
     verify_task_ids,
 )
 from .contracts import format_journey_section
+from .guards import guard_paused_workstream
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
 
@@ -435,6 +436,7 @@ def spawn_verification_pair(
     ``specialist_cards``; ``spawned_cards`` still lists only built-in Cards. No reviewer: no new key, no extra Card.
     """
     validate_workstream_slug(workstream)
+    guard_paused_workstream(workstream, "start Verification")
     clean_unit = optional_unit(unit)
     require_supplied_unit_stamp(clean_unit, workstream, run_hint)
     repo = facade().get_repo(repo_spec)

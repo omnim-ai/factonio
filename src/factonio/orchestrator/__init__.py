@@ -139,6 +139,7 @@ from .contracts import IMPL_PREFLIGHT_COMMANDS, FormalContractEntry
 from .design import spawn_design_card
 from .guards import workstream_closure_status
 from .panel import evaluate_verification_panel, workstream_status
+from .pause_actions import pause_workstream, resume_workstream
 from .mechanical_verify import run_mechanical_verify
 from .start import RECALL_SECTION_MAX_CHARS, start_workstream
 from .verify import spawn_verification_pair
@@ -155,6 +156,8 @@ __all__ = [
     "local_only_delivery_section",
     "logger",
     "mode_contract_section",
+    "pause_workstream",
+    "resume_workstream",
     "run_mechanical_verification",
     "run_mechanical_verify",
     "spawn_design_card",

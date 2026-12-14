@@ -224,13 +224,34 @@ def settings_value(key: str, resolve_default: Callable[[], str]) -> dict[str, An
         return {f"settings_{key}": None, f"settings_{key}_error": str(exc)}
 
 
+def _pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, Any]:
+    """``paused`` / ``pause`` (`orchestrator.pause.pause_snapshot` plus ``pending_decisions``) of one named
+    Workstream; ``pause_error`` instead when its pause state cannot be read (never reported as not paused)."""
+    if not workstream:
+        return {}
+    from ..projections.workstreams import needs_you_total
+    from .pause import pause_snapshot
+
+    try:
+        summary = pause_snapshot(workstream, board=board)
+    except ValueError as exc:
+        return {"paused": None, "pause": None, "pause_error": str(exc)}
+    if summary is not None:
+        try:
+            summary["pending_decisions"] = needs_you_total(workstream)
+        except Exception:  # an unreadable store is reported as an unknown count, never as zero
+            summary["pending_decisions"] = None
+    return {"paused": summary is not None, "pause": summary}
+
+
 def workstream_status(
     *,
     workstream: Optional[str] = None,
     session_id: Optional[str] = None,
     board: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Return current Kanban cards, phase counts, and live high-rigor panel consensus for a workstream."""
+    """Return current Kanban cards, phase counts, and live high-rigor panel consensus for a workstream; with a named
+    ``workstream``, its read-only ``paused`` flag and ``pause`` summary too."""
     db_path = resolve_kanban_db_path(board)
     data = thread_cards(db_path, session_id=session_id, workstream=workstream)
     findings = status_findings(db_path, runs_root=default_runs_root())
@@ -250,9 +271,11 @@ def workstream_status(
             key=lambda p: (p.get("created_at") or 0, p.get("seq") or 0),
             reverse=True,
         )
+    pause = _pause_fields(workstream, board)
     return {
         "ok": True,
         "workstream": workstream,
+        **pause,
         "settings_merge_policy": load_settings(use_root=True).get("default_merge_policy", "ask"),
         **settings_value("publish_policy", resolve_default_publish_policy),
         **settings_value("gate_verify_on_ci", resolve_default_gate_verify_on_ci),

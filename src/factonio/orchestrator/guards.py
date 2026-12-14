@@ -9,7 +9,9 @@ from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, re
 from ..metrics import merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..trail import contains_holdout_reference
+from ..trail.pause import latest_pause_rows
 from ..foundation.validators import safe_workstream_dirname
+from ..verification.pause import refusal_for
 from ..verification.panel import (
     card_targets,
     check_unit_retry_budget,
@@ -146,3 +148,16 @@ def guard_unit_retry_budget(unit: Optional[str], repo: Mapping[str, Any], tasks:
             "allow_retry_overflow=True to spawn another Build card (recorded in trail.db)."
         )
     return True
+
+
+def guard_paused_workstream(workstream: str, action: str) -> None:
+    """Refuse (``ValueError`` naming the pause decision) to ``action`` on a paused Workstream; an unreadable
+    `trail.db` refuses too, since the pause state cannot be established."""
+    try:
+        latest = latest_pause_rows([workstream])
+    except Exception as exc:
+        raise ValueError(f"Refusing to {action} on workstream {workstream!r}: the pause state cannot be read ({exc}).") \
+            from None
+    refusal = refusal_for(latest, workstream, action)
+    if refusal is not None:
+        raise ValueError(refusal)

@@ -117,7 +117,7 @@ class TestPluginRegistration(unittest.TestCase):
                 for cb in cbs)}
             self.assertEqual(registered, set(manifest.provides_hooks))
             self.assertEqual(set(manifest.provides_hooks), {"on_kanban_dispatch_tick", "kanban_task_blocked",
-                                                            "kanban_task_completed", "on_kanban_worker_exited",
+                                                            "kanban_task_claimed", "kanban_task_completed", "on_kanban_worker_exited",
                                                             "pre_tool_call", "post_approval_response"})
             # 4b. The merge/publish policy gate is live: other tools pass, an unapproved `ask` merge is vetoed.
             self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={}), [])
@@ -277,7 +277,7 @@ class TestManifestGlossaryLabels(unittest.TestCase):
     def test_tools_hooks_and_identity_unchanged(self):
         manifest = self._manifest()
         self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick", "kanban_task_blocked",
-                                                      "kanban_task_completed", "on_kanban_worker_exited",
+                                                      "kanban_task_claimed", "kanban_task_completed", "on_kanban_worker_exited",
                                                       "pre_tool_call", "post_approval_response"])
         self.assertEqual(len(manifest["provides_tools"]), 18)
         self.assertEqual(len(set(manifest["provides_tools"])), 18)
@@ -1827,7 +1827,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.entrypoints.commands import COMMAND_SPECS
 
         readme = readme_and_guides()
-        self.assertEqual(len(COMMAND_SPECS), 28)
+        self.assertEqual(len(COMMAND_SPECS), 30)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]

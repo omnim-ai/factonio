@@ -49,7 +49,7 @@ from .common import (
     unit_line,
 )
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
-from .guards import guard_closed_workstream, guard_unit_retry_budget
+from .guards import guard_closed_workstream, guard_paused_workstream, guard_unit_retry_budget
 from .verify_cards import ref_check_cwd, validate_local_branch
 
 _LEADING_BUILD_TAGS_RE = re.compile(r"^(?:\s*\[build\])+\s*", re.IGNORECASE)
@@ -260,6 +260,7 @@ def spawn_build_locked(
 
     from ..repos import ensure_worktrees_excluded
 
+    guard_paused_workstream(workstream, "spawn a Build card")
     overrides, replay = spawn_build_guards(workstream, board, repo, clean_unit, allow_overflow, allow_closed,
                                            idempotency_key)
     slug = str(repo["slug"])

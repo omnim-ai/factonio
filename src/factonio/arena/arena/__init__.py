@@ -29,9 +29,11 @@ from ...foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ...trail import record_transition
+from ...trail.pause import latest_pause_rows
 from ...foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
 from ...foundation.validators import make_workstream, stamp_token, validate_workstream_slug
 from ...foundation.vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
+from ...verification.pause import refusal_for
 from .cards import (
     MANIFEST_JUDGE_KEYS,
     candidate_body,
@@ -270,6 +272,18 @@ def _notify_evaluated(
     _notify(_EVALUATE_LISTENERS, event)
 
 
+def _guard_not_paused(workstream: str) -> None:
+    """Refuse an Arena on a paused (or pause-unreadable) Workstream before any directory or Card exists."""
+    try:
+        latest = latest_pause_rows([workstream])
+    except Exception as exc:
+        raise ValueError(f"Refusing to spawn an Arena on workstream {workstream!r}: the pause state cannot be read "
+                         f"({exc}).") from None
+    refusal = refusal_for(latest, workstream, "spawn an Arena")
+    if refusal is not None:
+        raise ValueError(refusal)
+
+
 def spawn_arena(
     repo_spec: str,
     workstream: Optional[str],
@@ -295,6 +309,8 @@ def spawn_arena(
     from hermes_cli.kanban_db_connect import connect_closing
 
     workstream = optional_workstream(workstream)
+    if workstream:
+        _guard_not_paused(workstream)
     spec = validate_spawn_arena(
         repo_spec,
         target=target,
