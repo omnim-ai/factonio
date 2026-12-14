@@ -339,7 +339,8 @@ class TestHistorySidebarProbe(unittest.TestCase):
         scale = "smoke"
         with tempfile.TemporaryDirectory(prefix="factonio-history-measure-") as tmp:
             out = Path(tmp) / "evidence.json"
-            self.run_probe("measure", "--scale", scale, "--out", str(out))
+            # Coverage tracing changes the measured wall time; other tests trace the functional child paths.
+            self.run_probe("measure", "--scale", scale, "--out", str(out), COVERAGE_PROCESS_START="")
             raw = json.loads(out.read_text())
             parse_journey_evidence(out.read_bytes())
         self.assertEqual((raw["schema_version"], raw["head_sha"], len(raw["journeys"])), (1, _head(), 12))
