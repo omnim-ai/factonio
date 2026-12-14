@@ -838,6 +838,149 @@ class TestDefineHandoffGate(unittest.TestCase):
         self.assertNotIn("define handoff", leak["message"])
 
 
+class TestInterventionProducer(unittest.TestCase):
+    """`factonio_request_intervention` and the `kanban_block` handoff check, through the real plugin manager's
+    `pre_tool_call` hook and tool registry in an isolated Hermes home."""
+
+    def setUp(self) -> None:
+        from unittest import mock
+
+        from hermes_cli.plugins import PluginManager
+
+        from factonio.orchestrator import define_guardrails
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = stack.enter_context(isolated_hermes_home())
+        for key in ("HERMES_TENANT", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
+            stack.enter_context(mock.patch.dict(os.environ, {key: ""}))
+            os.environ.pop(key)
+        stack.enter_context(mock.patch.dict(os.environ, {"HERMES_PROFILE": ""}))
+        for clear in (define_guardrails.clear_define_card_cache, define_guardrails.clear_registered_roots_cache):
+            clear()
+            self.addCleanup(clear)
+        (self.home / "plugins").mkdir(parents=True, exist_ok=True)
+        os.symlink(str(PLUGIN_ROOT), str(self.home / "plugins" / "factonio"))
+        (self.home / "config.yaml").write_text("plugins:\n  enabled:\n    - factonio\n", encoding="utf-8")
+        self.mgr = PluginManager()
+        self.mgr.discover_and_load(force=True)
+        _register(self.home)
+
+    def _card(self, n: int = 1, skills: Any = None) -> tuple[str, int]:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.orchestrator import start_workstream
+
+        card = start_workstream("acme/sample", f"Ask {n}", mode="feature", issue_number=300 + n)["task_id"]
+        with connect_closing() as conn:
+            if skills is not None:
+                conn.execute("UPDATE tasks SET skills = ? WHERE id = ?", (json.dumps(skills), card))
+                conn.commit()
+            claimed = kb.claim_task(conn, card)
+        assert claimed is not None
+        return card, int(claimed.current_run_id)
+
+    def _env(self, card: str, run: Any) -> Any:
+        from unittest import mock
+
+        return mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)})
+
+    def _request(self, card: str, run: Any, **args: Any) -> dict:
+        from tools.registry import registry
+
+        body = {"kind": "decision", "headline": "Which cold cases must stay under 2 s?", "why": "The contract gates them.",
+                "options": [{"id": "one", "label": "1x only", "consequence": "One contract."},
+                            {"id": "two", "label": "1x and 2x", "consequence": "Three contracts."}],
+                "recommendation": {"option_id": "two", "why": "Covers a loaded host."}, **args}
+        with self._env(card, run):
+            return json.loads(registry.dispatch("factonio_request_intervention", body, scope=self.mgr.scope_key))
+
+    def _block(self, card: str, run: Any, kind: Any = "needs_input") -> list[Any]:
+        with self._env(card, run):
+            return self.mgr.invoke_hook("pre_tool_call", tool_name="kanban_block", args={"reason": "r", "kind": kind})
+
+    def _rows(self, card: str) -> list[dict]:
+        from factonio import trail
+
+        return [r for r in trail.query_decisions(card_id=card) if r["decision"] == "intervention_request"]
+
+    def test_a_valid_request_is_bound_to_the_card_and_run_and_a_second_supersedes_it(self):
+        card, run = self._card()
+        first = self._request(card, run)
+        self.assertEqual((first["ok"], first["card_id"], first["run_id"], first["supersedes_id"]), (True, card, run, None))
+        (row,) = self._rows(card)
+        self.assertEqual((row["id"], row["actor"], row["phase"], row["result"], row["workstream"]),
+                         (first["request_id"], "worker", "define", "recorded", _task(card).tenant))
+        self.assertEqual((row["evidence"]["schema"], row["evidence"]["run_id"], row["evidence"]["kind"],
+                          [o["id"] for o in row["evidence"]["options"]]), (1, run, "decision", ["one", "two"]))
+        second = self._request(card, run, kind="blocker", options=[], recommendation=None)
+        self.assertEqual(second["supersedes_id"], first["request_id"])
+        self.assertEqual([r["superseded_by"] for r in self._rows(card)], [[], [second["request_id"]]])
+
+    def test_invalid_input_names_each_field_and_writes_nothing(self):
+        card, run = self._card()
+        for args, error in (({"options": []}, "options: a decision has 2..6 options"),
+                            ({"run_id": run}, "run_id: bound from the worker run; do not supply it"),
+                            ({"card_id": "t_other"}, "card_id: unknown field"),
+                            ({"why": "See holdout/s1.md"}, "why: names a restricted scenario term; rephrase it"),
+                            ({"headline": "two\nlines\x00"}, "headline: a single-line string of 1..300 characters")):
+            with self.subTest(error=error):
+                out = self._request(card, run, **args)
+                self.assertEqual((out["ok"], out["written"]), (False, False))
+                self.assertIn(error, out["errors"])
+        self.assertEqual(self._rows(card), [])
+
+    def test_the_request_binds_only_to_the_workers_own_running_card_and_current_run(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        card, run = self._card()
+        for env_card, env_run in ((card, run + 1), (card, "x"), ("", run), ("t_missing", run)):
+            with self.subTest(card=env_card, run=env_run):
+                out = self._request(env_card, env_run)
+                self.assertFalse(out["ok"])
+                self.assertIn("nothing was written", out["error"])
+        with connect_closing() as conn:
+            self.assertTrue(kb.block_task(conn, card, reason="r", kind="needs_input"))
+        self.assertIn("is not running", self._request(card, run)["error"])
+        self.assertEqual(self._rows(card), [])
+
+    def test_needs_input_block_is_refused_twice_without_a_request_then_proceeds(self):
+        card, run = self._card()
+        refusals = [self._block(card, run) for _ in range(3)]
+        self.assertEqual([[v["action"] for v in r] for r in refusals], [["block"], ["block"], []])
+        self.assertIn("(1 of 2)", refusals[0][0]["message"])
+        self.assertIn("factonio_request_intervention", refusals[1][0]["message"])
+        other, other_run = self._card(2)
+        self.assertTrue(self._request(other, other_run)["ok"])
+        self.assertEqual(self._block(other, other_run), [])
+        self.assertEqual(self._block(other, other_run + 1)[0]["action"], "block")  # a request of another run
+
+    def test_exemptions_never_refuse(self):
+        from unittest import mock
+
+        card, run = self._card()
+        for kind in ("capability", "transient", "dependency", None):
+            self.assertEqual(self._block(card, run, kind), [], kind)
+        self.assertEqual(self._block(card, ""), [])  # no run id
+        plain, plain_run = self._card(2, skills=[])
+        self.assertEqual(self._block(plain, plain_run), [])  # not a Factonio Card
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(self.home)}), \
+                self.assertLogs("factonio.agent_tools", "WARNING"):  # an unreadable kanban.db: the check fails
+            self.assertEqual(self._block(card, run), [])  # a failed check
+        self.assertEqual(self._block(card, run)[0]["action"], "block")
+        (self.home / "dev" / "sample" / "README.md").write_text("edited\n")
+        with self._env(card, run):
+            drift = self.mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={"command": "ls"})
+        self.assertTrue(drift[0]["message"].startswith("BLOCKED: role_drift:"))
+        self.assertEqual(self._block(card, run), [])  # the role-drift guard refused this process
+        from factonio import trail
+
+        (row,) = [r for r in trail.query_decisions(card_id=card) if r["decision"] == "role_drift"]
+        self.assertEqual(row["evidence"]["run_id"], run)
+
+
 class TestRoleDriftGuard(unittest.TestCase):
     """While a Define Card's workspace, or a checkout within three levels of its scratch directory or of a workspace
     with no `.git` entry, reports a modified tracked file, every tool call except `kanban_block` is refused; the first
