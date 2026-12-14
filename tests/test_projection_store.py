@@ -253,6 +253,40 @@ class TestRestart(unittest.TestCase):
             finally:
                 db.chmod(0o600)
 
+    def test_a_long_lived_process_keeps_at_most_the_retention_cap_of_entry_files(self):
+        from factonio.projections import repos as proj_repos
+        from tests.test_v2_inbox import _insert
+
+        batch = memo.MAX_ENTRIES // 2 + 4  # two disjoint batches together exceed the cap
+        with _home() as home, mock.patch.object(proj_repos.config, "in_worker_context", return_value=False):
+            for n in range(2):
+                if n:
+                    with sqlite3.connect(home / "kanban.db") as conn:
+                        conn.execute("UPDATE tasks SET status='archived'")
+                for i in range(batch):
+                    _insert(home, f"ws-{n}-{i}", [{"id": f"t_{n}_{i}", "title": "[build] Done", "status": "done",
+                                                   "skill": "factonio:build", "offset": i}])
+                self.assertEqual(len(ws.load_scope(None).views), batch)
+                files = [p.name for p in _store_dir().iterdir()]
+                self.assertLessEqual(len(files), memo.MAX_ENTRIES)
+                self.assertLessEqual(len(store._WRITTEN[str(_store_dir())]), memo.MAX_ENTRIES)
+                self.assertLessEqual(set(store._WRITTEN[str(_store_dir())]), set(files))
+            self.assertTrue({codec.entry_name(("v2_workstream", f"ws-1-{i}")) for i in range(batch)} <= set(files))
+
+    def test_an_entry_evicted_by_the_cap_is_rewritten_by_the_next_save(self):
+        entries = [codec.Entry(("k", i), 1, None, [i]) for i in range(3)]
+        with _home():
+            head = HEADER._replace(home=os.path.realpath(os.environ["HERMES_HOME"]))
+            path = store.store_dir(head.home)
+            for entry in entries:
+                store.save(head, [entry], keep=2)
+            first = path / codec.entry_name(("k", 0))
+            self.assertEqual((sorted(p.name for p in path.iterdir()), first.exists()),
+                             (sorted(codec.entry_name(e.key) for e in entries[1:]), False))
+            self.assertEqual(set(store._WRITTEN[str(path)]), {p.name for p in path.iterdir()})
+            store.save(head, [entries[0]], keep=2)
+            self.assertEqual((first.exists(), len(list(path.iterdir()))), (True, 2))
+
     def test_import_and_process_start_touch_no_store(self):
         with _home() as home:
             import importlib
@@ -337,9 +371,15 @@ class TestRejection(unittest.TestCase):
                 first = _bodies()
                 directory = _store_dir()
                 unsafe(directory)
+                real = directory.with_name(directory.name + "-real")
+                before = {p.name: p.read_bytes() for p in real.iterdir()} if directory.is_symlink() else None
                 try:
-                    _restart()
-                    self.assertEqual((_bodies(), store.STATS["used"]), (first, 0))
+                    for _ in range(2):  # never repaired: every restart reads around it with empty-store bodies
+                        _restart()
+                        self.assertEqual((_bodies(), store.STATS["used"]), (first, 0))
+                    if before is not None:  # never followed nor written through
+                        self.assertTrue(directory.is_symlink())
+                        self.assertEqual({p.name: p.read_bytes() for p in real.iterdir()}, before)
                 finally:
                     with contextlib.suppress(OSError):
                         directory.chmod(0o700)
@@ -409,13 +449,13 @@ class TestRejection(unittest.TestCase):
         with _home():
             head = HEADER._replace(home=os.path.realpath(os.environ["HERMES_HOME"]))
             with mock.patch.object(os, "write", short):
-                store.save(head, [entry])
+                store.save(head, [entry], memo.MAX_ENTRIES)
             path = store.store_dir(head.home) / codec.entry_name(("k",))
             self.assertEqual(codec.decode_entry(head, path.read_bytes()), entry)
             before = path.read_bytes()
             store._WRITTEN.clear()
             with mock.patch.object(os, "write", lambda fd, data: 0):
-                store.save(head, [entry._replace(version=2)])
+                store.save(head, [entry._replace(version=2)], memo.MAX_ENTRIES)
             self.assertEqual((path.read_bytes(), [p.name for p in path.parent.iterdir()]), (before, [path.name]))
 
     def test_arena_workstreams_are_never_persisted(self):

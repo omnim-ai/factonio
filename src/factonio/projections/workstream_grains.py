@@ -207,4 +207,4 @@ def persist(head: Optional[Header], views: Mapping[str, WorkstreamView], version
     entries = [Entry((VIEW, n), g.version, (g.reads, g.token, g.grain), views[n]) for n, g in grains.items()
                if _own_base(g) and not has_arena(n)]
     if entries or extra:
-        store.save(head, [*entries, *extra])
+        store.save(head, [*entries, *extra], memo.MAX_ENTRIES)

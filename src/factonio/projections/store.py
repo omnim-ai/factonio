@@ -128,20 +128,22 @@ def _unlink(fd: int, name: str) -> None:
         pass
 
 
-def _names(fd: int, keep: int) -> list[str]:
-    """Entry file names, newest first; beyond ``keep`` the oldest are deleted."""
+def _names(fd: int, keep: int, fresh: frozenset[str] = frozenset()) -> list[str]:
+    """Entry file names, ``fresh`` then newest first; beyond ``keep`` the rest are deleted (mtimes are coarse, so a
+    file just written may share its timestamp with older ones)."""
     found = []
+    os.lseek(fd, 0, os.SEEK_SET)  # a listing resumes where it stopped: rewind to see files created since the open
     with os.scandir(fd) as it:
         for item in it:
             if _ENTRY_RE.fullmatch(item.name):
                 try:
-                    found.append((item.stat(follow_symlinks=False).st_mtime_ns, item.name))
+                    found.append((item.name in fresh, item.stat(follow_symlinks=False).st_mtime_ns, item.name))
                 except OSError:
-                    found.append((0, item.name))
+                    found.append((item.name in fresh, 0, item.name))
     found.sort(reverse=True)
-    for _, name in found[keep:]:
+    for *_, name in found[keep:]:
         _unlink(fd, name)
-    return [name for _, name in found[:keep]]
+    return [name for *_, name in found[:keep]]
 
 
 def _decode_all(fd: int, head: Header, keep: int) -> tuple[list[Entry], list[str]]:
@@ -187,10 +189,11 @@ def load(head: Header, keep: int, seed: Callable[[list[Entry]], int]) -> None:
             os.close(fd)
 
 
-def save(head: Header, entries: Iterable[Entry]) -> None:
-    """Write each of ``entries`` atomically (temp file + rename, no fsync, last writer wins); never raises for a
-    store or encoding problem. An entry this process already wrote under the same header, version and grain since
-    it loaded the store holds the same bytes (one memo version, one value) and is not rewritten."""
+def save(head: Header, entries: Iterable[Entry], keep: int) -> None:
+    """Write each of ``entries`` atomically (temp file + rename, no fsync, last writer wins), then keep at most
+    ``keep`` entry files (these first, then the newest); never raises for a store or encoding problem. An entry this
+    process already wrote under the same header, version and grain since it loaded the store, and that is still
+    kept, holds the same bytes (one memo version, one value) and is not rewritten."""
     path = store_dir(head.home)
     if path is None:
         return
@@ -203,6 +206,7 @@ def save(head: Header, entries: Iterable[Entry]) -> None:
         fd = _open_dir(path, create=True)
     except OSError:
         return
+    fresh = set()
     try:
         for name, entry in pending:
             try:
@@ -219,8 +223,15 @@ def save(head: Header, entries: Iterable[Entry]) -> None:
                     os.close(out)
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
                 written[name] = (head, entry.version, entry.grain)
+                fresh.add(name)
             except OSError:
                 _unlink(fd, tmp)
+        if fresh:
+            kept = set(_names(fd, keep, frozenset(fresh)))
+            for name in [n for n in written if n not in kept]:
+                del written[name]
+    except OSError:
+        pass
     finally:
         os.close(fd)
 
