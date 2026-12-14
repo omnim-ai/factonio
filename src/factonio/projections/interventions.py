@@ -558,10 +558,15 @@ def _decisions(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optiona
     """One page of the block's decisions in ``[lo, hi)``, newest first by ``(ts_ms, id)`` (the id breaks ties), at
     most `DECISIONS_MAX` strictly older than ``before`` (when it names this block), with ``decisions_total`` and the
     ``decisions_next`` cursor of the next older page (``None`` on the last page). Keyset paging: a decision added
-    later sorts above any cursor already served, so following ``decisions_next`` never repeats or skips one."""
+    later sorts above any cursor already served, so following ``decisions_next`` never repeats or skips one. A
+    ``before`` naming this block must name one of its decisions that has an older one (a position a page could end
+    at), else `CursorError`."""
     later = sorted((r for r in _between(rows, "ts_ms", lo, hi) if r.get("decision") not in _DETAIL_SKIP),
                    key=lambda r: (r["ts_ms"], str(r["id"])), reverse=True)
-    older = [r for r in later if before is None or before[0] != block_id or (r["ts_ms"], str(r["id"])) < before[1:]]
+    at = before[1:] if before is not None and before[0] == block_id else None
+    if at is not None and at not in [(r["ts_ms"], str(r["id"])) for r in later[:-1]]:
+        raise CursorError("decisions_before names no decision this block served")
+    older = [r for r in later if at is None or (r["ts_ms"], str(r["id"])) < at]
     page = older[:DECISIONS_MAX]
     last = page[-1] if len(older) > DECISIONS_MAX else None
     return {"decisions": [{"id": str(r["id"]),
@@ -629,12 +634,12 @@ def _runs(runs: Sequence[Mapping[str, Any]], markers: Sequence[str]) -> list[dic
 def _prior_page(earlier: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]], after: Optional[int]
                 ) -> tuple[list[int], Optional[str]]:
     """``(the block event ids of one served prior page, prior_next)``: at most `PRIOR_MAX` ``earlier`` blocks newest
-    first by event id, strictly older than the ``after`` block (a `decode_prior_cursor` id naming one of them, else
-    `CursorError`). Keyset paging on the unique, increasing event id: a later block sorts above any served cursor, so
-    following ``prior_next`` reaches every earlier block once."""
+    first by event id, strictly older than the ``after`` block (a `decode_prior_cursor` id naming one of them that has
+    an older one, else `CursorError`). Keyset paging on the unique, increasing event id: a later block sorts above any
+    served cursor, so following ``prior_next`` reaches every earlier block once."""
     ids = sorted((e["id"] for e, _ in earlier if _int(e.get("id"))), reverse=True)
-    if after is not None and after not in ids:
-        raise CursorError("prior_before names no earlier block of this item")
+    if after is not None and after not in ids[:-1]:
+        raise CursorError("prior_before names no earlier block this item served")
     older = [i for i in ids if after is None or i < after]
     return older[:PRIOR_MAX], encode_prior_cursor(older[PRIOR_MAX - 1]) if len(older) > PRIOR_MAX else None
 

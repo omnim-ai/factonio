@@ -817,10 +817,14 @@ class TestInterventionDetail(unittest.TestCase):
             rest = older["prior"][0]
             self.assertEqual((rest["decisions_total"], rest["decisions_next"]), (21, None))
             self.assertEqual(sorted(d["id"] for d in first["decisions"] + rest["decisions"]), sorted(logged))
-            for bad in ("x", first["decisions_next"] + "A", iv.encode_decisions_cursor(1, 1, "d_x")):
+            block = iv.decode_decisions_cursor(first["decisions_next"])[0]
+            for bad in ("x", first["decisions_next"] + "A", iv.encode_decisions_cursor(1, 1, "d_x"),
+                        iv.encode_decisions_cursor(block, 999999, "d_never_existed")):
                 with self.subTest(bad=bad):
                     status, err = _detail(item_id=item_id, decisions_before=bad)
                     self.assertEqual((status, err["detail"]["code"]), (422, "invalid_request"))
+            status, err = _detail(item_id=item_id, prior_before=iv.encode_prior_cursor(block))  # one earlier block
+            self.assertEqual((status, err["detail"]["code"]), (422, "invalid_request"))
             self.assertEqual(_detail(item_id="reply_blocked-0000000000000000", decisions_before="x")[0], 422)
 
     def test_a_comment_cut_by_the_read_or_by_serving_is_truncated(self):
@@ -1057,6 +1061,75 @@ class TestPriorBlockPages(unittest.TestCase):
                 iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, prior_before=bad)
         with self.assertRaises(iv.CursorError):
             iv.detail({"kind": "approve_design"}, facts, prior_before=cursor)
+
+
+class TestCursorsTheItemNeverServed(unittest.TestCase):
+    """A cursor is valid only at a position this item's current history could end a page at: a decision cursor names
+    an existing decision, at its (ts_ms, id), of a served earlier block, with an older one after it; a prior cursor
+    names an existing earlier block with an older one. Stale semantics: a cursor stays valid while the position it
+    names still exists (later blocks and decisions only sort above it, keyset paging); once that position is gone or
+    is no longer followed by anything older, it is 422 like a forged one."""
+
+    def test_forged_and_other_block_decision_cursors_are_rejected(self):
+        rows = [_pivot(n, 201_000 + n) for n in range(21)] + [_pivot(90, 105_000)]
+        served = iv.decode_decisions_cursor(_page(rows)["prior"][0]["decisions_next"])
+        self.assertEqual(served, (7, 201_001, "d_01"))
+        for bad in ((7, 999999, "d_never_existed"), (7, 201_002, "d_01"), (7, 201_000, "d_00"),  # the oldest one
+                    (1, 201_001, "d_01"), (1, 105_000, "d_90")):  # another block's decision; its only decision
+            with self.subTest(bad=bad), self.assertRaises(iv.CursorError):
+                _page(rows, iv.encode_decisions_cursor(*bad))
+        self.assertEqual([d["id"] for d in _page(rows, iv.encode_decisions_cursor(*served))["prior"][0]["decisions"]],
+                         ["d_00"])
+
+    def test_cursors_of_another_item_are_rejected(self):
+        other = _history(25)  # blocks 10..260; _paged_facts has blocks 1, 7 and 9
+        prior_next = iv.detail({"kind": "reply_blocked", "intervention": {}}, other)["prior_next"]
+        decisions_next = _page([_pivot(n, 201_000 + n) for n in range(21)])["prior"][0]["decisions_next"]
+        with self.assertRaises(iv.CursorError):
+            iv.detail({"kind": "reply_blocked", "intervention": {}}, _paged_facts([]), prior_before=prior_next)
+        with self.assertRaises(iv.CursorError):
+            iv.detail({"kind": "reply_blocked", "intervention": {}}, other, decisions_before=decisions_next)
+
+    def test_a_prior_cursor_never_served_is_rejected(self):
+        one = _history(1)
+        self.assertIsNone(iv.detail({"kind": "reply_blocked", "intervention": {}}, one)["prior_next"])
+        for facts, block in ((one, 10), (_history(25), 10), (_history(25), 260)):  # the oldest earlier; current
+            with self.subTest(block=block), self.assertRaises(iv.CursorError):
+                iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, prior_before=iv.encode_prior_cursor(block))
+
+    def test_a_stale_cursor_is_valid_while_its_position_exists(self):
+        rows = [_pivot(n, 201_000 + n) for n in range(25)]
+        cursor = _page(rows)["prior"][0]["decisions_next"]
+        self.assertEqual(len(_page([*rows, _pivot(99, 290_000)], cursor)["prior"][0]["decisions"]), 5)
+        for gone in ([r for r in rows if r["id"] != "d_05"], rows[5:]):  # its decision, or everything older, removed
+            with self.subTest(left=len(gone)), self.assertRaises(iv.CursorError):
+                _page(gone, cursor)
+        facts = _history(25)
+        prior_next = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts)["prior_next"]
+        self.assertEqual(len(iv.detail({"kind": "reply_blocked", "intervention": {}}, _history(27),
+                                       prior_before=prior_next)["prior"]), 5)
+        facts["events"] = [e for e in facts["events"] if e["id"] != 60]  # the named block is gone from the history
+        with self.assertRaises(iv.CursorError):
+            iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, prior_before=prior_next)
+
+    def test_valid_traversal_reaches_every_block_and_decision(self):
+        facts = _history(45)
+        facts["rows"] += [_pivot(50 + n, 112_500 + n) for n in range(45)]  # 46 decisions on block 1 (third page)
+        item, prior_before, blocks, decisions = {"kind": "reply_blocked", "intervention": {}}, None, [], []
+        while True:
+            page = iv.detail(item, facts, prior_before=prior_before)
+            for n, block in enumerate(page["prior"]):
+                blocks.append(block["message"])
+                decisions += [d["id"] for d in block["decisions"]]
+                while block["decisions_next"] is not None:
+                    block = iv.detail(item, facts, decisions_before=block["decisions_next"],
+                                      prior_before=prior_before)["prior"][n]
+                    decisions += [d["id"] for d in block["decisions"]]
+            prior_before = page["prior_next"]
+            if prior_before is None:
+                break
+        self.assertEqual(blocks, [f"ask {k}" for k in range(44, -1, -1)])
+        self.assertEqual(sorted(decisions), sorted(r["id"] for r in facts["rows"]))
 
 
 class TestWithheldLines(unittest.TestCase):
