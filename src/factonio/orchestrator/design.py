@@ -22,7 +22,7 @@ from ..summaries import enqueue_best_effort
 from ..trail import record_transition
 from ..foundation.validators import validate_workstream_slug
 from .common import facade, phase_model_kwargs, strict_flag
-from .guards import guard_closed_workstream, guard_paused_workstream
+from .guards import guard_closed_workstream
 
 
 def _provider_instruction(provider: str, design_dir: Any) -> str:
@@ -69,7 +69,6 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
     """`spawn_design_card` under `kanban_spawn_lock`: an idempotent replay skips the closed-workstream refusal."""
     from hermes_cli.kanban_db_connect import connect_closing
 
-    guard_paused_workstream(workstream, "spawn a Design card", board=board)
     replay = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None
     closed_override = False if replay else guard_closed_workstream(workstream, board, allow_closed)[0]
 

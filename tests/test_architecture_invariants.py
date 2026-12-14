@@ -573,6 +573,40 @@ class TestHermesCoreHygiene(unittest.TestCase):
             self.assertEqual(_scan_hermes_core_hygiene(snippet), [], snippet)
 
 
+# One Card creation point (#476): only `store_kanban.create_workstream_task` reaches Hermes `kanban_db.create_task`
+# (attribute, import, alias or a ``getattr`` string), so its spawn-lock and pause checks cannot be bypassed, and only
+# `config.kanban_spawn_lock` marks a board's spawn lock as held.
+CARD_CREATION_OWNERS: dict[str, frozenset[str]] = {
+    "create_task": frozenset({"foundation.store_kanban"}),
+    "mark_spawn_lock_held": frozenset({"foundation.store_kanban", "config.config"}),
+}
+
+
+def _uses(source: str, name: str) -> list[int]:
+    return sorted({getattr(node, "lineno", 0) for node in ast.walk(ast.parse(source))
+                   if (isinstance(node, ast.Attribute) and node.attr == name)
+                   or (isinstance(node, ast.Name) and node.id == name)
+                   or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name)
+                   or (isinstance(node, ast.alias) and node.name.rpartition(".")[2] == name)
+                   or (isinstance(node, ast.Constant) and node.value == name)})
+
+
+class TestOneCardCreationPoint(unittest.TestCase):
+    def test_only_store_kanban_calls_hermes_create_task(self):
+        for name, owners in CARD_CREATION_OWNERS.items():
+            found = {m or "__init__": lines for m in MODULES if m not in owners and (lines := _uses(_source(m), name))}
+            self.assertEqual(found, {}, name)
+            self.assertTrue(all(_uses(_source(m), name) for m in owners), name)
+
+    def test_scanner_flags_every_spelling(self):
+        for snippet in ("from hermes_cli import kanban_db\nkanban_db.create_task(c, title='x')",
+                        "import hermes_cli.kanban_db as kb\nkb.create_task", "from hermes_cli.kanban_db import create_task",
+                        "from hermes_cli.kanban_db import create_task as make", "getattr(kb, 'create_task')(c)"):
+            self.assertTrue(_uses(snippet, "create_task"), snippet)
+        for snippet in ("create_workstream_task(conn, workstream='w')", "doc = 'calls create_task once'"):
+            self.assertEqual(_uses(snippet, "create_task"), [], snippet)
+
+
 # Strict 5-layer DAG (spec "Shape A"): a module may import only from its own layer or below.
 LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Pure Core", "Domain Operations", "Adapters")
 LAYER_RANK: dict[str, int] = {name: i for i, name in enumerate(LAYER_ORDER)}

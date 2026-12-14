@@ -25,7 +25,7 @@ from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
 from ..trail.pause import all_latest_pause_rows, latest_pause_rows
 from ..trail.store import parse_iso
 from ..verification.panel import classify_phase
-from ..verification.pause import PAUSE_BLOCK_PREFIX, TERMINAL_STATUSES, pause_state, pause_status
+from ..verification.pause import PAUSE_BLOCK_PREFIX, TERMINAL_STATUSES, gate_refusal, pause_state, pause_status
 from .common import facade
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
          f"started_at, completed_at, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
@@ -96,7 +96,7 @@ def _ensure_hold(conn: sqlite3.Connection, workstream: str, decision_id: str) ->
         return open_holds[0]
     return str(create_workstream_task(
         conn, workstream=workstream, title=f"[pause] {workstream}"[:120], created_by=PLUGIN_ID, initial_status="blocked",
-        idempotency_key=_hold_key(conn, decision_id), workspace_kind="scratch",
+        idempotency_key=_hold_key(conn, decision_id), workspace_kind="scratch", pause_hold=True,
         body=(f"Factonio holds the queued Cards of Workstream `{workstream}` while it is paused (decision "
               f"`{decision_id}`). Do not complete or archive this Card: run `hermes factonio resume {workstream}`."),
     ))
@@ -147,6 +147,22 @@ def release_holds(conn: sqlite3.Connection, workstream: str, *, summary: str) ->
     for hold_id in _open_holds(workstream_tasks(conn, workstream)):
         kanban_db.complete_task(conn, hold_id, result="resumed", summary=summary)
     return unblocked
+
+
+def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str]) -> Optional[str]:
+    """The pause gate of the single Card creation point (`store_kanban.create_workstream_task`, which runs it under
+    `kanban_spawn_lock`): refuses while the governing pause / resume row read here is a pause, or a resume whose hold
+    is still open, unless ``resume_of`` is that incomplete resume finishing its own start. An unreadable Trail
+    refuses (raises), except for the first Card of a Workstream with no Card on the board in any status: pause
+    refuses such a Workstream, so it has never been paused."""
+    try:
+        row = latest_pause_rows([workstream]).get(workstream)
+    except (sqlite3.Error, OSError, ValueError):
+        if conn.execute(f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1", (workstream,)).fetchone():
+            raise
+        return None
+    hold_open = row is not None and bool(open_hold_ids(conn, workstream))
+    return gate_refusal(workstream, row, hold_open=hold_open, action="creating a Card", resume_of=resume_of)
 
 
 def latest_state(workstream: str) -> dict[str, Any]:

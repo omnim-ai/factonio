@@ -46,7 +46,7 @@ from .verify_cards import (
     verify_task_ids,
 )
 from .contracts import format_journey_section
-from .guards import guard_paused_workstream, paused_spawn_lock
+from .pause import board_lock
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
 
@@ -75,16 +75,22 @@ def mechanical_only_receipt(
     return scrub_mechanical_checks_receipt(fast_path)
 
 
-def _seeded(ctx: Mapping[str, Any], *parts: Any) -> Optional[str]:
-    """A digest of the round's ``idempotency_seed`` (set only for a resume's own start) and ``parts``, else ``None``."""
-    seed = ctx.get("idempotency_seed")
-    return hashlib.sha256("\0".join(map(str, (seed, *parts))).encode()).hexdigest() if seed else None
+def _seeded(ctx: Mapping[str, Any], *lane: Any) -> Optional[str]:
+    """For a resume's own start (``resume_of``), a digest of the round's identity (repository, Workstream, Unit,
+    target, head commit) and ``lane``, never a pause or resume id; ``None`` otherwise or without a head. A re-paused,
+    re-run resume therefore replays the same Cards."""
+    target = ctx["target_info"]
+    if ctx.get("resume_of") is None or not target.get("head_sha"):
+        return None
+    where = f"pr:{ctx['pr']}" if ctx["pr"] is not None else f"branch:{target['branch']}"
+    identity = (ctx["full_repo"], ctx["workstream"], ctx.get("unit") or "", where, target["head_sha"], *lane)
+    return hashlib.sha256("\0".join(map(str, identity)).encode()).hexdigest()
 
 
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
                        model: dict[str, Any]) -> str:
-    """One Verification Card. Under a seeded round each Card has an idempotency key, so repeating an interrupted round
-    returns the Cards that already exist and creates only the missing ones."""
+    """One Verification Card. In a resume's start each Card is keyed by the round's identity and its lane, so repeating
+    an interrupted round returns the Cards that already exist and creates only the missing ones."""
     key = _seeded(ctx, title, skill, model["model_override"], model["provider_override"])
     return create_workstream_task(
         conn,
@@ -104,7 +110,8 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
         session_id=ctx["session_id"],
         board=ctx["board"],
         completion_contract="local-only",
-        **({"idempotency_key": f"factonio-verify:{key[:32]}"} if key else {}),
+        resume_of=ctx.get("resume_of"),
+        idempotency_key=f"factonio-verify:{key[:32]}" if key else None,
     )
 
 
@@ -447,13 +454,13 @@ def spawn_verification_pair(
     ``reviewers[]`` of ``id``, ``role``, ``card_id``, ``status`` ``pending`` / ``not_started``, ``model``) and
     ``specialist_cards``; ``spawned_cards`` still lists only built-in Cards. No reviewer: no new key, no extra Card.
 
-    A paused Workstream, or one whose resume is incomplete, refuses (``ValueError``) before the gate and again under
-    `kanban_spawn_lock` right before any Card is created. ``resume_of`` (the owner's resume finishing its own start)
-    passes its incomplete resume and keys every Card by that resume, Build Card and head, so a repeat creates only
-    the Cards an interrupted round is missing.
+    Every Card of the round is created in one `kanban_spawn_lock` hold, where the Card creation point refuses
+    (`CardCreationRefused`, a ``ValueError``) a paused Workstream or one whose resume is incomplete, so a pause
+    recorded while the gate ran creates no Card. ``resume_of`` (the owner's resume finishing its own start) passes
+    only that incomplete resume and keys every Card by repository, Workstream, Unit, target, head and lane, so a
+    repeat creates only the Cards an interrupted round is missing.
     """
     validate_workstream_slug(workstream)
-    guard_paused_workstream(workstream, "start Verification", board=board, resume_of=resume_of)
     clean_unit = optional_unit(unit)
     require_supplied_unit_stamp(clean_unit, workstream, run_hint)
     repo = facade().get_repo(repo_spec)
@@ -489,10 +496,10 @@ def spawn_verification_pair(
     ctx = verify_context(repo, workstream, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
                          unit=clean_unit)
-    ctx["idempotency_seed"] = f"{resume_of}:{impl_card_id}:{pinned}" if resume_of is not None else None
+    ctx["resume_of"] = resume_of
     plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
     receipt = None if panel is not None else mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
-    with paused_spawn_lock(workstream, "start Verification", board=board, resume_of=resume_of):
+    with board_lock(board):
         if panel is not None:
             return mv_spawned(spawn_panel_verify(ctx, panel, mode, plan), gate)
         return mv_spawned(spawn_standard_verify(ctx, mode, receipt, plan), gate)

@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
 from ..metrics import merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import pause_hold_open, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..trail import contains_holdout_reference
-from ..trail.pause import latest_pause_rows
 from ..foundation.validators import safe_workstream_dirname
-from ..verification.pause import gate_refusal
 from ..verification.panel import (
     card_targets,
     check_unit_retry_budget,
@@ -149,31 +146,3 @@ def guard_unit_retry_budget(unit: Optional[str], repo: Mapping[str, Any], tasks:
             "allow_retry_overflow=True to spawn another Build card (recorded in trail.db)."
         )
     return True
-
-
-def guard_paused_workstream(workstream: str, action: str, *, board: Optional[str] = None, resume_of: Any = None
-                            ) -> None:
-    """Refuse (``ValueError`` naming the decision) to ``action`` on a paused Workstream or one whose resume is
-    incomplete (only that resume's own finish, ``resume_of``, passes); an unreadable `trail.db` or board refuses
-    too, since the pause state cannot be established."""
-    try:
-        row = latest_pause_rows([workstream]).get(workstream)
-        hold_open = row is not None and pause_hold_open(workstream, board)
-    except Exception as exc:
-        raise ValueError(f"Refusing to {action} on workstream {workstream!r}: the pause state cannot be read ({exc}).") \
-            from None
-    refusal = gate_refusal(workstream, row, hold_open=hold_open, action=action, resume_of=resume_of)
-    if refusal is not None:
-        raise ValueError(refusal)
-
-
-@contextmanager
-def paused_spawn_lock(workstream: str, action: str, *, board: Optional[str] = None, resume_of: Any = None
-                      ) -> Iterator[None]:
-    """`kanban_spawn_lock` with `guard_paused_workstream` re-checked inside it, right before Cards are created: the
-    owner's pause records under the same lock, so a pause taken while a slow gate ran still creates no Card."""
-    from .pause import board_lock
-
-    with board_lock(board):
-        guard_paused_workstream(workstream, action, board=board, resume_of=resume_of)
-        yield

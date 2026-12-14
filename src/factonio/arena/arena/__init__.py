@@ -21,20 +21,17 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-from ...config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, single_line, spec_file_path
+from ...config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, kanban_spawn_lock, single_line, spec_file_path
 from ...foundation.store_kanban import (
     auto_subscribe_task,
     create_workstream_task,
-    pause_hold_open,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
 from ...trail import record_transition
-from ...trail.pause import latest_pause_rows
 from ...foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
 from ...foundation.validators import make_workstream, stamp_token, validate_workstream_slug
 from ...foundation.vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
-from ...verification.pause import gate_refusal
 from .cards import (
     MANIFEST_JUDGE_KEYS,
     candidate_body,
@@ -273,20 +270,6 @@ def _notify_evaluated(
     _notify(_EVALUATE_LISTENERS, event)
 
 
-def _guard_not_paused(workstream: str, board: Optional[str]) -> None:
-    """Refuse an Arena on a paused (or resume-incomplete, or pause-unreadable) Workstream before any directory or Card
-    exists."""
-    try:
-        row = latest_pause_rows([workstream]).get(workstream)
-        hold_open = row is not None and pause_hold_open(workstream, board)
-    except Exception as exc:
-        raise ValueError(f"Refusing to spawn an Arena on workstream {workstream!r}: the pause state cannot be read "
-                         f"({exc}).") from None
-    refusal = gate_refusal(workstream, row, hold_open=hold_open, action="spawn an Arena")
-    if refusal is not None:
-        raise ValueError(refusal)
-
-
 def spawn_arena(
     repo_spec: str,
     workstream: Optional[str],
@@ -312,8 +295,6 @@ def spawn_arena(
     from hermes_cli.kanban_db_connect import connect_closing
 
     workstream = optional_workstream(workstream)
-    if workstream:
-        _guard_not_paused(workstream, board)
     spec = validate_spawn_arena(
         repo_spec,
         target=target,
@@ -328,8 +309,6 @@ def spawn_arena(
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
     workstream_arg = workstream
     workstream = workstream or validate_workstream_slug(make_workstream(slug, label=short_title))
-    if not workstream_arg:  # a derived name may be an existing, paused Workstream
-        _guard_not_paused(workstream, board)
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = arena_dir_path(workstream, arena_id)
     manifest_path = arena_dir / MANIFEST_NAME
@@ -350,9 +329,9 @@ def spawn_arena(
     committed = False
     try:
         candidates = prepare_candidate_slots(panel["entries"], arena_dir, canon_target)
-        with connect_closing(board=board) as conn:
-            # One outer transaction: a failure on any card, or on the manifest write, rolls back
-            # every card so the dispatcher never sees a partial arena.
+        # One lock hold and one outer transaction: the Card creation point refuses a paused Workstream there, and a
+        # failure on any card, or on the manifest write, rolls back every card, so no partial arena is ever seen.
+        with kanban_spawn_lock(resolve_kanban_db_path(board)), connect_closing(board=board) as conn:
             with write_txn(conn):
                 judge_info = _commit_arena_spawn(
                     conn,
@@ -566,7 +545,7 @@ def _spawn_judge_card_txn(
     updated_manifest: Optional[dict[str, Any]] = None
     committed = False
     try:
-        with connect_closing(board=board) as conn:
+        with kanban_spawn_lock(resolve_kanban_db_path(board)), connect_closing(board=board) as conn:
             # The manifest write happens inside the judge card's transaction so a failed write
             # rolls the card back: kanban.db and manifest.json must never diverge.
             with write_txn(conn):

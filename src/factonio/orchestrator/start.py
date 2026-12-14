@@ -10,13 +10,14 @@ from ..config.config import (
     WORKER_PROFILE,
     WORKSTREAM_MODES,
     holdout_dir_path,
+    kanban_spawn_lock,
     investigation_report_path,
     repro_dir_path,
     resolve_publish_policy,
     resolve_repo_max_retries,
     spec_file_path,
 )
-from ..foundation.store_kanban import create_workstream_task, resolve_calling_session_id
+from ..foundation.store_kanban import create_workstream_task, resolve_calling_session_id, resolve_kanban_db_path
 from ..summaries import enqueue_best_effort
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
 from ..foundation.validators import make_workstream, validate_workstream_slug
@@ -304,7 +305,7 @@ def start_workstream(
     workspace_path = repo_path
 
     effective_session_id = resolve_calling_session_id(session_id)
-    with connect_closing(board=board) as conn:
+    with kanban_spawn_lock(resolve_kanban_db_path(board)), connect_closing(board=board) as conn:
         task_id = create_workstream_task(
             conn,
             title=card_title,

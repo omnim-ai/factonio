@@ -13,6 +13,7 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
 from collections.abc import Mapping
@@ -220,20 +221,100 @@ def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
         )
 
 
+class CardCreationRefused(ValueError):
+    """`create_workstream_task` refused before any Card exists: no `kanban_spawn_lock` held for the board, or the
+    Workstream is paused, its resume is incomplete, or its pause state cannot be read."""
+
+
+# ``(conn, workstream, resume_of) -> refusal or None``: the pause gate, installed once by the package
+# (`register_card_gate`); Foundation cannot import the Decision Trail it reads.
+CardGate = Callable[[Any, str, Optional[str]], Optional[str]]
+_CARD_GATE: list[CardGate] = []
+_SPAWN_LOCKS = threading.local()
+
+
+def register_card_gate(gate: CardGate) -> None:
+    """Install the pause gate every `create_workstream_task` consults; a re-registration replaces it."""
+    _CARD_GATE[:] = [gate]
+
+
+def _held_spawn_locks() -> list[str]:
+    held: Optional[list[str]] = getattr(_SPAWN_LOCKS, "boards", None)
+    if held is None:
+        held = _SPAWN_LOCKS.boards = []
+    return held
+
+
+@contextmanager
+def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
+    """Record that this thread holds `kanban_spawn_lock` for ``kanban_db`` (only that lock calls this)."""
+    key = os.path.realpath(kanban_db)
+    _held_spawn_locks().append(key)
+    try:
+        yield
+    finally:
+        _held_spawn_locks().remove(key)
+
+
+def _board_file(conn: Any) -> Optional[str]:
+    """The real path of the board file ``conn`` writes, ``None`` when it cannot be told (fails closed)."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except Exception:
+        return None
+    return next((os.path.realpath(row[2]) for row in rows if row[1] == "main" and row[2]), None)
+
+
+def _require_hold_shape(kwargs: Mapping[str, Any]) -> None:
+    if (not str(kwargs.get("idempotency_key") or "").startswith(PAUSE_HOLD_KEY_PREFIX) or kwargs.get("assignee")
+            or kwargs.get("initial_status") != "blocked"):
+        raise CardCreationRefused("the pause hold exemption covers only an unassigned, blocked hold Card keyed "
+                                  f"{PAUSE_HOLD_KEY_PREFIX}<pause decision id>")
+
+
+def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[str] = None,
+                          pause_hold: bool = False) -> None:
+    """Raise `CardCreationRefused` unless this thread holds `kanban_spawn_lock` for ``conn``'s board and the pause
+    gate, reading the Workstream's governing pause / resume row under that lock, allows a Card. ``resume_of`` is the
+    incomplete resume finishing its own start (the gate passes only that resume, never a pause); ``pause_hold`` is the
+    single exemption from the gate, for the pause hold Card itself."""
+    board = _board_file(conn)
+    if board is None or board not in _held_spawn_locks():
+        raise CardCreationRefused("a Factonio Card is created only while holding kanban_spawn_lock for its board")
+    if pause_hold:
+        return
+    if not _CARD_GATE:
+        raise CardCreationRefused("no pause gate is registered, so the pause state cannot be checked")
+    try:
+        refusal = _CARD_GATE[0](conn, workstream, resume_of)
+    except Exception as exc:
+        raise CardCreationRefused(f"Refusing to create a Card on workstream {workstream!r}: the pause state cannot "
+                                  f"be read ({exc}).") from None
+    if refusal is not None:
+        raise CardCreationRefused(refusal)
+
+
 def create_workstream_task(
-    conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None, **kwargs: Any
+    conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None, resume_of: Optional[str] = None,
+    pause_hold: bool = False, **kwargs: Any
 ) -> str:
-    """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``).
+    """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``): the only Card
+    creation point in Factonio. `_require_card_creation` runs first, so a Card exists only under `kanban_spawn_lock`
+    and never for a paused or resume-incomplete Workstream; ``pause_hold=True`` (an unassigned, blocked Card keyed
+    `PAUSE_HOLD_KEY_PREFIX`) is the only exemption from the pause.
 
     ``reasoning_effort`` is re-normalized strictly and omitted when unset, so any Hermes version works; a set effort
     on a Hermes whose ``create_task`` cannot accept it raises ``ValueError`` before the Card is created.
     """
     from hermes_cli import kanban_db as kb
 
+    if pause_hold:
+        _require_hold_shape(kwargs)
     effort = normalize_reasoning_effort(reasoning_effort)
     if effort is not None:
         require_reasoning_effort_support([effort])
         kwargs["reasoning_effort"] = effort
+    _require_card_creation(conn, workstream, resume_of=resume_of, pause_hold=pause_hold)
     return kb.create_task(conn, tenant=workstream, **kwargs)
 
 
@@ -656,16 +737,3 @@ def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = 
     except Exception:
         return False
 
-
-def pause_hold_open(workstream: str, board: Optional[str] = None) -> bool:
-    """Read-only: whether ``workstream`` has an open pause hold Card (unassigned, `PAUSE_HOLD_KEY_PREFIX` key). A
-    missing board has none; an unreadable one raises ``sqlite3.Error`` so every gate fails closed."""
-    conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
-    if conn is None:
-        return False
-    with closing(conn):
-        row = conn.execute(
-            f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND idempotency_key LIKE ? "
-            "AND COALESCE(assignee, '') = '' AND status NOT IN ('done', 'archived') LIMIT 1",
-            (workstream, f"{PAUSE_HOLD_KEY_PREFIX}%")).fetchone()
-    return row is not None

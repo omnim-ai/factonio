@@ -41,8 +41,10 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .orchestrator import pause as workstream_pause, pause_reconcile
     from .trail import add_written_listener
     from .adapters import register_builtin_adapters
+    from .foundation.store_kanban import register_card_gate
 
     register_builtin_adapters()
+    register_card_gate(workstream_pause.card_refusal)
 
     PLUGIN_DIR = Path(__file__).resolve().parents[2]
 

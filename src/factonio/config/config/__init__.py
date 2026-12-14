@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
     _fcntl = None  # type: ignore[assignment]
 
 from ...foundation.store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
+from ...foundation.store_kanban import mark_spawn_lock_held
 from ...foundation.store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
 from ...foundation.store_kanban import normalize_reasoning_effort as normalize_reasoning_effort  # re-export
 from ...foundation.validators import is_local_only_entry, normalize_repo
@@ -248,7 +249,8 @@ def kanban_spawn_lock(kanban_db: Path) -> Iterator[None]:
     """Serialize guarded card spawns on one board across threads and processes (not re-entrant).
 
     An in-process lock per board plus an exclusive ``fcntl.flock`` on the sibling
-    ``<kanban.db>.factonio-spawn.lock``; never creates or opens ``kanban.db`` itself.
+    ``<kanban.db>.factonio-spawn.lock``; never creates or opens ``kanban.db`` itself. While held, the board is marked
+    for this thread: `store_kanban.create_workstream_task` creates a Card only then.
     """
     lock_path = kanban_db.with_name(kanban_db.name + ".factonio-spawn.lock")
     key = str(lock_path)
@@ -260,7 +262,8 @@ def kanban_spawn_lock(kanban_db: Path) -> Iterator[None]:
         try:
             if _fcntl is not None:
                 _fcntl.flock(fd, _fcntl.LOCK_EX)
-            yield
+            with mark_spawn_lock_held(kanban_db):
+                yield
         finally:
             os.close(fd)  # closing the only descriptor releases the flock
 

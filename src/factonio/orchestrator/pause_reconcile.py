@@ -6,8 +6,9 @@ reconciliation below. A Trail read before the lock is only the "never paused" hi
 untouched; it never decides a write. Dispatch ticks and Card completions only keep Workstreams held (`reconcile_holds`):
 a paused one, or one whose resume is incomplete. They never finish a resume; only the owner's resume
 (`orchestrator.pause_actions`) does, starting the Verification its plan asks for here (`start_verification`). A round
-counts as started only when all its required Cards exist (`complete_rounds`); a repeat creates only the Cards an
-interrupted round is missing (its Cards are keyed by the resume).
+counts as started only when all its required Cards exist (`complete_rounds`); a repeat, even after another pause,
+creates only the Cards an interrupted round is missing (its Cards are keyed by repository, Workstream, Unit, target,
+head and lane, never by a pause or resume).
 """
 
 from __future__ import annotations
