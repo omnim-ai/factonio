@@ -287,6 +287,35 @@ class TestRestart(unittest.TestCase):
             store.save(head, [entries[0]], keep=2)
             self.assertEqual((first.exists(), len(list(path.iterdir()))), (True, 2))
 
+    def test_a_save_finishing_while_another_save_drops_evicted_names_fails_neither(self):
+        import threading
+
+        entries = [codec.Entry(("k", i), 1, None, [i]) for i in range(3)]
+        real, raced = store._names, []
+
+        class Name(str):  # the first comparison of a kept name runs a whole concurrent save at that exact point
+            __hash__ = str.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                if not raced:
+                    raced.append(threading.Thread(target=store.save, args=(head, [entries[2]], 3)))
+                    raced[0].start()
+                    raced[0].join()
+                return str.__eq__(self, other)
+
+        def names(fd: int, keep: int, fresh: frozenset[str] = frozenset()) -> list[str]:
+            return [Name(n) for n in real(fd, keep, fresh)]
+
+        with _home():
+            head = HEADER._replace(home=os.path.realpath(os.environ["HERMES_HOME"]))
+            path = store.store_dir(head.home)
+            store.save(head, [entries[0]], keep=3)
+            with mock.patch.object(store, "_names", names):
+                store.save(head, [entries[1]], keep=3)
+            self.assertEqual(len(raced), 1)
+            self.assertEqual(set(store._WRITTEN[str(path)]), {p.name for p in path.iterdir()})
+            self.assertEqual(len(store._WRITTEN[str(path)]), 3)
+
     def test_import_and_process_start_touch_no_store(self):
         with _home() as home:
             import importlib

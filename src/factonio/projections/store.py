@@ -214,8 +214,8 @@ def save(head: Header, entries: Iterable[Entry], keep: int) -> None:
                 fresh.add(name)
         if fresh:
             kept = set(_names(fd, keep, frozenset(fresh)))
-            for name in [n for n in written if n not in kept]:
-                del written[name]
+            for name in [n for n in list(written) if n not in kept]:  # a snapshot: concurrent saves share `written`
+                written.pop(name, None)
     except OSError:
         pass
     finally:
