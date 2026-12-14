@@ -1175,14 +1175,25 @@ class TestInterventionProducer(unittest.TestCase):
                                   timeout=120, check=True)
             return sorted(json.loads(done.stdout.strip().splitlines()[-1]), key=str)
 
-        def kinds(results: list[Any]) -> list[str]:
-            return ["proceed" if m is None else m[:52] if m.startswith("BLOCKED: kanban_block") else
-                    "host" if m.startswith("pre_tool_call plugin 'factonio' timed out or is still running") else m
-                    for m in results]
-
         refusal, host = "BLOCKED: kanban_block needs_input handoff ({} of 2): ", "host"
-        self.assertEqual(kinds(overlap("ids")), [refusal.format(1), refusal.format(2), "proceed"])
-        self.assertEqual(kinds(overlap("none")), [refusal.format(1), host, host])  # a fresh process: own count
+        self.assertEqual(self._kinds(overlap("ids")), [refusal.format(1), refusal.format(2), "proceed"])
+        self.assertEqual(self._kinds(overlap("none")), [refusal.format(1), host, host])  # a fresh process: own count
+
+    # Hermes's two fail-closed texts: the owner-named one, and the bare one when it cannot track the owner.
+    _HOST_BLOCKS = ("pre_tool_call plugin 'factonio' timed out or is still running "
+                    "(disable or fix plugin 'factonio' if tools remain blocked)",
+                    "pre_tool_call plugin callback timed out or is still running")
+
+    @classmethod
+    def _kinds(cls, results: list[Any]) -> list[str]:
+        return ["proceed" if m is None else m[:52] if m.startswith("BLOCKED: kanban_block") else
+                "host" if m in cls._HOST_BLOCKS else m for m in results]
+
+    def test_overlap_kinds_accept_only_the_exact_host_block_texts(self):
+        self.assertEqual(self._kinds([None, *self._HOST_BLOCKS]), ["proceed", "host", "host"])
+        for unknown in ("pre_tool_call plugin 'other' timed out or is still running", "pre_tool_call plugin callback",
+                        self._HOST_BLOCKS[1] + ".", "timed out"):
+            self.assertEqual(self._kinds([unknown]), [unknown])
 
     def test_needs_input_block_is_refused_twice_without_a_request_then_proceeds(self):
         card, run = self._card()
