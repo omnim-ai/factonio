@@ -286,12 +286,12 @@ class TestBuildProgressExamples(_Case):
         self.assert_state(out, "changes_this_run", ["branch_changed_since_start", "worktree_created_by_run"])
         self.assertEqual((out["evidence"]["commits_beyond_base"], out["evidence"]["uncommitted_paths"]), (1, 0))
 
-    def _seeded(self) -> str:
+    def _seeded(self, inherited: str = "y = 2\n") -> str:
         b = self.board
         _git(b.repo, "branch", "seed", b.base_ref)
         side = self.home / "dev" / "seed"
         _git(b.repo, "worktree", "add", "-q", str(side), "seed")
-        _commit(side, {"inherited.py": "y = 2\n"}, "inherited")
+        _commit(side, {"inherited.py": inherited}, "inherited")
         _git(b.repo, "worktree", "remove", "--force", str(side))
         return b.card(branch="seed")
 
@@ -311,6 +311,40 @@ class TestBuildProgressExamples(_Case):
 
         _commit(b.ws(tid), {"new.py": "z = 3\n"}, "new work")
         self.assert_state(b.progress(tid), "changes_this_run", ["branch_changed_since_start", "worktree_created_by_run"])
+
+    def test_06_whitespace_only_amend_of_an_inherited_commit_is_a_change(self):
+        b = self.board
+        tid = self._seeded('VALUE = "a b"\n')
+        ws = b.ws(tid)
+        before = b.progress(tid)
+        self.assert_state(before, "inherited_changes_only", ["branch_unchanged_since_start", "worktree_created_by_run"])
+        (ws / "inherited.py").write_text('VALUE = "ab"\n', encoding="utf-8")
+        _git(ws, "commit", "-q", "--amend", "-am", "inherited")
+        out = b.progress(tid)
+        self.assert_state(out, "changes_this_run", ["branch_changed_since_start", "worktree_created_by_run"])
+        self.assertEqual(out["evidence"]["commits_beyond_base"], 1)
+        self.assertNotEqual(out["key"], before["key"])
+
+    def test_06_base_moving_during_the_read_uses_one_base_commit(self):
+        from factonio.metrics import build_progress_evidence as bpe
+
+        b = self.board
+        tid = self._seeded()
+        head = _git(b.ws(tid), "rev-parse", "HEAD")
+        real, merge_bases = bpe.run_git_ro, []
+
+        def base_lands_mid_read(args: list[str], **kw: Any) -> Any:
+            if "merge-base" in args:
+                merge_bases.append(args)
+                if len(merge_bases) == 2:  # the branch merges into the base between the two diff reads
+                    _git(b.repo, "update-ref", b.base_ref, head)
+            return real(args, **kw)
+
+        with mock.patch.object(bpe, "run_git_ro", base_lands_mid_read):
+            out = b.progress(tid)
+        self.assertEqual(len(merge_bases), 2)
+        self.assert_state(out, "inherited_changes_only", ["branch_unchanged_since_start", "worktree_created_by_run"])
+        self.assertEqual(out["evidence"]["commits_beyond_base"], 1)
 
     def test_07_binary_only_change_counts(self):
         tid = self._seeded()

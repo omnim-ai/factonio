@@ -66,13 +66,14 @@ def _base(task: Mapping[str, Any], repos: dict[str, dict[str, Any]]) -> tuple[st
     return base, base_ref(forge, base)
 
 
-def _diff_id(ws: Path, base_ref: str, commit: str) -> str:
-    """Content id of the branch's own diff (merge-base to ``commit``): stable under rebase and squash."""
-    merge_base = _git_text(ws, ["merge-base", base_ref, commit])
+def _diff_id(ws: Path, base_sha: str, commit: str) -> str:
+    """Content id of the branch's own diff (merge-base to ``commit``): stable under rebase and squash, and
+    whitespace-sensitive (``--verbatim``; ``--stable`` strips whitespace, so ``"a b"`` -> ``"ab"`` would not count)."""
+    merge_base = _git_text(ws, ["merge-base", base_sha, commit])
     diff = _git(ws, ["diff", "--no-ext-diff", "--no-textconv", "--full-index", merge_base, commit])
     if not diff:
         return "empty"
-    out = _git(ws, ["patch-id", "--stable"], input_bytes=diff).decode("ascii", "replace").split()
+    out = _git(ws, ["patch-id", "--verbatim"], input_bytes=diff).decode("ascii", "replace").split()
     return out[0] if out else "empty"
 
 
@@ -94,28 +95,30 @@ def _reflog_entries(ws: Path) -> list[tuple[str, str, int]]:
 def _worktree_evidence(task: Mapping[str, Any], run: Mapping[str, Any], repos: dict[str, dict[str, Any]]) -> dict[str, Any]:
     ws = _workspace(task)
     base, base_ref = _base(task, repos)
-    _verified_base(ws, base_ref)
+    base_sha = _verified_base(ws, base_ref)  # one base commit for every probe, even if the ref moves mid-read
     head = _git_text(ws, ["rev-parse", "--verify", "HEAD"])
-    count = _git_text(ws, ["rev-list", "--count", f"{base_ref}..{head}"])
+    count = _git_text(ws, ["rev-list", "--count", f"{base_sha}..{head}"])
     status = _git(ws, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).decode("utf-8", "surrogateescape")
     kind, start = start_reference(_reflog_entries(ws), int(run["started_at"]), run.get("prior_started_at"))
-    diff_id = _diff_id(ws, base_ref, head)
+    diff_id = _diff_id(ws, base_sha, head)
     return {
         "head": head, "base": base, "commits_beyond_base": int(count), "uncommitted_paths": len(parse_status_z(status)),
         "start_reference": kind, "diff_id": diff_id,
-        "branch_changed_since_start": None if start is None else _diff_id(ws, base_ref, start) != diff_id,
+        "branch_changed_since_start": None if start is None else _diff_id(ws, base_sha, start) != diff_id,
     }
 
 
-def _verified_base(ws: Path, base_ref: str) -> None:
-    """``base_unresolved`` when git answers that the base ref does not exist (exit 1); any other failure is
-    ``git_failed``."""
+def _verified_base(ws: Path, base_ref: str) -> str:
+    """The base ref's commit; ``base_unresolved`` when git answers that the base ref does not exist (exit 1); any
+    other failure is ``git_failed``."""
     proc = run_git_ro(["rev-parse", "--verify", "--quiet", "--end-of-options", f"{base_ref}^{{commit}}"], cwd=ws,
                       timeout=_GIT_TIMEOUT_S, capture_errors=True)
     if proc.returncode == 1:
         raise _Unreadable("base_unresolved")
-    if proc.returncode != 0:
+    sha = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not is_full_sha(sha):
         raise _Unreadable("git_failed")
+    return sha
 
 
 def _milestone(events: Iterable[Mapping[str, Any]], assignee: Any, started_at: int) -> Optional[int]:
