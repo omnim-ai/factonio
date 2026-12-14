@@ -728,26 +728,44 @@ class TestInterventionDetail(unittest.TestCase):
                     self.assertEqual((status, err["detail"]["code"]), (422, "invalid_request"))
             self.assertEqual(_detail(item_id="reply_blocked-0000000000000000", decisions_before="x")[0], 422)
 
-    def test_a_comment_cut_by_the_read_stays_truncated_after_redaction_shortens_it(self):
+    def test_a_comment_cut_by_the_read_or_by_serving_is_truncated(self):
         from hermes_cli import kanban_db
 
         with _store() as (home, conn):
             _seed(home, conn, "t_cut")
             self.assertTrue(kanban_db.block_task(conn, "t_cut", reason="Which?", kind="needs_input"))
             line = f"{home}/dev/sample/AGENTS.md\n"
-            limit = iv.COMMENT_MAX_BYTES + 1  # characters the read keeps
+            limit = iv.COMMENT_MAX_BYTES  # ASCII: one byte per character
             whole = line * (limit // len(line)) + "x" * (limit % len(line))
-            for n, body in enumerate((whole, whole + "z", "short")):  # read whole / cut by one / short
+            for n, body in enumerate((whole, whole + "z", whole + "zz", "short")):  # fits / serving cut / read cut
                 conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
                              ("t_cut", "tozes", body, 1_890_000_000 + n))
             conn.commit()
             status, body = _detail(item_id=_items()["t_cut"]["id"])
             self.assertEqual(status, 200, body)
             served = body["comments"]
-            self.assertEqual([c["truncated"] for c in served], [False, True, False])
+            self.assertEqual([c["truncated"] for c in served], [False, True, True, False])
             self.assertEqual(served[0]["text"], served[1]["text"])
-            self.assertLess(len(served[1]["text"].encode()), iv.COMMENT_MAX_BYTES)
-            self.assertTrue(served[1]["text"].startswith("[redacted]\n") and str(home) not in json.dumps(body))
+            self.assertEqual(served[0]["text"].split("\n").count("[redacted]"), limit // len(line))
+            self.assertTrue(served[2]["text"].startswith("[redacted]\n") and str(home) not in json.dumps(body))
+
+    def test_comments_total_counts_the_automatic_block_notice(self):
+        from hermes_cli import kanban, kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_cli")
+            for n in range(54):  # the CLI block notice is the 55th supporting comment of the current block
+                conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                             ("t_cli", "tozes", f"owner {n}", 1_790_000_000 + n))
+            conn.commit()
+            self.assertEqual(kanban.run_slash("block t_cli Which cold cases? --kind needs_input"),
+                             "Blocked t_cli: Which cold cases?")
+            stored = [c.body for c in kanban_db.list_comments(conn, "t_cli")]
+            self.assertEqual((len(stored), stored[-1]), (55, "BLOCKED: Which cold cases?"))
+            status, body = _detail(item_id=_items()["t_cli"]["id"])
+            self.assertEqual(status, 200, body)
+            self.assertEqual((body["comments_total"], [c["text"] for c in body["comments"]]),
+                             (55, [f"owner {n}" for n in range(5, 54)] + ["BLOCKED: Which cold cases?"]))
 
     def test_detail_queries_are_constant_and_list_reads_never_load_detail(self):
         from hermes_cli import kanban_db
@@ -863,13 +881,6 @@ class TestWithheldLines(unittest.TestCase):
     def test_each_protected_source_line_is_counted_once(self):
         reason = "\n".join(["Which cold cases?", "Checked /home/u/dev/sample/AGENTS.md and /home/u/x",
                              "Read the holdout scenario first", "See ~/notes", "Options 2 and 3 are in the comment."])
-        from factonio.projections.ledger import redactor
-
-        for loaded in (reason, redactor(["/home/u"])(reason)):  # raw, and as the loader serves it ("[path]")
-            with self.subTest(loaded=loaded):
-                self._assert_counted(loaded)
-
-    def _assert_counted(self, reason: str) -> None:
         facts = _paged_facts([])
         facts["events"] = [{"id": 9, "run_id": None, "kind": "blocked", "created_ms": 1, "payload": {"reason": reason}}]
         message = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, ("/home/u",))["message"]
@@ -877,6 +888,30 @@ class TestWithheldLines(unittest.TestCase):
                          ("Which cold cases?\n[redacted]\n[redacted]\n[redacted]\n"
                           "Options 2 and 3 are in the comment.", 3))
         self.assertNotIn("/home/u", json.dumps(message))
+
+    def test_terminal_control_lines_are_withheld_from_source_text_through_the_api(self):
+        from hermes_cli import kanban_db
+
+        lines = ["Which cold cases?", "\x1b[31mSECRET-A colour\x1b[0m", "keep me \x07SECRET-B bell",
+                 "mixed SECRET-C and /Users/bob/notes.md", "\x1b]0;SECRET-D\x07 and /root/x", "Option 2: rebuild"]
+        kept = "Which cold cases?\n[redacted]\n[redacted]\n[redacted]\n[redacted]\nOption 2: rebuild"
+        with _store() as (home, conn):
+            _seed(home, conn, "t_ctl")
+            self.assertTrue(kanban_db.block_task(conn, "t_ctl", reason="\n".join(lines), kind="needs_input"))
+            kanban_db.add_comment(conn, "t_ctl", "tozes", "\n".join(lines))
+            self.assertTrue(kanban_db.unblock_task(conn, "t_ctl"))
+            kanban_db.claim_task(conn, "t_ctl")
+            self.assertTrue(kanban_db.block_task(conn, "t_ctl", reason="\n".join(lines), kind="needs_input"))
+            listed = _items()["t_ctl"]
+            status, body = _detail(item_id=listed["id"])
+            self.assertEqual((status, body.pop("item")), (200, listed))  # the inbox item, served as listed
+            self.assertEqual((body["message"]["text"], body["message"]["withheld_lines"],
+                              body["message"]["truncated"]), (kept, 4, False))
+            self.assertEqual((body["prior"][0]["message"], [r["text"] for r in body["prior"][0]["replies"]],
+                              [r["summary"] for r in body["runs"]]), (kept, [kept], [None, None]))
+            served = json.dumps(body)
+            for secret in ("SECRET-A", "SECRET-B", "SECRET-C", "SECRET-D", "/Users/bob", "/root/x"):
+                self.assertNotIn(secret, served)
 
 
 class TestInboxUnchangedBesidesTheBrief(unittest.TestCase):

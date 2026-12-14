@@ -15,7 +15,6 @@ from typing import Any, Optional
 from ..foundation.store_kanban import chunked_in_query, read_snapshot, table_columns
 from ..trail.store import read_trail_snapshot
 from .interventions import BOUND_DECISIONS, COMMENT_MAX_BYTES, DETAIL_EVENT_KINDS, detail
-from .ledger import redactor
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -138,10 +137,11 @@ _DETAIL_ATTEMPTS = 3  # the inbox read and the card read must see one store stat
 _DETAIL_EVENTS = ", ".join(f"'{kind}'" for kind in DETAIL_EVENT_KINDS)
 
 
-def _card_rows(kconn: sqlite3.Connection, card_id: str, redact: Callable[[Any], Any]) -> dict[str, Any]:
+def _card_rows(kconn: sqlite3.Connection, card_id: str) -> dict[str, Any]:
     """The card's assignee and reason, its block / close events, comments and runs: four card-id-indexed queries
     whatever the number of rows (a comment body is read to one byte past `COMMENT_MAX_BYTES` characters; ``cut``
-    records that the read dropped its suffix, which redaction may shorten the kept prefix to hide)."""
+    records that the read dropped its suffix). Free text stays source text: the pure core withholds its lines
+    (`served.served_lines`) before any display cleanup could hide a protected one."""
     task = kconn.execute("SELECT assignee, result, status FROM tasks WHERE id = ?", (card_id,)).fetchone()
     events = kconn.execute(f"SELECT id, run_id, kind, payload, created_at FROM task_events WHERE task_id = ? AND kind "
                            f"IN ({_DETAIL_EVENTS}) ORDER BY id", (card_id,)).fetchall()
@@ -154,17 +154,17 @@ def _card_rows(kconn: sqlite3.Connection, card_id: str, redact: Callable[[Any], 
                          "ORDER BY id", (card_id,)).fetchall()
     payloads = [(e, _json(e[3])) for e in events]
     return {"assignee": task[0] if task else None,
-            "reason": redact(task[1]) if task and task[2] in ("blocked", "triage") else None,
+            "reason": task[1] if task and task[2] in ("blocked", "triage") else None,
             "events": [{"id": e[0], "run_id": e[1], "kind": e[2], "created_ms": epoch_ms(e[4]),
-                        "payload": redact(p) if isinstance(p, dict) else {}} for e, p in payloads],
-            "comments": [{"author": a, "body": redact(b), "created_ms": epoch_ms(t), "cut": bool(cut)}
+                        "payload": p if isinstance(p, dict) else {}} for e, p in payloads],
+            "comments": [{"author": a, "body": b, "created_ms": epoch_ms(t), "cut": bool(cut)}
                          for a, b, t, cut in comments],
             "runs": [{"id": r[0], "profile": r[1], "outcome": r[2], "started_ms": epoch_ms(r[3]),
-                      "ended_ms": epoch_ms(r[4]), "summary": redact(r[5])} for r in runs]}
+                      "ended_ms": epoch_ms(r[4]), "summary": r[5]} for r in runs]}
 
 
-def _card_decisions(tconn: Optional[sqlite3.Connection], card_id: str, registry: Mapping[str, Any],
-                    redact: Callable[[Any], Any]) -> list[dict[str, Any]]:
+def _card_decisions(tconn: Optional[sqlite3.Connection], card_id: str, registry: Mapping[str, Any]
+                    ) -> list[dict[str, Any]]:
     """Every Trail row of the card, oldest first (one card-id-indexed query): bound rows with their evidence (host
     paths replaced by registered slugs), every other row without it."""
     if tconn is None or not has_table(tconn, "decisions"):
@@ -172,23 +172,22 @@ def _card_decisions(tconn: Optional[sqlite3.Connection], card_id: str, registry:
     rows = tconn.execute("SELECT d.id, d.ts, d.decision, d.actor, d.why, d.result, d.evidence_json, EXISTS (SELECT 1 "
                          "FROM decisions s WHERE s.supersedes_id = d.id) FROM decisions d WHERE d.card_id = ? "
                          "ORDER BY d.rowid", (card_id,)).fetchall()
-    return [{"id": row_id, "ts_ms": epoch_ms(ts), "decision": decision, "actor": actor, "why": redact(why),
+    return [{"id": row_id, "ts_ms": epoch_ms(ts), "decision": decision, "actor": actor, "why": why,
              "result": result, "superseded": bool(superseded),
              "evidence": _evidence(decision, _json(raw), registry) if decision in BOUND_DECISIONS else None}
             for row_id, ts, decision, actor, why, result, raw, superseded in rows]
 
 
-def _card_facts(card_id: Optional[str], registry: Mapping[str, Any], roots: Sequence[str]
-                ) -> tuple[Optional[dict[str, Any]], Watermark]:
+def _card_facts(card_id: Optional[str], registry: Mapping[str, Any]) -> tuple[Optional[dict[str, Any]], Watermark]:
     """``(facts of card_id or None, the watermark they were read at)`` through one `kanban.db` and one `trail.db`
-    connection inside one read snapshot each; free text host-path redacted (`ledger.redactor`)."""
-    identities, redact = store_identities(), redactor(roots)
+    connection inside one read snapshot each; free text unredacted (the pure core's line policy withholds it)."""
+    identities = store_identities()
     with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
         mark = watermark_on(kconn, tconn, identities)
         if card_id is None or kconn is None or not has_table(kconn, "task_events"):
             return None, mark
-        facts = _card_rows(kconn, card_id, redact)
-        facts["rows"] = _card_decisions(tconn, card_id, registry, redact)
+        facts = _card_rows(kconn, card_id)
+        facts["rows"] = _card_decisions(tconn, card_id, registry)
         return facts, mark
 
 
@@ -205,7 +204,7 @@ def load_detail(item_id: str, load_items: Callable[[], Sequence[Mapping[str, Any
             if item is None:
                 return None
             try:
-                facts, after = _card_facts(item.get("card_id"), registry, roots)
+                facts, after = _card_facts(item.get("card_id"), registry)
             except StoreChangedError:
                 continue
             if after == before:

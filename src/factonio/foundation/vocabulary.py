@@ -420,7 +420,6 @@ HOLDOUT_RE = re.compile(
     r"hold[_./\\-]*outs?|h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]", re.IGNORECASE
 )
 HOLDOUT_REDACTED = "[redacted]"
-PATH_REDACTED = "[path]"  # what a host-path redactor leaves of a host path
 
 
 # Default-ignorable code points outside the ``C*`` categories (variation selectors, fillers, joiners).

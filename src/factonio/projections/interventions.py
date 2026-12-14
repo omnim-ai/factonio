@@ -20,7 +20,7 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Optional, TypeGuard
 
-from ..foundation.vocabulary import PATH_REDACTED, contains_holdout_reference
+from ..foundation.vocabulary import contains_holdout_reference
 from . import taxonomy
 from .served import RUNS_MARKER, path_markers, served_lines, served_text
 
@@ -419,9 +419,8 @@ _DETAIL_SKIP = frozenset({*BOUND_DECISIONS, RECHECK_DECISION})  # the request ro
 
 
 def _markers(roots: Sequence[str]) -> tuple[str, ...]:
-    """Withholding markers: host roots, the runs directory and the loader's `PATH_REDACTED` placeholder (a line whose
-    host path the loader already replaced is still a protected source line: withheld whole and counted once)."""
-    return path_markers([*roots, RUNS_MARKER, PATH_REDACTED])
+    """Withholding markers: host roots and the runs directory."""
+    return path_markers([*roots, RUNS_MARKER])
 
 
 def _lines(value: Any, markers: Sequence[str], max_bytes: int = MESSAGE_MAX_BYTES) -> Optional[Any]:
@@ -429,6 +428,12 @@ def _lines(value: Any, markers: Sequence[str], max_bytes: int = MESSAGE_MAX_BYTE
     if not isinstance(value, str) or not value.strip():
         return None
     return served_lines(value, markers, max_bytes=max_bytes, host_paths=True)
+
+
+def _line(value: Any, markers: Sequence[str], limit: int) -> Optional[str]:
+    """One served line of free text that no `_lines` policy line withholds, else ``None``."""
+    served = _lines(value, markers)
+    return served_text(served.text, limit) if served is not None and not served.withheld_lines else None
 
 
 def _blocks(events: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]]:
@@ -505,7 +510,7 @@ def decode_decisions_cursor(text: Any) -> DecisionsCursor:
 
 
 def _decisions(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optional[int], block_id: Any,
-               before: Optional[DecisionsCursor]) -> dict[str, Any]:
+               before: Optional[DecisionsCursor], markers: Sequence[str]) -> dict[str, Any]:
     """One page of the block's decisions in ``[lo, hi)``, newest first by ``(ts_ms, id)`` (the id breaks ties), at
     most `DECISIONS_MAX` strictly older than ``before`` (when it names this block), with ``decisions_total`` and the
     ``decisions_next`` cursor of the next older page (``None`` on the last page). Keyset paging: a decision added
@@ -517,7 +522,7 @@ def _decisions(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optiona
     last = page[-1] if len(older) > DECISIONS_MAX else None
     return {"decisions": [{"id": str(r["id"]),
                            "label": taxonomy.classify(str(r.get("decision") or ""), r.get("actor")).label,
-                           "why": served_text(r.get("why"), 600), "result": served_text(r.get("result"), 80),
+                           "why": _line(r.get("why"), markers, 600), "result": served_text(r.get("result"), 80),
                            "ts_ms": r["ts_ms"]} for r in page],
             "decisions_total": len(later),
             "decisions_next": encode_decisions_cursor(block_id, last["ts_ms"], str(last["id"]))
@@ -557,7 +562,7 @@ def _prior(blocks: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]
                     "closed": {"at_ms": _ms(closed), "how": CLOSE_HOW[closed["kind"]]} if closed else None,
                     "replies": [c for c in (_comment(r, assignee, markers) for r in replies)
                                 if not c["by_worker"]][-COMMENTS_MAX:],
-                    **_decisions(rows, start, decided, event.get("id"), before)})
+                    **_decisions(rows, start, decided, event.get("id"), before, markers)})
     return out[::-1]
 
 
@@ -569,11 +574,11 @@ def _support(row: Optional[Mapping[str, Any]], brief: Mapping[str, Any]) -> tupl
     return (request["attempts"], request["evidence"]) if request is not None else ([], [])
 
 
-def _runs(runs: Sequence[Mapping[str, Any]], roots: Sequence[str]) -> list[dict[str, Any]]:
+def _runs(runs: Sequence[Mapping[str, Any]], markers: Sequence[str]) -> list[dict[str, Any]]:
     """The newest `RUNS_MAX` of a card's runs (``runs`` oldest first), oldest first, each with its 1-based index."""
     indexed = list(enumerate(runs, 1))[-RUNS_MAX:]
     return [{"index": n, **{k: r.get(k) for k in ("outcome", "started_ms", "ended_ms")},
-             "summary": served_text(r.get("summary"), 600, roots)} for n, r in indexed]
+             "summary": _line(r.get("summary"), markers, 600)} for n, r in indexed]
 
 
 def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: Sequence[str] = (),
@@ -612,7 +617,7 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
     since = (earlier[-1][1] or earlier[-1][0]) if earlier else None
     comments = _between(facts.get("comments") or (), "created_ms", _ms(since), None) if current else []
     body = {"item": dict(item), "message": message, "attempts": attempts, "evidence": evidence,
-            "runs": _runs(facts.get("runs") or (), roots),
+            "runs": _runs(facts.get("runs") or (), markers),
             "comments": [_comment(c, assignee, markers) for c in comments[-COMMENTS_MAX:]],
             "comments_total": len(comments),
             "prior": _prior(earlier, facts, roots, markers, _ms(current), before)[:PRIOR_MAX],
