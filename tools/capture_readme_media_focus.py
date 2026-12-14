@@ -120,6 +120,11 @@ REFRESH_JS = r"""(async () => {
 })()"""
 
 
+# Puts the DevTools pipe ends on fds 3 / 4 and execs the browser: no shell, so no shell's descriptor syntax (Ubuntu's
+# dash rejects multi-digit redirects like `3<&10`). argv: read fd, write fd, browser argv...
+_EXEC_ON_FDS_3_4 = "import os, sys; r, w = int(sys.argv[1]), int(sys.argv[2]); os.dup2(r, 3); os.dup2(w, 4); os.close(r); os.close(w); os.execv(sys.argv[3], sys.argv[3:])"
+
+
 class CdpPipe:
     """A headless Chromium driven over `--remote-debugging-pipe` (NUL-delimited CDP JSON on fds 3 / 4)."""
 
@@ -133,9 +138,10 @@ class CdpPipe:
             os.close(fd)
         args = [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--remote-debugging-pipe", "--no-first-run",
                 "--no-default-browser-check", f"--user-data-dir={self._profile.name}", f"--window-size={width},{height}", "about:blank"]
-        script = f'exec "$@" 3<&{child_r} 4>&{child_w} {child_r}<&- {child_w}>&-'
-        self._proc = subprocess.Popen(["/bin/sh", "-c", script, "sh", *args], pass_fds=(child_r, child_w),
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # The browser's stderr goes to a file (never a pipe it could fill) so a startup failure can be reported.
+        self._stderr = tempfile.TemporaryFile()
+        self._proc = subprocess.Popen([sys.executable, "-c", _EXEC_ON_FDS_3_4, str(child_r), str(child_w), *args],
+                                      pass_fds=(child_r, child_w), stdout=subprocess.DEVNULL, stderr=self._stderr)
         os.close(child_r)
         os.close(child_w)
         self._out, self._in = cmd_w, res_r
@@ -143,12 +149,25 @@ class CdpPipe:
         self._next = 0
         self.session: str | None = None
 
+    def _closed(self) -> RuntimeError:
+        """The pipe closed under us: say how the browser ended and what it printed (the actionable startup error)."""
+        try:
+            code: int | str | None = self._proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            code = "still running"
+        self._stderr.seek(0)
+        tail = self._stderr.read()[-2000:].decode(errors="replace").strip()
+        return RuntimeError(f"Chromium closed the DevTools pipe (exit status {code}): {tail or 'no stderr output'}")
+
     def send(self, method: str, params: dict[str, Any] | None = None, *, page: bool = True) -> dict[str, Any]:
         self._next += 1
         msg: dict[str, Any] = {"id": self._next, "method": method, "params": params or {}}
         if page and self.session:
             msg["sessionId"] = self.session
-        os.write(self._out, json.dumps(msg).encode() + b"\0")
+        try:
+            os.write(self._out, json.dumps(msg).encode() + b"\0")
+        except BrokenPipeError:
+            raise self._closed() from None
         while True:
             reply = self._read()
             if reply.get("id") == self._next:
@@ -160,7 +179,7 @@ class CdpPipe:
         while b"\0" not in self._buf:
             chunk = os.read(self._in, 1 << 16)
             if not chunk:
-                raise RuntimeError("Chromium closed the DevTools pipe")
+                raise self._closed()
             self._buf += chunk
         raw, self._buf = self._buf.split(b"\0", 1)
         return dict(json.loads(raw))
@@ -207,6 +226,7 @@ class CdpPipe:
         except subprocess.TimeoutExpired:
             self._proc.kill()
             self._proc.wait()
+        self._stderr.close()
         self._profile.cleanup()
 
 

@@ -1631,6 +1631,82 @@ class TestRailHeaderLayoutInChromium(unittest.TestCase):
                           ("normal", "clip", None, json.dumps([["dot", "true", True]]))})
         self.assertTrue(any(r["head"]["bottom"] - r["head"]["top"] > 28 for r in others if r["ws"] == "attn-long"))
 
+def _focus_module() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("capture_readme_media_focus", PLUGIN_ROOT / "tools" / "capture_readme_media_focus.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# A stand-in browser for `--remote-debugging-pipe`: answers one CDP command read on fd 3 with a reply on fd 4, or
+# (`FAKE_CHROME_FAIL` set) reports a startup error on stderr and exits 3 before reading anything.
+_FAKE_BROWSER = """import json, os, sys
+if os.environ.get("FAKE_CHROME_FAIL"):
+    sys.stderr.write("fake-chrome: error while loading shared libraries: libnss3.so\\n")
+    sys.exit(3)
+buf = b""
+while b"\\0" not in buf:
+    buf += os.read(3, 4096)
+msg = json.loads(buf.split(b"\\0", 1)[0])
+os.write(4, json.dumps({"id": msg["id"], "result": {"product": "Fake/1"}}).encode() + b"\\0")
+os.read(3, 1)
+"""
+
+
+class TestCdpPipeLaunch(unittest.TestCase):
+    """The focus probe hands its DevTools pipe to the browser on fds 3 / 4 without any shell's descriptor syntax: it
+    starts under Ubuntu's dash as `/bin/sh` with high descriptors open, and a browser that dies at startup surfaces
+    its exit status and stderr instead of a bare broken pipe."""
+
+    def setUp(self) -> None:
+        import shutil
+        import tempfile
+
+        self.mod = _focus_module()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.browser = Path(tmp.name) / "fake-chrome"
+        self.browser.write_text(f"#!{sys.executable}\n{_FAKE_BROWSER}", encoding="utf-8")
+        self.browser.chmod(0o755)
+        # Ubuntu's /bin/sh is dash, which rejects multi-digit descriptors (`3<&10`): any shell launch runs under dash
+        # here when it is installed (CI's Ubuntu always has it), whatever this host's /bin/sh is.
+        dash = shutil.which("dash")
+        real = subprocess.Popen
+
+        def popen(args: Any, *a: Any, **kw: Any) -> Any:
+            if dash and isinstance(args, list) and args and args[0] in ("/bin/sh", "sh"):
+                args = [dash, *args[1:]]
+            return real(args, *a, **kw)
+
+        patcher = mock.patch.object(self.mod.subprocess, "Popen", popen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Hold 40 descriptors so the probe's own pipes land on two-digit numbers.
+        held = [os.pipe() for _ in range(20)]
+        self.addCleanup(lambda: [os.close(fd) for pair in held for fd in pair])
+
+    def test_the_browser_gets_the_pipe_on_fds_3_and_4_under_dash(self):
+        page = self.mod.CdpPipe(str(self.browser), 800, 600)
+        try:
+            self.assertEqual(page.send("Browser.getVersion", page=False), {"product": "Fake/1"})
+        finally:
+            page.close()
+
+    def test_a_browser_that_dies_at_startup_reports_its_exit_status_and_stderr(self):
+        with mock.patch.dict(os.environ, {"FAKE_CHROME_FAIL": "1"}):
+            page = self.mod.CdpPipe(str(self.browser), 800, 600)
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                page.send("Browser.getVersion", page=False)
+        finally:
+            page.close()
+        self.assertIn("exit status 3", str(raised.exception))
+        self.assertIn("libnss3.so", str(raised.exception))
+
+
 class TestKeyboardFocusInChromium(unittest.TestCase):
     """Native CDP key events drive `desktop/plugin.js` through the capture shim and the host's real React reconciler:
     the rail's keyboard-only verification flow keeps one visible focus, and both renderers settle the focus controls
