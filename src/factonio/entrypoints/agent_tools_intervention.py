@@ -1,7 +1,8 @@
 """Producer side of owner interventions: the worker tool ``factonio_request_intervention`` and the ``pre_tool_call``
 handoff check on ``kanban_block``. Thin shell: every rule (validation, run binding, when to refuse, the refusal text)
-lives in `projections.interventions`; this module only reads the worker env, ``kanban.db`` and ``trail.db`` and
-appends the reserved ``intervention_request`` Trail row.
+lives in `projections.interventions`; this module only reads the worker env, ``kanban.db`` (under a write lock it
+never writes through, see `_locked_window`) and ``trail.db`` and appends the reserved ``intervention_request`` Trail
+row.
 """
 
 from __future__ import annotations
@@ -10,8 +11,8 @@ import json
 import logging
 import os
 import threading
-from contextlib import closing
-from typing import Any, Optional
+from contextlib import closing, contextmanager
+from typing import Any, Iterator, Optional
 
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path, task_workstream
 from ..projections import interventions as iv
@@ -62,19 +63,14 @@ def _card_row(card_id: str) -> Optional[dict[str, Any]]:
     return dict(row) if row is not None else None
 
 
-def _card_facts(card_id: str) -> Optional[tuple[dict[str, Any], Optional[dict[str, Any]], Optional[int]]]:
-    """The Card row, its newest block event and its newest run id, from one read snapshot of ``kanban.db``."""
-    conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-    if conn is None:
+def _card_facts(conn: Any, card_id: str) -> Optional[tuple[dict[str, Any], Optional[dict[str, Any]], Optional[int]]]:
+    """The Card row, its newest block event and its newest run id, read on ``conn``."""
+    row = conn.execute(_CARD_SQL, (card_id,)).fetchone()
+    if row is None:
         return None
-    with closing(conn):
-        conn.execute("BEGIN")
-        row = conn.execute(_CARD_SQL, (card_id,)).fetchone()
-        if row is None:
-            return None
-        event = conn.execute("SELECT kind, run_id, payload FROM task_events WHERE task_id = ? AND kind IN "
-                             "('blocked', 'block_loop_detected') ORDER BY id DESC LIMIT 1", (card_id,)).fetchone()
-        latest = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (card_id,)).fetchone()[0]
+    event = conn.execute("SELECT kind, run_id, payload FROM task_events WHERE task_id = ? AND kind IN "
+                         "('blocked', 'block_loop_detected') ORDER BY id DESC LIMIT 1", (card_id,)).fetchone()
+    latest = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (card_id,)).fetchone()[0]
     block = None
     if event is not None:
         try:
@@ -94,42 +90,55 @@ def _request_rows() -> list[dict[str, Any]]:
 # --- the worker tool ------------------------------------------------------------------------------------------
 
 
-def _bound_card() -> tuple[str, int, dict[str, Any], str]:
-    """The worker's own Card id, run id, row and request window (`interventions.request_window`); ``PermissionError``
-    outside the Card's current worker run or its own ``needs_input`` block."""
+def _env_binding() -> tuple[str, int]:
     card_id, run_id = _env_card(), _env_run()
     if not card_id or run_id is None:
         raise PermissionError(f"{REQUEST_TOOL} runs only in a Kanban worker run (HERMES_KANBAN_TASK and "
                               "HERMES_KANBAN_RUN_ID); nothing was written.")
-    facts = _card_facts(card_id)
-    window = iv.request_window(facts[0], facts[1], facts[2], run_id) if facts is not None else None
-    if facts is None or window is None:
-        raise PermissionError(f"{REQUEST_TOOL}: Card {card_id} is not running in run {run_id} (nor blocked by that "
-                              "run's own needs_input block); nothing was written.")
-    return card_id, run_id, facts[0], window
+    return card_id, run_id
+
+
+@contextmanager
+def _locked_window(card_id: str, run_id: int) -> Iterator[tuple[dict[str, Any], str]]:
+    """The Card row and request window (`interventions.request_window`), held authoritative until the block exits.
+
+    Reads the Card under a ``kanban.db`` write lock (Hermes ``write_txn``, no Kanban write), kept until the caller's
+    Trail append commits, so an unblock, claim or close of the Card waits for it instead of slipping in between.
+    Lock order is always ``kanban.db`` then ``trail.db``. ``PermissionError`` outside the Card's current worker run
+    or its own ``needs_input`` block."""
+    from hermes_cli.kanban_db_connect import connect_closing, write_txn
+
+    with connect_closing(db_path=resolve_kanban_db_path()) as conn, write_txn(conn):
+        facts = _card_facts(conn, card_id)
+        window = iv.request_window(facts[0], facts[1], facts[2], run_id) if facts is not None else None
+        if facts is None or window is None:
+            raise PermissionError(f"{REQUEST_TOOL}: Card {card_id} is not running in run {run_id} (nor blocked by "
+                                  "that run's own needs_input block); nothing was written.")
+        yield facts[0], window
 
 
 def tool_request_intervention(args: dict[str, Any], **_: Any) -> dict[str, Any]:
     """Validate one owner request and append it as the Card's ``intervention_request`` for the current run. A second
     request of the same run supersedes the first, also after that run's own ``needs_input`` block (a correction).
     Invalid input returns ``{ok: false, errors}`` and writes nothing."""
-    card_id, run_id, row, window = _bound_card()
+    card_id, run_id = _env_binding()
     request, errors = iv.request_from_args(args, run_id)
     if request is None:
         return {"ok": False, "errors": errors, "written": False}
-    workstream = task_workstream(row)
     previous: list[Optional[str]] = [None]
+    with _locked_window(card_id, run_id) as (row, window):
 
-    def chain(rows: list[dict[str, Any]]) -> Optional[str]:
-        previous[0] = iv.current_request_id(rows, card_id, run_id)
-        if previous[0] is None and window == "blocked":
-            raise PermissionError(f"{REQUEST_TOOL}: run {run_id} of Card {card_id} recorded no request to correct "
-                                  "before its block; nothing was written.")
-        return previous[0]
+        def chain(rows: list[dict[str, Any]]) -> Optional[str]:
+            previous[0] = iv.current_request_id(rows, card_id, run_id)
+            if previous[0] is None and window == "blocked":
+                raise PermissionError(f"{REQUEST_TOOL}: run {run_id} of Card {card_id} recorded no request to "
+                                      "correct before its block; nothing was written.")
+            return previous[0]
 
-    written = log_decision_superseding(
-        iv.REQUEST_DECISION, chain=chain, phase=_TRAIL_PHASES.get(classify_phase(row)), actor="worker",
-        card_id=card_id, workstream=workstream or None, why=request["headline"], result="recorded", evidence=request)
+        written = log_decision_superseding(
+            iv.REQUEST_DECISION, chain=chain, phase=_TRAIL_PHASES.get(classify_phase(row)), actor="worker",
+            card_id=card_id, workstream=task_workstream(row) or None, why=request["headline"], result="recorded",
+            evidence=request)
     return {"ok": True, "request_id": written["id"], "card_id": card_id, "run_id": run_id, "kind": request["kind"],
             "supersedes_id": previous[0], "next": (
                 "Call kanban_block with kind \"needs_input\"; the owner sees this request, not only the reason."

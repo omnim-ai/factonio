@@ -1006,22 +1006,34 @@ class TestInterventionProducer(unittest.TestCase):
         (hook,) = self.mgr._hooks["pre_tool_call"]
         return hook.__globals__["handoff_directive"].__globals__
 
+    def _tool(self) -> dict[str, Any]:
+        """The globals of the `agent_tools_intervention` module the registered request tool actually calls (a Card
+        start re-registers the tools, so resolve after it)."""
+        from tools.registry import registry
+
+        entry = registry.get_entry("factonio_request_intervention", scope=self.mgr.scope_key)
+        assert entry is not None
+        (spec,) = [c.cell_contents for c in entry.handler.__closure__ or () if hasattr(c.cell_contents, "handler")]
+        return spec.handler.__globals__
+
     def test_overlapping_requests_of_one_run_keep_one_unforked_chain(self):
         import threading
         from concurrent.futures import ThreadPoolExecutor
         from unittest import mock
 
         card, run = self._card()
-        shell, barrier = self._shell(), threading.Barrier(4)
+        shell, barrier, raced = self._tool(), threading.Barrier(4), []
         validate = shell["iv"].request_from_args
 
         def together(args: Any, run_id: int) -> Any:  # every call validated, then all race for the append
             out = validate(args, run_id)
             barrier.wait(timeout=15)
+            raced.append(run_id)
             return out
 
         with mock.patch.object(shell["iv"], "request_from_args", together), ThreadPoolExecutor(4) as pool:
             outs = list(pool.map(lambda n: self._request(card, run, headline=f"Parallel {n}"), range(4)))
+        self.assertEqual(raced, [run] * 4)  # the patch reached the registered tool: all four overlapped
         final = self._request(card, run, headline="Final correction")
         rows = self._rows(card)
         self.assertTrue(all(o["ok"] for o in outs + [final]))
@@ -1059,6 +1071,118 @@ class TestInterventionProducer(unittest.TestCase):
         self.assertEqual(messages, ["BLOCKED: kanban_block needs_input handoff (1 of 2): ",
                                     "BLOCKED: kanban_block needs_input handoff (2 of 2): "])
         self.assertEqual(self._block(card, run), [])
+
+    def _blocked_with_request(self) -> tuple[str, int, dict]:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        card, run = self._card()
+        first = self._request(card, run)
+        with connect_closing() as conn:
+            self.assertTrue(kb.block_task(conn, card, reason="r", kind="needs_input"))
+        return card, run, first
+
+    def test_a_correction_validated_before_a_resume_or_close_is_refused_at_commit(self):
+        from unittest import mock
+
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        def resume(conn: Any, card: str) -> None:
+            self.assertTrue(kb.unblock_task(conn, card))
+            self.assertIsNotNone(kb.claim_task(conn, card))
+
+        def close(conn: Any, card: str) -> None:
+            self.assertTrue(kb.complete_task(conn, card, result="done", force=True))
+
+        for name, change in (("resume", resume), ("close", close)):
+            with self.subTest(name):
+                card, run, first = self._blocked_with_request()
+                shell = self._tool()
+                validate = shell["iv"].request_from_args
+
+                def paused(args: Any, run_id: int, card: str = card, change: Any = change, validate: Any = validate) -> Any:
+                    with connect_closing() as conn:  # the Card moves on after this call's binding, before its append
+                        change(conn, card)
+                    return validate(args, run_id)
+
+                with mock.patch.object(shell["iv"], "request_from_args", paused):
+                    out = self._request(card, run, headline="Stale correction")
+                self.assertFalse(out.get("ok"), out)
+                self.assertIn("is not running in run", out["error"])
+                self.assertEqual([(r["id"], r["superseded_by"]) for r in self._rows(card)], [(first["request_id"], [])])
+
+    def test_a_resume_waits_for_a_correction_already_inside_its_trail_append(self):
+        import threading
+        from unittest import mock
+
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        card, run, first = self._blocked_with_request()
+        shell, inside, release = self._tool(), threading.Event(), threading.Event()
+        current = shell["iv"].current_request_id
+        order: list[str] = []
+
+        def held(*args: Any) -> Any:  # inside the Trail transaction, under the kanban.db lock
+            inside.set()
+            self.assertTrue(release.wait(15))
+            return current(*args)
+
+        def resume() -> None:
+            self.assertTrue(inside.wait(15))
+            with connect_closing() as conn:
+                self.assertTrue(kb.unblock_task(conn, card))
+                self.assertIsNotNone(kb.claim_task(conn, card))
+            order.append("resumed")
+
+        with mock.patch.object(shell["iv"], "current_request_id", held):
+            thread = threading.Thread(target=resume)
+            thread.start()
+            threading.Timer(0.5, release.set).start()
+            fixed = self._request(card, run, headline="Correction in flight")
+            order.append("corrected")
+            thread.join(30)
+        self.assertEqual(order, ["corrected", "resumed"])
+        self.assertEqual((fixed["ok"], fixed["supersedes_id"]), (True, first["request_id"]))
+        self.assertEqual(_task(card).status, "running")
+        self.assertIn("is not running in run", self._request(card, run, headline="Too late")["error"])
+        self.assertEqual([r["id"] for r in self._rows(card) if not r["is_superseded"]], [fixed["request_id"]])
+
+    _OVERLAP = (
+        "import json, sys, threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n"
+        "from hermes_cli import plugins\nplugins.discover_plugins(force=True)\n"
+        "(hook,) = plugins.get_plugin_manager()._hooks['pre_tool_call']\n"
+        "shell = hook.__globals__['handoff_directive'].__globals__\nread, gate = shell['_has_request'], threading.Barrier(3)\n"
+        "shell['_has_request'] = lambda *a: (time.sleep(0.3), read(*a))[1]  # every call still checking together\n"
+        "def call(n):\n    gate.wait(15)\n    ids = {'tool_call_id': f'call_{n}', 'turn_id': 't'} if sys.argv[1] == 'ids' else {}\n"
+        "    return plugins.get_pre_tool_call_directive('kanban_block', {'reason': 'r', 'kind': 'needs_input'}, **ids)[1]\n"
+        "with ThreadPoolExecutor(3) as pool:\n    print(json.dumps(list(pool.map(call, range(3)))))\n")
+
+    def test_overlapping_registered_handoff_calls_through_the_host_dispatcher(self):
+        """Three overlapping `kanban_block` needs_input calls in a fresh worker process, through Hermes's own
+        `pre_tool_call` dispatcher. With the distinct `tool_call_id` every model tool call carries: refusal 1 of 2,
+        2 of 2, then the block proceeds. Without call ids the host keys the calls as one and fails the overlapping
+        ones closed before the plugin runs (host limit, base included): the plugin still refuses at most once."""
+        import subprocess
+
+        card, run = self._card()
+        env = {**os.environ, "HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run),
+               "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+
+        def overlap(mode: str) -> list[Any]:
+            done = subprocess.run([sys.executable, "-c", self._OVERLAP, mode], env=env, capture_output=True, text=True,
+                                  timeout=120, check=True)
+            return sorted(json.loads(done.stdout.strip().splitlines()[-1]), key=str)
+
+        def kinds(results: list[Any]) -> list[str]:
+            return ["proceed" if m is None else m[:52] if m.startswith("BLOCKED: kanban_block") else
+                    "host" if m.startswith("pre_tool_call plugin 'factonio' timed out or is still running") else m
+                    for m in results]
+
+        refusal, host = "BLOCKED: kanban_block needs_input handoff ({} of 2): ", "host"
+        self.assertEqual(kinds(overlap("ids")), [refusal.format(1), refusal.format(2), "proceed"])
+        self.assertEqual(kinds(overlap("none")), [refusal.format(1), host, host])  # a fresh process: own count
 
     def test_needs_input_block_is_refused_twice_without_a_request_then_proceeds(self):
         card, run = self._card()
