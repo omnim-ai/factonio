@@ -100,6 +100,10 @@ export interface UnitRowProps {
   focus: unknown
 }
 
+/** The row's `↗`: an open Unit leads to the Unit (its stage detail links the stage); a folded one to its stage. */
+const unitHref = (p: UnitRowProps, stage: string | null) =>
+  inspectorHref(p.workstream, p.unit.key, p.open ? null : stage ?? p.unit.featured_stage)
+
 /**
  * A unit disclosure row rendered from the list summary alone: a click opens or closes its Signal Spine in place and
  * never navigates, at any width. Only the `↗` (and "Open in Inspector ↗" inside the spine) changes the main canvas.
@@ -127,7 +131,7 @@ export function UnitRow(p: UnitRowProps) {
         <RightSlot key="r" unit={p.unit} />
         {isQuiet(p.unit) ? null : <Line2 key="l2" unit={p.unit} taxonomy={p.taxonomy} />}
       </button>
-      <NavLink key="open" className="fc2-u-open" href={inspectorHref(p.workstream, key, current ?? p.unit.featured_stage)}
+      <NavLink key="open" className="fc2-u-open" href={unitHref(p, current)}
         label={`Open ${p.unit.title} in the Inspector`} current={shown}>{null}</NavLink>
     </div>
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>

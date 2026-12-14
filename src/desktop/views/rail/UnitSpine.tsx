@@ -9,7 +9,7 @@ import { openExternalUrl } from '../../api/host'
 import type { RailScope } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { gateHref, inspectorHref } from '../../api/routes'
-import { useRef, useState } from '../../api/runtime'
+import { useEffect, useRef, useState } from '../../api/runtime'
 import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
@@ -394,10 +394,12 @@ export function UnitSpine(p: SpineProps) {
   const earlier = useEarlier()
   const open = p.unit.stage_flow.find(s => s.stage === p.stage) ?? null
   const peekId = (s: StageV2) => `${p.bodyId}-${s.stage}`
+  // Escape hands focus back to the closed stage's row after the commit, so a host that rebuilds the row still focuses it.
+  const [refocus, setRefocus] = useState<{ stage: StageCode } | null>(null)
+  useEffect(() => { if (refocus !== null) rows.current[refocus.stage]?.focus() }, [refocus])
   const close = () => {
-    const at = p.stage
+    if (p.stage !== null) setRefocus({ stage: p.stage })
     p.onStage(null)
-    try { if (at !== null) rows.current[at]?.focus() } catch { /* focus is best-effort */ }
   }
   const common = { ctx: p.ctx, unit: p.unit, taxonomy: p.taxonomy }
   const detail = open === null ? null : <StageDetail key="d" {...common} {...earlier(open.stage)} histId={`${peekId(open)}-h`} stage={open} id={peekId(open)} workstream={p.workstream} heading={p.wide} onClose={close} />

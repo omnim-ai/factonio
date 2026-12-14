@@ -215,7 +215,7 @@ describe('unit Signal Spine', () => {
       const side = find(tree, hasCls('fc2-u-side'))
       const inSide = side === null ? null : find(side.node, hasCls('fc2-sp-peek'))
       expect([width, inSide !== null, find(stageRow(tree, 'merge_gate'), hasCls('fc2-sp-peek'))]).toEqual([width, width >= 560, null])
-      // Another stage replaces it (one per unit); the row's ↗ follows the open stage. Earlier rounds fold behind one
+      // Another stage replaces it (one per unit); the open row's ↗ stays the Unit, the detail links its stage. Earlier rounds fold behind one
       // counted disclosure that opens in place.
       fire(find(tree, n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'build'))
       tree = m.render()
@@ -224,15 +224,15 @@ describe('unit Signal Spine', () => {
       fire(find(tree, byAttr('data-action', 'earlier-rounds')))
       tree = m.render()
       expect(normText(get(tree, hasCls('fc2-sp-peek')))).toContain('Earlier rounds (1) Round 1 6m 54s Code Check: Reject Open Build in Inspector ↗')
-      expect(get(section(tree, 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=build')
+      expect(get(section(tree, 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1')
       expect(find(get(tree, hasCls('fc2-u-foot')), n => n.type === 'a')).toBe(null)
       // Escape closes it and hands focus back to its stage row.
       expect(keydown(get(tree, hasCls('fc2-sp-peek')), 'Escape').prevented).toBe(true)
       tree = m.render()
-      expect([find(tree, hasCls('fc2-sp-peek')), m.focusLog.at(-1)?.startsWith('Build'), env.navigations]).toEqual([null, true, []])
+      expect([find(tree, hasCls('fc2-sp-peek')), m.focused()?.startsWith('Build'), env.navigations]).toEqual([null, true, []])
       expect(keydown(get(tree, hasCls('fc2-u-body')), 'Enter').prevented).toBe(false)
-      // Closed by the owner, it stays closed; the row's ↗ falls back to the served featured stage.
-      expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
+      // Closed by the owner, it stays closed; the open row's ↗ is still the Unit (no stage).
+      expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1')
     }
   })
 

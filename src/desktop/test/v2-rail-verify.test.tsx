@@ -209,16 +209,34 @@ describe('rail verification clarity', () => {
     }
   })
 
-  test('no two Inspector links in the open Unit lead to the same address; Escape closes the detail and refocuses its row', () => {
+  test('no two Inspector links in the open Unit lead to the same address: its ↗ is the Unit, the detail its stage; the folded Unit keeps its target', () => {
+    const UNIT = '/factonio?tab=work&ws=ws&unit=pr%3A41'
+    const hrefs = (m: Mounted) => findAll(get(m.render(), hasCls('fc2-u')), n => n.type === 'a').map(h => h.node.props['href'] as string)
+    const toggleUnit = (m: Mounted) => fire(find(m.render(), byAttr('data-action', 'toggle-unit')))
     for (const width of WIDTHS) {
       const m = open(detailUnit(), width)
-      for (const code of ['build', 'ai_verification', 'merge_gate']) {
+      expect([width, hrefs(m)]).toEqual([width, [UNIT, `${UNIT}&stage=merge_gate`]])
+      for (const code of ['build', 'mechanical_verification', 'ai_verification', 'merge_gate']) {
         openStage(m, code)
-        const hrefs = findAll(body(m), n => n.type === 'a').map(h => h.node.props['href'] as string)
-        expect([width, code, hrefs.length, new Set(hrefs).size]).toEqual([width, code, 1, 1])
+        expect([width, code, hrefs(m), new Set(hrefs(m)).size]).toEqual([width, code, [UNIT, `${UNIT}&stage=${code}`], 2])
       }
       expect(keydown(get(body(m), hasCls('fc2-sp-peek')), 'Escape').prevented).toBe(true)
-      expect([find(body(m), hasCls('fc2-sp-peek')), m.focusLog.at(-1)?.startsWith('Merge Gate')]).toEqual([null, true])
+      expect([find(body(m), hasCls('fc2-sp-peek')), m.focusLog.at(-1)?.startsWith('Merge Gate'), hrefs(m)]).toEqual([null, true, [UNIT]])
+      toggleUnit(m)
+      expect([width, hrefs(m)]).toEqual([width, [`${UNIT}&stage=merge_gate`]])
+      toggleUnit(m)
+      expect([width, hrefs(m)]).toEqual([width, [UNIT, `${UNIT}&stage=merge_gate`]])
+    }
+  })
+
+  test('Escape from the focused Earlier rounds closes AI Verification and its row holds focus after the rebuild', () => {
+    for (const width of WIDTHS) {
+      const m = open(detailUnit(), width)
+      openStage(m, 'ai_verification')
+      fire(find(body(m), byAttr('data-action', 'earlier-rounds')))
+      expect(keydown(get(body(m), hasCls('fc2-sp-peek')), 'Escape')).toEqual({ stopped: true, prevented: true })
+      expect([width, find(body(m), hasCls('fc2-sp-peek')), m.focused()?.startsWith('AI Verification')]).toEqual([width, null, true])
+      expect(stageBtn(m, 'ai_verification').props['aria-expanded']).toBe('false')
     }
   })
 
