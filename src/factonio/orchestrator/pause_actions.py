@@ -70,7 +70,7 @@ def _forge_rows(workstream: str, since: Optional[str]) -> list[dict[str, Any]]:
     if since is None:
         return []
     rows = [r for name in FORGE_DECISIONS for r in query_decisions_by_name(name, workstream=workstream, since=since)]
-    return forge_operations(sorted(rows, key=lambda r: str(r.get("ts") or ""), reverse=True), since)
+    return forge_operations(rows, since)
 
 def _sent_since(tasks: list[dict[str, Any]]) -> Optional[str]:
     started = [t["started_at"] for t in work_cards(tasks) if t["status"] == "running" and t.get("started_at")]

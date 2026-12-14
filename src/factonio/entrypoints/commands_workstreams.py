@@ -207,11 +207,16 @@ def _settings_lines(res: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _count(value: Any) -> Any:
+    """A served count, or ``unknown`` when the server could not read it (``None``); never shown as zero."""
+    return "unknown" if value is None else value
+
+
 def _pause_lines(res: dict[str, Any]) -> list[str]:
     pause = res.get("pause")
     if pause:
         return [f"{pause['status']} (decision {pause['decision_id']}): {len(pause['running'])} running, "
-                f"{len(pause['held'])} held, {pause['pending_decisions']} waiting for your decision. Resume: hermes "
+                f"{len(pause['held'])} held, {_count(pause['pending_decisions'])} waiting for your decision. Resume: hermes "
                 f"factonio resume {res['workstream']}"]
     return [f"Warning: {res['pause_error']}"] if res.get("pause_error") else []
 
@@ -729,7 +734,7 @@ def _print_pause(res: dict[str, Any]) -> None:
     print(f"Workstream {res['workstream']} {head} (decision {res['decision_id']}).")
     print(f"  still running: {_ids(res.get('running'))}")
     print(f"  held: {_ids(res.get('held'))}")
-    print(f"  waiting for your decision: {res.get('pending_decisions')}")
+    print(f"  waiting for your decision: {_count(res.get('pending_decisions'))}")
     sent = res.get("forge_operations") or []
     print(f"  already sent to the forge: {len(sent)}")
     for op in sent:
@@ -745,7 +750,7 @@ def _print_resume(res: dict[str, Any]) -> None:
     print(f"  not run (out of date): {_ids(res.get('invalidated'))}")
     print(f"  started: {_ids(res.get('started'))}")
     print(f"  unblocked: {_ids(res.get('unblocked'))}")
-    print(f"  waiting for your decision: {res.get('pending_decisions')}")
+    print(f"  waiting for your decision: {_count(res.get('pending_decisions'))}")
     for step in res.get("next_steps") or []:
         print(f"  next: {step}")
 

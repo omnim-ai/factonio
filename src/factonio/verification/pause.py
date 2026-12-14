@@ -250,7 +250,7 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
     """Forge writes the Trail recorded at or after ``since`` (ISO-8601), newest first, as
     ``{card_id, kind, url, head_sha}``; refused or failed attempts sent nothing and are skipped."""
     out = []
-    for row in rows:
+    for row in sorted(rows, key=lambda r: str(r.get("ts") or ""), reverse=True):
         sent = FORGE_DECISIONS.get(str(row.get("decision") or ""))
         if sent is None or row.get("result") not in sent or str(row.get("ts") or "") < since:
             continue

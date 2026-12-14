@@ -328,6 +328,8 @@ def spawn_arena(
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
     workstream_arg = workstream
     workstream = workstream or validate_workstream_slug(make_workstream(slug, label=short_title))
+    if not workstream_arg:  # a derived name may be an existing, paused Workstream
+        _guard_not_paused(workstream, board)
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = arena_dir_path(workstream, arena_id)
     manifest_path = arena_dir / MANIFEST_NAME

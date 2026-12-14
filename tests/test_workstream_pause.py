@@ -255,8 +255,8 @@ class TestPauseCore(unittest.TestCase):
                 {"decision": "land_change", "result": "merged", "ts": "2026-01-01", "evidence": {}},
                 {"decision": "note", "result": "published", "ts": "2026-01-04", "evidence": {}}]
         self.assertEqual(forge_operations(rows, "2026-01-01"), [
-            {"card_id": "t_1", "kind": "publish_change", "url": "https://x/pull/1", "head_sha": SHA_A},
             {"card_id": None, "kind": "restack_change", "url": None, "head_sha": SHA_B},
+            {"card_id": "t_1", "kind": "publish_change", "url": "https://x/pull/1", "head_sha": SHA_A},
             {"card_id": None, "kind": "land_change", "url": None, "head_sha": None}])
 
 
@@ -433,6 +433,25 @@ class TestSpawnRefusalsWhilePaused(unittest.TestCase):
             with _board() as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], before)
             self.assertEqual(_rows("spawn_build") + _rows("spawn_verify"), [])
+
+    def test_an_arena_whose_derived_workstream_is_paused_refuses(self):
+        from factonio.arena import arena
+        from factonio.foundation.validators import make_workstream
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home() as home:
+            _repo, entry = _register_repo(home)
+            derived = make_workstream(entry["slug"], label="request")
+            with _board() as conn:
+                _create(conn, "[build] seed", ws=derived)
+            decision = A.pause_workstream(derived)["decision_id"]
+            with _board() as conn:
+                before = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            with self.assertRaisesRegex(ValueError, f"paused \\(decision {decision}\\)"):
+                arena.spawn_arena(entry["slug"], None, "request",
+                                  candidate_models=["openai/gpt-5", "anthropic/claude-opus-4-6"])
+            with _board() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], before)
 
     def test_verify_cli_refuses_and_exits_1(self):
         from factonio.entrypoints.commands_workstreams import handle_verify
@@ -1114,6 +1133,13 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines()[1:], [
             "Warning: bad policy", "Warning: bad ci", "Warning: bad merge", "Warning: trail unreadable",
             "  Panel p1: pending (1/3 lanes done)"])
+        res.update(pause_error=None, pause={"status": "Resume incomplete", "decision_id": "d_r", "running": [],
+                                             "held": ["t_1"], "pending_decisions": None})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _print_status(res)
+        self.assertIn("Resume incomplete (decision d_r): 0 running, 1 held, unknown waiting for your decision. "
+                      f"Resume: hermes factonio resume {WS}", out.getvalue().splitlines())
 
 
 class TestPluginHooks(unittest.TestCase):
