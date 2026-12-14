@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from typing import Any, Iterator
@@ -341,15 +344,71 @@ def _restore(tables: tuple[Any, ...]) -> None:
     store._LOADED.update(tables[3])
 
 
+# The `property-tests` hook runs in a clean room (stdlib, Hypothesis, ruamel; no Hermes), so the restart property
+# writes the Kanban tables the read path selects itself and, only where Hermes is absent, stands in for the two
+# Hermes calls that path makes: the HERMES_HOME it resolves and the (empty) config of an isolated home.
+_KANBAN_DDL = """
+CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT, assignee TEXT, status TEXT NOT NULL,
+  created_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER, tenant TEXT, result TEXT, skills TEXT,
+  session_id TEXT, model_override TEXT, provider_override TEXT, block_kind TEXT);
+CREATE TABLE task_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, profile TEXT, status TEXT NOT NULL,
+  started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, metadata TEXT);
+CREATE TABLE task_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, author TEXT NOT NULL,
+  body TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id INTEGER, kind TEXT NOT NULL,
+  payload TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE task_links (parent_id TEXT NOT NULL, child_id TEXT NOT NULL, PRIMARY KEY (parent_id, child_id));
+"""
+
+
+@contextlib.contextmanager
+def _hermes_stand_ins() -> Iterator[None]:
+    """``hermes_constants`` / ``hermes_cli.config`` stand-ins for the modules this interpreter cannot import (only
+    those keys are added and removed: modules imported meanwhile stay loaded)."""
+    out: dict[str, types.ModuleType] = {}
+    if importlib.util.find_spec("hermes_constants") is None:
+        out["hermes_constants"] = types.ModuleType("hermes_constants")
+        out["hermes_constants"].__dict__.update(get_hermes_home=lambda: Path(os.environ["HERMES_HOME"]))
+    if importlib.util.find_spec("hermes_cli") is None:
+        out["hermes_cli"] = types.ModuleType("hermes_cli")  # no submodules: `kanban_db_path` falls back to the env
+        out["hermes_cli.config"] = types.ModuleType("hermes_cli.config")
+        out["hermes_cli.config"].__dict__.update(load_config_readonly=dict)  # an isolated home has no config.yaml
+    sys.modules.update(out)
+    try:
+        yield
+    finally:
+        for name in out:
+            sys.modules.pop(name, None)
+
+
+def _kanban(home: Path) -> Any:
+    return contextlib.closing(sqlite3.connect(home / "kanban.db"))
+
+
+@contextlib.contextmanager
+def _clean_room_home() -> Iterator[Path]:
+    """`_home` seeded like `_seed` without Hermes: the same cards (raw SQL) and summaries."""
+    from tests import test_summary_api_enrichment as enrichment
+
+    with _hermes_stand_ins(), _home() as home:
+        now = time.time()
+        with _kanban(home) as conn, conn:
+            conn.executescript(_KANBAN_DDL)
+            enrichment._insert_cards(conn, now)
+        enrichment._seed_summaries(now)
+        yield home
+
+
 def _change(home: Path, kind: str, n: int) -> None:
     """One history change of the restart property (``n`` keeps repeated changes distinct)."""
     from factonio import summaries, trail
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
 
-    if kind == "comment":
-        with connect_closing() as conn:
-            kb.add_comment(conn, "t_def", "tester", f"change {n}")
+    if kind == "comment":  # the rows Hermes `kanban_db.add_comment` writes
+        with _kanban(home) as conn, conn:
+            conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES ('t_def', 'tester', ?, ?)",
+                         (f"change {n}", int(time.time())))
+            conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES ('t_def', 'commented', ?, ?)",
+                         (json.dumps({"author": "tester", "len": len(f"change {n}")}), int(time.time())))
     elif kind == "trail":
         trail.log_decision("approve_design", workstream="acme-api-other", phase="design", why=f"change {n}",
                            evidence={})
@@ -384,9 +443,8 @@ class TestStoreProperties(unittest.TestCase):
         @settings(max_examples=12, deadline=None, derandomize=True, database=None)
         @given(st.lists(st.sampled_from(("comment", "trail", "summary", "unrelated", "none")), min_size=1, max_size=4))
         def test_restarts_serve_empty_store_bodies_and_project_what_a_live_process_projects(self, steps):
-            with _home() as home:
-                _seed(home)
-                _projected()
+            with _clean_room_home() as home:
+                self.assertEqual(_projected()[0], ["acme-api-names", "acme-api-other"])  # never a vacuous history
                 live = _tables()
                 for n, kind in enumerate(steps):
                     _change(home, kind, n)
