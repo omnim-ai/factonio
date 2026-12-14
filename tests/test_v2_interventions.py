@@ -463,6 +463,163 @@ class TestInterventionRoutes(unittest.TestCase):
         self.assertGreater(counts[0], 0)
 
 
+# --- detail on demand: `GET /v2/inbox/{item_id}` ------------------------------------------------------------------
+
+
+class TestServedLines(unittest.TestCase):
+    def test_lines_are_withheld_one_by_one_and_the_cut_is_explicit(self):
+        from factonio.projections import served
+
+        text = "Which cases?\nsee /srv/acme/README.md\nread the holdout first\n\x1b[31mred\nOption 2: rebuild"
+        out = served.served_lines(text, served.path_markers(["/srv/acme"]), max_bytes=1024)
+        self.assertEqual(out, ("Which cases?\n[redacted]\n[redacted]\n[redacted]\nOption 2: rebuild", False, 3))
+        host = served.served_lines("ok\nat /opt/x/y.py:3", (), max_bytes=1024, host_paths=True)
+        self.assertEqual((host.text, host.withheld_lines), ("ok\n[redacted]", 1))
+        self.assertEqual(served.served_lines("a hol\ndout/x", (), max_bytes=1024).text, "[redacted]")
+        cut = served.served_lines("é" * 10, (), max_bytes=5)
+        self.assertEqual((cut.text, cut.truncated, cut.withheld_lines), ("éé", True, 0))
+
+
+def _detail(**params: Any) -> tuple[int, dict[str, Any]]:
+    item_id = params.pop("item_id")
+    res = fx._client()[1].get(f"{fx.API}/v2/inbox/{item_id}", params=params)
+    return res.status_code, res.json()
+
+
+class TestInterventionDetail(unittest.TestCase):
+    def test_answered_then_parked_card_serves_its_full_message_and_earlier_decision(self):
+        from factonio import trail
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            ti._register(home)
+            run1 = _seed(home, conn, "t_cold")
+            asked = trail.log_decision("intervention_request", card_id="t_cold", workstream="ws-iv", actor="worker",
+                                       why="ask", result="recorded", evidence=_request(run1))
+            reason = "\n".join([f"Line {n}: which cold cases must stay under 2 s?" for n in range(40)]
+                               + [f"Checked {home}/dev/sample/AGENTS.md", "Read the holdout scenario first",
+                                  "Options 2 and 3 are in the comment."])
+            self.assertTrue(kanban_db.block_task(conn, "t_cold", reason=reason, kind="needs_input"))
+            listed = _items()["t_cold"]
+            self.assertTrue(listed["intervention"]["message_clipped"])
+            status, body = _detail(item_id=listed["id"])
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["item"], listed)
+            self.assertEqual(body["message"]["text"].split("\n"),
+                             [*reason.split("\n")[:40], "Checked [path]", "[redacted]",
+                              "Options 2 and 3 are in the comment."])
+            self.assertEqual((body["message"]["truncated"], body["message"]["withheld_lines"],
+                              body["message"]["author"]), (False, 1, "factonio"))
+            self.assertEqual((body["attempts"], body["evidence"]), (_request()["attempts"], _request()["evidence"]))
+            self.assertEqual((body["prior"], body["prior_total"], body["meta"]["request_id"],
+                              body["meta"]["run_id"]), ([], 0, asked["id"], run1))
+            kanban_db.add_comment(conn, "t_cold", "tozes", "Restart at 1x and 2x, rebuild at 1x.")
+            kanban_db.add_comment(conn, "t_cold", "factonio", "worker note")
+            trail.log_decision("pivot", card_id="t_cold", workstream="ws-iv", actor="orchestrator",
+                               why="Owner chose restart at 1x and 2x", result="recorded")
+            self.assertTrue(kanban_db.unblock_task(conn, "t_cold"))
+            run2 = int(kanban_db.claim_task(conn, "t_cold").current_run_id)
+            drift = trail.log_decision("role_drift", card_id="t_cold", workstream="ws-iv", actor="worker",
+                                       phase="define", result="blocked", why="drift", evidence={
+                                           "run_id": run2, "checkouts": [{"path": str(home / "dev" / "sample"),
+                                                                          "files": ["AGENTS.md"], "count": 1}]})
+            self.assertTrue(kanban_db.block_task(conn, "t_cold", reason="role_drift", kind="needs_input"))
+            listed = _items()["t_cold"]
+            status, body = _detail(item_id=listed["id"])
+            self.assertEqual((status, body["item"], body["message"]["text"]), (200, listed, "role_drift"))
+            self.assertEqual((body["attempts"], body["evidence"], body["meta"]["request_id"], body["meta"]["run_id"]),
+                             ([], [], drift["id"], run2))
+            self.assertEqual(body["prior_total"], 1)
+            prior = body["prior"][0]
+            self.assertEqual((prior["type"], prior["headline"], prior["closed"]["how"]),
+                             ("decision", "Which cold cases must stay under 2 s?", "unblocked"))
+            self.assertIn("Checked [path]\n[redacted]\nOptions 2", prior["message"])
+            self.assertEqual([(r["author"], r["text"], r["by_worker"]) for r in prior["replies"]],
+                             [("tozes", "Restart at 1x and 2x, rebuild at 1x.", False)])
+            self.assertEqual([(d["label"], d["why"]) for d in prior["decisions"]],
+                             [("Pivot", "Owner chose restart at 1x and 2x")])
+            self.assertEqual(([r["index"] for r in body["runs"]], body["meta"]["workstream"]), ([1, 2], "ws-iv"))
+            self.assertNotIn(str(home), json.dumps(body))
+
+    def test_contract_errors_capability_and_bounds(self):
+        from factonio import trail
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            ti._seed_mixed(home)
+            run = _seed(home, conn, "t_long", offset=5)
+            trail.log_decision("pivot", card_id="t_long", why="w", result="recorded")
+            self.assertTrue(kanban_db.block_task(conn, "t_long", reason="x" * (70 * 1024), kind="needs_input"))
+            for n in range(55):
+                conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                             ("t_long", "tozes", f"comment {n}\n" + "y" * 9000, 1_790_000_000 + n))
+            conn.commit()
+            items = {i["card_id"]: i for i in fx._client()[1].get(f"{fx.API}/v2/inbox").json()["items"]}
+            status, body = _detail(item_id=items["t_long"]["id"])
+            self.assertEqual(status, 200, body)
+            self.assertEqual((len(body["message"]["text"].encode()), body["message"]["truncated"]), (64 * 1024, True))
+            self.assertEqual((len(body["comments"]), body["comments_total"], body["comments"][0]["text"][:10],
+                              body["comments"][0]["truncated"]), (50, 55, "comment 5\n", True))
+            self.assertEqual(body["meta"]["run_id"], run)
+            gate = _detail(item_id=items["t_ds"]["id"])[1]
+            self.assertEqual((gate["item"]["kind"], gate["message"], gate["comments"], gate["prior"]),
+                             ("approve_design", None, [], []))
+            for item_id, params, code in (("reply_blocked-0000000000000000", {}, (404, "not_found")),
+                                          ("REPLY-xyz", {}, (422, "invalid_request")),
+                                          (items["t_long"]["id"], {"x": "1"}, (422, "invalid_request")),
+                                          (items["t_long"]["id"], {"profile": "factonio"}, (200, None))):
+                with self.subTest(item_id=item_id, params=params):
+                    status, body = _detail(item_id=item_id, **params)
+                    self.assertEqual((status, body.get("detail", {}).get("code")), code)
+            self.assertTrue(kanban_db.unblock_task(conn, "t_long"))
+            self.assertEqual(_detail(item_id=items["t_long"]["id"])[0], 404)  # a closed item
+            status = fx._client()[1].get(f"{fx.API}/status").json()
+            self.assertIn("v2_interventions", status["capabilities"])
+            for store in ("kanban", "trail"):
+                with self.subTest(store=store):
+                    path = home / "kanban.db" if store == "kanban" else trail.trail_db_path()
+                    saved = path.read_bytes()
+                    path.write_bytes(b"\x00garbage" * 512)
+                    res = fx._client()[1].get(f"{fx.API}/v2/inbox/{items['t_ds']['id']}")
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                    self.assertNotIn(str(home), res.text)
+                    path.write_bytes(saved)
+
+    def test_detail_queries_are_constant_and_list_reads_never_load_detail(self):
+        from hermes_cli import kanban_db
+
+        def traced(statements: list[str]) -> Any:
+            real = sqlite3.connect
+
+            def connect(*args: Any, **kw: Any) -> sqlite3.Connection:
+                db = real(*args, **kw)
+                db.set_trace_callback(statements.append)
+                return db
+            return connect
+
+        counts, files = [], []
+        for size in (2, 40):
+            with _store() as (home, conn):
+                _seed(home, conn, "t_q")
+                self.assertTrue(kanban_db.block_task(conn, "t_q", reason="Which?", kind="needs_input"))
+                for n in range(size):
+                    kanban_db.add_comment(conn, "t_q", "tozes", f"answer {n}")
+                item_id = _items()["t_q"]["id"]
+                before = sorted(str(p.relative_to(home)) for p in home.rglob("*"))
+                listed: list[str] = []
+                with mock.patch.object(sqlite3, "connect", traced(listed)):
+                    _items()
+                self.assertFalse([sql for sql in listed if "'promoted_manual'" in sql or "FROM task_comments" in sql])
+                statements: list[str] = []
+                with mock.patch.object(sqlite3, "connect", traced(statements)):
+                    self.assertEqual(_detail(item_id=item_id)[1]["comments_total"], size)
+                counts.append(sum(1 for sql in statements if "'promoted_manual'" in sql or "WHERE task_id = ?" in sql
+                                  or "d.card_id = ?" in sql))
+                files.append(before == sorted(str(p.relative_to(home)) for p in home.rglob("*")))
+        self.assertEqual((counts[0], counts[1], files), (counts[0], counts[0], [True, True]))
+        self.assertGreater(counts[0], 0)
+
+
 class TestInboxUnchangedBesidesTheBrief(unittest.TestCase):
     def test_every_inbox_item_carries_a_valid_intervention(self):
         views = [ti._view(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]}),

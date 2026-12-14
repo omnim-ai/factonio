@@ -48,6 +48,7 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
 _projection_inbox = importlib.import_module(f"{_PKG_NAME}.projections.inbox")
+_projection_intervention_reads = importlib.import_module(f"{_PKG_NAME}.projections.intervention_reads")
 _projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
 _projection_repos = importlib.import_module(f"{_PKG_NAME}.projections.repos")
 _projection_insights = importlib.import_module(f"{_PKG_NAME}.projections.insights")
@@ -111,6 +112,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_evidence_draft": ("POST", "/v2/trail/evidence-draft"),
     "v2_inbox": ("GET", "/v2/inbox"),
     "v2_insights": ("GET", "/v2/insights"),
+    "v2_interventions": ("GET", "/v2/inbox/{item_id}"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
     "v2_refresh": ("POST", "/v2/refresh"),
@@ -816,6 +818,27 @@ def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) 
     read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
     roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
     return _projection_inbox.scope_inbox(read, session_id is not None, _projection_repos.load_repos(), roots)
+
+
+_INBOX_ITEM_ID_RE = re.compile(r"[a-z_]+-[0-9a-f]{16}")
+
+
+@router.get("/v2/inbox/{item_id}")
+def v2_inbox_item(item_id: str, request: Request):
+    """One served inbox item plus its full worker message (with ``truncated`` / ``withheld_lines``), the bound
+    request's attempts and evidence, the card's runs, the current block's comments, earlier blocks and ``meta``,
+    read on demand (never by `GET /v2/inbox`); ``404`` for an unknown or closed item, ``422`` for a malformed id or
+    any query parameter, ``503`` when a store is unreadable."""
+    _v2_query(request, ())
+    if not _INBOX_ITEM_ID_RE.fullmatch(item_id):
+        raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
+    registry = _v2_store(_projection_repos.read_registry)
+    roots = _projection_workstreams.host_roots(registry)
+    body = _v2_store(lambda: _projection_intervention_reads.load_detail(
+        item_id, lambda: _load_inbox(None)["items"], registry, roots))
+    if body is None:
+        raise _v2_error(404, "not_found", "No open inbox item has that id.")
+    return _v2_public(_schemas.InterventionDetailResponse, body)
 
 
 @router.get("/v2/workstreams/{workstream}")
