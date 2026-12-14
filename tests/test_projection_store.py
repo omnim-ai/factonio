@@ -332,6 +332,30 @@ class TestRejection(unittest.TestCase):
             self.assertIn(codec.entry_name(("v2_workstream", enrichment.OTHER)), names)
 
 
+class TestStoreControls(unittest.TestCase):
+    """`sidebar_history_probe.py controls` on a synthetic home: restart parity, changed history and rejection, in ~70
+    probe children. Kept out of `test_journey_dogfood` (the heaviest CI shard target) so they run on another worker."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from tests import test_journey_dogfood as dogfood
+
+        cls.dogfood = dogfood
+        cls.trace_env = dogfood.history_trace_env(cls)
+
+    def test_store_controls_pass_on_a_synthetic_home(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factonio-history-controls-") as tmp:
+            out = Path(tmp) / "controls.json"
+            run = self.dogfood.run_history_probe(self, self.trace_env, "controls", "--scale", "smoke", "--out", str(out))
+            self.assertEqual(run["passed"], True)
+            report = json.loads(out.read_text())
+        checks = {c["check"].split(":")[0].split(" ")[0]: c for c in report["checks"]}
+        self.assertTrue(all(c["pass"] for c in report["checks"]), report)
+        self.assertEqual(len(report["checks"]), 22)
+        self.assertEqual((checks["card-event"]["projected"], checks["unrelated-summary"]["projected"],
+                          checks["registry"]["projected"]), (1, 0, 3))
+
+
 def _tables() -> tuple[Any, ...]:
     return (memo._ENTRIES.copy(), dict(grains.GRAINS), grains._RACES[0], set(store._LOADED))
 

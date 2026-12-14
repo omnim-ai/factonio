@@ -298,30 +298,43 @@ class TestColdSidebarProbe(unittest.TestCase):
             self.assertEqual((raw["head_sha"], [j["id"] for j in raw["journeys"]]), ("e" * 40, [one[0]["id"]]))
 
 
+HISTORY_PROBE = PLUGIN_ROOT / "tools/journeys/sidebar_history_probe.py"
+
+
+def history_trace_env(owner: type[unittest.TestCase]) -> dict[str, str]:
+    """Env under which `sidebar_history_probe.py` children append to this process's coverage data (``{}`` when not
+    under coverage); the trace directory is removed with ``owner``'s class cleanups."""
+    coverage = sys.modules.get("coverage")
+    current = coverage.Coverage.current() if coverage else None
+    if current is None:
+        return {}
+    trace = tempfile.TemporaryDirectory(prefix="factonio-history-coverage-")
+    owner.addClassCleanup(trace.cleanup)
+    directory = Path(trace.name)
+    config = directory / "coverage.ini"
+    config.write_text("[run]\nparallel = true\nsource = " + str(PLUGIN_ROOT)
+                      + "\ndata_file = " + current.config.data_file + "\n")
+    (directory / "sitecustomize.py").write_text("import coverage\ncoverage.process_startup()\n")
+    return {"COVERAGE_PROCESS_START": str(config),
+            "PYTHONPATH": os.pathsep.join(filter(None, [str(directory), os.environ.get("PYTHONPATH")]))}
+
+
+def run_history_probe(case: unittest.TestCase, trace_env: dict[str, str], *args: str, **env: str) -> dict[str, Any]:
+    result = subprocess.run([sys.executable, str(HISTORY_PROBE), *args], env=_env(**{**trace_env, **env}), cwd=PLUGIN_ROOT,
+                            capture_output=True, text=True, timeout=900, check=False)
+    case.assertEqual(result.returncode, 0, result.stderr)
+    return json.loads(result.stdout)
+
+
 class TestHistorySidebarProbe(unittest.TestCase):
-    probe = PLUGIN_ROOT / "tools/journeys/sidebar_history_probe.py"
+    probe = HISTORY_PROBE
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.trace_env: dict[str, str] = {}
-        coverage = sys.modules.get("coverage")
-        current = coverage.Coverage.current() if coverage else None
-        if current is not None:
-            cls.trace = tempfile.TemporaryDirectory(prefix="factonio-history-coverage-")
-            cls.addClassCleanup(cls.trace.cleanup)
-            directory = Path(cls.trace.name)
-            config = directory / "coverage.ini"
-            config.write_text("[run]\nparallel = true\nsource = " + str(PLUGIN_ROOT)
-                              + "\ndata_file = " + current.config.data_file + "\n")
-            (directory / "sitecustomize.py").write_text("import coverage\ncoverage.process_startup()\n")
-            cls.trace_env = {"COVERAGE_PROCESS_START": str(config),
-                             "PYTHONPATH": os.pathsep.join(filter(None, [str(directory), os.environ.get("PYTHONPATH")]))}
+        cls.trace_env = history_trace_env(cls)
 
     def run_probe(self, *args: str, **env: str) -> dict[str, Any]:
-        result = subprocess.run([sys.executable, str(self.probe), *args], env=_env(**{**self.trace_env, **env}), cwd=PLUGIN_ROOT,
-                                capture_output=True, text=True, timeout=900, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)
+        return run_history_probe(self, self.trace_env, *args, **env)
 
     def test_inactive_history_proposal_is_valid_without_changing_live_journeys(self) -> None:
         example = json.loads((PROPOSAL.parent / "factonio-sidebar-history.json").read_text())
@@ -369,17 +382,6 @@ class TestHistorySidebarProbe(unittest.TestCase):
             self.assertEqual(probe.precondition("rebuild-1x", {**rebuild, **found})["outcome"], "failure")
         failed = {**ok, "outcome": "timeout", "projected_workstreams": 9}
         self.assertEqual(probe.precondition("restart-1x", failed), failed)
-
-    def test_store_controls_pass_on_a_synthetic_home(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="factonio-history-controls-") as tmp:
-            out = Path(tmp) / "controls.json"
-            self.assertEqual(self.run_probe("controls", "--scale", "smoke", "--out", str(out))["passed"], True)
-            report = json.loads(out.read_text())
-        checks = {c["check"].split(":")[0].split(" ")[0]: c for c in report["checks"]}
-        self.assertTrue(all(c["pass"] for c in report["checks"]), report)
-        self.assertEqual(len(report["checks"]), 22)
-        self.assertEqual((checks["card-event"]["projected"], checks["unrelated-summary"]["projected"],
-                          checks["registry"]["projected"]), (1, 0, 3))
 
     def test_incomplete_read_sets_never_report_success(self) -> None:
         from unittest.mock import patch
