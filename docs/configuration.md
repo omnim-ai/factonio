@@ -104,7 +104,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 - Also `factonio_update_repo` from chat, or `/factonio` (`PATCH /api/plugins/factonio/repos/<slug>`, which requires `"confirmed": true`).
 - Each update appends an immutable `update_repo` row to `trail.db` with the changed fields and the actor (`human` Dashboard, `cli`, `orchestrator` agent tool).
-- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check` and `flag_audit`. Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not.
+- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check`, `flag_audit` and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not.
 - **Retry limits:** only `--max-retries N` / `max_retries` (an integer `>= 1`) on `add`, `update` / `edit`, `factonio_add_repo`, `factonio_update_repo` and `PATCH /repos/{slug}`, persisted as `max_retries` in `repos.json`.
 - The default is the global `default_max_retries` (3) Retries (re-runs) per Unit (scoped task) after a rejected Verdict (check result), CI failure, crash or timeout.
 - The retired `--max-fix-rounds` / `max_fix_rounds` input and invalid values fail closed with no write (CLI exit `2` / `1`, tool `ok: false`, HTTP `422`).
@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Specialist reviewers
 
-A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. No supported surface writes it yet, and no gate or countersign uses it yet. Verify rounds spawn one Card per reviewer (below).
+A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. Only the owner [writes it](#writing-the-policy-owner-only). Only an owner [specialist countersign](#owner-countersign-of-failing-specialist-reviewers) accepts a failing required result. Verify rounds spawn one Card per reviewer, and required reviewers gate publication and landing (below).
 
 Stored fields (the key is absent when there are no reviewers):
 
@@ -137,6 +137,26 @@ Stored fields (the key is absent when there are no reviewers):
 - A reviewer with `model: null` reports `model.selection: inherit` and the Code Check model in `resolved_model`. A chosen model reports `chosen`.
 - Specialist reviewer Cards have their own Card phase, `verify-specialist`, chosen by the `factonio:verify-specialist` skill and the `- Specialist reviewer:` header stamp, never by the Card title. They are never counted as a Code Check, Behavior Check or Verification Panel lane.
 
+### Writing the policy (owner-only)
+
+One registry writer (`repos.registry.write_specialist_policy`) serves both owner surfaces:
+
+```bash
+hermes factonio specialists set <repo> <id> [--name N] [--role required|advisory] [--brief TEXT | --brief-file F] \
+  [--model M [--provider P] [--reasoning-effort E] | --inherit-model] [--expected-policy-digest D] --confirm
+hermes factonio specialists remove <repo> <id> [--expected-policy-digest D] --confirm
+```
+
+- `set` edits the reviewer with that `id` (only the flags given change) or adds it (then `--name`, `--role` and `--brief` are needed, and the model inherits unless `--model` is given). The `id` never changes. `remove` deletes the reviewer.
+- `PATCH /repos/{slug}` takes the full list as `specialist_reviewers` with `expected_specialist_policy_digest` (the `policy_digest` the edit started from) and `"confirmed": true`, and no other field. An empty list removes the key.
+- A worker context, an agent tool (`factonio_update_repo` / `factonio_add_repo` refuse `specialist_reviewers`) and a worker-origin request (`403`) get an `owner-only` refusal before anything is read. `hermes factonio update` has no flag for it.
+- The whole new list is validated before any write (`422` / exit `1`). A different `policy_digest` is a stale or concurrent edit: `409` (exit `1`) naming the `expected` `policy_digest`. Edits run under the registry lock, so two edits from one read land exactly once.
+- Only the `specialist_reviewers` key changes. Every other Repository setting is kept. An edit that changes nothing writes nothing (`changed: false`).
+- Each change appends one reserved `update_specialist_policy` Decision Trail row (actor `cli` or `human`) with `changed_reviewers[]` (`id`, `change` `added` / `edited` / `removed`, old and new `role`, `brief_sha256` and model selection), the old and new `required_policy_revision` and `policy_digest`. Brief text and names are never recorded. The result also reports `decision_id`, `changed_reviewers`, both revisions and `specialist_policy`.
+- An unreadable registry or `trail.db` fails closed (`503` / exit `1`). When the trail row cannot be written, the registry is restored.
+- A stored policy that is invalid can only be replaced as a whole with `PATCH /repos/{slug}`. `set` and `remove` refuse it.
+- Advisory-only edits keep `required_policy_revision`, so they never stale a round. Any required change makes earlier rounds `stale` until a fresh Verify.
+
 ### Specialist Cards on every Verify round
 
 - `hermes factonio verify` validates the stored policy before anything runs. An invalid policy exits non-zero with no receipt and no Card, also with `--mechanical-only`.
@@ -147,6 +167,35 @@ Stored fields (the key is absent when there are no reviewers):
 - A reviewer whose Card fails to start is recorded with `card_id: null` and a scrubbed `start_error` (status `not_started`). The built-in Cards and the other reviewers are unaffected.
 - Every created specialist Card is subscribed for completion wakes. A failed subscription keeps the Card `pending` with its `card_id` and turns the round's `subscribed` to `false`. Recheck that Card's status instead of waiting for a wake.
 - With no reviewers, the result, the `spawn_verify` row and the Cards are exactly as before: no `specialists` key.
+
+### Required specialist review at publication and landing
+
+One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) gates `publish-change` of a verified local branch and every landing path (`land-change`, `factonio_land_change` and the dashboard), and `hermes factonio specialists status` reports it. It reads only the stored policy and the target's **newest** `spawn_verify` round. An older passing round never counts.
+
+- `state` is `not_applicable` (no required reviewer now and none on that round), `pass` (every required reviewer passed), `countersigned` (an owner countersign covers exactly the failing required reviewers, [below](#owner-countersign-of-failing-specialist-reviewers)) or `blocked`. Only `blocked` refuses, with `check: specialist_review` and a reason naming each blocking reviewer and its next action. Advisory reviewers never delay a gate.
+- The round must match the current `required_policy_revision`, the live head and the target base exactly. A round recorded with a `null` base never matches. Any change to the required set, including removing the last required reviewer, needs a fresh full Verify.
+- A required reviewer is `pass`, `reject`, `inconclusive`, `pending`, `not_started`, `stale` or `missing` (no round, as for an untracked Change, or no roster entry). It is `crashed` when its Card ended without a completed run. It is `malformed` when the Card is not that reviewer's `verify-specialist` Card and stamp, or its result lacks a valid `verdict`, `reviewer_id`, `head_sha`, `reason` or `findings`. It is also `malformed` when its trusted header names another Repository, Change or branch, base, head or Workstream than the round, or when more than one round rosters it. Titles are never read.
+- A gate reads the specialist review from the same round its built-in checks judged. A different newest round blocks until the rounds settle.
+- `history[]` keeps each recorded round with its reviewers' Verdicts, findings and reviewed `brief_sha256`, including the deciding round once a policy edit makes it stale or removes its reviewers. A shown Verdict reports the brief digest it reviewed.
+- A local-first round counts for a numbered Change only through a `published` `publish_change` row linking that branch, head and base to the Change.
+- An invalid stored policy, a malformed roster or an unreadable `trail.db` or `kanban.db` blocks both gates. It is never read as "no policy".
+- With no policy and no roster, both gates are exactly as before. A round with an advisory-only roster is still recorded on the gate's trail row.
+
+### Owner countersign of failing specialist reviewers
+
+`hermes factonio countersign <repo> <change_id> --expected-head-sha <sha> --specialist <id>... --policy-revision <rev> --why <text> --confirm` (or `POST /countersign` with `specialist_reviewer_ids` and `policy_revision`) records one owner `countersign_specialist` Decision Trail row. It is a reserved system decision: no agent tool, `factonio_log_decision` or `POST /trail/decisions` can write or supersede it.
+
+- Owner-only: a worker context is refused before anything is read or written.
+- `change_id` is a Change number for an open Change, or a branch name for an unlanded branch (any forge, read from the registered checkout against `--base-branch` or the default branch). On a `local` forge every Change is a branch, so a digits-only name such as `123` is a branch. On GitHub or GitLab the CLI reads digits as a Change number. Over HTTP there a JSON integer is a Change and a string a branch, and a digits-only string is refused.
+- A refusal exits `1` (HTTP `409`) and names the `expected` `specialist_reviewer_ids`, `policy_revision`, `head_sha` and `base_branch`.
+- It is refused unless the target's newest round is fresh at the live head and base and every required reviewer completed. At least one must be `reject` or `inconclusive`, and the named ids must equal that failing set exactly. `--policy-revision` must equal the current `required_policy_revision`.
+- A merged Change, a landed branch, a pending, missing, stale, crashed or malformed required reviewer and an unreadable store are refused too.
+- Evidence: `schema_version`, `repo`, `forge`, `change_id` (an integer Change or a string branch), `base_branch`, `head_sha`, `policy_revision`, `round_id` and `reviewers[]` of `{id, card_id, verdict, brief_sha256}` sorted by `id`.
+- It covers a review only while every one of those fields equals the target's current facts (the failing set compared as a set). A fresh Verify round, a moved head or base, a new required revision, another Card or Verdict, a revoked or superseded row each cover nothing.
+- On a `local` forge the branch is the Change: its countersign covers that branch's specialist check at landing. On GitHub or GitLab a countersign of an unpublished branch covers that branch's specialist check at publication only and never covers the Change opened from it: landing needs its own countersign of the Change. It is never publish approval.
+- It never covers a built-in Code Check, Behavior Check or Panel rejection, and a `countersign_rejection` never covers a specialist. `--specialist` excludes `--card` and `--panel`.
+- `--revoke <decision_id>` supersedes an active specialist countersign with a `revoked` row, as for a built-in one. A countersign already cited by a merged `land_change` or published `publish_change` row cannot be revoked.
+- `publish_change` and `land_change` rows record `specialist_review` and, when a countersign decided it, `specialist_countersign_decision_id`.
 
 ## Harness (schema v4)
 

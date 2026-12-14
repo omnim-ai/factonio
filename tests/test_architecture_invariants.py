@@ -421,6 +421,28 @@ class TestSingleSources(unittest.TestCase):
         })
         self.assertEqual(tenant_kwargs, ["foundation.store_kanban"])
 
+    def test_one_specialist_decision_through_one_evidence_reader(self):
+        # #471: `land_gate.specialist_gate` decides the required specialist review; only `repos.specialist_gate`
+        # calls it, and publication, every landing path, the owner countersign and `specialists status` call that
+        # one reader. The specialist countersign coverage predicate is read only there too.
+        def callers(name: str) -> list[str]:
+            return sorted(m for m in MODULES if m != "verification.land_gate"
+                          and any(n.rsplit(".", 1)[-1] == name for _, n in _resolved_calls(_source(m))))
+
+        self.assertEqual(callers("specialist_gate"), ["repos.specialist_gate"])
+        self.assertEqual(callers("specialist_reviewer_state"), ["repos.specialist_gate"])
+        self.assertEqual(callers("specialist_review"), ["repos.countersign", "repos.publish_change",
+                                                         "repos.publish_merge", "repos.specialist_gate"])
+        self.assertEqual(callers("specialist_status"), ["entrypoints.commands_specialists"])
+        self.assertEqual(callers("countersign_expectation"), ["repos.countersign", "repos.specialist_gate"])
+        self.assertEqual(callers("covering_specialist_countersign_id"), ["repos.countersign",
+                                                                          "repos.specialist_gate"])
+        merge = _source("repos.publish_merge")
+        for shell in ("_merge_pr", "_authorization_refusal"):
+            body = next(n for n in ast.walk(ast.parse(merge)) if isinstance(n, ast.FunctionDef) and n.name == shell)
+            self.assertIn("specialist_review", {_dotted(c.func) for c in ast.walk(body) if isinstance(c, ast.Call)},
+                          shell)
+
 
 def _catches_recursion_error(handler: ast.ExceptHandler) -> bool:
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
@@ -960,7 +982,8 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
     def test_v2_get_routes_reach_no_write_or_kick_helper(self):
         violations = _v2_route_violations(_source("dashboard.plugin_api"))
         self.assertTrue({"v2_events", "v2_meta_taxonomy", "v2_repos", "v2_repo", "v2_repo_harness", "v2_policy",
-                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox"} <= set(violations), violations)
+                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox", "v2_inbox_item"}
+                        <= set(violations), violations)
         self.assertEqual({k: v for k, v in violations.items() if v}, {})
 
     def test_the_v2_scanners_flag_direct_and_transitive_side_effects(self):
@@ -1245,7 +1268,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache",
               "storage_diagnostics", "harness_schema_v4", "harness_schema_v4_core", "starter_helpers",
               "stateful_core_audit", "harness_gap_report", "feature_flags",
-              "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening"),
+              "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening",
+              "harness_init_declared_starters"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
