@@ -311,7 +311,8 @@ class TestHistorySidebarProbe(unittest.TestCase):
             cls.addClassCleanup(cls.trace.cleanup)
             directory = Path(cls.trace.name)
             config = directory / "coverage.ini"
-            config.write_text("[run]\nparallel = true\ndata_file = " + current.config.data_file + "\n")
+            config.write_text("[run]\nparallel = true\nsource = " + str(PLUGIN_ROOT)
+                              + "\ndata_file = " + current.config.data_file + "\n")
             (directory / "sitecustomize.py").write_text("import coverage\ncoverage.process_startup()\n")
             cls.trace_env = {"COVERAGE_PROCESS_START": str(config),
                              "PYTHONPATH": os.pathsep.join(filter(None, [str(directory), os.environ.get("PYTHONPATH")]))}
