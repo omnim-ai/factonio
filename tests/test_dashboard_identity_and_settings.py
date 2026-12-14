@@ -955,6 +955,20 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
                 "policy_digest"]}
             self.assertEqual(patch("/repos/acme-sample", json=clear).status_code, 503)
             self.assertEqual(store.read_bytes(), written)
+            db.rmdir()
+            rows_before = rows()
+            if os.name == "posix" and os.geteuid() != 0:
+                for mode in (0, 0o500):  # an inaccessible, then a readable but unwritable, registry directory
+                    store.parent.chmod(mode)
+                    try:
+                        res = patch("/repos/acme-sample", json=clear)
+                    finally:
+                        store.parent.chmod(0o700)
+                    self.assertEqual(res.status_code, 503, res.text)
+                    self.assertNotIn(str(home), res.text)
+                    self.assertEqual((store.read_bytes(), rows()), (written, rows_before))
+            ok = patch("/repos/acme-sample", json=clear)
+            self.assertEqual((ok.status_code, len(rows())), (200, len(rows_before) + 1), ok.text)
 
 
 class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):

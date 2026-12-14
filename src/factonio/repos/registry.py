@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import sqlite3
 import sys
@@ -719,25 +720,41 @@ def _check_policy_write(actor: Any, expected_policy_digest: Any) -> None:
         raise ValueError("expected_specialist_policy_digest must be a 64-character lowercase hex SHA-256 digest")
 
 
-def _readable_registry() -> dict[str, Any]:
+def _locked_registry(stack: contextlib.ExitStack) -> dict[str, Any]:
+    """Take the registry lock on ``stack`` and read the registry; a storage failure leaves nothing written."""
+    try:
+        stack.enter_context(repos_store_lock())
+    except OSError as exc:
+        raise SpecialistPolicyUnavailableError("the repository registry cannot be locked: nothing was written") from exc
     try:
         return list_repos()
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise SpecialistPolicyUnavailableError("the repository registry is unreadable: nothing was written") from exc
+
+
+def _restore(repos: dict[str, Any]) -> None:
+    try:
+        save_settings({"repos": repos})
+    except OSError as exc:
+        raise SpecialistPolicyUnavailableError(
+            "the specialist policy change was not recorded and could not be rolled back: restore repos.json") from exc
 
 
 def _save_recorded(repos: dict[str, Any], slug: str, entry: dict[str, Any], actor: str,
                    evidence: dict[str, Any]) -> dict[str, Any]:
     """Save ``entry`` and append its Decision Trail row; restore ``repos`` when the row cannot be written."""
-    save_settings({"repos": {**repos, slug: entry}})
+    try:
+        save_settings({"repos": {**repos, slug: entry}})
+    except OSError as exc:  # the store is replaced atomically, so a failed save changed nothing
+        raise SpecialistPolicyUnavailableError("the repository registry is unwritable: nothing was written") from exc
     try:
         return _record_policy_write(slug, entry.get("repo"), actor, evidence)
     except (sqlite3.Error, OSError) as exc:
-        save_settings({"repos": repos})
+        _restore(repos)
         raise SpecialistPolicyUnavailableError(
             "trail.db is unwritable: the specialist policy change was not recorded and was rolled back") from exc
     except Exception:
-        save_settings({"repos": repos})
+        _restore(repos)
         raise
 
 
@@ -748,8 +765,8 @@ def write_specialist_policy(
     """The one writer of a Repository's specialist reviewer policy (registry key ``specialist_reviewers``).
 
     Owner-only: a worker context raises `SpecialistPolicyOwnerOnlyError` before anything is read. Under the registry
-    lock it reads the stored policy (an unreadable registry raises `SpecialistPolicyUnavailableError`), refuses a
-    computes the new list with ``edit(current)`` (``current`` is ``None`` when the stored policy is invalid),
+    lock it reads the stored policy (a registry that cannot be locked, read or saved raises
+    `SpecialistPolicyUnavailableError` with nothing written), computes the new list with ``edit(current)`` (``current`` is ``None`` when the stored policy is invalid),
     validates all of it (``ValueError``) and refuses a mismatching ``expected_policy_digest``
     (`SpecialistPolicyConflictError`) before writing; ``None`` skips that check only for the CLI's locked
     read-modify-write. Only that key changes, and an empty list removes it. Each change appends one
@@ -758,8 +775,8 @@ def write_specialist_policy(
     `SpecialistPolicyUnavailableError` is raised. An edit that changes nothing writes nothing (``changed: False``).
     """
     _check_policy_write(actor, expected_policy_digest)
-    with repos_store_lock():
-        repos = _readable_registry()
+    with contextlib.ExitStack() as stack:
+        repos = _locked_registry(stack)
         found = get_repo(slug_or_full, repos) if isinstance(slug_or_full, str) else None
         if found is None:
             raise RepoNotFoundError(f"Repository {slug_or_full!r} is not registered.")

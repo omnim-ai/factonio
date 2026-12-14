@@ -9,6 +9,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import sys
 import unittest
 import unittest.mock
@@ -686,6 +687,41 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
                 write_specialist_policy("acme/svc", lambda cur: [], actor="cli")
             self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
             self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs POSIX permissions enforced for a non-root user")
+    def test_inaccessible_or_unwritable_registry_storage_is_unavailable(self):
+        """Lock acquisition and the first save fail closed as `SpecialistPolicyUnavailableError` (HTTP 503)."""
+        from factonio.repos import SpecialistPolicyUnavailableError, write_specialist_policy
+
+        with isolated_hermes_home() as home:
+            data = home / "plugin-data" / "factonio"
+            before = self._store(home, [reviewer()])
+            lock = data / "repos.json.lock"
+            add = ("set", "acme/svc", "maint", "--name", "M", "--role", "advisory", "--brief", "B")
+            # (directory mode, lockfile present): no lock at all, no lockfile to create, no temp file to write.
+            for mode, has_lock in ((0, True), (0o500, False), (0o500, True)):
+                with self.subTest(mode=oct(mode), lockfile=has_lock):
+                    if has_lock:
+                        lock.touch(mode=0o600)
+                    else:
+                        lock.unlink(missing_ok=True)
+                    data.chmod(mode)
+                    try:
+                        with self.assertRaises(SpecialistPolicyUnavailableError) as caught:
+                            write_specialist_policy("acme/svc", lambda cur: [*cur, reviewer("maint", "advisory")],
+                                                    actor="cli")
+                        code, res = self._set(*add)
+                    finally:
+                        data.chmod(0o700)
+                    self.assertNotIn(str(home), str(caught.exception))
+                    self.assertEqual((code, res["ok"]), (1, False), res)
+                    self.assertIn("nothing was written", res["error"])
+                    self.assertEqual((data / "repos.json").read_bytes(), before)
+                    self.assertFalse((data / "trail.db").exists(), "a refused write appends no success row")
+                    self.assertEqual([p.name for p in data.iterdir() if p.name.startswith(".repos.")], [])
+            code, res = self._set(*add)
+            self.assertEqual((code, res["changed"]), (0, True), "healthy control: the same edit lands once storage is back")
+            self.assertEqual(len(self._rows()), 1)
 
     def test_concurrent_edits_from_one_read_land_exactly_once(self):
         import threading
