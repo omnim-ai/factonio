@@ -568,6 +568,25 @@ class TestServedLines(unittest.TestCase):
         cut = served.served_lines("é" * 10, (), max_bytes=5)
         self.assertEqual((cut.text, cut.truncated, cut.withheld_lines), ("éé", True, 0))
 
+    def test_a_line_is_judged_whole_before_any_cut_and_an_incomplete_read_withholds_its_last_line(self):
+        from factonio.projections import served
+
+        tail = served.served_lines("SAFE-PREFIX " + "p" * 100 + " /srv/acme/x", served.path_markers(["/srv/acme"]),
+                                   max_bytes=20)
+        self.assertEqual(tail, ("[redacted]", False, 1))  # the marker lies beyond the cut: no prefix is served
+        long = served.served_lines("ok\n" + "s" * 50 + "\n/srv/acme/x", served.path_markers(["/srv/acme"]),
+                                   max_bytes=10)
+        self.assertEqual(long, ("ok\nsssssss", True, 0))  # a safe line judged whole may be cut; the cut line counts
+        self.assertEqual(served.served_lines("ok\npartial", (), max_bytes=100, complete=False),
+                         ("ok\n[redacted]", True, 1))
+        self.assertEqual(served.served_lines("ok\n", (), max_bytes=100, complete=False), ("ok\n[redacted]", True, 1))
+        self.assertEqual(served.served_lines(b"ok\n\xc3", (), max_bytes=100, complete=False).text, "ok\n[redacted]")
+        self.assertEqual(served.safe_lines(served.served_lines("a\n/srv/acme/x\nb", (), max_bytes=99,
+                                                               host_paths=True)), "a\nb")
+        for value in ("\x1b[31mred\x1b[0m", "see /srv/acme/x", "a\nplugin-data/factonio/runs/ws", "[redacted] x"):
+            with self.subTest(value=value):
+                self.assertIsNone(served.served_text(value, roots=("/srv/acme",)))
+
 
 def _detail(**params: Any) -> tuple[int, dict[str, Any]]:
     item_id = params.pop("item_id")
@@ -647,8 +666,9 @@ class TestInterventionDetail(unittest.TestCase):
             status, body = _detail(item_id=items["t_long"]["id"])
             self.assertEqual(status, 200, body)
             self.assertEqual((len(body["message"]["text"].encode()), body["message"]["truncated"]), (64 * 1024, True))
-            self.assertEqual((len(body["comments"]), body["comments_total"], body["comments"][0]["text"][:10],
-                              body["comments"][0]["truncated"]), (50, 55, "comment 5\n", True))
+            # the oldest 50 of 55, each read cut inside its second line, which is withheld whole
+            self.assertEqual(([(c["text"], c["truncated"]) for c in body["comments"]], body["comments_total"]),
+                             ([(f"comment {n}\n[redacted]", True) for n in range(50)], 55))
             self.assertEqual(body["meta"]["run_id"], run)
             gate = _detail(item_id=items["t_ds"]["id"])[1]
             self.assertEqual((gate["item"]["kind"], gate["message"], gate["comments"], gate["prior"]),
@@ -737,15 +757,15 @@ class TestInterventionDetail(unittest.TestCase):
             line = f"{home}/dev/sample/AGENTS.md\n"
             limit = iv.COMMENT_MAX_BYTES  # ASCII: one byte per character
             whole = line * (limit // len(line)) + "x" * (limit % len(line))
-            for n, body in enumerate((whole, whole + "z", whole + "zz", "short")):  # fits / serving cut / read cut
+            for n, body in enumerate((whole, whole + "z", whole + "zz", "short")):  # fits / fits once withheld / read cut
                 conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
                              ("t_cut", "tozes", body, 1_890_000_000 + n))
             conn.commit()
             status, body = _detail(item_id=_items()["t_cut"]["id"])
             self.assertEqual(status, 200, body)
             served = body["comments"]
-            self.assertEqual([c["truncated"] for c in served], [False, True, True, False])
-            self.assertEqual(served[0]["text"], served[1]["text"])
+            self.assertEqual([c["truncated"] for c in served], [False, False, True, False])
+            self.assertEqual(served[0]["text"] + "z", served[1]["text"])  # each line is judged whole before the cut
             self.assertEqual(served[0]["text"].split("\n").count("[redacted]"), limit // len(line))
             self.assertTrue(served[2]["text"].startswith("[redacted]\n") and str(home) not in json.dumps(body))
 
@@ -765,7 +785,7 @@ class TestInterventionDetail(unittest.TestCase):
             status, body = _detail(item_id=_items()["t_cli"]["id"])
             self.assertEqual(status, 200, body)
             self.assertEqual((body["comments_total"], [c["text"] for c in body["comments"]]),
-                             (55, [f"owner {n}" for n in range(5, 54)] + ["BLOCKED: Which cold cases?"]))
+                             (55, [f"owner {n}" for n in range(50)]))  # the oldest 50, oldest first
 
     def test_detail_queries_are_constant_and_list_reads_never_load_detail(self):
         from hermes_cli import kanban_db
@@ -912,6 +932,90 @@ class TestWithheldLines(unittest.TestCase):
             served = json.dumps(body)
             for secret in ("SECRET-A", "SECRET-B", "SECRET-C", "SECRET-D", "/Users/bob", "/root/x"):
                 self.assertNotIn(secret, served)
+
+
+class TestDetailBoundaries(unittest.TestCase):
+    def test_no_prefix_of_a_protected_line_is_served_past_the_message_or_comment_caps(self):
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_cap")
+            reason = "Safe first line\nPRIVATE-MSG " + "p" * (70 * 1024) + " /srv/private/note.txt"
+            self.assertTrue(kanban_db.block_task(conn, "t_cap", reason=reason, kind="needs_input"))
+            for n, body in enumerate(("PRIVATE-READ " + "q" * 9000 + " /srv/private/c.txt",  # cut by the read
+                                      "PRIVATE-BYTES " + "\u00e9" * 5000 + " /srv/private/d.txt",  # cut by bytes
+                                      "kept\n" + "r" * 9000)):  # safe line, last line unread to its end
+                conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                             ("t_cap", "tozes", body, 1_890_000_000 + n))
+            conn.commit()
+            listed = _items()["t_cap"]
+            status, body = _detail(item_id=listed["id"])
+            self.assertEqual((status, body["item"]), (200, listed))
+            self.assertEqual(body["message"]["text"], "Safe first line\n[redacted]")
+            self.assertEqual((body["message"]["withheld_lines"], body["message"]["truncated"]), (1, False))
+            self.assertEqual([(c["text"], c["truncated"]) for c in body["comments"]],
+                             [("[redacted]", True), ("[redacted]", False), ("kept\n[redacted]", True)])
+            self.assertEqual((listed["context"], listed["intervention"]["message_clipped"]), ("Safe first line", True))
+            served = json.dumps(body)
+            for secret in ("PRIVATE-", "ppp", "qqq", "\u00e9\u00e9", "rrr", "/srv/private"):
+                self.assertNotIn(secret, served)
+
+    def test_list_context_and_detail_withhold_the_same_ansi_and_host_path_lines(self):
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_par")
+            reason = f"Which cold cases?\n\x1b[31mANSI-SECRET near {home}/kanban.db\x1b[0m\nOption 2: rebuild"
+            self.assertTrue(kanban_db.block_task(conn, "t_par", reason=reason, kind="needs_input"))
+            api, client = fx._client()
+            raw = client.get(f"{fx.API}/v2/inbox").text
+            listed = _items()["t_par"]
+            status, body = _detail(item_id=listed["id"])
+            self.assertEqual((status, body["item"]), (200, listed))
+            self.assertEqual((listed["context"], listed["intervention"]["message_clipped"]),
+                             ("Which cold cases? Option 2: rebuild", True))
+            self.assertEqual((body["message"]["text"], body["message"]["withheld_lines"]),
+                             ("Which cold cases?\n[redacted]\nOption 2: rebuild", 1))
+            for served in (raw, json.dumps(body)):
+                self.assertNotIn("ANSI-SECRET", served)
+                self.assertNotIn(str(home), served)
+
+    def test_51_runs_are_all_served_in_order_with_their_identities(self):
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_runs")
+            for n in range(2, 52):  # the claimed run is run 1
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, "
+                             "summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             ("t_runs", "factonio", "crashed", 1_790_000_000 + n, 1_790_000_001 + n, "crashed",
+                              f"run {n}"))
+            conn.commit()
+            self.assertTrue(kanban_db.block_task(conn, "t_runs", reason="Which?", kind="needs_input"))
+            status, body = _detail(item_id=_items()["t_runs"]["id"])
+            self.assertEqual(status, 200, body)
+            runs = body["runs"]
+            self.assertEqual([r["index"] for r in runs], list(range(1, 52)))
+            self.assertEqual([(r["summary"], r["started_ms"]) for r in runs[1:]],
+                             [(f"run {n}", (1_790_000_000 + n) * 1000) for n in range(2, 52)])
+
+    def test_an_earlier_block_serves_its_oldest_50_replies_with_the_exact_total(self):
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_rep")
+            self.assertTrue(kanban_db.block_task(conn, "t_rep", reason="Which?", kind="needs_input"))
+            for n in range(55):
+                kanban_db.add_comment(conn, "t_rep", "tozes", f"reply {n}")
+            kanban_db.add_comment(conn, "t_rep", "factonio", "worker note")  # the worker's own: never a reply
+            self.assertTrue(kanban_db.unblock_task(conn, "t_rep"))
+            kanban_db.claim_task(conn, "t_rep")
+            self.assertTrue(kanban_db.block_task(conn, "t_rep", reason="Again?", kind="needs_input"))
+            status, body = _detail(item_id=_items()["t_rep"]["id"])
+            self.assertEqual(status, 200, body)
+            prior = body["prior"][0]
+            self.assertEqual(([r["text"] for r in prior["replies"]], prior["replies_total"]),
+                             ([f"reply {n}" for n in range(50)], 55))
 
 
 class TestInboxUnchangedBesidesTheBrief(unittest.TestCase):

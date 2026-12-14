@@ -22,7 +22,7 @@ from typing import Any, Optional, TypeGuard
 
 from ..foundation.vocabulary import contains_holdout_reference
 from . import taxonomy
-from .served import RUNS_MARKER, path_markers, served_lines, served_text
+from .served import RUNS_MARKER, ServedLines, path_markers, served_lines, served_text
 
 TYPES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INTERVENTION_TYPES)
 
@@ -413,7 +413,6 @@ MESSAGE_MAX_BYTES = 64 * 1024
 COMMENT_MAX_BYTES = 8 * 1024
 COMMENTS_MAX = 50
 PRIOR_MAX = 20
-RUNS_MAX = 50
 DECISIONS_MAX = 20
 _DETAIL_SKIP = frozenset({*BOUND_DECISIONS, RECHECK_DECISION})  # the request rows themselves are not decisions
 
@@ -423,11 +422,19 @@ def _markers(roots: Sequence[str]) -> tuple[str, ...]:
     return path_markers([*roots, RUNS_MARKER])
 
 
-def _lines(value: Any, markers: Sequence[str], max_bytes: int = MESSAGE_MAX_BYTES) -> Optional[Any]:
-    """`served_lines` of a non-blank string (host paths, host roots, controls and holdout withheld line by line)."""
+def _lines(value: Any, markers: Sequence[str], max_bytes: int = MESSAGE_MAX_BYTES, complete: bool = True
+           ) -> Optional[ServedLines]:
+    """`served_lines` of a non-blank string (host paths, host roots, controls and holdout withheld line by line;
+    ``complete=False``: a bounded read cut it, so its last line is withheld too)."""
     if not isinstance(value, str) or not value.strip():
         return None
-    return served_lines(value, markers, max_bytes=max_bytes, host_paths=True)
+    return served_lines(value, markers, max_bytes=max_bytes, host_paths=True, complete=complete)
+
+
+def message_lines(value: Any, roots: Sequence[str]) -> Optional[ServedLines]:
+    """A worker message as served everywhere (the list ``context`` previews its `safe_lines`; the detail serves it
+    whole): `_lines` with the host ``roots`` and the runs directory as markers."""
+    return _lines(value, _markers(roots))
 
 
 def _line(value: Any, markers: Sequence[str], limit: int) -> Optional[str]:
@@ -453,15 +460,25 @@ def _ms(event: Optional[Mapping[str, Any]]) -> Optional[int]:
     return value if _int(value) else None
 
 
-def _comment(row: Mapping[str, Any], assignee: Optional[str], markers: Sequence[str]) -> dict[str, Any]:
-    """``truncated`` when the read cut the stored body (``cut``) or serving cut it to `COMMENT_MAX_BYTES`."""
-    served = _lines(row.get("body"), markers, COMMENT_MAX_BYTES)
+def _author(row: Mapping[str, Any]) -> Optional[str]:
     raw = row.get("author")
-    author = raw.strip() if isinstance(raw, str) else None
+    return raw.strip() if isinstance(raw, str) else None
+
+
+def _by_worker(row: Mapping[str, Any], assignee: Optional[str]) -> bool:
+    author = _author(row)
+    return author is not None and author == assignee
+
+
+def _comment(row: Mapping[str, Any], assignee: Optional[str], markers: Sequence[str]) -> dict[str, Any]:
+    """``truncated`` when the read cut the stored body (``cut``: its last line is withheld, never seen whole) or
+    serving cut it to `COMMENT_MAX_BYTES`."""
+    served = _lines(row.get("body"), markers, COMMENT_MAX_BYTES, complete=row.get("cut") is not True)
+    author = _author(row)
     return {"author": served_text(author, 80), "created_ms": row.get("created_ms"),
             "text": served.text if served else "",
             "truncated": row.get("cut") is True or bool(served and served.truncated),
-            "by_worker": author is not None and author == assignee}
+            "by_worker": _by_worker(row, assignee)}
 
 
 def _between(rows: Sequence[Mapping[str, Any]], key: str, lo: Optional[int], hi: Optional[int],
@@ -558,10 +575,11 @@ def _prior(blocks: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]
         replies = _between(comments, "created_ms", start, _ms(closed) if closed else end, closed is not None)
         type_, headline = _asked(event, rows, roots)
         message = _lines(event.get("payload", {}).get("reason"), markers)
+        shown = [r for r in replies if not _by_worker(r, assignee)]
         out.append({"asked_ms": start, "type": type_, "headline": headline, "message": message.text if message else None,
                     "closed": {"at_ms": _ms(closed), "how": CLOSE_HOW[closed["kind"]]} if closed else None,
-                    "replies": [c for c in (_comment(r, assignee, markers) for r in replies)
-                                if not c["by_worker"]][-COMMENTS_MAX:],
+                    "replies": [_comment(r, assignee, markers) for r in shown[:COMMENTS_MAX]],
+                    "replies_total": len(shown),
                     **_decisions(rows, start, decided, event.get("id"), before, markers)})
     return out[::-1]
 
@@ -575,10 +593,10 @@ def _support(row: Optional[Mapping[str, Any]], brief: Mapping[str, Any]) -> tupl
 
 
 def _runs(runs: Sequence[Mapping[str, Any]], markers: Sequence[str]) -> list[dict[str, Any]]:
-    """The newest `RUNS_MAX` of a card's runs (``runs`` oldest first), oldest first, each with its 1-based index."""
-    indexed = list(enumerate(runs, 1))[-RUNS_MAX:]
+    """Every run of a card (``runs`` oldest first), oldest first, each with its 1-based index (the whole history:
+    the spec bounds no run list, and a card's runs grow only with its retries)."""
     return [{"index": n, **{k: r.get(k) for k in ("outcome", "started_ms", "ended_ms")},
-             "summary": _line(r.get("summary"), markers, 600)} for n, r in indexed]
+             "summary": _line(r.get("summary"), markers, 600)} for n, r in enumerate(runs, 1)]
 
 
 def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: Sequence[str] = (),
@@ -589,11 +607,11 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
 
     A ``reply_blocked`` item's current block is its card's newest block event: the full worker message (multi-line,
     at most `MESSAGE_MAX_BYTES`, ``truncated`` and ``withheld_lines`` explicit), the bound request's attempts and
-    evidence, the comments created since the previous block closed (the newest `COMMENTS_MAX`, oldest first, with
-    ``comments_total``) and every earlier block (`PRIOR_MAX` newest first, with ``prior_total``), each with its newest
-    `DECISIONS_MAX` decisions, ``decisions_total`` and a ``decisions_next`` cursor. ``decisions_before`` (a served
+    evidence, the comments created since the previous block closed (the oldest `COMMENTS_MAX`, oldest first, with
+    ``comments_total``) and every earlier block (`PRIOR_MAX` newest first, with ``prior_total``), each with its oldest
+    `COMMENTS_MAX` replies (``replies_total``), its newest `DECISIONS_MAX` decisions, ``decisions_total`` and a ``decisions_next`` cursor. ``decisions_before`` (a served
     ``decisions_next``) pages that one block to its older decisions; any other value raises `CursorError`. Every item
-    serves its card's runs (the newest `RUNS_MAX`, oldest first, each with its 1-based index) and ``meta``."""
+    serves its card's runs (all of them, oldest first, each with its 1-based index) and ``meta``."""
     before = decode_decisions_cursor(decisions_before) if decisions_before is not None else None
     facts = facts or {}
     markers, assignee = _markers(roots), facts.get("assignee")
@@ -608,7 +626,7 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
     message = None
     if item.get("kind") == "reply_blocked":
         reason = (current or {}).get("payload", {}).get("reason")
-        served = _lines(reason if isinstance(reason, str) and reason.strip() else facts.get("reason"), markers)
+        served = message_lines(reason if isinstance(reason, str) and reason.strip() else facts.get("reason"), roots)
         author = next((r.get("profile") for r in facts.get("runs") or () if _int(run_id) and r.get("id") == run_id),
                       None)
         message = None if served is None else {
@@ -618,7 +636,7 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
     comments = _between(facts.get("comments") or (), "created_ms", _ms(since), None) if current else []
     body = {"item": dict(item), "message": message, "attempts": attempts, "evidence": evidence,
             "runs": _runs(facts.get("runs") or (), markers),
-            "comments": [_comment(c, assignee, markers) for c in comments[-COMMENTS_MAX:]],
+            "comments": [_comment(c, assignee, markers) for c in comments[:COMMENTS_MAX]],
             "comments_total": len(comments),
             "prior": _prior(earlier, facts, roots, markers, _ms(current), before)[:PRIOR_MAX],
             "prior_total": len(earlier),

@@ -16,18 +16,20 @@ RUNS_MARKER = "plugin-data/factonio/runs"
 
 def served_text(value: Any, limit: int = TEXT_MAX_CHARS, roots: Sequence[str] = ()) -> Optional[str]:
     """One served line of free text (whitespace / controls folded, ellipsized above ``limit``), or ``None`` when it
-    is not a string, blank, barrier-tainted (or already redacted), names a host path or contains one of the host
-    ``roots`` (the active `HERMES_HOME`, registered checkout paths: `workstreams.host_roots`)."""
-    if not isinstance(value, str) or is_host_path_value(value) or HOLDOUT_REDACTED in value \
-            or any(root in value for root in roots):
+    is not a string, blank, already redacted or any of its lines is withheld (`withholds_line` with the host
+    ``roots``, the active `HERMES_HOME` and registered checkout paths: `workstreams.host_roots`)."""
+    if not isinstance(value, str) or HOLDOUT_REDACTED in value:
+        return None
+    markers = path_markers([*roots, RUNS_MARKER])
+    if any(withholds_line(line, markers, host_paths=True) for line in value.split("\n")):
         return None
     return clip_line(value, limit)
 
 
 class ServedLines(NamedTuple):
     text: str
-    truncated: bool  # the input was longer than ``max_bytes`` of UTF-8
-    withheld_lines: int  # lines replaced by `HOLDOUT_REDACTED` (every line when a reference spans lines)
+    truncated: bool  # the input was longer than ``max_bytes`` of UTF-8 or read incomplete
+    withheld_lines: int  # served lines replaced by `HOLDOUT_REDACTED` (every line when a reference spans lines)
 
 
 def trim_utf8(value: str | bytes, max_bytes: int) -> tuple[str, bool]:
@@ -57,17 +59,24 @@ def withholds_line(line: str, markers: Sequence[str], host_paths: bool = False) 
         or (host_paths and is_host_path_value(line))
 
 
-def served_lines(value: str | bytes, markers: Sequence[str], *, max_bytes: int, host_paths: bool = False
-                 ) -> ServedLines:
-    """Multi-line text cut to ``max_bytes`` of UTF-8, every `withholds_line` line replaced by `HOLDOUT_REDACTED`;
-    the whole text is withheld when a holdout reference survives across the line joins."""
-    text, truncated = trim_utf8(value, max_bytes)
+def served_lines(value: str | bytes, markers: Sequence[str], *, max_bytes: int, host_paths: bool = False,
+                 complete: bool = True) -> ServedLines:
+    """Multi-line text with every `withholds_line` source line replaced by `HOLDOUT_REDACTED`, then cut to
+    ``max_bytes`` of UTF-8: each line is judged whole before any cut, so no part of a withheld line is served.
+    ``complete=False`` (the caller read a bounded prefix) withholds the final line too: it was never seen whole. The
+    whole text is withheld when a holdout reference survives across the line joins."""
+    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
     lines = text.split("\n")
     withheld = [withholds_line(line, markers, host_paths) for line in lines]
+    withheld[-1] = withheld[-1] or not complete
     out = "\n".join(HOLDOUT_REDACTED if w else line for w, line in zip(withheld, lines, strict=True))
-    if contains_holdout_reference(out):
-        return ServedLines(HOLDOUT_REDACTED, truncated, len(lines))
-    out, trimmed = trim_utf8(out, max_bytes)
-    if trimmed and contains_holdout_reference(out):
-        out = HOLDOUT_REDACTED
-    return ServedLines(out, truncated or trimmed, sum(withheld))
+    served, trimmed = trim_utf8(out, max_bytes)
+    if contains_holdout_reference(out) or contains_holdout_reference(served):
+        return ServedLines(HOLDOUT_REDACTED, trimmed or not complete, len(lines))
+    shown = served.count("\n") + 1  # lines that start inside the served text
+    return ServedLines(served, trimmed or not complete, sum(withheld[:shown]))
+
+
+def safe_lines(served: ServedLines) -> str:
+    """The lines of ``served`` that no policy withheld (placeholders dropped), for one-line previews."""
+    return "\n".join(line for line in served.text.split("\n") if line != HOLDOUT_REDACTED)
