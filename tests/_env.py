@@ -49,9 +49,22 @@ def profile_free_temp_root() -> Path:
     raise RuntimeError("no temp root without a `profiles` path segment; set TMPDIR to one")
 
 
+def _init_stores() -> None:
+    """An installed home: Hermes's `kanban.db` and Factonio's `trail.db` exist (empty). Factonio never creates either
+    on a Card-creating path, so a Card needs both, as on any host where Hermes and Factonio have run."""
+    from hermes_cli.kanban_db_connect import init_db
+
+    from factonio.trail.store import connect
+
+    init_db()
+    connect().close()
+
+
 @contextlib.contextmanager
-def isolated_hermes_home(root: Path | None = None) -> Iterator[Path]:
-    """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given) with isolated Kanban env vars."""
+def isolated_hermes_home(root: Path | None = None, *, stores: bool = False) -> Iterator[Path]:
+    """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given) with isolated Kanban env vars: a fresh
+    home with neither store, or with ``stores`` an installed one whose empty `kanban.db` and `trail.db` exist (Factonio
+    creates a Card only on both)."""
     with tempfile.TemporaryDirectory(prefix="factonio-test-home-", dir=root) as tmp:
         fake_user_home = Path(tmp)
         home = fake_user_home / ".hermes"
@@ -103,6 +116,8 @@ def isolated_hermes_home(root: Path | None = None) -> Iterator[Path]:
         # Test seam: the owner-only `/proc` ancestry probe would see the Kanban worker running this suite.
         try:
             with mock.patch("factonio.config.config._ancestor_environs", return_value=[]):
+                if stores:
+                    _init_stores()
                 yield home
         finally:
             _join_gate_refresher()

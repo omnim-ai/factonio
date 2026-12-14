@@ -245,7 +245,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             "mechanical_verify": lambda: orchestrator.run_mechanical_verify("acme/svc", "t-seam", 1),
             "verify": lambda: orchestrator.spawn_verification_pair("acme/svc", "t-seam", 1),
         }
-        with isolated_hermes_home(), mock.patch("factonio.orchestrator.get_repo", side_effect=_seam_error()) as seam:
+        with isolated_hermes_home(stores=True), mock.patch("factonio.orchestrator.get_repo", side_effect=_seam_error()) as seam:
             for sub, call in calls.items():
                 with self.subTest(submodule=sub), self.assertRaisesRegex(RuntimeError, SENTINEL):
                     call()
@@ -282,7 +282,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
     def test_acceptance_file_path_patch_reaches_verify_cards(self):
         from factonio import orchestrator
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             missing = Path(home) / "absent" / "acceptance.md"
             with mock.patch("factonio.orchestrator.acceptance_file_path", return_value=missing) as seam:
                 self.assertIsNone(orchestrator._has_acceptance_file("t-seam"))
@@ -318,7 +318,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
         from tests._mechanical_verify import skipped_mechanical_verify
         from tests.test_verify_panel import _register
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             with mock.patch("factonio.orchestrator.auto_subscribe_task", return_value=True) as sub, \
                     mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify) as gate, \
@@ -341,7 +341,7 @@ class TestMechanicalVerifyLogSeam(unittest.TestCase):
         from factonio.orchestrator import run_mechanical_verify
         from tests._mechanical_verify import WORKSTREAM, _feature_repo, _register_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             with mock.patch("factonio.orchestrator._mv_log", side_effect=_seam_error()) as seam:

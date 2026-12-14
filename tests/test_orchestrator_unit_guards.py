@@ -96,7 +96,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
     def test_direct_build_stamps_unit_trail_and_result(self):
         from factonio.orchestrator import start_workstream
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             res = start_workstream(REPO, "Fix it", mode="quick", unit="API-Guards")
             self.assertEqual(res["unit"], "api-guards")
@@ -108,7 +108,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
     def test_omitted_unit_keeps_legacy_shape(self):
         from factonio.orchestrator import start_workstream
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             res = start_workstream(REPO, "Fix it", mode="quick")
             self.assertNotIn("unit", res)
@@ -118,7 +118,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
     def test_define_workstream_and_invalid_slugs_fail_closed_without_cards(self):
         from factonio.orchestrator import start_workstream
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             for kind in ("feature", "bug", "investigate", "refactor", "perf"):
                 with self.assertRaisesRegex(ValueError, "unit applies only to direct Build workstreams"):
@@ -134,7 +134,7 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
     def test_delivery_closes_only_when_every_unit_merged_and_idle(self):
         from factonio.orchestrator import workstream_closure_status
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO}),
                    ("t_b", "[implement] B", WS, "done", {"pr_number": 6, "repo": REPO})])
@@ -154,7 +154,7 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
         from factonio.config.config import get_root_hermes_home_path
         from factonio.orchestrator import workstream_closure_status
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             run_dir = get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS
             _seed([("t_def", "[define] [investigate] Why", WS, "done", None)], body="- Mode: `investigate`\n")
@@ -185,7 +185,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
     def test_unit_stamp_result_trail_and_resolved_limit(self):
         from factonio.orchestrator import spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=2)
             res = spawn_build_card(REPO, WS, "Unit A", "Do A", unit="API-Guards")
             body = _tasks()[res["task_id"]]["body"]
@@ -211,7 +211,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             "[design] Foo": "[build] [design] Foo",
             "Foo [build]": "[build] Foo [build]",
         }
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             for i, (title, expected) in enumerate(cases.items()):
                 with self.subTest(title=title):
@@ -222,7 +222,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
     def test_max_retries_alias_wins_and_invalid_limit_displays_default(self):
         from factonio.orchestrator import get_repo, spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=2)
             repo = get_repo(REPO)
             with mock.patch("factonio.orchestrator.get_repo", return_value={**repo, "max_retries": 5}):
@@ -236,7 +236,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
         from factonio.config.config import get_root_hermes_home_path
         from factonio.orchestrator import spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             bad_calls: list[dict[str, Any]] = [
                 {"unit": ""}, {"unit": "Bad Unit"}, {"unit": 3}, {"unit": "holdout-x"},
@@ -253,7 +253,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
     def test_retry_budget_enforced_per_unit_with_logged_override(self):
         from factonio.orchestrator import spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=1)
             first = spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards")
             retry = spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
@@ -275,7 +275,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
     def test_unknown_retry_budget_denies_repeat_build(self):
         from factonio.orchestrator import get_repo, spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             repo = get_repo(REPO)
             with mock.patch("factonio.orchestrator.get_repo", return_value={**repo, "max_retries": 0}):
@@ -287,7 +287,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
     def test_cancelled_unrun_cards_do_not_consume_budget(self):
         from factonio.orchestrator import spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=1)
             _seed([("t_x", "[implement] A", WS, "cancelled", None),
                    ("t_y", "[implement] A", WS, "blocked", {"outcome": "blocked"})], body=UNIT_STAMP)
@@ -299,7 +299,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
         from factonio.config.config import get_root_hermes_home_path
         from factonio.orchestrator import spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             _closed_delivery_ws()
             with self.assertRaisesRegex(ValueError, r"is closed \(all_units_merged\).*factonio_start.*"
@@ -319,7 +319,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
     def test_unreadable_kanban_db_fails_closed(self):
         from factonio.orchestrator import spawn_design_card, spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             _board().write_bytes(b"garbage" * 200)
             for spawn in (lambda: spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards"),
@@ -334,7 +334,7 @@ class TestSpawnDesignGuard(unittest.TestCase):
         from factonio.config.config import get_root_hermes_home_path
         from factonio.orchestrator import spawn_design_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             _closed_delivery_ws()
             for bad in (1, "yes", None):
@@ -363,7 +363,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
         from factonio.orchestrator import spawn_verification_pair
         from factonio.verification.panel import parse_unit_slug
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             pr = spawn_verification_pair(REPO, WS, 5, unit="API-Guards")
             local = spawn_verification_pair(REPO, WS, branch="feat/x", head_sha=SHA, unit="api-guards")
@@ -381,7 +381,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
     def test_high_rigor_panel_lanes(self):
         from factonio.orchestrator import spawn_verification_pair
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             for target in ({"pr_number": 5}, {"branch": "feat/x", "head_sha": SHA}):
                 res = spawn_verification_pair(REPO, WS, rigor="high", panel_models=TWO_VENDORS, unit="api-guards",
@@ -395,7 +395,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
     def test_invalid_unit_fails_before_gate_or_cards(self):
         from factonio import orchestrator
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             for bad in ("", "Bad Unit", 5, False, "x\x1b[31m"):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -461,7 +461,7 @@ class TestToolsAndCli(unittest.TestCase):
         def call(name: str, **args: Any) -> dict[str, Any]:
             return json.loads(tools[name]["handler"](args))
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=1)
             ok = call("factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="Do", unit="api-guards")
             self.assertEqual(ok["unit"], "api-guards")
@@ -476,7 +476,7 @@ class TestToolsAndCli(unittest.TestCase):
             self.assertEqual(out["unit"], "api-guards")
 
     def test_cli_start_unit_and_resolved_limit_output(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=4)
             code, out = _run_cli("start", REPO, "Fix it", "--mode", "quick", "--unit", "api-guards")
             self.assertEqual(code, 0, out)
@@ -505,7 +505,7 @@ class TestUnitStampConflicts(unittest.TestCase):
         from factonio.config.config import get_root_hermes_home_path
 
         tools = _tools()
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=2)
             for body in self.CONFLICTS:
                 with self.subTest(body=body):
@@ -524,7 +524,7 @@ class TestUnitStampConflicts(unittest.TestCase):
         from factonio.verification.panel import parse_unit_slug
 
         tools = _tools()
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=2)
             ids = []
             for i in range(3):  # the initial Build plus max_retries=2 repeat Builds
@@ -542,7 +542,7 @@ class TestUnitStampConflicts(unittest.TestCase):
     def test_start_and_verify_reject_conflicting_supplied_stamps(self):
         from factonio.orchestrator import spawn_verification_pair, start_workstream
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             for text in self.CONFLICTS:
                 with self.subTest(text=text):
@@ -558,7 +558,7 @@ class TestUnitStampConflicts(unittest.TestCase):
     def test_generated_body_conflict_fails_before_card_or_branch(self):
         from factonio import orchestrator
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             with mock.patch.object(orchestrator, "_format_impl_verification_contract",
                                    return_value="- Unit: `other`\n"), \
@@ -582,7 +582,7 @@ class TestSpawnSerialization(unittest.TestCase):
 
         from factonio import orchestrator
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=1)
             initial = orchestrator.spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards")
             barrier = threading.Barrier(2, timeout=10)
@@ -641,7 +641,7 @@ class TestSpawnSerialization(unittest.TestCase):
     def test_idempotent_replay_after_budget_exhausted(self):
         from factonio.orchestrator import spawn_build_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home, max_retries=1)
             spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards")
             retry = spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards", idempotency_key="k1")
@@ -658,7 +658,7 @@ class TestSpawnSerialization(unittest.TestCase):
     def test_design_idempotent_replay_on_closed_workstream(self):
         from factonio.orchestrator import spawn_design_card
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             first = spawn_design_card(REPO, WS, title="Design", idempotency_key="d1")
             with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
@@ -684,7 +684,7 @@ class TestWorkstreamSlugAndShellQuoting(unittest.TestCase):
             "mechanical verify": lambda t: run_mechanical_verify(REPO, t, 5, head_sha=SHA),
             "arena": lambda t: spawn_arena(REPO, t, "Build it", candidate_models=TWO_VENDORS),
         }
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             for name, call in calls.items():
                 for bad in ("foo/bar", "../x", "a\nb", " ws", "holdout-x", *(() if name == "arena" else ("",))):
@@ -710,7 +710,7 @@ class TestWorkstreamSlugAndShellQuoting(unittest.TestCase):
 class TestToolNullFlags(unittest.TestCase):
     def test_explicit_null_boolean_flags_fail_closed(self):
         tools = _tools()
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             for flag in ("allow_retry_overflow", "allow_closed_workstream"):
                 out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="Do",
@@ -828,7 +828,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
         return {phase: _tasks()[tid]["body"] for phase, tid in ids.items()}
 
     def test_every_phase_card_inherits_the_contracts(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             self._harness(home, self._hooks())
             bodies = self._bodies()
         for phase, body in bodies.items():
@@ -843,7 +843,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
                         bodies["behavior"].index("- Journey"))
 
     def test_journey_free_harness_cards_carry_no_journey_text(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             self._harness(home, self._hooks()[:1])
             bodies = self._bodies()
         for phase, body in bodies.items():
@@ -852,7 +852,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
         self.assertIn("## Repo Verification Contract", bodies["build"])
 
     def test_holdout_text_never_reaches_holdout_blind_cards(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             self._harness(home, self._hooks(trigger="replays holdout/s1.md"))
             bodies = self._bodies()
         for phase in ("define", "build", "code"):
@@ -861,7 +861,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
         self.assertIn("## Repo Verification Contract", bodies["build"])
 
     def test_withheld_contracts_are_not_looked_up_by_blind_cards(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             self._harness(home, self._hooks(id="holdout.s1"))
             bodies = self._bodies()
         for phase in ("define", "build", "code"):

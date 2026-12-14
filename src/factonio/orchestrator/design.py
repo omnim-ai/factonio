@@ -15,6 +15,7 @@ from ..config.config import (
 from ..foundation.store_kanban import (
     create_workstream_task,
     find_idempotent_task,
+    open_board,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
@@ -67,8 +68,6 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
                         provider: Optional[str], parents: Optional[list[str]], session_id: Optional[str],
                         board: Optional[str], idempotency_key: Optional[str], allow_closed: bool) -> dict[str, Any]:
     """`spawn_design_card` under `kanban_spawn_lock`: an idempotent replay skips the closed-workstream refusal."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
     replay = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None
     closed_override = False if replay else guard_closed_workstream(workstream, board, allow_closed)[0]
 
@@ -135,7 +134,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
 
     card_title = f"[design] {short_title}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
-    with connect_closing(board=board) as conn:
+    with open_board(board) as conn:
         task_id = create_workstream_task(
             conn,
             title=card_title,

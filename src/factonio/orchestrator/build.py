@@ -20,6 +20,7 @@ from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..foundation.store_kanban import (
     create_workstream_task,
     find_idempotent_task,
+    open_board,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
@@ -256,8 +257,6 @@ def spawn_build_locked(
     seed_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """`spawn_build_card` after input validation, holding `kanban_spawn_lock`."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
     from ..repos import ensure_worktrees_excluded
 
     overrides, replay = spawn_build_guards(workstream, board, repo, clean_unit, allow_overflow, allow_closed,
@@ -330,7 +329,7 @@ def spawn_build_locked(
 
     card_title = f"[build] {_LEADING_BUILD_TAGS_RE.sub('', unit_title.strip())}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
-    with connect_closing(board=board) as conn:
+    with open_board(board) as conn:
         task_id = create_workstream_task(
             conn,
             title=card_title,

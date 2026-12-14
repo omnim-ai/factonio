@@ -25,6 +25,7 @@ from ...config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, kanban_spawn_l
 from ...foundation.store_kanban import (
     auto_subscribe_task,
     create_workstream_task,
+    open_board,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
@@ -292,8 +293,6 @@ def spawn_arena(
     distinct known vendor families, or ``strict_cross_vendor`` and the judge is not provably from
     another vendor family. ``workstream`` may be empty to derive a new workstream.
     """
-    from hermes_cli.kanban_db_connect import connect_closing
-
     workstream = optional_workstream(workstream)
     spec = validate_spawn_arena(
         repo_spec,
@@ -331,7 +330,7 @@ def spawn_arena(
         candidates = prepare_candidate_slots(panel["entries"], arena_dir, canon_target)
         # One lock hold and one outer transaction: the Card creation point refuses a paused Workstream there, and a
         # failure on any card, or on the manifest write, rolls back every card, so no partial arena is ever seen.
-        with kanban_spawn_lock(resolve_kanban_db_path(board)), connect_closing(board=board) as conn:
+        with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board(board) as conn:
             with write_txn(conn):
                 judge_info = _commit_arena_spawn(
                     conn,
@@ -534,7 +533,7 @@ def _spawn_judge_card_txn(
     session_id: Optional[str],
     board: Optional[str],
 ) -> tuple[Any, Any, bool, Optional[dict[str, Any]]]:
-    from hermes_cli.kanban_db_connect import connect_closing, write_txn
+    from hermes_cli.kanban_db_connect import write_txn
 
     effective_session_id = resolve_calling_session_id(session_id)
     judge_key = f"arena:{aid}:judge"
@@ -545,7 +544,7 @@ def _spawn_judge_card_txn(
     updated_manifest: Optional[dict[str, Any]] = None
     committed = False
     try:
-        with kanban_spawn_lock(resolve_kanban_db_path(board)), connect_closing(board=board) as conn:
+        with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board(board) as conn:
             # The manifest write happens inside the judge card's transaction so a failed write
             # rolls the card back: kanban.db and manifest.json must never diverge.
             with write_txn(conn):

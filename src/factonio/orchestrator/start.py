@@ -17,11 +17,18 @@ from ..config.config import (
     resolve_repo_max_retries,
     spec_file_path,
 )
-from ..foundation.store_kanban import create_workstream_task, resolve_calling_session_id, resolve_kanban_db_path
+from ..foundation.store_kanban import (
+    create_workstream_task,
+    open_board,
+    resolve_calling_session_id,
+    resolve_kanban_db_path,
+)
 from ..summaries import enqueue_best_effort
+from .. import trail
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
 from ..foundation.validators import make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
+from .pause import require_start_state
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -219,11 +226,12 @@ def start_workstream(
     board: Optional[str] = None,
     unit: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Start a Factonio workstream on a registered GitHub repository.
+    """Start a Factonio workstream on a registered GitHub repository. Its ``start_workstream`` Trail entry commits
+    before its first Card; a Trail that cannot be written refuses the start with no Card.
 
     ``unit`` (direct ``quick`` / ``skip_define`` Build cards only) stamps a validated `Unit` slug on the card.
     """
-    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli.kanban_db_connect import write_txn
 
     canon_mode = mode.strip().lower() if isinstance(mode, str) else ""
     if canon_mode not in WORKSTREAM_MODES:
@@ -305,48 +313,38 @@ def start_workstream(
     workspace_path = repo_path
 
     effective_session_id = resolve_calling_session_id(session_id)
-    with kanban_spawn_lock(resolve_kanban_db_path(board)), connect_closing(board=board) as conn:
-        task_id = create_workstream_task(
-            conn,
-            title=card_title,
-            body=card_body,
-            assignee=WORKER_PROFILE,
-            created_by=PLUGIN_ID,
-            workspace_kind=workspace_kind,
-            workspace_path=workspace_path,
-            project_id=project_slug if go_direct else "",
-            workstream=workstream,
-            skills=[skill_name],
-            model_override=model_info["model_override"],
-            provider_override=model_info["provider_override"],
-            reasoning_effort=model_info["reasoning_effort"],
-            goal_mode=goal_mode,
-            session_id=effective_session_id,
-            board=board,
-            completion_contract=contract,
-        )
+    evidence = {"mode": canon_mode, "skill": skill_name, "issue_number": issue_number, "skip_define": bool(go_direct),
+                "read_only": read_only, "escaped_from": escaped_from, "completion_contract": contract,
+                "publish_policy": publish_policy, **unit_field(clean_unit)}
+    with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board(board) as conn:
+        require_start_state(conn, workstream)
+        # The start row commits before the first Card does: the Card is created inside an open board transaction,
+        # the row is written, then the Card commits. A Trail write that fails rolls the Card back, so a Workstream's
+        # Cards always follow its Trail entry and a Trail missing later is lost state, never "never paused".
+        with write_txn(conn):
+            task_id = create_workstream_task(
+                conn,
+                title=card_title,
+                body=card_body,
+                assignee=WORKER_PROFILE,
+                created_by=PLUGIN_ID,
+                workspace_kind=workspace_kind,
+                workspace_path=workspace_path,
+                project_id=project_slug if go_direct else "",
+                workstream=workstream,
+                skills=[skill_name],
+                model_override=model_info["model_override"],
+                provider_override=model_info["provider_override"],
+                reasoning_effort=model_info["reasoning_effort"],
+                goal_mode=goal_mode,
+                session_id=effective_session_id,
+                board=board,
+                completion_contract=contract,
+            )
+            trail.log_decision("start_workstream", workstream=workstream, repo_slug=slug, phase=phase,
+                               card_id=task_id, why=short_title, evidence=evidence, result="spawned")
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
 
-    record_transition(
-        "start_workstream",
-        workstream=workstream,
-        repo_slug=slug,
-        phase=phase,
-        card_id=task_id,
-        why=short_title,
-        evidence={
-            "mode": canon_mode,
-            "skill": skill_name,
-            "issue_number": issue_number,
-            "skip_define": bool(go_direct),
-            "read_only": read_only,
-            "escaped_from": escaped_from,
-            "completion_contract": contract,
-            "publish_policy": publish_policy,
-            **unit_field(clean_unit),
-        },
-        result="spawned",
-    )
     if escaped_from:
         record_transition(
             "escaped_regression",

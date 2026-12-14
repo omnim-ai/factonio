@@ -2,8 +2,9 @@
 
 `latest_pause_rows` reads, in one chunked query, each Workstream's newest ``pause_workstream`` /
 ``resume_workstream`` row; `verification.pause.pause_state` decides what it means. `latest_on` reads the same on a
-caller's connection (the owner writers check it inside their append transaction). An absent `trail.db` reads as never
-paused; an unreadable one raises (``sqlite3.Error`` / ``OSError``) so every caller fails closed.
+caller's connection (the owner writers check it inside their append transaction). Neither ever creates `trail.db`: an
+absent one raises `TrailMissing` (Workstream start writes its row before its first Card, so a missing Trail is lost
+state, never "never paused") and an unreadable one raises ``sqlite3.Error`` / ``OSError``, so every caller fails closed.
 """
 
 from __future__ import annotations
@@ -18,6 +19,16 @@ from .store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_
 
 _LATEST_SQL = "SELECT * FROM decisions WHERE decision IN ({decisions}) AND {ws} IN ({names}) ORDER BY ts DESC, rowid DESC"
 _CHUNK = 400  # well under SQLite's bound-variable limit
+
+
+class TrailMissing(FileNotFoundError):
+    """``state_unknown``: `trail.db` is absent, so no pause or resume decision can be read."""
+
+
+def _require_store(path: Path) -> None:
+    if not trail_db_exists(path):
+        raise TrailMissing(f"state_unknown: the Decision Trail {path.name} is missing, so the pause state cannot be "
+                           "read")
 
 
 def _decision_params() -> tuple[str, list[str]]:
@@ -49,8 +60,7 @@ def latest_pause_rows(
     if conn is not None:
         return latest_on(conn, names)
     path = resolve_db_path(db_path)
-    if not trail_db_exists(path):
-        return {}
+    _require_store(path)
     with closing(query_trail_ro(path)) as own, read_trail_snapshot(own):
         return latest_on(own, names)
 
@@ -58,8 +68,7 @@ def latest_pause_rows(
 def all_latest_pause_rows(*, db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
     """`latest_pause_rows` of every Workstream that was ever paused (one read; the dispatch-tick reconciliation)."""
     path = resolve_db_path(db_path)
-    if not trail_db_exists(path):
-        return {}
+    _require_store(path)
     marks, params = _decision_params()
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         col = workstream_column(conn, "decisions")

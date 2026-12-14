@@ -22,7 +22,7 @@ from ..config.config.specialists import (
     stored_policy,
     validate_policy,
 )
-from ..foundation.store_kanban import require_reasoning_effort_support
+from ..foundation.store_kanban import open_board, require_reasoning_effort_support
 from ..trail import scrub_public
 from ..verification.panel import parse_unit_slug
 from ..verification.panel_parts.stamps import parse_specialist_stamp, specialist_stamp_line
@@ -160,12 +160,10 @@ def spawn_specialist_cards(ctx: Mapping[str, Any], plan: Mapping[str, Any], crea
     "specialist_cards", "subscribed"}``. A failed creation (or board connection) never stops the round: that reviewer
     is recorded with ``card_id: None`` and a scrubbed ``start_error`` (status ``not_started``). Every created Card is
     subscribed; ``subscribed`` is ``False`` when any created Card's subscription failed (the Card stays ``pending``)."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
     outcomes: dict[int, tuple[Optional[str], Optional[str]]] = {}
     subscribed = True
     try:
-        with connect_closing(board=ctx["board"]) as conn:
+        with open_board(ctx["board"]) as conn:
             for i, entry in enumerate(plan["entries"]):
                 try:
                     created = _create(ctx, conn, entry, create_card)

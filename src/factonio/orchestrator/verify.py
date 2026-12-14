@@ -11,6 +11,7 @@ from ..config.config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_ve
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..foundation.store_kanban import (
     create_workstream_task,
+    open_board,
     require_reasoning_effort_support,
     resolve_calling_session_id,
 )
@@ -233,8 +234,6 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
                           receipt: Optional[dict[str, Any]],
                           specialists: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """One Code Check + Behavior Check pair, or only Code Check when a Mechanical Checks ``receipt`` replaces it."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
     diff_suffix, bb_suffix = mode_sections(mode)
     diff_suffix, bb_suffix = ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix
     code_lane_model = phase_model_kwargs("verify", ctx["slug"], subphase="verify_code")
@@ -246,7 +245,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
         acceptance_path=ctx["acceptance_path"]) + bb_suffix
     require_verify_unit_stamps(ctx, [diff_body] + ([bb_body] if bb_body is not None else []))
     require_reasoning_effort_support([code_lane_model["reasoning_effort"], (behavior_lane_model or {}).get("reasoning_effort")])
-    with connect_closing(board=ctx["board"]) as conn:
+    with open_board(ctx["board"]) as conn:
         diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
                                      skill="factonio:verify-code", model=code_lane_model)
         if behavior_lane_model is not None and bb_body is not None:
@@ -339,15 +338,13 @@ def spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], entr
 def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optional[dict[str, Any]],
                        specialists: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """One Code Check + Behavior Check pair per panel member under a shared ``panel_id`` (rigor=high)."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
     panel_id = f"vp_{(_seeded(ctx, 'panel') or uuid.uuid4().hex)[:10]}"
     diff_suffix, bb_suffix = mode_sections(mode)
     suffixes = (ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
     bodies = [panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
     require_verify_unit_stamps(ctx, [body for pair in bodies for body in pair])
     require_reasoning_effort_support([entry.get("reasoning_effort") for entry in panel["entries"]])
-    with connect_closing(board=ctx["board"]) as conn:
+    with open_board(ctx["board"]) as conn:
         lanes = [spawn_panel_lane(ctx, conn, panel, entry, pair) for entry, pair in zip(panel["entries"], bodies, strict=True)]
     # A list, not a generator: the private key is popped from every lane before aggregating.
     all_subscribed = all([bool(lane.pop("_subscribed")) for lane in lanes])

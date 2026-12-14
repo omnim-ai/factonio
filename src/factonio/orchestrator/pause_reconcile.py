@@ -13,17 +13,29 @@ head and lane, never by a pause or resume).
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Mapping, Optional
 
 from ..config.config import kanban_spawn_lock
-from ..foundation.store_kanban import resolve_kanban_db_path
+from ..foundation.store_kanban import BoardUnavailable, open_board, resolve_kanban_db_path
 from ..trail import query_decisions_by_name, workstream_repos_from_trail
 from ..trail.pause import all_latest_pause_rows
 from ..trail.store import parse_iso
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.pause import round_card_ids, start_outcome
 from .common import facade
-from .pause import board_lock, card_workstream, hold_cards, holding_decision, hook_board, latest_state, run_hook
+from .pause import (
+    board_lock,
+    card_workstream,
+    governing_row,
+    hold_cards,
+    holding_decision,
+    hook_board,
+    latest_state,
+    open_hold_workstreams,
+    relink_open_hold,
+    run_hook,
+)
 
 def repo_slug(workstream: str) -> str:
     try:
@@ -149,33 +161,53 @@ def window_since(row: Mapping[str, Any]) -> int:
     ``since`` (carried over an unfinished resume), else its own time. ``ValueError`` when unreadable."""
     return int(parse_iso(str(evidence_of(row).get("since") or row["ts"])).timestamp())  # Kanban stamps whole seconds
 
+def _trail_hint() -> Optional[dict[str, Any]]:
+    """Every ever-paused Workstream's newest row, ``None`` when the Trail is missing or unreadable (state_unknown)."""
+    try:
+        return all_latest_pause_rows()
+    except (sqlite3.Error, OSError):
+        return None
+
+
 def reconcile_holds(*, board: Optional[str] = None) -> dict[str, list[str]]:
     """Hold every queued Card of each Workstream that is paused or whose resume is incomplete; ``{held}`` Workstreams.
     Decides from the rows read under the board lock, so a resume that finished while this tick waited is seen as
-    finished. Never finishes a resume. Idempotent, and a no-op (no lock, no board read) when no Workstream was ever
-    paused."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
+    finished. Never finishes a resume and never creates `kanban.db` or `trail.db`. Idempotent, and a no-op (no lock,
+    no board read) when no Workstream was ever paused. While the Trail cannot be read (``state_unknown``), it keeps
+    holding every Workstream whose hold Card is still open on the board, and decides nothing else."""
     held: list[str] = []
-    if not all_latest_pause_rows():  # hint only: a pause holds its own Cards under the lock
+    if _trail_hint() == {}:  # hint only: a pause holds its own Cards under the lock
         return {"held": held}
-    with board_lock(board), connect_closing(board=board) as conn:
-        for ws, row in sorted(all_latest_pause_rows().items()):
-            decision_id = holding_decision(conn, ws, row)
-            if decision_id is not None:
-                hold_cards(conn, ws, decision_id)
-                held.append(ws)
+    try:
+        with board_lock(board), open_board(board) as conn:
+            rows = _trail_hint()
+            if rows is None:
+                return {"held": [ws for ws in open_hold_workstreams(conn) if relink_open_hold(conn, ws)]}
+            for ws in sorted({*rows, *open_hold_workstreams(conn)}):
+                try:
+                    decision_id = holding_decision(conn, ws, governing_row(conn, ws))
+                except ValueError:  # an open hold the Trail lost: keep what the board holds
+                    decision_id = None
+                    if relink_open_hold(conn, ws):
+                        held.append(ws)
+                if decision_id is not None:
+                    hold_cards(conn, ws, decision_id)
+                    held.append(ws)
+    except BoardUnavailable:
+        pass  # state_unknown: nothing to hold on a board that is not there, and never create it
     return {"held": held}
 
-def _reconcile_card(task_id: str, board: Optional[str]) -> None:
-    from hermes_cli.kanban_db_connect import connect_closing
 
-    latest = all_latest_pause_rows()
-    if not latest:
+def _reconcile_card(task_id: str, board: Optional[str]) -> None:
+    latest = _trail_hint()
+    if latest == {}:
         return  # never paused: never touch the board
-    with connect_closing(board=board) as conn:
-        workstream = card_workstream(conn, task_id)
-    if workstream in latest:
+    try:
+        with open_board(board) as conn:
+            workstream = card_workstream(conn, task_id)
+    except BoardUnavailable:
+        return
+    if latest is None or workstream in latest:
         reconcile_holds(board=board)
 
 def on_task_completed(**kwargs: Any) -> None:

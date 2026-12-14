@@ -256,6 +256,53 @@ def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
         _held_spawn_locks().remove(key)
 
 
+class BoardUnavailable(CardCreationRefused):
+    """``state_unknown``: `kanban.db` is missing, not a regular file, or changed while it was opened."""
+
+
+_OPEN_BOARDS = threading.local()
+
+
+def _open_board_ids() -> list[int]:
+    ids: Optional[list[int]] = getattr(_OPEN_BOARDS, "ids", None)
+    if ids is None:
+        ids = _OPEN_BOARDS.ids = []
+    return ids
+
+
+def _board_identity(path: Path) -> tuple[int, int]:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        raise BoardUnavailable(f"state_unknown: the board {path.name} is missing; Factonio never creates it "
+                               "(run `hermes kanban init` once on a new install)") from None
+    except OSError as exc:
+        raise BoardUnavailable(f"state_unknown: the board {path.name} cannot be read ({exc})") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise BoardUnavailable(f"state_unknown: the board {path.name} is not a regular file")
+    return st.st_dev, st.st_ino
+
+
+@contextmanager
+def open_board(board: Optional[str] = None) -> Iterator[Any]:
+    """Hermes's read-write connection to an existing `kanban.db`; raises `BoardUnavailable` instead of creating a
+    missing board. `create_workstream_task` accepts only a connection opened here."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    path = resolve_kanban_db_path(board)
+    before = _board_identity(path)
+    with connect_closing(board=board) as conn:
+        # shortcut: a board deleted between the stat and the open is re-created by Hermes and refused here; closing
+        # that gap needs a no-create open in Hermes's `connect`.
+        if _board_identity(path) != before:
+            raise BoardUnavailable(f"state_unknown: the board {path.name} was replaced while it was opened")
+        _open_board_ids().append(id(conn))
+        try:
+            yield conn
+        finally:
+            _open_board_ids().remove(id(conn))
+
+
 def _board_file(conn: Any) -> Optional[str]:
     """The real path of the board file ``conn`` writes, ``None`` when it cannot be told (fails closed)."""
     try:
@@ -281,6 +328,9 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
     board = _board_file(conn)
     if board is None or board not in _held_spawn_locks():
         raise CardCreationRefused("a Factonio Card is created only while holding kanban_spawn_lock for its board")
+    if id(conn) not in _open_board_ids():
+        raise CardCreationRefused("a Factonio Card is created only on a board opened with open_board, which never "
+                                  "creates a missing kanban.db")
     if pause_hold:
         return
     if not _CARD_GATE:
@@ -288,10 +338,15 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
     try:
         refusal = _CARD_GATE[0](conn, workstream, resume_of)
     except Exception as exc:
-        raise CardCreationRefused(f"Refusing to create a Card on workstream {workstream!r}: the pause state cannot "
-                                  f"be read ({exc}).") from None
+        raise CardCreationRefused(f"state_unknown: refusing to create a Card on workstream {workstream!r}: the pause "
+                                  f"state cannot be read ({exc}).") from None
     if refusal is not None:
         raise CardCreationRefused(refusal)
+
+
+def check_card_creation(conn: Any, workstream: str) -> None:
+    """`create_workstream_task`'s checks without creating a Card (raises `CardCreationRefused`)."""
+    _require_card_creation(conn, workstream)
 
 
 def create_workstream_task(
@@ -736,4 +791,3 @@ def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = 
         return True
     except Exception:
         return False
-
