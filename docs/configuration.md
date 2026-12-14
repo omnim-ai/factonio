@@ -145,6 +145,7 @@ Stored fields (the key is absent when there are no reviewers):
 - `model: null` runs on the Repository's resolved Code Check model (`verify_code`). A chosen model runs on that model. Bodies and models are validated before any Card exists.
 - The `verify` result gains `specialists` (`policy_revision`, `reviewers[]` of `id`, `role`, `card_id`, `status` `pending` or `not_started`, and the resolved `model`) and `specialist_cards`. `spawned_cards` still lists only built-in Cards. The `spawn_verify` row gains the roster `specialists` (`schema_version`, `policy_revision`, `base_branch`, `reviewers[]` of `id`, `name`, `role`, `brief_sha256`, `model_selection`, `model`, `card_id`, `start_error`).
 - A reviewer whose Card fails to start is recorded with `card_id: null` and a scrubbed `start_error` (status `not_started`). The built-in Cards and the other reviewers are unaffected.
+- Every created specialist Card is subscribed for completion wakes. A failed subscription keeps the Card `pending` with its `card_id` and turns the round's `subscribed` to `false`. Recheck that Card's status instead of waiting for a wake.
 - With no reviewers, the result, the `spawn_verify` row and the Cards are exactly as before: no `specialists` key.
 
 ## Harness (schema v4)

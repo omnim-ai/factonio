@@ -1417,6 +1417,51 @@ class TestSpecialistSpawn(unittest.TestCase):
             self.assertIsNone(roster["maint"]["start_error"])
             self.assertEqual(_task_count(), 3)
 
+    def test_a_failed_specialist_subscription_is_reported_and_keeps_the_pending_card(self):
+        failures = (RuntimeError("no session"), False)
+        with isolated_hermes_home() as home:
+            _register(home)
+            for n, (rigor, built_ins) in enumerate((("standard", 2), ("high", 4))):
+                for m, specialist_subs in enumerate(((failures[0], True), (True, failures[1]), (True, True))):
+                    with self.subTest(rigor=rigor, subs=specialist_subs):
+                        ws, before = f"t-sp-sub-{n}-{m}", _task_count()
+                        sub = mock.Mock(side_effect=[True] * built_ins + list(specialist_subs))
+                        kw = {"rigor": "high", "panel_models": TWO_VENDORS} if rigor == "high" else {}
+                        with mock.patch("factonio.orchestrator.auto_subscribe_task", sub):
+                            res = self._spawn(home, ws, pr=10 + 3 * n + m, **kw)
+                        # Every Card is subscribed once, even after an earlier specialist subscription failed.
+                        self.assertEqual([c.args[1] for c in sub.call_args_list][built_ins:], res["specialist_cards"])
+                        self.assertIs(res["subscribed"], specialist_subs == (True, True))
+                        self.assertEqual([(r["status"], bool(r["card_id"])) for r in res["specialists"]["reviewers"]],
+                                         [("pending", True)] * 2)
+                        roster = _trail_rows("spawn_verify", ws)[0]["evidence"]["specialists"]["reviewers"]
+                        self.assertEqual([r["card_id"] for r in roster], res["specialist_cards"])
+                        self.assertEqual([r["start_error"] for r in roster], [None, None])
+                        self.assertEqual(_task_count() - before, built_ins + 2, "no duplicate creation")
+
+    def test_subscription_aggregate_without_policy_or_after_a_creation_failure(self):
+        from factonio.orchestrator import verify
+
+        real = verify.create_verify_card
+
+        def flaky(ctx: Any, conn: Any, *, title: str, body: str, skill: str, model: Any) -> str:
+            if skill == "factonio:verify-specialist" and "`black-box`" in body:
+                raise RuntimeError("board full")
+            return real(ctx, conn, title=title, body=body, skill=skill, model=model)
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            sub = mock.Mock(return_value=True)
+            with mock.patch("factonio.orchestrator.auto_subscribe_task", sub):
+                empty = self._spawn(home, "t-sp-sub-empty", policy=[])
+                self.assertEqual((sub.call_count, empty["subscribed"]), (2, True))
+                with mock.patch.object(verify, "create_verify_card", side_effect=flaky):
+                    res = self._spawn(home, "t-sp-sub-err", pr=6)
+            # A Card that never started is not_started, never subscribed, and does not fail the aggregate.
+            self.assertEqual([c.args[1] for c in sub.call_args_list][4:], res["specialist_cards"])
+            self.assertEqual([r["status"] for r in res["specialists"]["reviewers"]], ["not_started", "pending"])
+            self.assertIs(res["subscribed"], True)
+
     def test_specialist_cards_never_count_as_built_in_lanes(self):
         from factonio.orchestrator import evaluate_verification_panel
 

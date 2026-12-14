@@ -197,14 +197,17 @@ def blackbox_fields(bb_id: Optional[str], receipt: Optional[dict[str, Any]]) -> 
     return {"blackbox_card_id": None, "blackbox_mode": BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, "mechanical_checks_receipt": receipt}
 
 
-def specialist_round(ctx: dict[str, Any], plan: Optional[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+def specialist_round(ctx: dict[str, Any], plan: Optional[dict[str, Any]],
+                     subscribed: bool) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(spawn_verify evidence, result)`` additions after the built-in Cards exist: one specialist Card per planned
-    reviewer, recorded as the roster (``{}``, ``{}`` with no reviewer, so legacy keys stay byte-identical)."""
+    reviewer, recorded as the roster. ``subscribed`` (the built-in Cards' aggregate) turns ``False`` when any specialist
+    subscription failed. With no reviewer only ``subscribed`` is returned, so legacy keys stay byte-identical."""
     if plan is None:
-        return {}, {}
+        return {}, {"subscribed": bool(subscribed)}
     out = spawn_specialist_cards(ctx, plan, create_verify_card)
     return {"specialists": out["roster"]}, {"specialists": out["specialists"],
-                                            "specialist_cards": out["specialist_cards"]}
+                                            "specialist_cards": out["specialist_cards"],
+                                            "subscribed": bool(subscribed) and out["subscribed"]}
 
 
 def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
@@ -235,7 +238,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     fields = blackbox_fields(bb_id, receipt)
     diff_mode = {"diff_mode": mode["diff_mode"]} if mode is not None else {}
     models = verify_models(code_lane_model["resolved"], behavior_lane_model["resolved"] if behavior_lane_model is not None else None)
-    sp_evidence, sp_result = specialist_round(ctx, specialists)
+    sp_evidence, sp_result = specialist_round(ctx, specialists, subscribed)
     record_spawn_verify(ctx, why=ctx["target_why"], evidence={
         **verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **fields, **diff_mode, **sp_evidence,
     })
@@ -332,7 +335,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
     first = lanes[0]
     fields = blackbox_fields(first["verify_behavior_task_id"], None)
     models = verify_models(first["model_resolved"], first["model_resolved"])
-    sp_evidence, sp_result = specialist_round(ctx, specialists)
+    sp_evidence, sp_result = specialist_round(ctx, specialists, all_subscribed)
     record_spawn_verify(ctx, why=ctx["target_why"] + f"; high-rigor panel {panel_id} ({', '.join(panel['vendors'])})",
                         evidence={
         **verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),

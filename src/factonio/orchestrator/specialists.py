@@ -143,26 +143,37 @@ def _start_error(exc: BaseException) -> str:
 
 def _create(ctx: Mapping[str, Any], conn: Any, entry: Mapping[str, Any], create_card: CreateCard) -> str:
     # The title is display only (never classified: the skill decides the phase) and never starts with `[verify`.
-    card_id = create_card(ctx, conn, title=f"[specialist:{entry['reviewer']['id']}] {ctx['pr_ref']}",
-                          body=entry["body"], skill=SPECIALIST_SKILL, model=entry["model"])
-    facade().auto_subscribe_task(conn, card_id, session_id=ctx["session_id"])
-    return card_id
+    return create_card(ctx, conn, title=f"[specialist:{entry['reviewer']['id']}] {ctx['pr_ref']}",
+                       body=entry["body"], skill=SPECIALIST_SKILL, model=entry["model"])
+
+
+def _subscribe(ctx: Mapping[str, Any], conn: Any, card_id: str) -> bool:
+    """Completion-wake subscription for an existing Card; any failure is ``False``, never a lost Card id."""
+    try:
+        return bool(facade().auto_subscribe_task(conn, card_id, session_id=ctx["session_id"]))
+    except Exception:  # advisory notification only: the Card exists and stays pending
+        return False
 
 
 def spawn_specialist_cards(ctx: Mapping[str, Any], plan: Mapping[str, Any], create_card: CreateCard) -> dict[str, Any]:
     """Create one Card per planned reviewer, in plan order, and return ``{"roster", "specialists",
-    "specialist_cards"}``. A failed creation (or board connection) never stops the round: that reviewer is recorded
-    with ``card_id: None`` and a scrubbed ``start_error`` (status ``not_started``)."""
+    "specialist_cards", "subscribed"}``. A failed creation (or board connection) never stops the round: that reviewer
+    is recorded with ``card_id: None`` and a scrubbed ``start_error`` (status ``not_started``). Every created Card is
+    subscribed; ``subscribed`` is ``False`` when any created Card's subscription failed (the Card stays ``pending``)."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     outcomes: dict[int, tuple[Optional[str], Optional[str]]] = {}
+    subscribed = True
     try:
         with connect_closing(board=ctx["board"]) as conn:
             for i, entry in enumerate(plan["entries"]):
                 try:
-                    outcomes[i] = (_create(ctx, conn, entry, create_card), None)
+                    created = _create(ctx, conn, entry, create_card)
                 except Exception as exc:  # per-reviewer isolation: the built-in Cards already exist
                     outcomes[i] = (None, _start_error(exc))
+                    continue
+                outcomes[i] = (created, None)
+                subscribed = _subscribe(ctx, conn, created) and subscribed
     except Exception as exc:  # the board itself failed: every reviewer not yet attempted is not started
         for i in range(len(plan["entries"])):
             outcomes.setdefault(i, (None, _start_error(exc)))
@@ -180,4 +191,4 @@ def spawn_specialist_cards(ctx: Mapping[str, Any], plan: Mapping[str, Any], crea
         {"id": r["id"], "role": r["role"], "card_id": r["card_id"],
          "status": "pending" if r["card_id"] else "not_started", "model": r["model"]} for r in rows]}
     return {"roster": roster, "specialists": public,
-            "specialist_cards": [r["card_id"] for r in rows if r["card_id"]]}
+            "specialist_cards": [r["card_id"] for r in rows if r["card_id"]], "subscribed": subscribed}
