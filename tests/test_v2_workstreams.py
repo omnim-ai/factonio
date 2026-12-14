@@ -1087,7 +1087,10 @@ class TestV2WorkstreamProperties(unittest.TestCase):
                 for key in ("status_line", "active_seconds", "live_anchors_ms", "need"):
                     self.assertEqual(row[key], unit[key], key)
                 self.assertTrue(unit["status_line"].strip() and len(unit["status_line"]) <= ws.STATUS_LINE_MAX)
-                self.assertGreaterEqual(unit["active_seconds"], 0)
+                if unit["active_seconds"] is None:  # unavailable (missing evidence): no clock at all
+                    self.assertEqual((unit["live_anchors_ms"], unit["anchor_epoch_ms"]), ([], None))
+                else:
+                    self.assertGreaterEqual(unit["active_seconds"], 0)
             for unit in detail["units"]:
                 self.assertEqual(unit["spine"], [s["status"] for s in unit["stage_flow"]])
                 self.assertEqual(len(unit["spine"]), 4)

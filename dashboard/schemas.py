@@ -652,10 +652,8 @@ def _check_unit_line(status_line: str, active_seconds: Optional[int], live_ancho
     if len(status_line) > STATUS_LINE_MAX:
         raise ValueError(f"status_line must be at most {STATUS_LINE_MAX} characters")
     _non_negative(active_seconds, "active_seconds")
-    if live_anchors_ms != sorted(live_anchors_ms):
-        raise ValueError("live_anchors_ms must ascend")
-    if active_seconds is None and live_anchors_ms:
-        raise ValueError("an unavailable clock (active_seconds null) serves no live_anchors_ms")
+    if live_anchors_ms != sorted(live_anchors_ms) or (active_seconds is None and live_anchors_ms):
+        raise ValueError("live_anchors_ms must ascend, and be empty while active_seconds is null (no clock)")
 
 
 class _UnitFieldsV2(_Wire):
@@ -854,8 +852,7 @@ class UnitDetailV2(_UnitFieldsV2):
     """One delivery unit of `GET /v2/workstreams/{workstream}` (unclipped: every round and card). Timers are
     integer seconds; ``live_anchors_ms`` holds the open-run start of every running card (parallel lanes each count),
     so live active seconds = ``active_seconds + sum((now - a) / 1000)``; ``anchor_epoch_ms`` is the earliest.
-    Timers and Build / AI Verification spans cover only the current attempts of the newest round's cards;
-    ``active_seconds`` is null (with no live anchors) while any of them lacks its recorded current attempt."""
+    Timers and Build / AI spans cover only the newest round's current attempts (null seconds: one lacks evidence)."""
 
     fast_path: bool  # the governing receipt earned the Mechanical Checks-only fast path (display only)
     retry: Optional[RetryV2]; stage_flow: list[StageV2]; checks: list[CheckV2]; merge_gate: Optional[MergeGateV2]
