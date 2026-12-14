@@ -1038,12 +1038,13 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp-cons > b { font-weight: 600; }
 .fc2-sp-count { white-space: nowrap; }
 .fc2-sp-note { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
-/* The Merge Gate evidence: label above its green word, three columns. */
+/* The Merge Gate evidence: label above its word, three columns; only a served ok cell's word is green. */
 .fc2-sp-cells[data-stage="merge_gate"] { display: grid; grid-template-columns: repeat(3, max-content); justify-content: start; column-gap: 12px; }
 .fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell { display: grid; grid-template-columns: auto auto; column-gap: 4px; align-items: center; }
 .fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > span:not(.fc2-tone):not(.fc2-cell-v) { grid-row: 1; grid-column: 1 / -1; }
 .fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > .fc2-tone { grid-row: 2; }
-.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > .fc2-cell-v { grid-row: 2; color: color-mix(in srgb, var(--fc2-ok) 53%, var(--fc2-fg-0)); }
+.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > .fc2-cell-v { grid-row: 2; }
+.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell[data-tone="ok"] > .fc2-cell-v { color: color-mix(in srgb, var(--fc2-ok) 53%, var(--fc2-fg-0)); }
 .fc2-sp-cells:empty { display: none; }
 .fc2-cell { display: inline-flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; }
 .fc2-cell-v { color: var(--fc2-fg-0); font-variant-numeric: tabular-nums; }
@@ -7935,9 +7936,10 @@ function ToneGlyph({ tone, label }) {
     })
   });
 }
-function Cell({ glyph, label, value }) {
+function Cell({ glyph, label, value, tone }) {
   return /* @__PURE__ */ jsxs31("span", {
     className: "fc2-cell",
+    "data-tone": tone,
     children: [
       glyph,
       /* @__PURE__ */ jsx35("span", {
@@ -8348,7 +8350,8 @@ function GateCells({ unit }) {
       tone: c.state
     }),
     label: c.label,
-    value: c.value
+    value: c.value,
+    tone: c.state
   }, c.key));
 }
 function StageCells({ unit, stage, taxonomy }) {

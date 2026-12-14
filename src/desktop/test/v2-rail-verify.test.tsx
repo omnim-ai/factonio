@@ -176,6 +176,22 @@ describe('rail verification clarity', () => {
     }
   })
 
+  test('Merge Gate evidence: each word carries its served cell tone; only an ok word is green (failed/running CI, blocked reviews, conflicts stay neutral)', () => {
+    const cell = (key: string, label: string, state: string, value: string) => ({ key, label, state, value })
+    const cases = [[cell('ci', 'CI', 'bad', 'Failed'), cell('reviews', 'Reviews', 'bad', 'Changes requested'), cell('branch', 'Branch', 'bad', 'Conflicts')],
+      [cell('ci', 'CI', 'info', 'Running'), cell('reviews', 'Reviews', 'warn', 'Pending'), cell('branch', 'Branch', 'warn', 'Behind')], GATE.cells]
+    for (const width of WIDTHS) {
+      for (const cells of cases) {
+        const m = open(detailUnit({ merge_gate: { ...GATE, state: 'fail', cells }, stage_flow: flow('pending', 'fail') }), width)
+        const rendered = findAll(get(stageLi(m, 'merge_gate'), hasCls('fc2-sp-cells')), hasCls('fc2-cell')).map(h => [normText(h.node), h.node.props['data-tone']])
+        expect([width, rendered]).toEqual([width, cells.map(c => [`${c.label} ${c.value}`, c.state])])
+      }
+    }
+    expect(STYLES).toContain('.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > .fc2-cell-v { grid-row: 2; }')
+    expect(STYLES).toContain('.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell[data-tone="ok"] > .fc2-cell-v { color: color-mix(in srgb, var(--fc2-ok) 53%, var(--fc2-fg-0)); }')
+    expect(STYLES.match(/[^\n]*--fc2-ok\) 53%[^\n]*/g)?.filter(r => r.includes('fc2-cell-v') && !r.includes('[data-tone="ok"]'))).toEqual([])
+  })
+
   test('Earlier rounds: one counted closed disclosure in Build and AI details; each round its number, words and duration; kept across a refresh', () => {
     for (const width of WIDTHS) {
       const m = open(detailUnit(), width)

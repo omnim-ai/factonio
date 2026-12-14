@@ -169,7 +169,7 @@ function PanelSummary({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax })
 
 /** CI, Reviews, Branch: the served Merge Gate cells and their served words. */
 function GateCells({ unit }: { unit: UnitDetailV2 }) {
-  return (unit.merge_gate?.cells ?? []).map(c => <Cell key={c.key} glyph={<ToneGlyph tone={c.state} />} label={c.label} value={c.value} />)
+  return (unit.merge_gate?.cells ?? []).map(c => <Cell key={c.key} glyph={<ToneGlyph tone={c.state} />} label={c.label} value={c.value} tone={c.state} />)
 }
 
 /** The one-line cells under a stage row: model / Harness, Formal / consensus or per-check words / CI, Reviews, Branch. */
