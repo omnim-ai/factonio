@@ -595,10 +595,10 @@ class TestInterventionDetail(unittest.TestCase):
             self.assertEqual(status, 200, body)
             self.assertEqual(body["item"], listed)
             self.assertEqual(body["message"]["text"].split("\n"),
-                             [*reason.split("\n")[:40], "Checked [path]", "[redacted]",
+                             [*reason.split("\n")[:40], "[redacted]", "[redacted]",
                               "Options 2 and 3 are in the comment."])
             self.assertEqual((body["message"]["truncated"], body["message"]["withheld_lines"],
-                              body["message"]["author"]), (False, 1, "factonio"))
+                              body["message"]["author"]), (False, 2, "factonio"))
             self.assertEqual((body["attempts"], body["evidence"]), (_request()["attempts"], _request()["evidence"]))
             self.assertEqual((body["prior"], body["prior_total"], body["meta"]["request_id"],
                               body["meta"]["run_id"]), ([], 0, asked["id"], run1))
@@ -622,7 +622,7 @@ class TestInterventionDetail(unittest.TestCase):
             prior = body["prior"][0]
             self.assertEqual((prior["type"], prior["headline"], prior["closed"]["how"]),
                              ("decision", "Which cold cases must stay under 2 s?", "unblocked"))
-            self.assertIn("Checked [path]\n[redacted]\nOptions 2", prior["message"])
+            self.assertIn("\n[redacted]\n[redacted]\nOptions 2", prior["message"])
             self.assertEqual([(r["author"], r["text"], r["by_worker"]) for r in prior["replies"]],
                              [("tozes", "Restart at 1x and 2x, rebuild at 1x.", False)])
             self.assertEqual([(d["label"], d["why"]) for d in prior["decisions"]],
@@ -695,9 +695,38 @@ class TestInterventionDetail(unittest.TestCase):
         body = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts)
         self.assertEqual([(p["asked_ms"], [d["ts_ms"] for d in p["decisions"]], [r["text"] for r in p["replies"]])
                           for p in body["prior"]],
-                         [(200_000, [200_000, 250_000, 299_999, 300_999], ["c250", "c299"]),
-                          (100_000, [105_000, 150_000], ["c105"])])
+                         [(200_000, [300_999, 299_999, 250_000, 200_000], ["c250", "c299"]),
+                          (100_000, [150_000, 105_000], ["c105"])])
         self.assertEqual([c["text"] for c in body["comments"]], ["c250", "c299", "c300", "c310"])
+
+    def test_21_decisions_of_an_earlier_block_page_through_the_api_to_the_oldest(self):
+        from factonio import trail
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_many")
+            self.assertTrue(kanban_db.block_task(conn, "t_many", reason="Which?", kind="needs_input"))
+            logged = [trail.log_decision("pivot", card_id="t_many", workstream="ws-iv", actor="orchestrator",
+                                         why=f"owner instruction {n}", result="recorded")["id"] for n in range(21)]
+            self.assertTrue(kanban_db.unblock_task(conn, "t_many"))
+            kanban_db.claim_task(conn, "t_many")
+            self.assertTrue(kanban_db.block_task(conn, "t_many", reason="Again?", kind="needs_input"))
+            item_id = _items()["t_many"]["id"]
+            status, body = _detail(item_id=item_id)
+            self.assertEqual(status, 200, body)
+            first = body["prior"][0]
+            self.assertEqual((len(first["decisions"]), first["decisions_total"]), (20, 21))
+            self.assertEqual(first["decisions"][0]["why"], "owner instruction 20")  # the latest owner decision
+            status, older = _detail(item_id=item_id, decisions_before=first["decisions_next"])
+            self.assertEqual(status, 200, older)
+            rest = older["prior"][0]
+            self.assertEqual((rest["decisions_total"], rest["decisions_next"]), (21, None))
+            self.assertEqual(sorted(d["id"] for d in first["decisions"] + rest["decisions"]), sorted(logged))
+            for bad in ("x", first["decisions_next"] + "A", iv.encode_decisions_cursor(1, 1, "d_x")):
+                with self.subTest(bad=bad):
+                    status, err = _detail(item_id=item_id, decisions_before=bad)
+                    self.assertEqual((status, err["detail"]["code"]), (422, "invalid_request"))
+            self.assertEqual(_detail(item_id="reply_blocked-0000000000000000", decisions_before="x")[0], 422)
 
     def test_a_comment_cut_by_the_read_stays_truncated_after_redaction_shortens_it(self):
         from hermes_cli import kanban_db
@@ -718,7 +747,7 @@ class TestInterventionDetail(unittest.TestCase):
             self.assertEqual([c["truncated"] for c in served], [False, True, False])
             self.assertEqual(served[0]["text"], served[1]["text"])
             self.assertLess(len(served[1]["text"].encode()), iv.COMMENT_MAX_BYTES)
-            self.assertTrue(served[1]["text"].startswith("[path]\n") and str(home) not in json.dumps(body))
+            self.assertTrue(served[1]["text"].startswith("[redacted]\n") and str(home) not in json.dumps(body))
 
     def test_detail_queries_are_constant_and_list_reads_never_load_detail(self):
         from hermes_cli import kanban_db
@@ -753,6 +782,101 @@ class TestInterventionDetail(unittest.TestCase):
                 files.append(before == sorted(str(p.relative_to(home)) for p in home.rglob("*")))
         self.assertEqual((counts[0], counts[1], files), (counts[0], counts[0], [True, True]))
         self.assertGreater(counts[0], 0)
+
+
+def _pivot(n: int, ms: int) -> dict[str, Any]:
+    return {"id": f"d_{n:02d}", "ts_ms": ms, "decision": "pivot", "actor": "orchestrator", "why": f"w{n}",
+            "result": "recorded", "superseded": False, "evidence": None}
+
+
+def _paged_facts(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Block 1 [100 s, 110 s] closed, block 7 [200 s, ...) the newest earlier block, block 9 current from 300 s."""
+    def event(eid: int, kind: str, s: int) -> dict[str, Any]:
+        return {"id": eid, "run_id": None, "kind": kind, "created_ms": s * 1000, "payload": {"reason": f"r{eid}"}}
+    return {"assignee": "factonio", "runs": [], "comments": [], "rows": rows,
+            "events": [event(1, "blocked", 100), event(2, "unblocked", 110), event(7, "blocked", 200),
+                       event(9, "blocked", 300)]}
+
+
+def _page(rows: list[dict[str, Any]], before: Optional[str] = None) -> dict[str, Any]:
+    return iv.detail({"kind": "reply_blocked", "intervention": {}}, _paged_facts(rows), decisions_before=before)
+
+
+class TestPriorDecisionPages(unittest.TestCase):
+    def test_21_decisions_page_newest_first_to_the_oldest_without_skips_or_duplicates(self):
+        # d_00..d_20 in block 7; d_05..d_09 share one millisecond (ties break by id, descending)
+        rows = [_pivot(n, 205_000 if 5 <= n <= 9 else 201_000 + n * 1000) for n in range(21)]
+        rows += [_pivot(90, 105_000)]  # block 1's own decision never leaks into block 7
+        first = _page(rows)["prior"][0]
+        newest = ["d_20", "d_19", "d_18", "d_17", "d_16", "d_15", "d_14", "d_13", "d_12", "d_11", "d_10", "d_09",
+                  "d_08", "d_07", "d_06", "d_05", "d_04", "d_03", "d_02", "d_01"]
+        self.assertEqual(([d["id"] for d in first["decisions"]], first["decisions_total"]), (newest, 21))
+        self.assertIsInstance(first["decisions_next"], str)
+        older = _page(rows, first["decisions_next"])["prior"][0]
+        self.assertEqual(([d["id"] for d in older["decisions"]], older["decisions_total"], older["decisions_next"]),
+                         (["d_00"], 21, None))
+        block1 = _page(rows)["prior"][1]
+        self.assertEqual(([d["id"] for d in block1["decisions"]], block1["decisions_total"],
+                          block1["decisions_next"]), (["d_90"], 1, None))
+
+    def test_new_inserts_and_ties_at_the_cursor_neither_repeat_nor_skip_older_rows(self):
+        rows = [_pivot(n, 210_000) for n in range(25)]  # every row ties on the timestamp
+        cursor = _page(rows)["prior"][0]["decisions_next"]
+        seen = [d["id"] for d in _page(rows)["prior"][0]["decisions"]]
+        grown = [*rows, _pivot(99, 290_000), _pivot(98, 210_000)]  # a newer row and a tie sorting above the cursor
+        rest = _page(grown, cursor)["prior"][0]
+        self.assertEqual([d["id"] for d in rest["decisions"]], ["d_04", "d_03", "d_02", "d_01", "d_00"])
+        self.assertEqual(sorted(seen + [d["id"] for d in rest["decisions"]]), sorted(r["id"] for r in rows))
+        self.assertEqual((rest["decisions_total"], rest["decisions_next"]), (27, None))
+
+    def test_page_boundaries(self):
+        for size, page, more in ((0, 0, False), (1, 1, False), (20, 20, False), (21, 20, True), (40, 20, True),
+                                 (41, 20, True)):
+            with self.subTest(size=size):
+                prior = _page([_pivot(n, 201_000 + n) for n in range(size)])["prior"][0]
+                self.assertEqual((len(prior["decisions"]), prior["decisions_total"],
+                                  prior["decisions_next"] is not None), (page, size, more))
+        rows = [_pivot(n, 201_000 + n) for n in range(41)]
+        ids, before = [], None
+        while True:
+            prior = _page(rows, before)["prior"][0]
+            ids += [d["id"] for d in prior["decisions"]]
+            before = prior["decisions_next"]
+            if before is None:
+                break
+        self.assertEqual(ids, [f"d_{n:02d}" for n in range(40, -1, -1)])
+
+    def test_a_cursor_is_strict_and_scoped_to_one_served_block(self):
+        rows = [_pivot(n, 201_000 + n) for n in range(21)]
+        cursor = _page(rows)["prior"][0]["decisions_next"]
+        self.assertEqual(iv.decode_decisions_cursor(cursor), (7, 201_001, "d_01"))
+        foreign = iv.encode_decisions_cursor(42, 201_001, "d_01")
+        current = iv.encode_decisions_cursor(9, 201_001, "d_01")
+        for bad in ("", "x" * 300, cursor + "=", "!!", "e30", foreign, current):
+            with self.subTest(bad=bad), self.assertRaises(iv.CursorError):
+                _page(rows, bad)
+        with self.assertRaises(iv.CursorError):  # a gate (or any non-block) item has no earlier block
+            iv.detail({"kind": "approve_design"}, _paged_facts(rows), decisions_before=cursor)
+
+
+class TestWithheldLines(unittest.TestCase):
+    def test_each_protected_source_line_is_counted_once(self):
+        reason = "\n".join(["Which cold cases?", "Checked /home/u/dev/sample/AGENTS.md and /home/u/x",
+                             "Read the holdout scenario first", "See ~/notes", "Options 2 and 3 are in the comment."])
+        from factonio.projections.ledger import redactor
+
+        for loaded in (reason, redactor(["/home/u"])(reason)):  # raw, and as the loader serves it ("[path]")
+            with self.subTest(loaded=loaded):
+                self._assert_counted(loaded)
+
+    def _assert_counted(self, reason: str) -> None:
+        facts = _paged_facts([])
+        facts["events"] = [{"id": 9, "run_id": None, "kind": "blocked", "created_ms": 1, "payload": {"reason": reason}}]
+        message = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, ("/home/u",))["message"]
+        self.assertEqual((message["text"], message["withheld_lines"]),
+                         ("Which cold cases?\n[redacted]\n[redacted]\n[redacted]\n"
+                          "Options 2 and 3 are in the comment.", 3))
+        self.assertNotIn("/home/u", json.dumps(message))
 
 
 class TestInboxUnchangedBesidesTheBrief(unittest.TestCase):

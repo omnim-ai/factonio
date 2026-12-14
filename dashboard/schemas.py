@@ -916,9 +916,10 @@ class InterventionRunV2(_Wire): index: int; outcome: Optional[str]; started_ms: 
 class InterventionCommentV2(_Wire): author: Optional[str]; created_ms: Optional[int]; text: str; truncated: bool; by_worker: bool
 class InterventionClosedV2(_Wire): at_ms: Optional[int]; how: str
 class InterventionPriorDecisionV2(_Wire): id: str; label: str; why: Optional[str]; result: Optional[str]; ts_ms: Optional[int]
-class InterventionPriorV2(_Wire):
+class InterventionPriorV2(_Wire):  # ``decisions``: newest first, a page of at most 20; ``decisions_next`` pages older
     asked_ms: Optional[int]; type: str; headline: Optional[str]; message: Optional[str]
-    closed: Optional[InterventionClosedV2]; replies: list[InterventionCommentV2]; decisions: list[InterventionPriorDecisionV2]
+    closed: Optional[InterventionClosedV2]; replies: list[InterventionCommentV2]
+    decisions: list[InterventionPriorDecisionV2] = Field(max_length=20); decisions_total: int = Field(ge=0); decisions_next: Optional[str]
 class InterventionMetaV2(_Wire): card_id: Optional[str]; run_id: Optional[int]; request_id: Optional[str]; workstream: Optional[str]; unit_key: Optional[str]; repo: Optional[str]
 class InterventionRecheckResponse(_Wire): ok: bool; check: str; checked_ms: Optional[int]; throttled: bool
 

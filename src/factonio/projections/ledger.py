@@ -23,7 +23,8 @@ from typing import Any, Optional
 from ..config.config import get_root_hermes_home_path
 from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
+from ..foundation.vocabulary import (HOLDOUT_REDACTED, PATH_REDACTED, contains_holdout_reference, scrub_host_paths,
+                                     scrub_public)
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
 from .. import trail
@@ -44,7 +45,6 @@ QUERY_PARAMS: tuple[str, ...] = ("limit", "before", "preset", "since", "until", 
 DECISION_KINDS: tuple[str, ...] = ("note", "correction", "override")
 # Legacy rows written before `evidence.decision_kind` existed that still belong to the `overrides` preset.
 LEGACY_OVERRIDE_CODES = frozenset({"accept_risk", "countersign_rejection", "escaped_regression"})
-PATH_REDACTED = "[path]"
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
