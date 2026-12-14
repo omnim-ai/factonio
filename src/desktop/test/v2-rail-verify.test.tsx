@@ -256,6 +256,23 @@ describe('rail verification clarity', () => {
     }
   })
 
+  test('the pane width is its border box: from 560px the open Unit is two columns even when a vertical scrollbar narrows its content box', () => {
+    // [border box, content box (minus a 6px scrollbar), two columns]
+    for (const [border, content, side] of [[559, 553, false], [560, 554, true], [561, 555, true]] as const) {
+      ;(globalThis as Rec)['ResizeObserver'] = class {
+        constructor(private readonly cb: (e: unknown[]) => void) {}
+        observe() { this.cb([{ contentRect: { width: content }, borderBoxSize: [{ inlineSize: border, blockSize: 900 }] }]) }
+        disconnect() { /* nothing to release */ }
+      }
+      serve(detailUnit())
+      const m = mountArea('pane', { focused: S, storage: makeStorage({ 'rail.open': ['ws\u0000pr:41'] }), rest: () => ({ ok: true }) })
+      m.render()
+      openStage(m, 'ai_verification')
+      const b = body(m)
+      expect([border, b.props['data-layout'], find(b, hasCls('fc2-u-side')) !== null]).toEqual([border, side ? 'side' : undefined, side])
+    }
+  })
+
   test('a backend without the three fields renders every stage: the consensus word without a count, the Merge Gate from its served state', () => {
     const { expected_lanes: _e, decided_lanes: _d, ...legacyPanel } = panelOf(QUEUED, 'pending')
     const { ready_to_land: _r, ...legacyGate } = GATE

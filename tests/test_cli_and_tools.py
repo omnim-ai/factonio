@@ -1749,6 +1749,66 @@ class TestKeyboardFocusInChromium(unittest.TestCase):
                 self.assertEqual({c: r["observed"] for c, r in report["controls"].items()}, expected)
 
 
+class TestRailTwoColumnGeometryInChromium(unittest.TestCase):
+    """AI Verification open in the real `desktop/plugin.js`, measured by Chromium while the pane is resized: below 560px
+    its detail opens under its row; from exactly 560px (even with a vertical scrollbar) a 300px spine with the consensus
+    stays left and the detail with its lanes sits 16px to its right, rows before detail in Tab order; nothing clips or
+    scrolls sideways, dark and light, at several viewports."""
+
+    PANES = (260, 280, 320, 480, 559, 560, 561, 600)
+    # A short viewport scrolls the rail vertically (its scrollbar narrows the content box); a tall one does not.
+    VIEWPORTS = ((1000, 700), (1340, 1560), (1600, 1000))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        mod = _focus_module()
+        try:
+            chrome = mod.media.find_chrome()
+        except FileNotFoundError as exc:
+            raise unittest.SkipTest(str(exc)) from exc
+        httpd, base = mod.media._start_capture_server(mod.media.harness_handler("shim"))
+        page = mod.CdpPipe(chrome, 1400, 1600)
+        try:
+            page.open_page()
+            cls.rows = [r for theme in ("dark", "light") for vp in cls.VIEWPORTS for r in mod.run_geometry(page, base, theme, vp, cls.PANES)]
+        finally:
+            page.close()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_every_theme_viewport_and_pane_was_measured_and_the_short_viewport_scrolls(self):
+        self.assertEqual({(r["theme"], tuple(r["viewport"]), r["pane"]) for r in self.rows},
+                         {(t, v, p) for t in ("dark", "light") for v in self.VIEWPORTS for p in self.PANES})
+        self.assertTrue(all(r["scroll_y"] for r in self.rows if r["viewport"] == [1000, 700] and r["pane"] >= 559))
+
+    def test_the_rail_is_exactly_the_pane_and_nothing_clips_or_scrolls_sideways(self):
+        for r in self.rows:
+            with self.subTest(theme=r["theme"], viewport=r["viewport"], pane=r["pane"]):
+                self.assertEqual((r["rail"]["w"], r["scroll_x"], r["clipped"], r["expanded"]), (r["pane"], False, [], "true"))
+
+    def test_below_560_the_detail_opens_under_its_row(self):
+        for r in (r for r in self.rows if r["pane"] < 560):
+            with self.subTest(theme=r["theme"], viewport=r["viewport"], pane=r["pane"]):
+                self.assertEqual((r["wide"], r["layout"], r["side"], r["peek_in_row"]), ("false", None, None, True))
+                self.assertGreaterEqual(r["peek"]["y"], r["row"]["b"] - 0.5)
+                order = r["order"]
+                self.assertEqual(order[order.index("stage:ai_verification") + 1:order.index("stage:merge_gate")], ["run", "earlier-rounds", "detail-link"])
+
+    def test_from_560_a_300px_spine_keeps_the_consensus_and_the_detail_sits_16px_beside_it(self):
+        for r in (r for r in self.rows if r["pane"] >= 560):
+            with self.subTest(theme=r["theme"], viewport=r["viewport"], pane=r["pane"]):
+                main, side, peek = r["main"], r["side"], r["peek"]
+                self.assertEqual((r["wide"], r["layout"], r["peek_in_side"], r["peek_in_row"], r["consensus_in_main"]), ("true", "side", True, False, True))
+                self.assertEqual((main["w"], side["x"] - main["r"]), (300, 16))
+                self.assertLess(peek["y"], main["b"])  # beside the spine, not below it
+                self.assertTrue(side["x"] <= peek["x"] and peek["r"] <= side["r"] and side["x"] <= r["lanes"]["x"] and r["lanes"]["r"] <= side["r"])
+                self.assertEqual(r["lane_rows"], 4)
+                order = r["order"]
+                stages = [i for i, o in enumerate(order) if o.startswith("stage:")]
+                self.assertEqual(stages, list(range(stages[0], stages[0] + 4)))
+                self.assertEqual(order[stages[-1] + 1:stages[-1] + 4], ["run", "earlier-rounds", "detail-link"])
+
+
 def _git_status(repo: Path) -> list[str]:
     proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(repo),
                           capture_output=True, text=True, check=True)

@@ -316,6 +316,47 @@ def run_controls(page: CdpPipe, base: str) -> dict[str, dict[str, Any]]:
     return out
 
 
+# The open Unit's measured layout at the current pane width: the rail's border box, whether AI Verification's detail
+# sits beside the spine (and where), its lanes, the Unit's focus order and anything clipped or scrolling sideways.
+GEOMETRY_JS = r"""(() => {
+  const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height, r: r.right, b: r.bottom }; };
+  const rail = document.querySelector('.fc2-rail');
+  const body = document.querySelector('.fc2-u-body');
+  const main = body?.querySelector(':scope > .fc2-u-main') ?? null;
+  const side = body?.querySelector(':scope > .fc2-u-side') ?? null;
+  const peek = body?.querySelector('.fc2-sp-peek[data-stage="ai_verification"]') ?? null;
+  const row = body?.querySelector('[data-action="stage"][data-stage="ai_verification"]') ?? null;
+  const edge = rail.getBoundingClientRect();
+  const clipped = [...rail.querySelectorAll('button, a, .fc2-ln, .fc2-lanes-h, .fc2-sp-cells')].filter(el => {
+    const r = el.getBoundingClientRect();
+    const host = el.closest('.fc2-u-main, .fc2-u-side, .fc2-rail').getBoundingClientRect();
+    return r.width > 0 && (r.left < Math.max(edge.left, host.left) - 0.5 || r.right > Math.min(edge.right, host.right) + 0.5);
+  }).map(el => el.dataset.action || el.className);
+  const order = [...(body?.closest('.fc2-u')?.querySelectorAll('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])') ?? [])]
+    .map(el => el.dataset.action === 'stage' ? `stage:${el.dataset.stage}` : el.dataset.action || (el.closest('.fc2-sp-peek') ? 'detail-link' : 'link'));
+  return { rail: box(rail), rail_client: rail.clientWidth, scroll_x: rail.scrollWidth > rail.clientWidth + 1, scroll_y: rail.scrollHeight > rail.clientHeight,
+    wide: rail.dataset.wide, layout: body?.dataset.layout ?? null, main: box(main), side: box(side), row: box(row), peek: box(peek),
+    expanded: row?.getAttribute('aria-expanded') ?? null, peek_in_side: !!(peek && side?.contains(peek)), peek_in_row: !!peek?.closest('.fc2-sp-stage'),
+    consensus_in_main: !!main?.querySelector('[data-stage="ai_verification"] .fc2-sp-cells'), lanes: box(peek?.querySelector('.fc2-lanes')),
+    lane_rows: peek ? peek.querySelectorAll('.fc2-ln').length : 0, theme: document.documentElement.dataset.theme ?? 'dark', clipped, order };
+})()"""
+
+
+def run_geometry(page: CdpPipe, base: str, theme: str, viewport: tuple[int, int], panes: tuple[int, ...]) -> list[dict[str, Any]]:
+    """The open Unit with AI Verification open, measured at each pane width in turn (one page, live resizes)."""
+    page.send("Emulation.setDeviceMetricsOverride", {"width": viewport[0], "height": viewport[1], "deviceScaleFactor": 1, "mobile": False})
+    page.goto(f"{base}/__harness/sidebar.html?scene=verify-pending&theme={theme}")
+    rows: list[dict[str, Any]] = []
+    for pane in panes:
+        page.evaluate(f"document.documentElement.style.setProperty('--hd-pane-w', '{pane}px')")
+        page.settle(150)
+        if page.evaluate("document.querySelector('[data-action=\"stage\"][data-stage=\"ai_verification\"]').getAttribute('aria-expanded')") != "true":
+            page.evaluate("document.querySelector('[data-action=\"stage\"][data-stage=\"ai_verification\"]').click()")
+            page.settle(150)
+        rows.append({"pane": pane, "viewport": list(viewport), **page.evaluate(GEOMETRY_JS)})
+    return rows
+
+
 def probe(react: str, chrome: str) -> dict[str, Any]:
     """One renderer's journeys (per pane) and controls."""
     routes = media.harness_handler(react).routes

@@ -520,11 +520,13 @@ html, body {
   background: var(--ui-chat-surface-background);
 }
 
+/* The pane is exactly --hd-pane-w wide: like the host's zone seam, the hairline is painted outside it, never a border
+   that takes a pixel from the plugin. */
 .hd-right-pane {
   width: var(--hd-pane-w, 320px); flex: none;
   display: flex; flex-direction: column;
   background: var(--ui-bg-sidebar);
-  border-left: 1px solid var(--ui-stroke-secondary);
+  box-shadow: -1px 0 0 var(--ui-stroke-secondary);
 }
 
 .hd-tabs {

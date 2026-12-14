@@ -11089,6 +11089,7 @@ var OPEN_MAX = 24;
 var RAIL_REQUIRES = ["v2_workstreams", "v2_inbox"];
 var FILTERS = ["active", "all"];
 var WHERE = { session: "in this chat", global: "in any chat" };
+var boxWidth = (e) => e?.borderBoxSize?.[0]?.inlineSize ?? e?.contentRect.width;
 function usePaneWidth() {
   const el = useRef(null);
   const [width, setWidth] = useState(0);
@@ -11098,7 +11099,7 @@ function usePaneWidth() {
     if (node === null || typeof RO !== "function")
       return;
     const ro = new RO((entries) => {
-      const w = entries[0]?.contentRect.width;
+      const w = boxWidth(entries[0]);
       if (typeof w === "number" && Number.isFinite(w))
         setWidth(Math.round(w));
     });
