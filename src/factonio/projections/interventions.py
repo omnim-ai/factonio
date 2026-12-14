@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Optional, TypeGuard
 
 from . import taxonomy
-from .served import TEXT_MAX_CHARS, served_text
+from .served import served_text
 
 TYPES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INTERVENTION_TYPES)
 
@@ -51,7 +51,6 @@ ROLE_DRIFT_TEXT: dict[bool, tuple[str, str]] = {  # copies reported -> (headline
 }
 ROLE_DRIFT_WHO = ("The Repository owner, or whoever changed files in that checkout. Factonio changes nothing "
                   "there.")
-FACTS_MAX = 20
 OPTION_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 # (min, max) characters of each request string after whitespace folding.
 LIMITS: dict[str, tuple[int, int]] = {"headline": (1, 300), "why": (1, 600), "id": (1, 40), "label": (1, 80),
@@ -240,15 +239,16 @@ def _structured(request: Request, roots: Sequence[str], card_id: Optional[str], 
 def _condition(row: Mapping[str, Any], roots: Sequence[str]) -> dict[str, Any]:
     """The ``role_drift`` condition: reported time, the registered slug every reported checkout resolves to (the
     loader replaces each checkout ``path`` by its registered ``repo`` or ``None``; never a host path) and the
-    reported file names."""
+    reported file names: every name stored on the row, in order and whole (a host path or barrier-tainted name is
+    dropped, never clipped)."""
     evidence = row["evidence"]
     checkouts = [c for c in evidence.get("checkouts") or () if isinstance(c, Mapping)]
     slugs = {c.get("repo") for c in checkouts}
     repo = slugs.pop() if len(slugs) == 1 and not evidence.get("copies") else None
-    files = [f for c in checkouts if isinstance(c.get("files"), list) for f in c["files"]]
-    facts = [s for s in (served_text(f, TEXT_MAX_CHARS, roots) for f in files) if s is not None]
+    files = [f for c in checkouts if isinstance(c.get("files"), list) for f in c["files"] if isinstance(f, str)]
+    facts = [s for s in (served_text(f, max(len(f), 1), roots) for f in files) if s is not None]
     return {"code": ROLE_DRIFT_DECISION, "reported_ms": row.get("ts_ms"), "check": "not_checked",
-            "checked_ms": None, "repo": served_text(repo, 100, roots), "facts": facts[:FACTS_MAX]}
+            "checked_ms": None, "repo": served_text(repo, 100, roots), "facts": facts}
 
 
 def _parked(status: Any, payload: Mapping[str, Any]) -> Optional[dict[str, Any]]:

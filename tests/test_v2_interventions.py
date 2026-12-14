@@ -186,6 +186,21 @@ class TestBindAndBrief(unittest.TestCase):
         copies = _brief(_block(3, [_row("role_drift", {**drift, "copies": True})]))
         self.assertIsNone(copies["condition"]["repo"])
 
+    def test_role_drift_serves_every_safe_reported_name_whole_and_in_order(self):
+        names = [f"f{n}.md" for n in range(21)]
+        long_name = "docs/" + "/".join(["nested-directory"] * 20) + "/notes.md"  # > TEXT_MAX_CHARS
+        checkouts = [{"repo": "acme-api", "files": names[:7]}, {"repo": "acme-api", "files": names[7:14]},
+                     {"repo": "acme-api", "files": names[14:] + [long_name, "/home/u/.hermes/x.md",
+                                                                 "/srv/r/leak.md", "holdout/s.md"]}]
+        brief = _brief(_block(3, [_row("role_drift", {"run_id": 3, "checkouts": checkouts})]), roots=("/srv/r",))
+        _validate(brief)
+        self.assertEqual(brief["condition"]["repo"], "acme-api")
+        self.assertEqual(brief["condition"]["facts"], names + [long_name])  # f20.md and the long name kept whole
+        for size in (19, 20, 21):
+            boundary = _brief(_block(3, [_row("role_drift", {"run_id": 3, "checkouts": [
+                {"repo": "acme-api", "files": names[:size]}]})]))
+            self.assertEqual(boundary["condition"]["facts"], names[:size])
+
     def test_nested_checkouts_attribute_to_the_deepest_registered_root_whatever_the_slug_order(self):
         from factonio.projections.intervention_reads import _repo_of
         for outer, inner in (("a-outer", "z-inner"), ("z-outer", "a-inner")):
@@ -325,6 +340,32 @@ class TestInterventionRoutes(unittest.TestCase):
             for old in ("restart-2x", "Restart at 1x", "cold cases"):
                 self.assertNotIn(old, body)
             self.assertNotIn(str(home), body)
+
+    def test_every_reported_name_of_three_checkouts_is_served_through_the_api(self):
+        from factonio import trail
+        from hermes_cli import kanban_db
+
+        long_name = "docs/" + "/".join(["nested-directory"] * 20) + "/notes.md"
+        with _store() as (home, conn):
+            ti._register(home)
+            local = home / "dev" / "sample"
+            paths = [local, local / ".worktrees" / "t_a", local / ".worktrees" / "t_b"]
+            expected = {}
+            for cid, size in (("t_d20", 20), ("t_d21", 21)):
+                run = _seed(home, conn, cid, offset=size)
+                names = [f"f{n}.md" for n in range(size)] + ([long_name, f"{local}/AGENTS.md"] if size > 20 else [])
+                thirds = [names[:7], names[7:14], names[14:]]
+                trail.log_decision("role_drift", card_id=cid, workstream="ws-iv", actor="worker", phase="define",
+                                   result="blocked", why="drift", evidence={"run_id": run, "checkouts": [
+                                       {"path": str(p), "files": f, "count": len(f)} for p, f in zip(paths, thirds, strict=True)]})
+                self.assertTrue(kanban_db.block_task(conn, cid, reason="role_drift", kind="needs_input"))
+                expected[cid] = [n for n in names if str(home) not in n]
+            items = _items()
+            for cid, names in expected.items():
+                condition = items[cid]["intervention"]["condition"]
+                self.assertEqual((condition["repo"], condition["facts"]), ("acme-sample", names))
+                self.assertNotIn(str(home), json.dumps(items[cid]))
+            self.assertEqual(items["t_d21"]["intervention"]["condition"]["facts"][20:], ["f20.md", long_name])
 
     def test_legacy_unavailable_and_gate_items_keep_lanes_ids_counts_and_actions(self):
         from factonio import trail
