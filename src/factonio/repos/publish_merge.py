@@ -52,7 +52,7 @@ from .pr_gate import (
     record_change_gate,
     record_gate_row,
 )
-from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
+from .specialist_gate import deferral_gate, review_applies, specialist_review, specialist_row_evidence
 from .worktrees import WorktreeCleanup, guarded_cleanup, housekeep_branch, release_local_cleanup
 from ..verification.land_gate import VerifyOutcome as VerifyOutcome
 from ..verification.land_gate import (
@@ -492,6 +492,7 @@ def _merge_pr(
     facts = {**pr_gate_facts(gate, expected_head_sha=expected_head_sha, allow_patch_continuity=allow_patch_continuity),
              "merge_policy": merge_policy,
              "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
+    gate = deferral_gate(facts, gate, str(gate["repo"]), {"pr_number": int(pr_number)}, forge="github")
     decision = land_authorization(**facts, **UNREAD_VERIFY)
     countersign_id = verify_refusal = None
     review: Optional[dict[str, Any]] = None
@@ -725,6 +726,10 @@ def _land_via_forge(
                          and gate.get("head_sha") == sha)
     facts = {**forge_gate_facts(gate, sha, landed=landed_before), "merge_policy": merge_policy,
              "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
+    if not landed_before:  # an already-landed head is never landed again: it only finishes its release
+        target: dict[str, Any] = {"branch": str(cid)} if local else {"pr_number": int(cid)}
+        gate = deferral_gate(facts, gate, str(entry["repo"]), target, forge=forge)
+        res["gate"] = gate
     refusal = base_refusal(gate, expected_base_branch) or gate_refusal(
         land_authorization(**facts, **UNREAD_VERIFY), gate, sha, allow_stacked_merge, landed=landed_before,
     ) or _bind_local_workstream(res, entry, gate, sha) or _authorization_refusal(res, entry, gate, sha, facts)

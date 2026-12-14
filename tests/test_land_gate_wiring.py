@@ -880,5 +880,116 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         self.assertEqual((code, json.loads(out)["ok"]), (1, False))
 
 
+FORGE_CHECKS = [{"kind": "forge_checks", "criterion": "CI concludes success at the published head."}]
+FORGE_REVIEW = [{"kind": "forge_review", "criterion": "No unresolved review threads."}]
+
+
+def _deferring_card(body: str, verdict: str = "pass", *, kind: str = "behavior", **meta: Any) -> str:
+    """A done Verification card of ``kind`` with ``body`` (its trusted target header) and run ``meta``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    from tests._repo_fixtures import _complete
+
+    with connect_closing() as conn:
+        card = kb.create_task(conn, title=f"[verify:{kind}] deferral", body=body, assignee="factonio",
+                              tenant="t-def", skills=[f"factonio:verify-{kind}"])
+    _complete(card, verdict, **meta)
+    return card
+
+
+class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
+    """Every land path applies the bound Behavior Checks' ``deferred_criteria`` to the ``ci_status`` fact before
+    `land_authorization` (`deferred_criteria.deferral_ci_status`): `merge_pr` for a GitHub PR and the Forge Adapter
+    path for a local branch. The refusal names the unmet kind; nothing reaches `gh pr merge` or the base branch."""
+
+    PR_CARD = f"- Repository: `{REPO}`\n- Pull Request: `{REPO}#21`\n- Expected HEAD SHA: `{SHA}`\n"
+
+    def setUp(self) -> None:
+        ask_suite.TestMergePrMethod.setUp(self)
+        for kind in ("code", "behavior"):  # a passing PR-target round without any deferral
+            _deferring_card(self.PR_CARD, kind=kind)
+
+    def _merge(self, **gate_over: Any) -> tuple[dict[str, Any], FakeGh, Any]:
+        from factonio.repos import inspect_pr_gate, merge_pr
+
+        def gate(*args: Any, **kw: Any) -> dict[str, Any]:
+            real = inspect_pr_gate(*args, **kw)
+            return {**real, **gate_over, "blocker_categories": {**real["blocker_categories"],
+                                                                **gate_over.get("blocker_categories", {})}}
+
+        gh = FakeGh()
+        with mock.patch("factonio.repos._run_gh", gh), mock.patch(f"{PM}.inspect_pr_gate", side_effect=gate), \
+                _spy(PM, "land_authorization") as spy:
+            res = merge_pr(REPO, 21, expected_head_sha=SHA)
+        return res, gh, spy
+
+    def _refused(self, res: dict[str, Any], gh: FakeGh, *needles: str) -> None:
+        self.assertEqual((res["merged"], res.get("refused"), _merges(gh)), (False, True, []), res)
+        for needle in needles:
+            self.assertIn(needle, res["error"])
+
+    def test_github_forge_checks_refuses_failed_or_pending_checks_and_lands_on_green(self):
+        _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)
+        for name, checks, status in (("failed", {"passed": ["a"], "failed": ["ci"], "pending": []}, "failing"),
+                                     ("pending", {"passed": ["a"], "failed": [], "pending": ["ci"]}, "pending"),
+                                     ("none reported", {"passed": [], "failed": [], "pending": []}, "pending")):
+            with self.subTest(name):
+                res, gh, spy = self._merge(checks=checks)
+                self._refused(res, gh, "PR failed merge gate", "forge_checks")
+                self.assertEqual(spy.call_args_list[0].kwargs["ci_status"], status)
+        res, gh, spy = self._merge()
+        self.assertTrue(res["merged"], res)
+        self.assertEqual(spy.call_args.kwargs["ci_status"], "green")
+
+    def test_github_forge_review_refuses_until_the_review_rules_clear(self):
+        _deferring_card(self.PR_CARD, deferred_criteria=FORGE_REVIEW)
+        for category, item in (("review_threads", "Unresolved review threads (1)"),
+                               ("human_approval", "Review decision is CHANGES_REQUESTED"),
+                               ("human_approval", "Review decision is REVIEW_REQUIRED")):
+            with self.subTest(item):
+                res, gh, _ = self._merge(blocker_categories={category: [item]}, blockers=[item])
+                self._refused(res, gh, item, "forge_review")
+        res, gh, _ = self._merge(checks={"passed": [], "failed": [], "pending": []})
+        self.assertTrue(res["merged"], res)  # forge_review alone never asks for a check
+
+    def test_only_bound_well_formed_cards_count(self):
+        none = {"checks": {"passed": [], "failed": [], "pending": []}}
+        _deferring_card(self.PR_CARD.replace("#21", "#22"), deferred_criteria=FORGE_CHECKS)  # another Change
+        _deferring_card(f"- Repository: `{REPO}`\n- Local branch target: `feat/a` (base=`main`, head=`{SHA}`)\n",
+                        deferred_criteria=FORGE_CHECKS)  # no published publish_change row links it to #21
+        res, gh, _ = self._merge(**none)
+        self.assertTrue(res["merged"], res)
+        _deferring_card(self.PR_CARD, deferred_criteria=[{"kind": "forge_checks", "criterion": " "}])
+        res, gh, _ = self._merge()
+        self._refused(res, gh, "deferred_criteria is malformed")
+
+    def test_a_local_branch_with_any_deferral_never_lands_and_its_base_stays(self):
+        from factonio.repos import add_repo, land_change
+
+        repo = _local_git(self.home, branch="main")
+        with _git_env():
+            _git(repo, "checkout", "-q", "-b", "feat/d")
+            sha = _commit(repo, {"d.txt": "d\n"}, "feat")
+            _git(repo, "checkout", "-q", "main")
+        add_repo("local/dapp", local_path=str(repo))
+        seed_local_verification("local/dapp", "feat/d", sha, "main", workstream="t-def")
+        base = _git(repo, "rev-parse", "refs/heads/main").strip()
+        card = _deferring_card(f"- Repository: `local/dapp`\n- Local branch target: `feat/d` (base=`main`, head=`{sha}`)\n",
+                               deferred_criteria=FORGE_REVIEW)
+        with mock.patch("factonio.repos._run_gh", _NoGh()), _git_env():
+            res = land_change("local-dapp", "feat/d", expected_head_sha=sha, delete_branch=False, workstream="t-def")
+        self.assertEqual((res["merged"], res["refused"]), (False, True), res)
+        self.assertIn("forge_review", res["error"])
+        self.assertEqual(_git(repo, "rev-parse", "refs/heads/main").strip(), base)
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            self.assertTrue(kb.archive_task(conn, card))
+        with mock.patch("factonio.repos._run_gh", _NoGh()), _git_env():
+            res = land_change("local-dapp", "feat/d", expected_head_sha=sha, delete_branch=False, workstream="t-def")
+        self.assertTrue(res["merged"], res)
+
+
 if __name__ == "__main__":
     unittest.main()
