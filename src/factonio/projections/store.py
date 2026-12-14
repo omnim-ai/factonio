@@ -47,11 +47,12 @@ def source_digest() -> str:
     return _CODE[0]
 
 
-def header(schemas: tuple[Optional[int], Optional[int]]) -> Optional[Header]:
-    """The running process's `Header` for the given store schema cookies, else ``None`` (sources unreadable)."""
+def header(schemas: tuple[Optional[int], Optional[int]], stores: tuple[str, str]) -> Optional[Header]:
+    """The running process's `Header` for the given store schema cookies and file identities, else ``None``
+    (sources unreadable)."""
     try:
         home = os.path.realpath(get_root_hermes_home_path())
-        return Header(source_digest(), f"{sys.version_info[0]}.{sys.version_info[1]}", schemas, home)
+        return Header(source_digest(), f"{sys.version_info[0]}.{sys.version_info[1]}", schemas, stores, home)
     except OSError:
         return None
 

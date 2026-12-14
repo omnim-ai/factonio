@@ -1,8 +1,9 @@
 """Pure codec of one persisted projection entry (`store`): exact typed strict-JSON encode / decode, no I/O.
 
-An entry is one JSON object ``{"format", "code", "python", "schemas", "home", "sha256", "entry"}``: the `Header` the
-running process expects, the SHA-256 of the raw ``entry`` bytes and ``entry`` itself, ``[[key, version, grain], mode,
-payload]``. JSON has no tuple or frozenset, so those values are tagged: an array is a ``list``, ``{"t": [...]}`` a
+An entry is one JSON object ``{"format", "code", "python", "schemas", "stores", "home", "sha256", "entry"}``: the
+`Header` the
+running process expects, the SHA-256 of the raw ``entry`` bytes and ``entry`` itself, ``[[key, version, grain],
+mode, payload]``. JSON has no tuple or frozenset, so those values are tagged: an array is a ``list``, ``{"t": [...]}`` a
 ``tuple``, ``{"s": [...]}`` a ``frozenset`` and ``{"d": [[key, value], ...]}`` a ``dict`` (str keys, insertion order
 kept). The key / version / grain triple is always tagged. A payload of only ``dict`` (str keys), ``list`` and scalars
 is plain JSON (mode ``0``), a ``tuple`` of such items a plain array (mode ``2``, every ``(detail, attention)`` view),
@@ -20,13 +21,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any, Hashable, NamedTuple, Optional
+from json.encoder import encode_basestring_ascii
+from typing import Any, Callable, Hashable, NamedTuple, Optional
 
 FORMAT = 1
 MAX_ENTRY_BYTES = 8 * 1024 * 1024
 _SHA_LEN = 64
 _ENTRY_SEP = b'","entry":'
 _PLAIN, _TAGGED, _PAIR = 0, 1, 2
+_ESCAPE = encode_basestring_ascii  # the escaping `json.dumps(ensure_ascii=True)` applies to every string
 
 
 class EntryError(ValueError):
@@ -35,11 +38,13 @@ class EntryError(ValueError):
 
 class Header(NamedTuple):
     """What an entry is valid for: the format, source digest, Python ``major.minor``, the `kanban.db` / `trail.db`
-    schema cookies and the resolved root Hermes home of the process that may use it."""
+    schema cookies and file identities (every stored version already binds them: an entry of a recreated store can
+    never hit, so it is refused before decoding) and the resolved root Hermes home of the process that may use it."""
 
     code: str
     python: str
     schemas: tuple[Optional[int], Optional[int]]
+    stores: tuple[str, str]
     home: str
 
 
@@ -54,35 +59,92 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
-def _scalar(value: Any) -> bool:
-    if type(value) is float and not math.isfinite(value):
+_SCALARS = frozenset({str, int, bool})
+
+
+def _finite_float(value: Any) -> bool:
+    if type(value) is not float:
+        return False
+    if not math.isfinite(value):
         raise EntryError("non-finite float")
-    return value is None or type(value) in (bool, int, float, str)
+    return True
 
 
-def _tag(value: Any) -> Any:
+def _seq(head: str, values: Any, out: list[str]) -> None:
+    out.append(head)
+    for i, value in enumerate(values):
+        if i:
+            out.append(",")
+        _emit(value, out)
+    out.append("]" if head == "[" else "]}")
+
+
+def _emit_dict(value: dict[Any, Any], out: list[str]) -> None:
+    out.append('{"d":[')
+    for i, (key, item) in enumerate(value.items()):
+        if type(key) is not str:
+            raise EntryError("non-string mapping key")
+        out.append(",[" if i else "[")
+        out.append(_ESCAPE(key))
+        out.append(",")
+        _emit(item, out)
+        out.append("]")
+    out.append("]}")
+
+
+def _emit_float(value: float, out: list[str]) -> None:
+    _finite_float(value)
+    out.append(float.__repr__(value))
+
+
+def _ordered(members: frozenset[Any]) -> list[Any]:
+    """Set members in a deterministic order (natural when comparable, else by their encoding)."""
+    try:
+        return sorted(members)
+    except TypeError:
+        return sorted(members, key=lambda v: "".join(_emit(v, []) or []))
+
+
+_EMIT: dict[type, Any] = {
+    str: lambda v, out: out.append(_ESCAPE(v)), bool: lambda v, out: out.append("true" if v else "false"),
+    int: lambda v, out: out.append(int.__repr__(v)), type(None): lambda v, out: out.append("null"),
+    float: _emit_float, list: lambda v, out: _seq("[", v, out), tuple: lambda v, out: _seq('{"t":[', v, out),
+    frozenset: lambda v, out: _seq('{"s":[', _ordered(v), out), dict: _emit_dict,
+}
+
+
+def _emit(value: Any, out: list[str]) -> list[str]:
+    """Append the canonical tagged JSON text of ``value`` to ``out`` (exact types only: a subclass is refused)."""
+    emit = _EMIT.get(type(value))
+    if emit is None:
+        raise EntryError(f"unsupported type {type(value).__name__}")
+    emit(value, out)
+    return out
+
+
+def _plain_item(value: Any) -> bool:
     kind = type(value)
-    if _scalar(value):
-        return value
-    if kind is list:
-        return [_tag(v) for v in value]
-    if kind is tuple:
-        return {"t": [_tag(v) for v in value]}
-    if kind is frozenset:
-        return {"s": sorted((_tag(v) for v in value), key=_canonical)}
-    if kind is dict and all(type(k) is str for k in value):
-        return {"d": [[k, _tag(v)] for k, v in value.items()]}
-    raise EntryError(f"unsupported type {kind.__name__}")
+    if kind in _SCALARS or value is None:
+        return True
+    if kind is dict or kind is list:
+        return _plain(value)
+    return _finite_float(value)
 
 
 def _plain(value: Any) -> bool:
     """``value`` holds only ``dict`` (str keys), ``list`` and scalars: plain JSON decodes it with its exact types."""
     kind = type(value)
-    if value is None or kind in (bool, int, float, str):
+    if kind is dict:
+        for key, item in value.items():
+            if type(key) is not str or not (type(item) in _SCALARS or item is None or _plain_item(item)):
+                return False
         return True
     if kind is list:
-        return all(_plain(v) for v in value)
-    return kind is dict and all(type(k) is str and _plain(v) for k, v in value.items())
+        for item in value:
+            if not (type(item) in _SCALARS or item is None or _plain_item(item)):
+                return False
+        return True
+    return _plain_item(value)
 
 
 def _finite(text: str) -> float:
@@ -119,7 +181,7 @@ def _mapping(body: list[Any]) -> dict[str, Any]:
     return _object([(k, v) for k, v in body])
 
 
-_TAGS = {"t": tuple, "s": _members, "d": _mapping}
+_TAGS: dict[str, Callable[[list[Any]], Any]] = {"t": tuple, "s": _members, "d": _mapping}
 
 
 def _tagged(pairs: list[tuple[str, Any]]) -> Any:
@@ -146,8 +208,8 @@ def _parse(decoder: json.JSONDecoder, text: str, at: int = 0) -> tuple[Any, int]
 def encode_value(value: Any) -> bytes:
     """Canonical tagged JSON bytes of ``value`` (`EntryError` on an unsupported type)."""
     try:
-        return _canonical(_tag(value)).encode("ascii")
-    except (RecursionError, ValueError) as exc:
+        return "".join(_emit(value, [])).encode("ascii")
+    except RecursionError as exc:
         raise EntryError("unencodable value") from exc
 
 
@@ -170,7 +232,7 @@ def entry_name(key: Hashable) -> str:
 
 def _prefix(header: Header) -> bytes:
     head = {"format": FORMAT, "code": header.code, "python": header.python, "schemas": list(header.schemas),
-            "home": header.home}
+            "stores": list(header.stores), "home": header.home}
     return _canonical(head)[:-1].encode("ascii") + b',"sha256":"'
 
 

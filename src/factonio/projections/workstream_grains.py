@@ -121,17 +121,26 @@ def has_arena(name: str) -> bool:
         return True
 
 
-def _races(version: Hashable) -> int:
-    return version[2] if type(version) is tuple and len(version) == 3 and type(version[2]) is int else -1
+def _races(grain: _Grain) -> int:
+    version: Any = grain.version
+    return int(version[2])
+
+
+def _own_base(grain: _Grain) -> bool:
+    """``grain`` was stored at ``(base, token, races)`` of its own base (`grain_versions`)."""
+    version: Any = grain.version
+    return type(version) is tuple and len(version) == 3 and version[0] == grain.base
 
 
 def _grain_of(entry: Entry) -> Optional[_Grain]:
-    """The `_Grain` a persisted view carries, when it has exactly the shape `persist` writes."""
-    grain, payload = entry.grain, entry.payload
-    if type(grain) is not tuple or len(grain) != 4 or type(payload) is not tuple or len(payload) != 2 \
-            or not all(type(p) is dict for p in payload):
+    """The `_Grain` a persisted view carries, when it has exactly the shape `persist` writes: its version is
+    ``(base, token, races)`` (`grain_versions`), so the base is not stored twice."""
+    grain, payload, version = entry.grain, entry.payload, entry.version
+    if type(grain) is not tuple or len(grain) != 3 or type(payload) is not tuple or len(payload) != 2 \
+            or not all(type(p) is dict for p in payload) or type(version) is not tuple or len(version) != 3 \
+            or type(version[2]) is not int:
         return None
-    base, reads, token, at = grain
+    base, (reads, token, at) = version[0], grain
     if type(reads) is not tuple or len(reads) != 2 or type(reads[0]) is not tuple \
             or not all(type(t) is dict for t in reads[0]) or type(reads[1]) is not frozenset \
             or not all(type(k) is tuple and len(k) == 2 and all(type(p) is str for p in k) for k in reads[1]):
@@ -166,7 +175,7 @@ def _seed(entries: list[Entry]) -> int:
                     continue
                 if key[1] not in GRAINS:
                     GRAINS[key[1]] = grain
-                races = max(races, _races(entry.version))
+                races = max(races, _races(grain))
             elif _shares(entry) is not None:
                 items.append((key, entry.version, _shares(entry)))
                 continue
@@ -193,7 +202,7 @@ def persist(head: Optional[Header], views: Mapping[str, WorkstreamView], version
     with _GRAINS_LOCK:
         grains = {n: g for n in views if (g := GRAINS.get(n)) is not None and g.token is not _UNSURE
                   and g.version == versions.get(n)}
-    entries = [Entry((VIEW, n), g.version, (g.base, g.reads, g.token, g.grain), views[n]) for n, g in grains.items()
-               if not has_arena(n)]
+    entries = [Entry((VIEW, n), g.version, (g.reads, g.token, g.grain), views[n]) for n, g in grains.items()
+               if _own_base(g) and not has_arena(n)]
     if entries or extra:
         store.save(head, [*entries, *extra])

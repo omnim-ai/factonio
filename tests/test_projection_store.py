@@ -38,7 +38,7 @@ else:
     configuration.set_hypothesis_home_dir(_HYPOTHESIS_HOME)
 
 API = "/api/plugins/factonio"
-HEADER = codec.Header("c" * 64, "3.11", (7, 3), "/home/someone/.hermes")
+HEADER = codec.Header("c" * 64, "3.11", (7, 3), ("ki", "ti"), "/home/someone/.hermes")
 
 
 def _restart() -> None:
@@ -127,6 +127,7 @@ class TestCodec(unittest.TestCase):
     def test_foreign_damaged_or_malformed_entries_are_rejected(self):
         raw = codec.encode_entry(HEADER, codec.Entry(("k",), 1, None, ["x"]))
         foreign = [HEADER._replace(code="d" * 64), HEADER._replace(python="3.14"), HEADER._replace(schemas=(7, 4)),
+                   HEADER._replace(stores=("ki", "other")),
                    HEADER._replace(home="/elsewhere")]
         for other in foreign:
             with self.subTest(header=other), self.assertRaises(codec.EntryError):

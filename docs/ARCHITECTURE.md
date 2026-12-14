@@ -178,7 +178,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   key of `events.py` (`GET /v2/events`, ETag / `304` / long-poll) and of the bounded in-process `memo.py`.
 - `store.py` (thin shell) and `store_codec.py` (pure) persist memoized Workstream views, the open audit rows and the
   `GET /status` shares as strict-JSON files outside the Hermes home (`docs/configuration.md`, Local storage). The first
-  read of a home in a process seeds `memo.py` with each entry valid for this exact source, Python, schema and home.
+  read of a home in a process seeds `memo.py` with each entry valid for this exact source, Python, store files and home.
   Each enters under its stored version, so the normal read hits or misses as if the writer had stayed alive and the
   store adds no freshness rule. Nothing is loaded at import, and `memo.clear()` never reloads.
 - `ledger.py` serves `GET /v2/trail`: a pure opaque `(ts, id)` keyset cursor, presets, taxonomy-driven search and

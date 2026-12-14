@@ -839,11 +839,13 @@ def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Co
             {n: (kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0]) for n in names_all})
 
 
-def _store_header(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection]) -> Optional[Header]:
-    """The persisted-store `Header` of this process and its two stores' schema cookies (inside their snapshots)."""
+def _store_header(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection],
+                  identities: tuple[str, str]) -> Optional[Header]:
+    """The persisted-store `Header` of this process and its two stores (schema cookies read inside their snapshots,
+    `store_identities`)."""
     cookies = tuple(int(c.execute("PRAGMA schema_version").fetchone()[0]) if c is not None else None
                     for c in (kconn, tconn))
-    return store.header((cookies[0], cookies[1]))
+    return store.header((cookies[0], cookies[1]), identities)
 
 
 def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None) -> ScopeRead:
@@ -855,7 +857,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
         with memo.Batch[str]() as batch, open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), \
                 trail.read_trail_snapshot(tconn):
             mark = watermark_on(kconn, tconn, identities)
-            head = _store_header(kconn, tconn)
+            head = _store_header(kconn, tconn, identities)
             restore(head)  # once per process and home: persisted entries enter the memo under their stored versions
             registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
             roots = host_roots(registry)
