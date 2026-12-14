@@ -493,7 +493,8 @@ def _between(rows: Sequence[Mapping[str, Any]], key: str, lo: Optional[int], hi:
 
 
 class CursorError(ValueError):
-    """A ``decisions_before`` value that is not a cursor this detail served for one of its served earlier blocks."""
+    """A ``decisions_before`` / ``prior_before`` value that is not a cursor this detail served (its message names the
+    parameter and never echoes the value)."""
 
 
 _CURSOR_ID_MAX = 64
@@ -502,28 +503,54 @@ _CURSOR_TEXT_RE = re.compile(r"[A-Za-z0-9_-]+")
 DecisionsCursor = tuple[int, int, str]  # (block event id, ts_ms, decision id) of the last decision of a page
 
 
-def encode_decisions_cursor(block_id: int, ts_ms: int, decision_id: str) -> str:
-    """Base64url (unpadded) compact JSON of the last decision of a served page of one earlier block."""
-    raw = json.dumps({"b": block_id, "id": decision_id, "t": ts_ms}, sort_keys=True, separators=(",", ":"))
+def _encode_cursor(body: Mapping[str, Any]) -> str:
+    """Base64url (unpadded) compact, key-sorted JSON."""
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"))
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
 
 
-def decode_decisions_cursor(text: Any) -> DecisionsCursor:
-    """``(block id, ts_ms, decision id)`` of a canonical `encode_decisions_cursor` value; anything else (tampered,
-    re-padded, other shape or types) raises `CursorError`."""
-    error = CursorError("decisions_before must be a decisions_next value returned by this detail")
+def _decode_cursor(text: Any, keys: Sequence[str], error: CursorError) -> dict[str, Any]:
+    """The object of a canonical `_encode_cursor` value with exactly ``keys``; anything else (tampered, re-padded,
+    other shape) raises ``error``."""
     if not isinstance(text, str) or not 0 < len(text) <= _CURSOR_TEXT_MAX or not _CURSOR_TEXT_RE.fullmatch(text):
         raise error
     try:
         body = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8"))
     except (binascii.Error, UnicodeDecodeError, ValueError):
         raise error from None
-    if not isinstance(body, dict) or sorted(body) != ["b", "id", "t"] or not _int(body["b"]) \
-            or not _int(body["t"]) or not isinstance(body["id"], str) or not 0 < len(body["id"]) <= _CURSOR_ID_MAX:
+    if not isinstance(body, dict) or sorted(body) != sorted(keys) or _encode_cursor(body) != text:
         raise error
-    if encode_decisions_cursor(body["b"], body["t"], body["id"]) != text:
+    return body
+
+
+def encode_decisions_cursor(block_id: int, ts_ms: int, decision_id: str) -> str:
+    """The cursor of the last decision of a served page of one earlier block."""
+    return _encode_cursor({"b": block_id, "id": decision_id, "t": ts_ms})
+
+
+def decode_decisions_cursor(text: Any) -> DecisionsCursor:
+    """``(block id, ts_ms, decision id)`` of a canonical `encode_decisions_cursor` value; anything else (tampered,
+    re-padded, other shape or types) raises `CursorError`."""
+    error = CursorError("decisions_before must be a decisions_next value returned by this detail")
+    body = _decode_cursor(text, ("b", "id", "t"), error)
+    if not _int(body["b"]) or not _int(body["t"]) or not isinstance(body["id"], str) \
+            or not 0 < len(body["id"]) <= _CURSOR_ID_MAX:
         raise error
     return body["b"], body["t"], body["id"]
+
+
+def encode_prior_cursor(block_id: int) -> str:
+    """The cursor of the last (oldest) earlier block of a served ``prior`` page: its block event id."""
+    return _encode_cursor({"p": block_id})
+
+
+def decode_prior_cursor(text: Any) -> int:
+    """The block event id of a canonical `encode_prior_cursor` value; anything else raises `CursorError`."""
+    error = CursorError("prior_before must be a prior_next value returned by this detail")
+    body = _decode_cursor(text, ("p",), error)
+    if not _int(body["p"]):
+        raise error
+    return body["p"]
 
 
 def _decisions(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optional[int], block_id: Any,
@@ -599,8 +626,21 @@ def _runs(runs: Sequence[Mapping[str, Any]], markers: Sequence[str]) -> list[dic
              "summary": _line(r.get("summary"), markers, 600)} for n, r in enumerate(runs, 1)]
 
 
+def _prior_page(earlier: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]], after: Optional[int]
+                ) -> tuple[list[int], Optional[str]]:
+    """``(the block event ids of one served prior page, prior_next)``: at most `PRIOR_MAX` ``earlier`` blocks newest
+    first by event id, strictly older than the ``after`` block (a `decode_prior_cursor` id naming one of them, else
+    `CursorError`). Keyset paging on the unique, increasing event id: a later block sorts above any served cursor, so
+    following ``prior_next`` reaches every earlier block once."""
+    ids = sorted((e["id"] for e, _ in earlier if _int(e.get("id"))), reverse=True)
+    if after is not None and after not in ids:
+        raise CursorError("prior_before names no earlier block of this item")
+    older = [i for i in ids if after is None or i < after]
+    return older[:PRIOR_MAX], encode_prior_cursor(older[PRIOR_MAX - 1]) if len(older) > PRIOR_MAX else None
+
+
 def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: Sequence[str] = (),
-           decisions_before: Optional[str] = None) -> dict[str, Any]:
+           decisions_before: Optional[str] = None, prior_before: Optional[str] = None) -> dict[str, Any]:
     """The `GET /v2/inbox/{item_id}` body of one served inbox ``item`` and its card's ``facts`` (the loader's
     ``{assignee, reason, events, comments, runs, rows}`` from one read snapshot per store, else ``None``). The worker
     message is attributed to the profile of the run that raised the block.
@@ -609,16 +649,20 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
     at most `MESSAGE_MAX_BYTES`, ``truncated`` and ``withheld_lines`` explicit), the bound request's attempts and
     evidence, the comments created since the previous block closed (the oldest `COMMENTS_MAX`, oldest first, with
     ``comments_total``) and every earlier block (`PRIOR_MAX` newest first, with ``prior_total``), each with its oldest
-    `COMMENTS_MAX` replies (``replies_total``), its newest `DECISIONS_MAX` decisions, ``decisions_total`` and a ``decisions_next`` cursor. ``decisions_before`` (a served
-    ``decisions_next``) pages that one block to its older decisions; any other value raises `CursorError`. Every item
-    serves its card's runs (all of them, oldest first, each with its 1-based index) and ``meta``."""
+    `COMMENTS_MAX` replies (``replies_total``), its newest `DECISIONS_MAX` decisions, ``decisions_total`` and a
+    ``decisions_next`` cursor. ``prior_before`` (a served ``prior_next``) serves the next older page of earlier blocks
+    (`_prior_page`); ``decisions_before`` (a served ``decisions_next``) pages one block of the served page to its older
+    decisions; any other value raises `CursorError`. Every item serves its card's runs (all of them, oldest first, each
+    with its 1-based index) and ``meta``."""
     before = decode_decisions_cursor(decisions_before) if decisions_before is not None else None
+    after = decode_prior_cursor(prior_before) if prior_before is not None else None
     facts = facts or {}
     markers, assignee = _markers(roots), facts.get("assignee")
     blocks = _blocks(facts.get("events") or ()) if item.get("kind") == "reply_blocked" else []
     current = blocks[-1][0] if blocks else None
     earlier = blocks[:-1]
-    if before is not None and before[0] not in {e["id"] for e, _ in earlier[-PRIOR_MAX:]}:
+    page, prior_next = _prior_page(earlier, after)
+    if before is not None and before[0] not in page:
         raise CursorError("decisions_before names no served earlier block of this item")
     row = bind(current, facts.get("rows") or ())
     attempts, evidence = _support(row, item.get("intervention") or {})
@@ -638,8 +682,9 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
             "runs": _runs(facts.get("runs") or (), markers),
             "comments": [_comment(c, assignee, markers) for c in comments[:COMMENTS_MAX]],
             "comments_total": len(comments),
-            "prior": _prior(earlier, facts, roots, markers, _ms(current), before)[:PRIOR_MAX],
-            "prior_total": len(earlier),
+            "prior": [p for e, p in zip(earlier[::-1], _prior(earlier, facts, roots, markers, _ms(current), before),
+                                        strict=True) if e[0].get("id") in page],
+            "prior_total": len(earlier), "prior_next": prior_next,
             "meta": {"card_id": item.get("card_id"), "run_id": run_id if _int(run_id) else None,
                      "request_id": str(row["id"]) if row is not None else None,
                      **{k: item.get(k) for k in ("workstream", "unit_key", "repo")}}}

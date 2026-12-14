@@ -192,9 +192,11 @@ def _card_facts(card_id: Optional[str], registry: Mapping[str, Any]) -> tuple[Op
 
 
 def load_detail(item_id: str, load_items: Callable[[], Sequence[Mapping[str, Any]]], registry: Mapping[str, Any],
-                roots: Sequence[str], decisions_before: Optional[str] = None) -> Optional[dict[str, Any]]:
+                roots: Sequence[str], decisions_before: Optional[str] = None, prior_before: Optional[str] = None
+                ) -> Optional[dict[str, Any]]:
     """The `interventions.detail` body of the served inbox item ``item_id`` (``load_items``: the global inbox items;
-    ``decisions_before``: an earlier block's served ``decisions_next``, else `interventions.CursorError`), else
+    ``decisions_before`` / ``prior_before``: a served ``decisions_next`` / ``prior_next``, else
+    `interventions.CursorError`), else
     ``None``. The inbox and the card facts are read between two equal watermarks, so both describe one store
     state; otherwise the read is redone, then `StoreUnavailableError` (never a mixed or partial body)."""
     try:
@@ -208,7 +210,7 @@ def load_detail(item_id: str, load_items: Callable[[], Sequence[Mapping[str, Any
             except StoreChangedError:
                 continue
             if after == before:
-                return detail(item, facts, roots, decisions_before)
+                return detail(item, facts, roots, decisions_before, prior_before)
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     raise StoreUnavailableError(STORE_UNAVAILABLE)

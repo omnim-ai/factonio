@@ -85,14 +85,15 @@ def workstream_report(workstream: str) -> Any:
     if b"\x00" in data:
         raise validation.unprocessable("The investigation report contains binary (NUL) data.")
     # Fail-closed line policy (decision d_fc009afdf6ad): prose is never parsed for paths (`served.served_lines`).
-    served = _served.served_lines(data, _hermes_path_markers(), max_bytes=_REPORT_MAX_BYTES)
+    # A read past the limit is a bounded prefix: its final line was never seen whole, so it is withheld too.
+    served = _served.served_lines(data, _hermes_path_markers(), max_bytes=_REPORT_MAX_BYTES,
+                                  complete=len(data) <= _REPORT_MAX_BYTES)
     result.update(
         exists=True,
         content=served.text,
         updated_at=datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
         size_bytes=int(st.st_size),
-        # The source overflowed the bounded read even when withholding shortened the served excerpt.
-        truncated=served.truncated or len(data) > _REPORT_MAX_BYTES,
+        truncated=served.truncated,  # an incomplete read is truncated even when withholding shortened the excerpt
         redacted=served.withheld_lines > 0,
     )
     return result

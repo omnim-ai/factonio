@@ -835,11 +835,14 @@ _INBOX_ITEM_ID_RE = re.compile(r"[a-z_]+-[0-9a-f]{16}")
 def v2_inbox_item(item_id: str, request: Request):
     """One served inbox item plus its full worker message (with ``truncated`` / ``withheld_lines``), the bound
     request's attempts and evidence, the card's runs, the current block's comments, earlier blocks and ``meta``,
-    read on demand (never by `GET /v2/inbox`). Each earlier block serves its newest 20 decisions, ``decisions_total``
-    and ``decisions_next``; ``?decisions_before=<decisions_next>`` pages that block to older ones. ``404`` for an
-    unknown or closed item, ``422`` for a malformed id, an unknown query parameter or a cursor this item did not
-    serve, ``503`` when a store is unreadable."""
-    before = _v2_query(request, ("decisions_before",)).get("decisions_before")
+    read on demand (never by `GET /v2/inbox`). ``prior`` is a page of the newest 20 earlier blocks with
+    ``prior_total`` and ``prior_next``; ``?prior_before=<prior_next>`` serves the next older page. Each served block has
+    its newest 20 decisions, ``decisions_total`` and ``decisions_next``; ``?decisions_before=<decisions_next>`` (with
+    the same ``prior_before``) pages that block to older ones. ``404`` for an unknown or closed item, ``422`` for a
+    malformed id, an unknown query parameter or a cursor this item did not serve, ``503`` when a store is
+    unreadable."""
+    query = _v2_query(request, ("decisions_before", "prior_before"))
+    before, after = query.get("decisions_before"), query.get("prior_before")
     if not _INBOX_ITEM_ID_RE.fullmatch(item_id):
         raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
     registry = _v2_store(_projection_repos.read_registry)
@@ -847,11 +850,12 @@ def v2_inbox_item(item_id: str, request: Request):
     try:
         if before is not None:
             _projection_interventions.decode_decisions_cursor(before)
+        if after is not None:
+            _projection_interventions.decode_prior_cursor(after)
         body = _v2_store(lambda: _projection_intervention_reads.load_detail(
-            item_id, lambda: _load_inbox(None)["items"], registry, roots, before))
-    except _projection_interventions.CursorError:
-        raise _v2_error(422, "invalid_request", "decisions_before must be a decisions_next value of this item.") \
-            from None
+            item_id, lambda: _load_inbox(None)["items"], registry, roots, before, after))
+    except _projection_interventions.CursorError as exc:
+        raise _v2_error(422, "invalid_request", f"{exc}.") from None
     if body is None:
         raise _v2_error(404, "not_found", "No open inbox item has that id.")
     return _v2_public(_schemas.InterventionDetailResponse, body)

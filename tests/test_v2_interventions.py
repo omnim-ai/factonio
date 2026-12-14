@@ -587,6 +587,24 @@ class TestServedLines(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(served.served_text(value, roots=("/srv/acme",)))
 
+    def test_a_cut_at_a_display_boundary_counts_only_served_lines_and_never_serves_a_placeholder_fragment(self):
+        from factonio.projections import served
+
+        markers = served.path_markers(["/srv/x"])
+        self.assertEqual(served.served_lines("ok\n/srv/x", markers, max_bytes=3), ("ok\n", True, 0))
+        self.assertEqual(served.served_lines("/srv/x\nok", markers, max_bytes=0), ("", True, 0))
+        self.assertEqual(served.served_lines("ok\n/srv/x", markers, max_bytes=5), ("ok\n", True, 0))
+        self.assertEqual(served.served_lines("ok\n/srv/x\nb", markers, max_bytes=13), ("ok\n[redacted]", True, 1))
+        many = served.served_lines("Safe\n" + "\n".join(f"/srv/x/{n}" for n in range(6000)), markers,
+                                   max_bytes=64 * 1024)
+        lines = many.text.split("\n")
+        self.assertEqual((lines[0], set(lines[1:-1]), lines[-1], many.truncated), ("Safe", {"[redacted]"}, "", True))
+        self.assertEqual(many.withheld_lines, len(lines) - 2)  # every placeholder served whole, none beyond the cut
+        self.assertEqual(served.served_text(served.safe_lines(many)), "Safe")
+        only = served.served_lines("\n".join(f"/srv/x/{n}" for n in range(6000)), markers, max_bytes=64 * 1024)
+        self.assertNotIn("[redacted\n", only.text + "\n")
+        self.assertIsNone(served.served_text(served.safe_lines(only)))  # no list context from no safe line
+
     def test_the_report_viewer_flags_a_source_cut_even_when_withholding_shortens_the_excerpt(self):
         cap = 256 * 1024
         with ti._home() as home:
@@ -599,6 +617,8 @@ class TestServedLines(unittest.TestCase):
                 "exactly the limit": ("a" * (cap - 1) + "\n", False, False),
                 "one byte over the limit": ("a" * cap + "\n", True, False),
                 "complete and shorter, withheld": (private + "END-OF-REPORT\n", False, True),
+                "final line cut by the read, marker beyond it": ("intro\nCUT-LINE " + "z" * cap + f" {home}\n",
+                                                                True, True),
             }
             for name, (text, truncated, redacted) in cases.items():
                 with self.subTest(name):
@@ -607,6 +627,8 @@ class TestServedLines(unittest.TestCase):
                     self.assertEqual((body["truncated"], body["redacted"], body["size_bytes"]),
                                      (truncated, redacted, len(text.encode())))
                     self.assertNotIn(str(home), body["content"])
+                    self.assertNotIn("CUT-LINE", body["content"])  # no prefix of a line the read cut is served
+                    self.assertNotIn("zzz", body["content"])
                     self.assertEqual("END-OF-REPORT" in body["content"], "END-OF-REPORT" in text and not truncated)
 
 
@@ -919,6 +941,93 @@ class TestPriorDecisionPages(unittest.TestCase):
             iv.detail({"kind": "approve_design"}, _paged_facts(rows), decisions_before=cursor)
 
 
+def _history(earlier: int, tie: bool = False) -> dict[str, Any]:
+    """``earlier`` closed blocks then the current one: block k (event id 10k + 10) asks at second 100 + 10k (every block
+    in second 100 with ``tie``), gets reply ``reply k`` and decision ``d_k``, and is closed by event 10k + 11."""
+    events, comments, rows = [], [], []
+    for k in range(earlier + 1):
+        s = 100 if tie else 100 + 10 * k
+        events.append({"id": 10 * k + 10, "run_id": None, "kind": "blocked", "created_ms": s * 1000,
+                       "payload": {"reason": f"ask {k}"}})
+        if k < earlier:
+            events.append({"id": 10 * k + 11, "run_id": None, "kind": "unblocked", "created_ms": (s + 5) * 1000,
+                           "payload": {}})
+            comments.append({"author": "tozes", "body": f"reply {k}", "created_ms": (s + 1) * 1000})
+            rows.append(_pivot(k, (s + 2) * 1000))
+    return {"assignee": "factonio", "runs": [], "comments": comments, "rows": rows, "events": events}
+
+
+def _prior_pages(facts: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every ``prior`` page of a detail, following ``prior_next`` to the end."""
+    pages, after = [], None
+    while True:
+        pages.append(iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, prior_before=after))
+        after = pages[-1]["prior_next"]
+        if after is None:
+            return pages
+
+
+class TestPriorBlockPages(unittest.TestCase):
+    def test_54_earlier_blocks_page_newest_first_to_the_oldest_with_replies_decisions_and_closure(self):
+        pages = _prior_pages(_history(54))
+        self.assertEqual([(len(p["prior"]), p["prior_total"]) for p in pages], [(20, 54), (20, 54), (14, 54)])
+        asked = [b["message"] for p in pages for b in p["prior"]]
+        self.assertEqual(asked, [f"ask {k}" for k in range(53, -1, -1)])  # every block once, newest first
+        oldest = pages[-1]["prior"][-1]
+        self.assertEqual(([r["text"] for r in oldest["replies"]], oldest["replies_total"], oldest["closed"]["how"],
+                          [d["id"] for d in oldest["decisions"]], oldest["decisions_total"]),
+                         (["reply 0"], 1, "unblocked", ["d_00"], 1))
+        self.assertEqual([p["message"]["text"] for p in pages], ["ask 54"] * 3)  # the current block on every page
+
+    def test_page_boundaries(self):
+        for earlier, sizes in ((0, [0]), (1, [1]), (20, [20]), (21, [20, 1]), (40, [20, 20]), (41, [20, 20, 1])):
+            with self.subTest(earlier=earlier):
+                pages = _prior_pages(_history(earlier))
+                self.assertEqual([len(p["prior"]) for p in pages], sizes)
+                self.assertEqual({p["prior_total"] for p in pages}, {earlier})
+                self.assertEqual([b["message"] for p in pages for b in p["prior"]],
+                                 [f"ask {k}" for k in range(earlier - 1, -1, -1)])
+
+    def test_tied_times_order_by_block_id_and_a_new_block_neither_repeats_nor_skips_one(self):
+        facts = _history(45, tie=True)  # every block asked in one second
+        first = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts)
+        seen = [b["message"] for b in first["prior"]]
+        self.assertEqual(seen, [f"ask {k}" for k in range(44, 24, -1)])
+        grown = _history(47, tie=True)  # two more blocks since: the old current one is now earlier
+        rest = []
+        after = first["prior_next"]
+        while after is not None:
+            page = iv.detail({"kind": "reply_blocked", "intervention": {}}, grown, prior_before=after)
+            rest += [b["message"] for b in page["prior"]]
+            after = page["prior_next"]
+            self.assertEqual(page["prior_total"], 47)
+        self.assertEqual(seen + rest, [f"ask {k}" for k in range(44, -1, -1)])
+
+    def test_an_older_page_pages_its_own_blocks_decisions(self):
+        facts = _history(25)
+        facts["rows"] += [_pivot(30 + n, 112_500 + n) for n in range(21)]  # 22 decisions on block 1 (page 2)
+        page2 = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts)["prior_next"]
+        block = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, prior_before=page2)["prior"][3]
+        self.assertEqual((block["message"], len(block["decisions"]), block["decisions_total"]), ("ask 1", 20, 22))
+        older = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, decisions_before=block["decisions_next"],
+                          prior_before=page2)["prior"][3]
+        self.assertEqual(([d["id"] for d in older["decisions"]], older["decisions_next"]), (["d_30", "d_01"], None))
+        with self.assertRaises(iv.CursorError):  # that block is not on the first page
+            iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, decisions_before=block["decisions_next"])
+
+    def test_a_prior_cursor_is_strict_and_names_an_earlier_block_of_this_item(self):
+        facts = _history(25)
+        cursor = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts)["prior_next"]
+        self.assertEqual(iv.decode_prior_cursor(cursor), 60)  # the oldest block served on the first page: ask 5
+        decisions = iv.encode_decisions_cursor(60, 1, "d_x")
+        for bad in ("", "x" * 300, cursor + "=", "!!", "e30", decisions, iv.encode_prior_cursor(42),
+                    iv.encode_prior_cursor(260), iv._encode_cursor({"p": True}), iv._encode_cursor({"p": "60"})):
+            with self.subTest(bad=bad), self.assertRaises(iv.CursorError):
+                iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, prior_before=bad)
+        with self.assertRaises(iv.CursorError):
+            iv.detail({"kind": "approve_design"}, facts, prior_before=cursor)
+
+
 class TestWithheldLines(unittest.TestCase):
     def test_each_protected_source_line_is_counted_once(self):
         reason = "\n".join(["Which cold cases?", "Checked /home/u/dev/sample/AGENTS.md and /home/u/x",
@@ -1020,6 +1129,40 @@ class TestDetailBoundaries(unittest.TestCase):
             self.assertEqual([r["index"] for r in runs], list(range(1, 52)))
             self.assertEqual([(r["summary"], r["started_ms"]) for r in runs[1:]],
                              [(f"run {n}", (1_790_000_000 + n) * 1000) for n in range(2, 52)])
+
+    def test_every_earlier_block_of_22_is_reached_through_prior_next(self):
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_hist")
+            for n in range(21):  # 21 earlier blocks, each answered and unblocked (Kanban's loop guard aside)
+                at = 1_700_000_000 + 100 * n
+                conn.executemany("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+                                 [("t_hist", "blocked", json.dumps({"reason": f"ask {n}"}), at),
+                                  ("t_hist", "unblocked", None, at + 10)])
+                conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                             ("t_hist", "tozes", f"reply {n}", at + 5))
+            conn.commit()
+            self.assertTrue(kanban_db.block_task(conn, "t_hist", reason="ask 21", kind="needs_input"))
+            item_id = _items()["t_hist"]["id"]
+            status, first = _detail(item_id=item_id)
+            self.assertEqual((status, len(first["prior"]), first["prior_total"]), (200, 20, 21), first)
+            status, last = _detail(item_id=item_id, prior_before=first["prior_next"])
+            self.assertEqual((status, last["prior_total"], last["prior_next"], last["item"]), (200, 21, None,
+                                                                                              first["item"]), last)
+            oldest = last["prior"]
+            self.assertEqual([(b["message"], [r["text"] for r in b["replies"]], b["closed"]["how"]) for b in oldest],
+                             [("ask 0", ["reply 0"], "unblocked")])
+            self.assertEqual([b["message"] for b in first["prior"]], [f"ask {n}" for n in range(20, 0, -1)])
+            for params in ({"prior_before": "zz"}, {"prior_before": first["prior_next"] + "A"},
+                           {"prior_before": iv.encode_prior_cursor(10 ** 9)},
+                           {"prior_before": first["prior_next"], "decisions_before": iv.encode_decisions_cursor(
+                               iv.decode_prior_cursor(first["prior_next"]), 1, "d_x")}):
+                with self.subTest(params=params):
+                    status, err = _detail(item_id=item_id, **params)
+                    self.assertEqual((status, err["detail"]["code"]), (422, "invalid_request"))
+                    self.assertNotIn(params["prior_before"], err["detail"]["message"])
+            self.assertEqual(_detail(item_id="reply_blocked-0000000000000000", prior_before="x")[0], 422)
 
     def test_an_earlier_block_serves_its_oldest_50_replies_with_the_exact_total(self):
         from hermes_cli import kanban_db

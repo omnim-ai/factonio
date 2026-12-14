@@ -64,7 +64,8 @@ def served_lines(value: str | bytes, markers: Sequence[str], *, max_bytes: int, 
     """Multi-line text with every `withholds_line` source line replaced by `HOLDOUT_REDACTED`, then cut to
     ``max_bytes`` of UTF-8: each line is judged whole before any cut, so no part of a withheld line is served.
     ``complete=False`` (the caller read a bounded prefix) withholds the final line too: it was never seen whole. The
-    whole text is withheld when a holdout reference survives across the line joins."""
+    whole text is withheld when a holdout reference survives across the line joins. A cut that splits a placeholder
+    drops that fragment, and ``withheld_lines`` counts only lines with at least one served character."""
     text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
     lines = text.split("\n")
     withheld = [withholds_line(line, markers, host_paths) for line in lines]
@@ -73,7 +74,10 @@ def served_lines(value: str | bytes, markers: Sequence[str], *, max_bytes: int, 
     served, trimmed = trim_utf8(out, max_bytes)
     if contains_holdout_reference(out) or contains_holdout_reference(served):
         return ServedLines(HOLDOUT_REDACTED, trimmed or not complete, len(lines))
-    shown = served.count("\n") + 1  # lines that start inside the served text
+    head, sep, tail = served.rpartition("\n")
+    if trimmed and withheld[served.count("\n")] and tail != HOLDOUT_REDACTED:
+        served, tail = head + sep, ""  # a cut placeholder fragment is never served
+    shown = served.count("\n") + (1 if tail or not trimmed else 0)  # lines with a served character
     return ServedLines(served, trimmed or not complete, sum(withheld[:shown]))
 
 

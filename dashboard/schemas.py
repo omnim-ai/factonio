@@ -984,12 +984,12 @@ class InboxResponse(_Wire):
 
 class InterventionDetailResponse(_Wire):
     """`GET /v2/inbox/{item_id}`: the item, its full worker message, attempts, evidence, runs, the current block's
-    comments (oldest 50 of ``comments_total``), every run (oldest first) and earlier blocks (newest 20 of ``prior_total``)."""
+    comments (oldest 50 of ``comments_total``), every run and a page of earlier blocks (newest 20 of ``prior_total``)."""
 
     item: InboxItemV2; message: Optional[InterventionMessageV2]; attempts: list[InterventionAttemptV2]
     evidence: list[InterventionEvidenceV2]; runs: list[InterventionRunV2]; meta: InterventionMetaV2; version: str
     comments: list[InterventionCommentV2] = Field(max_length=50); comments_total: int = Field(ge=0)
-    prior: list[InterventionPriorV2] = Field(max_length=20); prior_total: int = Field(ge=0)
+    prior: list[InterventionPriorV2] = Field(max_length=20); prior_total: int = Field(ge=0); prior_next: Optional[str]
 
 
 class V2RefreshResponse(_Wire):
