@@ -51,6 +51,11 @@ _CARD_COLUMNS = ("id", "title", "status", "skills", "body")
 _ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?, ?, ?", where="AND d.repo_slug IN (?, ?, ?)")
 
 
+class SpecialistStoreUnavailableError(RuntimeError):
+    """The registry, `trail.db` or `kanban.db` holding a specialist review's evidence could not be read (raised by
+    `specialist_review` only with ``raise_unavailable``; otherwise that review is ``blocked``)."""
+
+
 def _policy(entry: Optional[Mapping[str, Any]]) -> tuple[Optional[str], list[dict[str, Any]], Optional[str]]:
     """``(error, reviewers, required revision)`` of the stored policy (an invalid one is an error, never empty)."""
     try:
@@ -213,16 +218,17 @@ def _history(repo: str, rounds: list[tuple[dict[str, Any], dict[str, Any]]],
         for row, roster in rounds]
 
 
-Gathered = tuple[Optional[str], list[tuple[dict[str, Any], Any]], dict[str, Any], list[dict[str, Any]]]
+Gathered = tuple[Optional[str], bool, list[tuple[dict[str, Any], Any]], dict[str, Any], list[dict[str, Any]]]
 
 
 def _gather(entry: Mapping[str, Any], target: Target) -> Gathered:
-    """``(evidence error, [(round row, parsed roster)] newest first, rostered Cards, active countersign rows)``."""
+    """``(evidence error, whether a store was unreadable, [(round row, parsed roster)] newest first, rostered Cards,
+    active countersign rows)``."""
     try:
         every = _trail_rows(entry)
         rows = target_rounds(every, target)
     except (sqlite3.Error, OSError, ValueError):
-        return "trail.db could not be read", [], {}, []
+        return "trail.db could not be read", True, [], {}, []
     # `_ROUND_SQL` reads only unsuperseded rows.
     countersigns = [{**r, "is_superseded": False} for r in every if r["decision"] == SPECIALIST_COUNTERSIGN_DECISION]
     rounds = [(row, parse_roster(row["evidence"].get("specialists"))) for row in rows]
@@ -230,10 +236,10 @@ def _gather(entry: Mapping[str, Any], target: Target) -> Gathered:
     try:
         cards = _read_cards(ids, _owners(every))
     except (sqlite3.Error, OSError):
-        return "kanban.db could not be read", rounds, {}, []
+        return "kanban.db could not be read", True, rounds, {}, []
     if rounds and rounds[0][1] is None:
-        return "the newest Verify round's specialist roster is malformed", rounds, cards, []
-    return None, rounds, cards, countersigns
+        return "the newest Verify round's specialist roster is malformed", False, rounds, cards, []
+    return None, False, rounds, cards, countersigns
 
 
 def _repo_policy(repo_spec: str) -> tuple[Optional[dict[str, Any]], Optional[str], list[dict[str, Any]],
@@ -262,20 +268,24 @@ def _round_drift(target: Target, newest: Optional[tuple[dict[str, Any], Any]], v
 
 
 def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_base: Any,
-                      verify_round_id: Any = _UNBOUND) -> dict[str, Any]:
+                      verify_round_id: Any = _UNBOUND, raise_unavailable: bool = False) -> dict[str, Any]:
     """The required specialist review of ``target`` at ``live_head`` against ``target_base``: ``state``
     (`land_gate.SPECIALIST_STATES`), ``reason``, ``policy_revision``, the deciding ``round`` (the target's newest,
     never an older passing one), ``countersignable``, ``failing_reviewer_ids``, ``countersign_id``, every current
     policy reviewer's row and, in ``history``, the earlier rounds plus the deciding one while any of its recorded
     reviewers is not shown fresh in ``reviewers`` (stale or removed). A gate passes ``verify_round_id``, the
     `VerifyOutcome.round_id` its built-in checks judged: a different deciding round blocks while a review applies.
-    Strictly read-only."""
+    With ``raise_unavailable``, an unreadable store raises `SpecialistStoreUnavailableError` instead. Strictly
+    read-only."""
     entry, error, reviewers, revision = _repo_policy(repo_spec)
+    unavailable = entry is None  # `_repo_policy` returns no entry only for an unreadable registry
     rounds: list[tuple[dict[str, Any], Any]] = []
     cards: dict[str, Any] = {}
     countersigns: list[dict[str, Any]] = []
     if error is None and entry is not None:
-        error, rounds, cards, countersigns = _gather(entry, target)
+        error, unavailable, rounds, cards, countersigns = _gather(entry, target)
+    if unavailable and raise_unavailable:
+        raise SpecialistStoreUnavailableError(f"specialist review evidence is unavailable: {error}")
     repo = str((entry or {}).get("repo") or repo_spec)
     newest = rounds[0] if rounds and rounds[0][1] is not None else None
     if error is None and verify_round_id is not _UNBOUND and (

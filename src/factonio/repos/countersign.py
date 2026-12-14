@@ -52,7 +52,7 @@ from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
 from .publish_merge import VerifyOutcome, local_verify_outcome, record_land, verify_state_outcome
 from .registry import RepoNotFoundError
-from .specialist_gate import countersign_expectation, specialist_review
+from .specialist_gate import SpecialistStoreUnavailableError, countersign_expectation, specialist_review
 
 _T = TypeVar("_T")
 _REVISION_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -434,7 +434,8 @@ def countersign_specialists(
     Guards in order: owner-only (`CountersignOwnerOnlyError`, before any read), a registered repo
     (`RepoNotFoundError`), strict inputs (``ValueError``), the live Change or branch (open, at that head, on
     ``base_branch`` when given; `CountersignForgeError` when unreadable), then the one specialist review
-    (`specialist_gate.specialist_review`): every required reviewer completed, at least one ``reject`` /
+    (`specialist_gate.specialist_review`; `CountersignUnavailableError` when one of its stores is unreadable, before
+    any conflict): every required reviewer completed, at least one ``reject`` /
     ``inconclusive``, the same required revision and exactly that failing set (`CountersignConflictError` naming the
     expected set). It covers only that target: a branch countersign never covers the Change opened from it, and it
     is neither publish approval nor a built-in countersign. A replayed ``idempotency_key`` returns ``replayed``; an
@@ -455,7 +456,11 @@ def countersign_specialists(
     _require_trail_storage()
     state = _live_change(entry, cid) if "pr_number" in target else _live_branch(entry, str(cid), base)
     live_head, live_base = str(getattr(state, "head_sha", "") or "").lower(), getattr(state, "base_branch", None)
-    review = specialist_review(full_repo, target, live_head=live_head, target_base=live_base)
+    try:
+        review = specialist_review(full_repo, target, live_head=live_head, target_base=live_base,
+                                   raise_unavailable=True)
+    except SpecialistStoreUnavailableError as exc:
+        raise CountersignUnavailableError(str(exc)) from exc
     expected = {"specialist_reviewer_ids": list(review["failing_reviewer_ids"]),
                 "policy_revision": review["policy_revision"], "head_sha": live_head or None, "base_branch": live_base}
     _specialist_live(state, sha, base, expected)

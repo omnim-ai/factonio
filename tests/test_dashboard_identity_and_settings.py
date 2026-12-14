@@ -727,6 +727,69 @@ class TestCountersignRoute(unittest.TestCase):
                 self.assertEqual(_review({"pr_number": 21})["state"], "blocked")
                 self.assertEqual(len(rows()), 2)
 
+    def test_unreadable_specialist_evidence_stores_are_503_not_a_review_conflict(self):
+        import sqlite3
+        from contextlib import closing
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+        from factonio import trail
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.repos import add_repo
+        from factonio.repos import countersign as cs
+        from factonio.repos import specialist_gate as sg
+        from tests._repo_fixtures import _set_repo_field
+        from tests.test_countersign import _FakeForge
+        from tests.test_land_gate_wiring import POLICY, _finish, _revision, _round
+
+        sha = "a" * 40
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_KANBAN_TASK", None)
+            (home / "dev" / "sample").mkdir(parents=True)
+            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+            _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+            cards = _round(POLICY)
+            _finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
+            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
+            good = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "expected_head_sha": sha,
+                    "specialist_reviewer_ids": ["sdk"], "policy_revision": _revision(POLICY),
+                    "why": "owner accepts the missing baseline"}
+            board = resolve_kanban_db_path()
+            with closing(sqlite3.connect(board)) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            healthy = board.read_bytes()
+
+            def rows() -> list[dict]:
+                return [r for r in trail.query_decisions(limit=50) if r["decision"] == "countersign_specialist"]
+
+            def corrupt_board() -> contextlib.AbstractContextManager:
+                for suffix in ("-wal", "-shm"):
+                    board.with_name(board.name + suffix).unlink(missing_ok=True)
+                board.write_bytes(b"not a sqlite database" * 64)
+                return contextlib.nullcontext()
+
+            broken = {
+                "kanban.db": corrupt_board,
+                "registry": lambda: mock.patch.object(sg, "get_repo", side_effect=ValueError("corrupt registry")),
+                "trail.db": lambda: mock.patch.object(sg, "_trail_rows", side_effect=sqlite3.DatabaseError("locked")),
+            }
+            with mock.patch.object(cs, "repo_forge", _FakeForge()):
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), corrupt_board():
+                    self.assertEqual(post("/countersign", json=good).status_code, 403, "worker origin first")
+                board.write_bytes(healthy)
+                for store, breakage in broken.items():
+                    with self.subTest(store=store), breakage():
+                        refused = post("/countersign", json=good)
+                        self.assertEqual(refused.status_code, 503, refused.text)
+                        self.assertNotIn("expected", refused.text)
+                    board.write_bytes(healthy)
+                    self.assertEqual(rows(), [])
+                created = post("/countersign", json=good)
+                self.assertEqual(created.status_code, 201, created.text)
+                self.assertEqual(len(rows()), 1)
+
     def test_unavailable_trail_storage_is_503_before_any_forge_read(self):
         import shutil
 
