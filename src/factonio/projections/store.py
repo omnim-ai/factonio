@@ -32,19 +32,22 @@ _SOURCE_ROOTS = (Path(__file__).resolve().parents[1], Path(__file__).resolve().p
 _LOCK = threading.Lock()
 _LOADED: set[str] = set()
 _CODE: list[str] = []
+_CODE_LOCK = threading.Lock()
 STATS = {"used": 0, "rejected": 0}  # entries this process seeded into the memo / refused (deleted)
 
 
 def source_digest() -> str:
-    """SHA-256 over every ``src/factonio/**/*.py`` and ``dashboard/**/*.py`` (relative path and bytes), once."""
-    if not _CODE:
-        digest = hashlib.sha256()
-        for root in _SOURCE_ROOTS:
-            for path in sorted(root.rglob("*.py")):
-                digest.update(f"{root.name}/{path.relative_to(root).as_posix()}\0".encode())
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
-        _CODE.append(digest.hexdigest())
-    return _CODE[0]
+    """SHA-256 over every ``src/factonio/**/*.py`` and ``dashboard/**/*.py`` (relative path and bytes), once per
+    process: concurrent first reads wait for one hash instead of each hashing the sources."""
+    with _CODE_LOCK:
+        if not _CODE:
+            digest = hashlib.sha256()
+            for root in _SOURCE_ROOTS:
+                for path in sorted(root.rglob("*.py")):
+                    digest.update(f"{root.name}/{path.relative_to(root).as_posix()}\0".encode())
+                    digest.update(hashlib.sha256(path.read_bytes()).digest())
+            _CODE.append(digest.hexdigest())
+        return _CODE[0]
 
 
 def header(schemas: tuple[Optional[int], Optional[int]], stores: tuple[str, str]) -> Optional[Header]:

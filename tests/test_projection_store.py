@@ -208,6 +208,31 @@ class TestRestart(unittest.TestCase):
             _seed(home)
             self.assertFalse((home.parent / ".cache").exists())
 
+    def test_concurrent_first_reads_hash_the_sources_once(self):
+        import threading
+
+        saved, hashed, gate, real = list(store._CODE), [], threading.Barrier(4), Path.rglob
+
+        def rglob(self_: Path, pattern: str) -> Any:
+            hashed.append(1)
+            return real(self_, pattern)
+
+        def first() -> None:
+            gate.wait()
+            store.source_digest()
+
+        store._CODE.clear()
+        try:
+            with mock.patch.object(Path, "rglob", rglob):
+                threads = [threading.Thread(target=first) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            self.assertEqual(len(hashed), len(store._SOURCE_ROOTS))  # one walk per source root, not per thread
+        finally:
+            store._CODE[:] = saved
+
 
 class TestRejection(unittest.TestCase):
     def _damaged_restart(self, damage: Any) -> None:
