@@ -95,9 +95,16 @@ def _names(checks: Mapping[str, Any], key: str) -> Optional[list[Any]]:
     return value if isinstance(value, list) else None
 
 
-def _checks_unmet(checks: Any) -> Optional[tuple[str, str]]:
-    """``(ci_status, why)`` while ``forge_checks`` is unmet: at least one passing and no failed or pending check."""
-    if not isinstance(checks, Mapping):
+def _succeeded(details: list[Any]) -> bool:
+    """Whether a ``check_details`` row reports a genuinely successful check (``status: pass``); the Merge Gate's
+    ``checks.passed`` bucket also holds skipped checks, which never evidence ``forge_checks``."""
+    return any(isinstance(d, Mapping) and d.get("status") == "pass" for d in details)
+
+
+def _checks_unmet(checks: Any, details: Any) -> Optional[tuple[str, str]]:
+    """``(ci_status, why)`` while ``forge_checks`` is unmet: at least one successful (`_succeeded`) and no failed or
+    pending check."""
+    if not isinstance(checks, Mapping) or not isinstance(details, list):
         return "failing", "the Merge Gate reports no readable checks"
     passed, failed, pending = (_names(checks, k) for k in ("passed", "failed", "pending"))
     if passed is None or failed is None or pending is None:
@@ -108,6 +115,8 @@ def _checks_unmet(checks: Any) -> Optional[tuple[str, str]]:
         return "pending", f"{len(pending)} check(s) still pending at the exact head"
     if not passed:
         return "pending", "no checks reported yet at the exact head; wait for CI"
+    if not _succeeded(details):
+        return "failing", "no check succeeded at the exact head (only skipped checks are reported)"
     return None
 
 
@@ -119,13 +128,15 @@ def _review_unmet(categories: Any) -> Optional[str]:
 
 
 def deferral_ci_status(
-    ci_status: Any, kinds: Optional[frozenset[str]], *, forge: Any, checks: Any, blocker_categories: Any,
+    ci_status: Any, kinds: Optional[frozenset[str]], *, forge: Any, checks: Any, check_details: Any,
+    blocker_categories: Any,
 ) -> tuple[Any, Optional[str]]:
     """``(ci_status fact, why the deferral is unmet or None)`` for landing a Change whose bound Behavior Checks defer
     ``kinds`` (`deferred_kinds` union; ``None``: one is malformed). No deferral keeps ``ci_status`` unchanged. A
     malformed deferral, a forge outside `EVIDENCE_FORGES` or an unmet kind is never ``green``: ``forge_checks`` needs
-    at least one passing and no failed or pending check in the Merge Gate's ``checks``; ``forge_review`` needs empty
-    `REVIEW_CATEGORIES` in its ``blocker_categories``. A ``ci_status`` that already refuses is kept."""
+    no failed or pending check in the Merge Gate's ``checks`` and at least one successful one in its ``check_details``
+    (status ``pass``; a skipped check is never evidence); ``forge_review`` needs empty `REVIEW_CATEGORIES` in its
+    ``blocker_categories``. A ``ci_status`` that already refuses is kept."""
     if kinds is not None and not kinds:
         return ci_status, None
     if kinds is None:
@@ -135,7 +146,7 @@ def deferral_ci_status(
                                   "publish the Change to a forge")
     else:
         unmet: list[tuple[str, str]] = []
-        if "forge_checks" in kinds and (checks_unmet := _checks_unmet(checks)) is not None:
+        if "forge_checks" in kinds and (checks_unmet := _checks_unmet(checks, check_details)) is not None:
             unmet.append((checks_unmet[0], f"forge_checks: {checks_unmet[1]}"))
         if "forge_review" in kinds and (review_unmet := _review_unmet(blocker_categories)) is not None:
             unmet.append(("failing", f"forge_review: {review_unmet}"))

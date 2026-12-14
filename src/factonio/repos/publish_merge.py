@@ -492,11 +492,11 @@ def _merge_pr(
     facts = {**pr_gate_facts(gate, expected_head_sha=expected_head_sha, allow_patch_continuity=allow_patch_continuity),
              "merge_policy": merge_policy,
              "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
-    gate = deferral_gate(facts, gate, str(gate["repo"]), {"pr_number": int(pr_number)}, forge="github")
+    gate, verify_refusal = deferral_gate(facts, gate, str(gate["repo"]), {"pr_number": int(pr_number)}, forge="github")
     decision = land_authorization(**facts, **UNREAD_VERIFY)
-    countersign_id = verify_refusal = None
+    countersign_id = None
     review: Optional[dict[str, Any]] = None
-    if decision.check not in GATE_CHECKS:
+    if decision.check not in GATE_CHECKS and verify_refusal is None:
         cwd = entry_checkout(get_repo(str(gate["repo"])))
         countersign_id, outcome = verify_gate(
             str(gate["repo"]), int(pr_number), live_head=str(gate["head_sha"]),
@@ -726,13 +726,15 @@ def _land_via_forge(
                          and gate.get("head_sha") == sha)
     facts = {**forge_gate_facts(gate, sha, landed=landed_before), "merge_policy": merge_policy,
              "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
+    unreadable = None
     if not landed_before:  # an already-landed head is never landed again: it only finishes its release
         target: dict[str, Any] = {"branch": str(cid)} if local else {"pr_number": int(cid)}
-        gate = deferral_gate(facts, gate, str(entry["repo"]), target, forge=forge)
+        gate, unreadable = deferral_gate(facts, gate, str(entry["repo"]), target, forge=forge)
         res["gate"] = gate
     refusal = base_refusal(gate, expected_base_branch) or gate_refusal(
         land_authorization(**facts, **UNREAD_VERIFY), gate, sha, allow_stacked_merge, landed=landed_before,
-    ) or _bind_local_workstream(res, entry, gate, sha) or _authorization_refusal(res, entry, gate, sha, facts)
+    ) or _bind_local_workstream(res, entry, gate, sha) or _authorization_refusal(res, entry, gate, sha, facts) \
+        or unreadable
     if refusal is not None:
         return _refusal(res, refusal)
     if landed_before:

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -897,6 +899,19 @@ def _deferring_card(body: str, verdict: str = "pass", *, kind: str = "behavior",
     return card
 
 
+def _publish_link(change_id: int = 21, branch: str = "feat/a") -> None:
+    """A ``published`` ``publish_change`` row linking ``branch`` at `SHA` (base ``main``) to Change ``change_id``."""
+    from factonio import trail
+
+    trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+                       evidence={"branch": branch, "change_id": change_id, "head_sha": SHA, "base_branch": "main"})
+
+
+SKIPPED_ONLY = {"checks": {"passed": ["ci"], "failed": [], "pending": []},
+                "check_details": [{"name": "ci", "status": "skipped", "optional": False, "duration_s": None,
+                                   "url": None}]}
+
+
 class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
     """Every land path applies the bound Behavior Checks' ``deferred_criteria`` to the ``ci_status`` fact before
     `land_authorization` (`deferred_criteria.deferral_ci_status`): `merge_pr` for a GitHub PR and the Forge Adapter
@@ -941,6 +956,47 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertTrue(res["merged"], res)
         self.assertEqual(spy.call_args.kwargs["ci_status"], "green")
 
+    def test_github_forge_checks_never_counts_a_skipped_only_check_as_success(self):
+        _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)
+        res, gh, spy = self._merge(**SKIPPED_ONLY)
+        self._refused(res, gh, "forge_checks", "no check succeeded")
+        self.assertEqual(spy.call_args_list[0].kwargs["ci_status"], "failing")
+        success = {"checks": {"passed": ["ci", "lint"], "failed": [], "pending": []},
+                   "check_details": [*SKIPPED_ONLY["check_details"], {"name": "lint", "status": "pass"}]}
+        res, gh, _ = self._merge(**success)  # control: one genuinely successful check beside the skipped one
+        self.assertTrue(res["merged"], res)
+
+    def test_a_missing_board_refuses_once_trail_db_proves_the_change_was_verified_or_published(self):
+        board = Path(os.environ["HERMES_KANBAN_DB"])
+        _publish_link()
+        board.unlink()
+        for name, land in (("merge_pr", lambda: self._merge(**SKIPPED_ONLY)[:2]), ("land_change", self._land_tool)):
+            with self.subTest(name):
+                res, gh = land()
+                self._refused(res, gh, "could not be read")
+                self.assertEqual(res.get("check"), "verify_state", res)
+                self.assertFalse(board.exists(), "a land read path created kanban.db")
+
+    def test_a_board_recreated_empty_refuses_a_published_local_first_round(self):
+        board = Path(os.environ["HERMES_KANBAN_DB"])
+        _deferring_card(f"- Repository: `{REPO}`\n- Local branch target: `feat/a` (base=`main`, head=`{SHA}`)\n",
+                        deferred_criteria=FORGE_CHECKS)
+        _publish_link()
+        none = {"checks": {"passed": [], "failed": [], "pending": []}}
+        self._refused(*self._merge(**none)[:2], "forge_checks")  # control: the intact board names the deferred kind
+        board.unlink()
+        with closing(sqlite3.connect(board)) as conn:
+            conn.execute("CREATE TABLE tasks (id TEXT, title TEXT, status TEXT, skills TEXT, body TEXT, result TEXT)")
+        res, gh, _ = self._merge(**none)
+        self._refused(res, gh, "could not be read")
+
+    def _land_tool(self) -> tuple[dict[str, Any], FakeGh]:
+        from factonio.repos import land_change
+
+        gh = FakeGh()
+        with mock.patch("factonio.repos._run_gh", gh):
+            return land_change(REPO, 21, expected_head_sha=SHA), gh
+
     def test_github_forge_review_refuses_until_the_review_rules_clear(self):
         _deferring_card(self.PR_CARD, deferred_criteria=FORGE_REVIEW)
         for category, item in (("review_threads", "Unresolved review threads (1)"),
@@ -957,11 +1013,55 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         _deferring_card(self.PR_CARD.replace("#21", "#22"), deferred_criteria=FORGE_CHECKS)  # another Change
         _deferring_card(f"- Repository: `{REPO}`\n- Local branch target: `feat/a` (base=`main`, head=`{SHA}`)\n",
                         deferred_criteria=FORGE_CHECKS)  # no published publish_change row links it to #21
+        res, gh, _ = self._merge(**none)  # without a trail.db that link cannot be ruled out
+        self._refused(res, gh, "could not be read")
+        _publish_link(change_id=22)  # a readable trail.db whose only link names another Change
         res, gh, _ = self._merge(**none)
         self.assertTrue(res["merged"], res)
         _deferring_card(self.PR_CARD, deferred_criteria=[{"kind": "forge_checks", "criterion": " "}])
         res, gh, _ = self._merge()
         self._refused(res, gh, "deferred_criteria is malformed")
+
+    def test_forge_adapter_forge_checks_refuses_skipped_only_or_a_lost_board_and_lands_on_success(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.foundation.ports import ChangeCheck, ChangeState, LandResult
+        from factonio.repos import add_repo, land_change
+
+        add_repo("https://gitlab.com/grp/svc", local_path=str(_local_git(self.home, "gl")), clone=False,
+                 inspect_remote=False)
+        mr = "- Repository: `grp/svc`\n- Pull Request: `grp/svc#3`\n"
+        _deferring_card(mr, kind="code")
+        _deferring_card(mr, deferred_criteria=FORGE_CHECKS)
+
+        def land(*checks: ChangeCheck) -> tuple[dict[str, Any], Any]:
+            live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha=SHA, head_branch="f",
+                               base_branch="main", mergeable=True, approved=True, checks=checks)
+            landed = LandResult(ok=True, change_id=3, method="squash", merged=True, landed_sha="c" * 40)
+            with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
+                    mock.patch("factonio.repos.pr_gate._local_gates", return_value=(None, None, None)), \
+                    mock.patch.object(GitLabForgeAdapter, "land_change", return_value=landed) as lands:
+                res = land_change("grp-svc", 3, expected_head_sha=SHA, check_trunk_drift=False, delete_branch=False)
+            return res, lands
+
+        res, lands = land(ChangeCheck("ci", "skipped"))
+        self.assertEqual((res["merged"], res["refused"], lands.call_count), (False, True, 0), res)
+        self.assertIn("forge_checks", res["error"])
+        self.assertIn("no check succeeded", res["error"])
+        res, lands = land(ChangeCheck("ci", "skipped"), ChangeCheck("lint", "pass"))
+        self.assertEqual((res["merged"], lands.call_count), (True, 1), res)
+        from factonio import trail
+
+        board = Path(os.environ["HERMES_KANBAN_DB"])
+        trail.log_decision("spawn_verify", workstream="t-def", repo_slug="grp-svc", phase="verify", why="round",
+                           evidence={"pr_number": 3, "head_sha": SHA}, result="spawned")
+        board.unlink()
+        with mock.patch(f"{PM}._authorization_refusal", return_value=None):  # the deferral read alone refuses
+            res, lands = land(ChangeCheck("lint", "pass"))
+        self.assertEqual((res["merged"], res["refused"], lands.call_count), (False, True, 0), res)
+        self.assertIn("could not be read", res["error"])
+        res, lands = land(ChangeCheck("lint", "pass"))  # end to end: the Verify gate names its own reason first
+        self.assertEqual((res["merged"], res["refused"], lands.call_count), (False, True, 0), res)
+        self.assertFalse(board.exists(), "a land read path created kanban.db")
 
     def test_a_local_branch_with_any_deferral_never_lands_and_its_base_stays(self):
         from factonio.repos import add_repo, land_change

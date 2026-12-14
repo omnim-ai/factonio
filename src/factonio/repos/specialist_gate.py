@@ -24,6 +24,7 @@ from typing import Any, Mapping, Optional, Sequence
 from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
 from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
+from ..foundation.vocabulary import VERIFY_PHASES
 from ..foundation.validators import FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number
 from ..trail.audit import ACTIVE_DV_SQL
 from ..trail.countersign import (
@@ -417,23 +418,39 @@ def specialist_summary(review: Mapping[str, Any]) -> dict[str, Any]:
 
 # --- Deferred Merge Gate criteria of a landing target (`verification.deferred_criteria`) ---------------------------
 
-_BEHAVIOR_COLUMNS = ("id", "title", "status", "skills", "body", "result")
+_VERIFY_COLUMNS = ("id", "title", "status", "skills", "body", "result")
+CardRuns = list[tuple[dict[str, Any], list[dict[str, Any]]]]
 
 
-def _behavior_cards() -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    """Every non-archived Behavior Check card with its runs (``[]`` without a board; read errors propagate)."""
+def _verify_cards() -> Optional[CardRuns]:
+    """Every Code / Behavior Check card (archived too) with its runs; ``None`` without a `kanban.db`; read errors
+    propagate. Never creates the board."""
     conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
     if conn is None:
-        return []
+        return None
     with closing(conn):
         available = table_columns(conn, "tasks", strict=True)
         if not available:
             return []
         tasks = [t for t in (dict(r) for r in conn.execute(
-            f"SELECT {select_list(_BEHAVIOR_COLUMNS, available)} FROM tasks WHERE status != 'archived'"))
-            if classify_phase(t) == "verify-behavior"]
+            f"SELECT {select_list(_VERIFY_COLUMNS, available)} FROM tasks")) if classify_phase(t) in VERIFY_PHASES]
         runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
     return [(t, runs.get(t["id"]) or []) for t in tasks]
+
+
+def _card_deferral(runs: list[dict[str, Any]]) -> Optional[frozenset[str]]:
+    return deferred_kinds(parse_json_dict((runs[-1] if runs else {}).get("metadata")))
+
+
+def _local_target(task: dict[str, Any], runs: list[dict[str, Any]], key: str) -> Optional[tuple[str, str, str]]:
+    """``(branch, head_sha, base_branch)`` of a local-target card of the Repository ``key``, else ``None``."""
+    try:
+        _, local = card_targets(task, runs)
+    except (TypeError, ValueError):
+        return None  # malformed run metadata names no target
+    if local is None or str(local.get("repo") or "").lower() != key:
+        return None
+    return str(local["branch"]), str(local["head_sha"]), str(local["base_branch"])
 
 
 def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: Target, head_sha: str,
@@ -454,34 +471,64 @@ def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: T
     return pr is not None and str(pr.get("repo") or "").lower() == key and pr.get("number") == target["pr_number"]
 
 
-def bound_deferral(full_repo: str, target: Target, head_sha: str) -> Optional[frozenset[str]]:
-    """The union of the ``deferred_criteria`` kinds over every non-archived Behavior Check card bound to the landed
-    ``target`` at ``head_sha`` (`_bound`); ``None`` (fail closed) when a bound card's deferral is malformed. An
-    unreadable `kanban.db` / `trail.db` reads as no deferral: the Verify state of the same target then refuses on that
-    same store with its own, non-countersignable reason. Strictly read-only."""
+def _evidence_lost(cards: Optional[CardRuns], rows: list[dict[str, Any]], key: str,
+                   links: Mapping[str, list[tuple[str, str]]]) -> bool:
+    """Whether `trail.db` proves Verification the board no longer holds (a board deleted, or recreated empty): any
+    active ``spawn_verify`` / ``publish_change`` / countersign row of the Repository without a board, or a ``published``
+    link whose ``(branch, head_sha, base_branch)`` has no card left. (A round naming a lost card is refused by the
+    Verify gate itself; a published local-first round is not.)"""
+    if cards is None:
+        return bool(rows)
+    held = {t for t in (_local_target(task, runs, key) for task, runs in cards) if t is not None}
+    return any((branch, head, base) not in held for branch, pairs in links.items() for head, base in pairs)
+
+
+def bound_deferral(full_repo: str, target: Target, head_sha: str) -> tuple[bool, Optional[frozenset[str]]]:
+    """``(readable, kinds)``: the union of the ``deferred_criteria`` kinds over every non-archived Behavior Check card
+    bound to the landed ``target`` at ``head_sha`` (`_bound`); ``kinds`` is ``None`` (fail closed) when a bound card's
+    deferral is malformed. ``readable`` is ``False`` (refuse) for an unreadable or corrupt `kanban.db` / `trail.db`,
+    for Verification `trail.db` proves but the board lost (`_evidence_lost`), and, for a numbered Change without a
+    `trail.db`, for any deferring local-target Behavior Check of the Repository at ``head_sha`` (only that store binds
+    it). A Repository with no board and no Verify history in `trail.db` reads as no deferral (nothing was verified).
+    Strictly read-only, never creating either store."""
     entry = get_repo(full_repo) or {"repo": full_repo, "slug": ""}
+    key, numbered = full_repo.lower(), "pr_number" in target
     try:
-        links = _published_branches(_trail_rows(entry), int(target["pr_number"])) if "pr_number" in target else {}
-        cards = _behavior_cards()
+        cards = _verify_cards()
+        trail = trail_db_exists(resolve_db_path(None))
+        rows = _trail_rows(entry) if trail else []
     except (sqlite3.Error, OSError, ValueError):
-        return frozenset()
+        return False, None
+    links = _published_branches(rows, int(target["pr_number"])) if numbered else {}
+    if _evidence_lost(cards, rows, key, links):
+        return False, None
     kinds: set[str] = set()
-    key = full_repo.lower()
-    for task, runs in cards:
+    for task, runs in [c for c in cards or [] if c[0].get("status") != "archived"
+                       and classify_phase(c[0]) == "verify-behavior"]:
+        found, local = _card_deferral(runs), _local_target(task, runs, key)
+        if numbered and not trail and found != frozenset() and local is not None and local[1] == head_sha.lower():
+            return False, None  # only `trail.db` can tell whether this deferring card was published as the Change
         if _bound(task, runs, key, target, head_sha.lower(), links):
-            found = deferred_kinds(parse_json_dict((runs[-1] if runs else {}).get("metadata")))
             if found is None:
-                return None
+                return True, None
             kinds |= found
-    return frozenset(kinds)
+    return True, frozenset(kinds)
+
+
+DEFERRAL_UNREADABLE = ("the Behavior Checks bound to this Change could not be read (missing, unreadable or corrupt "
+                       "kanban.db / trail.db); refusing to land")
 
 
 def deferral_gate(facts: dict[str, Any], gate: dict[str, Any], full_repo: str, target: Target, *,
-                  forge: str) -> dict[str, Any]:
-    """Apply the bound deferral (`bound_deferral`) to the ``ci_status`` fact (`deferral_ci_status`) before a land
-    path's `land_authorization`; an unmet deferral joins the returned gate's ``blockers``, so the Merge Gate refusal
-    names its kind."""
-    kinds = bound_deferral(full_repo, target, str(gate.get("head_sha") or ""))
-    facts["ci_status"], why = deferral_ci_status(facts.get("ci_status"), kinds, forge=forge, checks=gate.get("checks"),
-                                                 blocker_categories=gate.get("blocker_categories"))
-    return gate if why is None else {**gate, "blockers": [*(gate.get("blockers") or []), why]}
+                  forge: str) -> tuple[dict[str, Any], Optional[str]]:
+    """``(gate, unreadable refusal)``: apply the bound deferral (`bound_deferral`) to the ``ci_status`` fact
+    (`deferral_ci_status`) before a land path's `land_authorization`; an unmet deferral joins the returned gate's
+    ``blockers``, so the Merge Gate refusal names its kind. Unreadable bound state leaves ``facts`` unchanged and
+    returns `DEFERRAL_UNREADABLE`, which the land path applies as its Verify refusal."""
+    readable, kinds = bound_deferral(full_repo, target, str(gate.get("head_sha") or ""))
+    if not readable:
+        return gate, DEFERRAL_UNREADABLE
+    facts["ci_status"], why = deferral_ci_status(
+        facts.get("ci_status"), kinds, forge=forge, checks=gate.get("checks"), check_details=gate.get("check_details"),
+        blocker_categories=gate.get("blocker_categories"))
+    return (gate if why is None else {**gate, "blockers": [*(gate.get("blockers") or []), why]}), None

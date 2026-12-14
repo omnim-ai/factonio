@@ -126,13 +126,18 @@ def _checks(passed: int = 1, failed: int = 0, pending: int = 0) -> dict[str, lis
             "pending": [f"w{i}" for i in range(pending)]}
 
 
+def _details(*statuses: str) -> list[dict[str, Any]]:
+    return [{"name": f"c{i}", "status": s} for i, s in enumerate(statuses)]
+
+
 CLEAR = {"review_threads": [], "human_approval": [], "ci_failed": []}
 
 
 class DeferralCiStatus(unittest.TestCase):
     def _decide(self, kinds: Any, *, ci: Any = "green", forge: Any = "github", checks: Any = None,
-                categories: Any = None) -> tuple[Any, Any]:
+                categories: Any = None, details: Any = None) -> tuple[Any, Any]:
         return deferral_ci_status(ci, kinds, forge=forge, checks=_checks() if checks is None else checks,
+                                  check_details=_details("pass") if details is None else details,
                                   blocker_categories=CLEAR if categories is None else categories)
 
     def test_no_deferral_keeps_the_gate_unchanged(self):
@@ -156,6 +161,23 @@ class DeferralCiStatus(unittest.TestCase):
                 self.assertIn("forge_checks", why)
                 self.assertIn(phrase, why)
 
+    def test_forge_checks_needs_a_genuinely_successful_check_never_only_skipped_ones(self):
+        kinds = frozenset({"forge_checks"})
+        for name, details in {"only skipped": _details("skipped"), "skipped twice": _details("skipped", "skipped"),
+                              "no details": [], "malformed rows": ["pass", {"status": "PASS"}, None]}.items():
+            with self.subTest(name):
+                got, why = self._decide(kinds, checks=_checks(len(details) or 1), details=details)
+                self.assertEqual(got, "failing")
+                self.assertIn("forge_checks", why)
+                self.assertIn("no check succeeded", why)
+        for name, details in {"unreadable": None, "not a list": {"status": "pass"}}.items():
+            with self.subTest(name):
+                got, why = deferral_ci_status("green", kinds, forge="github", checks=_checks(),
+                                              check_details=details, blocker_categories=CLEAR)
+                self.assertEqual((got, "no readable checks" in why), ("failing", True))
+        self.assertEqual(self._decide(kinds, checks=_checks(2), details=_details("skipped", "pass")), ("green", None))
+        self.assertEqual(self._decide(frozenset(), details=_details("skipped")), ("green", None))  # no deferral
+
     def test_forge_review_needs_clear_review_rules(self):
         kinds = frozenset({"forge_review"})
         self.assertEqual(self._decide(kinds, checks=_checks(0)), ("green", None))
@@ -165,7 +187,7 @@ class DeferralCiStatus(unittest.TestCase):
                                  "unreadable": None}.items():
             with self.subTest(name):
                 got, why = deferral_ci_status("green", kinds, forge="gitlab", checks=_checks(),
-                                              blocker_categories=categories)
+                                              check_details=_details("pass"), blocker_categories=categories)
                 self.assertEqual(got, "failing")
                 self.assertIn("forge_review", why)
 
