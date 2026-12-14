@@ -278,8 +278,10 @@ class TestRestart(unittest.TestCase):
         with _home():
             head = HEADER._replace(home=os.path.realpath(os.environ["HERMES_HOME"]))
             path = store.store_dir(head.home)
-            for entry in entries:
+            for age, entry in enumerate(entries):
                 store.save(head, [entry], keep=2)
+                stamp = (1_000_000_000 + age) * 10**9  # strictly increasing mtimes: the order never rests on a tick
+                os.utime(path / codec.entry_name(entry.key), ns=(stamp, stamp))
             first = path / codec.entry_name(("k", 0))
             self.assertEqual((sorted(p.name for p in path.iterdir()), first.exists()),
                              (sorted(codec.entry_name(e.key) for e in entries[1:]), False))
