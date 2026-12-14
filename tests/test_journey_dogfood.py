@@ -445,6 +445,12 @@ class TestHistorySidebarProbe(unittest.TestCase):
                 self.assertEqual(read["outcome"], "success")
                 self.assertEqual(read["projected_workstreams"], 3)
                 self.assertEqual(set(read["digests"]), {"workstreams", "inbox", "status_counts"})
+                for read_set in ("first-useful", "complete", "batch"):
+                    selected = run("read", "--dir", directory, "--read-set", read_set)
+                    self.assertEqual(selected["outcome"], "success")
+                    expected = {k: v for k, v in read["digests"].items()
+                                if read_set != "first-useful" or k != "inbox"}
+                    self.assertEqual(selected["digests"], expected)
                 results.append((seed, read["digests"]))
         self.assertEqual(results[0], results[1])
 

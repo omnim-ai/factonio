@@ -183,7 +183,7 @@ def take_samples(contract: dict[str, Any], case: str, kind: str, seeded_home: Pa
             shutil.rmtree(cache, ignore_errors=True)
             copy_home(seeded_home, home)
         try:
-            sample = child(["_read", "--kind", kind, "--expected", json.dumps(expected)], home, cache)
+            sample = child(["_read", "--read-set", kind, "--expected", json.dumps(expected)], home, cache)
             if sample["duration_ms"] >= timeout_ms:
                 sample["outcome"] = "timeout"
         except subprocess.TimeoutExpired:
@@ -199,7 +199,7 @@ def case_journeys(case: str, by_id: dict[str, Any], home: Path, expected: dict[s
                   root: Path, smoke: bool, external: bool) -> list[dict[str, Any]]:
     cache = root / (case + "-cache")
     if case.startswith("restart"):
-        prepared = child(["_read", "--kind", "complete", "--expected", json.dumps(expected)], home, cache)
+        prepared = child(["_read", "--read-set", "complete", "--expected", json.dumps(expected)], home, cache)
         if prepared["outcome"] != "success":
             raise RuntimeError("earlier complete read failed")
     journeys = []
@@ -348,7 +348,7 @@ def directory_command(args: Any) -> dict[str, Any]:
     expected = json.loads((directory / "expected.json").read_text(encoding="utf-8"))
     if args.command == "mutate":
         return mutate_directory(args, directory, expected)
-    return child(["_read", "--kind", args.kind, "--expected", json.dumps(expected)], home, args.cache)
+    return child(["_read", "--read-set", args.read_set, "--expected", json.dumps(expected)], home, args.cache)
 
 
 def dispatch(args: Any) -> dict[str, Any]:
@@ -363,7 +363,7 @@ def dispatch(args: Any) -> dict[str, Any]:
     if args.command == "_mutate":
         return mutate(args.change)
     if args.command == "_read":
-        return trial(args.kind, json.loads(args.expected))
+        return trial(args.read_set, json.loads(args.expected))
     return directory_command(args)
 
 
@@ -376,7 +376,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--dir", type=Path)
     parser.add_argument("--cache", type=Path)
-    parser.add_argument("--kind", choices=("first-useful", "complete", "batch"), default="complete")
+    parser.add_argument("--read-set", choices=("first-useful", "complete", "batch"), default="complete")
     parser.add_argument("--expected", help=argparse.SUPPRESS)
     parser.add_argument("--change", choices=("card-event", "trail-row", "new-workstream", "gate-snapshot", "summary",
                                              "unrelated-summary", "superseding-row", "registry", "replace-store"))
