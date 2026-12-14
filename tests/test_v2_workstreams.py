@@ -987,7 +987,7 @@ class TestFramingSteps(unittest.TestCase):
                                             "vendor": "openai", "model_short": "gpt-6.1", "active_seconds": 0,
                                             "anchor_epoch_ms": None})
         self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]),
-                         (int(T0 * 1000), None, None))
+                         (1_790_000_007_000, None, None))  # its open run, never its creation
         self.assertEqual((design["card_count"], design["need"]), (1, None))
 
     def test_card_counts_spans_and_arenas_per_phase(self):
@@ -996,10 +996,11 @@ class TestFramingSteps(unittest.TestCase):
         arenas = [{"arena_id": "ar_1", "target": "define", "candidates": [{}]},
                   {"arena_id": "ar_2", "target": "design", "candidates": []},
                   {"arena_id": "ar_3", "candidates": []}, {"arena_id": "../bad", "target": "design"}]
-        define, design = _attached(cards, arenas=arenas)[0]["framing_steps"]
+        attempts = {"t_d1": (int(T0 * 1000), int((T0 + 9) * 1000)), "t_d2": (int((T0 + 30) * 1000), int((T0 + 65) * 1000))}
+        define, design = _attached(cards, arenas=arenas, attempts=attempts)[0]["framing_steps"]
         self.assertEqual((define["card_count"], define["latest"]["card_id"], define["arena_count"]), (2, "t_d2", 2))
         self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]),
-                         (int(T0 * 1000), int((T0 + 65) * 1000), 65))
+                         (int((T0 + 30) * 1000), int((T0 + 65) * 1000), 35))  # the newest card's current attempt
         self.assertEqual((design["card_count"], design["arena_count"], design["wall_seconds"]), (1, 1, None))
 
     def test_each_step_links_its_own_first_needs_you_item(self):

@@ -162,6 +162,16 @@ class TestCurrentAttempt(unittest.TestCase):
         detail = _detail([define], {"t_df": [(T0, T0 + 40), (T0 + 100, None)]})
         latest = detail["framing_steps"][0]["latest"]
         self.assertEqual((latest["active_seconds"], latest["anchor_epoch_ms"]), (0, _ms(T0 + 100)))
+        self.assertEqual([detail["framing_steps"][0][k] for k in ("started_ms", "ended_ms", "wall_seconds")],
+                         [_ms(T0 + 100), None, None])
+        # A finished step after an earlier Define card and a restart: only the newest card's current attempt, frozen.
+        cards = [_card("t_d0", "define", "done", T0 - 9000, completed_at=T0 - 8000),
+                 {**define, "status": "done", "completed_at": T0 + 160}]
+        runs = {"t_d0": [(T0 - 8900, T0 - 8000)], "t_df": [(T0, T0 + 40), (T0 + 100, T0 + 160)]}
+        step = _detail(cards, runs)["framing_steps"][0]
+        self.assertEqual([step[k] for k in ("started_ms", "ended_ms", "wall_seconds")],
+                         [_ms(T0 + 100), _ms(T0 + 160), 60])
+        self.assertEqual(_detail(cards, {})["framing_steps"][0]["wall_seconds"], None)  # no run evidence: unavailable
 
 
 class TestRailServedFields(unittest.TestCase):
