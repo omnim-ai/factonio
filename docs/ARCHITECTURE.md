@@ -193,10 +193,10 @@ contract: every label, state, eligibility and change notification a `/v2` client
   `role_drift` Trail row to a needs-input Card's newest block event only when both carry the same run id, so a request
   from an earlier run never resurfaces. `intervention_reads.py` loads those facts with three card-id-indexed queries
   per read, whatever the number of Cards, and replaces every reported checkout path with its registered slug.
-  `GET /v2/inbox/{item_id}` alone calls `intervention_reads.load_detail`: it reads one Card's events, comments, runs and
-  Trail rows (a fixed number of card-id-indexed queries) inside one snapshot per store, checks the watermark is
-  unchanged since the inbox item was read, and `interventions.detail` serves the whole worker message line-wise
-  through `served.served_lines`, the same fail-closed line policy as the investigation report viewer.
+  Only `GET /v2/inbox/{item_id}` calls `intervention_reads.load_detail`. It reads one Card's events, comments, runs
+  and Trail rows with a fixed number of card-id-indexed queries, inside one snapshot per store. The read is redone
+  unless the watermark is unchanged since the inbox item was read. `interventions.detail` serves the whole worker
+  message through `served.served_lines`, the line policy the investigation report viewer also uses.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`. It computes pure Repository > global > default inheritance
