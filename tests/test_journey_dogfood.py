@@ -333,7 +333,10 @@ class TestHistorySidebarProbe(unittest.TestCase):
             self.assertTrue(all(s["outcome"] == "success" for s in j["samples"]), j)
             self.assertTrue(all(s["projected_workstreams"] == j["workload_scale"]["listed"] for s in j["samples"]), j)
         if scale == "contract":
-            print("HISTORY_CI_PILOT " + json.dumps(raw, sort_keys=True), flush=True)
+            report = "HISTORY_CI_PILOT " + json.dumps(raw, sort_keys=True)
+            print(report, flush=True)
+            with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+                summary.write("## Sidebar history baseline\n\n```json\n" + report.removeprefix("HISTORY_CI_PILOT ") + "\n```\n")
         else:
             self.assertLess(raw["probe"]["wall_seconds"], 60)
 
