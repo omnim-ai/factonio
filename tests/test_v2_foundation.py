@@ -158,7 +158,7 @@ class TestActions(unittest.TestCase):
                           "Refresh gate"))
         self.assertEqual((built[10]["endpoint"], built[10]["pins"], built[10]["confirmation"], built[10]["label"]),
                          ("/panels/evaluate", {"panel_id": "vp_0123abcdef", "workstream": "ws-a"}, "none",
-                          "Re-check panel"))
+                          "Re-evaluate panel"))
         self.assertEqual(api.PANEL_ID_RE, actions.PANEL_ID_RE)
 
     def test_disabled_actions_carry_a_reason_and_bad_facts_fail(self):

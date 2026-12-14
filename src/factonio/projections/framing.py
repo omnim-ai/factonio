@@ -2,8 +2,9 @@
 and `GET /v2/workstreams/{workstream}` detail, the two framing stages served like a unit's stage flow.
 
 Each step's status comes from the workstream's served ``framing`` (`metrics.workstream_summary`, never re-decided
-here); its cards, latest card, timers and arena count come from the workstream's Define / Design cards outside every
-unit and its served arenas. `with_needs` links each step to the first needs-you inbox item on one of its cards.
+here); its cards, latest card, current-attempt timers and arena count come from the workstream's Define / Design
+cards outside every unit and its served arenas. `with_needs` links each step to the first needs-you inbox item on one
+of its cards.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional, Sequence
 
 from ..metrics.workstream_summary import chrono_key, norm_phase
-from .workstream_units import Card, card_view, epoch_ms
+from .workstream_units import Attempt, Card, card_view, epoch_ms
 
 FRAMING_PHASES: tuple[tuple[str, str], ...] = (("define", "Define"), ("design", "Design"))
 FRAMING_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "warn", "fail", "skipped", "awaiting")
@@ -20,7 +21,7 @@ _WORD_STATUS = {"queued": "pending", "running": "running", "done": "pass", "awai
                 "skipped": "skipped"}
 _BLOCKED = frozenset({"blocked", "triage"})
 _ENDED = frozenset({"done", "review"})
-Timers = Mapping[str, tuple[Optional[int], Optional[int]]]
+Timers = Mapping[str, Attempt]  # card id -> its `current_attempt`
 
 
 def _status(word: Optional[str], latest: Optional[Mapping[str, Any]], skipped: bool) -> str:
@@ -52,8 +53,8 @@ def _span(cards: Sequence[Card]) -> tuple[Optional[int], Optional[int]]:
 def framing_steps(framing: Mapping[str, Optional[str]], cards: Sequence[Card], arenas: Sequence[Mapping[str, Any]],
                   timers: Timers, *, has_units: bool, roots: Sequence[str] = ()) -> list[dict[str, Any]]:
     """Exactly two steps, ``define`` then ``design``, from the served ``framing`` words, the workstream's Define /
-    Design ``cards`` outside every unit, its served ``arenas`` (``target`` = phase) and the card run ``timers``.
-    ``need`` stays ``None`` here (`with_needs`)."""
+    Design ``cards`` outside every unit, its served ``arenas`` (``target`` = phase) and the cards' current-attempt
+    ``timers``. ``need`` stays ``None`` here (`with_needs`)."""
     by_phase = {phase: sorted((c for c in cards if norm_phase(c) == phase), key=chrono_key)
                 for phase, _ in FRAMING_PHASES}
     later = {"define": bool(by_phase["design"]) or has_units, "design": has_units}
