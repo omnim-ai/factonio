@@ -1,41 +1,28 @@
-"""Pause reconciliation and the owner's resume finish.
+"""Pause reconciliation, resume facts and the owner's Verification starts.
 
-Dispatch ticks and Card completions only keep Workstreams held (`reconcile_holds`): a paused one, or one whose resume
-is incomplete. They never finish a resume. The owner's resume (`orchestrator.pause_actions`) writes its Trail row while
-its hold Card is still open, then finishes (`finish_resume`): it starts the planned missing Verification, and only once
-every planned start is settled does it unblock pause-owned blocks and complete the hold. Until then the open hold marks
-the Workstream `Resume incomplete` and every gate refuses as if paused; running resume again finishes what is left.
-Every start is revalidated (still resumed, Build still done, head unchanged, not yet settled, no complete round at that
-identity) by the pure core (`verification.pause.recovery_starts`) under the Workstream's resume lock. A round counts as
-started only when all its required Cards exist (`complete_rounds`); a repeat creates only the Cards an interrupted round
-is missing (its Cards are keyed by the resume). The board lock is never held while Verification starts (it takes it).
+Every pause / resume decision is taken from the Workstream's newest ``pause_workstream`` / ``resume_workstream`` row
+read *after* acquiring the board lock (`orchestrator.pause.board_lock`): pause, resume, the claim hook and the
+reconciliation below. A Trail read before the lock is only the "never paused" hint that keeps an unpaused board
+untouched; it never decides a write. Dispatch ticks and Card completions only keep Workstreams held (`reconcile_holds`):
+a paused one, or one whose resume is incomplete. They never finish a resume; only the owner's resume
+(`orchestrator.pause_actions`) does, starting the Verification its plan asks for here (`start_verification`). A round
+counts as started only when all its required Cards exist (`complete_rounds`); a repeat creates only the Cards an
+interrupted round is missing (its Cards are keyed by the resume).
 """
 
 from __future__ import annotations
 
-import sqlite3
 from typing import Any, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, kanban_spawn_lock
-from ..foundation.store_kanban import load_runs_by_task, resolve_kanban_db_path
+from ..config.config import kanban_spawn_lock
+from ..foundation.store_kanban import resolve_kanban_db_path
 from ..trail import query_decisions_by_name, workstream_repos_from_trail
 from ..trail.pause import all_latest_pause_rows
+from ..trail.store import parse_iso
 from ..verification.panel import card_targets, parse_unit_slug
-from ..verification.pause import recovery_starts, round_card_ids, start_outcome
+from ..verification.pause import round_card_ids, start_outcome
 from .common import facade
-from .pause import (
-    board_lock,
-    card_workstream,
-    hold_cards,
-    hold_ids,
-    holding_decision,
-    hook_board,
-    latest_state,
-    release_holds,
-    run_hook,
-    work_cards,
-    workstream_tasks,
-)
+from .pause import board_lock, card_workstream, hold_cards, holding_decision, hook_board, latest_state, run_hook
 
 def repo_slug(workstream: str) -> str:
     try:
@@ -99,67 +86,11 @@ def complete_rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> 
                         "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")})
     return out
 
-def _resume_lock(board: Optional[str], workstream: str) -> Any:
-    """Serializes the Verification starts of one Workstream's resume (a second resume waits, then finds them)."""
+def resume_lock(board: Optional[str], workstream: str) -> Any:
+    """Serializes one Workstream's resumes end to end (a second resume waits, then finds the first one's work). Taken
+    before the board lock and never inside it, so the two never nest the other way round."""
     db = resolve_kanban_db_path(board)
     return kanban_spawn_lock(db.with_name(f"{db.name}.resume-{workstream}"))
-
-_STARTED_MARK = "factonio-resume-started"
-
-def _settled(conn: sqlite3.Connection, tasks: list[dict[str, Any]], row_id: Any) -> list[str]:
-    """Build Card ids whose start this resume settled (started, refused, stale, gone or verified): the marks
-    `_mark_settled` left on the Workstream's hold Cards. A start still pending carries no mark and stays due."""
-    from hermes_cli import kanban_db
-
-    prefix = f"{_STARTED_MARK} {row_id} "
-    return [c.body[len(prefix):].split()[0] for hold in hold_ids(tasks) for c in kanban_db.list_comments(conn, hold)
-            if c.body.startswith(prefix) and c.body[len(prefix):].split()]
-
-def _mark_settled(workstream: str, row_id: Any, card_id: str, outcome: str, board: Optional[str]) -> None:
-    """The durable record that this resume settled one Build's start: a comment on the newest hold Card (open or
-    already completed), so a finish repeated after a crash never starts it again."""
-    from hermes_cli import kanban_db
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing(board=board) as conn:
-        for hold in hold_ids(workstream_tasks(conn, workstream))[-1:]:
-            kanban_db.add_comment(conn, hold, PLUGIN_ID, f"{_STARTED_MARK} {row_id} {card_id} {outcome}")
-
-def _planned(row: Optional[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    return [i for i in evidence_of(row).get("to_start") or () if isinstance(i, Mapping)] if row is not None else []
-
-def outstanding_starts(conn: sqlite3.Connection, workstream: str, row: Optional[Mapping[str, Any]]
-                       ) -> list[Mapping[str, Any]]:
-    """The resume row's planned starts not yet settled. shortcut: tracked on hold Cards only, so a Workstream whose
-    every hold Card was archived has none; upgrade to a Trail record if owners archive holds."""
-    items = _planned(row)
-    if not items or row is None:
-        return []
-    tasks = workstream_tasks(conn, workstream)
-    if not hold_ids(tasks):
-        return []
-    settled = set(_settled(conn, tasks, row.get("id")))
-    return [i for i in items if i.get("card_id") not in settled]
-
-def _recovery_facts(workstream: str, row: Mapping[str, Any], items: list[Mapping[str, Any]], board: Optional[str]
-                    ) -> dict[str, Any]:
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    latest = latest_state(workstream)["decision"]
-    with connect_closing(board=board) as conn:
-        tasks = workstream_tasks(conn, workstream)
-        runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
-        attempted = _settled(conn, tasks, row.get("id"))
-    repo = repo_slug(workstream)
-    builds = {str(t["id"]): t for t in work_cards(tasks) if t["status"] == "done"}
-    heads = {}
-    for item in items:
-        build = builds.get(str(item.get("card_id")))
-        if build is not None:
-            target = target_fact(build, list(runs.get(build["id"]) or []), repo)["target"]
-            heads[str(build["id"])] = live_head(target, repo) if target else None
-    return {"still_resumed": latest is not None and latest.get("id") == row.get("id"), "attempted": attempted,
-            "done_builds": list(builds), "live_heads": heads, "verified": complete_rounds(workstream, tasks, repo)}
 
 def _paused_or_unknown(workstream: str) -> bool:
     try:
@@ -188,66 +119,47 @@ def _start_note(card_id: Any, outcome: str, res: Mapping[str, Any]) -> str:
         return f"Verification for build {card_id} was refused: {why}; nothing retries it."
     return f"Verification for build {card_id} is waiting: {why}; run resume again to retry."
 
-def _start_verification(workstream: str, row: Mapping[str, Any], board: Optional[str]
-                        ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Start the resume row's planned Verification that is still due, revalidated against the live board, Trail and
-    branch heads under the Workstream's resume lock (a concurrent finisher waits, then finds the round). Only a
-    complete round, a final refusal or a settled verdict is marked; anything else stays due for the next resume."""
-    items = _planned(row)
+def start_verification(workstream: str, row_id: Any, starts: list[Mapping[str, Any]], board: Optional[str]
+                       ) -> tuple[list[dict[str, Any]], list[str], set[tuple[str, Any]]]:
+    """Start the planned Verification ``starts`` of resume ``row_id``: ``(started, notes, refused)``, ``refused``
+    holding the ``(card_id, head_sha)`` a gate refused for good (only those may stay unstarted in a finished resume).
+    Called without the board lock (Verification takes it and re-checks the pause there)."""
     started: list[dict[str, Any]] = []
-    with _resume_lock(board, workstream):
-        try:
-            start, settled, notes = recovery_starts(items, _recovery_facts(workstream, row, items, board))
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            raise RuntimeError(f"the resume of {workstream} cannot be revalidated: {exc}") from None
-        for done in settled:
-            _mark_settled(workstream, row.get("id"), done["card_id"], done["outcome"], board)
-        for item in start:
-            outcome, res = _spawn(workstream, row.get("id"), item, board)
-            if outcome != "retry":
-                _mark_settled(workstream, row.get("id"), str(item["card_id"]), outcome, board)
-            if outcome != "started":
-                notes.append(_start_note(item["card_id"], outcome, res))
-                continue
-            started.extend({"card_id": c, "phase": p} for c, p in (
-                (res.get("verify_code_task_id"), "verify-code"), (res.get("verify_behavior_task_id"), "verify-behavior"))
-                if c)
-    return started, notes
-
-def finish_resume(workstream: str, row: Mapping[str, Any], board: Optional[str]
-                  ) -> tuple[list[dict[str, Any]], list[str], bool]:
-    """Finish the owner's recorded resume ``row``: start its outstanding Verification, then, once every planned start is
-    settled and no newer pause exists, unblock pause-owned blocks and complete the hold Card. ``(started, notes,
-    complete)``; an incomplete finish leaves the hold open (`Resume incomplete`) for the owner's next resume. Called
-    without the board lock (Verification takes it)."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    try:
-        started, notes = _start_verification(workstream, row, board)
-    except RuntimeError as exc:  # the hold stays open: the owner's next resume repeats the finish
-        return [], [f"{exc}; run resume again."], False
-    with board_lock(board), connect_closing(board=board) as conn:
-        latest = latest_state(workstream)["decision"]
-        if latest is None or latest.get("id") != row.get("id") or outstanding_starts(conn, workstream, row):
-            return started, notes, False
-        release_holds(conn, workstream, summary=f"Workstream {workstream} resumed (decision {row.get('id')})")
-    return started, notes, True
+    notes: list[str] = []
+    refused: set[tuple[str, Any]] = set()
+    for item in starts:
+        outcome, res = _spawn(workstream, row_id, item, board)
+        if outcome == "refused":
+            refused.add((str(item["card_id"]), item.get("head_sha")))
+        if outcome != "started":
+            notes.append(_start_note(item["card_id"], outcome, res))
+            continue
+        started.extend({"card_id": c, "phase": p} for c, p in (
+            (res.get("verify_code_task_id"), "verify-code"), (res.get("verify_behavior_task_id"), "verify-behavior"))
+            if c)
+    return started, notes, refused
 
 def evidence_of(row: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
     raw = row.get("evidence") if row is not None else None
     return raw if isinstance(raw, Mapping) else {}
 
+def window_since(row: Mapping[str, Any]) -> int:
+    """Epoch second from which finished Builds are owed Verification by the pause or resume ``row``: its recorded
+    ``since`` (carried over an unfinished resume), else its own time. ``ValueError`` when unreadable."""
+    return int(parse_iso(str(evidence_of(row).get("since") or row["ts"])).timestamp())  # Kanban stamps whole seconds
+
 def reconcile_holds(*, board: Optional[str] = None) -> dict[str, list[str]]:
     """Hold every queued Card of each Workstream that is paused or whose resume is incomplete; ``{held}`` Workstreams.
-    Never finishes a resume. Idempotent, and a no-op (no lock, no board read) when no Workstream was ever paused."""
+    Decides from the rows read under the board lock, so a resume that finished while this tick waited is seen as
+    finished. Never finishes a resume. Idempotent, and a no-op (no lock, no board read) when no Workstream was ever
+    paused."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     held: list[str] = []
-    latest = all_latest_pause_rows()
-    if not latest:
+    if not all_latest_pause_rows():  # hint only: a pause holds its own Cards under the lock
         return {"held": held}
     with board_lock(board), connect_closing(board=board) as conn:
-        for ws, row in sorted(latest.items()):
+        for ws, row in sorted(all_latest_pause_rows().items()):
             decision_id = holding_decision(conn, ws, row)
             if decision_id is not None:
                 hold_cards(conn, ws, decision_id)

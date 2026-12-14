@@ -193,50 +193,6 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     return plan
 
 
-def _recovery_verdict(item: Mapping[str, Any], done: set[Any], heads: Mapping[str, Any],
-                      verified: frozenset[tuple[Any, ...]]) -> tuple[str, Optional[str]]:
-    """``(start | retry | gone | stale | verified, note)`` for one outstanding planned start."""
-    card, planned = item.get("card_id"), _head(item.get("head_sha"))
-    if card not in done:
-        return "gone", f"Build {card} is no longer done; its Verification was not started."
-    live = _head(heads.get(str(card)))
-    if planned is not None and live is None:
-        return "retry", f"The branch head of build {card} cannot be resolved now; run resume again to retry."
-    if planned is None or live != planned:
-        return "stale", (f"Build {card} no longer has head {item.get('head_sha')}; no Verification ran for that "
-                         "stale commit.")
-    return ("verified", None) if verification_key(item, planned) in verified else ("start", None)
-
-
-def recovery_starts(items: Sequence[Mapping[str, Any]], facts: Mapping[str, Any]
-                    ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[str]]:
-    """Which planned Verification starts (``items``: a resume row's ``to_start``) still run, revalidated against live
-    ``facts``: ``still_resumed`` (that resume row is still the newest), ``attempted`` (Build Card ids whose start
-    this resume already settled), ``done_builds`` (Build Card ids still done), ``live_heads`` (``card_id`` ->
-    current branch head) and ``verified``. ``(start, settled, notes)``: ``settled`` (``card_id``, ``outcome``
-    ``gone`` / ``stale`` / ``verified``) never runs again; an item whose head cannot be resolved stays outstanding
-    (neither started nor settled); one already settled is skipped silently."""
-    if facts.get("still_resumed") is not True:
-        return [], [], ["The workstream was paused again; its earlier resume starts nothing."] if items else []
-    verified, done = _verified_keys(facts.get("verified")), set(facts.get("done_builds") or ())
-    attempted = set(facts.get("attempted") or ())
-    heads: Mapping[str, Any] = facts.get("live_heads") or {}
-    start: list[dict[str, Any]] = []
-    settled: list[dict[str, str]] = []
-    notes: list[str] = []
-    for item in items:
-        if item.get("card_id") in attempted:
-            continue
-        verdict, note = _recovery_verdict(item, done, heads, verified)
-        if note:
-            notes.append(note)
-        if verdict == "start":
-            start.append(dict(item))
-        elif verdict != "retry":
-            settled.append({"card_id": str(item.get("card_id")), "outcome": verdict})
-    return start, settled, notes
-
-
 def start_outcome(result: Mapping[str, Any]) -> str:
     """``started`` | ``refused`` | ``retry`` for one `spawn_verification_pair` result: only created Cards count as
     started; a failed Mechanical Verification at that head is final (never bypassed, never retried); any other
@@ -266,6 +222,6 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
 __all__ = [
     "FORGE_DECISIONS", "HEAD_BOUND_PHASES", "INVALIDATED_REASON", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
     "RESUME_INCOMPLETE", "RESUME_WORKSTREAM_DECISION", "TERMINAL_STATUSES", "forge_operations", "gate_refusal",
-    "pause_refusal", "pause_state", "pause_status", "recovery_starts", "resume_plan", "round_card_ids",
+    "pause_refusal", "pause_state", "pause_status", "resume_plan", "round_card_ids",
     "start_outcome", "verification_key",
 ]

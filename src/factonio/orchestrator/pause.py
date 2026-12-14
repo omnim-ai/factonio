@@ -5,7 +5,8 @@ One unassigned, ``blocked`` hold Card per pause (``[pause] <workstream>``) paren
 of the Workstream, so Hermes's own dependency gate keeps them unstarted. Only the owner's resume completes it, last; a
 hold still open under a resume marks that resume incomplete (`Resume incomplete`), and the Workstream stays held.
 Reconciliation (`orchestrator.pause_reconcile`) links late Cards on every dispatch tick and Card completion, and the
-``kanban_task_claimed`` hook parks a claim that slipped through; neither ever finishes a resume. The board is written
+``kanban_task_claimed`` hook parks a claim that slipped through; both decide from the pause / resume row read under
+`board_lock`, and neither ever finishes a resume. The board is written
 only through public `hermes_cli.kanban_db` functions; every decision is the pure core's. The owner actions
 (`pause_workstream`, `resume_workstream`) live in `orchestrator.pause_actions`.
 """
@@ -65,10 +66,6 @@ def holdable(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
 
 def _open_holds(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
     return [str(t["id"]) for t in tasks if _is_hold(t) and t["status"] not in TERMINAL_STATUSES]
-
-
-def hold_ids(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
-    return [str(t["id"]) for t in tasks if _is_hold(t)]
 
 
 def open_hold_ids(conn: sqlite3.Connection, workstream: str) -> list[str]:
@@ -219,22 +216,21 @@ def card_workstream(conn: sqlite3.Connection, task_id: Any) -> str:
 
 def park_claim(task_id: str, run_id: Any, *, board: Optional[str] = None) -> bool:
     """Return a just-claimed Card of a paused (or resume-incomplete) Workstream to ``todo`` under its hold Card before
-    it does any work (its run ends ``blocked`` without counting as a failure). ``True`` when parked."""
+    it does any work (its run ends ``blocked`` without counting as a failure). ``True`` when parked. Decides from the
+    pause / resume row read under the board lock, so a resume that finished meanwhile parks nothing."""
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect_closing
 
     if not all_latest_pause_rows():
-        return False  # never paused: never touch the board
-    with connect_closing(board=board) as conn:
+        return False  # hint only (never paused: never touch the board); the decision is re-read under the lock
+    with board_lock(board), connect_closing(board=board) as conn:
         workstream = card_workstream(conn, task_id)
         if not workstream:
             return False
-        row = latest_pause_rows([workstream]).get(workstream)
-        with board_lock(board):
-            decision_id = holding_decision(conn, workstream, row)
-            if decision_id is None:
-                return False
-            hold_id = _ensure_hold(conn, workstream, decision_id)
+        decision_id = holding_decision(conn, workstream, latest_pause_rows([workstream]).get(workstream))
+        if decision_id is None:
+            return False
+        hold_id = _ensure_hold(conn, workstream, decision_id)
         kanban_db.link_tasks(conn, hold_id, task_id, expected_child_run_id=int(run_id))
         return bool(kanban_db.block_task(conn, task_id, kind="dependency", expected_run_id=int(run_id),
                                          reason=f"held by the pause of workstream {workstream} ({decision_id})"))
