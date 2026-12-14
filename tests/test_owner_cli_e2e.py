@@ -227,8 +227,10 @@ class TestWorkerContextRefusal(unittest.TestCase):
             before = (_tree(h.data), _tree(h.repo))
             writes = (("specialists", "set", h.slug, "sdk", "--name", "SDK", "--role", "required", "--brief", "B",
                        "--confirm"), ("specialists", "remove", h.slug, "sdk", "--confirm"))
-            for name, run in (("env marker", lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe")),
-                              ("ancestor marker", h.via_worker_ancestor)):
+            runners: list[tuple[str, Any]] = [("env marker", lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe"))]
+            if os.path.isdir("/proc"):  # without /proc there is no ancestry to probe (see the skips above)
+                runners.append(("ancestor marker", h.via_worker_ancestor))
+            for name, run in runners:
                 for argv in writes:
                     code, res = run(*argv)
                     self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))

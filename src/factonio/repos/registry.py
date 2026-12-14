@@ -753,8 +753,12 @@ def _save_recorded(repos: dict[str, Any], slug: str, entry: dict[str, Any], acto
         _restore(repos)
         raise SpecialistPolicyUnavailableError(
             "trail.db is unwritable: the specialist policy change was not recorded and was rolled back") from exc
-    except Exception:
-        _restore(repos)
+    except BaseException as exc:  # an interrupt rolls back too, and still propagates when the rollback fails
+        try:
+            _restore(repos)
+        except SpecialistPolicyUnavailableError:
+            if isinstance(exc, Exception):
+                raise
         raise
 
 

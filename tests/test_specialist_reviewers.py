@@ -688,6 +688,21 @@ class TestSpecialistPolicyWrites(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
             self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
 
+    def test_an_interrupt_before_the_trail_row_rolls_back_and_still_propagates(self):
+        from factonio.repos import SpecialistPolicyUnavailableError, registry, write_specialist_policy
+
+        with isolated_hermes_home() as home:
+            before = self._store(home, [reviewer()])
+            with unittest.mock.patch.object(registry, "_record_policy_write", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    write_specialist_policy("acme/svc", lambda cur: [], actor="cli")
+                self.assertEqual((home / "plugin-data" / "factonio" / "repos.json").read_bytes(), before)
+                with unittest.mock.patch.object(registry, "_restore",
+                                                side_effect=SpecialistPolicyUnavailableError("x")) as restore:
+                    with self.assertRaises(KeyboardInterrupt):
+                        write_specialist_policy("acme/svc", lambda cur: [], actor="cli")
+                restore.assert_called_once()
+
     @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs POSIX permissions enforced for a non-root user")
     def test_inaccessible_or_unwritable_registry_storage_is_unavailable(self):
         """Lock acquisition and the first save fail closed as `SpecialistPolicyUnavailableError` (HTTP 503)."""

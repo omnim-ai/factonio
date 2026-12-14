@@ -908,7 +908,15 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
                         res = patch("/repos/acme-sample", json=body)
                         self.assertEqual(res.status_code, 403, res.text)
                         self.assertIn("owner-only", res.json()["detail"])
+                with mock.patch("factonio.config.config._ancestor_environs",
+                                return_value=[{"HERMES_KANBAN_TASK": "t_parent"}]):
+                    res = patch("/repos/acme-sample", json={"specialist_reviewers": []})
+                    self.assertEqual((res.status_code, "owner-only" in res.json()["detail"]), (403, True), res.text)
                 read.assert_not_called()
+            res = patch("/repos/acme-sample", json={**good, "\x1b[31mholdout/x": 1})
+            self.assertEqual(res.status_code, 422, res.text)
+            self.assertNotIn("\x1b", res.json()["detail"])
+            self.assertNotIn("holdout", res.json()["detail"])
             bad_policy = [reviewer("maint", "optional")]
             for bad in ({**good, "confirmed": "true"}, {k: v for k, v in good.items() if k != "confirmed"},
                         {k: v for k, v in good.items() if k != "expected_specialist_policy_digest"},

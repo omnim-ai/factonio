@@ -177,9 +177,10 @@ _SPECIALIST_DIGEST = "expected_specialist_policy_digest"
 
 def _patch_specialist_policy(slug: str, body: dict[str, Any]) -> Any:
     """The owner's full ``specialist_reviewers`` list, saved on its own against the digest the editor read."""
-    others = sorted(str(k) for k in body if k not in ("confirmed", _SPECIALIST_POLICY, _SPECIALIST_DIGEST))
-    if others:
-        raise validation.unprocessable(f"{_SPECIALIST_POLICY} is saved on its own; remove: {', '.join(others)}")
+    if any(k not in ("confirmed", _SPECIALIST_POLICY, _SPECIALIST_DIGEST) for k in body):
+        # Request keys are untrusted and never echoed back.
+        raise validation.unprocessable(
+            f"{_SPECIALIST_POLICY} is saved on its own: send only confirmed, {_SPECIALIST_POLICY} and {_SPECIALIST_DIGEST}.")
     if _SPECIALIST_POLICY not in body or _SPECIALIST_DIGEST not in body:
         raise validation.unprocessable(f"{_SPECIALIST_POLICY} and {_SPECIALIST_DIGEST} are sent together.")
     validation.require_confirmed(body)
@@ -207,7 +208,7 @@ def _patch_specialist_policy(slug: str, body: dict[str, Any]) -> Any:
 
 def patch_repo(slug: str, payload: Any) -> Any:
     if isinstance(payload, dict) and (_SPECIALIST_POLICY in payload or _SPECIALIST_DIGEST in payload):
-        if _config.is_worker_profile():
+        if _config.in_worker_context():
             raise validation.forbidden(_repos.SPECIALIST_POLICY_OWNER_ONLY_ERROR)
         return _patch_specialist_policy(slug, payload)
     body = validation.require_json_object(payload)
