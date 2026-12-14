@@ -936,15 +936,16 @@ class TestPriorDecisionPages(unittest.TestCase):
         self.assertEqual(([d["id"] for d in block1["decisions"]], block1["decisions_total"],
                           block1["decisions_next"]), (["d_90"], 1, None))
 
-    def test_new_inserts_and_ties_at_the_cursor_neither_repeat_nor_skip_older_rows(self):
+    def test_tied_rows_page_by_id_and_a_newer_or_tied_row_strands_the_cursor(self):
         rows = [_pivot(n, 210_000) for n in range(25)]  # every row ties on the timestamp
         cursor = _page(rows)["prior"][0]["decisions_next"]
         seen = [d["id"] for d in _page(rows)["prior"][0]["decisions"]]
-        grown = [*rows, _pivot(99, 290_000), _pivot(98, 210_000)]  # a newer row and a tie sorting above the cursor
-        rest = _page(grown, cursor)["prior"][0]
+        rest = _page(rows, cursor)["prior"][0]
         self.assertEqual([d["id"] for d in rest["decisions"]], ["d_04", "d_03", "d_02", "d_01", "d_00"])
-        self.assertEqual(sorted(seen + [d["id"] for d in rest["decisions"]]), sorted(r["id"] for r in rows))
-        self.assertEqual((rest["decisions_total"], rest["decisions_next"]), (27, None))
+        self.assertEqual(seen + [d["id"] for d in rest["decisions"]], [f"d_{n:02d}" for n in range(24, -1, -1)])
+        for newer in (_pivot(99, 290_000), _pivot(98, 210_000)):  # a newer row; a tie sorting above the cursor
+            with self.subTest(newer=newer["id"]), self.assertRaises(iv.CursorError):
+                _page([*rows, newer], cursor)
 
     def test_page_boundaries(self):
         for size, page, more in ((0, 0, False), (1, 1, False), (20, 20, False), (21, 20, True), (40, 20, True),
@@ -1023,20 +1024,17 @@ class TestPriorBlockPages(unittest.TestCase):
                 self.assertEqual([b["message"] for p in pages for b in p["prior"]],
                                  [f"ask {k}" for k in range(earlier - 1, -1, -1)])
 
-    def test_tied_times_order_by_block_id_and_a_new_block_neither_repeats_nor_skips_one(self):
+    def test_tied_times_order_by_block_id_and_a_new_block_strands_the_cursor(self):
         facts = _history(45, tie=True)  # every block asked in one second
         first = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts)
-        seen = [b["message"] for b in first["prior"]]
-        self.assertEqual(seen, [f"ask {k}" for k in range(44, 24, -1)])
+        self.assertEqual([b["message"] for b in first["prior"]], [f"ask {k}" for k in range(44, 24, -1)])
+        self.assertEqual([b["message"] for p in _prior_pages(facts) for b in p["prior"]],
+                         [f"ask {k}" for k in range(44, -1, -1)])
         grown = _history(47, tie=True)  # two more blocks since: the old current one is now earlier
-        rest = []
-        after = first["prior_next"]
-        while after is not None:
-            page = iv.detail({"kind": "reply_blocked", "intervention": {}}, grown, prior_before=after)
-            rest += [b["message"] for b in page["prior"]]
-            after = page["prior_next"]
-            self.assertEqual(page["prior_total"], 47)
-        self.assertEqual(seen + rest, [f"ask {k}" for k in range(44, -1, -1)])
+        with self.assertRaises(iv.CursorError):
+            iv.detail({"kind": "reply_blocked", "intervention": {}}, grown, prior_before=first["prior_next"])
+        self.assertEqual([b["message"] for p in _prior_pages(grown) for b in p["prior"]],
+                         [f"ask {k}" for k in range(46, -1, -1)])  # the restart from page one
 
     def test_an_older_page_pages_its_own_blocks_decisions(self):
         facts = _history(25)
@@ -1064,11 +1062,9 @@ class TestPriorBlockPages(unittest.TestCase):
 
 
 class TestCursorsTheItemNeverServed(unittest.TestCase):
-    """A cursor is valid only at a position this item's current history could end a page at: a decision cursor names
-    an existing decision, at its (ts_ms, id), of a served earlier block, with an older one after it; a prior cursor
-    names an existing earlier block with an older one. Stale semantics: a cursor stays valid while the position it
-    names still exists (later blocks and decisions only sort above it, keyset paging); once that position is gone or
-    is no longer followed by anything older, it is 422 like a forged one."""
+    """Page-boundary rule: a cursor is valid only if its anchor is the 20th, 40th, ... entry, newest first, of the
+    current history (earlier blocks of this item; decisions of one served earlier block) with older entries remaining.
+    Anything else, forged, never served, cross-item, cross-block or stranded by a newer entry, is 422."""
 
     def test_forged_and_other_block_decision_cursors_are_rejected(self):
         rows = [_pivot(n, 201_000 + n) for n in range(21)] + [_pivot(90, 105_000)]
@@ -1097,20 +1093,75 @@ class TestCursorsTheItemNeverServed(unittest.TestCase):
             with self.subTest(block=block), self.assertRaises(iv.CursorError):
                 iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, prior_before=iv.encode_prior_cursor(block))
 
-    def test_a_stale_cursor_is_valid_while_its_position_exists(self):
+    def test_a_boundary_cursor_stranded_by_one_newer_entry_is_rejected(self):
         rows = [_pivot(n, 201_000 + n) for n in range(25)]
         cursor = _page(rows)["prior"][0]["decisions_next"]
-        self.assertEqual(len(_page([*rows, _pivot(99, 290_000)], cursor)["prior"][0]["decisions"]), 5)
-        for gone in ([r for r in rows if r["id"] != "d_05"], rows[5:]):  # its decision, or everything older, removed
-            with self.subTest(left=len(gone)), self.assertRaises(iv.CursorError):
-                _page(gone, cursor)
+        self.assertEqual(len(_page(rows, cursor)["prior"][0]["decisions"]), 5)
+        for changed in ([*rows, _pivot(99, 290_000)], [r for r in rows if r["id"] != "d_05"], rows[5:]):
+            with self.subTest(left=len(changed)), self.assertRaises(iv.CursorError):  # newer; its own; older gone
+                _page(changed, cursor)
         facts = _history(25)
         prior_next = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts)["prior_next"]
-        self.assertEqual(len(iv.detail({"kind": "reply_blocked", "intervention": {}}, _history(27),
+        self.assertEqual(len(iv.detail({"kind": "reply_blocked", "intervention": {}}, facts,
                                        prior_before=prior_next)["prior"]), 5)
+        with self.assertRaises(iv.CursorError):  # one newer block shifts the boundary
+            iv.detail({"kind": "reply_blocked", "intervention": {}}, _history(26), prior_before=prior_next)
         facts["events"] = [e for e in facts["events"] if e["id"] != 60]  # the named block is gone from the history
         with self.assertRaises(iv.CursorError):
             iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, prior_before=prior_next)
+
+    def test_a_non_boundary_anchor_in_a_45_entry_history_is_rejected(self):
+        facts = _history(45)  # block k is event 10k + 10; newest first, block 44 is entry 1 and block 5 entry 40
+        item = {"kind": "reply_blocked", "intervention": {}}
+        for k, ok in ((25, True), (5, True), (24, False), (26, False), (6, False), (44, False), (0, False)):
+            with self.subTest(block=k):
+                cursor = iv.encode_prior_cursor(10 * k + 10)
+                if ok:
+                    self.assertEqual(iv.detail(item, facts, prior_before=cursor)["prior"][0]["message"], f"ask {k - 1}")
+                else:
+                    with self.assertRaises(iv.CursorError):
+                        iv.detail(item, facts, prior_before=cursor)
+        rows = [_pivot(n, 201_000 + n) for n in range(45)]  # d_44 is entry 1, d_25 entry 20, d_05 entry 40
+        for n, ok in ((25, True), (5, True), (24, False), (26, False), (6, False), (44, False), (0, False)):
+            with self.subTest(decision=n):
+                cursor = iv.encode_decisions_cursor(7, 201_000 + n, f"d_{n:02d}")
+                if ok:
+                    self.assertEqual(_page(rows, cursor)["prior"][0]["decisions"][0]["id"], f"d_{n - 1:02d}")
+                else:
+                    with self.assertRaises(iv.CursorError):
+                        _page(rows, cursor)
+
+    def test_two_earlier_blocks_and_two_decisions_serve_no_cursor_and_accept_none(self):
+        from factonio import trail
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_two")
+            conn.executemany("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+                             [("t_two", "blocked", json.dumps({"reason": "First?"}), 1_700_000_000),
+                              ("t_two", "unblocked", None, 1_700_000_010)])  # the older earlier block
+            conn.commit()
+            self.assertTrue(kanban_db.block_task(conn, "t_two", reason="Second?", kind="needs_input"))
+            for n in range(2):
+                trail.log_decision("pivot", card_id="t_two", workstream="ws-iv", actor="orchestrator",
+                                   why=f"owner instruction {n}", result="recorded")
+            self.assertTrue(kanban_db.unblock_task(conn, "t_two"))
+            kanban_db.claim_task(conn, "t_two")
+            self.assertTrue(kanban_db.block_task(conn, "t_two", reason="Third?", kind="needs_input"))
+            item_id = _items()["t_two"]["id"]
+            status, body = _detail(item_id=item_id)
+            self.assertEqual(status, 200, body)
+            newer = body["prior"][0]
+            self.assertEqual((body["prior_total"], body["prior_next"], newer["decisions_total"],
+                              newer["decisions_next"]), (2, None, 2, None))
+            newest = newer["decisions"][0]
+            newer_block = [e.id for e in kanban_db.list_events(conn, "t_two") if e.kind == "blocked"][1]
+            for params in ({"prior_before": iv.encode_prior_cursor(newer_block)},
+                           {"decisions_before": iv.encode_decisions_cursor(newer_block, newest["ts_ms"],
+                                                                           newest["id"])}):
+                with self.subTest(params=params):
+                    status, err = _detail(item_id=item_id, **params)
+                    self.assertEqual((status, err["detail"]["code"]), (422, "invalid_request"))
 
     def test_valid_traversal_reaches_every_block_and_decision(self):
         facts = _history(45)

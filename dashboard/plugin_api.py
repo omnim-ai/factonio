@@ -836,7 +836,7 @@ def v2_inbox_item(item_id: str, request: Request):
     ``prior_total`` and ``prior_next``; ``?prior_before=<prior_next>`` serves the next older page. Each served block has
     its newest 20 decisions, ``decisions_total`` and ``decisions_next``; ``?decisions_before=<decisions_next>`` (with
     the same ``prior_before``) pages that block to older ones. ``404`` for an unknown or closed item, ``422`` for a
-    malformed id, an unknown query parameter or a cursor this item did not serve, ``503`` when a store is
+    malformed id, an unknown query parameter or a cursor off a current page boundary, ``503`` when a store is
     unreadable."""
     query = _v2_query(request, ("decisions_before", "prior_before"))
     before, after = query.get("decisions_before"), query.get("prior_before")

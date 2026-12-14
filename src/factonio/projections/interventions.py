@@ -553,18 +553,25 @@ def decode_prior_cursor(text: Any) -> int:
     return body["p"]
 
 
+def _on_boundary(newest_first: Sequence[Any], anchor: Any, size: int) -> bool:
+    """Whether ``anchor`` is the last entry of a full page of ``newest_first`` (its ``size``-th, ``2 * size``-th, ...
+    entry) with older entries remaining: the only positions a served ``*_next`` cursor names while the history is
+    unchanged. A newer entry shifts every boundary, so a stranded cursor fails and the client restarts."""
+    at = [n for n, key in enumerate(newest_first, 1) if key == anchor]
+    return len(at) == 1 and at[0] % size == 0 and at[0] < len(newest_first)
+
+
 def _decisions(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optional[int], block_id: Any,
                before: Optional[DecisionsCursor], markers: Sequence[str]) -> dict[str, Any]:
     """One page of the block's decisions in ``[lo, hi)``, newest first by ``(ts_ms, id)`` (the id breaks ties), at
     most `DECISIONS_MAX` strictly older than ``before`` (when it names this block), with ``decisions_total`` and the
-    ``decisions_next`` cursor of the next older page (``None`` on the last page). Keyset paging: a decision added
-    later sorts above any cursor already served, so following ``decisions_next`` never repeats or skips one. A
-    ``before`` naming this block must name one of its decisions that has an older one (a position a page could end
-    at), else `CursorError`."""
+    ``decisions_next`` cursor of the next older page (``None`` on the last page). A ``before`` naming this block
+    must sit on a page boundary of its current history (`_on_boundary`), else `CursorError`: following
+    ``decisions_next`` then never repeats or skips one."""
     later = sorted((r for r in _between(rows, "ts_ms", lo, hi) if r.get("decision") not in _DETAIL_SKIP),
                    key=lambda r: (r["ts_ms"], str(r["id"])), reverse=True)
     at = before[1:] if before is not None and before[0] == block_id else None
-    if at is not None and at not in [(r["ts_ms"], str(r["id"])) for r in later[:-1]]:
+    if at is not None and not _on_boundary([(r["ts_ms"], str(r["id"])) for r in later], at, DECISIONS_MAX):
         raise CursorError("decisions_before names no decision this block served")
     older = [r for r in later if at is None or (r["ts_ms"], str(r["id"])) < at]
     page = older[:DECISIONS_MAX]
@@ -634,11 +641,11 @@ def _runs(runs: Sequence[Mapping[str, Any]], markers: Sequence[str]) -> list[dic
 def _prior_page(earlier: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]], after: Optional[int]
                 ) -> tuple[list[int], Optional[str]]:
     """``(the block event ids of one served prior page, prior_next)``: at most `PRIOR_MAX` ``earlier`` blocks newest
-    first by event id, strictly older than the ``after`` block (a `decode_prior_cursor` id naming one of them that has
-    an older one, else `CursorError`). Keyset paging on the unique, increasing event id: a later block sorts above any
-    served cursor, so following ``prior_next`` reaches every earlier block once."""
+    first by event id, strictly older than the ``after`` block (a `decode_prior_cursor` id on a page boundary of the
+    current history, `_on_boundary`, else `CursorError`), so following ``prior_next`` reaches every earlier block
+    once."""
     ids = sorted((e["id"] for e, _ in earlier if _int(e.get("id"))), reverse=True)
-    if after is not None and after not in ids[:-1]:
+    if after is not None and not _on_boundary(ids, after, PRIOR_MAX):
         raise CursorError("prior_before names no earlier block this item served")
     older = [i for i in ids if after is None or i < after]
     return older[:PRIOR_MAX], encode_prior_cursor(older[PRIOR_MAX - 1]) if len(older) > PRIOR_MAX else None
