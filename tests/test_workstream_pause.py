@@ -784,6 +784,34 @@ class TestResumeRecoversExactlyOnce(unittest.TestCase):
             self._ticks()
             self.assertEqual(ctx["calls"], [])
 
+    def test_a_raised_start_is_retried_and_a_validation_refusal_is_final(self):
+        from factonio.orchestrator import pause_actions as A
+
+        with self._paused_with_finished_build() as ctx:
+            with mock.patch("factonio.orchestrator.spawn_verification_pair", side_effect=OSError("forge down")):
+                A.resume_workstream(WS)
+            self._ticks()
+            self.assertEqual([c["head_sha"] for c in ctx["calls"]], [ctx["head"]])
+        with self._paused_with_finished_build() as ctx:
+            with mock.patch("factonio.orchestrator.spawn_verification_pair",
+                            side_effect=ValueError("not registered")) as refused:
+                res = A.resume_workstream(WS)
+                self._ticks()
+            self.assertEqual((refused.call_count, ctx["calls"]), (1, []))
+            self.assertTrue(any("refused: not registered" in n for n in res["next_steps"]), res["next_steps"])
+
+    def test_a_stale_resume_finish_keeps_a_newer_pauses_hold(self):
+        from factonio.orchestrator import pause as P, pause_actions as A, pause_reconcile as R
+
+        with self._paused_with_finished_build() as ctx:
+            first = A.resume_workstream(WS)
+            old = _rows("resume_workstream")[0]
+            self.assertTrue(A.pause_workstream(WS)["ok"])
+            R.finish_resume(WS, old, None)  # a tick that read the resume row before this pause
+            with _board() as conn:
+                self.assertTrue(P.open_hold_ids(conn, WS))
+            self.assertEqual((_status(ctx["queued"]), len(first["started"]), len(ctx["calls"])), ("todo", 1, 1))
+
     def test_a_pending_start_survives_a_new_pause_and_starts_once_after_it(self):
         from factonio.orchestrator import pause_actions as A
 

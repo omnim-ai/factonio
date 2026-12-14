@@ -3,7 +3,8 @@
 A resume (`orchestrator.pause_actions`) writes its Trail row while its hold Card is still open, then finishes: it
 starts the planned missing Verification, unblocks pause-owned blocks and only then completes the hold. An open hold,
 a remaining pause block or an unsettled planned start under a resumed Workstream marks a finish still due
-(`resume_due`), and the dispatch tick, a Card completion or a repeated resume repeats it. Every start is revalidated
+(`resume_due`), and the dispatch tick or a repeated resume repeats it (a Card completion only re-holds paused
+Workstreams). Every start is revalidated
 (still resumed, Build still done, head unchanged, not yet settled or verified) by the pure core
 (`verification.pause.recovery_starts`) under the Workstream's resume lock; only a created Card or a final refusal is
 recorded on the hold Card, so it runs at most once, never for a stale head, and a pending gate is retried. The board
