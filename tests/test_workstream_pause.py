@@ -498,6 +498,48 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
             self.assertEqual(st["pause"]["review_href"], f"/v2/workstreams/{WS}")
             self.assertEqual(len(_rows("pause_workstream")), 1)
 
+    def test_status_text_ordinary_then_paused(self):
+        from factonio.entrypoints.commands_workstreams import handle_status
+        from factonio.orchestrator import pause_actions as A
+
+        def text() -> list[str]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                handle_status(argparse.Namespace(workstream=WS), False, PLUGIN_ROOT)
+            return out.getvalue().splitlines()
+
+        with isolated_hermes_home():
+            with _board() as conn:
+                queued = _create(conn, "[build] queued")
+            ordinary = text()
+            decision = A.pause_workstream(WS)["decision_id"]
+            paused = text()
+        self.assertTrue(ordinary[0].startswith("Factonio Cards: running=0 ready=1 "), ordinary)
+        self.assertTrue(any(ln.startswith("CI pre-gate (default_gate_verify_on_ci): ") for ln in ordinary), ordinary)
+        self.assertTrue(any(ln.startswith("Merge method (default_merge_method): ") for ln in ordinary), ordinary)
+        self.assertFalse([ln for ln in ordinary if ln.startswith(("Paused", "Warning"))], ordinary)
+        self.assertRegex(next(ln for ln in ordinary if queued in ln), rf"^  {queued} \| ready +\| .+ \| \[build\] queued")
+        self.assertIn(f"Paused (decision {decision}): 0 running, 1 held, 0 waiting for your decision. "
+                      f"Resume: hermes factonio resume {WS}", paused)
+        self.assertLess(paused.index(next(ln for ln in paused if ln.startswith("Paused"))),
+                        paused.index(next(ln for ln in paused if queued in ln)), "the pause line precedes the Cards")
+
+    def test_status_text_warnings_and_panels(self):
+        from factonio.entrypoints.commands_workstreams import _print_status
+
+        res: dict[str, Any] = {
+            "counts": dict.fromkeys(("running", "ready", "blocked", "triage", "done"), 0), "workstream": WS,
+            "settings_publish_policy_error": "bad policy", "settings_gate_verify_on_ci_error": "bad ci",
+            "settings_merge_method_error": "bad merge", "pause_error": "trail unreadable", "cards": [],
+            "panels": [{"panel_id": "p1", "consensus": "pending", "completed_count": 1, "lane_count": 3}],
+        }
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _print_status(res)
+        self.assertEqual(out.getvalue().splitlines()[1:], [
+            "Warning: bad policy", "Warning: bad ci", "Warning: bad merge", "Warning: trail unreadable",
+            "  Panel p1: pending (1/3 lanes done)"])
+
 
 class TestPluginHooks(unittest.TestCase):
     def test_hooks_are_registered_and_tolerate_failures(self):

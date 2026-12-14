@@ -194,43 +194,54 @@ def build_status_parser(p: Any) -> Any:
     return p
 
 
+def _settings_lines(res: dict[str, Any]) -> list[str]:
+    lines = [f"Warning: {res['settings_publish_policy_error']}"] if res.get("settings_publish_policy_error") else []
+    if res.get("settings_gate_verify_on_ci_error"):
+        lines.append(f"Warning: {res['settings_gate_verify_on_ci_error']}")
+    else:
+        lines.append(f"CI pre-gate (default_gate_verify_on_ci): {res.get('settings_gate_verify_on_ci')}")
+    if res.get("settings_merge_method_error"):
+        lines.append(f"Warning: {res['settings_merge_method_error']}")
+    else:
+        lines.append(f"Merge method (default_merge_method): {res.get('settings_merge_method')}")
+    return lines
+
+
+def _pause_lines(res: dict[str, Any]) -> list[str]:
+    pause = res.get("pause")
+    if pause:
+        return [f"Paused (decision {pause['decision_id']}): {len(pause['running'])} running, {len(pause['held'])} held, "
+                f"{pause['pending_decisions']} waiting for your decision. Resume: hermes factonio resume "
+                f"{res['workstream']}"]
+    return [f"Warning: {res['pause_error']}"] if res.get("pause_error") else []
+
+
+def _card_line(card: dict[str, Any]) -> str:
+    badge = target_badge(card)
+    target = f" [{badge}]" if badge else ""
+    if card.get("build_progress"):
+        target += f" [{card['build_progress']['label']}]"
+    finding = card.get("watchdog_finding")
+    if finding:
+        target += f" [watchdog: {finding['kind']}]"
+    return (f"  {card['id']} | {card['status']:<7} | {canonical_glossary_phase(str(card['phase'])):<15} | "
+            f"{card['title']}{target}")
+
+
+def _panel_line(panel_summary: dict[str, Any]) -> str:
+    badge = target_badge(panel_summary)
+    return (f"  Panel {panel_summary['panel_id']}: {panel_summary['consensus']}"
+            f" ({panel_summary['completed_count']}/{panel_summary['lane_count']} lanes done)"
+            + (f" [{badge}]" if badge else ""))
+
+
 def _print_status(res: dict[str, Any]) -> None:
     c = res["counts"]
     print(f"Factonio Cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
-    if res.get("settings_publish_policy_error"):
-        print(f"Warning: {res['settings_publish_policy_error']}")
-    if res.get("settings_gate_verify_on_ci_error"):
-        print(f"Warning: {res['settings_gate_verify_on_ci_error']}")
-    else:
-        print(f"CI pre-gate (default_gate_verify_on_ci): {res.get('settings_gate_verify_on_ci')}")
-    if res.get("settings_merge_method_error"):
-        print(f"Warning: {res['settings_merge_method_error']}")
-    else:
-        print(f"Merge method (default_merge_method): {res.get('settings_merge_method')}")
-    if res.get("pause"):
-        pause = res["pause"]
-        print(f"Paused (decision {pause['decision_id']}): {len(pause['running'])} running, {len(pause['held'])} held, "
-              f"{pause['pending_decisions']} waiting for your decision. Resume: hermes factonio resume "
-              f"{res['workstream']}")
-    elif res.get("pause_error"):
-        print(f"Warning: {res['pause_error']}")
-    for card in res["cards"][:20]:
-        badge = target_badge(card)
-        target = f" [{badge}]" if badge else ""
-        if card.get("build_progress"):
-            target += f" [{card['build_progress']['label']}]"
-        finding = card.get("watchdog_finding")
-        if finding:
-            target += f" [watchdog: {finding['kind']}]"
-        print(f"  {card['id']} | {card['status']:<7} | {canonical_glossary_phase(str(card['phase'])):<15} | "
-              f"{card['title']}{target}")
-    for panel_summary in res.get("panels") or []:
-        badge = target_badge(panel_summary)
-        print(
-            f"  Panel {panel_summary['panel_id']}: {panel_summary['consensus']}"
-            f" ({panel_summary['completed_count']}/{panel_summary['lane_count']} lanes done)"
-            + (f" [{badge}]" if badge else "")
-        )
+    lines = [*_settings_lines(res), *_pause_lines(res), *(_card_line(card) for card in res["cards"][:20]),
+             *(_panel_line(panel) for panel in res.get("panels") or [])]
+    for line in lines:
+        print(line)
 
 
 def handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
