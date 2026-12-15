@@ -391,6 +391,14 @@ class TestSingleSources(unittest.TestCase):
             self.assertTrue(mutators.search(text), text)
         self.assertFalse(mutators.search("gc.isenabled() or gc.collect()"))
 
+    def test_no_production_module_imports_an_unsafe_deserializer(self):
+        # Persisted projections are strict JSON: nothing that can construct arbitrary objects is ever imported.
+        self.assertEqual(sorted(m for m in MODULES if _all_imports(_source(m)) & UNSAFE_DESERIALIZERS), [])
+        for text in ("import pickle", "from marshal import loads", "import shelve as s", "def f():\n    import dill",
+                     "import cloudpickle", "from jsonpickle import decode"):
+            self.assertTrue(_all_imports(text) & UNSAFE_DESERIALIZERS, text)
+        self.assertFalse(_all_imports("import json\nimport pickletools_like") & UNSAFE_DESERIALIZERS)
+
     def test_schema_version_is_never_compared_to_an_integer_literal(self):
         # A hard-coded `schema_version == 3` silently drops every v3 gate for v4: "has v3 features" decisions go
         # through `vocabulary.is_v3_plus_manifest`, the single source of `V3_PLUS_SCHEMA_VERSIONS`.
@@ -782,7 +790,11 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "metrics.otlp": frozenset(),
     "metrics.build_progress": frozenset(),
     "verification.land_gate": frozenset(),
+    "verification.deferred_criteria": frozenset(),
 }
+
+
+UNSAFE_DESERIALIZERS = frozenset({"pickle", "marshal", "shelve", "dill", "cloudpickle", "jsonpickle"})
 
 
 def _all_imports(source: str) -> set[str]:
@@ -1241,7 +1253,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
               "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "v2_taxonomy",
               "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
-              "v2_unit_rail"),
+              "v2_unit_rail", "projection_store"),
     **_domain("desktop-ui", "desktop_plugin"),
     **_domain("eval", "eval_skills", "eval_portability"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
@@ -1269,7 +1281,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood"),
     **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
-              "land_gate_wiring", "local_landing_release", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
+              "land_gate_wiring", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "repos_facade", "stacked_prs", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc"),
     **_domain("setup", "profile_and_models", "specialist_reviewers"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code"),
