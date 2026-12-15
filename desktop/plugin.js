@@ -7548,7 +7548,8 @@ function DetailStatus({ detail, messageMissing }) {
 }
 
 // src/desktop/views/inbox/snapshot.ts
-var itemSig = (item) => JSON.stringify({ ...item, in_session: null });
+var placement = ({ needs_you, lane, lane_reason, in_session }) => ({ needs_you, lane, lane_reason, in_session });
+var itemSig = (item) => JSON.stringify({ ...item, needs_you: null, lane: null, lane_reason: null, in_session: null });
 var LOADING = { state: "loading" };
 function reconcile(item, listAt, detail) {
   if (detail.state !== "ready")
@@ -7558,7 +7559,7 @@ function reconcile(item, listAt, detail) {
   if (same && itemSig(served) === itemSig(item))
     return { item, detail, settled: true, refresh: null };
   if (same && detail.at >= listAt)
-    return { item: served, detail, settled: false, refresh: "list" };
+    return { item: { ...served, ...placement(item) }, detail, settled: false, refresh: "list" };
   return { item, detail: detail.error === null ? LOADING : { state: "error", ...detail.error }, settled: false, refresh: "detail" };
 }
 function useSnapshot(item, detail) {

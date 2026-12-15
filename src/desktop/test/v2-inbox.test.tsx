@@ -738,6 +738,21 @@ describe('Work tab: one coherent snapshot per opened card', () => {
     expect([view(c).drafts, c.props['data-settled']]).toEqual([OPTIONS.map(o => o.id), 'true'])
   })
 
+  test('placement is the list\'s: a maintenance list item and a needs_you detail of the same run settle with drafts; another run does not', () => {
+    const QUIET = { needs_you: false, lane: 'maintenance', lane_reason: 'No workstream is waiting on this.' }
+    const placed = (c: HostNode) => [normText(get(c, hasCls('fc2-lane-reason'))), c.props['data-settled']]
+    cardEnv([{ ...DECISION, ...QUIET }], read(detailOf(DECISION), Date.now() + 60000))
+    const m = mountArea('page')
+    let c = card(at(m, hash))
+    expect([view(c).drafts, ...placed(c), m.client.invalidated]).toEqual([OPTIONS.map(o => o.id), 'No workstream is waiting on this.', 'true', []])
+    // A newer detail of another run (still read in its own scope) renders whole but placed as the list places it.
+    const NEWER = { ...DECISION, intervention: { ...(DECISION as Rec)['intervention'] as Rec, headline: 'Which warm cases must stay under 1 second?' } }
+    cardEnv([{ ...DECISION, ...QUIET }], read(detailOf(NEWER), Date.now() + 60000))
+    c = card(again(m))
+    expect([view(c).headline, view(c).drafts, ...placed(c), m.client.invalidated])
+      .toEqual(['Which warm cases must stay under 1 second?', [], 'No workstream is waiting on this.', 'false', ['factonio/v2/inbox']])
+  })
+
   test('a newer list item after an older cached detail discards the detail and reads it again', () => {
     cardEnv([DECISION], read(detailOf(DECISION), 1))
     const m = mountArea('page')
