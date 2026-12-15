@@ -97,8 +97,7 @@ class AttentionSummaryV2(_Wire):
 
 
 class StatusResponse(_Wire):
-    """`GET /status`: status pill summary plus the backend's API version and capability manifest; ``attention`` is
-    the `GET /v2/inbox?scope=global` summary (``null`` while a store it reads is unreadable)."""
+    """`GET /status`: status pill, API version, capabilities and the global inbox summary (null: store unreadable)."""
 
     ok: bool
     repos_count: int
@@ -372,8 +371,7 @@ class OtlpEndpointV2(_Wire):
 
 
 class TelemetryPolicyV2(_Wire):
-    """Trace export (OTLP), server-resolved and fail-closed: never a file path, an invalid endpoint or a header; only
-    the number of auth headers the env configures."""
+    """Trace export (OTLP), server-resolved, fail-closed: never a file path, bad endpoint or header (only a count)."""
 
     otlp_export: PolicyFieldV2
     otlp_endpoint: OtlpEndpointV2
@@ -664,8 +662,7 @@ class _UnitFieldsV2(_Wire):
 
 
 class UnitSummaryV2(_UnitFieldsV2):
-    """A unit row of a workstream summary: ``spine`` is its 4 stage statuses, Build .. Merge Gate; ``badge`` /
-    ``tone`` / ``change`` / ``featured_stage`` are the unit detail's own."""
+    """A workstream summary's unit row: ``spine`` = its 4 stage statuses (Build .. Merge Gate); the rest as detail."""
 
     status_line: str  # the served phase sentence (non-blank, <= 80 chars)
     active_seconds: Optional[int]  # the detail's timers: live = active_seconds + sum((now - a) / 1000); null: no clock
@@ -678,9 +675,11 @@ class UnitSummaryV2(_UnitFieldsV2):
         return self
 
 
-def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...]) -> None:
+def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...], reason: Optional[str]) -> None:
     if _STATUS_TONE[status] != tone:
         raise ValueError("tone must be the status tone")
+    if reason is not None and (status != "waiting" or not reason.strip() or any(ord(ch) < 32 for ch in reason)):
+        raise ValueError("status_reason must be one line of text, set only on a waiting workstream")
     for value in counts:
         _non_negative(value, "counts and timestamps")
 
@@ -694,6 +693,7 @@ class _WorkstreamFieldsV2(_Wire):
     mode: Optional[str]
     status: WorkstreamStatusV2
     status_label: str
+    status_reason: Optional[str] = Field(max_length=80)  # why a ``waiting`` workstream waits (``Between units``)
     tone: ToneV2
     framing: FramingV2
     planned_units: Optional[int]
@@ -711,7 +711,7 @@ class _WorkstreamFieldsV2(_Wire):
     @model_validator(mode="after")
     def _workstream_consistent(self) -> "_WorkstreamFieldsV2":
         _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
-                                                   self.needs_you_count, self.latest_activity_ms, self.created_ms))
+                          self.needs_you_count, self.latest_activity_ms, self.created_ms), self.status_reason)
         _non_blank(self.title, "title")
         if [s.phase for s in self.framing_steps] != ["define", "design"]:
             raise ValueError("framing_steps must be the define and design steps, in order")
@@ -878,13 +878,13 @@ class InterventionOptionV2(_Wire): id: str; label: str; consequence: str; recomm
 class InterventionRecommendationV2(_Wire): option_id: Optional[str]; why: str
 class InterventionConditionV2(_Wire): code: str; reported_ms: Optional[int]; check: str; checked_ms: Optional[int]; repo: Optional[str]; facts: list[str]; facts_withheld: int = Field(default=0, ge=0)
 class InterventionParkedV2(_Wire): code: str; recurrences: int = Field(ge=0); limit: Optional[int] = Field(ge=0)
-class InterventionResponseV2(_Wire): id: str; label: str; effect: str; draft: str = Field(min_length=1)  # never sent
+class InterventionResponseV2(_Wire): id: str; label: str; effect: str; draft: str = Field(min_length=1); generic: bool = False  # never sent; generic: the one card-naming draft
 
 class InterventionV2(_Wire):
     type: str; provenance: str; unavailable_reason: Optional[str]; headline: Optional[str]; why: Optional[str]
     who_can_act: str; options: list[InterventionOptionV2]; recommendation: Optional[InterventionRecommendationV2]
     condition: Optional[InterventionConditionV2]; parked: Optional[InterventionParkedV2]
-    replies_since: int = Field(ge=0); message_clipped: bool; responses: list[InterventionResponseV2]
+    replies_since: int = Field(ge=0); message_clipped: bool; responses: list[InterventionResponseV2]; request_key: Optional[str] = None  # opaque, one per request
 
     _text = field_validator("type", "provenance", "who_can_act")(staticmethod(_non_blank_text))
 
@@ -893,8 +893,8 @@ class InterventionV2(_Wire):
         ids, rec = [o.id for o in self.options], self.recommendation
         if (self.provenance == "unavailable") != (self.unavailable_reason is not None) or len(ids) != len(set(ids)) \
                 or sum(o.recommended for o in self.options) > 1 or len({r.id for r in self.responses}) != len(self.responses) \
-                or (rec is not None and rec.option_id is not None and rec.option_id not in ids):
-            raise ValueError("unavailable_reason iff unavailable; unique option and response ids; one recommended option")
+                or (rec is not None and rec.option_id is not None and rec.option_id not in ids) or sum(r.generic for r in self.responses) > 1:
+            raise ValueError("unavailable_reason iff unavailable; unique option and response ids; one recommended option; one generic response at most")
         return self
 
 # `GET /v2/inbox/{item_id}` detail parts and the `POST /v2/inbox/{item_id}/recheck` result.
@@ -987,7 +987,7 @@ class InterventionDetailResponse(_Wire):
     item: InboxItemV2; message: Optional[InterventionMessageV2]; attempts: list[InterventionAttemptV2]
     evidence: list[InterventionEvidenceV2]; runs: list[InterventionRunV2]; meta: InterventionMetaV2; version: str
     comments: list[InterventionCommentV2] = Field(max_length=50); comments_total: int = Field(ge=0)
-    prior: list[InterventionPriorV2] = Field(max_length=20); prior_total: int = Field(ge=0); prior_next: Optional[str]
+    prior: list[InterventionPriorV2] = Field(max_length=20); prior_total: int = Field(ge=0); prior_next: Optional[str]; request_key: Optional[str] = None
 
 
 class V2RefreshResponse(_Wire):
