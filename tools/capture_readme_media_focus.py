@@ -312,7 +312,7 @@ def run_journey(page: CdpPipe, base: str, scene: str, pane: int) -> list[dict[st
 
     tabs, f = _tab_until(page, _is_stage, 120)
     record("Tab to AI Verification", f, _is_stage(f) and _visible(f), tabs=tabs, initially_open=f["expanded"])
-    # An already open stage (served fail / warn, or an override) takes a second Enter: the first closes it, both on the same row.
+    # A featured (already open) stage takes a second Enter: the first closes it, both on the same focused row.
     presses = 0
     while presses < 2:
         presses += 1
