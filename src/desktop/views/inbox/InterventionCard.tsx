@@ -17,9 +17,8 @@ import { plural } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, InterventionConditionV2, InterventionResponseV2, InterventionV2, TaxonomyResponse } from '../../types/api.generated'
 import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
-import type { DetailState } from './InterventionMore'
-import { itemSig, useSnapshot } from './snapshot'
-import type { CardSnapshot } from './snapshot'
+import { itemSig, useOpenDiscs, useSnapshot } from './snapshot'
+import type { CardSnapshot, DetailState, Open } from './snapshot'
 import { FileName, Tone, createdAgo } from './text'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
@@ -291,8 +290,6 @@ function MessageStart({ item, detail }: { item: InboxItemV2; detail: DetailState
   </Sec>
 }
 
-type Open = Readonly<Record<string, boolean>>
-
 interface MoreProps { item: InboxItemV2; detail: DetailState; open: Open; toggle: (k: string, dflt: boolean) => void; label: (t: string) => string }
 
 /** A detail that cannot be matched to this request (`unkeyed`): the card shows the list's item alone. */
@@ -411,7 +408,7 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
   const taxonomy = useTaxonomy(ctx)
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
-  const [open, setOpen] = useState<Open>({})
+  const [open, setOpen] = useOpenDiscs(ctx, listed.id)
   const [checked, setChecked] = useState<Checked | null>(null)
   const toggle = (k: string, dflt: boolean) => setOpen(o => ({ ...o, [k]: !(o[k] ?? dflt) }))
   const { detail, settled } = snap

@@ -2689,6 +2689,112 @@ function KeyValue({ rows }) {
   });
 }
 
+// src/desktop/views/inbox/snapshot.ts
+var itemSig = (item) => JSON.stringify({ ...item, needs_you: null, lane: null, lane_reason: null, in_session: null });
+var key = (value) => typeof value === "string" && value !== "" ? value : null;
+var keyOf = (item) => key(item?.intervention?.request_key);
+var detailKey = (d) => keyOf(d.item) ?? key(d.request_key);
+var MEMORY_MAX = 64;
+var memories = new WeakMap;
+var blank = () => ({ good: null, listed: null, open: {} });
+function cardMemory(ctx, id) {
+  if (typeof ctx !== "object" || ctx === null)
+    return blank();
+  let all = memories.get(ctx);
+  if (all === undefined) {
+    all = new Map;
+    memories.set(ctx, all);
+  }
+  const kept = all.get(id) ?? blank();
+  all.delete(id);
+  all.set(id, kept);
+  for (const old of all.keys()) {
+    if (all.size <= MEMORY_MAX)
+      break;
+    all.delete(old);
+  }
+  return kept;
+}
+var recall = (memory, listed, page) => {
+  const good = memory.good;
+  return good !== null && memory.listed === listed && good.page === page ? good : null;
+};
+function remember(memory, listed, fresh, gone) {
+  if (gone || memory.listed !== listed)
+    memory.good = null;
+  memory.listed = listed;
+  if (!gone && fresh !== null)
+    memory.good = fresh;
+}
+function useOpenDiscs(ctx, id) {
+  const memory = cardMemory(ctx, id);
+  const [open, setOpen] = useState(memory.open);
+  const update = (next) => {
+    memory.open = next(memory.open);
+    setOpen(memory.open);
+  };
+  return [open, update];
+}
+var LOADING = { state: "loading" };
+var UNKEYED = { state: "unkeyed" };
+var stateOf = (detail) => {
+  if (detail.state === "ready")
+    return detail.error === null ? "settled" : "error";
+  return detail.state === "off" || detail.state === "closed" ? "idle" : detail.state;
+};
+function reconcile(item, detail) {
+  if (detail.state !== "ready")
+    return { item, detail, state: stateOf(detail), settled: true, pair: null };
+  const listed = keyOf(item);
+  const served = detailKey(detail.data);
+  if (listed === null || served === null)
+    return { item, detail: UNKEYED, state: "unkeyed", settled: true, pair: null };
+  if (listed === served)
+    return { item, detail, state: stateOf(detail), settled: true, pair: null };
+  const dropped = detail.error === null ? LOADING : { state: "error", ...detail.error };
+  return { item, detail: dropped, state: "mismatch", settled: false, pair: `${listed} ${served}` };
+}
+var BACKOFF_MS = [1000, 2000, 4000];
+var retryDelay = (attempt) => attempt === 0 ? 0 : BACKOFF_MS[attempt - 1] ?? null;
+function useSnapshot(item, detail, detailBusy) {
+  const client = useQueryClient();
+  const snap = reconcile(item, detail);
+  const { pair } = snap;
+  const [tries, setTries] = useState({ pair: null, n: 0 });
+  const attempt = tries.pair === pair ? tries.n : 0;
+  const agreed = snap.detail.state === "ready";
+  useEffect(() => {
+    if (agreed && tries.pair !== null)
+      setTries({ pair: null, n: 0 });
+  }, [agreed, tries.pair]);
+  const [posted, setPosted] = useState(false);
+  useEffect(() => {
+    if (pair === null)
+      return;
+    const delay = retryDelay(attempt);
+    if (delay === null)
+      return;
+    const read = () => {
+      if (!posted && !detailBusy)
+        client.invalidateQueries({ queryKey: v2Key("inbox", "item", item.id) });
+      setPosted(false);
+      setTries({ pair, n: attempt + 1 });
+    };
+    if (delay === 0) {
+      read();
+      return;
+    }
+    const timer = setTimeout(read, delay);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [client, pair, attempt, posted, detailBusy, item.id]);
+  const onPosted = () => {
+    setPosted(true);
+  };
+  return { ...snap, stillUpdating: pair !== null && retryDelay(attempt) === null, onPosted };
+}
+
 // src/desktop/views/inbox/text.tsx
 import { jsx as jsx9 } from "react/jsx-runtime";
 var createdAgo = (ms) => ms == null ? null : fmtAgo(new Date(ms).toISOString());
@@ -2721,8 +2827,8 @@ function useInterventionDetail(ctx, item) {
     queryFn: () => getInboxItem(ctx, item.id, { prior_before: cursor.prior, decisions_before: cursor.decisions }),
     enabled
   });
-  const kept = useLastGood(JSON.stringify(queryKey), query);
   const failed = enabled && query.isError ? parseV2Error(query.error) : null;
+  const kept = useLastGood(cardMemory(ctx, item.id), keyOf(item), cursor, query, failed);
   const restart = failed?.status === 422 && cursor !== FIRST;
   useEffect(() => {
     if (restart)
@@ -2732,17 +2838,16 @@ function useInterventionDetail(ctx, item) {
     return { detail: { state: "off" }, busy: false };
   return { detail: detailState(query, failed, { kept, cursor, page: setCursor, paused }), busy: query.isFetching === true || query.isLoading === true };
 }
-function useLastGood(key, query) {
-  const [last, setLast] = useState(null);
+function useLastGood(memory, listed, cursor, query, failed) {
+  const page = JSON.stringify([cursor.prior, cursor.decisions]);
+  const gone = failed?.status === 404;
   const data = query.data;
   const at = typeof query.dataUpdatedAt === "number" ? query.dataUpdatedAt : 0;
+  const fresh = data === undefined ? null : { key: detailKey(data), page, data, at };
   useEffect(() => {
-    if (data !== undefined)
-      setLast({ key, data, at });
-  }, [key, data, at]);
-  if (data !== undefined)
-    return { key, data, at };
-  return last?.key === key ? last : null;
+    remember(memory, listed, fresh, gone);
+  });
+  return fresh ?? recall(memory, listed, page);
 }
 function detailState(query, failed, at) {
   if (failed?.status === 405)
@@ -3049,70 +3154,6 @@ function DetailStatus({ detail, messageMissing }) {
     role: "status",
     children: PAUSED_NOTE
   }) : null;
-}
-
-// src/desktop/views/inbox/snapshot.ts
-var itemSig = (item) => JSON.stringify({ ...item, needs_you: null, lane: null, lane_reason: null, in_session: null });
-var key = (value) => typeof value === "string" && value !== "" ? value : null;
-var keyOf = (item) => key(item?.intervention?.request_key);
-var LOADING = { state: "loading" };
-var UNKEYED = { state: "unkeyed" };
-var stateOf = (detail) => {
-  if (detail.state === "ready")
-    return detail.error === null ? "settled" : "error";
-  return detail.state === "off" || detail.state === "closed" ? "idle" : detail.state;
-};
-function reconcile(item, detail) {
-  if (detail.state !== "ready")
-    return { item, detail, state: stateOf(detail), settled: true, pair: null };
-  const listed = keyOf(item);
-  const served = keyOf(detail.data.item) ?? key(detail.data.request_key);
-  if (listed === null || served === null)
-    return { item, detail: UNKEYED, state: "unkeyed", settled: true, pair: null };
-  if (listed === served)
-    return { item, detail, state: stateOf(detail), settled: true, pair: null };
-  const dropped = detail.error === null ? LOADING : { state: "error", ...detail.error };
-  return { item, detail: dropped, state: "mismatch", settled: false, pair: `${listed} ${served}` };
-}
-var BACKOFF_MS = [1000, 2000, 4000];
-var retryDelay = (attempt) => attempt === 0 ? 0 : BACKOFF_MS[attempt - 1] ?? null;
-function useSnapshot(item, detail, detailBusy) {
-  const client = useQueryClient();
-  const snap = reconcile(item, detail);
-  const { pair } = snap;
-  const [tries, setTries] = useState({ pair: null, n: 0 });
-  const attempt = tries.pair === pair ? tries.n : 0;
-  const agreed = snap.detail.state === "ready";
-  useEffect(() => {
-    if (agreed && tries.pair !== null)
-      setTries({ pair: null, n: 0 });
-  }, [agreed, tries.pair]);
-  const [posted, setPosted] = useState(false);
-  useEffect(() => {
-    if (pair === null)
-      return;
-    const delay = retryDelay(attempt);
-    if (delay === null)
-      return;
-    const read = () => {
-      if (!posted && !detailBusy)
-        client.invalidateQueries({ queryKey: v2Key("inbox", "item", item.id) });
-      setPosted(false);
-      setTries({ pair, n: attempt + 1 });
-    };
-    if (delay === 0) {
-      read();
-      return;
-    }
-    const timer = setTimeout(read, delay);
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [client, pair, attempt, posted, detailBusy, item.id]);
-  const onPosted = () => {
-    setPosted(true);
-  };
-  return { ...snap, stillUpdating: pair !== null && retryDelay(attempt) === null, onPosted };
 }
 
 // src/desktop/views/inbox/InterventionCard.tsx
@@ -3668,7 +3709,7 @@ function InterventionCard({ ctx, item: listed, variant = "page", actions: action
   const taxonomy = useTaxonomy(ctx);
   const read = useInterventionDetail(ctx, listed);
   const snap = useSnapshot(listed, read.detail, read.busy);
-  const [open, setOpen] = useState({});
+  const [open, setOpen] = useOpenDiscs(ctx, listed.id);
   const [checked, setChecked] = useState(null);
   const toggle = (k, dflt) => setOpen((o) => ({ ...o, [k]: !(o[k] ?? dflt) }));
   const { detail, settled } = snap;
@@ -4951,7 +4992,7 @@ function newDraft(mode, target, phases) {
 function applyEvidenceDraft(draft, res) {
   if (res.draft.evidence.length === 0)
     return draft;
-  const own = draft.evidence.filter((r) => !blank(r) && (r.prov === undefined || r.edited === true));
+  const own = draft.evidence.filter((r) => !blank2(r) && (r.prov === undefined || r.edited === true));
   const owned = new Set(own.map((r) => r.key.trim()).filter((k) => k !== ""));
   const taken = new Set(owned);
   const kept = [];
@@ -4987,11 +5028,11 @@ function duplicateKey(rows) {
   return null;
 }
 var filled = (r) => r.key.trim() !== "" && r.value.trim() !== "";
-var blank = (r) => r.key.trim() === "" && r.value.trim() === "";
+var blank2 = (r) => r.key.trim() === "" && r.value.trim() === "";
 var draftKey = (mode, target, scope) => `${target === null ? `header:${scope}` : `row:${target.id}`}:${mode}`;
-var isDirty = (draft, base) => draft.why.trim() !== "" || !draft.evidence.every(blank) || draft.ack !== base.ack || draft.kind !== base.kind || draft.phase !== base.phase || draft.decision !== base.decision;
+var isDirty = (draft, base) => draft.why.trim() !== "" || !draft.evidence.every(blank2) || draft.ack !== base.ack || draft.kind !== base.kind || draft.phase !== base.phase || draft.decision !== base.decision;
 function evidenceError(draft) {
-  if (draft.evidence.some((r) => !filled(r) && !blank(r)))
+  if (draft.evidence.some((r) => !filled(r) && !blank2(r)))
     return "Each evidence row needs both a key and a value.";
   const dup = duplicateKey(draft.evidence);
   if (dup !== null)
