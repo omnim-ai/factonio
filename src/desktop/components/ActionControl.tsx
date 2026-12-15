@@ -68,6 +68,8 @@ interface Shared {
   onDone?: ((result: unknown) => void) | undefined
   /** A `none` action also shows its consequence under the button (not only as its title). */
   explain?: boolean | undefined
+  /** Show the served consequence as visible help that describes the button (a one-click action). */
+  help: boolean
 }
 
 /** One ref fits whichever control takes focus: an opener, a Confirm button, or a form's first field. */
@@ -102,14 +104,15 @@ function DisabledAction({ action, compact, name, focus }: Omit<Shared, 'ctx'>) {
   </div>
 }
 
-function PlainAction({ ctx, action, compact, name, focus, onDone, explain }: Shared) {
+function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help }: Shared) {
   const r = useActionRun(ctx, action, onDone)
   const ref = useFocusWhen<HTMLButtonElement>(focus)
+  const helpId = help ? domId(action, 'help') : undefined
   return <div className="fc2-act" data-kind={action.kind} data-confirmation="none" data-density={density(compact)}>
-    <button key="b" ref={ref} type="button" className={btn(compact)} data-action="run" title={action.consequence_label} aria-label={name} disabled={r.busy} aria-busy={r.busy ? 'true' : 'false'} onClick={() => { void r.run({}) }}>
+    <button key="b" ref={ref} type="button" className={btn(compact)} data-action="run" title={help ? undefined : action.consequence_label} aria-label={name} aria-describedby={helpId} disabled={r.busy} aria-busy={r.busy ? 'true' : 'false'} onClick={() => { void r.run({}) }}>
       {action.label}
     </button>
-    {explain === true ? <p key="c" className="fc2-help" data-part="consequence">{action.consequence_label}</p> : null}
+    {help || explain === true ? <p key="c" id={helpId} className="fc2-help" data-part="consequence">{action.consequence_label}</p> : null}
     <ErrorLine key="e" error={r.error} />
   </div>
 }
@@ -241,11 +244,12 @@ function HoldAction({ ctx, action, compact, name, focus, onDone }: Shared) {
  * action shows its server `disabled_reason`; any unknown confirmation confirms. `target` names what the action
  * acts on in the main button's accessible name; a changed truthy `focus` focuses that button (an open form: its
  * first field, else Confirm). `onDone` receives a successful post's served result; `explain` shows a `none`
- * action's consequence under its button.
+ * action's consequence under its button; `help`: a one-click action shows its consequence as visible text
+ * describing the button.
  */
-export function ActionControl({ ctx, action, density: d = 'regular', target, focus, onDone, explain }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; focus?: unknown
-  onDone?: (result: unknown) => void; explain?: boolean }) {
-  const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain }
+export function ActionControl({ ctx, action, density: d = 'regular', target, focus, onDone, explain, help = false }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; focus?: unknown
+  onDone?: (result: unknown) => void; explain?: boolean; help?: boolean }) {
+  const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help }
   if (!action.enabled) return <DisabledAction {...shared} />
   if (action.confirmation === 'none') return <PlainAction {...shared} />
   if (action.confirmation === 'hold_or_sha') return <HoldAction {...shared} />
