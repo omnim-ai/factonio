@@ -49,17 +49,6 @@ def profile_free_temp_root() -> Path:
     raise RuntimeError("no temp root without a `profiles` path segment; set TMPDIR to one")
 
 
-def _init_stores() -> None:
-    """An installed home: Hermes's `kanban.db` and Factonio's `trail.db` exist (empty). Factonio never creates either
-    on a Card-creating path, so a Card needs both, as on any host where Hermes and Factonio have run."""
-    from hermes_cli.kanban_db_connect import init_db
-
-    from factonio.trail.store import connect
-
-    init_db()
-    connect().close()
-
-
 @contextlib.contextmanager
 def isolated_hermes_home(root: Path | None = None, *, stores: bool = False) -> Iterator[Path]:
     """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given) with isolated Kanban env vars: a fresh
@@ -83,6 +72,7 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False) -> I
             "HERMES_KANBAN_TASK",
             "HERMES_KANBAN_WORKSPACE",
             "HERMES_KANBAN_RUN_ID",
+            "XDG_CACHE_HOME",  # the projection store then lives under the fake HOME, never a real user cache
             *(k for k in os.environ if k.startswith("HERMES_SESSION_")),
         ]
         saved = {k: os.environ.get(k) for k in keys}
@@ -95,6 +85,7 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False) -> I
         os.environ.pop("HERMES_KANBAN_TASK", None)
         os.environ.pop("HERMES_KANBAN_WORKSPACE", None)
         os.environ.pop("HERMES_KANBAN_RUN_ID", None)
+        os.environ.pop("XDG_CACHE_HOME", None)
         for k in list(os.environ):
             if k.startswith("HERMES_SESSION_"):
                 os.environ.pop(k, None)
@@ -117,7 +108,7 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False) -> I
         try:
             with mock.patch("factonio.config.config._ancestor_environs", return_value=[]):
                 if stores:
-                    _init_stores()
+                    init_land_stores()
                 yield home
         finally:
             _join_gate_refresher()
@@ -126,3 +117,14 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False) -> I
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+
+def init_land_stores() -> None:
+    """Create the active home's empty `kanban.db` and `trail.db` (schemas only)."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from factonio.trail.store import connect
+
+    with connect_closing():
+        pass
+    connect().close()

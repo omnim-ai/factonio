@@ -977,12 +977,13 @@ class TestBestEffortLockBudget(unittest.TestCase):
                 self.assertLess(time.monotonic() - start, 2.0)
                 self.assertIsNone(snap)
 
-                start = time.monotonic()
-                with mock.patch("factonio.repos._run_gh", merged), self.assertLogs("factonio.metrics", level="WARNING"):
+                start = time.monotonic()  # trail.db is still uninitialized: landing refuses at once, unrecorded
+                with mock.patch("factonio.repos._run_gh", merged):
                     res = merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA, workstream="t1")
                 self.assertLess(time.monotonic() - start, 2.0)
-                self.assertTrue(res["merged"])
-                self.assertIsNone(res["metrics_snapshot_id"])
+                self.assertEqual((res["merged"], res["check"]), (False, "verify_state"), res)
+                self.assertIn("refusing to land any Change until Factonio's trail.db is restored", res["error"])
+                self.assertFalse([c for c in merged.calls if c[:2] == ["pr", "merge"]])
 
                 # Durable writes still wait for the lock, but only up to a bounded deadline.
                 with mock.patch.object(trail, "_DURABLE_DEADLINE_S", 0.3):

@@ -539,7 +539,7 @@ class TestLandChangeRoute(unittest.TestCase):
         from factonio.repos import add_repo
         from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             (home / "dev" / "sample" / ".git").mkdir(parents=True)
             add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
             (home / "dev" / "sample" / ".git").rmdir()  # no readable checkout: the pinned formal_spec gate is skipped
@@ -588,7 +588,7 @@ class TestLandChangeRoute(unittest.TestCase):
         from tests._harness_fixtures import _make_repo
         from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             gh = FakeGh(_pr())
             with mock.patch("factonio.repos._run_gh", gh):
                 slug = add_repo(local_only=True, local_path=str(_make_repo(home, "solo")))["repo"]["slug"]
@@ -606,6 +606,14 @@ class TestLandChangeRoute(unittest.TestCase):
                                                  "expected_head_sha": HEAD_SHA})
             self.assertEqual(failed.status_code, 502, failed.text)
             self.assertNotIn("refused", failed.json()["detail"])
+            board = Path(os.environ["HERMES_KANBAN_DB"])
+            board.unlink()  # owner store-loss rule: refused before any forge call, the store is never re-created
+            with mock.patch("factonio.repos._run_gh", FakeGh(_pr())) as lost_gh:
+                lost = post("/land-change", json={"confirmed": True, "repo": "acme/sample", "change_id": 12,
+                                                  "expected_head_sha": HEAD_SHA})
+            self.assertEqual((lost.status_code, lost.json()["detail"]["check"]), (409, "verify_state"), lost.text)
+            self.assertIn("kanban.db is missing", lost.json()["detail"]["error"])
+            self.assertEqual((lost_gh.calls, board.exists()), ([], False))
 
 
 class TestCountersignRoute(unittest.TestCase):
@@ -1288,4 +1296,25 @@ class TestRepoViewsConfigReads(unittest.TestCase):
         self.assertEqual((one[0], five[0]), (1, 5))
         self.assertEqual(five[1], one[1])  # O(1) per call, never O(repos x phases)
         self.assertLessEqual(five[1], 6)
+
+    def test_config_yaml_is_parsed_once_per_exact_text_never_stale_or_shared_mutably(self):
+        import hermes_yaml
+
+        from factonio.config import config
+
+        with isolated_hermes_home() as home:
+            cfg = home / "config.yaml"
+            cfg.write_text("plugins: {entries: {factonio: {settings: {default_max_retries: 4}}}}\n", encoding="utf-8")
+            with mock.patch.object(hermes_yaml, "safe_load", side_effect=hermes_yaml.safe_load) as parses:
+                first = config.read_plugin_settings_strict()
+                first["default_max_retries"] = 99  # a caller's copy: never reaches the next reader
+                self.assertEqual([config.read_plugin_settings_strict(), parses.call_count],
+                                 [{"default_max_retries": 4}, 1])
+                cfg.write_text("plugins: {entries: {factonio: {settings: {default_max_retries: 6}}}}\n",
+                               encoding="utf-8")
+                self.assertEqual([config.resolve_default_max_retries(), parses.call_count], [6, 2])
+                cfg.write_text(": : bad yaml [", encoding="utf-8")  # a parse error is never cached
+                self.assertEqual([config.read_plugin_settings_strict(), config.read_plugin_settings_strict()],
+                                 [None, None])
+                self.assertEqual(parses.call_count, 4)
 
