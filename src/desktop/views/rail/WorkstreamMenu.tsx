@@ -1,7 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { isStaleState, refreshStale } from '../../api/actions'
-import { usePendingLocks } from '../../api/locks'
+import { usePendingLocks, useRefusals } from '../../api/locks'
 import { inspectorHref } from '../../api/routes'
 import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { useStatusQuery } from '../../api/live'
@@ -37,11 +37,13 @@ const PATHS: Readonly<Record<WsAction, (ws: string) => string>> = {
 const actionPath = (workstream: string, kind: WsAction) => PATHS[kind](encodeURIComponent(workstream))
 
 /** The owner `POST /workstreams/{ws}/<kind>` (explicit confirmation), single-flight per workstream; the server's
- * refusal (a running card, an open Change) is kept for the inline confirmation. */
+ * refusal (a running card, an open Change) is kept per workstream, outside the row, for the inline confirmation until
+ * dismissed: the refetch a `409` triggers may remount the row. */
 function useWsAction(ctx: PluginContext, workstream: string, kind: WsAction) {
   const client = useQueryClient()
   const locks = usePendingLocks(ctx, kind)
-  const [error, setError] = useState<string | null>(null)
+  const refusals = useRefusals(ctx, kind)
+  const setError = (message: string | null) => refusals.set(workstream, message)
   const run = async (): Promise<boolean> => {
     if (!locks.claim(workstream)) return false
     setError(null)
@@ -59,7 +61,7 @@ function useWsAction(ctx: PluginContext, workstream: string, kind: WsAction) {
       locks.release(workstream)
     }
   }
-  return { kind, busy: locks.has(workstream), error, run, reset: () => setError(null) }
+  return { kind, busy: locks.has(workstream), error: refusals.get(workstream), run, reset: () => setError(null) }
 }
 
 type WsActionState = ReturnType<typeof useWsAction>
@@ -71,7 +73,7 @@ function ActionConfirm({ action, ws, onDone }: { action: WsActionState; ws: Work
     <p key="c" className="fc2-act-consequence">{copy.consequence}</p>
     <div key="row" className="fc2-act-row">
       <button key="ok" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action={`confirm-${action.kind}`} disabled={action.busy} onClick={() => { void confirm() }}>{action.busy ? copy.busy : copy.label}</button>
-      <button key="no" type="button" className="fc2-btn fc2-btn--sm" data-action={`cancel-${action.kind}`} onClick={onDone}>{'Cancel'}</button>
+      <button key="no" type="button" className="fc2-btn fc2-btn--sm" data-action={`cancel-${action.kind}`} onClick={() => { action.reset(); onDone() }}>{'Cancel'}</button>
     </div>
     {action.error ? <p key="e" className="fc2-err" role="alert">{action.error}</p> : null}
   </div>
@@ -127,7 +129,8 @@ function Menu({ ctx, ws, inWorkstreams = false }: MenuProps) {
     setMenu('closed')
     host.navigate(inspectorHref(ws.workstream))
   }
-  const confirming = actions.find(a => a.kind === menu) ?? null
+  // A kept refusal reopens its confirmation in a remounted row until dismissed.
+  const confirming = actions.find(a => a.kind === menu) ?? (menu === 'closed' ? actions.find(a => a.error !== null) ?? null : null)
   return <div className="fc2-rws-menu-wrap" onKeyDown={onKeyDown}>
     <button key="b" ref={button} type="button" className="fc2-btn fc2-btn--sm fc2-btn--ghost fc2-rws-menu-btn" data-action="ws-menu" aria-haspopup="menu"
       aria-expanded={menu === 'open' ? 'true' : 'false'} aria-label={`Actions for ${ws.title}`} onClick={() => setMenu(m => (m === 'open' ? 'closed' : 'open'))}>
@@ -146,7 +149,7 @@ export const ArchiveWorkstream = (p: ArchiveProps) => <ArchiveLink key={p.ws.wor
 function ArchiveLink({ ctx, ws }: ArchiveProps) {
   const [confirming, setConfirming] = useState(false)
   const archive = useWsAction(ctx, ws.workstream, 'archive')
-  if (confirming) return <ActionConfirm action={archive} ws={ws} onDone={() => setConfirming(false)} />
+  if (confirming || archive.error !== null) return <ActionConfirm action={archive} ws={ws} onDone={() => setConfirming(false)} />
   return <button type="button" className="fc2-link" data-action="ws-archive" disabled={archive.busy} onClick={() => { archive.reset(); setConfirming(true) }}>{'Archive workstream…'}</button>
 }
 

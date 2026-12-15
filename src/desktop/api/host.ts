@@ -319,7 +319,7 @@ export interface Disclosure {
 /**
  * Manual open/closed overrides persisted through ctx.storage under `key` as `{id, open, status_at_toggle}` and read
  * at mount, so they survive a remount and a chat switch. An entry applies only while the item's served status equals
- * `status_at_toggle`; a mismatched entry is deleted after the render that observed it (`isOpen` or `observe`). No expiry and no recency:
+ * `status_at_toggle`; a mismatched entry is deleted after the render that `observe`d it (reading never reconciles). No expiry and no recency:
  * `cap` only bounds a corrupt or runaway store.
  */
 export function useDisclosure(ctx: PluginContext, key: string, cap: number): Disclosure {
@@ -348,7 +348,6 @@ export function useDisclosure(ctx: PluginContext, key: string, cap: number): Dis
   return {
     observe,
     isOpen(id, status, fallback) {
-      observe(id, status)
       const entry = entries.find(e => e.id === id)
       return entry === undefined || entry.status_at_toggle !== status ? fallback : entry.open
     },

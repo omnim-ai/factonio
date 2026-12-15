@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, tick } from './harness'
+import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
 
 const { STYLES } = await import('../styles/styles')
 
@@ -94,7 +94,8 @@ const DETAIL = (anchorMs: number, o: Rec = {}) => ({
 interface Answers { [key: string]: unknown }
 
 /** Answer `['factonio','v2',...rest]` queries by `rest.join('/')`; anything unlisted stays loading. */
-function serve(answers: Answers) {
+function serve(served: Answers) {
+  const answers = servedSpines(served)
   env.queryData = { v2: (o: Opts) => {
     const k = (o.queryKey as QueryKey).slice(2).join('/')
     return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING

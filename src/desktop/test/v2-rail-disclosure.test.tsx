@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult, Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, makeStorage, mountArea, normText, tick } from './harness'
+import { byAttr, env, find, findAll, fire, get, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
 
 type Rec = Record<string, unknown>
 
@@ -39,8 +39,8 @@ interface Served { list?: Rec[]; detail?: Rec; caps?: string[] }
 
 function serve({ list = WORKSTREAMS, detail, caps = CAPS }: Served = {}) {
   const status = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: caps, attention: { need_you_count: 0, running_count: 0, preview: [] } }
-  const answers: Rec = { status, 'meta/taxonomy': TAXONOMY, [`workstreams/session/${S}`]: LIST(list), [`workstreams/global/focus/${S}`]: LIST(list), [`inbox/session/${S}`]: INBOX,
-    [`inbox/global/focus/${S}`]: INBOX, ...(detail === undefined ? {} : { 'workstream/p': detail }) }
+  const answers: Rec = servedSpines({ status, 'meta/taxonomy': TAXONOMY, [`workstreams/session/${S}`]: LIST(list), [`workstreams/global/focus/${S}`]: LIST(list), [`inbox/session/${S}`]: INBOX,
+    [`inbox/global/focus/${S}`]: INBOX, ...(detail === undefined ? {} : { 'workstream/p': detail }) })
   env.queryData = { v2: (o: UseQueryOptions<unknown>) => {
     const k = (o.queryKey as QueryKey).slice(2).join('/')
     return (Object.hasOwn(answers, k) ? { data: answers[k], isLoading: false, isError: false } : { data: undefined, isLoading: true, isError: false }) as QueryResult
@@ -145,6 +145,40 @@ describe('rail disclosure from served status', () => {
     expect([unitsOpen(m.render()), stored(storage)]).toEqual([['u0', 'u1', 'u2'], []])
   })
 
+  test('one reconcile pass over the served list: a toggle then A→B→A beneath a collapsed or filtered parent deletes the entry at every level', () => {
+    const AI = 'p\u0000u2\u0000ai_verification'
+    const flow = (ai: string) => ({ ...ws('p', 'in_progress', []), arenas: [], actions: [], framing_cards: [], audit_count: 0, units: [detailUnit('u2', ['pass', 'pass', ai, 'pending'])] })
+    const units = (WORKSTREAMS[2]?.units ?? []) as Rec[]
+    const list = (status: string, u2: string) => WORKSTREAMS.map(w => (w.workstream === 'p' ? { ...w, status, units: units.map(u => (u['key'] === 'u2' ? { ...u, activity: u2 } : u)) } : w))
+    const storage = makeStorage()
+    const m = mountRail(storage, { detail: flow('fail') })
+    const aiRow = (n: { props: Rec }) => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'ai_verification'
+    const stageOpen = () => find(get(m.render(), byAttr('data-unit', 'u2')), aiRow)?.node.props['aria-expanded']
+    const flip = (statuses: [string, string, string][]) => {
+      for (const [w, u, ai] of statuses) {
+        serve({ list: list(w, u), detail: flow(ai) })
+        m.render()
+        m.render()
+      }
+    }
+    // Stage: closed while failing, then its unit collapsed; served fail → running → fail beneath the collapsed unit.
+    expect(stageOpen()).toBe('true')
+    fire(find(get(m.render(), byAttr('data-unit', 'u2')), aiRow))
+    expect([stageOpen(), stored(storage)]).toEqual(['false', [{ id: AI, open: false, status_at_toggle: 'fail' }]])
+    fire(find(m.render(), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === 'u2'))
+    flip([['in_progress', 'running', 'running'], ['in_progress', 'running', 'fail']])
+    expect(stored(storage)).toEqual([{ id: 'p\u0000u2', open: false, status_at_toggle: 'running' }])
+    // Unit: its workstream collapsed; served running → queued → running beneath it.
+    fire(find(section(m.render(), 'p'), byAttr('data-action', 'toggle-ws')))
+    flip([['in_progress', 'queued', 'fail'], ['in_progress', 'running', 'fail']])
+    expect(stored(storage)).toEqual([{ id: 'p', open: false, status_at_toggle: 'in_progress' }])
+    // Workstream: filtered out of Active while served done, then in progress again.
+    flip([['done', 'running', 'fail'], ['in_progress', 'running', 'fail']])
+    expect(stored(storage)).toEqual([])
+    // Every level takes its default: the workstream, the running unit and the failing AI stage are open.
+    expect([wsOpen(section(m.render(), 'p')), unitsOpen(m.render()).includes('u2'), stageOpen(), stored(storage)]).toEqual([['true'], true, 'true', []])
+  })
+
   test('inside an open unit only fail and warn stage details open by default', () => {
     const detail = { ...ws('p', 'in_progress', []), arenas: [], actions: [], framing_cards: [], audit_count: 0, units: [detailUnit('u2', ['pass', 'fail', 'warn', 'running'])] }
     const tree = mountRail(makeStorage(), { detail }).render()
@@ -191,5 +225,25 @@ describe('Mark Done in the workstream menu', () => {
     fire(at(section(refused.render(), 'w'), 'confirm-done'))
     await tick()
     expect([normText(get(section(refused.render(), 'w'), byAttr('role', 'alert'))), refused.posts().length]).toEqual(['Unit pr:7 has an open Change.', 1])
+  })
+
+  test('a refusal survives the remount its refetch causes (as in real React) and stays inline until dismissed', async () => {
+    const storage = makeStorage()
+    const m = mountRail(storage, {}, () => {
+      // The 409 refreshes every read: the list reloads and the whole rail body (menu included) unmounts.
+      env.queryData = { v2: () => ({ data: undefined, isLoading: true, isError: false }) as QueryResult }
+      return Promise.reject({ status: 409, body: { detail: { ok: false, code: 'conflict', refused: true, error: 'Refusing to mark the workstream Done: live card(s) t_1' } } })
+    })
+    openMenu(m, 'w')
+    fire(at(section(m.render(), 'w'), 'ws-done'))
+    fire(at(section(m.render(), 'w'), 'confirm-done'))
+    await tick()
+    expect(find(m.render(), n => n.type === 'section')).toBeNull()
+    serve()
+    const alert = () => find(section(m.render(), 'w'), byAttr('role', 'alert'))
+    expect([alert() === null ? null : normText(alert()?.node), m.posts().length]).toEqual(['Refusing to mark the workstream Done: live card(s) t_1', 1])
+    expect(alert()).not.toBeNull()
+    fire(at(section(m.render(), 'w'), 'cancel-done'))
+    expect([alert(), find(section(m.render(), 'w'), byAttr('role', 'group'))]).toEqual([null, null])
   })
 })

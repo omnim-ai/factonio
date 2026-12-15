@@ -7,7 +7,7 @@ import type { ScreenQuery } from '../../components/ScreenState'
 import { WorkstreamDecisions } from './Decisions'
 import { FramingRows, framingRunning } from './FramingRows'
 import type { FramingPhase } from './FramingRows'
-import { unitOpenRule, useWorkstreamDetail, workstreamOpenRule } from './railData'
+import { unitId, unitOpenRule, useWorkstreamDetail, workstreamOpenRule } from './railData'
 import { UnitRow } from './UnitRow'
 import { domId } from './UnitSpine'
 import { WorkstreamMenu, noUnitsCopy } from './WorkstreamMenu'
@@ -28,9 +28,6 @@ interface SectionProps {
   open: Disclosure
   shown: ShownUnit | null
 }
-
-/** A unit's identity across workstreams (unit keys repeat between workstreams). */
-export const unitId = (workstream: string, unitKey: string) => `${workstream}\u0000${unitKey}`
 
 /** Whether `u` is open: its default from served `activity`, unless an override made at that activity applies. */
 const unitOpen = (open: Disclosure, workstream: string, u: UnitSummaryV2) => open.isOpen(unitId(workstream, u.key), ...unitOpenRule(u))

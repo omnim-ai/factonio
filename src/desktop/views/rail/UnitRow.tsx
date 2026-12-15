@@ -11,7 +11,7 @@ import { Spine, StateGlyph } from '../../components/Spine'
 import { fmtDur } from '../../pure/formatters'
 import type { InboxItemV2, StageV2, TaxonomyResponse, UnitDetailV2, UnitSummaryV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { NavLink } from './NavLink'
-import { OPEN_STAGE_STATUSES, liveSeconds, servedCode, stageLabels } from './railData'
+import { liveSeconds, stageId, stageLabels, stageOpenRule } from './railData'
 import { domId, UnitSpine } from './UnitSpine'
 import type { StageDisclosure } from './UnitSpine'
 
@@ -103,9 +103,9 @@ export interface UnitRowProps {
  * featured stage. */
 const unitHref = (p: UnitRowProps) => inspectorHref(p.workstream, p.unit.key, p.open ? null : p.unit.featured_stage)
 
-/** Each stage's detail: open by default while its served status is in trouble, else as last toggled at that status. */
-const stageDisclosure = (d: Disclosure, id: string): StageDisclosure => {
-  const rule = (s: StageV2) => [`${id}\u0000${s.stage}`, servedCode(s.status), OPEN_STAGE_STATUSES.has(servedCode(s.status))] as const
+/** Each stage's detail: open by default while its served spine status is in trouble, else as last toggled at that status. */
+const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageDisclosure => {
+  const rule = (s: StageV2) => [stageId(id, s.stage), ...stageOpenRule(unit, s.stage, s.status)] as const
   return {
     isOpen: s => d.isOpen(...rule(s)),
     set: (s, open) => d.set(...rule(s), open),
@@ -137,7 +137,7 @@ export function UnitRow(p: UnitRowProps) {
     </div>
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>
       {() => (live === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
-        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} scope={p.scope} taxonomy={p.taxonomy} stages={stageDisclosure(p.disclosure, p.id)} bodyId={bodyId} />)}
+        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} scope={p.scope} taxonomy={p.taxonomy} stages={stageDisclosure(p.disclosure, p.id, p.unit)} bodyId={bodyId} />)}
     </ScreenState> : null}
   </li>
 }

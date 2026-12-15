@@ -13,9 +13,9 @@ import { Seg } from '../../components/Seg'
 import type { InboxResponse, TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { NavLink } from './NavLink'
 import { BeingHandled, Maintenance, NeedsStack, isMarked } from './NeedsStack'
-import { RailWorkstream, unitId } from './RailWorkstream'
+import { RailWorkstream } from './RailWorkstream'
 import type { ShownUnit } from './RailWorkstream'
-import { ACTIVE_STATUSES, DISCLOSURE_KEY, DISCLOSURE_MAX, unitOpenRule, useRailRead, useSessionInbox, useTaxonomy, workstreamOpenRule } from './railData'
+import { ACTIVE_STATUSES, DISCLOSURE_KEY, DISCLOSURE_MAX, reconcileDisclosure, unitId, unitOpenRule, useRailRead, useSessionInbox, useTaxonomy, workstreamOpenRule } from './railData'
 
 /** Open inbox items (`rail.items`), remembered across rail remounts (most recent kept). */
 const OPEN_MAX = 24
@@ -117,11 +117,7 @@ interface CockpitProps extends ListProps {
  * unit and its listed workstream in place (an override at their served status). */
 function useUnits(ctx: PluginContext, data: WorkstreamListResponse) {
   const open = useDisclosure(ctx, DISCLOSURE_KEY, DISCLOSURE_MAX)
-  // Every served workstream and unit summary reconciles its override, collapsed, filtered out or not (no detail read).
-  for (const ws of data.workstreams) {
-    open.observe(ws.workstream, workstreamOpenRule(ws)[0])
-    for (const u of ws.units) open.observe(unitId(ws.workstream, u.key), unitOpenRule(u)[0])
-  }
+  reconcileDisclosure(open, data)
   const [shown, setShown] = useState<ShownUnit | null>(null)
   const show = (workstream: string, unitKey: string) => {
     const ws = data.workstreams.find(w => w.workstream === workstream)

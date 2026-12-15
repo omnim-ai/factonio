@@ -420,7 +420,6 @@ function useDisclosure(ctx, key, cap) {
   return {
     observe,
     isOpen(id, status, fallback) {
-      observe(id, status);
       const entry = entries.find((e) => e.id === id);
       return entry === undefined || entry.status_at_toggle !== status ? fallback : entry.open;
     },
@@ -2032,9 +2031,22 @@ function Spine({ states, labels }) {
 }
 
 // src/desktop/api/locks.ts
-class PendingLocks {
-  pending = new Set;
+class Emitter {
   listeners = new Set;
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  emit() {
+    for (const listener of [...this.listeners])
+      listener();
+  }
+}
+
+class PendingLocks extends Emitter {
+  pending = new Set;
   has(key) {
     return this.pending.has(key);
   }
@@ -2049,36 +2061,48 @@ class PendingLocks {
     this.pending.delete(key);
     this.emit();
   }
-  subscribe(listener) {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-  emit() {
-    for (const listener of [...this.listeners])
-      listener();
-  }
 }
-var registry = new WeakMap;
-function pendingLocksFor(ctx, kind) {
+function storeFor(registry, ctx, kind, make) {
   let kinds = registry.get(ctx);
   if (kinds === undefined) {
     kinds = new Map;
     registry.set(ctx, kinds);
   }
-  let locks = kinds.get(kind);
-  if (locks === undefined) {
-    locks = new PendingLocks;
-    kinds.set(kind, locks);
+  let store = kinds.get(kind);
+  if (store === undefined) {
+    store = make();
+    kinds.set(kind, store);
   }
-  return locks;
+  return store;
 }
+var registry = new WeakMap;
+var pendingLocksFor = (ctx, kind) => storeFor(registry, ctx, kind, () => new PendingLocks);
 function usePendingLocks(ctx, kind) {
   const locks = pendingLocksFor(ctx, kind);
   const [, setVersion] = useState(0);
   useEffect(() => locks.subscribe(() => setVersion((v) => v + 1)), [locks]);
   return locks;
+}
+
+class Refusals extends Emitter {
+  messages = new Map;
+  get(key) {
+    return this.messages.get(key) ?? null;
+  }
+  set(key, message) {
+    if (message === null)
+      this.messages.delete(key);
+    else
+      this.messages.set(key, message);
+    this.emit();
+  }
+}
+var refusals = new WeakMap;
+function useRefusals(ctx, kind) {
+  const store = storeFor(refusals, ctx, kind, () => new Refusals);
+  const [, setVersion] = useState(0);
+  useEffect(() => store.subscribe(() => setVersion((v) => v + 1)), [store]);
+  return store;
 }
 
 // src/desktop/api/actions.ts
@@ -3878,6 +3902,31 @@ var unitOpenRule = (u) => {
   const status = servedCode(u.activity);
   return [status, OPEN_ACTIVITIES.has(status)];
 };
+var SPINE_STAGES = INSPECTOR_STAGES.slice(2);
+var unitId = (workstream, unitKey) => `${workstream}\x00${unitKey}`;
+var stageId = (unit, stage) => `${unit}\x00${stage}`;
+var spineStatus = (u, stage) => {
+  const i = SPINE_STAGES.indexOf(stage);
+  return Array.isArray(u.spine) && i >= 0 && i < u.spine.length ? servedCode(u.spine[i]) : undefined;
+};
+var stageOpenRule = (u, stage, detailStatus) => {
+  const status = spineStatus(u, stage) ?? servedCode(detailStatus);
+  return [status, OPEN_STAGE_STATUSES.has(status)];
+};
+function reconcileDisclosure(open, data) {
+  for (const ws of data.workstreams) {
+    open.observe(ws.workstream, workstreamOpenRule(ws)[0]);
+    for (const u of ws.units) {
+      const id = unitId(ws.workstream, u.key);
+      open.observe(id, unitOpenRule(u)[0]);
+      for (const code of SPINE_STAGES) {
+        const status = spineStatus(u, code);
+        if (status !== undefined)
+          open.observe(stageId(id, code), status);
+      }
+    }
+  }
+}
 function useTaxonomy2(ctx) {
   return useQuery({ queryKey: v2Key("meta", "taxonomy"), queryFn: () => taxonomyOnce(ctx) }).data ?? null;
 }
@@ -8161,7 +8210,8 @@ var actionPath = (workstream, kind) => PATHS[kind](encodeURIComponent(workstream
 function useWsAction(ctx, workstream, kind) {
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, kind);
-  const [error, setError] = useState(null);
+  const refusals = useRefusals(ctx, kind);
+  const setError = (message) => refusals.set(workstream, message);
   const run = async () => {
     if (!locks.claim(workstream))
       return false;
@@ -8183,7 +8233,7 @@ function useWsAction(ctx, workstream, kind) {
       locks.release(workstream);
     }
   };
-  return { kind, busy: locks.has(workstream), error, run, reset: () => setError(null) };
+  return { kind, busy: locks.has(workstream), error: refusals.get(workstream), run, reset: () => setError(null) };
 }
 function ActionConfirm({ action, ws, onDone }) {
   const copy = COPY[action.kind];
@@ -8217,7 +8267,10 @@ function ActionConfirm({ action, ws, onDone }) {
             type: "button",
             className: "fc2-btn fc2-btn--sm",
             "data-action": `cancel-${action.kind}`,
-            onClick: onDone,
+            onClick: () => {
+              action.reset();
+              onDone();
+            },
             children: "Cancel"
           }, "no")
         ]
@@ -8303,7 +8356,7 @@ function Menu({ ctx, ws, inWorkstreams = false }) {
     setMenu("closed");
     host.navigate(inspectorHref(ws.workstream));
   };
-  const confirming = actions.find((a) => a.kind === menu) ?? null;
+  const confirming = actions.find((a) => a.kind === menu) ?? (menu === "closed" ? actions.find((a) => a.error !== null) ?? null : null);
   return /* @__PURE__ */ jsxs27("div", {
     className: "fc2-rws-menu-wrap",
     onKeyDown,
@@ -8340,7 +8393,7 @@ var ArchiveWorkstream = (p) => /* @__PURE__ */ jsx33(ArchiveLink, {
 function ArchiveLink({ ctx, ws }) {
   const [confirming, setConfirming] = useState(false);
   const archive = useWsAction(ctx, ws.workstream, "archive");
-  if (confirming)
+  if (confirming || archive.error !== null)
     return /* @__PURE__ */ jsx33(ActionConfirm, {
       action: archive,
       ws,
@@ -12040,8 +12093,8 @@ function servedUnit(detail, key) {
   return Array.isArray(units) ? units.find((u) => u.key === key) : undefined;
 }
 var unitHref = (p) => inspectorHref(p.workstream, p.unit.key, p.open ? null : p.unit.featured_stage);
-var stageDisclosure = (d, id) => {
-  const rule = (s) => [`${id}\x00${s.stage}`, servedCode(s.status), OPEN_STAGE_STATUSES.has(servedCode(s.status))];
+var stageDisclosure = (d, id, unit) => {
+  const rule = (s) => [stageId(id, s.stage), ...stageOpenRule(unit, s.stage, s.status)];
   return {
     isOpen: (s) => d.isOpen(...rule(s)),
     set: (s, open) => d.set(...rule(s), open)
@@ -12116,7 +12169,7 @@ function UnitRow2(p) {
           item: p.item,
           scope: p.scope,
           taxonomy: p.taxonomy,
-          stages: stageDisclosure(p.disclosure, p.id),
+          stages: stageDisclosure(p.disclosure, p.id, p.unit),
           bodyId
         })
       }, "body") : null
@@ -12135,7 +12188,6 @@ var CHEVRON5 = /* @__PURE__ */ jsx51("svg", {
     d: "m6 3.5 4.5 4.5L6 12.5"
   })
 });
-var unitId = (workstream, unitKey) => `${workstream}\x00${unitKey}`;
 var unitOpen = (open, workstream, u) => open.isOpen(unitId(workstream, u.key), ...unitOpenRule(u));
 function Meta({ ws }) {
   const total = ws.planned_units ?? ws.units.length;
@@ -12351,11 +12403,7 @@ function Workstreams({ ctx, scope, filter, data, taxonomy, items, open, shown })
 }
 function useUnits(ctx, data) {
   const open = useDisclosure(ctx, DISCLOSURE_KEY, DISCLOSURE_MAX);
-  for (const ws of data.workstreams) {
-    open.observe(ws.workstream, workstreamOpenRule(ws)[0]);
-    for (const u of ws.units)
-      open.observe(unitId(ws.workstream, u.key), unitOpenRule(u)[0]);
-  }
+  reconcileDisclosure(open, data);
   const [shown, setShown] = useState(null);
   const show = (workstream, unitKey) => {
     const ws = data.workstreams.find((w) => w.workstream === workstream);
