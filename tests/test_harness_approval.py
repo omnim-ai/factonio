@@ -217,7 +217,7 @@ class TestCommandDigest(unittest.TestCase):
 
 # The live schema-v4 dogfood harness digest (its four report hooks included); update it only when `.factonio/`
 # intentionally changes an auto-executed command or a hook `report`.
-DOGFOOD_DIGEST = "5815b84307cf6f71009c37ae5ba3d6b316733bf032f8c3859c1790009a638c2c"
+DOGFOOD_DIGEST = "f9f8cfc9a3cf3e841ad3054d650f1b060f559e9b52216a80053e98480e5bcd28"
 # The active cold sidebar journeys hook is the documented example verbatim (`tests/test_journey_dogfood.py` pins
 # live == example); the digest normalizes it to sorted journeys and empty thresholds.
 _COLD_SIDEBAR = json.loads((PLUGIN_ROOT / "docs" / "examples" / "journey-contracts" / "factonio-cold-sidebar.json")
