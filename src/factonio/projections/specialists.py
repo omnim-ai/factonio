@@ -59,16 +59,21 @@ def _full_sha(value: Any) -> Optional[str]:
 
 
 def unit_request(unit: Mapping[str, Any], change_gates: Any) -> Optional[dict[str, Any]]:
-    """``{repo, target, live_head, target_base, change_id}`` of an unmerged Unit's Change: a numbered Change at the
-    ``(head, base)`` pair its newest Merge Gate snapshot records, only while that snapshot is ``ok`` and fresh for the
-    Unit's head (the pair the landing gate reads live), else at the Unit's head against an unknown base; a local
-    branch at its newest stamped head and base. ``None`` for a merged Unit or one without a Change. A missing head or
-    base is passed as ``None``, so a required review blocks as ``stale`` (fail closed)."""
-    change = None if unit["merged"] else unit_change(str(unit["key"]), unit["cards"])
+    """``{repo, target, live_head, target_base, change_id}`` of a Unit's Change: a numbered Change at the ``(head,
+    base)`` pair its newest Merge Gate snapshot records, only while that snapshot is ``ok`` and fresh for the Unit's
+    head (the pair the landing gate reads live), else at the Unit's head against an unknown base; a local branch at
+    its newest stamped head and base. A missing head or base is passed as ``None``, so a required review blocks as
+    ``stale`` (fail closed). A merged Unit's request is ``landed`` (`specialist_gate.landed_review`: pinned to what
+    its landing recorded, never a snapshot). ``None`` for a Unit without a Change."""
+    change = unit_change(str(unit["key"]), unit["cards"])
     if change is None:
         return None
     repo, cid = change
-    if unit["kind"] == "pr" and type(cid) is int:
+    numbered = unit["kind"] == "pr" and type(cid) is int
+    if unit["merged"]:
+        return {"repo": repo, "target": {"pr_number": cid} if numbered else {"branch": cid}, "change_id": cid,
+                "live_head": None, "target_base": None, "landed": True}
+    if numbered:
         gate = unit_gate_snapshot(unit, change_gates)
         snap = gate["snapshot"] if gate is not None and not gate["stale"] and gate["snapshot"].get("ok") is True \
             else {}
@@ -144,23 +149,26 @@ def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slu
 def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], roots: Sequence[str] = (),
                 retry_reason: Optional[str] = None) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one decided review (``decided``: `unit_request` plus ``review``), or
-    ``None`` when nothing applies (no policy and no roster, `specialist_gate.review_applies`)."""
+    ``None`` when nothing applies (no policy and no roster, `specialist_gate.review_applies`). A ``landed`` review is
+    read-only: pinned to its landed round's head and base, with no action."""
     review = decided.get("review") if decided is not None else None
-    if decided is None or not review_applies(review):
+    landed = decided is not None and decided.get("landed") is True
+    if decided is None or review is None or not (review_applies(review) or landed and review["history"]):
         return None
-    assert review is not None  # `review_applies` is false without one
     label, tone = REVIEW_LABELS.get(str(review["state"]), REVIEW_LABELS["blocked"])
+    pin = review.get("round") or {} if landed else {"head_sha": decided.get("live_head"),
+                                                    "base_branch": decided.get("target_base")}
     return {"state": str(review["state"]), "label": label, "tone": tone,
             "reason": _text(review.get("reason"), roots) or label,
-            "policy_revision": review.get("policy_revision"), "head_sha": _full_sha(decided.get("live_head")),
-            "base_branch": served_text(decided.get("target_base"), 200, roots),
+            "policy_revision": review.get("policy_revision"), "head_sha": _full_sha(pin.get("head_sha")),
+            "base_branch": served_text(pin.get("base_branch"), 200, roots),
             "round": _round(review.get("round"), roots), "countersignable": review.get("countersignable") is True,
             "failing_reviewer_ids": list(review.get("failing_reviewer_ids") or ()),
             "countersign_id": review.get("countersign_id"),
             "reviewers": [_reviewer(r, roots) for r in review.get("reviewers") or ()],
             "history": [{**(_round(h, roots) or {}), "reviewers": [_reviewer(r, roots) for r in h.get("reviewers") or ()]}
                         for h in review.get("history") or ()],
-            "actions": review_actions(review, decided, slug=slug, retry_reason=retry_reason)}
+            "actions": [] if landed else review_actions(review, decided, slug=slug, retry_reason=retry_reason)}
 
 
 def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dict[str, Any]]:

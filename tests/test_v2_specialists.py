@@ -454,6 +454,128 @@ class TestCrossWorkstreamRoster(_Home):
         self.assertEqual(sg.roster_index(sqlite3.connect(":memory:"), upto=9), sg.RosterIndex())
 
 
+class TestLandedReview(_Home):
+    """A merged Unit keeps the specialist review it landed on, read-only: the round, head, base and revision the
+    landing recorded with every result of that round as reviewed (a late advisory finding included), never the
+    merge SHA, a later policy or round, and never a countersign, revoke or inbox item; warm, cold and after a
+    restart."""
+
+    def _verified_round(self) -> dict[str, str]:
+        from tests._repo_fixtures import _complete
+        from tests.test_merge_method_and_ask_defaults import _verify_card
+
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        _complete(code, "pass")
+        _complete(behavior, "pass")
+        return lg._round(POLICY, verify_code_task_id=code, verify_behavior_task_id=behavior)
+
+    def _land(self) -> dict[str, Any]:
+        from factonio.repos import merge_pr
+
+        with mock.patch("factonio.repos._run_gh", lg.FakeGh()):
+            res = merge_pr(lg.REPO, 21, expected_head_sha=SHA)
+        self.assertTrue(res["merged"], res)
+        return res
+
+    def _review(self) -> dict[str, Any]:
+        """The merged Unit's review, equal warm, cold and after a restart."""
+        from tests import test_projection_store as ps
+
+        warm = fx._grain_read()[1][WS]["units"][0]["specialist_review"]  # never clears the memo
+        memo.clear()
+        cold = fx._grain_read()[1][WS]["units"][0]["specialist_review"]
+        ps._restart()
+        self.assertEqual(warm, cold)
+        self.assertEqual(warm, fx._grain_read()[1][WS]["units"][0]["specialist_review"])
+        self.assertEqual(self._inbox(), [])
+        return warm
+
+    def _read_only(self, review: dict[str, Any], state: str, round_id: str) -> dict[str, dict[str, Any]]:
+        self.assertEqual((review["state"], review["head_sha"], review["base_branch"], review["round"]["id"],
+                          review["policy_revision"], review["countersignable"], review["actions"]),
+                         (state, SHA, "main", round_id, lg._revision(POLICY), False, []))
+        self.assertEqual([r["action"] for r in review["reviewers"]], [None, None])
+        return {r["id"]: r for r in review["reviewers"]}
+
+    def test_a_late_advisory_rejection_after_landing_stays_visible_under_the_landed_round(self):
+        cards = self._verified_round()
+        lg._finish(cards["sdk"], "pass", "sdk")
+        memo.clear()
+        before = fx._grain_read()[1][WS]["units"][0]["specialist_review"]  # warm: the open Change
+        self.assertEqual((before["state"], [r["state"] for r in before["reviewers"]]), ("pass", ["pass", "pending"]))
+        round_id = self._land()["specialist_review"]["round"]["id"]
+        self.assertEqual(self._review()["reviewers"][1]["state"], "pending")
+        lg._finish(cards["maint"], "reject", "maint", findings=["late duplication finding"])
+        rows = self._read_only(self._review(), "pass", round_id)
+        self.assertEqual((rows["maint"]["label"], rows["maint"]["findings"], rows["maint"]["head_sha"]),
+                         ("Rejected", ["late duplication finding"], SHA))
+
+    def test_a_later_policy_snapshot_or_round_never_replaces_the_landed_review(self):
+        from tests._repo_fixtures import _set_repo_field
+
+        cards = self._verified_round()
+        lg._finish(cards["sdk"], "pass", "sdk")
+        round_id = self._land()["specialist_review"]["round"]["id"]
+        _set_repo_field("acme-sample", specialist_reviewers=[{**POLICY[0], "brief": "Flag renamed methods."}])
+        _snapshot(head=OTHER, base="release")
+        lg._finish(lg._round(POLICY, head=OTHER, base="release")["sdk"], "reject", "sdk", head=OTHER)
+        review = self._review()
+        self._read_only(review, "pass", round_id)
+        self.assertEqual((review["round"]["index"], review["history"]), (1, []))
+
+    def test_a_countersigned_landing_serves_no_revoke(self):
+        from factonio.repos import countersign as cs
+        from tests.test_countersign import _FakeForge
+
+        lg._finish(self._verified_round()["sdk"], "reject", "sdk", findings=["removed Client.close"])
+        act = self._unit()["specialist_review"]["actions"][0]
+        with mock.patch.object(cs, "repo_forge", _FakeForge()):
+            signed = cs.countersign_specialists(lg.REPO, 21, expected_head_sha=SHA, why="intentional", actor="cli",
+                                                specialist_reviewer_ids=act["pins"]["specialist_reviewer_ids"],
+                                                policy_revision=act["pins"]["policy_revision"])["countersign"]
+        self.assertEqual([a["kind"] for a in self._unit()["specialist_review"]["actions"]], ["revoke_countersign"])
+        round_id = self._land()["specialist_review"]["round"]["id"]
+        review = self._review()
+        self.assertEqual((review["countersign_id"], review["failing_reviewer_ids"]), (signed["id"], ["sdk"]))
+        rows = self._read_only(review, "countersigned", round_id)
+        self.assertEqual(rows["sdk"]["findings"], ["removed Client.close"])
+
+    def test_an_unrecorded_landing_serves_the_round_of_its_landed_head(self):
+        from factonio import trail
+
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "pass", "sdk")
+        trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
+                           result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA,
+                                                      "landed_sha": "c" * 40})
+        lg._finish(cards["maint"], "reject", "maint", findings=["late duplication finding"])
+        rows = self._read_only(self._review(), "pass", lg._round_id())
+        self.assertEqual(rows["maint"]["findings"], ["late duplication finding"])
+
+    def test_an_unreadable_landing_record_fails_closed_without_actions(self):
+        from factonio.repos import specialist_gate
+
+        lg._finish(self._verified_round()["sdk"], "pass", "sdk")
+        self._land()
+        memo.clear()
+        with mock.patch.object(specialist_gate, "_landing_rows", side_effect=sqlite3.DatabaseError("malformed")):
+            review = self._unit()["specialist_review"]
+        self.assertEqual((review["state"], review["actions"], review["round"]), ("blocked", [], None))
+        self.assertIn("trail.db could not be read", review["reason"])
+
+    def test_a_merged_unit_without_policy_or_roster_reads_nothing_and_serves_null(self):
+        from factonio import trail
+        from factonio.repos import specialist_gate
+        from tests._repo_fixtures import _set_repo_field
+
+        _set_repo_field("acme-sample", specialist_reviewers=[])
+        trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
+                           result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA})
+        with mock.patch.object(specialist_gate, "_trail_rows", wraps=specialist_gate._trail_rows) as rows:
+            self.assertIsNone(self._review())
+        rows.assert_not_called()
+
+
 class TestInbox(_Home):
     def test_required_reject_on_an_open_change_is_a_needs_you_item_with_the_same_action(self):
         cards = lg._round(POLICY)
@@ -506,12 +628,16 @@ class TestPureViews(unittest.TestCase):
             self.assertEqual((req["live_head"], req["target_base"]), (SHA, None), gates)
         stale = {**fx._gate(OTHER), "base_branch": "release", "checked_at": "2027-02-01T00:00:00+00:00"}
         self.assertIsNone(sp.unit_request(unit, [{**fx._gate(), "base_branch": "main"}, stale])["target_base"])
-        self.assertIsNone(sp.unit_request({**unit, "merged": True}, []))
+        self.assertEqual(sp.unit_request({**unit, "merged": True}, [{**fx._gate(), "base_branch": "main"}]),
+                         {"repo": "acme/api", "target": {"pr_number": 7}, "change_id": 7, "live_head": None,
+                          "target_base": None, "landed": True})  # pinned to the landed review, never a snapshot
         local = {"key": "local:feat/x", "kind": "local", "number": None, "repo": "", "merged": False, "cards": [
             fx._card("t_l", "build", "done", fx.T0, local_target={"repo": "acme/api", "branch": "feat/x",
                                                                   "head_sha": SHA, "base_branch": "dev"})]}
         req = sp.unit_request(local, [])
         self.assertEqual((req["target"], req["live_head"], req["target_base"]), ({"branch": "feat/x"}, SHA, "dev"))
+        req = sp.unit_request({**local, "merged": True}, [])
+        self.assertEqual((req["target"], req["live_head"], req["landed"]), ({"branch": "feat/x"}, None, True))
 
     def test_countersign_action_label_names_the_set_and_the_target(self):
         one = actions.countersign_specialists_action(repo="r", change_id="feat/x", expected_head_sha=SHA,
