@@ -254,7 +254,8 @@ class TestBindAndBrief(unittest.TestCase):
         self.assertEqual((complete["type"], complete["provenance"]), ("decision", "structured"))
 
     def test_role_drift_is_a_blocker_without_reply_wording_or_host_paths(self):
-        drift = {"run_id": 3, "copies": False, "checkouts": [{"repo": "acme-api", "files": ["AGENTS.md", "README.md"]}]}
+        drift = {"run_id": 3, "copies": False, "checkouts": [{"repo": "acme-api", "files": ["AGENTS.md", "README.md"],
+                                                              "count": 2}]}
         brief = _brief(_block(3, [_row("intervention_request", _request(3)), _row("role_drift", drift, ts_ms=9_000)],
                               kind="block_loop_detected", recurrences=2, limit=2), status="triage")
         _validate(brief)
@@ -1428,6 +1429,16 @@ class TestRecheckCore(unittest.TestCase):
         for text in ("/srv/r", "holdout", ".hermes"):
             self.assertNotIn(text, json.dumps(cond))
 
+    def test_a_missing_or_malformed_count_never_reads_as_complete(self):
+        names = ["a.md", "b.md"]
+        for count, files, want in ((2, names, 0), (5, names, 3), (None, names, 1), ("5", names, 1), (True, names, 1),
+                                   (1, names, 1), (2.0, names, 1), (3, ["a.md", 7], 2), (0, None, 1)):
+            with self.subTest(count=count, files=files):
+                checkout = {"repo": "acme-api", "files": files, **({} if count is None else {"count": count})}
+                cond = _brief(_block(3, [_drift_row(checkouts=[checkout])]))["condition"]
+                self.assertEqual((cond["facts"], cond["facts_withheld"]),
+                                 ([f for f in files or () if isinstance(f, str)], want))
+
     def test_throttle_and_target(self):
         latest = iv.latest_recheck([_recheck_row("present", ["a"], 5_000), _recheck_row("cleared", [], 7_000)], "d_drift")
         self.assertEqual((latest["check"], latest["ts_ms"]), ("cleared", 7_000))
@@ -1815,6 +1826,40 @@ class TestRecheckRoute(unittest.TestCase):
             self.assertEqual({(s, b["check"], b["checked_ms"]) for s, b in out}, {(200, "cleared", out[0][1]["checked_ms"])})
             self.assertEqual(sorted(b["throttled"] for _, b in out), [False] + [True] * 5)
             self.assertEqual(len(_rows("t_cc")), 1)
+
+    def test_a_capped_guard_report_counts_every_name_not_served_on_list_detail_and_unavailable(self):
+        from factonio.entrypoints import agent_tools
+        from factonio.orchestrator import define_guardrails as dg
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            ti._register(home)
+            local = home / "dev" / "sample"  # a stub `.git` directory: a re-check cannot read it
+            leaks = [f"{local}/leak{n}.md" for n in range(3)]  # host paths: never served
+            reports = {"t_cap": ([f"f{n:02}.md" for n in range(30)], 20, 10),
+                       "t_mix": (leaks + [f"f{n:02}.md" for n in range(27)], 20 + 3, 7)}
+            for n, (cid, (files, _, _)) in enumerate(reports.items()):
+                card = mock.Mock(card_id=cid, workstream="ws-iv")
+                drift = dg.RoleDrift(modified=((local, tuple(files)),))
+                run = _seed(home, conn, cid, offset=n)
+                with mock.patch.object(agent_tools, "_ROLE_DRIFT_LOGGED", set()), \
+                        mock.patch.dict(os.environ, {"HERMES_KANBAN_RUN_ID": str(run)}):
+                    agent_tools._log_role_drift_once(card, drift)
+                self.assertTrue(kanban_db.block_task(conn, cid, reason="role_drift", kind="needs_input"))
+            items = _items()
+            for cid, (files, withheld, served) in reports.items():
+                with self.subTest(cid=cid):
+                    item = items[cid]
+                    detail = fx._client()[1].get(f"{fx.API}/v2/inbox/{item['id']}").json()["item"]
+                    for cond in (item["intervention"]["condition"], detail["intervention"]["condition"]):
+                        self.assertEqual((cond["repo"], len(cond["facts"]), cond["facts_withheld"]),
+                                         ("acme-sample", served, withheld))
+                        self.assertEqual(len(cond["facts"]) + cond["facts_withheld"], len(files))
+                    self.assertEqual(_recheck(item["id"], {}), (200, mock.ANY))
+                    cond = _items()[cid]["intervention"]["condition"]
+                    self.assertEqual((cond["check"], len(cond["facts"]), cond["facts_withheld"]),
+                                     ("unavailable", served, withheld))
+                    self.assertNotIn(str(home), json.dumps(cond))
 
     def test_unreadable_checkouts_are_unavailable(self):
         with _store() as (home, conn):

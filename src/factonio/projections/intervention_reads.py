@@ -119,11 +119,11 @@ def checkout_root(path: Any, slug: str, registry: Mapping[str, Any]) -> Optional
 
 
 def _evidence(decision: str, evidence: Any, registry: Mapping[str, Any]) -> Any:
-    """Row evidence with every ``role_drift`` checkout ``path`` replaced by its registered ``repo`` (or ``None``) and
-    copy paths dropped: no host path reaches the pure core."""
+    """Row evidence with every ``role_drift`` checkout ``path`` replaced by its registered ``repo`` (or ``None``), its
+    ``files`` and uncapped ``count`` kept as stored, and copy paths dropped: no host path reaches the pure core."""
     if decision != "role_drift" or not isinstance(evidence, dict):
         return evidence
-    checkouts = [{"repo": repo_of(c.get("path"), registry), "files": c.get("files")}
+    checkouts = [{"repo": repo_of(c.get("path"), registry), "files": c.get("files"), "count": c.get("count")}
                  for c in evidence.get("checkouts") or () if isinstance(c, Mapping)]
     return {"run_id": evidence.get("run_id"), "checkouts": checkouts, "copies": bool(evidence.get("copies"))}
 

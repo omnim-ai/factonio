@@ -368,23 +368,35 @@ def _unstored(total: Any, stored: int) -> int:
     return total - stored if _int(total) and total > stored else 0
 
 
+def _reported(checkout: Mapping[str, Any]) -> tuple[list[str], int]:
+    """``(stored names, names not stored)`` of one reported checkout: ``count`` (uncapped) less the string names the
+    row stores. A missing or malformed ``files`` / ``count`` (not an int at least the stored list) fails closed: at
+    least one name counts as not stored, so the list never reads as complete."""
+    files, count = checkout.get("files"), checkout.get("count")
+    stored = files if isinstance(files, list) else []
+    names = [f for f in stored if isinstance(f, str)]
+    if isinstance(files, list) and _int(count) and count >= len(stored):
+        return names, count - len(names)
+    return names, len(stored) - len(names) + 1
+
+
 def _condition(row: Mapping[str, Any], roots: Sequence[str], rows: Sequence[Mapping[str, Any]] = ()
                ) -> dict[str, Any]:
     """The ``role_drift`` condition: reported time, the registered slug every reported checkout resolves to (the
     loader replaces each checkout ``path`` by its registered ``repo`` or ``None``; never a host path) and the
     reported file names (`_named`); ``facts_withheld`` counts the names not served (withheld, or beyond what the row
-    stores). The newest re-check of the row (`latest_recheck` over ``rows``) sets ``check`` and ``checked_ms``:
+    stores: `_reported`). The newest re-check of the row (`latest_recheck` over ``rows``) sets ``check`` and ``checked_ms``:
     ``present`` serves the files modified at that check, ``cleared`` none, ``unavailable`` keeps the reported
     names."""
     evidence = row["evidence"]
     checkouts = [c for c in evidence.get("checkouts") or () if isinstance(c, Mapping)]
     slugs = {c.get("repo") for c in checkouts}
     repo = slugs.pop() if len(slugs) == 1 and not evidence.get("copies") else None
-    lists = [c for c in checkouts if isinstance(c.get("files"), list)]
-    facts, withheld = _named([f for c in lists for f in c["files"] if isinstance(f, str)], roots)
+    reported = [_reported(c) for c in checkouts]
+    facts, withheld = _named([f for names, _ in reported for f in names], roots)
     out = {"code": ROLE_DRIFT_DECISION, "reported_ms": row.get("ts_ms"), "check": "not_checked",
            "checked_ms": None, "repo": served_text(repo, 100, roots), "facts": facts,
-           "facts_withheld": withheld + sum(_unstored(c.get("count"), len(c["files"])) for c in lists)}
+           "facts_withheld": withheld + sum(missing for _, missing in reported)}
     latest = None if evidence.get("copies") else latest_recheck(rows, str(row.get("id")))
     if latest is None:
         return out
