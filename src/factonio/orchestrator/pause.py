@@ -1,9 +1,10 @@
 """Workstream pause enforcement on the board: the hold Card, its reconciliation hooks and the read-only snapshot.
 
 The Decision Trail decides whether a Workstream is paused (`verification.pause.pause_state`); the board enforces it.
-One unassigned, ``blocked`` hold Card per pause (``[pause] <workstream>``) parents every non-running, non-terminal Card
-of the Workstream, so Hermes's own dependency gate keeps them unstarted. Only the owner's resume completes it, last; a
-hold still open under a resume marks that resume incomplete (`Resume incomplete`), and the Workstream stays held.
+One unassigned, ``blocked`` hold Card per pause (``[pause] <workstream>``), on the board the pause entry records and
+no other, parents every non-running, non-terminal Card of the Workstream there, so Hermes's own dependency gate keeps
+them unstarted. Only the owner's resume completes it, last; a hold still open under a resume marks that resume
+incomplete (`Resume incomplete`), and the Workstream stays held.
 Reconciliation (`orchestrator.pause_reconcile`) links late Cards on every dispatch tick and Card completion, and the
 ``kanban_task_claimed`` hook parks a claim that slipped through; both decide from the pause / resume row read under
 `board_lock`, and neither ever finishes a resume. The board is written
@@ -224,6 +225,8 @@ def require_start_state(conn: sqlite3.Connection, workstream: str) -> None:
                         (PLUGIN_ID, WORKER_PROFILE)).fetchone():
             raise CardCreationRefused("state_unknown: the Decision Trail is missing while the board holds Factonio "
                                       "Cards, so pause and resume state is lost; refusing to start a Workstream")
+        # shortcut: a start whose Card then fails leaves this empty store behind; harmless (no Factonio Card exists,
+        # so no pause state is lost), removing it needs a Trail delete under every Trail writer's lock.
         if not trail_writable():  # creates the empty store the start row is written to
             raise CardCreationRefused("state_unknown: the Decision Trail cannot be created, so the Workstream start "
                                       "cannot be recorded")

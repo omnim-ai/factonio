@@ -991,6 +991,7 @@ class TestPauseIsBoardScoped(unittest.TestCase):
         from factonio.config.config import kanban_spawn_lock
         from factonio.foundation import store_kanban as sk
         from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator.panel import workstream_status
 
         with isolated_hermes_home(stores=True):
             create_board("other")
@@ -1005,6 +1006,7 @@ class TestPauseIsBoardScoped(unittest.TestCase):
                 sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
             self.assertFalse(A.pause_workstream(WS, board="other")["ok"])
             self.assertEqual(len(_rows("pause_workstream")), 1)
+            self.assertEqual(workstream_status(workstream=WS, board="other")["pause_status"], "Resume incomplete")
 
 
 class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
