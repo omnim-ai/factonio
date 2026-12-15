@@ -207,6 +207,38 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual(_rows("close_workstream"), [])
 
 
+class TestMarkDoneFailClosed(unittest.TestCase):
+    def test_invalid_input_an_unreadable_board_and_a_failed_write_record_nothing(self):
+        from factonio import trail
+        from factonio.orchestrator.workstream_done import mark_workstream_done
+
+        with _home():
+            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
+            _merged(5)
+            for kw in ({"workstream": "../x"}, {"workstream": 7}, {"workstream": WS, "actor": "worker"},
+                       {"workstream": WS, "why": " "}, {"workstream": WS, "why": "a\x00b"}):
+                with self.subTest(kw=kw):
+                    res = mark_workstream_done(**kw)
+                    self.assertEqual((res["ok"], res["done"], res["db_error"]), (False, False, False), res)
+                    self.assertTrue(res["error"])
+            res = mark_workstream_done(WS, idempotency_key="bad key")  # rejected by the Decision Trail
+            self.assertEqual((res["ok"], res["refused"]), (False, False))
+            self.assertIn("whitespace", res["error"])
+            trail.log_decision_idempotent("note", workstream=WS, why="other request", idempotency_key="k-1")
+            res = mark_workstream_done(WS, idempotency_key="k-1")
+            self.assertEqual((res["ok"], res["refused"]), (False, True))
+            with mock.patch("factonio.orchestrator.workstream_done.log_decision_idempotent",
+                            side_effect=sqlite3.OperationalError("disk I/O error")):
+                res = mark_workstream_done(WS)
+            self.assertEqual((res["ok"], res["db_error"]), (False, True))
+            self.assertNotIn("disk", res["error"])
+            self.assertEqual(_rows("close_workstream"), [])
+            _board().write_bytes(b"not a sqlite database" * 64)
+            res = mark_workstream_done(WS)
+            self.assertEqual((res["ok"], res["db_error"], res["not_found"]), (False, True, False))
+            self.assertEqual(_rows("close_workstream"), [])
+
+
 class TestMarkDoneTool(unittest.TestCase):
     def test_owner_tool_marks_done_as_agent_and_worker_sessions_never_get_it(self):
         from factonio.entrypoints import agent_tools, agent_tools_workflow
