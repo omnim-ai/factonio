@@ -18,9 +18,14 @@ import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, us
 import type { DetailState } from './InterventionMore'
 import { FileName, Tone, createdAgo } from './text'
 
-// Wire words this card knows; any other `type` / `provenance` reads as a message without structured context.
+// The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
 const TYPES: ReadonlySet<string> = new Set(['decision', 'blocker', 'message', 'gate'])
 const PROVENANCES: ReadonlySet<string> = new Set(['structured', 'projected', 'legacy', 'unavailable'])
+const CONDITION_CODES: ReadonlySet<string> = new Set(['role_drift'])
+const CHECKS: ReadonlySet<string> = new Set(['not_checked', 'present', 'cleared', 'unavailable'])
+const PARKED_CODES: ReadonlySet<string> = new Set(['block_loop'])
+/** The served id of a message's one generic draft (every other draft belongs to structured context). */
+const GENERIC_DRAFT = 'reply'
 
 const NOTICE = {
   legacy: 'The worker left a message, not a structured request. No options or recommendation were recorded.',
@@ -30,21 +35,42 @@ const NOTICE = {
   older: 'This Factonio backend does not serve decision details. Update Factonio, then reload Hermes. Below is what it did serve.',
 } as const
 
-const ivOf = (item: InboxItemV2): InterventionV2 | null => item.intervention ?? null
+/** Whether every open-enum value of `iv` is one this card knows. */
+const knownEnums = (iv: InterventionV2) => TYPES.has(iv.type) && PROVENANCES.has(iv.provenance)
+  && (iv.condition === null || (CONDITION_CODES.has(iv.condition.code) && CHECKS.has(iv.condition.check)))
+  && (iv.parked === null || PARKED_CODES.has(iv.parked.code))
+
+/**
+ * The intervention as the card presents it (every reader of the card goes through this). Any unknown open-enum value
+ * presents the whole card as a legacy message: no headline, why, recommendation, options or condition, and only the
+ * served generic draft; an `unavailable` request keeps its reason.
+ */
+export function presentedIntervention(item: InboxItemV2): InterventionV2 | null {
+  const iv = item.intervention ?? null
+  if (iv === null || knownEnums(iv)) return iv
+  const unavailable = iv.provenance === 'unavailable'
+  return {
+    ...iv, type: 'message', provenance: unavailable ? 'unavailable' : 'legacy', unavailable_reason: unavailable ? iv.unavailable_reason : null,
+    headline: null, why: null, options: [], recommendation: null, condition: null, parked: null,
+    responses: iv.responses.filter(r => r.id === GENERIC_DRAFT),
+  }
+}
+
+const ivOf = presentedIntervention
 
 /** What structured context is missing, in words; null when the served intervention is complete. */
 export function noticeOf(item: InboxItemV2): string | null {
   const iv = ivOf(item)
   if (iv === null) return NOTICE.older
   if (iv.provenance === 'unavailable') return iv.unavailable_reason === 'unsupported_schema' || iv.unavailable_reason === 'withheld' ? NOTICE[iv.unavailable_reason] : NOTICE.invalid_request
-  return iv.provenance === 'legacy' || !TYPES.has(iv.type) || !PROVENANCES.has(iv.provenance) ? NOTICE.legacy : null
+  return iv.provenance === 'legacy' ? NOTICE.legacy : null
 }
 
 /** The type word: a gate's served kind label, a blocked card's served intervention type (unknown: `Message`). */
 export function typeLabel(item: InboxItemV2, taxonomy: TaxonomyResponse | undefined): string {
   const type = ivOf(item)?.type
   if (item.kind !== 'reply_blocked') return taxonomyLabel(taxonomy, 'inbox_kinds', item.kind)
-  return type !== undefined && TYPES.has(type) && type !== 'gate' ? taxonomyLabel(taxonomy, 'intervention_types', type) : 'Message'
+  return type !== undefined && type !== 'gate' ? taxonomyLabel(taxonomy, 'intervention_types', type) : 'Message'
 }
 
 const OLDER_EFFECT = 'Puts this draft in the chat composer. Nothing is sent or changed until you send it.'
@@ -88,15 +114,13 @@ interface CheckView { tone: string; kind: 'dia' | 'dot' | 'ring'; words: string;
 
 const at = (ms: number | null) => { const a = createdAgo(ms); return a ? ` ${a}` : '' }
 
-/** The state line of a known `check` (unknown, or no registered Repository: as reported, `not_checked`). */
+/** The state line of a `check` (`not_checked`, or no registered Repository: as reported). */
 function checkView(check: string, c: InterventionConditionV2): CheckView {
   if (check === 'present') return { tone: 'warn', kind: 'dia', words: `Still present. Checked${at(c.checked_ms)}.`, files: 'Modified now' }
   if (check === 'cleared') return { tone: 'ok', kind: 'dot', words: `Cleared. Checked${at(c.checked_ms)}. This report is out of date.`, files: null }
   if (check === 'unavailable') return { tone: 'muted', kind: 'ring', words: `The checkout could not be read. Checked${at(c.checked_ms)}.`, files: 'Last reported as modified' }
   return { tone: 'warn', kind: 'dia', words: `Reported${at(c.reported_ms)}. Not checked since.`, files: 'Reported as modified' }
 }
-
-const CHECKS: ReadonlySet<string> = new Set(['present', 'cleared', 'unavailable'])
 
 /** The served file names under the state line and how many were withheld; cleared: that none is modified now. */
 function Files({ c, label }: { c: InterventionConditionV2; label: string | null }) {
@@ -115,7 +139,7 @@ function Files({ c, label }: { c: InterventionConditionV2; label: string | null 
 /** A blocker's reported condition: one state line, then its files; `throttled`: the last press returned a stored check. */
 function Condition({ c, throttled }: { c: InterventionConditionV2; throttled: boolean }) {
   // No registered Repository: nothing was or can be checked, so it reads as reported.
-  const check = c.repo !== null && CHECKS.has(c.check) ? c.check : 'not_checked'
+  const check = c.repo === null ? 'not_checked' : c.check
   const v = checkView(check, c)
   return <div className="fc2-iv-sec" data-check={check} data-repo={c.repo === null ? 'none' : 'known'}>
     <p key="s" className="fc2-iv-state"><Tone key="g" tone={v.tone} kind={v.kind} /><span key="t">{v.words}</span></p>

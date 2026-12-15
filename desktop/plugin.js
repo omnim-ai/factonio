@@ -7144,10 +7144,10 @@ var Tone = ({ tone, kind, label }) => /* @__PURE__ */ jsx30("span", {
     label
   })
 });
-var FORMAT_CHARS = /([\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF])/;
+var HIDDEN_CHARS = /([\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}])/u;
 var codePoint = (ch) => `U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`;
 function FileName({ name }) {
-  const parts = name.split(FORMAT_CHARS);
+  const parts = name.split(HIDDEN_CHARS);
   return /* @__PURE__ */ jsx30("code", {
     className: "fc2-mono fc2-iv-file",
     "data-part": "file",
@@ -7491,6 +7491,10 @@ function DetailStatus({ detail, messageMissing }) {
 import { jsx as jsx32, jsxs as jsxs27, Fragment as Fragment2 } from "react/jsx-runtime";
 var TYPES = new Set(["decision", "blocker", "message", "gate"]);
 var PROVENANCES = new Set(["structured", "projected", "legacy", "unavailable"]);
+var CONDITION_CODES = new Set(["role_drift"]);
+var CHECKS = new Set(["not_checked", "present", "cleared", "unavailable"]);
+var PARKED_CODES = new Set(["block_loop"]);
+var GENERIC_DRAFT = "reply";
 var NOTICE = {
   legacy: "The worker left a message, not a structured request. No options or recommendation were recorded.",
   invalid_request: "The worker’s request could not be read, so its options are not shown. Its message is below.",
@@ -7498,20 +7502,40 @@ var NOTICE = {
   withheld: "Part of the worker’s request is withheld by the information barrier, so the request is not shown. What can be shown of its message is below.",
   older: "This Factonio backend does not serve decision details. Update Factonio, then reload Hermes. Below is what it did serve."
 };
-var ivOf = (item) => item.intervention ?? null;
+var knownEnums = (iv) => TYPES.has(iv.type) && PROVENANCES.has(iv.provenance) && (iv.condition === null || CONDITION_CODES.has(iv.condition.code) && CHECKS.has(iv.condition.check)) && (iv.parked === null || PARKED_CODES.has(iv.parked.code));
+function presentedIntervention(item) {
+  const iv = item.intervention ?? null;
+  if (iv === null || knownEnums(iv))
+    return iv;
+  const unavailable = iv.provenance === "unavailable";
+  return {
+    ...iv,
+    type: "message",
+    provenance: unavailable ? "unavailable" : "legacy",
+    unavailable_reason: unavailable ? iv.unavailable_reason : null,
+    headline: null,
+    why: null,
+    options: [],
+    recommendation: null,
+    condition: null,
+    parked: null,
+    responses: iv.responses.filter((r) => r.id === GENERIC_DRAFT)
+  };
+}
+var ivOf = presentedIntervention;
 function noticeOf(item) {
   const iv = ivOf(item);
   if (iv === null)
     return NOTICE.older;
   if (iv.provenance === "unavailable")
     return iv.unavailable_reason === "unsupported_schema" || iv.unavailable_reason === "withheld" ? NOTICE[iv.unavailable_reason] : NOTICE.invalid_request;
-  return iv.provenance === "legacy" || !TYPES.has(iv.type) || !PROVENANCES.has(iv.provenance) ? NOTICE.legacy : null;
+  return iv.provenance === "legacy" ? NOTICE.legacy : null;
 }
 function typeLabel(item, taxonomy) {
   const type = ivOf(item)?.type;
   if (item.kind !== "reply_blocked")
     return taxonomyLabel(taxonomy, "inbox_kinds", item.kind);
-  return type !== undefined && TYPES.has(type) && type !== "gate" ? taxonomyLabel(taxonomy, "intervention_types", type) : "Message";
+  return type !== undefined && type !== "gate" ? taxonomyLabel(taxonomy, "intervention_types", type) : "Message";
 }
 var OLDER_EFFECT = "Puts this draft in the chat composer. Nothing is sent or changed until you send it.";
 function responsesOf(item) {
@@ -7581,7 +7605,6 @@ function checkView(check, c) {
     return { tone: "muted", kind: "ring", words: `The checkout could not be read. Checked${at(c.checked_ms)}.`, files: "Last reported as modified" };
   return { tone: "warn", kind: "dia", words: `Reported${at(c.reported_ms)}. Not checked since.`, files: "Reported as modified" };
 }
-var CHECKS = new Set(["present", "cleared", "unavailable"]);
 function Files({ c, label }) {
   const where = c.repo === null ? "" : ` in ${c.repo}`;
   if (label === null)
@@ -7611,7 +7634,7 @@ function Files({ c, label }) {
   });
 }
 function Condition({ c, throttled }) {
-  const check = c.repo !== null && CHECKS.has(c.check) ? c.check : "not_checked";
+  const check = c.repo === null ? "not_checked" : c.check;
   const v = checkView(check, c);
   return /* @__PURE__ */ jsxs27("div", {
     className: "fc2-iv-sec",

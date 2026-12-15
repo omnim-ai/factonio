@@ -519,6 +519,11 @@ describe('Work tab: the intervention card', () => {
     again(m)
     c = card(again(m))
     expect([last()?.queryKey.slice(5), find(c, byAttr('data-state', 'error'))]).toEqual([['', ''], null])
+    // A later refresh of that page fails: the page read before stays, with the paused note, and no error replaces it.
+    answer = () => ({ data: detailOf(blocker(), { prior: [prior], prior_total: 21, prior_next: 'pc:20' }), isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'x', message: 'down' } } } })
+    c = card(again(m))
+    expect([normText(get(c, hasCls('fc2-iv-more'))).startsWith('Live updates paused · retrying'), find(c, byAttr('data-state', 'error')), findAll(c, hasCls('fc2-iv-prior')).length, m.posts()])
+      .toEqual([true, null, 1, []])
   })
 
   test('a blocker: reported with its age and files, Check again filled (its consequence shown), no reply wording; parked', async () => {
@@ -551,8 +556,7 @@ describe('Work tab: the intervention card', () => {
       .toEqual(['Cleared. Checked 1m ago. This report is out of date. No tracked file is modified in omnim-ai-factonio now.', ['Why it matters', 'Who can act', 'responses', 'actions', 'more'], ['Draft resume request'], []])
     expect(normText(get(shown({ check: 'present', checked_ms: checked, facts: [], facts_withheld: 1 }), byAttr('data-check', 'present')))).toBe('Still present. Checked 1m ago. 1 file name is withheld by the information barrier.')
     expect(normText(get(shown({ check: 'unavailable', checked_ms: checked }), byAttr('data-check', 'unavailable')))).toBe('The checkout could not be read. Checked 1m ago. Last reported as modified in omnim-ai-factonio: AGENTS.md README.md')
-    // An unknown check, or a report naming no registered Repository, reads as reported.
-    expect(get(shown({ check: 'later' }), n => n.props['data-check'] !== undefined).props['data-check']).toBe('not_checked')
+    // A report naming no registered Repository reads as reported.
     const none = get(shown({ check: 'present', repo: null }), n => n.props['data-check'] !== undefined)
     expect([none.props['data-repo'], normText(none)]).toEqual(['none', 'Reported 42m ago. Not checked since. Reported as modified: AGENTS.md README.md'])
   })
@@ -565,6 +569,23 @@ describe('Work tab: the intervention card', () => {
     const runs = (f: HostNode) => (f.props['children'] as unknown[]).filter(p => p !== '').map(p => (typeof p === 'string' ? p : `[${String((p as HostNode).props['data-mark'])}]`))
     expect(files.map(runs)).toEqual([['  two  spaces.md'], ['evil', '[U+202E]', 'gnp.js'], ['a', '[U+2066]', 'b', '[U+2069]', '[U+200E]', '[U+200F]', '.md'], ['x\\x0ay.md'], ['<b>tag</b>.md']])
     expect(files.some(f => /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(text(f).replace(/U\+[0-9A-F]{4}/g, '')))).toBe(false)
+  })
+
+  test('file names: every format (Cf), line / paragraph separator, control and default-ignorable code point is a visible marker', () => {
+    const hidden: string[] = []
+    for (let cp = 0; cp <= 0x10ffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue
+      const ch = String.fromCodePoint(cp)
+      if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(ch) && !/\p{Cn}/u.test(ch)) hidden.push(ch)
+    }
+    const hex = (ch: string) => `U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}`
+    // The ones a verifier found shown as nothing, among every Cf code point.
+    expect(['\u061C', '\u00AD', '\u206A', '\u2028', '\u2029', '\u3164', '\uFE0F', '\u{E0041}'].every(ch => hidden.includes(ch))).toBe(true)
+    expect(hidden.length).toBeGreaterThan(400)
+    cardEnv([blocker({ facts: hidden.map(ch => `a${ch}b`) })])
+    const files = findAll(card(at(mountArea('page'), `#/factonio?tab=work&item=${B_ID}`)), byAttr('data-part', 'file')).map(h => h.node)
+    const runs = (f: HostNode) => (f.props['children'] as unknown[]).filter(p => p !== '').map(p => (typeof p === 'string' ? p : `[${String((p as HostNode).props['data-mark'])}]`))
+    expect(files.map(runs)).toEqual(hidden.map(ch => ['a', `[${hex(ch)}]`, 'b']))
   })
 
   test('missing context: legacy and each unavailable reason say what is missing, show the served message and only the generic draft', () => {
@@ -591,6 +612,55 @@ describe('Work tab: the intervention card', () => {
     // An unknown type or provenance reads as a message without structured context.
     const odd = notice(legacy({ intervention: { ...(legacy() as Rec)['intervention'] as Rec, type: 'poll', provenance: 'future' } }))
     expect([normText(get(odd, byAttr('data-part', 'notice'))).startsWith('The worker left a message'), normText(get(odd, hasCls('fc2-iv-meta'))).split(' · ')[0]]).toEqual([true, 'Message'])
+  })
+
+  // Every open enum filled in: a decision with a recommendation, options and their drafts, a condition, parked, a message.
+  const REPLY_DRAFT = { id: 'reply', label: 'Draft a reply', effect: EFFECT, draft: 'Re: Factonio card t_dddd4444 (Define: cold-start budget)\n\nMy reply: ' }
+  const COND: Rec = { code: 'role_drift', reported_ms: Date.now() - 60000, check: 'present', checked_ms: Date.now(), repo: 'omnim-ai-factonio', facts: ['AGENTS.md'], facts_withheld: 0 }
+  const FULL: Rec = { ...(DECISION as Rec)['intervention'] as Rec, parked: { code: 'block_loop', recurrences: 2, limit: null }, condition: COND,
+    responses: [...OPTIONS.map(draftOf), REPLY_DRAFT] }
+  const shownWith = (over: Rec, d: QueryResult = LOADING) => {
+    const it = { ...DECISION, intervention: { ...FULL, ...over } }
+    cardEnv([it], d)
+    const m = mountArea('page')
+    return { m, c: card(at(m, `#/factonio?tab=work&item=${DECISION.id}`)) }
+  }
+  const structure = (c: HostNode) => ({
+    options: findAll(c, n => n.props['data-option'] !== undefined).length,
+    drafts: findAll(c, byAttr('data-action', 'draft-response')).map(h => String(h.node.props['data-response'])),
+    secs: findAll(c, n => typeof n.props['data-sec'] === 'string').map(h => String(h.node.props['data-sec'])),
+    condition: find(c, n => n.props['data-check'] !== undefined) !== null,
+    parked: find(c, byAttr('data-part', 'parked')) !== null,
+  })
+
+  test('an unknown type, provenance, condition code or check, or parked code: the whole card is a message, its notice, the full message, one generic draft', () => {
+    const unknowns: Rec[] = [{ type: 'future_choice' }, { provenance: 'future_source' }, { condition: { ...COND, check: 'later' } }, { condition: { ...COND, code: 'new_guard' } },
+      { parked: { code: 'new_park', recurrences: 1, limit: null } }]
+    for (const over of unknowns) {
+      const { m, c } = shownWith(over, ok(detailOf(DECISION)))
+      expect([structure(c), normText(get(c, hasCls('fc2-iv-headline'))), normText(get(c, hasCls('fc2-iv-meta'))).split(' · ')[0], normText(get(c, byAttr('data-part', 'notice')))]).toEqual([
+        { options: 0, drafts: ['reply'], secs: ['Who can act'], condition: false, parked: false }, DECISION.title, 'Message',
+        'The worker left a message, not a structured request. No options or recommendation were recorded.'])
+      expect([c.props['data-type'], discs(c)[0], get(c, n => n.type === 'pre').props['children'], filled(c), normText(c).includes('Restart at 1x'), m.posts()])
+        .toEqual(['message', ['Worker message', 'true'], 'Should the export keep the old column order,\nor follow the new schema?', ['Draft a reply'], false, []])
+    }
+    // An unknown type on an unavailable request keeps its reason; the served start of the message shows before the detail.
+    const { c } = shownWith({ type: 'future_choice', provenance: 'unavailable', unavailable_reason: 'withheld' })
+    expect([structure(c).options, normText(get(c, byAttr('data-part', 'notice'))).startsWith('Part of the worker\u2019s request is withheld'), normText(get(c, byAttr('data-sec', 'Worker message')))])
+      .toEqual([0, true, 'Worker message Which cold cases?'])
+  })
+
+  test('property: every known type, provenance and check keeps the served structure (options, drafts, condition, parked)', () => {
+    for (const type of ['decision', 'blocker', 'message', 'gate']) {
+      for (const provenance of ['structured', 'projected']) {
+        for (const check of ['not_checked', 'present', 'cleared', 'unavailable']) {
+          const { c } = shownWith({ type, provenance, condition: { ...COND, check } })
+          const got = structure(c)
+          expect([c.props['data-type'], c.props['data-provenance'], find(c, byAttr('data-part', 'notice')), got.options, got.drafts, got.condition, got.parked, get(c, n => n.props['data-check'] !== undefined).props['data-check']])
+            .toEqual([type, provenance, null, OPTIONS.length, [...OPTIONS.map(o => o.id), 'reply'], true, true, check])
+        }
+      }
+    }
   })
 })
 

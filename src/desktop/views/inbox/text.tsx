@@ -11,18 +11,19 @@ export const createdAgo = (ms: number | null | undefined): string | null => (ms 
 export const Tone = ({ tone, kind, label }: { tone: string; kind: GlyphKind; label?: string }) =>
   <span className="fc2-tone" data-tone={tone}><Glyph kind={kind} label={label} /></span>
 
-// Bidi embeddings, overrides and isolates, the directional marks and the invisible joiners / word joiners: each one
-// could make a name look like another, so it is shown as a marker instead of acting on the text.
-const FORMAT_CHARS = /([\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF])/
+// Every character that does not show as itself: controls, format characters (bidi marks, embeddings, overrides and
+// isolates, soft hyphen, joiners, tags), line / paragraph separators and the other default-ignorable code points
+// (fillers, variation selectors). Any of them could make a name look like another, so each one shows as a marker.
+const HIDDEN_CHARS = /([\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}])/u
 
 const codePoint = (ch: string) => `U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}`
 
 /**
  * A served file name (already escaped by the server) as text: monospace, spaces kept, wrapping anywhere, isolated from
- * the text around it; every bidi or invisible format character renders as a visible `U+XXXX` marker.
+ * the text around it; every control, bidi, format or other invisible character renders as a visible `U+XXXX` marker.
  */
 export function FileName({ name }: { name: string }) {
-  const parts = name.split(FORMAT_CHARS)
+  const parts = name.split(HIDDEN_CHARS)
   return <code className="fc2-mono fc2-iv-file" data-part="file">
     {parts.map((p, i) => (i % 2 === 1
       ? <span key={i} className="fc2-iv-mark" data-mark={codePoint(p)} title={codePoint(p)}>{codePoint(p)}</span>
