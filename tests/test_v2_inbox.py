@@ -245,6 +245,10 @@ class TestRequestKey(unittest.TestCase):
         self.assertNotEqual(*keys)
         again = self._brief({"id": 40, "run_id": None, "kind": "blocked", "payload": {}}, replies=2, reason="x")
         self.assertEqual(again["request_key"], keys[0])
+        # The documented `null` example is a block lacking a card id or an integer block event id, never a run-less one.
+        doc = (PLUGIN_ROOT / "docs" / "cli-and-tools.md").read_text(encoding="utf-8")
+        self.assertIn("`null` without a stable identity, e.g. a block lacking a card id or an integer block event id:", doc)
+        self.assertNotIn("block without a run", doc)
 
     def test_a_gate_key_moves_with_its_pinned_version_and_the_brief_reads_no_store(self):
         with mock.patch("sqlite3.connect", side_effect=AssertionError("no I/O")):
