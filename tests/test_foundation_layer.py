@@ -501,14 +501,14 @@ class TestGitCli(unittest.TestCase):
             root = Path(os.path.realpath(tmp)) / "r"
             root.mkdir()
             _git(root, "init", "-q")
-            names = [os.fsdecode(b"a\xffb"), os.fsdecode(b"a\xfeb")]
+            names = [os.fsdecode(b"a\xffb"), os.fsdecode(b"a\xfeb"), "a\\xffb", "c\\d"]
             for name in names:
                 (root / name).write_text("x\n")
             _commit_all(root, "i")
             for name in names:
                 (root / name).write_text("y\n")
             r, common = str(root), str(root / ".git")
-            self.assertEqual(inert_status_paths(r, common, common), ("a\\xfeb", "a\\xffb"))
+            self.assertEqual(inert_status_paths(r, common, common), ("a\\\\xffb", "a\\xfeb", "a\\xffb", "c\\\\d"))
             _commit_all(root, "j")
             self.assertEqual(inert_status_paths(r, common, common), ())
             _git(root, "update-index", "--add", "--cacheinfo",

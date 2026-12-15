@@ -1878,6 +1878,30 @@ class TestRecheckRoute(unittest.TestCase):
             cond = _items()["t_un"]["intervention"]["condition"]
             self.assertEqual((cond["check"], cond["facts"]), ("unavailable", ["AGENTS.md", "AGENTS.md"]))
 
+    def test_names_a_display_escape_would_merge_stay_two_facts(self):
+        from tests._harness_fixtures import _commit_all
+
+        with _store() as (home, conn):
+            ti._register(home)
+            local = home / "dev" / "sample"
+            shutil.rmtree(local)
+            _git_checkout(local)
+            names = [os.fsdecode(b"a\xffb"), "a\\xffb", "c\\d"]  # a 0xFF byte, its literal spelling, a backslash
+            for name in names:
+                (local / name).write_text("x\n")
+            _commit_all(local, "names")
+            for name in names:
+                (local / name).write_text("y\n")
+            _drift(home, conn, "t_nm", [local])
+            item = _items()["t_nm"]
+            self.assertEqual(_recheck(item["id"], {})[1]["check"], "present")
+            [row] = _rows("t_nm")
+            served = ["a\\\\xffb", "a\\xffb", "c\\\\d"]
+            self.assertEqual((row["evidence"]["files"], row["evidence"]["total"]), (served, 3))
+            detail = fx._client()[1].get(f"{fx.API}/v2/inbox/{item['id']}").json()["item"]
+            for cond in (_items()["t_nm"]["intervention"]["condition"], detail["intervention"]["condition"]):
+                self.assertEqual((cond["facts"], cond["facts_withheld"]), (served, 0))
+
     def test_list_reads_keep_a_constant_query_count_with_recheck_rows(self):
         from factonio import trail
 

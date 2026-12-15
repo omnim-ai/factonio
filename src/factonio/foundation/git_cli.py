@@ -360,7 +360,7 @@ def inert_status_paths(work_tree: str, git_dir: str, common_dir: str, *, timeout
     (it would read, or lazily fetch, blob contents). ``RuntimeError`` when git cannot run, times out or fails (an
     unborn ``HEAD`` too), and when the index or ``HEAD`` holds an entry whose edits status would not show
     (`hidden_index_entries`, `head_gitlinks`: nested repositories are never entered, so "nothing modified" cannot
-    be confirmed). Names are distinct per raw path; bytes that are not UTF-8 are served as ``\\xNN`` escapes.
+    be confirmed). Names are distinct per raw path (`escaped_name`).
 
     shortcut: with filters off, a stat-dirty file whose clean filter (e.g. Git LFS) normalizes it reads as modified
     (errs toward ``present``, never ``cleared``); upgrade to per-filter inert reads if that misleads owners."""
@@ -391,8 +391,15 @@ def inert_status_paths(work_tree: str, git_dir: str, common_dir: str, *, timeout
                       runner=runner, capture_errors=True)
     if proc.returncode != 0:
         raise RuntimeError(f"git status exited {proc.returncode}")
-    raw = sorted({path for _, path in parse_status_z(os.fsdecode(proc.stdout))})  # surrogateescape: bytes stay distinct
-    return tuple(os.fsencode(path).decode("utf-8", "backslashreplace") for path in raw)
+    status = parse_status_z(proc.stdout.decode("utf-8", "surrogateescape"))
+    raw = sorted({path.encode("utf-8", "surrogateescape") for _, path in status})
+    return tuple(escaped_name(path) for path in raw)
+
+
+def escaped_name(raw: bytes) -> str:
+    """The injective display form of a raw path (``\\`` doubled, bytes that are not UTF-8 as ``\\xNN``), so
+    distinct raw paths never share a served or stored name."""
+    return raw.replace(b"\\", b"\\\\").decode("utf-8", "backslashreplace")
 
 
 def git_err(proc: subprocess.CompletedProcess, what: str) -> str:
