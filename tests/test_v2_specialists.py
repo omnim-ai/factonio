@@ -347,6 +347,18 @@ class TestCrossWorkstreamRoster(_Home):
         self.assertGreater(index.call_args.kwargs["after"], 0)  # only the rows appended since the kept index
         self._parity(views[WS]["units"][0]["specialist_review"], "blocked")
 
+    def test_a_view_persisted_without_rosters_is_re_projected_after_a_restart_once_one_appears(self):
+        from tests import test_projection_store as ps
+
+        self._remove_policy()
+        memo.clear()
+        self.assertIsNone(fx._grain_read()[1][WS]["units"][0]["specialist_review"])  # inert: persisted
+        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS)["sdk"], "pass", "sdk")
+        ps._restart()
+        projected, views = fx._grain_read()
+        self.assertIn(WS, projected)
+        self._parity(views[WS]["units"][0]["specialist_review"], "blocked")
+
     def _unit_of(self, pr: int) -> Any:
         units = self._client().get(f"{API}/v2/workstreams/{WS}").json()["units"]
         [unit] = [u for u in units if u["key"] == f"pr:{lg.REPO}#{pr}"]
@@ -379,13 +391,17 @@ class TestCrossWorkstreamRoster(_Home):
         rows = [("acme-sample", "spawn_verify", "x", json.dumps({"pr_number": n, "specialists": {}})) for n in (1, 2)]
         conn.executemany("INSERT INTO decisions VALUES (?, ?, ?, ?)", rows)
         anchors = {1: "a1", 2: "a2"}
+
+        def anchor(rowid: int) -> str:
+            return anchors[rowid]
+
         with mock.patch.object(specialists, "roster_index", wraps=sg.roster_index) as read:
-            first = specialists.rosters(conn, identity="i", upto=1, anchor=anchors.get)
+            first = specialists.rosters(conn, identity="i", upto=1, anchor=anchor)
             specialists.keep_rosters("i", 1, "a1", first)
-            self.assertIs(specialists.rosters(conn, identity="i", upto=1, anchor=anchors.get), first)
-            grown = specialists.rosters(conn, identity="i", upto=2, anchor=anchors.get)
+            self.assertIs(specialists.rosters(conn, identity="i", upto=1, anchor=anchor), first)
+            grown = specialists.rosters(conn, identity="i", upto=2, anchor=anchor)
             anchors[1] = "recreated"
-            fresh = specialists.rosters(conn, identity="i", upto=2, anchor=anchors.get)
+            fresh = specialists.rosters(conn, identity="i", upto=2, anchor=anchor)
         self.assertEqual([c.kwargs["after"] for c in read.call_args_list], [0, 1, 0])
         self.assertEqual({t for _, t in grown.rostered}, {("pr", 1), ("pr", 2)})
         self.assertEqual(fresh, grown)
