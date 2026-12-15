@@ -23,9 +23,9 @@ Candidate ``evidence`` schema (every field optional; a malformed field is ``unme
 
 Evaluator-owned ``expect``: ``{"head_sha": <target>, "verdict": <expected verify verdict>,
 "checks": {<check id>: "met" | "unmet"}, "change": <the Change a build Retry continues>}``; ``change`` adds the
-binding ``same_change`` check, comparing forge host, repository and Change kind (a bare number is compared only
-within a known repository). A define ``handoff`` with ``planned_units`` must match the Task DAG's top-level Unit
-count. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
+binding ``same_change`` check, comparing forge host, repository and Change kind (``pr_number`` is a pull request,
+``mr_number`` a merge request; a bare number is compared only within a known repository). The Task DAG's top-level
+Unit count must match the define ``handoff``'s ``planned_units``; an omitted count leaves it ``unknown``. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
 taken as transcribed: commands are not re-run.
 """
 
@@ -160,11 +160,14 @@ _DAG_TITLE = re.compile(r"task dag", re.IGNORECASE)
 
 
 def _task_dag(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
-    """A Task DAG section with items whose Unit count equals the handoff's ``planned_units`` when one is reported."""
+    """A Task DAG section whose top-level Unit count equals the handoff's ``planned_units``: an omitted handoff or
+    count is not evidence of a match (``unknown``); an empty handoff or an invalid or different count is unmet."""
     found, detail = _spec_section(r"task dag", "Task DAG")(ev, expect)
     h = ev.get("handoff")
-    if found != "met" or h is None:
+    if found != "met":
         return found, detail
+    if h is None or (isinstance(h, Mapping) and h and h.get("planned_units") is None):
+        return None, "no reported planned_units to match the Task DAG against"
     planned = h.get("planned_units") if isinstance(h, Mapping) else None
     if not _positive_int(planned):
         return "unmet", "handoff lacks a positive planned_units"
@@ -300,6 +303,7 @@ _CHANGE_URL_RE = re.compile(
 _CHANGE_SHORT_RE = re.compile(r"^([\w.-]+(?:/[\w.-]+)+)([#!])([1-9]\d*)$")
 _REPO_RE = re.compile(r"^[\w.-]+(?:/[\w.-]+)+$")
 _BARE_RE = re.compile(r"^#?([1-9]\d*)$")
+_KEY_KINDS = {"pr_number": "pull", "mr_number": "merge_requests"}
 
 # (host, repository, kind, number, opaque id); None where the reference does not say.
 ChangeRef = tuple[Optional[str], Optional[str], Optional[str], Optional[int], Optional[str]]
@@ -341,10 +345,16 @@ def _reported_changes(fields: Mapping[str, Any]) -> tuple[Optional[str], list[Ch
     repo = fields.get("repo")
     if repo is not None and not (isinstance(repo, str) and _REPO_RE.match(repo.strip())):
         return "handoff repo is malformed", []
-    parsed = [_parse_change(fields[k]) for k in _CHANGE_KEYS if fields.get(k) is not None]
-    refs = [ref for ref in parsed if ref is not None]
-    if len(refs) < len(parsed):
-        return "handoff carries a malformed Change reference", []
+    refs: list[ChangeRef] = []
+    for key in (k for k in _CHANGE_KEYS if fields.get(k) is not None):
+        ref, kind = _parse_change(fields[key]), _KEY_KINDS.get(key)
+        if ref is None:
+            return "handoff carries a malformed Change reference", []
+        if kind is not None and ref[4] is None:
+            if ref[2] not in (None, kind):
+                return f"handoff {key} names a different kind of Change", []
+            ref = (ref[0], ref[1], kind, ref[3], None)
+        refs.append(ref)
     if repo is None:
         return None, refs
     context = repo.strip().lower()

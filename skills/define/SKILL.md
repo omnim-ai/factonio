@@ -93,7 +93,7 @@ Zero Technical approach, internal names, Task DAG, or `holdout/` content. Scope 
 
 ### 3. Author Hidden Holdout Checks
 
-Write 2-5 prose `.md` scenarios under `holdout/`, each with **Setup**, **Action**, **Expected result**, and **Failure signal**, on edge cases and seams.
+Write a few prose `.md` scenarios under `holdout/` on edge cases and seams, each stating setup, action, expected result and failure signal.
 
 - **Prose only, never executable:** never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh` scripts under `holdout/`; nothing there is ever executed. Executable `mode: bug` proof lives in `repro/`.
 - **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads and output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
@@ -112,7 +112,7 @@ When the Card says `Escaped from: <card>`, `spec.md` MUST carry, before the Task
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a 2-sentence `summary` and `metadata`: `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios"), never scrubbed to `[redacted]`.
+Call `kanban_complete` with a concise, complete `summary` and `metadata`: `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios"), never scrubbed to `[redacted]`.
 
 **Done when** `kanban_complete` succeeds; fix each check a refusal names, then retry.
 

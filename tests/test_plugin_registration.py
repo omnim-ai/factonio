@@ -437,8 +437,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**No unjustified suppressions:**",
             "**Behavioral tests:**",
             "**Small verifiable commits:**",
-            "#### PR Briefing Template (<=40 lines)",
-            "**at most 40 lines**",
+            "#### PR Briefing Template (suggested)",
+            "(e.g. **at most 40 lines**); a Repository template wins",
         ), "implement skill")
         template = text.split("#### PR Briefing Template", 1)[1].split("### 3b.", 1)[0]
         headings = ["## Why", "## What changed", "## Scope", "## Tradeoffs", "## Blast Radius", "## Verification"]
@@ -1017,7 +1017,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         local = text.split("### 2d. Local-Only Delivery (`publish_policy: ask`)", 1)[1].split("\n### ", 1)[0]
         self._assert_all_in(local, (
             "**NEVER run `git push` or `gh pr create`**",
-            "`<= 40`-line briefing",
+            "a concise briefing in metadata",
             "`branch`, `base_branch`, `head_sha`",
             "`pr_title`, and `pr_body`",
             "**Local-only Retries:**",
@@ -1123,8 +1123,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         rungs = [build.index(f"({n}) ") for n in range(1, 7)]
         self.assertEqual(rungs, sorted(rungs), "ladder rungs out of order")
         hygiene = step("### 2b. Pre-PR Code and Comment Hygiene")
-        self.assertIn("`shortcut: <the limit>, <when to upgrade>`", hygiene)
-        self.assertLess(hygiene.index("**Strip comment bloat:**"), hygiene.index("**Explicit `shortcut:` comments:**"))
+        self.assertIn("states its limit and when to upgrade (suggested: a `shortcut:", hygiene)
+        self.assertLess(hygiene.index("**Strip comment bloat:**"), hygiene.index("**Visible limitations:**"))
         template = text.split("#### PR Briefing Template", 1)[1].split("### 3b.", 1)[0]
         self.assertIn("residual risk", template.split("## Tradeoffs", 1)[1].split("## Blast Radius", 1)[0])
         self.assertIn("Skipped / not checked", template.split("## Verification", 1)[1])
@@ -1184,7 +1184,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "### Minimal diff & root-cause discipline", "### Never-cut safety floor",
             "Never cut trust-boundary validation", "Failing Bug Regression Test (from define)", "prove-red",
         ), "reference Build")
-        self.assertIn("`shortcut: <the limit>, <when to upgrade>`", section("Code and comment hygiene (long form)"))
+        self.assertIn("where it has none, a suggested form is one comment `shortcut:", section("Code and comment hygiene (long form)"))
         publish = section("Publish or update the PR (long form)")
         self._assert_all_in(publish, ("### Residual risk & skipped checks", "`## Tradeoffs`", "`## Verification`",
                                       "`kanban_complete` `summary`"), "reference Publish")

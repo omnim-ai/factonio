@@ -118,7 +118,7 @@ A `bug` Workstream's Define Card authors one failing regression test under `runs
 
    Use the `--base` the Build Card renders: the target base branch itself for a `local` forge, `origin/<base>` for GitHub / GitLab.
 
-   `red_proven: true` is the proof; quote the command and outcome under the PR briefing's Verification heading. When the Repository cannot run `prove-red`, run the command on a base checkout yourself and record the failing exit code.
+   `red_proven: true` is the proof; quote the command and outcome in the PR briefing. When the Repository cannot run `prove-red`, run the command on a base checkout yourself and record the failing exit code.
 3. Fix the bug. Never delete, skip, `xfail`, or loosen the regression test's assertions to make it pass; a test that is wrong is a Specification question (`needs_input`), not something to edit away.
 4. Report `repro_test_path` (the committed Repository path) and the `prove-red` outcome in completion metadata `checks_run`.
 
@@ -149,8 +149,8 @@ The diff holds each fail-closed point:
 Your diff against the base (`origin/<default_branch>...HEAD`) is clean:
 
 - Strip comment bloat: delete comments that narrate what the next line does, describe your debugging journey, or explain a workaround that no longer exists. Keep comments that state a non-obvious *why* (invariant, external constraint, linked issue).
-- Explicit `shortcut:` comments: every deliberate shortcut with a known limit carries one comment in the form `shortcut: <the limit>, <when to upgrade>`, so the next reader sees the ceiling and the trigger to revisit it. Example: `# shortcut: linear scan over at most ~200 Cards, switch to an index if boards grow past 1k`. Unmarked shortcuts read as oversights; marked ones are decisions. Also list them under the PR briefing's Tradeoffs heading.
-- No unjustified suppressions: remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests, and widened `except`/`catch` blocks unless each carries a one-line justification tied to a real constraint.
+- Visible limitations: every deliberate shortcut with a known limit states that limit and when to upgrade where the next reader meets it, so it reads as a decision rather than an oversight. Follow the Repository's own convention; where it has none, a suggested form is one comment `shortcut: <the limit>, <when to upgrade>` (e.g. `# shortcut: linear scan over at most ~200 Cards, switch to an index if boards grow past 1k`), also listed under the PR briefing's Tradeoffs.
+- No unjustified suppressions: remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests, and widened `except`/`catch` blocks unless each carries a justification tied to a real constraint.
 - Behavioral tests: tests assert observable behavior (return values, state transitions, CLI exit codes, API responses), not that an internal helper was merely called.
 - Small verifiable commits: prefer commits that each build, pass tests and do one thing, with mechanical moves/renames apart from behavior changes.
 - Test placement (suggestions; any placement that keeps the tests findable and passing is acceptable, except a destination `spec.md` or a `repro/` regression test names, which binds):
@@ -174,7 +174,7 @@ When the Card says `Publish policy: ask` (or carries a `## Local-Only Delivery (
 
 - Commit on the local Worktree branch and run the Repository's local build, lint, and test commands as usual.
 - Never run `git push`, `gh pr create` or `glab mr create` (and never call `factonio_publish_change`); skip the push, Change, and CI steps. The Orchestrator publishes the exact verified SHA later with `factonio_publish_change`.
-- Prepare the PR title and a `<= 40`-line briefing using the PR Briefing Template, but keep them in Card metadata instead of a forge Change.
+- Prepare the PR title and a concise briefing (the PR Briefing Template is a suggested shape), but keep them in Card metadata instead of a forge Change.
 - Complete with `branch`, `base_branch`, `head_sha` (full SHA of the committed tip, `git rev-parse HEAD`), `pr_title`, and `pr_body` in `kanban_complete` metadata.
 - Local-only Retries: when local Verify rejects, commit the fix on the same local branch (still no push or PR), re-run local checks, and report the new `head_sha`. Do not rewrite history the verifiers already saw unless the Card asks for it.
 
@@ -192,15 +192,15 @@ The Card's `## Change Publication (forge: ...)` section carries the exact create
 4. Capture the live Change number, URL, and `head_sha` once via `factonio_change_gate(repo, change_id)`.
 5. **Never sleep-poll pending CI:** once local tests and `.factonio/` pre-flight pass and the branch is pushed, complete the Card immediately so the worker slot is freed (the orchestrator tracks pending forge CI via `factonio_change_gate` and Mechanical Verification). Only inspect `gh run view <id> --log-failed`, fix, and push when CI has already failed or on a CI-fix Retry (up to `max_retries`).
 
-Keep the PR body a crisp briefing of at most 40 lines that a reviewer can read in one pass. Drop any heading that would be empty. Put verbose logs, full test output, or long traces in a PR comment or a linked file, not in the body.
+Keep the PR body a crisp briefing a reviewer can read in one pass (suggested: at most 40 lines; a Repository PR template wins). Drop any heading that would be empty. Put verbose logs, full test output, or long traces in a PR comment or a linked file, not in the body.
 
 ### Residual risk & skipped checks
 
-State what was skipped or not checked and any risk a reviewer must know in the `<= 40`-line PR briefing and Card completion summary:
+State what was skipped or not checked and any risk a reviewer must know, visibly in the PR briefing and the Card completion summary. Suggested placement:
 
-- under `## Tradeoffs`: residual risk, known limits, and any `shortcut:` comments added;
+- under `## Tradeoffs`: residual risk, known limits and deliberate shortcuts;
 - under `## Verification`: checks skipped or not run (and why), environments not exercised, and anything verified only partially;
-- in the `kanban_complete` `summary` (and optionally a `residual_risk` / `skipped_checks` metadata entry): the same items in one or two lines.
+- in the `kanban_complete` `summary` (and optionally a `residual_risk` / `skipped_checks` metadata entry): the same items, briefly.
 
 "Nothing skipped" is a valid statement only when it is true; never imply a check ran when it did not.
 
@@ -209,7 +209,7 @@ State what was skipped or not checked and any risk a reviewer must know in the `
 Triage every unresolved thread into exactly one bucket and record the decision in a reply:
 
 - `fix`: the comment identifies a real defect or Specification gap you can reproduce or trace. Fix it, push, and reply with the commit SHA.
-- `dismiss`: the comment is wrong, out of scope, or a pure style preference that contradicts Repository conventions. Reply with one line of evidence (command output, Specification line, or convention) and resolve it.
+- `dismiss`: the comment is wrong, out of scope, or a pure style preference that contradicts Repository conventions. Reply with brief evidence (command output, Specification line, or convention) and resolve it.
 - `escalate`: the comment raises a product/policy question or a change outside this Card's scope. Do not act on it; note it in `metadata.escalations` for the Orchestrator.
 
 Ask-by-default risk boundary: never auto-dismiss a finding that touches security, privacy, auth, billing, data-retention, migration, schema, idempotency, or concurrency. Either `fix` it with a reproducing test or `escalate` it; a bot's confidence is not evidence that it is safe to ignore.
@@ -279,7 +279,7 @@ Local-only (`publish_policy: ask`): omit `pr_number` / `published_pr` and report
   "base_branch": "main",
   "head_sha": "<40-char commit sha>",
   "pr_title": "<concise title>",
-  "pr_body": "<= 40-line PR briefing",
+  "pr_body": "concise PR briefing",
   "changed_files": ["src/foo.py", "tests/test_foo.py"],
   "checks_run": ["pytest -q", "npm test"]
 }

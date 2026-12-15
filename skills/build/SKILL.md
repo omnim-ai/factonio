@@ -76,8 +76,8 @@ New behavior has tests that fail without it; the full suite passes at the head.
 The diff against `origin/<base>` is clean:
 
 - **Strip comment bloat:** delete narration, debugging history and dead-workaround comments; keep non-obvious *why*.
-- **Explicit `shortcut:` comments:** any deliberate shortcut with a known limit carries `shortcut: <the limit>, <when to upgrade>`.
-- **No unjustified suppressions:** remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests and widened `except`/`catch` unless each has a one-line justification.
+- **Visible limitations:** each deliberate shortcut states its limit and when to upgrade (suggested: a `shortcut: <the limit>, <when to upgrade>` comment, also under Tradeoffs).
+- **No unjustified suppressions:** remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests and widened `except`/`catch` unless each has a justification.
 - **Behavioral tests:** assert observable behavior, not helper calls.
 - **Small verifiable commits:** prefer commits that build, pass and do one thing; moves apart from behavior.
 - **Test placement (suggested):** the owning domain suite and shared fixtures, each rule tested once at its lowest layer (pure core); only a `spec.md`/`repro/` destination binds.
@@ -92,7 +92,7 @@ When the Card lists `Target base branch` (often with `Stack parent Change`), use
 With `Publish policy: ask`, nothing leaves this machine unapproved:
 
 - Commit locally, run local checks; **NEVER run `git push` or `gh pr create`** (or `glab mr create`, `factonio_publish_change`).
-- Put the PR title and a `<= 40`-line briefing in metadata: `branch`, `base_branch`, `head_sha` (full `git rev-parse HEAD`), `pr_title`, and `pr_body`.
+- Put the PR title and a concise briefing in metadata: `branch`, `base_branch`, `head_sha` (full `git rev-parse HEAD`), `pr_title`, and `pr_body`.
 - **Local-only Retries:** commit fixes on the same branch (no push), re-run checks, report the new `head_sha`; never rewrite history verifiers saw unless asked.
 
 ### 3. Publish or Update the Pull Request
@@ -104,9 +104,9 @@ Skip for `publish_policy: ask` (§2d).
 3. Report the number, URL and exact `head_sha` (e.g. `factonio_change_gate(repo, change_id)`).
 4. **Never sleep-poll pending CI:** complete once pushed. On a CI-fix Retry, read `gh run view <id> --log-failed` (GitLab: `glab ci trace`), fix, push, complete.
 
-#### PR Briefing Template (<=40 lines)
+#### PR Briefing Template (suggested)
 
-Keep the PR body **at most 40 lines**.
+Concise for one reviewer pass (e.g. **at most 40 lines**); a Repository template wins.
 
 ```markdown
 ## Why
@@ -120,7 +120,7 @@ Keep the PR body **at most 40 lines**.
 ## Blast Radius
 <callers, schemas, wire formats; why safe>
 ## Verification
-- `<exact command>` -> <one-line outcome>
+- `<exact command>` -> <outcome>
 - Skipped / not checked: <what and why>
 ```
 
@@ -129,7 +129,7 @@ Keep the PR body **at most 40 lines**.
 Bucket every unresolved thread and reply:
 
 - **`fix`:** a reproducible defect or Specification gap: fix, push, reply with the SHA.
-- **`dismiss`:** wrong, out of scope or against conventions: reply with one-line evidence, resolve.
+- **`dismiss`:** wrong, out of scope or against conventions: reply with the evidence, resolve.
 - **`escalate`:** product/policy: do not act; record in `metadata.escalations`.
 
 **Ask-by-default risk boundary:** never auto-dismiss a finding touching security, privacy, auth, billing, data-retention, migration, schema, idempotency, or concurrency; `fix` it with a reproducing test or `escalate`.

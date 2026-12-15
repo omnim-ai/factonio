@@ -92,7 +92,7 @@ For every defect, check whether it exists on the base branch: check out `origin/
 
 ### Comment-slop and lint-suppression audit
 
-Flag added comments that narrate code, retell debugging history, or describe removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a one-line justification.
+Flag added comments that narrate code, retell debugging history, or describe removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a justification.
 
 `MUST KILL` rule: a comment that explains a surprise in *our own* code, or claims `IMPORTANT` / `do not remove`, is a finding tagged `MUST KILL`. The fix is to reshape the code so the surprise disappears, or to encode the invariant structurally (a type, a test, or a lint rule that fails when it is broken) and only then delete the comment. Deleting the comment alone is not a fix. Keep only license headers, public API contracts, issue/RFC links, and external constraints we cannot reshape.
 

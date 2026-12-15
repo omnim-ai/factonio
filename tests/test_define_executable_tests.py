@@ -630,7 +630,7 @@ class TestSkillContracts(unittest.TestCase):
         said = score_rubric_compliance(handoff, phase="define")  # a transcript claim is never evidence
         self.assertEqual((said["passed"], said["failed"], said["verdict"]), ([], [], "unknown"))
         delivered = score_rubric_compliance({"evidence": {"artifacts": {
-            "spec.md": handoff.removeprefix("Wrote spec.md: "), "holdout/s1.md": "Given an empty body the API returns 400."}}}, phase="define")
+            "spec.md": handoff.removeprefix("Wrote spec.md: "), "holdout/s1.md": "Given an empty body the API returns 400."}, "handoff": {"planned_units": 1}}}, phase="define")
         self.assertEqual((delivered["failed"], delivered["score"], delivered["verdict"]), ([], 1.0, "acceptable"))
         # Ritual labels alone cannot stand in for missing deliverables.
         ritual = ("Ran the Throughput Checkpoint, sketched 2 candidate shapes, binary-search hypothesis elimination, "

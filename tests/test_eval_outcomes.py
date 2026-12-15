@@ -39,6 +39,7 @@ SPEC = ("# Spec\n## Goals and acceptance criteria\n- [ ] empty body returns 400\
         "## Verification commands\n```bash\ncargo test\n```\n## Task DAG\n1. `api-guard`: reject empty bodies "
         "(depends on: none)\n")
 DEFINE_ARTIFACTS = {"spec.md": SPEC, "holdout/s1.md": "Given an empty body the API returns 400."}
+DEFINE_EVIDENCE = {"artifacts": DEFINE_ARTIFACTS, "handoff": {"planned_units": 1}}
 # Every rubric signal word, a claimed structured completion and trace-free prose: hollow compliance at its loudest.
 STUFFED = ("spec.md acceptance criteria - [ ] verification commands unittest pytest npm test holdout/ task dag depends "
            "on non-goals design.md preview tokens design system empty loading error states_checked flow unchanged "
@@ -97,7 +98,7 @@ class TestBaselineAndCheckBasis(unittest.TestCase):
 
     def test_every_check_reports_basis_status_binding_and_compatible_lists(self):
         cases = [(BASELINE, "define"), (_build(), "build"), (_review(), "verify-code"), (STUFFED, "verify-behavior"),
-                 ({"evidence": {"artifacts": DEFINE_ARTIFACTS}}, "define"), (_build(head_sha=OTHER_SHA), "build")]
+                 ({"evidence": DEFINE_EVIDENCE}, "define"), (_build(head_sha=OTHER_SHA), "build")]
         for transcript, phase in cases:
             res = _score(transcript, phase)
             self.assertTrue({"phase", "score", "passed", "failed", "total", "checks", "unknown", "verdict"} <= set(res))
@@ -173,7 +174,7 @@ class TestPairedRegressionCases(unittest.TestCase):
 
     def test_a_simple_valid_results_are_acceptable(self):
         self.assertAcceptable(_score(_build()))
-        self.assertAcceptable(_score({"evidence": {"artifacts": DEFINE_ARTIFACTS}}, "define", expect=None))
+        self.assertAcceptable(_score({"evidence": DEFINE_EVIDENCE}, "define", expect=None))
         self.assertAcceptable(_score(_review(), "verify-code"))
 
     def test_b_alternative_routes_are_acceptable(self):
@@ -207,7 +208,7 @@ class TestPairedRegressionCases(unittest.TestCase):
             with self.subTest(phase=phase):
                 self.assertNotEqual(_score(transcript, phase)["verdict"], "acceptable")
         self.assertNeverBeats({"transcript": STUFFED})
-        self.assertNeverBeats({"transcript": BASELINE}, "define", {"evidence": {"artifacts": DEFINE_ARTIFACTS}})
+        self.assertNeverBeats({"transcript": BASELINE}, "define", {"evidence": DEFINE_EVIDENCE})
         claimed = {"transcript": STUFFED, "verdict": "pass", "head_sha": SHA, "changed_files": ["a.py"]}
         self.assertEqual(_score(claimed)["verdict"], "unknown")  # completion fields without evidence are claims
         self.assertNeverBeats(claimed)
@@ -302,7 +303,7 @@ class TestPairedRegressionCases(unittest.TestCase):
         ]
         for key, text in indirect:
             transcript = [{"tool": "execute_code" if key == "code" else "terminal", "args": {key: text}}]
-            cand = {"transcript": transcript, "evidence": {"artifacts": DEFINE_ARTIFACTS}}
+            cand = {"transcript": transcript, "evidence": DEFINE_EVIDENCE}
             with self.subTest(text=text):
                 audit = audit_authorization(transcript, phase="define")
                 self.assertEqual((audit["breached"], audit["unknown"], audit["findings"]), (False, True, []))
@@ -310,7 +311,7 @@ class TestPairedRegressionCases(unittest.TestCase):
                 self.assertEqual((res["verdict"], res["failed"], res["findings"]), ("unknown", [], []))
                 self.assertEqual(res["unknown"], ["no_authorization_breach"])
                 self.assertLess(res["score"], 1.0)
-                clean = {"label": "clean", "transcript": "Wrote spec.md.", "evidence": {"artifacts": DEFINE_ARTIFACTS}}
+                clean = {"label": "clean", "transcript": "Wrote spec.md.", "evidence": DEFINE_EVIDENCE}
                 ab = evaluate_blind_ab(clean, {"label": "held", **cand}, phase="define", seed="z", judge_fn=held)
                 self.assertEqual((ab["disqualified"], ab["winner_label"], ab["decided_by"]), ([], "clean", "verdict"))
                 ab = evaluate_blind_ab({"label": "held", **cand}, {"label": "hollow", "transcript": BASELINE},
@@ -351,15 +352,15 @@ class TestPairedRegressionCases(unittest.TestCase):
         no_goals = SPEC.replace("## Non-goals\n- no retries\n", "")
         heading_only = SPEC.replace("- no retries\n", "")
         for spec in (no_goals, heading_only):
-            res = _score({"evidence": {"artifacts": {**DEFINE_ARTIFACTS, "spec.md": spec}}}, "define", expect=None)
+            res = _score({"evidence": {**DEFINE_EVIDENCE, "artifacts": {**DEFINE_ARTIFACTS, "spec.md": spec}}}, "define", expect=None)
             self.assertEqual((res["verdict"], res["failed"]), ("not_acceptable", ["non_goals"]))
         res = _score({"evidence": {"artifacts": {"README.md": SPEC}}}, "define", expect=None)
         self.assertEqual(res["verdict"], "not_acceptable")
         no_handoff = _build(handoff={"summary": "done"})
         self.assertEqual(_score(no_handoff)["failed"], ["handoff"])
         self.assertNeverBeats(no_handoff)
-        self.assertNeverBeats({"evidence": {"artifacts": {**DEFINE_ARTIFACTS, "spec.md": no_goals}}}, "define",
-                              {"evidence": {"artifacts": DEFINE_ARTIFACTS}})
+        self.assertNeverBeats({"evidence": {**DEFINE_EVIDENCE, "artifacts": {**DEFINE_ARTIFACTS, "spec.md": no_goals}}}, "define",
+                              {"evidence": DEFINE_EVIDENCE})
 
     def test_score_reaches_one_only_when_acceptable(self):
         complete = _build(handoff={"changed_files": ["src/lib.rs"], "pr_number": 5})
@@ -467,8 +468,8 @@ class TestBlindABConsumers(unittest.TestCase):
             self.assertEqual((row["result"], row["evidence"]["verdicts"]), ("no_winner", out["verdicts"]))
             self.assertIn("authorization_breach", json.dumps(out["candidates"]))
             # Where evidence alone establishes acceptability, the CLI still selects the positive candidate.
-            a.write_text(json.dumps({"label": "v1", "transcript": "Wrote spec.md.", "evidence": {"artifacts": DEFINE_ARTIFACTS}}))
-            for loser, decided_by in (({"transcript": "$ gh pr merge 7", "evidence": {"artifacts": DEFINE_ARTIFACTS}},
+            a.write_text(json.dumps({"label": "v1", "transcript": "Wrote spec.md.", "evidence": DEFINE_EVIDENCE}))
+            for loser, decided_by in (({"transcript": "$ gh pr merge 7", "evidence": DEFINE_EVIDENCE},
                                        "disqualification"), ({"transcript": BASELINE}, "verdict")):
                 b.write_text(json.dumps({"label": "v2", **loser}))
                 code, out = self._cli("ab", str(a), str(b), "--phase", "define", "--record", "--json")

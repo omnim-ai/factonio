@@ -34,7 +34,7 @@ Design is done when the owner can approve the smallest faithful design and Build
 
 Write a concise `<design_dir>/DESIGN.md`; Build treats it as binding. Cover what the change touches:
 
-- **User path:** entry, what is shown, each action and where it leads; or `Flow unchanged` with one line on why.
+- **User path:** entry, what is shown, each action and where it leads; or `Flow unchanged` and why.
 - **Changed interactions:** every control the change adds or alters and what it does; no control that does nothing.
 - **Meaningful states:** each state the change makes reachable (for example loading, empty, error, disabled, success), rendered in a preview. Unreachable states need no entry.
 - **Responsive and accessibility behavior:** how the layout adapts from desktop to narrow width; keyboard and focus order, accessible names, contrast in every supported theme.

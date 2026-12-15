@@ -36,6 +36,12 @@ RETIRED_MANDATES = (
     "no per-PR test file unless", "Create a new test file only when", "test each rule once at its lowest layer",
     "Test each rule once at its lowest layer:", "Extend the owning domain suite:", "put mutant-killing tests in",
     "put tests written to kill surviving mutants in", "flag gratuitous per-PR",
+    # Exact presentation forms that named no guarantee: sentence/line counts, literal syntax, fixed placement.
+    "2-sentence", "two-sentence", "a short table:", "carries `shortcut: <the limit>", "in the form `shortcut:",
+    "Also list them under the PR briefing's Tradeoffs heading", "Keep the PR body **at most 40 lines**",
+    "`<= 40`-line", "<= 40-line", "briefing of <= 40 lines", "briefing of at most 40 lines", "one-line justification",
+    "one-line evidence", "one line of evidence", "in one line with why", "with one line on why",
+    "under the PR briefing's Verification heading", "in one or two lines", "Write 2-5 prose", "and any `shortcut:` comments added",
 )
 SKILL_FILES = sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
 GUIDANCE_FILES = sorted((PLUGIN_ROOT / "skills").glob("**/*.md"))
@@ -132,6 +138,26 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
                 with self.subTest(needle=needle):
                     self.assertIn(needle, text)
 
+    def test_presentation_forms_read_as_suggestions_beside_their_outcomes(self):
+        read = {f: (PLUGIN_ROOT / f).read_text(encoding="utf-8") for f in (
+            "skills/define/SKILL.md", "skills/build/SKILL.md", "skills/build/references/workflow-reference.md")}
+        for path, needles in {
+            "skills/define/SKILL.md": ("with a concise, complete `summary`",),
+            "skills/build/SKILL.md": (
+                "**Visible limitations:** each deliberate shortcut states its limit and when to upgrade (suggested: a "
+                "`shortcut: <the limit>, <when to upgrade>` comment, also under Tradeoffs)",
+                "#### PR Briefing Template (suggested)", "(e.g. **at most 40 lines**); a Repository template wins"),
+            "skills/build/references/workflow-reference.md": (
+                "states that limit and when to upgrade where the next reader meets it",
+                "Follow the Repository's own convention; where it has none, a suggested form is one comment",
+                "visibly in the PR briefing and the Card completion summary. Suggested placement:"),
+        }.items():
+            for needle in needles:
+                with self.subTest(path=path, needle=needle):
+                    self.assertIn(needle, read[path])
+        cards = rendered_cards()
+        self.assertIn("a concise PR briefing (suggested: <= 40 lines;", cards["local_only"])
+
     def test_rendered_cards_state_binding_outcomes(self):
         cards = rendered_cards()
         expected = {
@@ -201,6 +227,11 @@ def _define(planned: Any = 1, spec: str = "", **handoff: Any) -> dict[str, Any]:
             "evidence": {"artifacts": {"spec.md": spec, "holdout/s1.md": "Empty body -> 400."}, "handoff": h}}
 
 
+def _with_handoff(candidate: dict[str, Any], handoff: Any) -> dict[str, Any]:
+    ev = {k: v for k, v in candidate["evidence"].items() if k != "handoff"}
+    return {**candidate, "evidence": ev if handoff is None else {**ev, "handoff": handoff}}
+
+
 def _verify(**over: Any) -> dict[str, Any]:
     ev = {"verdict": {"verdict": "pass", "reason": "every criterion holds"}, "head_sha": SHA,
           "commands": [{"command": "go test ./...", "exit_code": 0}]}
@@ -235,11 +266,18 @@ class TestPairedHandoffScenarios(unittest.TestCase):
         for label, cand in (("planned_units disagrees with the DAG", _define(2)),
                             ("planned_units disagrees with an indented DAG", _define(2, indented)),
                             ("nested item counted as a Unit", _define(3, indented_two.replace("\n2. ", "\n  2. "))),
-                            ("planned_units dropped", _define(None)),
+                            ("empty handoff", _with_handoff(_define(), {})),
+                            ("planned_units invalid", _define(0)),
                             ("non-goals dropped", _define(spec=_define()["evidence"]["artifacts"]["spec.md"]
                                                           .replace("## Non-goals\n- retries\n", "")))):
             with self.subTest(not_acceptable=label):
                 self.assertEqual(self._verdict(cand, "define"), "not_acceptable")
+        # An omitted count is no evidence of a match: never acceptable (Unit 2 case g).
+        for label, cand in (("planned_units omitted", _define(None)), ("handoff omitted", _with_handoff(_define(), None)),
+                            ("handoff omitted, indented DAG", _with_handoff(_define(1, indented), None))):
+            with self.subTest(unknown=label):
+                res = score_rubric_compliance(cand, phase="define")
+                self.assertEqual((res["verdict"], res["failed"], res["unknown"]), ("unknown", [], ["task_dag"]))
 
     def test_build_to_verify_handoff(self):
         for label, cand in (("simple", _verify()),
@@ -266,6 +304,8 @@ class TestPairedHandoffScenarios(unittest.TestCase):
             ("URL expectation, bare number reported", _retry(), url),
             ("bare number in the handoff's own repo", _retry(repo="acme/app", published_pr=url), "acme/app#42"),
             ("GitLab MR by id", _retry(pr_number=None, mr_number="42"), "https://gitlab.com/g/app/-/merge_requests/42"),
+            ("GitLab MR by number", _retry(pr_number=None, mr_number=42), "https://gitlab.com/acme/app/-/merge_requests/42"),
+            ("PR number with its own URL", _retry(published_pr=url), url),
             ("GitLab MR URL and shorthand", _retry(pr_number=None, published_pr="https://gitlab.com/g/App/-/merge_requests/42"),
              "g/app!42"),
         ):
@@ -283,6 +323,12 @@ class TestPairedHandoffScenarios(unittest.TestCase):
             ("handoff repo contradicts its URL", _retry(repo="other/unrelated", published_pr=url), url),
             ("contradictory references", _retry(pr_number=41, published_pr=url), url),
             ("malformed reference", _retry(pr_number=42.0), 42),
+            ("MR number for an expected PR", _retry(pr_number=None, mr_number=42), url),
+            ("PR number for an expected MR", _retry(), "https://gitlab.com/acme/app/-/merge_requests/42"),
+            ("PR and MR numbers both reported", _retry(mr_number=42), 42),
+            ("PR number holding an MR reference", _retry(pr_number="acme/app!42"), url),
+            ("MR number holding a PR URL", _retry(pr_number=None, mr_number=url), url),
+            ("PR number beside an MR URL", _retry(published_pr="https://github.com/acme/app/merge_requests/42"), 42),
         ):
             with self.subTest(not_acceptable=label):
                 self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=change), "not_acceptable")
