@@ -1,10 +1,12 @@
-"""Confirmation-gated control actions: workstream archive, harness audit / approval, panel and arena evaluation."""
+"""Confirmation-gated control actions: workstream archive and Done, harness audit / approval, panel and arena
+evaluation."""
 
 from __future__ import annotations
 
 import importlib
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -19,6 +21,7 @@ _harness = importlib.import_module(f"{bootstrap.PKG_NAME}.harness")
 _orchestrator = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator")
 _projection_actions = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.actions")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
+_workstream_done = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.workstream_done")
 
 
 def _archive_status(res: dict[str, Any]) -> int:
@@ -54,6 +57,27 @@ def archive_workstream(workstream: str, payload: Any) -> Any:
         detail = "kanban.db unreadable"
     else:
         detail = res.get("error") or "archive failed"
+    raise HTTPException(status_code=code, detail=validation.scrub_public(detail))
+
+
+def mark_workstream_done(workstream: str, payload: Any) -> Any:
+    """`POST /workstreams/{workstream}/done`: the owner's manual Done (`orchestrator.workstream_done`, actor human)."""
+    workstream = validation.validate_workstream_slug(workstream)
+    body = validation.require_json_object(payload)
+    validation.reject_unknown_keys(body, ("confirmed", "why", "idempotency_key"))
+    validation.require_confirmed(body)
+    why = validation.require_clean_str(body, "why", max_len=_workstream_done.WHY_MAX_CHARS)
+    key = validation.require_clean_str(body, "idempotency_key")
+    res = _workstream_done.mark_workstream_done(workstream, why=why, actor="human", idempotency_key=key)
+    code = _archive_status(res)
+    if code == 200:
+        return validation.scrub_public({k: res[k] for k in ("ok", "done", "already_done", "decision_id")})
+    if code == 409:
+        detail: Any = {"ok": False, "code": "conflict", "refused": True, "error": res.get("error"),
+                       "message": res.get("error"), "live_card_ids": res.get("live_card_ids") or [],
+                       "open_unit_keys": res.get("open_unit_keys") or []}
+    else:
+        detail = "a Factonio store is unreadable" if code == 503 else res.get("error") or "Done failed"
     raise HTTPException(status_code=code, detail=validation.scrub_public(detail))
 
 
@@ -180,6 +204,11 @@ _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
 _watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 _epoch_ms = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.workstream_units").epoch_ms
 _RECHECK_GIT_TIMEOUT_S = 10
+# Serializes this process's re-checks from the throttle read to the append: a concurrent loser waits here, then reads
+# the winner's committed row as `throttled`, so it never runs git or waits on (and can time out on) trail.db's write
+# lock. Every holder's work is bounded (git timeout, trail.db lock budget). Other processes still dedupe through the
+# append's `BEGIN IMMEDIATE`.
+_RECHECK_LOCK = threading.Lock()
 
 
 class RecheckRefused(Exception):
@@ -220,8 +249,9 @@ def recheck_blocker(item_id: str, payload: Any, load_item: Callable[[str], Optio
     """Re-check the condition a guard reported on the served inbox item ``item_id`` (``load_item``): read
     ``git status`` of every reported checkout (each resolved to the one registered Repository the item names;
     nothing outside it is ever read) and append one ``blocker_recheck`` Trail row; nothing else is written or run.
-    Concurrent calls: the throttle check and the append share one ``BEGIN IMMEDIATE`` transaction, so within the
-    throttle window exactly one row is written and every other caller returns that row with ``throttled: true``.
+    Concurrent calls: this process runs one re-check at a time (`_RECHECK_LOCK`) and the throttle check and the append
+    share one ``BEGIN IMMEDIATE`` transaction, so within the throttle window exactly one row is written and every other
+    caller returns that row with ``throttled: true`` (in this process without running git or writing).
     Checked in order: `RecheckRefused` 403 (worker context), ``HTTPException`` 422 for a body with any key but
     ``confirmed`` (``true``), then `RecheckRefused` 404 (no such open item) and 409 (not re-checkable);
     `watermark.StoreUnavailableError` when a store is unreadable."""
@@ -236,6 +266,11 @@ def recheck_blocker(item_id: str, payload: Any, load_item: Callable[[str], Optio
     card_id, brief = item.get("card_id"), item.get("intervention") or {}
     if not isinstance(card_id, str) or not _interventions.recheckable(brief):
         raise RecheckRefused(409, "not_recheckable", "This item has no condition that can be checked again.")
+    with _RECHECK_LOCK:
+        return _recheck_once(card_id, item, brief, registry)
+
+
+def _recheck_once(card_id: str, item: dict[str, Any], brief: dict[str, Any], registry: dict[str, Any]) -> dict[str, Any]:
     facts = _intervention_reads.load_recheck(card_id)
     target = _interventions.recheck_target(facts["event"], facts["rows"])
     if target is None:

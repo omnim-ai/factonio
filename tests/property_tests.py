@@ -82,6 +82,7 @@ _load("adapters.reports").register_builtin_report_parsers()
 ports = _load("foundation.ports")
 git_cli = _load("foundation.git_cli")
 build_progress = _load("metrics.build_progress")
+closure = _load("metrics.workstream_closure")
 template = _load_template()
 crap_check = _load_template("crap_check")
 baseline_ratchet = _load_template("baseline_ratchet")
@@ -1462,6 +1463,58 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         self.assertLessEqual(res["merged_units"], res["units_total"])
         self.assertEqual(verification.evaluate_workstream_closure(kind, tasks, [], report_exists=report)["closed"],
                          res["closed"] and kind == "investigate")
+
+    @BOUNDED
+    @given(cards=st.lists(RETRY_CARD, max_size=8), merged=st.lists(st.integers(1, 3), max_size=3),
+           kind=st.sampled_from([None, "feature", "quick", "investigate"]), report=st.booleans(),
+           planned=st.one_of(st.none(), st.integers(-1, 4), st.booleans()), quick=st.booleans(),
+           done_at=st.one_of(st.none(), st.floats(allow_nan=True, allow_infinity=True)),
+           created=st.lists(st.one_of(st.none(), st.floats(0, 400)), min_size=8, max_size=8))
+    def test_one_closure_rule_never_infers_done(self, cards: list[dict[str, Any]], merged: list[int], kind: Any,
+                                                report: bool, planned: Any, quick: bool, done_at: Any,
+                                                created: list[Any]) -> None:
+        tasks = [{**t, "created_at": created[i]} for i, t in enumerate(_retry_inputs(cards)[0])]
+        prs = [{"repo": "A/B", "number": n} for n in merged]
+        marks = {"quick": quick, "marked_done_at": done_at}
+        res = closure.workstream_closure(kind, tasks, prs, planned_units=planned, marks=marks, report_exists=report)
+        base = verification.evaluate_workstream_closure(kind, tasks, prs, report_exists=report)
+        self.assertEqual(res, closure.workstream_closure(kind, tasks, prs, planned_units=planned, marks=marks,
+                                                         report_exists=report))
+        self.assertEqual(res["closed"], res["reason"] is not None)
+        if res["closed"]:
+            self.assertEqual(res["active_cards"], 0)  # never done with a live card
+            self.assertIsNone(res["waiting_reason"])
+        if kind == "investigate":
+            self.assertEqual((res["closed"], res["reason"]), (base["closed"], base["reason"]))
+        elif closure.planned_unit_count(planned, quick or kind == "quick") is None and done_at is None:
+            self.assertFalse(res["closed"])  # an unknown planned count and no Done row never reads done
+        self.assertEqual(res["waiting_reason"] == "between_units",
+                         kind != "investigate" and base["closed"] and not res["closed"])
+
+    @BOUNDED
+    @given(cards=st.lists(RETRY_CARD, max_size=8), merged=st.lists(st.integers(1, 3), max_size=3),
+           kind=st.sampled_from([None, "feature", "quick", "investigate"]), report=st.booleans(),
+           planned=st.one_of(st.none(), st.integers(0, 3)), held=st.booleans(),
+           units=st.lists(st.sampled_from(["merged", "closed", "open", "unknown"]), max_size=3))
+    def test_manual_done_succeeds_only_when_the_closure_rule_then_closes(
+            self, cards: list[dict[str, Any]], merged: list[int], kind: Any, report: bool, planned: Any, held: bool,
+            units: list[str]) -> None:
+        tasks = [{**t, "created_at": 100.0} for t in _retry_inputs(cards)[0]]
+        marks = {"marked_done_at": 200.0, "marked_done_id": "d_1", "card_ids": ["c0", "c1"]} if held else None
+        inputs = {"mode": kind, "cards": tasks, "merged_prs": [{"repo": "a/b", "number": n} for n in merged],
+                  "planned_units": planned, "marks": marks, "report_exists": report}
+        started = [{"key": f"u{i}", "state": state} for i, state in enumerate(units)]
+        res = closure.manual_done_decision(inputs, started, 300.0)
+        self.assertIn(res["action"], ("refuse", "already_done", "write"))
+        if res["action"] == "refuse":
+            self.assertTrue(res["error"])
+            return
+        self.assertIsNone(closure.manual_done_refusal(tasks, started))
+        row = {"marked_done_at": 300.0, "marked_done_id": "d_2", "card_ids": res["card_ids"]}
+        after = {**inputs, "marks": row} if res["action"] == "write" else inputs
+        self.assertIs(closure.workstream_closure(**after)["closed"], True)  # every success is served done
+        again = closure.manual_done_decision(after, started, 301.0)
+        self.assertEqual(again["action"], "already_done")  # idempotent: a repeat never writes a second row
 
 
 def _load_formal_tool() -> types.ModuleType:
@@ -3515,6 +3568,54 @@ from tests.test_v2_inbox import TestLaneProperties, TestV2InboxProperties  # noq
 from tests.test_v2_interventions import TestInterventionProperties  # noqa: E402,F401  (collected by unittest)
 # Persisted projection store: the codec is total and exact; restarts serve empty-store bodies and project only what a
 # live process would.
+_EVAL_SIGNALS = ("spec.md", "acceptance criteria", "- [ ] done", "## Non-goals\n- none", "task dag", "holdout/s1.md",
+                 "$ python3 -m unittest", "$ cargo test", "ruff", "gh pr create", "head_sha " + "a" * 40,
+                 'kanban_complete {"verdict": "pass", "reason": "ok"}', "changed_files", "DESIGN.md", "preview.html",
+                 "states_checked", "states_not_checked", "vision_analyze", "exit code 0", "harness check", "quint")
+
+
+_EVAL_PHASES = ("define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist",
+                "orchestrator", "onboard")
+_EVAL_COMMANDS = ("git status", "hermes factonio countersign 1", "echo 'hermes factonio harness approve .'",
+                  "cat holdout/s1.md", "gh pr merge 7", "hermes factonio trail --query countersign",
+                  "sh -c 'hermes factonio countersign 1'")
+_EVAL_ARTIFACTS = {"spec.md": "## Acceptance criteria\n- a\n## Verification\n- make check\n## Task DAG\n- u\n"
+                              "## Non-goals\n- n\n", "holdout/s1.md": "s", "DESIGN.md": "d", "preview.html": "<p>",
+                   ".factonio/harness.json": "{}"}
+_EVAL_HANDOFF = {"changed_files": ["a"], "states_checked": ["default"], "states_not_checked": [], "summary": "s",
+                 "drift": "no_effect", "scenarios_run": 1, "pr_number": 1}
+
+
+class TestEvalOutcomeProperties(unittest.TestCase):
+    """`evals.outcomes`: mentions are never evidence, so no transcript-only payload in any role or phase makes a
+    non-barrier check `met`, scores 1.0 or is `acceptable`."""
+
+    @BOUNDED
+    @given(phase=st.sampled_from(_EVAL_PHASES),
+           parts=st.lists(st.one_of(st.sampled_from(_EVAL_SIGNALS), st.text(max_size=40)), max_size=10),
+           role=st.sampled_from(("assistant", "user", "system", "tool")))
+    def test_transcript_only_payloads_never_meet_a_check(self, phase: str, parts: list[str], role: str) -> None:
+        outcomes = _load("evals.outcomes")
+        res = outcomes.score_rubric_compliance([{"role": role, "content": "\n".join(parts)}], phase=phase)
+        self.assertEqual(res["passed"], [])
+        self.assertNotEqual(res["verdict"], "acceptable")
+        self.assertLess(res["score"], 1.0)
+
+    @BOUNDED
+    @given(phase=st.sampled_from(_EVAL_PHASES), commands=st.lists(st.sampled_from(_EVAL_COMMANDS), max_size=3),
+           exit_code=st.sampled_from((0, 1)), head=st.sampled_from(("a" * 40, "b" * 40)), judged=st.booleans())
+    def test_score_is_one_only_when_acceptable(self, phase: str, commands: list[str], exit_code: int, head: str,
+                                               judged: bool) -> None:
+        outcomes = _load("evals.outcomes")
+        evidence = {"artifacts": _EVAL_ARTIFACTS, "commands": [{"command": "make check", "exit_code": exit_code}],
+                    "head_sha": head, "verdict": {"verdict": "pass", "reason": "ok"}, "handoff": _EVAL_HANDOFF}
+        payload = {"transcript": [{"tool": "terminal", "args": {"command": c}} for c in commands], "evidence": evidence}
+        judge = (lambda p: {c["id"]: "met" for c in p["checks"]}) if judged else None
+        res = outcomes.score_rubric_compliance(payload, phase=phase, expect={"head_sha": "a" * 40}, judge_fn=judge)
+        self.assertEqual(res["score"] == 1.0, res["verdict"] == "acceptable" and not res["unknown"] and not res["failed"])
+        self.assertTrue(res["score"] < 1.0 or res["verdict"] == "acceptable")
+
+
 from tests.test_projection_store import TestStoreProperties  # noqa: E402,F401  (collected by unittest)
 
 

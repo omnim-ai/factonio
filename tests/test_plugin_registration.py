@@ -153,7 +153,7 @@ class TestPluginRegistration(unittest.TestCase):
             owner = Ctx()
             register_tools(owner)
             self.assertEqual(sorted(owner.tools), sorted(spec.name for spec in TOOL_SPECS))
-            self.assertEqual(len(owner.tools), 18)
+            self.assertEqual(len(owner.tools), 19)
             for label, ctx, env in (("profile", Ctx("factonio"), {}), ("kanban run", Ctx(), {"HERMES_KANBAN_TASK": "t_w"})):
                 with self.subTest(label), mock.patch.dict(os.environ, env):
                     register_tools(ctx)
@@ -279,8 +279,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick", "kanban_task_blocked",
                                                       "kanban_task_completed", "on_kanban_worker_exited",
                                                       "pre_tool_call", "post_approval_response"])
-        self.assertEqual(len(manifest["provides_tools"]), 18)
-        self.assertEqual(len(set(manifest["provides_tools"])), 18)
+        self.assertEqual(len(manifest["provides_tools"]), 19)
+        self.assertEqual(len(set(manifest["provides_tools"])), 19)
         for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
                      "factonio_publish_change", "factonio_evaluate_panel", "factonio_triage_issues"):
             self.assertIn(tool, manifest["provides_tools"])
@@ -734,7 +734,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertEqual(str(raised.exception), f"{local_slug_error} 'team/app'")
         self.assertLess(measure_skill_bloat(PLUGIN_ROOT / "skills" / "onboard" / "SKILL.md")["estimated_tokens"], 1500)
         self.assertEqual([c["id"] for c in rubric_checks("onboard")], ["repo_confirmed", "sources_inspected", "owner_confirmed",
-                                                                       "harness_written", "owner_approval", "harness_checked", "no_barrier_leak"])
+                         "harness_written", "owner_approval", "harness_checked", "no_barrier_leak", "no_authorization_breach"])
         self.assertIn("`factonio:onboard`", factonio.ORCHESTRATOR_PROMPT_SECTION)
         self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
 
@@ -1827,11 +1827,11 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.entrypoints.commands import COMMAND_SPECS
 
         readme = readme_and_guides()
-        self.assertEqual(len(COMMAND_SPECS), 28)
+        self.assertEqual(len(COMMAND_SPECS), 29)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]
-        self.assertEqual(len(tools), 18)
+        self.assertEqual(len(tools), 19)
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
         self.assertIn(f"all {len(tools)} agent tool names (including `factonio_spawn_build`) and all {len(COMMAND_SPECS)} CLI subcommands", readme)
@@ -1864,7 +1864,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             sys.path.pop(0)
         guide = self._read("docs/cli-and-tools.md")
         routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
-        self.assertEqual(len(routes), 41)
+        self.assertEqual(len(routes), 42)
         for verb, path in routes:
             self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
         self.assertEqual(len(integrity.EXPECTED_SKILLS), 9)
