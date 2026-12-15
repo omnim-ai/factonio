@@ -1,11 +1,11 @@
 """Pure, fail-closed check that a Define output (`spec.md` / `acceptance.md`) states concrete use cases.
 
-``## Goals and acceptance criteria`` is plain text: no Markdown inside it is interpreted. The one accepted shape: one or
-more ``Use cases`` headings of level 3 to 6 inside that section, each followed (up to the next heading) by at least one
-entry and only by blank lines and unindented one-line entries `USE_CASE_SHAPE`. Each label appears exactly once in its
-entry, in this case and order, and each value holds a letter or digit. From the top of the file to the end of that
+``## Goals and acceptance criteria`` is plain text: no Markdown inside it is interpreted. The document passes when a
+``Use cases`` heading of level 3 to 6 inside that section (closing hashes allowed) is followed, before the next heading,
+by at least one complete unindented one-line entry `USE_CASE_SHAPE`: each label exactly once, in this case and order,
+each value with a letter or digit. Every other line there is ignored. From the top of the file to the end of that
 section no line holds a fence marker (three backticks or tildes), ``<`` or ``&``, so no code block, HTML, comment or
-entity can hide or fake an entry. Anything else refuses.
+entity can hide or fake an entry.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ USE_CASE_LABELS = ("Starting state:", "Action:", "Expected:")
 USE_CASE_SHAPE = "- Starting state: the state before. Action: what happens. Expected: the observable result."
 _GOALS_TITLE = "Goals and acceptance criteria"
 _USE_CASES_TITLE = "Use cases"
-_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))??(?:[ \t]+#+)?[ \t]*$")
 _SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 _NOT_PLAIN_RE = re.compile(r"```|~~~|[<&]")
 _ENTRY_RE = re.compile(r"- Starting state: (.+) Action: (.+) Expected: (.+)")
@@ -68,16 +68,11 @@ def _is_entry(raw: str) -> bool:
     return all(_WORD_RE.search(value) for value in match.groups())
 
 
-def _block_ok(block: list[str]) -> bool:
-    entries = [line for line in block if line.strip()]
-    return bool(entries) and all(_is_entry(line) for line in entries)
-
-
 def has_use_cases(text: str) -> bool:
-    """True only for the module's one accepted shape: plain text down to the end of ``## Goals and acceptance
-    criteria``, whose every ``Use cases`` heading holds nothing but `USE_CASE_SHAPE` entries."""
+    """True only when the text is plain down to the end of ``## Goals and acceptance criteria`` and some line under one
+    of its ``Use cases`` headings is a complete `USE_CASE_SHAPE` entry."""
     lines = _LINE_BREAK_RE.split(text)
     blocks, end = _use_case_blocks(lines)
     if any(_NOT_PLAIN_RE.search(line) for line in lines[:end]):
         return False
-    return bool(blocks) and all(_block_ok(block) for block in blocks)
+    return any(_is_entry(line) for block in blocks for line in block)

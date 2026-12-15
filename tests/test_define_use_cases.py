@@ -1,6 +1,6 @@
 """The Define handoff gate's `use_cases_missing` check: `spec.md` and `acceptance.md` each need a plain-text `## Goals and
-acceptance criteria` (no fence, `<` or `&` from the top of the file to its end) whose `Use cases` headings hold only
-one-line `USE_CASE_SHAPE` entries."""
+acceptance criteria` (no fence, `<` or `&` from the top of the file to its end) with at least one complete one-line
+`USE_CASE_SHAPE` entry under a `Use cases` heading."""
 
 from __future__ import annotations
 
@@ -45,8 +45,6 @@ REFUSED = {
     "indented siblings, one label each": "### Use cases\n  - Starting state: s.\n  - Action: a.\n  - Expected: e.\n",
     "indented complete entry": f"### Use cases\n  {CASE}",
     "nested labels under a bullet": "### Use cases\n- First\n  - Starting state: s\n  - Action: a\n  - Expected: e\n",
-    "complete entry with an indented sibling": f"### Use cases\n{CASE}  - Starting state: s.\n",
-    "incomplete entry beside a complete one": f"### Use cases\n- Starting state: s. Expected: e.\n{CASE}",
     "backtick fenced example only": f"```markdown\n{FENCED_EXAMPLE}```\n",
     "tilde fenced example only": f"~~~\n{FENCED_EXAMPLE}~~~\n",
     "unclosed fence": f"```\n{FENCED_EXAMPLE}",
@@ -78,6 +76,11 @@ REFUSED = {
     "ampersand in a checkbox": f"- [ ] R&D\n### Use cases\n{CASE}",
     "less-than in a value": "### Use cases\n- Starting state: n < 3. Action: a. Expected: e.\n",
     "line separator inside the heading": f"### Use cases\u2028{CASE}",
+    "hash glued to the heading title": f"### Use cases#\n{CASE}",
+    "every entry incomplete": "### Use cases\n- Starting state: s. Expected: e.\n- Action: a. Starting state: s. Expected: e.\n",
+    "label repeated inside a value": "### Use cases\n- Starting state: no Action: yet. Action: a. Expected: e.\n",
+    "entry split over two lines": "### Use cases\n- Starting state: s. Action: a.\n  Expected: e.\n",
+    "complete entries only under an empty-titled heading": f"### Use cases\n\n### ###\n{CASE}",
     **{f"value {value!r}": f"### Use cases\n- Starting state: {value}. Action: a. Expected: e.\n"
        for value in ("&nbsp;", "&#32;", "&#x20;", "<span></span>", "<br>")},
 }
@@ -88,6 +91,12 @@ ACCEPTED = {
     "per-Unit level-four headings": f"### Unit 1 `a`\n- [ ] y\n#### Use cases\n{CASE}### Unit 2 `b`\n#### Use cases\n{CASE}",
     "backticks in a value": "### Use cases\n- Starting state: s. Action: `kanban_complete`. Expected: e.\n",
     "trailing spaces and CRLF": f"### Use cases  \r\n{CASE.rstrip()}  \r\n",
+    "closing hashes": f"### Use cases ###\n{CASE}",
+    "closing hashes and trailing spaces at level four": f"#### Use cases #  \n{CASE}",
+    "complete entry before an incomplete one": f"### Use cases\n{CASE}- Starting state: s. Expected: e.\n",
+    "incomplete entry before a complete one": f"### Use cases\n- Starting state: s. Expected: e.\n{CASE}",
+    "complete entry beside an indented line and prose": f"### Use cases\nNotes first.\n{CASE}  - Starting state: s.\n",
+    "an empty block beside a complete one": f"#### Use cases\n### Unit 2\n#### Use cases\n{CASE}",
 }
 
 
@@ -141,6 +150,44 @@ class TestUseCasesCheck(unittest.TestCase):
         self.assertEqual([f.split(":")[0] for f in dg.define_handoff_failures(_card(), state)],
                          ["spec_missing", "acceptance_missing", "scenarios_missing"])
         self.assertEqual(_failures("", "", mode="investigate"), [])
+
+
+def _doc(title: str = "# T", goals: str = GOALS, heading: str = "### Use cases", body: str = CASE, tail: str = "") -> str:
+    return f"{title}\n\n{goals}{heading}\n{body}\n## Non-goals\n- n\n{tail}"
+
+
+NO_ACTION = "- Starting state: s. Expected: e.\n"
+SPEC_ONLY_VARIANTS = (
+    "- Starting state: s. action: a. Expected: e.\n", "- Starting state: before Action: a. Action: a. Expected: e.\n",
+    "- Starting state: s. Action: a.\nExpected: e.\n", "- Starting state: s. Action: a. Expected: ...\n")
+# Unit 1's amended use cases (d_8ec3987a585b), in order: (case, spec.md, acceptance.md, documents refused).
+AMENDED_USE_CASES = (
+    ("no use cases in acceptance.md", _doc(), _doc(heading="", body=""), ["acceptance.md"]),
+    ("one complete entry in each file", _doc(), _doc(), []),
+    ("only entry lacks the action label", _doc(body=NO_ACTION), _doc(body=NO_ACTION), ["spec.md", "acceptance.md"]),
+    ("ampersand in the spec.md title", _doc(title="# Greet & wave"), _doc(), ["spec.md"]),
+    ("less-than in an acceptance.md checkbox", _doc(), _doc(goals=f"{GOALS}- [ ] retries stay below < 3\n"),
+     ["acceptance.md"]),
+    ("fence, less-than and ampersand after Goals", _doc(tail="```\n<b> & c\n```\n"), _doc(tail="## Notes\n<i>&\n"), []),
+    ("fence line inside Goals", _doc(goals=f"{GOALS}```\n- [ ] y\n```\n"), _doc(), ["spec.md"]),
+    ("closing-hash headings", _doc(heading="### Use cases ###"), _doc(heading="### Use cases ###"), []),
+    ("complete entry then an incomplete one", _doc(body=CASE + NO_ACTION), _doc(body=CASE + NO_ACTION), []),
+    ("every entry incomplete", *[_doc(body=NO_ACTION + "- Action: a. Starting state: s. Expected: e.\n")] * 2,
+     ["spec.md", "acceptance.md"]),
+    *((f"spec.md entry {body!r}", _doc(body=body), _doc(), ["spec.md"]) for body in SPEC_ONLY_VARIANTS),
+    ("level-two heading", _doc(heading="## Use cases"), _doc(), ["spec.md"]),
+    ("heading only in Non-goals", _doc(heading="", body="", tail=f"### Use cases\n{CASE}"), _doc(), ["spec.md"]),
+)
+
+
+class TestAmendedUnitOneUseCases(unittest.TestCase):
+    def test_each_amended_use_case(self):
+        for name, spec, acceptance, refused in AMENDED_USE_CASES:
+            with self.subTest(name):
+                failures = _failures(spec, acceptance)
+                self.assertEqual([f.split(" needs")[0] for f in failures], [f"use_cases_missing: {d}" for d in refused])
+                self.assertTrue(all("no ``` or ~~~, `<` or `&`" in f and "at least one complete" in f
+                                    for f in failures), failures)
 
 
 class TestUseCasesThroughTheHook(unittest.TestCase):
