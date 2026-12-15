@@ -134,8 +134,8 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
 @router.get("/status")
 def status(profile: Optional[str] = Query(None)):
     """High-level status pill and readiness summary, validated through `schemas.StatusResponse`."""
-    attention = _status_attention()  # first: joins the cold sidebar read whose per-workstream shares `counts` reuses
-    counts, repos = _status_counts()
+    attention, mark = _status_attention()  # first: joins the cold sidebar read whose shares `counts` reuses
+    counts, repos = _status_counts(mark)
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
     payload = {
@@ -151,13 +151,13 @@ def status(profile: Optional[str] = Query(None)):
     return _schemas.StatusResponse.model_validate(payload).model_dump(mode="json")
 
 
-def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
+def _status_counts(mark: Any = None) -> tuple[dict[str, int], dict[str, Any]]:
     """``(counts, registered repos)``: `metrics.status_counts` memoized by the `kanban.db` / `trail.db` / `repos.json`
-    watermark, read first so a stored value is never older than its version. Any store read error (nested `trail.db`,
-    `repos.json` and snapshot reads included) or an unreadable watermark falls back to the unmemoized, fail-soft
-    read (never memoized)."""
+    watermark (``mark``, the same request's attention read, else read now), read first so a stored value is never
+    older than its version. Any store read error (nested `trail.db`, `repos.json` and snapshot reads included) or an
+    unreadable watermark falls back to the unmemoized, fail-soft read (never memoized)."""
     try:
-        mark = _projection_watermark.read_watermark()
+        mark = _projection_watermark.read_watermark() if mark is None else mark
     except _projection_watermark.StoreUnavailableError:
         repos = _validation.registered_repos()
         return _metrics.status_counts(_kanban_db(), repos=repos), repos
@@ -178,14 +178,15 @@ def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
     return dict(counts), repos
 
 
-def _status_attention() -> Optional[dict[str, Any]]:
-    """The `GET /v2/inbox?scope=global` ``summary`` (same memoized snapshot, validated and scrubbed the same way), or
-    ``None`` while a store it reads is unreadable: ``/status`` itself stays up, and never reports a false zero."""
+def _status_attention() -> tuple[Optional[dict[str, Any]], Any]:
+    """``(attention, watermark)``: the `GET /v2/inbox?scope=global` ``summary`` (same memoized snapshot, validated and
+    scrubbed the same way) and the watermark of that read, or ``(None, None)`` while a store it reads is unreadable:
+    ``/status`` itself stays up, and never reports a false zero."""
     try:
-        summary = _load_inbox(None)["summary"]
+        read, body = _inbox_read(None)
     except _projection_watermark.StoreUnavailableError:
-        return None
-    return _v2_public(_schemas.AttentionSummaryV2, summary)
+        return None, None
+    return _v2_public(_schemas.AttentionSummaryV2, body["summary"]), read.mark
 
 
 @router.get("/repos")
@@ -819,7 +820,11 @@ def v2_inbox(request: Request):
 
 
 def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) -> dict[str, Any]:
-    """The global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or chat-session inbox
+    return _inbox_read(session_id, focus_session)[1]
+
+
+def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) -> tuple[Any, dict[str, Any]]:
+    """``(read, inbox)``: the global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or chat-session inbox
     from one global `workstreams.load_scope` read (memoized views, running counts, workstream-less replies and every
     audit finding, all from one `trail.db` snapshot; a session is its focus) and the harness snapshot.
     `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
@@ -833,11 +838,11 @@ def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) 
     except (TypeError, ValueError):
         rest = None
     if rest is None:
-        return _projection_inbox.scope_inbox(read, session_id is not None, repos, roots)
+        return read, _projection_inbox.scope_inbox(read, session_id is not None, repos, roots)
     # Equal view versions, open audit rows, running count, loose replies and repos version are every input of the
     # pure `scope_inbox`: one global build serves them all (callers never mutate the shared body).
-    return _projection_memo.get_or_compute(("v2_inbox_global", roots), (read.versions, rest, repos_version),
-                                           lambda: _projection_inbox.scope_inbox(read, False, repos, roots))
+    return read, _projection_memo.get_or_compute(("v2_inbox_global", roots), (read.versions, rest, repos_version),
+                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots))
 
 
 @router.get("/v2/inbox/{item_id}")

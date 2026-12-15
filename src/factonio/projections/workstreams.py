@@ -743,6 +743,7 @@ class ScopeRead(NamedTuple):
     flagged: list[dict[str, Any]]  # every open `trail --audit` row (`ledger.flagged_on`), the views' audits included
     focus: Optional[FocusRead] = None  # chat ``focus_session``'s scope from the same read, when one is given
     versions: tuple[tuple[str, Hashable], ...] = ()  # ``(name, memo version)`` of each of ``views``: equal, same views
+    mark: Optional[Watermark] = None  # the watermark the read was taken at (before any of its store reads)
 
 
 def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
@@ -922,4 +923,4 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,
-                     tuple((n, grained[n]) for n in names if n in cached))
+                     tuple((n, grained[n]) for n in names if n in cached), mark)
