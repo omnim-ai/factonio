@@ -106,18 +106,13 @@ def _pub_panel_lanes(value: Any) -> Optional[list[dict[str, str]]]:
     return [lane for lane in lanes if lane]
 
 
-def _pub_rostered(value: Any) -> Optional[bool]:
-    """``True`` when a ``spawn_verify`` row recorded a specialist roster (its contents never leave the server)."""
-    return True if isinstance(value, Mapping) else None
-
-
 _PUBLISH_FIELDS: dict[str, Any] = {
     "change_id": _pub_pr_number, "repo": _pub_repo, "branch": _pub_branch, "base_branch": _pub_branch,
     "head_sha": _pub_full_sha, "url": _pub_change_url,
 }
 _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
     "spawn_verify": {"panel_id": _pub_id, "panel_lanes": _pub_panel_lanes, "expected_lane_ids": _pub_ids,
-                     "expected_lane_count": _pub_count, "lanes": _pub_lanes, "specialists": _pub_rostered},
+                     "expected_lane_count": _pub_count, "lanes": _pub_lanes},
     "verify_panel_consensus": {"panel_id": _pub_id, "lanes": _pub_lanes, "lane_fingerprint": _pub_text,
                                "expected_lane_ids": _pub_ids, "expected_lane_count": _pub_count,
                                "lane_count": _pub_count, "missing_lane_ids": _pub_ids,

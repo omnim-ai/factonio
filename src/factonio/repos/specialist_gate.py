@@ -20,7 +20,8 @@ import re
 import sqlite3
 import subprocess
 from contextlib import closing
-from typing import Any, Mapping, Optional, Sequence
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
@@ -34,7 +35,9 @@ from ..trail.countersign import (
     covering_specialist_countersign_id,
 )
 from ..trail.gate_snapshots import read_gate_snapshot
-from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists
+from ..trail.store import (
+    decode_evidence, query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists,
+)
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import verify_commit
 from ..verification.land_gate import (
@@ -90,10 +93,9 @@ def _trail_rows(entry: Mapping[str, Any], conn: Any = _OWN) -> list[dict[str, An
 
 
 def _query_rows(conn: sqlite3.Connection, entry: Mapping[str, Any]) -> list[dict[str, Any]]:
-    repo = str(entry.get("repo") or "")
     try:
         cursor = conn.execute(_ROUND_SQL, ["spawn_verify", "publish_change", SPECIALIST_COUNTERSIGN_DECISION,
-                                           str(entry.get("slug") or ""), repo, repo.lower()])
+                                           *repo_spellings(entry)])
     except sqlite3.OperationalError as exc:
         # A `trail.db` whose schema is not created yet holds no round; any other error is unreadable.
         if str(exc) == "no such table: decisions":
@@ -131,6 +133,84 @@ def target_rounds(rows: list[dict[str, Any]], target: Target) -> list[dict[str, 
     the same head and base."""
     links = _published_branches(rows, target["pr_number"]) if "pr_number" in target else {}
     return [r for r in rows if r["decision"] == "spawn_verify" and _round_matches(r["evidence"], target, links)]
+
+
+def repo_spellings(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    """The ``repo_slug`` values a Repository's rows may carry (its slug, ``owner/repo`` and that lowercased)."""
+    repo = str(entry.get("repo") or "")
+    return str(entry.get("slug") or ""), repo, repo.lower()
+
+
+@dataclass(frozen=True)
+class RosterIndex:
+    """Every target a ``spawn_verify`` row of any Workstream recorded a specialist roster for (``(repo_slug,
+    ("pr", n) | ("branch", b))``) and every ``published`` ``publish_change`` link (``(repo_slug, n, branch)``), from
+    `roster_index`. A superset of the targets `target_rounds` can find a roster for (superseded rows and any head or
+    base count), so a target outside it has none."""
+
+    rostered: frozenset[tuple[str, tuple[str, Any]]] = frozenset()
+    links: frozenset[tuple[str, Any, str]] = frozenset()
+
+    def of(self, spellings: Sequence[str]) -> tuple[frozenset[Any], frozenset[Any]]:
+        """The entries of the Repository spelled ``spellings`` (`repo_spellings`): empty when it has no roster."""
+        keys = set(spellings) - {""}
+        rostered = frozenset(r for r in self.rostered if r[0] in keys)
+        return rostered, frozenset(link for link in self.links if link[0] in keys) if rostered else frozenset()
+
+    def covers(self, spellings: Sequence[str], target: Target) -> bool:
+        """Whether the Repository spelled ``spellings`` may hold a roster of ``target``: its own rounds or, for a
+        Change, a rostered branch a published link names (`_round_matches`)."""
+        rostered, links = self.of(spellings)
+        own = {t for _, t in rostered}
+        if "branch" in target:
+            return ("branch", target["branch"]) in own
+        number = target["pr_number"]
+        return ("pr", number) in own or any(n == number and ("branch", b) in own for _, n, b in links)
+
+    def merged(self, newer: RosterIndex) -> RosterIndex:
+        return RosterIndex(self.rostered | newer.rostered, self.links | newer.links)
+
+
+_SCALAR = (int, float)  # a ``pr_number`` / ``change_id`` `_round_matches` may find equal to a Change number
+
+
+def index_rosters(rows: Iterable[tuple[str, Any, Any, Mapping[str, Any]]]) -> RosterIndex:
+    """The `RosterIndex` of ``(repo_slug, decision, result, evidence)`` rows (pure). Any non-null ``specialists``
+    value counts (a malformed roster blocks a review too)."""
+    rostered: set[tuple[str, tuple[str, Any]]] = set()
+    links: set[tuple[str, Any, str]] = set()
+    for repo, decision, result, ev in rows:
+        pr, branch = ev.get("pr_number"), ev.get("branch")
+        if decision == "spawn_verify" and ev.get("specialists") is not None:
+            if isinstance(pr, _SCALAR):
+                rostered.add((repo, ("pr", pr)))
+            elif pr is None and isinstance(branch, str):
+                rostered.add((repo, ("branch", branch)))
+        elif decision == "publish_change" and result == "published" and isinstance(branch, str) \
+                and isinstance(ev.get("change_id"), _SCALAR):
+            links.add((repo, ev["change_id"], branch))
+    return RosterIndex(frozenset(rostered), frozenset(links))
+
+
+# Only a row that may carry a roster or a published link (`index_rosters` checks each exactly).
+_INDEX_SQL = ("SELECT repo_slug, decision, result, evidence_json FROM decisions WHERE rowid > ? AND rowid <= ? AND "
+              "(decision = 'spawn_verify' AND instr(evidence_json, '\"specialists\"') > 0 OR "
+              "decision = 'publish_change' AND result = 'published')")
+
+
+def roster_index(conn: Optional[sqlite3.Connection], *, after: int = 0, upto: int) -> RosterIndex:
+    """The `RosterIndex` of every Repository's `trail.db` rows ``after < rowid <= upto``, in one read over the
+    caller's lent connection inside its read snapshot (``None`` or no ``decisions`` table: empty); read errors
+    propagate. ``decisions`` is append-only, so an index of the rows up to ``after`` plus this one is the whole."""
+    if conn is None:
+        return RosterIndex()
+    try:
+        rows = conn.execute(_INDEX_SQL, (after, upto)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if str(exc) == "no such table: decisions":
+            return RosterIndex()
+        raise
+    return index_rosters((str(r[0] or ""), r[1], r[2], decode_evidence(r[3])) for r in rows)
 
 
 def _owners(rows: list[dict[str, Any]]) -> dict[str, set[str]]:

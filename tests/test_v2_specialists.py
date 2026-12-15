@@ -284,6 +284,115 @@ class TestWarmCache(_Home):
         self.assertIsNone(views[WS]["units"][0]["specialist_review"])
 
 
+class TestCrossWorkstreamRoster(_Home):
+    """A Unit whose Change another Workstream verified (its roster, rounds and Cards live there) serves the gate's
+    review before and after the last required reviewer is removed, cold and warm, including a linked local-first
+    round; an unrelated target stays undecided and policy-free reads read no specialist evidence."""
+
+    OTHER_WS = "t-sp-review"
+
+    def _parity(self, review: dict[str, Any], state: str) -> None:
+        gate = lg._review({"pr_number": 21})
+        self.assertEqual((review["state"], review["reason"], review["round"]["id"]),
+                         (gate["state"], gate["reason"], gate["round"]["id"]))
+        self.assertEqual(review["state"], state)
+        self.assertEqual([[(r["id"], r["state"]) for r in h["reviewers"]] for h in review["history"]],
+                         [[(r["id"], r["state"]) for r in h["reviewers"]] for h in gate["history"]])
+
+    def _remove_policy(self) -> None:
+        from tests._repo_fixtures import _set_repo_field
+
+        _set_repo_field("acme-sample", specialist_reviewers=[])
+
+    def test_removing_the_last_required_reviewer_keeps_the_stale_review_and_history_cold(self):
+        _snapshot(pr=22)
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build(pr=22)])  # unrelated control
+        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS)["sdk"], "pass", "sdk")
+        self._parity(self._unit_of(21), "pass")
+        self._remove_policy()
+        review = self._unit_of(21)
+        self._parity(review, "blocked")
+        self.assertIn("required policy revision changed", review["reason"])
+        self.assertEqual((review["round"]["workstream"], [r["state"] for r in review["history"][0]["reviewers"]]),
+                         (self.OTHER_WS, ["pass", "pending"]))
+        self.assertIsNone(self._unit_of(22))
+
+    def test_a_linked_local_first_round_of_another_workstream_counts(self):
+        from factonio import trail
+
+        lg._finish(lg._round(POLICY, pr=None, branch="feat/a", workstream=self.OTHER_WS)["sdk"], "pass", "sdk")
+        trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
+                           evidence={"branch": "feat/a", "change_id": 21, "head_sha": SHA, "base_branch": "main"})
+        self._remove_policy()
+        review = self._unit_of(21)
+        self._parity(review, "blocked")
+        self.assertEqual(review["round"]["branch"], "feat/a")
+
+    def test_a_warm_view_re_keys_when_another_workstream_rosters_its_change(self):
+        from factonio.projections import specialists
+        from factonio.repos import specialist_gate as sg
+
+        self._remove_policy()
+        memo.clear()
+        self.assertIsNone(fx._grain_read()[1][WS]["units"][0]["specialist_review"])
+        lg._round(POLICY, pr=22, workstream=self.OTHER_WS)  # another Change: the view stays cached
+        projected, _ = fx._grain_read()
+        self.assertNotIn(WS, projected)
+        lg._finish(lg._round(POLICY, workstream=self.OTHER_WS)["sdk"], "pass", "sdk")
+        with mock.patch.object(specialists, "roster_index", wraps=sg.roster_index) as index:
+            projected, views = fx._grain_read()
+            fx._grain_read()  # same trail.db state: the kept index reads nothing
+        self.assertIn(WS, projected)
+        self.assertEqual(index.call_count, 1)
+        self.assertGreater(index.call_args.kwargs["after"], 0)  # only the rows appended since the kept index
+        self._parity(views[WS]["units"][0]["specialist_review"], "blocked")
+
+    def _unit_of(self, pr: int) -> Any:
+        units = self._client().get(f"{API}/v2/workstreams/{WS}").json()["units"]
+        [unit] = [u for u in units if u["key"] == f"pr:{lg.REPO}#{pr}"]
+        return unit["specialist_review"]
+
+    def test_index_covers_exactly_the_rostered_and_linked_targets_of_a_repository(self):
+        from factonio.repos.specialist_gate import RosterIndex, index_rosters
+
+        keys = ("acme-sample", "acme/sample", "acme/sample")
+        index = index_rosters([
+            ("acme/sample", "spawn_verify", "spawned", {"pr_number": 21, "specialists": "malformed"}),
+            ("acme-sample", "spawn_verify", "spawned", {"pr_number": None, "branch": "feat/a", "specialists": {}}),
+            ("acme-sample", "spawn_verify", "spawned", {"pr_number": 30, "specialists": None}),  # policy-free round
+            ("acme-sample", "publish_change", "published", {"change_id": 22, "branch": "feat/a"}),
+            ("acme-sample", "publish_change", "refused", {"change_id": 23, "branch": "feat/a"}),
+            ("acme-sample", "publish_change", "published", {"change_id": 24, "branch": "feat/b"}),
+            ("other/repo", "spawn_verify", "spawned", {"pr_number": 25, "specialists": {}})])
+        covered = [t for t in ({"pr_number": n} for n in range(20, 27)) if index.covers(keys, t)]
+        self.assertEqual(covered, [{"pr_number": 21}, {"pr_number": 22}])
+        self.assertEqual([index.covers(keys, {"branch": b}) for b in ("feat/a", "feat/b")], [True, False])
+        self.assertFalse(index.covers(("other-repo", "", ""), {"pr_number": 21}))
+        self.assertEqual(RosterIndex().merged(index), index)
+
+    def test_kept_index_is_extended_reused_or_rebuilt_when_its_row_changed(self):
+        from factonio.projections import specialists
+        from factonio.repos import specialist_gate as sg
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE decisions (repo_slug TEXT, decision TEXT, result TEXT, evidence_json TEXT)")
+        rows = [("acme-sample", "spawn_verify", "x", json.dumps({"pr_number": n, "specialists": {}})) for n in (1, 2)]
+        conn.executemany("INSERT INTO decisions VALUES (?, ?, ?, ?)", rows)
+        anchors = {1: "a1", 2: "a2"}
+        with mock.patch.object(specialists, "roster_index", wraps=sg.roster_index) as read:
+            first = specialists.rosters(conn, identity="i", upto=1, anchor=anchors.get)
+            specialists.keep_rosters("i", 1, "a1", first)
+            self.assertIs(specialists.rosters(conn, identity="i", upto=1, anchor=anchors.get), first)
+            grown = specialists.rosters(conn, identity="i", upto=2, anchor=anchors.get)
+            anchors[1] = "recreated"
+            fresh = specialists.rosters(conn, identity="i", upto=2, anchor=anchors.get)
+        self.assertEqual([c.kwargs["after"] for c in read.call_args_list], [0, 1, 0])
+        self.assertEqual({t for _, t in grown.rostered}, {("pr", 1), ("pr", 2)})
+        self.assertEqual(fresh, grown)
+        self.assertEqual(sg.roster_index(None, upto=9), sg.RosterIndex())
+        self.assertEqual(sg.roster_index(sqlite3.connect(":memory:"), upto=9), sg.RosterIndex())
+
+
 class TestInbox(_Home):
     def test_required_reject_on_an_open_change_is_a_needs_you_item_with_the_same_action(self):
         cards = lg._round(POLICY)

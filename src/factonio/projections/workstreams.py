@@ -65,6 +65,7 @@ from .watermark import (
     status_shares_key,
     status_version,
     store_identities,
+    trail_anchor,
     trail_anchors,
     watermark_on,
     workstream_maxima,
@@ -694,13 +695,14 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
-                   reads: Optional[dict[str, ReadSet]] = None,
+                   index: specialists.RosterIndex, reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None,
                    reviewed: Optional[dict[str, specialists.Reviewed]] = None) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
-    (`metrics.thread_cards` ``status_shares``), ``reviewed`` each name's `specialists.reviewed`."""
+    (`metrics.thread_cards` ``status_shares``), ``reviewed`` what each name's `specialists.with_reviews` decided over
+    ``index`` (`specialists.rosters`)."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys: dict[str, Any] = {}
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
@@ -720,10 +722,11 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
                        None if humans is None else humans[ws], policies, mine)
         if facts is not None:
-            facts = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
-                                             repos=sorted(_card_repos(facts.cards)))
+            facts, done = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
+                                                   repos=sorted(_card_repos(facts.cards)),
+                                                   index=index)
             if reviewed is not None:
-                reviewed[ws] = specialists.reviewed(facts)
+                reviewed[ws] = done
             out[ws] = project_view(facts)
     return out
 
@@ -947,14 +950,17 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
                     json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
             grained = _grain_versions(bases, grain)
-            final = specialists.review_versions(grained, registry, store=mark, trail_conn=tconn, kanban_conn=kconn)
+            index = specialists.rosters(tconn, identity=lin["ti"], upto=mark.t,
+                                        anchor=lambda rowid: trail_anchor(tconn, rowid))
+            final = specialists.review_versions(grained, registry, store=mark, trail_conn=tconn, kanban_conn=kconn,
+                                                index=index)
             shares: dict[str, metrics.StatusShare] = {}
             reviewed: dict[str, specialists.Reviewed] = {}
 
             def compute(own: list[str]) -> dict[str, Any]:
                 names_own = [n for n in own if n != _STATUS_SHARES]
                 out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                    o, registry, versions, roots, kconn, tconn, live, audits, reads, shares, reviewed)) \
+                    o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, reviewed)) \
                     if kconn is not None and names_own else {}
                 if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it
                     out[_STATUS_SHARES] = MappingProxyType(dict(shares))
@@ -972,6 +978,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     cached = batch.values  # stored only once both snapshots closed unchanged; waited-on names included
     for name, done in reviewed.items():  # likewise recorded only from a clean read
         specialists.record_reviews(name, grained[name], final[name], done)
+    specialists.keep_rosters(lin["ti"], mark.t, lin["ta"], index)  # `lin["ta"]`: `trail_anchor` of ``mark.t``
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,

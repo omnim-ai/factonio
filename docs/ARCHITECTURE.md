@@ -203,7 +203,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `specialists.py` serves a Unit's `specialist_review`, the `specialist_rejection` inbox item and the Repository
   policy view. It never decides a review. Its shell calls `repos/specialist_gate.specialist_reviews`, the reader the
   publication and landing gates use, over the Workstream read's lent `trail.db` / `kanban.db` snapshots. It reads
-  only when a Unit's Repository stores a policy or the Workstream recorded a roster. Its pure core adds served labels,
+  only for a Unit whose Repository stores a policy or whose exact target any Workstream recorded a roster for (one
+  roster index per `trail.db` revision). Its pure core adds served labels,
   tones and the pinned `countersign_specialists` / `revoke_countersign` actions. `GET /status` advertises
   `specialist_reviewers`.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
