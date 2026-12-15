@@ -117,6 +117,7 @@ from .commands_workstreams import (
     build_change_gate_parser,
     build_close_change_parser,
     build_countersign_parser,
+    build_done_parser,
     build_land_change_parser,
     build_pause_parser,
     build_publish_change_parser,
@@ -130,6 +131,7 @@ from .commands_workstreams import (
     handle_archive,
     handle_change_gate,
     handle_close_change,
+    handle_done,
     handle_pause,
     handle_restack,
     handle_resume,
@@ -474,6 +476,19 @@ def _parser_resume(sub: Any) -> Any:
     return build_resume_parser(p)
 
 
+def _parser_done(sub: Any) -> Any:
+    p = sub.add_parser(
+        "done",
+        help="Owner-only: mark a Workstream Done (refuses while a Card is live or a started Unit's Change is open).",
+    )
+    return build_done_parser(p)
+
+
+def _handle_done(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _refuse_in_worker("done", as_json)
+    handle_done(args, as_json, plugin_dir)
+
+
 def _parser_worktrees(sub: Any) -> Any:
     p = sub.add_parser(
         "worktrees",
@@ -783,6 +798,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("countersign", _parser_countersign, _handle_countersign),
     CommandSpec("close-change", _parser_close_change, handle_close_change),
     CommandSpec("archive", _parser_archive, handle_archive),
+    CommandSpec("done", _parser_done, _handle_done),
     CommandSpec("pause", _parser_pause, handle_pause),
     CommandSpec("resume", _parser_resume, handle_resume),
     CommandSpec("worktrees", _parser_worktrees, handle_worktrees),
@@ -804,7 +820,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|close-change|archive|pause|resume|restack-change|worktrees|cache"
+    "|land-change|countersign|close-change|archive|done|pause|resume|restack-change|worktrees|cache"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 

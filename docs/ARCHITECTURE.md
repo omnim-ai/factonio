@@ -64,9 +64,9 @@ flowchart TB
 | Container | Process boundary | Responsibility |
 | --- | --- | --- |
 | Plugin Runtime ([src/factonio/__init__.py](../src/factonio/__init__.py) behind the thin root [__init__.py](../__init__.py) shim, [agent_tools.py](../src/factonio/entrypoints/agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog and summary drain; the Workstream pause gate (`orchestrator/pause.py`, installed into `store_kanban.create_workstream_task`, the single Card creation point; no hook reads pause state); `pre_tool_call` approval gate for publish and merge, Define handoff gate on `kanban_complete` and Define role-drift guard on every Define Card tool call but `kanban_block`, which also refuses a copy of a registered Repository without `.git` (`orchestrator/define_guardrails.py`), and the `kanban_block` needs-input handoff check (`agent_tools_intervention.py`); on a non-POSIX host it skips the heavy imports and registers only an explanatory CLI that exits 1 |
-| Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh; additive `/v2/*` read-model routes are thin shells over [projections/](../src/factonio/projections/__init__.py) (see below) |
+| Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh; `POST /workstreams/{ws}/done` records the owner's confirmed manual Done (`dashboard/control_actions.py`); additive `/v2/*` read-model routes are thin shells over [projections/](../src/factonio/projections/__init__.py) (see below) |
 | Desktop UI ([src/desktop/index.tsx](../src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Thin Presentation Adapter over the `GET /status` + `/v2` projections of `dashboard/plugin_api.py`: zero-build bundle on public `@hermes/plugin-sdk` surfaces; one long-poll change feed, server-served `ActionV2` mutations; never renders HTML, never mirrors domain logic |
-| Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change` and `countersign` |
+| Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `countersign` and `done` (manual Workstream Done, refused inside a worker) |
 | Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check and Formal Check, and source and diffs from Behavior Check |
 
 ### Storage write ownership
@@ -188,7 +188,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `insights.py` (`GET /v2/insights`) dates loaded cards into facts with the `metrics.kpi` rules, buckets them per UTC
   day and folds every KPI tile from that one bucket list. Its loader reads the stores once per watermark (memoized).
 - `workstreams.py` (`GET /v2/workstreams`, `GET /v2/workstreams/{workstream}`) folds the `metrics.workstream_summary`
-  unit facts into the 5-state status, titles, vendors, integer timers and unit `actions[]`. The list summary is a
+  unit facts into the 5-state status, titles, vendors, integer timers and unit `actions[]`. `done` comes only from
+  `metrics.workstream_closure`. An all-merged Workstream it does not close is `waiting` with `status_reason`
+  `between_units` ("Between units"). The list summary is a
   slice of the memoized detail (keyed by each
   [Workstream](https://factonio.omnim.ai/docs/reference/glossary/#term-workstream)'s watermark version), so list and
   detail always agree.
@@ -197,7 +199,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   needs-you item count and `/status.attention` is the global inbox `summary`.
 - `interventions.py` (pure) gives every inbox item its `intervention`. It binds an `intervention_request` or
   `role_drift` Trail row to a needs-input Card's newest block event only when both carry the same run id, so a request
-  from an earlier run never resurfaces. `intervention_reads.py` loads those facts with three card-id-indexed queries
+  from an earlier run never resurfaces. Each `intervention` carries a `request_key` (an opaque digest, the same for every
+  read of one request), and its draft-only `responses[]` mark the one draft naming the Card `generic`.
+  `intervention_reads.py` loads those facts with three card-id-indexed queries
   per read, whatever the number of Cards, and replaces every reported checkout path with its registered slug.
   The producer side is `entrypoints/agent_tools_intervention.py`: the worker tool `factonio_request_intervention`
   appends a validated, run-bound `intervention_request` row, and the `pre_tool_call` handoff check refuses a
@@ -246,6 +250,10 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 - `views/` holds one directory per surface (`page/` shell, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
   `repos/`, `rail/`, `ambient/` Beacon, `directives/` `::your-turn`, `settings/`). Each renders loading, error, empty
   and content states from server-projected status, labels, tones and actions.
+- `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the sidebar
+  stack. It renders the served `intervention` and `actions[]` and reads `GET /v2/inbox/{item_id}` only while the card
+  is shown, keeping that detail only while its `request_key` matches the listed item's. A draft button places the
+  served `draft` in the chat composer (else the clipboard) and sends nothing.
 - `pure/` holds Pure Presentation Helpers only (durations, relative time, plurals, sparkline geometry, route query
   params), never mirrored domain logic. [.factonio/frontend_mirror_baseline.json](../.factonio/frontend_mirror_baseline.json)
   pins zero mirror violations and its exact production LOC, so it can only shrink.
@@ -265,6 +273,7 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | [git_cli.py](../src/factonio/foundation/git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
 | [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` (with its `StackToolkitEntry` toolkit) / `EnvRunnerConfig` / `ReportConfig` (with its `RequiredEvent` and `QuarantinedTest` entries) / `ReportSummary` (with its `EventPresence` tallies) / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
+| [workstream_closure.py](../src/factonio/metrics/workstream_closure.py) | The one Workstream closure rule: done only when the planned unit count (quick: 1) is merged or a standing manual Done (`close_workstream` Trail row) holds, shared by the `/v2` status and the spawn guard (`orchestrator/guards.py`); manual Done over one snapshot (`manual_done_decision`: eligibility, then this rule as is and with the candidate Done row), recorded only by [orchestrator/workstream_done.py](../src/factonio/orchestrator/workstream_done.py) for CLI `done`, `POST /workstreams/{ws}/done` and the owner / orchestrator tool `factonio_mark_done` | Infer `done` from merged Changes elsewhere or write a Done row outside `workstream_done.py` |
 | `registries.validate_report_config` / `validate_formal_config` | Turning a hook `report` object or a formal trace config into its immutable, registry-validated config | Validate report or formal configs anywhere else |
 
 ## Component map (on-demand C4 level 3)

@@ -1,5 +1,5 @@
 """Workstream and Change commands (`start`, `status`, `verify`, `change-gate`, `restack-change`,
-`publish-change`, `land-change`, `countersign`, `close-change`, `archive`, `worktrees`): argument builders,
+`publish-change`, `land-change`, `countersign`, `close-change`, `archive`, `done`, `worktrees`): argument builders,
 handlers and printers."""
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from ..orchestrator import (
     start_workstream,
     workstream_status,
 )
+from ..orchestrator.workstream_done import mark_workstream_done
 from ..repos import (
     RepoNotFoundError,
     archive_workstream,
@@ -667,6 +668,23 @@ def handle_archive(args: Any, as_json: bool, plugin_dir: Path) -> None:
         emit_json(res)
     else:
         _print_archive(res)
+    exit_unless(res.get("ok"))
+
+
+def build_done_parser(p: Any) -> Any:
+    p.add_argument("workstream", help="Workstream to mark Done.")
+    p.add_argument("--why", default=None, help="Rationale recorded in the Decision Trail.")
+    return p
+
+
+def handle_done(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = mark_workstream_done(args.workstream, why=args.why, actor="cli")
+    if as_json:
+        emit_json(res)
+    elif res.get("ok"):
+        print(f"Workstream {res['workstream']} is {'already ' if res['already_done'] else 'marked '}Done.")
+    else:
+        print(f"{'Refused' if res.get('refused') else 'Error'}: {res.get('error')}", file=sys.stderr)
     exit_unless(res.get("ok"))
 
 
