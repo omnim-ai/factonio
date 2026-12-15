@@ -540,7 +540,7 @@ class TestLandedReview(_Home):
         rows = self._read_only(review, "countersigned", round_id)
         self.assertEqual(rows["sdk"]["findings"], ["removed Client.close"])
 
-    def test_an_unrecorded_landing_serves_the_round_of_its_landed_head(self):
+    def test_an_unrecorded_landing_is_not_recorded_and_a_same_head_re_verify_infers_nothing(self):
         from factonio import trail
 
         cards = lg._round(POLICY)
@@ -548,9 +548,14 @@ class TestLandedReview(_Home):
         trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
                            result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA,
                                                       "landed_sha": "c" * 40})
+        expected = {"state": "not_recorded", "label": "Not recorded", "round": None, "head_sha": None,
+                    "policy_revision": None, "countersignable": False, "failing_reviewer_ids": [],
+                    "countersign_id": None, "reviewers": [], "history": [], "actions": []}
+        before = self._review()
+        self.assertEqual({k: before[k] for k in expected}, expected)
         lg._finish(cards["maint"], "reject", "maint", findings=["late duplication finding"])
-        rows = self._read_only(self._review(), "pass", lg._round_id())
-        self.assertEqual(rows["maint"]["findings"], ["late duplication finding"])
+        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=["post-landing finding"])  # re-verify at SHA
+        self.assertEqual(self._review(), before)
 
     def test_an_unreadable_landing_record_fails_closed_without_actions(self):
         from factonio.repos import specialist_gate

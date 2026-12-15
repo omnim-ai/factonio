@@ -40,7 +40,7 @@ TEXT_MAX = 2000
 # Served ``(label, tone)`` of each review / reviewer state; an unknown state reads as blocking (fail closed).
 REVIEW_LABELS: dict[str, tuple[str, str]] = {
     "blocked": ("Blocked", "bad"), "pass": ("Passed", "ok"), "countersigned": ("Countersigned", "info"),
-    "not_applicable": ("Not required", "muted"),
+    "not_applicable": ("Not required", "muted"), "not_recorded": ("Not recorded", "warn"),
 }
 REVIEWER_LABELS: dict[str, tuple[str, str]] = {
     "pending": ("Running", "info"), "not_started": ("Not started", "warn"), "missing": ("No result", "warn"),

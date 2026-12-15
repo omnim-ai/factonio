@@ -467,6 +467,7 @@ def _repo_trail_rows(entries: Sequence[Mapping[str, Any]], trail_conn: Any,
 
 _LANDED_SQL = ACTIVE_DV_SQL.format(decisions="?", where="AND d.result = 'merged' AND d.repo_slug IN (?, ?, ?)")
 LANDED_REASON = "the Change landed on this review; results that arrive later are shown read-only"
+NOT_RECORDED_REASON = "the landing recorded no specialist review; none is inferred"
 
 
 def _landing_rows(entry: Mapping[str, Any], conn: Optional[sqlite3.Connection]) -> list[dict[str, Any]]:
@@ -482,15 +483,10 @@ def _landing_rows(entry: Mapping[str, Any], conn: Optional[sqlite3.Connection]) 
     return [row_to_dict(r) for r in cursor]
 
 
-def _landed_round(rounds: list[tuple[dict[str, Any], Any]], landing: Mapping[str, Any],
-                  recorded: Optional[Mapping[str, Any]]) -> Optional[int]:
-    """Position (newest first) of the round the landing was decided on: the one its row recorded, else (a landing
-    that recorded no review) the newest rostered round at its landed head (never the merge SHA)."""
-    head = str(landing.get("head_sha") or "").lower()
+def _landed_round(rounds: list[tuple[dict[str, Any], Any]], recorded: Mapping[str, Any]) -> Optional[int]:
+    """Position (newest first) of the rostered round the landing's ``recorded`` review names, else ``None``."""
     for i, (row, roster) in enumerate(rounds):
-        hit = str(row["id"]) == recorded.get("round_id") if recorded is not None \
-            else str(row["evidence"].get("head_sha") or "").lower() == head != ""
-        if hit and roster is not None:
+        if str(row["id"]) == recorded.get("round_id") and roster is not None:
             return i
     return None
 
@@ -498,10 +494,10 @@ def _landed_round(rounds: list[tuple[dict[str, Any], Any]], landing: Mapping[str
 def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
                   landings: Optional[list[dict[str, Any]]]) -> dict[str, Any]:
     """The read-only review of a merged ``target`` from its newest merged ``land_change`` row among ``landings``
-    (``None``: unreadable): the round, revision, state and countersign that row recorded (a landing without a
-    record is decided over its round's own roster, head and base), that round's reviewers as reviewed (a result
-    arriving after landing included) and the earlier rounds in ``history``. Never the current policy, a live head
-    or a later round; never countersignable."""
+    (``None``: unreadable): the round, revision, state and countersign that row recorded, that round's reviewers as
+    reviewed (a result arriving after landing included) and the earlier rounds in ``history``. A landing that
+    recorded no review is ``not_recorded``: no round is inferred from its head, the current policy or a later round.
+    Never a live head; never countersignable."""
     error, _, rounds, cards, _ = gathered
     error = error or (_TRAIL_UNREADABLE if landings is None else None)
     review: dict[str, Any] = {"state": "not_applicable", "reason": "no specialist reviewer is required",
@@ -512,15 +508,16 @@ def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
     key = target.get("pr_number", target.get("branch"))
     landing: Mapping[str, Any] = next((r["evidence"] for r in landings or () if r["evidence"].get("change_id") == key
                                        and type(r["evidence"].get("change_id")) is type(key)), {})
-    recorded = landing.get("specialist_review") if isinstance(landing.get("specialist_review"), Mapping) else None
-    if recorded is not None:
-        state = recorded.get("state")
-        review.update(state=state if isinstance(state, str) else "blocked", reason=LANDED_REASON,
-                      policy_revision=recorded.get("policy_revision"),
-                      countersign_id=landing.get("specialist_countersign_decision_id"))
+    recorded = landing.get("specialist_review")
+    if not isinstance(recorded, Mapping):
+        return {**review, "state": "not_recorded", "reason": NOT_RECORDED_REASON}
+    state = recorded.get("state")
+    review.update(state=state if isinstance(state, str) else "blocked", reason=LANDED_REASON,
+                  policy_revision=recorded.get("policy_revision"),
+                  countersign_id=landing.get("specialist_countersign_decision_id"))
     repo = str(entry.get("repo") or "")
     indexed = [(row, roster, len(rounds) - i) for i, (row, roster) in enumerate(rounds)]
-    at = _landed_round(rounds, landing, recorded)
+    at = _landed_round(rounds, recorded)
     if at is None:
         return {**review, "history": _history(repo, [r for r in indexed if r[1] is not None], cards)}
     row, roster, index = indexed[at]
@@ -530,8 +527,6 @@ def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
         reviewers=tuple((r["id"], r["role"]) for r in roster["reviewers"]), round_=shown,
         live_head=shown["head_sha"], target_base=shown["base_branch"],
         reviewer_states={r["id"]: r["state"] for r in shown["reviewers"]}, countersigned=False)
-    if recorded is None:
-        review.update(state=decision.state, reason=decision.reason, policy_revision=roster["policy_revision"])
     return {**review, "round": _round_view(row, roster, index), "failing_reviewer_ids": list(decision.failing),
             "reviewers": [{**r, "action": None} for r in shown["reviewers"]],
             "history": _history(repo, [r for r in indexed[at + 1:] if r[1] is not None], cards)}
