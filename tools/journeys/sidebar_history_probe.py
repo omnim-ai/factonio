@@ -481,7 +481,7 @@ def controls(args: Any) -> dict[str, Any]:
                 store_path(odd, home).chmod(0o700)
             check(f"{kind} store directory behaves like a store this process cannot use, never a failed read",
                   hit["outcome"] == "success" and hit["digests"] == empty["digests"]
-                  and (kind == "unwritable" or hit["projected_workstreams"] == listed), read=hit)
+                  and hit["store_entries_used"] == 0 and hit["projected_workstreams"] == listed, read=hit)
         linked = root / "dir-symlink"
         store_path(linked, home).parent.mkdir(parents=True)
         store_path(linked, home).symlink_to(cached)

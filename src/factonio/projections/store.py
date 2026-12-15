@@ -4,8 +4,8 @@ Hermes home, in ``${XDG_CACHE_HOME:-$HOME/.cache}/factonio/projections/<sha256(h
 The store never decides freshness: `load` seeds the in-process `memo` with every entry `store_codec` accepts for
 the running `Header` under the version it was stored at, and the normal read then hits or misses exactly as if the
 process that wrote it had stayed alive. It is used only when every directory below the cache base is a real
-(never symlinked) directory owned by the current user, the leaf private (``0700``) and outside the Hermes home;
-every file is opened ``O_NOFOLLOW`` relative to it. Any `OSError` or codec error means "no entry": a rejected file is
+(never symlinked) directory owned by the current user, the leaf exactly ``0700`` (private, readable and writable)
+and outside the Hermes home; every file is opened ``O_NOFOLLOW`` relative to it. Any `OSError` or codec error means "no entry": a rejected file is
 deleted, an unusable directory is an empty store, and a read never fails because of the store.
 """
 
@@ -76,7 +76,7 @@ def store_dir(home: str) -> Optional[Path]:
 
 def _open_dir(path: Path, create: bool) -> int:
     """A descriptor of ``path``: every component below the cache base walked ``O_NOFOLLOW`` (created ``0700`` when
-    ``create``) and owned by the current user, the leaf private; `OSError` otherwise."""
+    ``create``) and owned by the current user, the leaf exactly ``0700``; `OSError` otherwise."""
     base = path.parents[2]
     if create:
         os.makedirs(base, mode=0o700, exist_ok=True)
@@ -84,8 +84,8 @@ def _open_dir(path: Path, create: bool) -> int:
     try:
         for part in path.relative_to(base).parts:
             fd = _child(fd, part, create)
-        if os.fstat(fd).st_mode & 0o077:
-            raise OSError(errno.EPERM, "store directory is not private")
+        if stat.S_IMODE(os.fstat(fd).st_mode) & 0o777 != 0o700:  # unreadable or unwritable is an empty store too
+            raise OSError(errno.EPERM, "store directory is not private and usable")
         return fd
     except BaseException:
         os.close(fd)

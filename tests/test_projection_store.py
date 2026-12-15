@@ -396,7 +396,7 @@ class TestRejection(unittest.TestCase):
             path.rename(moved)
             path.symlink_to(moved)
 
-        for unsafe in (lambda p: p.chmod(0o755), lambda p: p.chmod(0o000), symlinked):
+        for unsafe in (lambda p: p.chmod(0o755), lambda p: p.chmod(0o000), lambda p: p.chmod(0o500), symlinked):
             with self.subTest(unsafe=unsafe), _home() as home:
                 _seed(home)
                 first = _bodies()
