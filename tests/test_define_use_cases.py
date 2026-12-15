@@ -1,5 +1,6 @@
-"""The Define handoff gate's `use_cases_missing` check: `spec.md` and `acceptance.md` each need, inside `## Goals and
-acceptance criteria` and outside code fences, `Use cases` headings holding only one-line `USE_CASE_SHAPE` entries."""
+"""The Define handoff gate's `use_cases_missing` check: `spec.md` and `acceptance.md` each need a plain-text `## Goals and
+acceptance criteria` (no fence, `<` or `&` from the top of the file to its end) whose `Use cases` headings hold only
+one-line `USE_CASE_SHAPE` entries."""
 
 from __future__ import annotations
 
@@ -66,13 +67,26 @@ REFUSED = {
     "labels in upper case": "### Use cases\n- STARTING STATE: s. ACTION: a. EXPECTED: e.\n",
     "star bullet": "### Use cases\n* Starting state: s. Action: a. Expected: e.\n",
     "unlabelled prose": "### Use cases\nStarting state, Action, Expected\n",
+    "label repeated inside backticks": "### Use cases\n- Starting state: no `Action:` yet. Action: a. Expected: e.\n",
+    "fenced example beside a real entry": f"```\n{FENCED_EXAMPLE}```\n### Use cases\n{CASE}",
+    "comment opener inside a fence hides its close": f"```\n<!--\n```\n-->\n```\n{FENCED_EXAMPLE}#### x\n```\n",
+    "closed fence holding a comment opener": f"### Use cases\n{CASE}```\n<!-- sample\n```\n",
+    "comment opener before a valid entry": f"<!-- sample\n### Use cases\n{CASE}",
+    "whitespace-only value": "### Use cases\n- Starting state: s. Action: \t  Expected: e.\n",
+    "punctuation-only value": "### Use cases\n- Starting state: ... Action: a. Expected: e.\n",
+    "whitespace and punctuation value": "### Use cases\n- Starting state: s. Action: \u00a0-- Expected: e.\n",
+    "ampersand in a checkbox": f"- [ ] R&D\n### Use cases\n{CASE}",
+    "less-than in a value": "### Use cases\n- Starting state: n < 3. Action: a. Expected: e.\n",
+    "line separator inside the heading": f"### Use cases\u2028{CASE}",
+    **{f"value {value!r}": f"### Use cases\n- Starting state: {value}. Action: a. Expected: e.\n"
+       for value in ("&nbsp;", "&#32;", "&#x20;", "<span></span>", "<br>")},
 }
+UNCLOSED_HTML = {tag: f"# T\n\n<{tag}>\n{GOALS}### Use cases\n{CASE}" for tag in ("script", "style", "pre", "textarea")}
 ACCEPTED = {
     "one entry": f"### Use cases\n{CASE}",
     "two entries with blank lines": f"### Use cases\n\n{CASE}\n{CASE}\n",
     "per-Unit level-four headings": f"### Unit 1 `a`\n- [ ] y\n#### Use cases\n{CASE}### Unit 2 `b`\n#### Use cases\n{CASE}",
-    "label quoted in a value": "### Use cases\n- Starting state: no `Action:` yet. Action: `kanban_complete`. Expected: e.\n",
-    "fenced example beside a real entry": f"```\n{FENCED_EXAMPLE}```\n### Use cases\n{CASE}",
+    "backticks in a value": "### Use cases\n- Starting state: s. Action: `kanban_complete`. Expected: e.\n",
     "trailing spaces and CRLF": f"### Use cases  \r\n{CASE.rstrip()}  \r\n",
 }
 
@@ -100,7 +114,15 @@ class TestUseCasesCheck(unittest.TestCase):
                 failures = _failures(text, text)
                 self.assertEqual([f.split(" needs")[0] for f in failures],
                                  ["use_cases_missing: spec.md", "use_cases_missing: acceptance.md"])
-                self.assertTrue(all(USE_CASE_SHAPE in f for f in failures))
+                self.assertTrue(all(USE_CASE_SHAPE in f and "plain text" in f for f in failures), failures)
+
+    def test_unclosed_html_block_around_goals_is_refused(self):
+        for tag, text in UNCLOSED_HTML.items():
+            with self.subTest(tag):
+                self.assertFalse(has_use_cases(text))
+
+    def test_fence_html_and_entities_after_goals_are_ignored(self):
+        self.assertTrue(has_use_cases(COMPLETE + "## Technical approach\n```\n<!-- a & b\n```\n<br> &amp;\n"))
 
     def test_the_documented_shape_passes(self):
         for name, body in ACCEPTED.items():

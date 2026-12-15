@@ -215,9 +215,10 @@ def _not_prose_line(bad: list[tuple[str, str]]) -> str:
 
 
 def _use_cases_line(name: str) -> str:
-    return (f"use_cases_missing: {name} needs, inside `## Goals and acceptance criteria` and outside code fences, a "
-            f"`### Use cases` heading (level 3 to 6) followed only by unindented one-line entries `{USE_CASE_SHAPE}` "
-            "(each label once, in this case and order, each value non-empty).")
+    return (f"use_cases_missing: {name} needs `## Goals and acceptance criteria` as plain text with a `### Use cases` "
+            f"heading followed only by one-line entries like `{USE_CASE_SHAPE}` (each label once, in this order, each "
+            "value with a letter or digit). From the top of the file to the end of that section, write no code fences, "
+            "HTML or entities: no ``` or ~~~, `<` or `&`.")
 
 
 def _spec_failures(scenario_dir: Path, state: HandoffState) -> list[str]:
