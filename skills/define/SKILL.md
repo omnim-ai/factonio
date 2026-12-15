@@ -17,7 +17,7 @@ The Card body names the Repository, mode and output paths: `spec.md`, `acceptanc
 
 ## Outcome
 
-Define is done when Build can start without guessing product requirements and Code Check and Behavior Check can each decide whether the result meets them. The investigation method is yours: each step names a required output.
+Define is done when Build can start without guessing product requirements and Code Check and Behavior Check can each decide whether the result meets them. The method is yours; each step names a required output.
 
 ## Core Principles
 
@@ -67,7 +67,7 @@ State the proposed direction, its boundaries and each material trade-off; record
 
 ### 2. Write `spec.md`
 
-Write `spec.md` at the Card's exact path with these sections, in order: `# <Title>`, `## Goals and acceptance criteria` (observable checkboxes), `## Non-goals`, `## Technical approach` (verified paths, applicable owner decisions and Repository constraints, §1d items that apply), `## Verification commands`, and `## Task DAG` (numbered `` `<unit-slug>`: <deliverable> (depends on: ...) `` lines).
+Write `spec.md` at the Card's exact path with these sections, in order: `# <Title>`, `## Goals and acceptance criteria` (observable checkboxes; `### Use cases` of `Starting state:`, `Action:`, `Expected:` entries covering the promise's edge cases), `## Non-goals`, `## Technical approach` (verified paths, owner decisions, constraints, §1d), `## Verification commands`, and `## Task DAG` (numbered `` `<unit-slug>`: <deliverable> (depends on: ...) `` lines).
 
 Never mention or leak `holdout/` scenarios inside `spec.md`.
 
@@ -79,7 +79,7 @@ Never mention or leak `holdout/` scenarios inside `spec.md`.
 
 ### 2b. Write `acceptance.md`
 
-When the Card lists an `acceptance.md` path, write it next to `spec.md`; Behavior Check reads it instead, so it contains ONLY:
+Write `acceptance.md` (when listed) next to `spec.md`; Behavior Check reads it instead, so it contains ONLY:
 
 - `## Goals and acceptance criteria` (copied from `spec.md`, observable outcomes only)
 - `## Non-goals`
