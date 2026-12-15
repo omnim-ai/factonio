@@ -544,6 +544,21 @@ class TestLandedReview(_Home):
         self._read_only(review, "pass", round_id)
         self.assertEqual((review["round"]["index"], review["history"]), (1, []))
 
+    def test_a_later_malformed_or_valid_round_at_the_same_target_never_changes_the_recorded_review(self):
+        from factonio import trail
+
+        lg._finish(self._verified_round()["sdk"], "pass", "sdk")
+        round_id = self._land()["specialist_review"]["round"]["id"]
+        landed = self._review()
+        rows = self._read_only(landed, "pass", round_id)
+        self.assertEqual((landed["round"]["index"], rows["sdk"]["state"]), (1, "pass"))
+        trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="bad",
+                           result="spawned", evidence={"pr_number": 21, "head_sha": SHA,
+                                                       "specialists": {"schema_version": 1}})
+        self.assertEqual(self._review(), landed)
+        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=["post-landing finding"])
+        self.assertEqual(self._review(), landed)
+
     def test_a_countersigned_landing_serves_no_revoke(self):
         from factonio.repos import countersign as cs
         from tests.test_countersign import _FakeForge

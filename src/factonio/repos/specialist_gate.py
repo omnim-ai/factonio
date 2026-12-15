@@ -435,13 +435,13 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
     out = {}
     for key, (entry, error, reviewers, revision) in plans.items():
         req = requests[key]
-        gathered: Gathered = (error, False, [], {}, [])
-        if error is None or req.get("landed"):  # a landed review never reads the current policy
-            gathered = _request_gathered(rows_by_repo[_repo_key(entry)], rounds.get(key, []), tasks, runs,
-                                         cards_error)
-        if req.get("landed"):
-            out[key] = landed_review(entry, req["target"], gathered, landings[_repo_key(entry)])
+        lent = (rows_by_repo.get(_repo_key(entry)), rounds.get(key, []), tasks, runs, cards_error)
+        if req.get("landed"):  # a landed review reads neither the current policy nor the newest round's roster
+            out[key] = landed_review(entry, req["target"], _recorded_evidence(*lent), landings[_repo_key(entry)])
             continue
+        gathered: Gathered = (error, False, [], {}, [])
+        if error is None:
+            gathered = _request_gathered(*lent)
         out[key] = _assemble(entry, req["target"], reviewers, revision, gathered,
                              live_head=req["live_head"], target_base=req["target_base"])
     return out
@@ -543,16 +543,24 @@ def _lent_cards(kanban_conn: Any, wanted: list[str]) -> tuple[list[dict[str, Any
         return [], {}, _KANBAN_UNREADABLE
 
 
-def _request_gathered(rows: Optional[list[dict[str, Any]]], rounds: list[tuple[dict[str, Any], Any]],
-                      tasks: list[dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]) -> Gathered:
-    """One valid-policy request's evidence from its Repository's ``rows`` (``None``: unreadable) and the Card read
-    (its error blocks only a request whose rounds roster Cards, as `_gather` reads Cards only then)."""
+def _recorded_evidence(rows: Optional[list[dict[str, Any]]], rounds: list[tuple[dict[str, Any], Any]],
+                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]) -> Gathered:
+    """A request's evidence from its Repository's ``rows`` (``None``: unreadable) and the Card read (its error
+    blocks only a request whose rounds roster Cards, as `_gather` reads Cards only then): every round as recorded,
+    with no check of the newest one's roster and no countersign rows."""
     if rows is None:
         return (_TRAIL_UNREADABLE, True, [], {}, [])
     ids = set(_card_ids(rounds))
     if cards_error and ids:
         return (cards_error, True, rounds, {}, [])
-    return _gathered(rows, rounds, _cards_of([t for t in tasks if str(t["id"]) in ids], runs, _owners(rows)))
+    return None, False, rounds, _cards_of([t for t in tasks if str(t["id"]) in ids], runs, _owners(rows)), []
+
+
+def _request_gathered(rows: Optional[list[dict[str, Any]]], rounds: list[tuple[dict[str, Any], Any]],
+                      tasks: list[dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]) -> Gathered:
+    """One valid-policy live request's `_recorded_evidence` checked like `_gather`."""
+    recorded = _recorded_evidence(rows, rounds, tasks, runs, cards_error)
+    return recorded if recorded[0] is not None else _gathered(rows or [], rounds, recorded[3])
 
 
 def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str, Any]], revision: Optional[str],
