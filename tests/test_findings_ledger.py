@@ -279,6 +279,20 @@ class TestLedgerRules(unittest.TestCase):
                          [("t_s1#1", "specialist:sec", "fixed")])
         self.assertEqual(fl.unfinished_verify_cards([{**tasks[2], "status": "running"}], "u1"), [])
 
+    def test_the_newest_card_of_the_same_reviewer_decides_a_specialist_finding(self):
+        req = SPECIALIST.format(role="required")
+        tasks = [card("t_b1", "build", 0), card("t_b2", "build", 1), card("t_s1", "specialist", 2, header=req),
+                 card("t_s2", "specialist", 3, header=req), card("t_s3", "specialist", 4, header=req)]
+        runs = {"t_s1": [run("reject", ["leak"])], "t_s2": [run("pass", [])],
+                "t_s3": [run("reject", [], prior_findings=[{"id": "t_s1#1", "status": "fixed"}])]}
+        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
+        tasks[4] = {**tasks[4], "parents": ["t_b1"]}
+        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
+        runs["t_s3"] = [run("pass", [])]
+        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "fixed")
+        runs["t_s2"] = [run("reject", [])]
+        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
+
     def test_a_cancelled_specialist_pass_never_fixes_a_finding(self):
         tasks = [card("t_b1", "build", 0), card("t_s1", "specialist", 1, header=SPECIALIST.format(role="required")),
                  card("t_s2", "specialist", 2, status="cancelled", header=SPECIALIST.format(role="required"))]

@@ -12,7 +12,8 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   Card linked to a Build older than the one the finding's Card verified (its **round**, `unit_rounds`) may set the
   finding ``open`` but never ``fixed``.
 - **Head** is the one the Verify Card was created to verify (its target stamp); Verdict metadata only fills a gap.
-- **Status** is exactly ``fixed`` or ``open`` (`_verify_status`, `_specialist_status`, `_mechanical_status`).
+- **Status** is exactly ``fixed`` or ``open`` (`_verify_status`, `_mechanical_status`); a required
+  specialist's finding follows the same Card-order rule per reviewer, ``fixed`` only by that reviewer's ``pass``.
 - **Barrier:** a Behavior Check entry carries only ``rule``, ``input``, ``observed`` and ``expected``; any text that
   mentions a holdout is withheld, and over-long text is cut with a visible marker naming the finding id.
 """
@@ -20,7 +21,7 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 # Foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
@@ -153,21 +154,22 @@ def _outcome(finding_id: str, deciding: Sequence[Mapping[str, Any]]) -> str:
         else "open"
 
 
-def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
+def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]]) -> str:
+    """A specialist finding is ``fixed`` only by a ``pass`` of the same reviewer."""
+    return "fixed" if all(v["verdict"] == "pass" for v in deciding) else "open"
+
+
+def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
+                   outcome_of: Callable[[str, Sequence[Mapping[str, Any]]], str] = _outcome) -> str:
     """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel; a
     ``fixed`` outcome from a Card on an older Build is skipped for the next older decider. With none: ``open``."""
     later = [v for v in verdicts if v["completed"] and _decides_after(v, source)]
     for decider in sorted(later, key=lambda v: v["index"], reverse=True):
         deciding = [v for v in later if v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
-        outcome = _outcome(finding_id, deciding)
+        outcome = outcome_of(finding_id, deciding)
         if outcome == "open" or all(v["round"] >= source["round"] for v in deciding):
             return outcome
     return "open"
-
-
-def _specialist_status(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
-    return "fixed" if any(v["verdict"] == "pass" and v["round"] >= source["round"] for v in verdicts
-                          if v["completed"] and _decides_after(v, source)) else "open"
 
 
 def _mechanical_status(position: int, receipts: Sequence[Mapping[str, Any]]) -> str:
@@ -245,8 +247,8 @@ def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any
     out = []
     for n, item in enumerate(_findings(source["meta"]), start=1):
         fid = f"{source['card_id']}#{n}"
-        status = _specialist_status(source, verdicts) if lane.startswith("specialist:") \
-            else _verify_status(fid, source, verdicts)
+        status = _verify_status(fid, source, verdicts,
+                                _specialist_outcome if lane.startswith("specialist:") else _outcome)
         out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=head, status=status))
     return out
 
