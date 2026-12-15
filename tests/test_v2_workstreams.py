@@ -805,6 +805,31 @@ class TestServedUnitTruth(unittest.TestCase):
             change = ws.project_workstream(_facts(cards, meta={"merged_prs": entries}))["units"][0]["change"]
             self.assertEqual((change["state"], change["merged_ms"]), ("merged" if want else "open", want))
 
+    def test_a_late_card_for_an_older_landed_head_never_dates_the_current_head(self):
+        old = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        cards = [_card("t_b1", "build", "done", T0, local_target=old),
+                 _card("t_b2", "build", "done", T0 + 20, local_target={**old, "head_sha": OTHER_SHA}),
+                 _card("t_v1", "verify-code", "done", T0 + 30, local_target=old, parents=["t_b1"], verdict="pass")]
+        row = {"repo": "acme/api", "number": None, "change_id": "feat-x", "base_branch": "main"}
+        landed = [{**row, "head_sha": SHA, "ts": T0 + 10}, {**row, "head_sha": OTHER_SHA, "ts": T0 + 25}]
+        for entries, want in ((landed, ("merged", int((T0 + 25) * 1000))), (landed[:1], ("open", None))):
+            change = ws.project_workstream(_facts(cards, meta={"merged_prs": entries}))["units"][0]["change"]
+            self.assertEqual((change["head_sha"], change["state"], change["merged_ms"]), (OTHER_SHA, *want))
+
+    def test_live_running_and_gate_wait_activity_outrank_a_closed_change(self):
+        closed = {"change_gates": [_gate() | {"state": "closed"}]}
+        pending = {"repo": "acme/api", "target_mode": "pr", "pr_number": 7, "status": "pending", "ts": T0 + 100}
+        for state, cards, meta, want in (
+                ("running", [_card("t_b1", "build", "running", T0, pr=_pr())], closed, "running"),
+                ("gate_wait", _verified_pr_unit(), {**closed, "mechanical_verifications": [pending]}, "running"),
+                ("done", _verified_pr_unit(), closed, "closed")):
+            with self.subTest(state):
+                detail = ws.project_workstream(_facts(cards, meta=meta))
+                [listed] = ws.summary_of(ws.with_attention(detail, {}), [])["units"]
+                unit = detail["units"][0]
+                self.assertEqual((unit["state"], unit["change"]["state"]), (state, "closed"))
+                self.assertEqual((unit["activity"], listed["activity"]), (want, want))
+
     def test_the_schema_fails_closed_on_an_untruthful_merge_gate(self):
         detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]}))
         unit = detail["units"][0]

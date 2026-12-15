@@ -30,6 +30,7 @@ from .core import (
     dissent_lead as dissent_lead,
     key_is_merged,
     landed_local_entry as landed_local_entry,
+    local_round_current as local_round_current,
     local_target_landed as local_target_landed,
     merged_pr_entry as merged_pr_entry,
     needs_input as needs_input,

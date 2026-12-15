@@ -16,6 +16,7 @@ from ..metrics.workstream_summary import (
     chrono_key,
     is_superseded_verdict,
     landed_local_entry,
+    local_round_current,
     merged_pr_entry,
     norm_phase,
     publish_target,
@@ -454,13 +455,13 @@ def panel_view(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]],
 def merged_ms(unit: Mapping[str, Any], merged_prs: Any) -> Optional[int]:
     """Epoch ms of the recorded landing (``ts``) of the `merged_prs_from_trail` entry settling ``unit`` (a PR by its
     repository + Change number through that reader's cross-workstream, alias-aware correlation; a local branch by
-    its current target's exact head), else ``None``: never inferred."""
+    its current round's (`local_round_current`) exact head), else ``None``: never inferred."""
     entries = merged_prs if isinstance(merged_prs, (list, tuple)) else ()
     if unit["kind"] == "pr":
         hit = merged_pr_entry(f"pr:{str(unit['repo']).lower()}#{unit['number']}", entries)
     else:
-        targeted = [c for c in sorted(unit["cards"], key=chrono_key) if isinstance(c.get("local_target"), Mapping)]
-        hit = landed_local_entry(targeted[-1], entries) if targeted else None
+        current, _ = local_round_current(unit["cards"])
+        hit = landed_local_entry(current, entries) if current is not None else None
     return epoch_ms(hit.get("ts")) if hit is not None else None
 
 
@@ -530,13 +531,13 @@ def unit_word(badge: Any, tone: Optional[str], state: str, change_state: Optiona
 
 def unit_activity(unit: Mapping[str, Any]) -> str:
     """The served unit's coarse `UNIT_ACTIVITIES` code: ``merged``, ``needs_you`` (a needs-you ``need``, a
-    publishable or needs-input unit), ``closed`` (its Change closed unmerged), then by unit ``state``: ``attention``,
-    ``running`` (running or waiting on CI), ``queued``, else ``waiting`` (verified or countersigned, not merged)."""
+    publishable or needs-input unit), then the live unit ``state`` (``attention``, ``running`` for running or waiting
+    on CI, ``queued``) over a ``closed`` unmerged Change, else ``waiting`` (verified or countersigned, not merged)."""
     if unit["merge_state"] == "merged":
         return "merged"
     if unit["need"] is not None or unit["state"] in ("human", "needs_input"):
         return "needs_you"
-    if (unit["change"] or {}).get("state") == "closed":
-        return "closed"
-    return _STATE_ACTIVITY.get(str(unit["state"]), "waiting")
+    if live := _STATE_ACTIVITY.get(str(unit["state"])):
+        return live
+    return "closed" if (unit["change"] or {}).get("state") == "closed" else "waiting"
 

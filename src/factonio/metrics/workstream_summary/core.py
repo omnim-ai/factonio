@@ -214,10 +214,9 @@ def local_target_landed(card: Card, merged_prs: Iterable[Any]) -> bool:
     return landed_local_entry(card, merged_prs) is not None
 
 
-def local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool:
-    """A local unit's current round (its newest card targeting a not-yet-seen head) landed at exactly its head and
-    no newer card is in flight, so older landings on a kept/reused branch never settle a newer target. A late card
-    targeting an already-seen head belongs to that earlier round: it never clears a later round's cards."""
+def local_round_current(cards: Iterable[Card]) -> tuple[Optional[Card], list[Card]]:
+    """``(current, later)``: a local unit's current-round card (its newest card targeting a not-yet-seen head) and
+    the targetless cards after it. A late card targeting an already-seen head belongs to that earlier round."""
     current: Optional[Card] = None
     later: list[Card] = []
     heads: set[tuple[Any, Any, str]] = set()
@@ -228,6 +227,14 @@ def local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool
         elif (head := (target.get("branch"), target.get("base_branch"), low_text(target.get("head_sha")))) not in heads:
             heads.add(head)
             current, later = card, []
+    return current, later
+
+
+def local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool:
+    """A local unit's current round (`local_round_current`) landed at exactly its head and no newer card is in
+    flight, so older landings on a kept/reused branch never settle a newer target, and a late card targeting an
+    already-seen head never clears a later round's cards."""
+    current, later = local_round_current(cards)
     return (current is not None and local_target_landed(current, merged_prs)
             and all(c.get("status") == "done" for c in later))
 
