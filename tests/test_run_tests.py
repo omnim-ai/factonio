@@ -256,6 +256,32 @@ class TestClassLevelExpansion(unittest.TestCase):
             with mock.patch.object(rt, "_EXPAND_TIMEOUT_S", 0.001):
                 self.assertEqual(rt.expand_targets(root, mods), (mods, {}))
 
+    def test_shard_mode_refuses_any_expansion_fallback_and_runs_nothing(self):
+        # A fallback in one shard's run but not another's would make the shards partition different lists.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_EXPAND_MODULES", self._EXPANDABLE):
+            root = self._repo(tmp)
+            for module, why in (("tests.test_lt", "defines load_tests"), ("tests.test_zero", "no tests in TestCase"),
+                                ("tests.test_broken", "ImportError: boom"), ("tests.test_alias", "class tests 2 != module tests 4")):
+                with self.assertRaisesRegex(ValueError, f"{module} into class targets \\({why}"):
+                    rt.expand_targets(root, ["tests.test_plain", module], strict=True)
+            with self.assertRaisesRegex(ValueError, "tests.test_multi .*loader exited 1"):
+                rt.expand_targets(root, ["tests.test_multi"], python_exe="false", strict=True)
+            self.assertEqual(rt.expand_targets(root, ["tests.test_plain"], python_exe="false", strict=True),
+                             (["tests.test_plain"], {}))
+            mods = ["tests.test_plain", "tests.test_multi"]
+            with mock.patch.object(rt, "_EXPAND_TIMEOUT_S", 0.001), mock.patch.object(rt, "warm_npx_cache"), \
+                    mock.patch.object(rt, "run_suite", wraps=rt.run_suite) as suite, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                for i in (1, 2):
+                    self.assertEqual(rt.main(["--root", str(root), "--shard", f"{i}/2", *mods]), 2)
+                self.assertIn("cannot split tests.test_multi into class targets (loader timed out", err.getvalue())
+                suite.assert_not_called()
+                # Without --shard a single run cannot skip a target: the whole module still runs.
+                self.assertEqual(rt.main(["--root", str(root), "-j", "2", *mods]), 0)
+            suite.assert_called_once()
+            self.assertEqual(sorted(suite.call_args.args[1]), sorted(mods))
+
     def test_parse_expansion_rejects_malformed_payloads(self):
         mod = "tests.test_m"
         good = {mod: [["tests.test_m.A", 2]]}
@@ -369,13 +395,19 @@ class TestOrderingShardingAndCoverageNames(unittest.TestCase):
 
     def test_resolve_target_modules_shards_cover_the_whole_expanded_suite(self):
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(rt, "_EXPAND_MODULES", TestClassLevelExpansion._EXPANDABLE):
+                mock.patch.object(rt, "_EXPAND_MODULES", frozenset({"tests.test_multi"})), \
+                mock.patch.object(rt, "shard_modules", wraps=rt.shard_modules) as shard:
             root = TestClassLevelExpansion()._repo(tmp)
             full = rt._resolve_target_modules(rt.build_parser().parse_args(["--root", str(root)]))
             self.assertIn("tests.test_multi.Big", full)
             self.assertNotIn("tests.test_multi", full)
             shards = [rt._resolve_target_modules(rt.build_parser().parse_args(["--root", str(root), "--shard",
                                                                                f"{i}/3"])) for i in (1, 2, 3)]
+            # Every shard index partitions the identical expanded list with the identical durations.
+            inputs = [(c.args[0], c.args[2], c.args[3]) for c in shard.call_args_list]
+            self.assertEqual([c.args[1] for c in shard.call_args_list], [1, 2, 3])
+            self.assertEqual(inputs, [inputs[0]] * 3)
+            self.assertEqual(inputs[0][0], full)
             flat = [t for shard in shards for t in shard]
             self.assertEqual(sorted(flat), sorted(full))
             self.assertEqual(len(flat), len(set(flat)))
@@ -454,10 +486,14 @@ class TestEmptyModuleExitStatus(unittest.TestCase):
             root = self._repo(tmp)
             self.assertEqual(rt.expand_targets(root, ["tests.test_zero"]), (["tests.test_zero"], {}))
             self.assertEqual(rt.main(["--root", str(root), "-j", "3", *mods]), 0)
-            for n in (1, 2, 3, 4):
-                for i in range(1, n + 1):
-                    self.assertEqual(rt.main(["--root", str(root), "-j", "2", "--shard", f"{i}/{n}", *mods]), 0,
-                                     f"shard {i}/{n}")
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(rt.main(["--root", str(root), "--shard", "1/2", *mods]), 2)
+            self.assertIn("cannot split tests.test_zero", err.getvalue())
+            with mock.patch.object(rt, "_EXPAND_MODULES", frozenset({"tests.test_other"})):
+                for n in (1, 2, 3, 4):
+                    for i in range(1, n + 1):
+                        self.assertEqual(rt.main(["--root", str(root), "-j", "2", "--shard", f"{i}/{n}", *mods]), 0,
+                                         f"shard {i}/{n}")
             code, res, _ = rt.run_suite(root, ["tests.test_zero"], workers=1)
             self.assertEqual((code, res[0].returncode, res[0].tests_ran), (0, 0, 0))
             # A real exit 5 without unittest's empty-run summary still fails the suite and its shard.

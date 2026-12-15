@@ -6,7 +6,8 @@ bounded worker pool, scheduling the slowest targets first so wall-clock time app
 critical-path target instead of the serial sum. The oversized modules in ``_EXPAND_MODULES`` are
 split into one ``tests.<mod>.<TestCase>`` target per class (via ``unittest.TestLoader`` in one
 clean-room subprocess), falling back to the whole module whenever the split cannot be proven to
-cover exactly the same tests. ``--shard I/N`` balances the measured seconds of ``tools/test_durations.json``
+cover exactly the same tests; with ``--shard`` any such fallback is an error (exit 2) instead, so every
+shard partitions the identical target list. ``--shard I/N`` balances the measured seconds of ``tools/test_durations.json``
 over the N shards (greedy longest-first); refresh it from the CI shard logs' ``-v`` lines when they drift.
 
 Always sets ``PYTHONDONTWRITEBYTECODE=1``, unsets ``HERMES_DELEGATED_CHILD_CONTEXT``, gives every
@@ -89,15 +90,15 @@ _NPX_PACKAGES: tuple[str, ...] = ("@informalsystems/quint@0.35.0", "jscpd@4.0.5"
 _NPX_WARM_TIMEOUT_S = 600
 
 # Runs inside the clean-room subprocess: argv = [out_json_path, json_module_list]. A module maps to
-# its per-class targets, or to null (run whole) when it defines load_tests, has no classes, fails to
-# import/load, or its class counts do not sum to loadTestsFromModule's count.
+# its per-class targets, or to a reason string (run whole) when it defines load_tests, has no classes,
+# fails to import/load, or its class counts do not sum to loadTestsFromModule's count.
 _EXPAND_SCRIPT = """
 import importlib, json, sys, unittest
 loader = unittest.TestLoader()
 def expand(name):
     mod = importlib.import_module(name)
     if callable(getattr(mod, "load_tests", None)):
-        return None
+        return "defines load_tests"
     full = loader.loadTestsFromModule(mod).countTestCases()
     seen, out = set(), []
     for attr in dir(mod):
@@ -107,15 +108,17 @@ def expand(name):
             cnt = loader.loadTestsFromTestCase(obj).countTestCases()
             if cnt > 0:
                 out.append([name + "." + attr, cnt])
-    if full <= 0 or not out or sum(c for _, c in out) != full:
-        return None
+    if full <= 0 or not out:
+        return "no tests in TestCase classes"
+    if sum(c for _, c in out) != full:
+        return f"class tests {sum(c for _, c in out)} != module tests {full}"
     return out
 result = {}
 for name in json.loads(sys.argv[2]):
     try:
         result[name] = expand(name)
-    except Exception:
-        result[name] = None
+    except Exception as exc:
+        result[name] = f"{type(exc).__name__}: {exc}"[:300]
 with open(sys.argv[1], "w", encoding="utf-8") as fh:
     json.dump(result, fh)
 """
@@ -290,8 +293,8 @@ def _parse_expansion(payload: object, module: str) -> Optional[list[tuple[str, i
     return parsed
 
 
-def _load_expansion(root: Path, modules: list[str], python_exe: str) -> object:
-    """Run the TestLoader script once in a clean-room subprocess; ``None`` on any failure."""
+def _load_expansion(root: Path, modules: list[str], python_exe: str) -> tuple[object, str]:
+    """Run the TestLoader script once in a clean-room subprocess: ``(payload, "")``, or ``(None, reason)`` on failure."""
     with tempfile.TemporaryDirectory(prefix="factonio-test-expand-") as tmp:
         out_path = Path(tmp) / "expansion.json"
         try:
@@ -301,27 +304,36 @@ def _load_expansion(root: Path, modules: list[str], python_exe: str) -> object:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_EXPAND_TIMEOUT_S, check=False,
             )
             if proc.returncode != 0:
-                return None
-            return json.loads(out_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return None
+                return None, f"loader exited {proc.returncode}"
+            return json.loads(out_path.read_text(encoding="utf-8")), ""
+        except subprocess.TimeoutExpired:
+            return None, f"loader timed out after {_EXPAND_TIMEOUT_S}s"
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return None, f"loader failed: {type(exc).__name__}"
 
 
 def expand_targets(
-    root: Path, modules: list[str], *, python_exe: str = sys.executable,
+    root: Path, modules: list[str], *, python_exe: str = sys.executable, strict: bool = False,
 ) -> tuple[list[str], dict[str, int]]:
     """Split ``_EXPAND_MODULES`` members of ``modules`` into per-class targets.
 
     Returns ``(targets, test_counts)`` where ``test_counts`` maps each class target to its test count.
-    Any module whose split cannot be proven exact stays a single module target (fail closed).
+    Any module whose split cannot be proven exact stays a single module target (fail closed); with
+    ``strict`` (shard mode) it raises ValueError naming the module and why instead, since another
+    shard's run may have split it and the shards would then partition different lists.
     """
     candidates = [m for m in modules if m in _EXPAND_MODULES]
-    payload = _load_expansion(root, candidates, python_exe) if candidates else None
+    payload, load_error = _load_expansion(root, candidates, python_exe) if candidates else (None, "")
     targets: list[str] = []
     counts: dict[str, int] = {}
     for module in modules:
         expansion = _parse_expansion(payload, module) if module in _EXPAND_MODULES else None
         if expansion is None:
+            if strict and module in _EXPAND_MODULES:
+                raw = payload.get(module) if isinstance(payload, dict) else None
+                why = load_error or (raw if isinstance(raw, str) else "malformed loader output")
+                raise ValueError(f"--shard: cannot split {module} into class targets ({why}); "
+                                 "refusing to shard a target list other shards may not share")
             targets.append(module)
             continue
         for name, cnt in expansion:
@@ -658,7 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _resolve_target_modules(args: argparse.Namespace) -> list[str]:
     shard = parse_shard(args.shard) if args.shard is not None else None
     modules = discover_modules(args.root, args.modules or None)
-    targets, counts = expand_targets(args.root, modules)
+    targets, counts = expand_targets(args.root, modules, strict=shard is not None)
     seconds = estimate_seconds(targets, _module_sizes(args.root, modules), counts, load_durations(DURATIONS_FILE))
     ordered = order_targets(targets, seconds)
     return shard_modules(ordered, *shard, seconds) if shard is not None else ordered
