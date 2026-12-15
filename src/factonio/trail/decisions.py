@@ -53,6 +53,7 @@ from .store import (
     facade,
     filter_sql,
     now_iso,
+    parse_iso,
     query_trail_ro,
     read_trail_snapshot,
     resolve_db_path,
@@ -763,6 +764,38 @@ def workstream_modes_from_trail(workstreams: Iterable[str], *, db_path: Optional
         if mode is not None:
             modes[workstream] = {"mode": mode, "read_only": bool(ev.get("read_only")) or mode == "investigate"}
     return modes
+
+
+def workstream_closure_marks_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None,
+                                        conn: Optional[sqlite3.Connection] = None) -> dict[str, dict[str, Any]]:
+    """``{workstream: {quick, marked_done_at, marked_done_id}}``: the newest ``start_workstream`` row's
+    ``skip_define is True`` and the newest ``close_workstream`` row (epoch seconds, id; ``None`` without one).
+
+    Strictly read-only like `workstream_modes_from_trail` (absent / unreadable: ``{}``; a borrowed ``conn``'s
+    ``sqlite3.Error`` propagates)."""
+    wanted = wanted_workstreams(workstreams)
+    rows = read_rows_ro(
+        resolve_db_path(db_path),
+        "SELECT {ws} AS workstream, decision, id, ts, evidence_json FROM decisions WHERE decision IN "
+        f"('start_workstream', 'close_workstream') AND {{ws}} IN ({','.join('?' for _ in wanted)}) "
+        "ORDER BY ts DESC, rowid DESC", wanted, conn,
+    ) if wanted else None
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows or []:
+        entry = out.setdefault(str(row["workstream"]), {"quick": None, "marked_done_at": None, "marked_done_id": None})
+        if row["decision"] == "close_workstream" and entry["marked_done_id"] is None:
+            try:
+                entry["marked_done_at"] = parse_iso(str(row["ts"])).timestamp()
+            except ValueError:
+                continue
+            entry["marked_done_id"] = str(row["id"])
+        elif row["decision"] == "start_workstream" and entry["quick"] is None:
+            try:
+                ev = json.loads(row["evidence_json"] or "{}")
+            except ValueError:
+                ev = {}
+            entry["quick"] = isinstance(ev, dict) and ev.get("skip_define") is True
+    return {ws: {**e, "quick": e["quick"] is True} for ws, e in out.items()}
 
 
 def workstream_repos_from_trail(
