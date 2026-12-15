@@ -171,7 +171,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, interventionScene, laneScene, qaOverflow, railFault, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -187,12 +187,15 @@ SIDEBAR_HTML = f"""<!doctype html>
     // `?scene=verify-<name>` serves one Workstream whose Unit opens on its verification state (`verifyScene`);
     // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
     // (`interventionScene`; `&check=present|unavailable` on `recovery`);
+    // `?scene=mark-done` advertises `workstream_done`: the workstream menu offers `Mark Done`, whose POST succeeds, or
+    // with `&refuse=1` is refused inline (`markDoneScene`);
     // `?status=pending|legacy|error` and `?v2=missing|error` fail the `/status` and rail list reads (`railFault`).
     const qs = new URLSearchParams(location.search);
     window.__fcRestFault = railFault(qs.get('status'), qs.get('v2'));
     const verify = verifyScene(qs.get('scene'));
     const cards = interventionScene(qs.get('scene'), 'sidebar', qs.get('check') ?? undefined);
-    const lanes = verify?.answer ?? cards?.answer ?? laneScene(qs.get('scene'), 'sidebar');
+    const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
+    const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{
       const base = window.__fcV2Scene;
       window.__fcV2Scene = (route, query) => lanes(route, query) ?? base(route, query);
@@ -204,7 +207,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     window.__fcMock = {{ sessionId: unfocused ? null : RAIL_SESSION, visible: true, __version: 1 }};
     const {{ regs }} = await bootPlugin((path) => {{
       if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
-      return {{}};
+      return markDone?.rest(path) ?? {{}};
     }}, verify?.stored ?? cards?.stored ?? {{ 'rail.disclosure': RAIL_OPEN, 'rail.items': RAIL_ITEMS_OPEN }});
 
     const paneW = Number(qs.get('pane'));

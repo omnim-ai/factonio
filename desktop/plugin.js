@@ -412,15 +412,17 @@ function useDisclosure(ctx, key, cap) {
     if (next.length !== latestRef.current.length)
       write(next);
   });
-  return {
-    isOpen(id, status, fallback) {
-      const entry = entries.find((e) => e.id === id);
-      if (entry === undefined)
-        return fallback;
-      if (entry.status_at_toggle === status)
-        return entry.open;
+  const observe = (id, status) => {
+    const entry = entries.find((e) => e.id === id);
+    if (entry !== undefined && entry.status_at_toggle !== status)
       staleRef.current.set(id, entry.status_at_toggle);
-      return fallback;
+  };
+  return {
+    observe,
+    isOpen(id, status, fallback) {
+      observe(id, status);
+      const entry = entries.find((e) => e.id === id);
+      return entry === undefined || entry.status_at_toggle !== status ? fallback : entry.open;
     },
     set(id, status, fallback, open) {
       const rest = latestRef.current.filter((e) => e.id !== id);
@@ -12349,6 +12351,11 @@ function Workstreams({ ctx, scope, filter, data, taxonomy, items, open, shown })
 }
 function useUnits(ctx, data) {
   const open = useDisclosure(ctx, DISCLOSURE_KEY, DISCLOSURE_MAX);
+  for (const ws of data.workstreams) {
+    open.observe(ws.workstream, workstreamOpenRule(ws)[0]);
+    for (const u of ws.units)
+      open.observe(unitId(ws.workstream, u.key), unitOpenRule(u)[0]);
+  }
   const [shown, setShown] = useState(null);
   const show = (workstream, unitKey) => {
     const ws = data.workstreams.find((w) => w.workstream === workstream);
@@ -12432,7 +12439,7 @@ function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }) {
 }
 var scopeOptions = (focused, session, status) => [
   { value: "session", label: "This chat", count: focused === null ? null : session?.summary.need_you_count ?? null, need: true, disabled: focused === null },
-  { value: "global", label: "All", count: status?.attention?.need_you_count ?? null, need: true }
+  { value: "global", label: "All chats", count: status?.attention?.need_you_count ?? null, need: true }
 ];
 var filterOptions = (data) => [
   { value: "active", label: "Active", count: data === undefined ? null : activeCount(data.counts) },
@@ -12504,7 +12511,7 @@ function ScopedRail({ ctx, focused }) {
         }, "s"),
         /* @__PURE__ */ jsx52(NavLink, {
           href: pageHref({}),
-          children: "Open page"
+          children: "Dashboard"
         }, "a"),
         focused === null ? /* @__PURE__ */ jsx52("p", {
           className: "fc2-rail-hint",

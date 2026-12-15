@@ -139,19 +139,19 @@ const segBtn = (tree: unknown, v: string) => hit(tree, n => n.props['className']
 const toggleUnit = (m: Mounted, key: string) => fire(find(section(m.render(), 'alpha'), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key))
 
 describe('session watch rail', () => {
-  test('top bar: Active · All, This chat · All with served counts and Open page ↗ in one sticky row, never the session id; Active · All persists', async () => {
+  test('top bar: Active · All, This chat · All chats with served counts and Dashboard ↗ in one sticky row, never the session id; Active · All persists', async () => {
     const storage = makeStorage()
     const m = mountRail({ storage })
     let tree = m.render()
     // One bar: no Factonio heading, no Workstreams section bar; the filter, the quiet scope, then the only way out (↗).
     const head = get(tree, hasCls('fc2-rail-head'))
-    expect([normText(head), find(tree, n => ['h2', 'h3'].includes(String(n.type)) && normText(n) === 'Factonio'), find(tree, n => normText(n) === 'Workstreams')]).toEqual(['Active 2 All 3 This chat 2 All 5 Open page ↗', null, null])
+    expect([normText(head), find(tree, n => ['h2', 'h3'].includes(String(n.type)) && normText(n) === 'Factonio'), find(tree, n => normText(n) === 'Workstreams')]).toEqual(['Active 2 All 3 This chat 2 All chats 5 Dashboard ↗', null, null])
     expect(findAll(head, byAttr('role', 'group')).map(h => h.node.props['aria-label'])).toEqual(['Workstreams shown', 'Scope'])
     expect(normText(head)).not.toContain(S)
-    expect(link(tree, 'Open page').props['href']).toBe('/factonio')
+    expect(link(tree, 'Dashboard').props['href']).toBe('/factonio')
     // This chat = the session's served need-you count, All = /status attention (no client arithmetic).
     expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label'], segBtn(tree, v).node.props['aria-pressed']]))
-      .toEqual([['This chat 2', 'This chat, 2 need you', 'true'], ['All 5', 'All, 5 need you', 'false']])
+      .toEqual([['This chat 2', 'This chat, 2 need you', 'true'], ['All chats 5', 'All chats, 5 need you', 'false']])
     expect(findAll(get(tree, hasCls('fc2-rail-scope')), byAttr('data-glyph', 'dia')).length).toBe(2)
     expect(['active', 'all'].map(v => normText(segBtn(tree, v).node))).toEqual(['Active 2', 'All 3'])
     expect(wsIds(tree)).toEqual(['alpha', 'beta'])
@@ -498,7 +498,7 @@ describe('session watch rail', () => {
     const keys = env.queries.map(q => (q.key as QueryKey).slice(2).join('/'))
     expect(keys).toEqual(expect.arrayContaining(['status', `workstreams/session/${S}`, `inbox/session/${S}`, 'meta/taxonomy']))
     expect([wsIds(tree), find(tree, byAttr('data-state', 'unsupported'))]).toEqual([['alpha', 'beta'], null])
-    expect([normText(segBtn(tree, 'global').node), normText(segBtn(tree, 'session').node)]).toEqual(['All', 'This chat 2'])
+    expect([normText(segBtn(tree, 'global').node), normText(segBtn(tree, 'session').node)]).toEqual(['All chats', 'This chat 2'])
   })
 
   test('a rail read refused with 404 / 405 is the capability notice; a 5xx or network error never is', () => {
@@ -1029,7 +1029,7 @@ describe('sidebar cockpit', () => {
     const quiet = () => get(m.render(), n => hasCls('fc2-handled')(n) && n.props['data-lane'] === 'maintenance')
     expect([find(tree, byAttr('data-note', 'needs')), find(tree, hasCls('fc2-needs')), findAll(tree, byAttr('data-tone', 'warn')).length, findAll(tree, hasCls('fc2-hold')).length]).toEqual([null, null, 0, 0])
     expect(normText(tree)).not.toContain('Nothing needs you')
-    expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label']])).toEqual([['This chat', undefined], ['All', undefined]])
+    expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label']])).toEqual([['This chat', undefined], ['All chats', undefined]])
     // The workstreams start right under the quiet lanes: no calm line and no section bar between.
     const list = get(tree, hasCls('fc2-rail-list'))
     expect(findAll(list, n => typeof n.props['data-note'] === 'string' && n.type !== 'li').map(h => h.node.props['data-note']).slice(0, 2)).toEqual(['handled', 'maintenance'])

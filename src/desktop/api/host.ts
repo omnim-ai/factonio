@@ -312,12 +312,14 @@ export interface Disclosure {
   isOpen(id: string, status: string, fallback: boolean): boolean
   /** Store `open` at `status`; choosing `fallback` (the default) deletes the entry. */
   set(id: string, status: string, fallback: boolean, open: boolean): void
+  /** Record that `id` is served at `status` (whether or not it renders): a mismatched entry is deleted. */
+  observe(id: string, status: string): void
 }
 
 /**
  * Manual open/closed overrides persisted through ctx.storage under `key` as `{id, open, status_at_toggle}` and read
  * at mount, so they survive a remount and a chat switch. An entry applies only while the item's served status equals
- * `status_at_toggle`; a mismatched entry is deleted after the render that observed it. No expiry and no recency:
+ * `status_at_toggle`; a mismatched entry is deleted after the render that observed it (`isOpen` or `observe`). No expiry and no recency:
  * `cap` only bounds a corrupt or runaway store.
  */
 export function useDisclosure(ctx: PluginContext, key: string, cap: number): Disclosure {
@@ -339,13 +341,16 @@ export function useDisclosure(ctx: PluginContext, key: string, cap: number): Dis
     const next = latestRef.current.filter(e => seen.get(e.id) !== e.status_at_toggle)
     if (next.length !== latestRef.current.length) write(next)
   })
+  const observe = (id: string, status: string) => {
+    const entry = entries.find(e => e.id === id)
+    if (entry !== undefined && entry.status_at_toggle !== status) staleRef.current.set(id, entry.status_at_toggle)
+  }
   return {
+    observe,
     isOpen(id, status, fallback) {
+      observe(id, status)
       const entry = entries.find(e => e.id === id)
-      if (entry === undefined) return fallback
-      if (entry.status_at_toggle === status) return entry.open
-      staleRef.current.set(id, entry.status_at_toggle)
-      return fallback
+      return entry === undefined || entry.status_at_toggle !== status ? fallback : entry.open
     },
     set(id, status, fallback, open) {
       const rest = latestRef.current.filter(e => e.id !== id)

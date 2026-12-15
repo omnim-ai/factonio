@@ -127,6 +127,24 @@ describe('rail disclosure from served status', () => {
     expect(stored(storage)).toEqual([])
   })
 
+  test('a collapsed workstream still reconciles its units: queued deletes a running override, running then reopens by default', () => {
+    const storage = makeStorage()
+    const units = (WORKSTREAMS[2]?.units ?? []) as Rec[]
+    const servedAs = (activity: string) => WORKSTREAMS.map(w => (w.workstream === 'p' ? { ...w, units: units.map(u => (u['key'] === 'u2' ? { ...u, activity } : u)) } : w))
+    const m = mountRail(storage)
+    fire(find(m.render(), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === 'u2'))
+    fire(find(section(m.render(), 'p'), byAttr('data-action', 'toggle-ws')))
+    expect(stored(storage)).toEqual([{ id: 'p\u0000u2', open: false, status_at_toggle: 'running' }, { id: 'p', open: false, status_at_toggle: 'in_progress' }])
+    serve({ list: servedAs('queued') })
+    m.render()
+    m.render()
+    expect([wsOpen(section(m.render(), 'p')), stored(storage)]).toEqual([['false'], [{ id: 'p', open: false, status_at_toggle: 'in_progress' }]])
+    serve({ list: servedAs('running') })
+    m.render()
+    fire(find(section(m.render(), 'p'), byAttr('data-action', 'toggle-ws')))
+    expect([unitsOpen(m.render()), stored(storage)]).toEqual([['u0', 'u1', 'u2'], []])
+  })
+
   test('inside an open unit only fail and warn stage details open by default', () => {
     const detail = { ...ws('p', 'in_progress', []), arenas: [], actions: [], framing_cards: [], audit_count: 0, units: [detailUnit('u2', ['pass', 'fail', 'warn', 'running'])] }
     const tree = mountRail(makeStorage(), { detail }).render()

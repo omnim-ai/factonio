@@ -604,6 +604,31 @@ export const railFault = (status, v2) => (path) => {
   if (RAIL_LIST_ROUTES.includes(route) && v2 === 'error') return httpReject(500, 'Factonio answered HTTP 500.');
   return undefined;
 };
+const MARK_DONE_REFUSAL = 'Refusing to mark the workstream Done: live card(s) t_7c1d0a42';
+/**
+ * `?scene=mark-done` (QA): `/status` advertises `workstream_done`, so the waiting `Sidebar clarity` (and every other
+ * workstream not done) offers `Mark Done`. Its `POST /workstreams/{ws}/done` succeeds and the session list then
+ * serves that workstream `done`; with `refuse` it is refused as `409` (shown inline). Undefined for any other scene.
+ */
+export function markDoneScene(scene, refuse) {
+  if (scene !== 'mark-done') return undefined;
+  const done = new Set();
+  const answer = (route, query) => {
+    if (route === '/status') return { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'workstream_done'] };
+    if (route !== '/v2/workstreams' || new URLSearchParams(query).get('scope') !== 'session' || done.size === 0) return undefined;
+    return railList('session', RAIL_WORKSTREAMS.workstreams.map(w => (done.has(w.workstream)
+      ? { ...w, status: 'done', status_label: RAIL_LABEL.done, status_reason: null, tone: 'ok' } : w)));
+  };
+  const rest = (path) => {
+    const m = /^\/workstreams\/([^/]+)\/done$/u.exec(String(path));
+    if (m === null) return undefined;
+    if (refuse) return Promise.reject({ status: 409, body: { detail: { ok: false, code: 'conflict', refused: true, error: MARK_DONE_REFUSAL,
+      message: MARK_DONE_REFUSAL, live_card_ids: ['t_7c1d0a42'], open_unit_keys: [] } } });
+    done.add(decodeURIComponent(m[1]));
+    return Promise.resolve({ ok: true, done: true, already_done: false, decision_id: 'd_mark_done' });
+  };
+  return { answer, rest };
+}
 /** Unit 6 answers: the scene override first, then the session-scoped and running reads and their details. */
 export function v2RailFixture(route, query) {
   const scene = typeof globalThis.__fcV2Scene === 'function' ? globalThis.__fcV2Scene(route, query) : undefined;
