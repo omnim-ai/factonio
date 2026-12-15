@@ -143,6 +143,89 @@ class TestSupersededCancelledChecks(unittest.TestCase):
         self.assertEqual(self.consumers(gate)[0], "pending")
 
 
+class TestLatestCheckAttemptsCore(unittest.TestCase):
+    """Pure core: `gate_rules.latest_check_attempts` / `effective_rollup_state` edge cases."""
+
+    def latest(self, contexts: list[Any]) -> tuple[list[Any], list[dict[str, Any]]]:
+        from factonio.repos.gate_rules import latest_check_attempts
+
+        return latest_check_attempts(contexts)
+
+    def test_kept_preserves_order_and_superseded_is_sorted_by_id(self) -> None:
+        status = {"__typename": "StatusContext", "context": "build", "state": "FAILURE"}
+        contexts = [_run("b", "FAILURE", 30), status, _run("a", "CANCELLED", 20), _run("a", "SUCCESS", 40),
+                    _run("b", "SUCCESS", 50), _run("a", "FAILURE", 10)]
+        kept, superseded = self.latest(contexts)
+        self.assertEqual(kept, [status, contexts[3], contexts[4]])
+        self.assertEqual(superseded, [{"name": "a", "conclusion": "FAILURE", "id": 10},
+                                      {"name": "a", "conclusion": "CANCELLED", "id": 20},
+                                      {"name": "b", "conclusion": "FAILURE", "id": 30}])
+        self.assertEqual(len(contexts), 6)
+
+    def test_a_null_workflow_run_is_its_own_workflow(self) -> None:
+        kept, superseded = self.latest([_run("x", "FAILURE", 1, workflow=None), _run("x", "SUCCESS", 2, workflow=None),
+                                        _run("x", "FAILURE", 3)])
+        self.assertEqual([c["databaseId"] for c in kept], [2, 3])
+        self.assertEqual([s["id"] for s in superseded], [1])
+
+    def test_incomplete_identity_never_replaces_nor_is_replaced(self) -> None:
+        malformed = {
+            "bool id": {**_run("x", "FAILURE", 1), "databaseId": True},
+            "string id": {**_run("x", "FAILURE", 1), "databaseId": "1"},
+            "zero id": _run("x", "FAILURE", 0),
+            "no app": _run("x", "FAILURE", 1, app=None),
+            "bool app": {**_run("x", "FAILURE", 1), "checkSuite": {"app": {"databaseId": True}, "workflowRun": None}},
+            "missing workflowRun": {**_run("x", "FAILURE", 1), "checkSuite": {"app": {"databaseId": ACTIONS_APP}}},
+            "workflow without id": {**_run("x", "FAILURE", 1),
+                                    "checkSuite": {"app": {"databaseId": ACTIONS_APP}, "workflowRun": {}}},
+            "empty name": _run(" ", "FAILURE", 1),
+        }
+        for label, node in malformed.items():
+            with self.subTest(label):
+                kept, superseded = self.latest([node, _run(node["name"], "SUCCESS", 2), _run("x", "SUCCESS", 3)])
+                self.assertIn(node, kept)
+                self.assertNotIn(1, [s["id"] for s in superseded])
+
+    def test_equal_ids_are_both_kept(self) -> None:
+        kept, superseded = self.latest([_run("x", "FAILURE", 5), _run("x", "SUCCESS", 5)])
+        self.assertEqual((len(kept), superseded), (2, []))
+
+    def test_effective_rollup_is_success_only_when_every_condition_holds(self) -> None:
+        from factonio.repos.gate_rules import effective_rollup_state
+
+        dropped = [{"name": "x", "conclusion": "CANCELLED", "id": 1}]
+        base: dict[str, Any] = {"failed": [], "pending": [], "approval_gates": [], "truncated": False,
+                                "superseded": dropped}
+        self.assertEqual(effective_rollup_state("FAILURE", **base), "SUCCESS")
+        self.assertEqual(effective_rollup_state("ERROR", **base), "SUCCESS")
+        keeps = {"PENDING": ("PENDING", {}), "SUCCESS": ("SUCCESS", {}), "None": (None, {}),
+                 "failed": ("FAILURE", {"failed": ["y (failure)"]}), "pending": ("FAILURE", {"pending": ["y"]}),
+                 "truncated": ("FAILURE", {"truncated": True}), "approval": ("FAILURE", {"approval_gates": ["g"]}),
+                 "no drop": ("FAILURE", {"superseded": []}),
+                 "only passing drops": ("FAILURE", {"superseded": [{"name": "x", "conclusion": "SUCCESS", "id": 1},
+                                                                    {"name": "y", "conclusion": None, "id": 2}]})}
+        for label, (raw, override) in keeps.items():
+            with self.subTest(label):
+                self.assertEqual(effective_rollup_state(raw, **{**base, **override}), raw)
+
+
+class TestSupersededGateFields(unittest.TestCase):
+    def test_the_gate_reports_raw_rollup_and_counts_only_latest_attempts(self) -> None:
+        from factonio.repos import inspect_pr_gate
+        from factonio.repos.pr_gate import split_conclusions
+
+        with isolated_hermes_home(), mock.patch("factonio.repos._run_gh", _GraphQL(PR_498, "FAILURE")):
+            gate = inspect_pr_gate("acme/sample", 498, check_trunk_drift=False, record_trail=False, source=None,
+                                   raw_conclusions=True)
+        self.assertEqual((gate["head_rollup_state"], gate["head_rollup_state_raw"]), ("SUCCESS", "FAILURE"))
+        self.assertEqual(gate["superseded_checks"], [
+            {"name": "Architecture map & doc parity", "conclusion": "CANCELLED", "id": 151445953800},
+            {"name": "ARCHITECTURE.md freshness", "conclusion": "CANCELLED", "id": 151445954285}])
+        self.assertEqual([c["name"] for c in gate["check_details"]],
+                         ["Architecture map & doc parity", "ARCHITECTURE.md freshness", "CI passed"])
+        self.assertEqual([c["raw"] for c in split_conclusions(gate)[0]], ["SUCCESS", "SUCCESS", "SUCCESS"])
+
+
 class _Glab:
     """A scripted `glab` runner for `GitLabForgeAdapter.inspect_change` (MR, approvals, jobs, discussions, pipelines)."""
 
