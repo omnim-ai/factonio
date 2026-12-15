@@ -387,12 +387,13 @@ def _lent_cards(kanban_conn: Any, wanted: list[str]) -> tuple[list[dict[str, Any
 
 def _request_gathered(rows: Optional[list[dict[str, Any]]], rounds: list[tuple[dict[str, Any], Any]],
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]) -> Gathered:
-    """One valid-policy request's evidence from its Repository's ``rows`` (``None``: unreadable) and the Card read."""
+    """One valid-policy request's evidence from its Repository's ``rows`` (``None``: unreadable) and the Card read
+    (its error blocks only a request whose rounds roster Cards, as `_gather` reads Cards only then)."""
     if rows is None:
         return (_TRAIL_UNREADABLE, True, [], {}, [])
-    if cards_error:
-        return (cards_error, True, rounds, {}, [])
     ids = set(_card_ids(rounds))
+    if cards_error and ids:
+        return (cards_error, True, rounds, {}, [])
     return _gathered(rows, rounds, _cards_of([t for t in tasks if str(t["id"]) in ids], runs, _owners(rows)))
 
 

@@ -598,6 +598,28 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
             self.assertEqual(_review({"pr_number": 21})["reason"],
                              "specialist review evidence is unusable: trail.db could not be read")
 
+    def test_a_failed_card_read_blocks_only_the_batched_requests_that_roster_cards(self):
+        # PR #516 review: one batch must decide each request exactly as its independent review does.
+        from factonio.config.config import list_repos
+        from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
+        from factonio.repos import specialist_gate as sg
+        from factonio.trail.store import query_trail_ro, resolve_db_path
+
+        _round(POLICY)
+        requests: dict[str, dict[str, Any]] = {
+            "a": {"repo": REPO, "target": {"pr_number": 21}, "live_head": SHA, "target_base": "main"},
+            "b": {"repo": "other/repository", "target": {"pr_number": 7}, "live_head": SHA, "target_base": "main"}}
+        kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+        assert kconn is not None
+        with mock.patch.object(sg, "_card_rows", side_effect=sqlite3.DatabaseError("malformed")), \
+                closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):
+            batch = sg.specialist_reviews(requests, list_repos(), trail_conn=tconn, kanban_conn=kconn)
+            alone = {k: sg.specialist_review(r["repo"], r["target"], live_head=SHA, target_base="main")
+                     for k, r in requests.items()}
+        self.assertEqual(batch, alone)
+        self.assertEqual((batch["a"]["state"], batch["b"]["state"]), ("blocked", "not_applicable"))
+        self.assertIn("kanban.db could not be read", batch["a"]["reason"])
+
     def test_titles_and_built_in_cards_never_stand_in(self):
         from tests.test_merge_method_and_ask_defaults import _verify_card
 
