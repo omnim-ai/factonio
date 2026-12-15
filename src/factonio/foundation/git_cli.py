@@ -353,14 +353,14 @@ def pinned_git_env(work_tree: str, git_dir: str, common_dir: str,
 
 
 def inert_status_paths(work_tree: str, git_dir: str, common_dir: str, *, timeout: float = 10,
-                       runner: Optional[Runner] = None) -> tuple[str, ...]:
-    """The modified or staged tracked files of ``work_tree``, read by git pinned to the already-proven storage
+                       runner: Optional[Runner] = None) -> tuple[bytes, ...]:
+    """The modified or staged tracked files of ``work_tree`` (raw path bytes, each once, sorted), read by git pinned to the already-proven storage
     (`pinned_git_env`) without running anything the checkout configures and without taking locks: `INERT_GIT_CONFIG`
     and every configured ``filter.<driver>`` neutralized (listed by a ``git config`` read first), no rename detection
     (it would read, or lazily fetch, blob contents). ``RuntimeError`` when git cannot run, times out or fails (an
     unborn ``HEAD`` too), and when the index or ``HEAD`` holds an entry whose edits status would not show
     (`hidden_index_entries`, `head_gitlinks`: nested repositories are never entered, so "nothing modified" cannot
-    be confirmed). Names are distinct per raw path (`escaped_name`).
+    be confirmed).
 
     shortcut: with filters off, a stat-dirty file whose clean filter (e.g. Git LFS) normalizes it reads as modified
     (errs toward ``present``, never ``cleared``); upgrade to per-filter inert reads if that misleads owners."""
@@ -392,14 +392,7 @@ def inert_status_paths(work_tree: str, git_dir: str, common_dir: str, *, timeout
     if proc.returncode != 0:
         raise RuntimeError(f"git status exited {proc.returncode}")
     status = parse_status_z(proc.stdout.decode("utf-8", "surrogateescape"))
-    raw = sorted({path.encode("utf-8", "surrogateescape") for _, path in status})
-    return tuple(escaped_name(path) for path in raw)
-
-
-def escaped_name(raw: bytes) -> str:
-    """The injective display form of a raw path (``\\`` doubled, bytes that are not UTF-8 as ``\\xNN``), so
-    distinct raw paths never share a served or stored name."""
-    return raw.replace(b"\\", b"\\\\").decode("utf-8", "backslashreplace")
+    return tuple(sorted({path.encode("utf-8", "surrogateescape") for _, path in status}))
 
 
 def git_err(proc: subprocess.CompletedProcess, what: str) -> str:

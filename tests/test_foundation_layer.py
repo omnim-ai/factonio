@@ -508,7 +508,7 @@ class TestGitCli(unittest.TestCase):
             for name in names:
                 (root / name).write_text("y\n")
             r, common = str(root), str(root / ".git")
-            self.assertEqual(inert_status_paths(r, common, common), ("a\\\\xffb", "a\\xfeb", "a\\xffb", "c\\\\d"))
+            self.assertEqual(inert_status_paths(r, common, common), (b"a\\xffb", b"a\xfeb", b"a\xffb", b"c\\d"))
             _commit_all(root, "j")
             self.assertEqual(inert_status_paths(r, common, common), ())
             _git(root, "update-index", "--add", "--cacheinfo",

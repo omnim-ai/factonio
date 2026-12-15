@@ -29,6 +29,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.projections import inbox, interventions as iv, taxonomy  # noqa: E402
+from factonio.projections.served import path_bytes, serve_path  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
 given, settings, st = fx.given, fx.settings, fx.st
@@ -368,6 +369,19 @@ class TestInterventionProperties(unittest.TestCase):
                 self.assertEqual((brief["type"], brief["provenance"]), ("message", "legacy"))
             if _HAS_API:  # the property-tests hook runs without fastapi / pydantic; the Hermes venv round-trips
                 self.assertEqual(ti._schemas().InterventionV2.model_validate(brief).model_dump(mode="json"), brief)
+
+        _PIECES = (b" ", b"  ", b"\\", b"\\x", b"ff", b"\t", b"\n", b"\r", b"\x00", b"\x7f", b"\xff", b"\xc2\x85", b"\xe2\x80", b"a")
+
+        @settings(max_examples=400, deadline=None, derandomize=True, database=None)
+        @given(st.lists(st.binary(max_size=10) | st.lists(st.sampled_from(_PIECES), max_size=8).map(b"".join),
+                        max_size=12, unique=True))
+        def test_serve_path_is_injective_and_serves_no_raw_control(self, raws):
+            served = {raw: out for raw in raws if (out := serve_path(raw)) is not None}
+            self.assertEqual(len(set(served.values())), len(served))  # distinct raw names, distinct facts
+            for raw, out in served.items():
+                self.assertEqual(path_bytes(out), raw)
+                out.encode("utf-8")  # no lone surrogate
+                self.assertFalse(any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in out), out)
 
 
 # --- read shell over real stores -----------------------------------------------------------------------------------
@@ -1366,19 +1380,22 @@ def _drift_row(run_id: int = 3, **evidence: Any) -> dict[str, Any]:
     return {**_row("role_drift", body, ts_ms=9_000), "id": "d_drift"}
 
 
-def _recheck_row(state: str, files: list[str], ts_ms: int, request_id: str = "d_drift", **kw: Any) -> dict[str, Any]:
-    evidence = {**iv.recheck_evidence(request_id, state, files), **kw}
+def _recheck_row(state: str, names: list[str], ts_ms: int, request_id: str = "d_drift", **kw: Any) -> dict[str, Any]:
+    evidence = {**iv.recheck_evidence(request_id, state, [os.fsencode(f) for f in names]), **kw}
     return {**_row("blocker_recheck", evidence, ts_ms=ts_ms), "id": f"d_rc{ts_ms}"}
 
 
 class TestRecheckCore(unittest.TestCase):
     def test_verdict_states(self):
         self.assertEqual(iv.recheck_verdict([]), ("unavailable", []))
-        self.assertEqual(iv.recheck_verdict([("a.md",), None]), ("unavailable", []))
+        self.assertEqual(iv.recheck_verdict([(b"a.md",), None]), ("unavailable", []))
         self.assertEqual(iv.recheck_verdict([(), ()]), ("cleared", []))
-        self.assertEqual(iv.recheck_verdict([("b.md", "a.md"), ("a.md", "c.md")]), ("present", ["b.md", "a.md", "c.md"]))
-        evidence = iv.recheck_evidence("d_1", "present", [f"f{n}" for n in range(60)])
+        self.assertEqual(iv.recheck_verdict([(b"b.md", b"a.md"), (b"a.md", b"c.md")]),
+                         ("present", [b"b.md", b"a.md", b"c.md"]))
+        evidence = iv.recheck_evidence("d_1", "present", [f"f{n}".encode() for n in range(60)])
         self.assertEqual((len(evidence["files"]), evidence["total"], evidence["schema"]), (50, 60, 1))
+        stored = iv.recheck_evidence("d_1", "present", [b"holdout/x", b"/home/u/.hermes/x", b"x" * 5000, b" a\t"])
+        self.assertEqual((stored["files"], stored["total"]), ([" a\\x09"], 4))  # withheld whole, never cut
         with self.assertRaises(ValueError):
             iv.recheck_evidence("d_1", "not_checked", [])
 
@@ -1424,10 +1441,11 @@ class TestRecheckCore(unittest.TestCase):
 
     def test_present_file_names_follow_the_served_lines_policy_and_count_what_is_withheld(self):
         names = ["ok.md", "/srv/r/leak.md", "holdout/s.md", "/home/u/.hermes/x.md", "fine.py"]
-        rows = [_drift_row(), _recheck_row("present", names + [f"n{n}" for n in range(55)], 15_000)]
+        rows = [_drift_row(), _recheck_row("present", [], 15_000, check="present", total=60,
+                                           files=names + [f"n{n}" for n in range(45)] + ["bad\\", "c\nd"])]
         cond = _brief(_block(3, rows), roots=("/srv/r",))["condition"]
         self.assertEqual(cond["facts"][:2], ["ok.md", "fine.py"])
-        self.assertEqual((len(cond["facts"]), cond["facts_withheld"]), (47, 3 + 10))  # 50 stored of 60
+        self.assertEqual((len(cond["facts"]), cond["facts_withheld"]), (47, 3 + 2 + 8))  # not canonical: withheld
         reported = _brief(_block(3, [_drift_row(checkouts=[{"repo": "acme-api", "files": names, "count": 12}])]),
                           roots=("/srv/r",))["condition"]
         self.assertEqual((reported["facts"], reported["facts_withheld"]), (["ok.md", "fine.py"], 3 + 7))
@@ -1878,7 +1896,7 @@ class TestRecheckRoute(unittest.TestCase):
             cond = _items()["t_un"]["intervention"]["condition"]
             self.assertEqual((cond["check"], cond["facts"]), ("unavailable", ["AGENTS.md", "AGENTS.md"]))
 
-    def test_names_a_display_escape_would_merge_stay_two_facts(self):
+    def test_whitespace_byte_and_backslash_names_stay_six_distinct_facts_on_list_detail_and_recheck(self):
         from tests._harness_fixtures import _commit_all
 
         with _store() as (home, conn):
@@ -1886,21 +1904,22 @@ class TestRecheckRoute(unittest.TestCase):
             local = home / "dev" / "sample"
             shutil.rmtree(local)
             _git_checkout(local)
-            names = [os.fsdecode(b"a\xffb"), "a\\xffb", "c\\d"]  # a 0xFF byte, its literal spelling, a backslash
-            for name in names:
-                (local / name).write_text("x\n")
+            raws = [b" a b.md", b"a  b.md", b"a b.md", b"a b.md ", b"byte\\xff.md", b"byte\xff.md"]  # sorted bytes
+            for raw in raws:
+                (local / os.fsdecode(raw)).write_text("x\n")
             _commit_all(local, "names")
-            for name in names:
-                (local / name).write_text("y\n")
+            for raw in raws:
+                (local / os.fsdecode(raw)).write_text("y\n")
             _drift(home, conn, "t_nm", [local])
             item = _items()["t_nm"]
             self.assertEqual(_recheck(item["id"], {})[1]["check"], "present")
+            served = [" a b.md", "a  b.md", "a b.md", "a b.md ", "byte\\\\xff.md", "byte\\xff.md"]
             [row] = _rows("t_nm")
-            served = ["a\\\\xffb", "a\\xffb", "c\\\\d"]
-            self.assertEqual((row["evidence"]["files"], row["evidence"]["total"]), (served, 3))
+            self.assertEqual((row["evidence"]["files"], row["evidence"]["total"]), (served, 6))
             detail = fx._client()[1].get(f"{fx.API}/v2/inbox/{item['id']}").json()["item"]
             for cond in (_items()["t_nm"]["intervention"]["condition"], detail["intervention"]["condition"]):
-                self.assertEqual((cond["facts"], cond["facts_withheld"]), (served, 0))
+                self.assertEqual((cond["facts"], len(set(cond["facts"])), cond["facts_withheld"]), (served, 6, 0))
+            self.assertEqual([path_bytes(f) for f in served], raws)
 
     def test_list_reads_keep_a_constant_query_count_with_recheck_rows(self):
         from factonio import trail
@@ -1912,7 +1931,7 @@ class TestRecheckRoute(unittest.TestCase):
                     _drift(home, conn, f"t_q{n}", [home / "dev" / "sample"], offset=n)
                     rid = next(r["id"] for r in trail.query_decisions(card_id=f"t_q{n}") if r["decision"] == "role_drift")
                     trail.log_decision("blocker_recheck", card_id=f"t_q{n}", actor="human", result="recorded", why="x",
-                                       evidence=iv.recheck_evidence(rid, "present", ["AGENTS.md"]))
+                                       evidence=iv.recheck_evidence(rid, "present", [b"AGENTS.md"]))
                 statements: list[str] = []
                 with mock.patch.object(sqlite3, "connect", _traced(statements)):
                     items = _items()

@@ -190,8 +190,8 @@ class RecheckRefused(Exception):
         self.status, self.code, self.message = status, code, message
 
 
-def _modified_now(path: str, slug: str, registry: dict[str, Any]) -> Optional[tuple[str, ...]]:
-    """The modified tracked files of one reported checkout now, or ``None`` (unavailable): the path must literally be
+def _modified_now(path: str, slug: str, registry: dict[str, Any]) -> Optional[tuple[bytes, ...]]:
+    """The modified tracked files (raw names) of one reported checkout now, or ``None`` (unavailable): the path must literally be
     the registered ``slug``'s root or one of its listed worktrees (`intervention_reads.checkout_root`) and its git
     storage proven self-contained (`git_storage.prove_storage`) before any git process starts; git then runs inert
     and pinned to exactly that storage (`git_cli.inert_status_paths`)."""

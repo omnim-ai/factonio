@@ -22,7 +22,7 @@ from typing import Any, Optional, TypeGuard
 
 from ..foundation.vocabulary import contains_holdout_reference
 from . import taxonomy
-from .served import RUNS_MARKER, ServedLines, path_markers, served_lines, served_text
+from .served import RUNS_MARKER, ServedLines, path_bytes, path_markers, serve_path, served_lines, served_text
 
 TYPES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INTERVENTION_TYPES)
 
@@ -357,11 +357,19 @@ def _structured(request: Request, roots: Sequence[str], card_id: Optional[str], 
                  responses=decision_responses(card_id, title, shown))
 
 
-def _named(names: Sequence[str], roots: Sequence[str]) -> tuple[list[str], int]:
-    """``(served names, withheld count)``: every name whole and in order; a host path or barrier-tainted name is
-    withheld (counted, never clipped)."""
-    served = [s for s in (served_text(n, max(len(n), 1), roots) for n in names) if s is not None]
-    return served, len(names) - len(served)
+def _served_paths(raws: Sequence[Optional[bytes]], roots: Sequence[str]) -> tuple[list[str], int]:
+    """``(served names, withheld count)`` of raw file names (``None``: unreadable), in order, each through
+    `serve_path` alone: whole and lossless, or withheld and counted."""
+    served = [s for s in (serve_path(r, roots) for r in raws) if s is not None]
+    return served, len(raws) - len(served)
+
+
+def _reported_bytes(name: str) -> Optional[bytes]:
+    """The raw name of a guard-reported file (stored as git status decoded it), else ``None``."""
+    try:
+        return name.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return None
 
 
 def _unstored(total: Any, stored: int) -> int:
@@ -385,7 +393,7 @@ def _condition(row: Mapping[str, Any], roots: Sequence[str], rows: Sequence[Mapp
                ) -> dict[str, Any]:
     """The ``role_drift`` condition: reported time, the registered slug every reported checkout resolves to (the
     loader replaces each checkout ``path`` by its registered ``repo`` or ``None``; never a host path) and the
-    reported file names (`_named`); ``facts_withheld`` counts the names not served (withheld, or beyond what the row
+    reported file names (`_served_paths`); ``facts_withheld`` counts the names not served (withheld, or beyond what the row
     stores: `_reported`). The newest re-check of the row (`latest_recheck` over ``rows``) sets ``check`` and ``checked_ms``:
     ``present`` serves the files modified at that check, ``cleared`` none, ``unavailable`` keeps the reported
     names."""
@@ -394,7 +402,7 @@ def _condition(row: Mapping[str, Any], roots: Sequence[str], rows: Sequence[Mapp
     slugs = {c.get("repo") for c in checkouts}
     repo = slugs.pop() if len(slugs) == 1 and not evidence.get("copies") else None
     reported = [_reported(c) for c in checkouts]
-    facts, withheld = _named([f for names, _ in reported for f in names], roots)
+    facts, withheld = _served_paths([_reported_bytes(f) for names, _ in reported for f in names], roots)
     out = {"code": ROLE_DRIFT_DECISION, "reported_ms": row.get("ts_ms"), "check": "not_checked",
            "checked_ms": None, "repo": served_text(repo, 100, roots), "facts": facts,
            "facts_withheld": withheld + sum(missing for _, missing in reported)}
@@ -402,7 +410,7 @@ def _condition(row: Mapping[str, Any], roots: Sequence[str], rows: Sequence[Mapp
     if latest is None:
         return out
     if latest["check"] != "unavailable":
-        facts, withheld = _named(latest["files"], roots)
+        facts, withheld = _served_paths([path_bytes(f) for f in latest["files"]], roots)
         out.update(facts=facts, facts_withheld=withheld + _unstored(latest["total"], len(latest["files"])))
     return {**out, "check": latest["check"], "checked_ms": latest["ts_ms"]}
 
@@ -789,23 +797,24 @@ def recheck_target(event: Optional[Mapping[str, Any]], rows: Sequence[Mapping[st
     return (str(row["id"]), clean) if len(clean) == len(paths) else None
 
 
-def recheck_verdict(results: Sequence[Optional[Sequence[str]]]) -> tuple[str, list[str]]:
-    """``(check, files)`` of one re-check from each reported checkout's modified tracked files now (``None``: it
-    could not be read): ``unavailable`` with no files when there is no result or any is ``None``; else ``present``
-    with every name once, in first-seen order, or ``cleared``."""
+def recheck_verdict(results: Sequence[Optional[Sequence[bytes]]]) -> tuple[str, list[bytes]]:
+    """``(check, files)`` of one re-check from each reported checkout's modified tracked files now (raw names;
+    ``None``: it could not be read): ``unavailable`` with no files when there is no result or any is ``None``; else
+    ``present`` with every raw name once, in first-seen order, or ``cleared``."""
     if not results or any(r is None for r in results):
         return "unavailable", []
     files = list(dict.fromkeys(f for r in results if r is not None for f in r))
     return ("present" if files else "cleared"), files
 
 
-def recheck_evidence(request_id: str, check: str, files: Sequence[str]) -> dict[str, Any]:
+def recheck_evidence(request_id: str, check: str, files: Sequence[bytes]) -> dict[str, Any]:
     """The ``blocker_recheck`` row evidence, bound to the ``role_drift`` row ``request_id``: at most
-    `RECHECK_MAX_FILES` names and their ``total``."""
+    `RECHECK_MAX_FILES` of the raw ``files`` as `serve_path` stores them (a withheld one is not stored) and the
+    ``total`` of every raw name."""
     if check not in CHECK_STATES:
         raise ValueError(f"check must be one of {', '.join(CHECK_STATES)}")
     return {"schema": RECHECK_SCHEMA, "request_id": request_id, "check": check,
-            "files": list(files[:RECHECK_MAX_FILES]), "total": len(files)}
+            "files": _served_paths(files, ())[0][:RECHECK_MAX_FILES], "total": len(files)}
 
 
 def _recheck(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
