@@ -8,8 +8,9 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
 - **Lanes:** ``code``, ``behavior``, ``mechanical`` and ``specialist:<reviewer_id>`` (required reviewers only).
 - **Unit:** the card's ``- Unit:`` stamp; unstamped cards and receipts form the Workstream's implicit Unit (``None``).
 - **Order** is Kanban Card creation order: a finding's status is decided only by a same-lane Verdict on a Card created
-  after the finding's Card (re-verifying the same Build counts), never by a sibling of its own panel, and never by a
-  Card linked to a Build older than the one the finding's Card verified (its **round**, `unit_rounds`).
+  after the finding's Card (re-verifying the same Build counts), never by a sibling of its own panel. Fail closed: a
+  Card linked to a Build older than the one the finding's Card verified (its **round**, `unit_rounds`) may set the
+  finding ``open`` but never ``fixed``.
 - **Head** is the one the Verify Card was created to verify (its target stamp); Verdict metadata only fills a gap.
 - **Status** is exactly ``fixed`` or ``open`` (`_verify_status`, `_specialist_status`, `_mechanical_status`).
 - **Barrier:** a Behavior Check entry carries only ``rule``, ``input``, ``observed`` and ``expected``; any text that
@@ -138,20 +139,13 @@ def _prior_mark(meta: Mapping[str, Any], finding_id: str) -> Optional[str]:
 
 
 def _decides_after(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
-    """``verdict`` may decide ``source``'s findings: same lane, a later Card, outside ``source``'s panel, and verifying
-    the same Build as ``source`` or a newer one."""
+    """``verdict`` may decide ``source``'s findings: same lane, a later Card, outside ``source``'s panel."""
     return verdict["lane"] == source["lane"] and verdict["index"] > source["index"] \
-        and verdict["round"] >= source["round"] and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
+        and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
 
 
-def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
-    """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel;
-    with none the finding stays ``open``."""
-    later = [v for v in verdicts if v["completed"] and _decides_after(v, source)]
-    if not later:
-        return "open"
-    decider = max(later, key=lambda v: v["index"])
-    deciding = [v for v in later if v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
+def _outcome(finding_id: str, deciding: Sequence[Mapping[str, Any]]) -> str:
+    """Any lane marking the id ``open`` -> ``open``; every lane marking it ``fixed`` or passing unmarked -> ``fixed``."""
     marks = [(_prior_mark(v["meta"], finding_id), v["verdict"]) for v in deciding]
     if any(mark == "open" for mark, _ in marks):
         return "open"
@@ -159,9 +153,21 @@ def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequenc
         else "open"
 
 
+def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
+    """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel; a
+    ``fixed`` outcome from a Card on an older Build is skipped for the next older decider. With none: ``open``."""
+    later = [v for v in verdicts if v["completed"] and _decides_after(v, source)]
+    for decider in sorted(later, key=lambda v: v["index"], reverse=True):
+        deciding = [v for v in later if v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
+        outcome = _outcome(finding_id, deciding)
+        if outcome == "open" or all(v["round"] >= source["round"] for v in deciding):
+            return outcome
+    return "open"
+
+
 def _specialist_status(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
-    return "fixed" if any(v["verdict"] == "pass" for v in verdicts if v["completed"] and _decides_after(v, source)) \
-        else "open"
+    return "fixed" if any(v["verdict"] == "pass" and v["round"] >= source["round"] for v in verdicts
+                          if v["completed"] and _decides_after(v, source)) else "open"
 
 
 def _mechanical_status(position: int, receipts: Sequence[Mapping[str, Any]]) -> str:
