@@ -223,13 +223,13 @@ def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
 
 
 class CardCreationRefused(ValueError):
-    """`create_workstream_task` refused before any Card exists: no `kanban_spawn_lock` held for the board, the
-    Workstream is paused, or its state is unknown (`CardStateUnknown`)."""
+    """`create_workstream_task` refused before any Card exists: no `kanban_spawn_lock` held for the board, or the
+    Workstream is paused. An unknown state is `CardStateUnknown` instead."""
 
 
-class CardStateUnknown(StateUnknown, CardCreationRefused):
+class CardStateUnknown(StateUnknown):
     """``state_unknown`` refusing a Card: the board, the Decision Trail or the Workstream's history cannot be
-    established. Nothing was created or decided."""
+    established. Nothing was created or decided. Like every `StateUnknown`, it is not a ``ValueError``."""
 
 
 class BoardUnavailable(CardStateUnknown):
@@ -376,7 +376,7 @@ def require_known_state(workstream: str, board: Optional[str] = None) -> None:
 
 def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[str] = None,
                           pause_hold: bool = False) -> None:
-    """Raise `CardCreationRefused` unless this thread holds `kanban_spawn_lock` for ``conn``'s board and the pause
+    """Raise `CardCreationRefused` (or `CardStateUnknown`) unless this thread holds `kanban_spawn_lock` for ``conn``'s board and the pause
     gate, reading the Workstream's governing pause / resume row under that lock, allows a Card. ``resume_of`` (the
     owner's resume of that pause) and ``pause_hold`` (the hold Card itself) are the two exemptions."""
     board = board_file(conn)
@@ -393,7 +393,8 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
 
 
 def check_card_creation(conn: Any, workstream: str) -> None:
-    """`create_workstream_task`'s checks without creating a Card (raises `CardCreationRefused`)."""
+    """`create_workstream_task`'s checks without creating a Card (raises `CardCreationRefused` or
+    `CardStateUnknown`)."""
     _require_card_creation(conn, workstream)
 
 

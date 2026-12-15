@@ -15,6 +15,7 @@ from ..metrics import capture_metrics_snapshot, thread_cards
 from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
 from ..foundation.store_kanban import resolve_kanban_db_path
+from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
 from ..trail import query_decisions_by_name, record_transition
@@ -234,7 +235,7 @@ def _pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, 
 
     try:
         summary = pause_snapshot(workstream, board=board)
-    except (ValueError, sqlite3.Error, OSError) as exc:
+    except (StateUnknown, ValueError, sqlite3.Error, OSError) as exc:
         return {"paused": None, "pause": None, "pause_error": str(exc)}
     if summary is not None:
         try:

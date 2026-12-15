@@ -132,13 +132,16 @@ class TestPauseStateUnknown(unittest.TestCase):
             with self.assertRaisesRegex(StateUnknown, "state_unknown") as refused:
                 action(ws)
             self.assertEqual((refused.exception.blocked_by, refused.exception.workstream), ("state_unknown", ws))
+            self.assertNotIsInstance(refused.exception, ValueError)  # one family: never a request error
         with mock.patch("factonio.orchestrator.run_mechanical_verify") as gate, \
                 self.assertRaisesRegex(CardStateUnknown, "state_unknown") as caught:
             spawn_verification_pair(entry["slug"], ws, branch="feat", head_sha="a" * 40)
         self.assertEqual((gate.call_count, caught.exception.workstream), (0, ws))
+        self.assertNotIsInstance(caught.exception, ValueError)
         if start:  # a damaged Trail refuses every start; a lost history refuses only its own Workstream
-            with self.assertRaisesRegex(CardStateUnknown, "state_unknown"):
+            with self.assertRaisesRegex(CardStateUnknown, "state_unknown") as started:
                 start_workstream(entry["slug"], "A new request", mode="quick")
+            self.assertNotIsInstance(started.exception, ValueError)
         status = workstream_status(workstream=ws)
         self.assertEqual((status["paused"], status["pause"]), (None, None))
         self.assertIn("state_unknown", status["pause_error"])

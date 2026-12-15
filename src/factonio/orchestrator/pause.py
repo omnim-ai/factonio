@@ -166,7 +166,7 @@ def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[
 
 
 def require_start_state(conn: sqlite3.Connection, workstream: str) -> None:
-    """Raise `CardCreationRefused` unless Workstream start may record its Trail entry and then create its first Card
+    """Raise `CardCreationRefused` (paused) or `StateUnknown` unless Workstream start may record its Trail entry and then create its first Card
     on ``conn``. With no `trail.db` and no Factonio Card on the board in any status (a fresh install), start first
     creates the empty store; a missing Trail beside Factonio Cards is lost state (``state_unknown``)."""
     with store_errors(workstream):

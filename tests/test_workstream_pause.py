@@ -572,6 +572,7 @@ class TestOneCardCreationPoint(unittest.TestCase):
         from factonio.config.config import kanban_spawn_lock
         from factonio.foundation.store_kanban import (
             CardCreationRefused,
+            CardStateUnknown,
             create_workstream_task,
             open_board,
             resolve_kanban_db_path,
@@ -594,7 +595,7 @@ class TestOneCardCreationPoint(unittest.TestCase):
                 create_workstream_task(conn, workstream=WS, title="[build] same spawn", assignee="factonio")
             self.assertEqual(_count(), 2)  # one spawn's own Cards are not a lost history; a later spawn's are
             with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board() as conn, \
-                    self.assertRaisesRegex(CardCreationRefused, "has Cards but no Decision Trail entries"):
+                    self.assertRaisesRegex(CardStateUnknown, "has Cards but no Decision Trail entries"):
                 create_workstream_task(conn, workstream=WS, title="[build] later", assignee="factonio")
             self.assertEqual(_count(), 2)
 
@@ -643,7 +644,7 @@ class TestOneCardCreationPoint(unittest.TestCase):
             for refused in (A.pause_workstream, A.resume_workstream):
                 with self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is missing"):
                     refused(WS)
-            with self.assertRaisesRegex(ValueError, "state_unknown"):
+            with self.assertRaisesRegex(StateUnknown, "state_unknown"):
                 spawn_build_card(entry["slug"], WS, "u", "body")
             self.assertEqual((_count(), path.exists()), (0, False))
             started = start_workstream(entry["slug"], "Fresh", mode="quick")
@@ -652,9 +653,9 @@ class TestOneCardCreationPoint(unittest.TestCase):
             self.assertEqual(_count(), 1)
             path.unlink()  # its Cards are on the board, its Trail entries are gone: lost state, never "never paused"
             ws = started["workstream"]
-            with self.assertRaisesRegex(ValueError, "state_unknown"):
+            with self.assertRaisesRegex(StateUnknown, "state_unknown"):
                 spawn_build_card(entry["slug"], ws, "u", "body")
-            with self.assertRaisesRegex(ValueError, "state_unknown"):
+            with self.assertRaisesRegex(StateUnknown, "state_unknown"):
                 start_workstream(entry["slug"], "Again", mode="quick")
             with self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is missing"):
                 A.pause_workstream(ws)
@@ -1033,6 +1034,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
         round starts at the branch head."""
         from hermes_cli import kanban_db as kb
 
+        from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A
 
         with isolated_hermes_home(stores=True) as home:
@@ -1046,7 +1048,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                 kb.complete_task(conn, build, result="ok", summary="no head", force=True,
                                  metadata={"branch": "feat/n", "repo": entry["repo"]})
             before = _rows("pause_workstream") + _rows("resume_workstream")
-            with self.assertRaisesRegex(ValueError, f"state_unknown: .*build {build} recorded no head") as refused:
+            with self.assertRaisesRegex(StateUnknown, f"state_unknown: .*build {build} recorded no head") as refused:
                 A.resume_workstream(WS)
             self.assertEqual((refused.exception.blocked_by, refused.exception.workstream), ("state_unknown", WS))
             self.assertEqual((_rows("pause_workstream") + _rows("resume_workstream"), _status(held), len(_open_holds())),

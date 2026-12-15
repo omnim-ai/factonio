@@ -372,6 +372,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
         from unittest import mock
 
         from factonio import orchestrator, trail
+        from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home(stores=True) as home:
@@ -383,7 +384,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
             self.assertNotIn("Prior Institutional Memory", _task(res["task_id"]).body)
             trail.trail_db_path().unlink()
             trail.trail_db_path().mkdir()  # #476: no Card, not even a Workstream's first, without a readable Trail
-            with self.assertRaisesRegex(ValueError, "state_unknown"):
+            with self.assertRaisesRegex(StateUnknown, "state_unknown"):
                 start_workstream("acme/sample", "Add more caching", mode="feature")
 
 
