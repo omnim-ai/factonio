@@ -13,6 +13,7 @@ import copy
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import sys
@@ -296,7 +297,7 @@ class TestBindAndBrief(unittest.TestCase):
     def test_repo_of_names_only_a_registered_root_or_a_worktree_git_lists(self):
         import tempfile
 
-        from factonio.projections.intervention_reads import repo_of
+        from factonio.projections.intervention_reads import listed_worktrees, repo_of
         with tempfile.TemporaryDirectory() as tmp:
             outer, inner = os.path.join(tmp, "project"), os.path.join(tmp, "project", "vendor", "inner")
             for root in (outer, inner):
@@ -313,6 +314,10 @@ class TestBindAndBrief(unittest.TestCase):
                     for other in (f"{outer}/vendor", f"{inner}x", f"{outer}/.worktrees/t_2", f"{inner}/.worktrees",
                                   f"{inner}/..", f"{outer}/vendor/../vendor/inner", tmp, "/repos/other"):
                         self.assertIsNone(repo_of(other, reg), other)
+            fifo = os.path.join(outer, ".git", "worktrees", "t_1", "gitdir")
+            os.unlink(fifo)
+            os.mkfifo(fifo)  # no writer: a blocking open would never return
+            self.assertEqual(listed_worktrees(outer), set())
             tied = {"a": {"path": outer}, "b": {"path": outer + "/"}}
             self.assertIsNone(repo_of(outer, tied))
             for bad in (None, "", "repos/project", 3, outer + "\0"):
@@ -1432,7 +1437,8 @@ class TestRecheckCore(unittest.TestCase):
     def test_a_missing_or_malformed_count_never_reads_as_complete(self):
         names = ["a.md", "b.md"]
         for count, files, want in ((2, names, 0), (5, names, 3), (None, names, 1), ("5", names, 1), (True, names, 1),
-                                   (1, names, 1), (2.0, names, 1), (3, ["a.md", 7], 2), (0, None, 1)):
+                                   (1, names, 1), (2.0, names, 1), (3, ["a.md", 7], 2), (0, None, 1),
+                                   (30, None, 30)):
             with self.subTest(count=count, files=files):
                 checkout = {"repo": "acme-api", "files": files, **({} if count is None else {"count": count})}
                 cond = _brief(_block(3, [_drift_row(checkouts=[checkout])]))["condition"]
@@ -1774,7 +1780,7 @@ class TestRecheckRoute(unittest.TestCase):
             marks.mkdir()
             hooks.mkdir()
             hook = home / "probe-hook.sh"
-            hook.write_text(f"#!/bin/sh\ntouch {marks}/$(basename \"$0\")-$$\ncat\n")
+            hook.write_text(f'#!/bin/sh\ntouch {shlex.quote(str(marks))}/"$(basename "$0")-$$"\ncat\n')
             hook.chmod(0o755)
             for name in ("post-index-change", "reference-transaction", "pre-commit"):
                 (hooks / name).symlink_to(hook)

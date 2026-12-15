@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
@@ -90,9 +91,10 @@ def listed_worktrees(root: str) -> set[str]:
         return set()
     out: set[str] = set()
     for name in names:
-        try:
-            with open(os.path.join(base, name, "gitdir"), encoding="utf-8", errors="strict") as fh:
-                text = fh.read(4096).strip()
+        try:  # never follow a symlink nor wait on a FIFO; only a regular file is read
+            fd = os.open(os.path.join(base, name, "gitdir"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8", errors="strict") as fh:
+                text = fh.read(4096).strip() if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else ""
         except (OSError, UnicodeDecodeError):
             continue
         if text and "\0" not in text and "\n" not in text and os.path.basename(text) == ".git":

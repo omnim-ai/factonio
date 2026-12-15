@@ -371,13 +371,14 @@ def _unstored(total: Any, stored: int) -> int:
 def _reported(checkout: Mapping[str, Any]) -> tuple[list[str], int]:
     """``(stored names, names not stored)`` of one reported checkout: ``count`` (uncapped) less the string names the
     row stores. A missing or malformed ``files`` / ``count`` (not an int at least the stored list) fails closed: at
-    least one name counts as not stored, so the list never reads as complete."""
+    least one name counts as not stored (a valid ``count`` still bounds it from below), so the list never reads as
+    complete."""
     files, count = checkout.get("files"), checkout.get("count")
     stored = files if isinstance(files, list) else []
     names = [f for f in stored if isinstance(f, str)]
     if isinstance(files, list) and _int(count) and count >= len(stored):
         return names, count - len(names)
-    return names, len(stored) - len(names) + 1
+    return names, max(len(stored) - len(names) + 1, count - len(names) if _int(count) else 0)
 
 
 def _condition(row: Mapping[str, Any], roots: Sequence[str], rows: Sequence[Mapping[str, Any]] = ()

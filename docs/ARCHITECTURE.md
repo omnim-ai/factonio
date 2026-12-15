@@ -205,7 +205,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   symlink in any component (`intervention_reads.repo_of`). Before any git process starts,
   `git_storage.prove_storage` proves the root's `.git` self-contained by allowlist: every entry a real directory or
   regular file, no outward pointer, within an entry budget. `git_cli.inert_status_paths` then reads it pinned to that
-  storage with checkout-configured code and locks off. An index gitlink makes it `unavailable`. One `blocker_recheck` Trail row records the verdict (`interventions.recheck_verdict`), and the throttle
+  storage with checkout-configured code, locks and lazy fetches off. A gitlink in the index or `HEAD` makes it `unavailable`. One `blocker_recheck` Trail row records the verdict (`interventions.recheck_verdict`), and the throttle
   check shares its write transaction. The list brief projects the newest row into `condition.check`.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.

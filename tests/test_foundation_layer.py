@@ -439,7 +439,8 @@ class TestGitCli(unittest.TestCase):
             "GIT_DIR": "/r/.git/worktrees/w", "GIT_WORK_TREE": "/r", "GIT_COMMON_DIR": "/r/.git",
             "GIT_INDEX_FILE": "/r/.git/worktrees/w/index", "GIT_OBJECT_DIRECTORY": "/r/.git/objects",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES": "", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_CEILING_DIRECTORIES": "/"})
+            "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+            "GIT_CEILING_DIRECTORIES": "/"})
         self.assertEqual((env["PATH"], "GH_TOKEN" in env), ("/bin", False))
 
     def test_prove_storage_accepts_only_self_contained_real_storage(self):
@@ -480,6 +481,42 @@ class TestGitCli(unittest.TestCase):
             with mock.patch("os.scandir", side_effect=PermissionError):
                 self.assertIsNone(gs.prove_storage(r, r))
             self.assertEqual(gs.prove_storage(r, r), (r, common, common))
+            (tree / ".git").write_text(f"gitdir: {root / '.git' / 'worktrees' / 'w'}\n")
+            self.assertEqual(gs.prove_storage(t, r), (t, str(root / ".git" / "worktrees" / "w"), common))
+            outside = top / "outside"
+            (root / ".git" / "worktrees").rename(outside)
+            (root / ".git" / "worktrees").symlink_to(outside)
+            with mock.patch("builtins.open", wraps=open) as opened:
+                self.assertIsNone(gs.prove_storage(t, r))
+            self.assertEqual([c.args[0] for c in opened.call_args_list if str(c.args[0]).startswith(common)], [])
+
+    def test_inert_status_paths_keeps_raw_names_distinct_and_refuses_a_staged_gitlink_deletion(self):
+        from factonio.foundation.git_cli import head_gitlinks, inert_status_paths
+        from tests._harness_fixtures import _commit_all, _git
+
+        oid = "0" * 40
+        raw = f"100644 blob {oid}\ta\x00160000 commit {oid}\tsub\x00120000 blob {oid}\tl\0garbage\0".encode()
+        self.assertEqual(head_gitlinks(raw), ["sub", "garbage"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp)) / "r"
+            root.mkdir()
+            _git(root, "init", "-q")
+            names = [os.fsdecode(b"a\xffb"), os.fsdecode(b"a\xfeb")]
+            for name in names:
+                (root / name).write_text("x\n")
+            _commit_all(root, "i")
+            for name in names:
+                (root / name).write_text("y\n")
+            r, common = str(root), str(root / ".git")
+            self.assertEqual(inert_status_paths(r, common, common), ("a\\xfeb", "a\\xffb"))
+            _commit_all(root, "j")
+            self.assertEqual(inert_status_paths(r, common, common), ())
+            _git(root, "update-index", "--add", "--cacheinfo",
+                 f"160000,{_git(root, 'rev-parse', 'HEAD')},sub")
+            _git(root, "commit", "-q", "-m", "gitlink")
+            _git(root, "rm", "-q", "--cached", "sub")  # staged: status --ignore-submodules=all would show nothing
+            with self.assertRaises(RuntimeError):
+                inert_status_paths(r, common, common)
 
     def test_dirty_status_entries_tolerates_only_untracked_top_level_worktrees(self):
         from factonio.foundation.git_cli import MANAGED_WORKTREES_DIR, dirty_status_entries

@@ -113,8 +113,10 @@ def _prove(checkout: str, root: str) -> Optional[GitStorage]:
     common = os.path.join(root, ".git")
     if not _is_dir(common) or any(os.path.lexists(os.path.join(common, p)) for p in _REFUSED_IN_COMMON):
         return None
+    if not _walk_contained(common):  # before any pointer inside the storage is read
+        return None
     git_dir = common if checkout == root else _linked_git_dir(checkout, common)
-    if git_dir is None or not _walk_contained(common):
+    if git_dir is None:
         return None
     configs = {os.path.join(common, "config"), os.path.join(common, "config.worktree"),
                os.path.join(git_dir, "config.worktree")}
