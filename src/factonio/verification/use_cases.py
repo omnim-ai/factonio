@@ -1,7 +1,8 @@
 """Pure, fail-closed check that a Define output (`spec.md` / `acceptance.md`) states concrete use cases.
 
 ``## Goals and acceptance criteria`` is plain text: no Markdown inside it is interpreted. The document passes when a
-``Use cases`` ATX heading of level 3 to 6 inside that section (closing hashes allowed; setext headings never count) is followed, before the next heading,
+``Use cases`` ATX heading of level 3 to 6 inside that section (one to six ``#`` at column 0, one space, then the title;
+closing hashes allowed; setext headings never count) is followed, before the next heading,
 by at least one complete unindented one-line entry `USE_CASE_SHAPE`: each label exactly once, in this case and order,
 each value with a letter or digit. Every other line there is ignored. From the top of the file to the end of that
 section no line holds a fence marker (three backticks or tildes), ``<`` or ``&``, so no code block, HTML, comment or
@@ -16,7 +17,8 @@ USE_CASE_LABELS = ("Starting state:", "Action:", "Expected:")
 USE_CASE_SHAPE = "- Starting state: the state before. Action: what happens. Expected: the observable result."
 _GOALS_TITLE = "Goals and acceptance criteria"
 _USE_CASES_TITLE = "Use cases"
-_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))??(?:[ \t]+#+)?[ \t]*$")
+# One to six `#` at column 0, exactly one space, a title starting with a non-space, optional ` #...` and trailing spaces.
+_HEADING_RE = re.compile(r"(#{1,6}) (\S.*?)(?: #+)? *")
 _NOT_PLAIN_RE = re.compile(r"```|~~~|[<&]")
 _ENTRY_RE = re.compile(r"- Starting state: (.+) Action: (.+) Expected: (.+)")
 _WORD_RE = re.compile(r"[^\W_]")
@@ -25,10 +27,10 @@ _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
 def _heading(line: str) -> tuple[int, str] | None:
-    """``(level, title)`` of an ATX heading. Only ATX headings count: a line of only ``-`` or ``=`` is never a heading,
-    so a thematic break never ends a section and a setext Goals or Use cases heading is not found."""
-    match = _HEADING_RE.match(line)
-    return (len(match.group(1)), match.group(2) or "") if match else None
+    """``(level, title)`` of an ATX heading. Only ATX headings count: a line of only ``-`` or ``=``, bare hashes, a tab
+    after the hashes or an indented hash line is never a heading, so it never ends a section or opens a block."""
+    match = _HEADING_RE.fullmatch(line)
+    return (len(match.group(1)), match.group(2)) if match else None
 
 
 def _use_case_blocks(lines: list[str]) -> tuple[list[list[str]], int]:

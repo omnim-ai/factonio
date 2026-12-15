@@ -83,6 +83,10 @@ REFUSED = {
     "complete entries only under an empty-titled heading": f"### Use cases\n\n### ###\n{CASE}",
     "setext Use cases heading": f"Use cases\n---------\n{CASE}",
     "setext level-one Use cases heading": f"Use cases\n=========\n{CASE}",
+    "tab-separated Use cases heading": f"###\tUse cases\n{CASE}",
+    "indented Use cases heading": f"  ### Use cases\n{CASE}",
+    "one-space indented Use cases heading": f" ### Use cases\n{CASE}",
+    "two spaces after the hashes": f"###  Use cases\n{CASE}",
     **{f"value {value!r}": f"### Use cases\n- Starting state: {value}. Action: a. Expected: e.\n"
        for value in ("&nbsp;", "&#32;", "&#x20;", "<span></span>", "<br>")},
 }
@@ -163,6 +167,15 @@ class TestUseCasesCheck(unittest.TestCase):
                                  ["use_cases_missing: spec.md", "use_cases_missing: acceptance.md"])
                 valid = f"# T\n\n{GOALS}### Use cases\n\n{rule}\n\n{CASE}\n{rule}\n\n## Non-goals\n<b> &\n"
                 self.assertEqual(_failures(valid, valid), [])
+
+    def test_malformed_hash_lines_never_end_goals(self):
+        for end in ("##", "## ", "#", "######", "##\tNotes", "  ## Notes", " ## Notes", "##  Notes"):
+            with self.subTest(end=end):
+                forbidden = f"# T\n\n{GOALS}### Use cases\n{CASE}{end}\n- [ ] x < 3 & y\n"
+                self.assertFalse(has_use_cases(forbidden))
+                self.assertEqual([f.split(" needs")[0] for f in _failures(forbidden, forbidden)],
+                                 ["use_cases_missing: spec.md", "use_cases_missing: acceptance.md"])
+        self.assertTrue(has_use_cases(f"# T\n\n{GOALS}### Use cases\n{CASE}## Notes ##  \n- [ ] x < 3 & y\n"))
 
     def test_missing_files_keep_their_own_checks_and_investigate_has_none(self):
         state = dg.HandoffState(spec_text=None, acceptance_text=None, report_ok=True, scenario_entries=())
