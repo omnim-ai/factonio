@@ -266,9 +266,9 @@ describe('a failed detail refresh keeps the last good detail', () => {
   const SHOWN = expect.stringMatching(/^Worker message The worker message\. w · /)
   const KEPT = ['error', 'true', SHOWN, 'Could not refresh the rest: trail.db is unreadable. Try again']
 
-  test('sidebar (560, 320, 260 px; a host that drops or keeps cached data): another blocker\u2019s re-check refreshes the list; the open decision keeps its message, open, with the error in place', async () => {
-    for (const width of [560, 320, 260]) {
-      for (const keep of [false, true]) {
+  for (const width of [560, 320, 260]) {
+    for (const { keep, name } of CACHES) {
+      test(`sidebar at ${width} px (${name}): another blocker\u2019s re-check refreshes the list; the open decision keeps its message, open, with the error in place`, async () => {
         const { state, served: s } = served()
         const { m, counts } = mount(s, keep, width)
         const row = (tree: unknown, id: string) => get(tree, n => n.type === 'li' && n.props['data-id'] === id, `row ${id}`)
@@ -293,12 +293,12 @@ describe('a failed detail refresh keeps the last good detail', () => {
         tree = await idle(m, 2000)
         expect([width, keep, counts.detail > reads, kept(card(tree, D_ID))]).toEqual([width, keep, true, KEPT])
         m.unmount()
-      }
+      })
     }
-  })
+  }
 
-  test('Work tab (a host that drops or keeps cached data): the decision, reselected after another blocker\u2019s re-check, keeps its message, open, with the error in place; another request drops it', async () => {
-    for (const keep of [false, true]) {
+  for (const { keep, name } of CACHES) {
+    test(`Work tab (${name}): the decision, reselected after another blocker\u2019s re-check, keeps its message, open, with the error in place; another request drops it`, async () => {
       const { state, served: s } = served()
       const { m } = mount(s, keep)
       setLocation(`#/factonio?tab=work&item=${D_ID}`)
@@ -322,8 +322,8 @@ describe('a failed detail refresh keeps the last good detail', () => {
       expect([keep, disc(cardOf(tree), 'Worker message'), normText(find(cardOf(tree), byAttr('data-state', 'error'))?.node ?? null)])
         .toEqual([keep, null, 'The rest could not be loaded: trail.db is unreadable. Try again'])
       m.unmount()
-    }
-  })
+    })
+  }
 })
 
 test('card memory: one per plugin context and item (the most recent kept); only another listed request or a 404 forgets the read', () => {
