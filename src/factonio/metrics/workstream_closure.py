@@ -1,4 +1,4 @@
-"""Pure Core: the one Workstream closure rule (served status, spawn guard) and manual Done eligibility."""
+"""Pure Core: the one Workstream closure rule (served status, spawn guard) and manual Done over it."""
 
 from __future__ import annotations
 
@@ -41,14 +41,6 @@ def done_row_current(cards: Sequence[Mapping[str, Any]], marks: Mapping[str, Any
     """Is the newest ``close_workstream`` row of ``marks`` still in force for ``cards`` (none new since, `_reopened`)?"""
     done_at = _finite(marks.get("marked_done_at"))
     return done_at is not None and not _reopened(cards, marks, done_at)
-
-
-def unobserved_cards(observed: Sequence[Mapping[str, Any]], current: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Sorted ids of ``current`` cards that are live or, unless archived, absent from ``observed``: what appeared or
-    started since manual Done's eligibility read (an empty list keeps that read valid)."""
-    seen = {c.get("id") for c in observed}
-    return sorted(str(c.get("id")) for c in current if c.get("status") not in INACTIVE_CARD_STATUSES
-                  or (c.get("status") != "archived" and c.get("id") not in seen))
 
 
 def workstream_closure(
@@ -100,3 +92,36 @@ def manual_done_refusal(cards: Sequence[Mapping[str, Any]], units: Sequence[Mapp
         [f"unit(s) {', '.join(open_keys)} with a Change neither merged nor closed"] if open_keys else [])
     return {"error": f"Refusing to mark the workstream Done: {'; '.join(parts)}",
             "live_card_ids": live, "open_unit_keys": open_keys}
+
+
+# Why the closure rule keeps an eligible workstream open even with a Done row, by mode (``None``: any other mode).
+NOT_CLOSABLE: dict[Optional[str], str] = {
+    "investigate": "an investigation closes only when its Define card is done and its report exists, not by Done",
+    None: "the closure rule keeps it open even with a Done row",
+}
+
+
+def manual_done_decision(inputs: Mapping[str, Any], units: Sequence[Mapping[str, Any]], now: float
+                         ) -> dict[str, Any]:
+    """Manual Done over ONE snapshot: ``{action, decision_id, card_ids, error, live_card_ids, open_unit_keys}``.
+
+    ``inputs``: the exact `workstream_closure` keyword inputs the served status was decided on; ``units``: its started
+    units (`manual_done_refusal`). ``refuse`` a live card or open unit, else ``already_done`` when the rule already
+    closes (``decision_id``: the Done row in force, else ``None``), else ``write`` when the same rule closes with a
+    Done row observing ``card_ids`` (every snapshot card) at ``now``, else ``refuse`` with the rule's reason."""
+    out: dict[str, Any] = {"action": "refuse", "decision_id": None, "card_ids": [], "error": None,
+                           "live_card_ids": [], "open_unit_keys": []}
+    cards = [c for c in inputs.get("cards") or () if isinstance(c, Mapping)]
+    refusal = manual_done_refusal(cards, units)
+    if refusal is not None:
+        return {**out, **refusal}
+    marks = inputs.get("marks") or {}
+    if workstream_closure(**inputs)["closed"] is True:
+        current = done_row_current(cards, marks)
+        return {**out, "action": "already_done", "decision_id": marks.get("marked_done_id") if current else None}
+    card_ids = sorted(c["id"] for c in cards if isinstance(c.get("id"), str))
+    candidate = {**marks, "marked_done_at": now, "marked_done_id": None, "card_ids": card_ids}
+    if workstream_closure(**{**inputs, "marks": candidate})["closed"] is True:
+        return {**out, "action": "write", "card_ids": card_ids}
+    reason = NOT_CLOSABLE.get(inputs.get("mode")) or NOT_CLOSABLE[None]
+    return {**out, "error": f"Refusing to mark the workstream Done: {reason}"}

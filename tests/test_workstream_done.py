@@ -18,9 +18,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.metrics.workstream_closure import (  # noqa: E402
+    manual_done_decision,
     manual_done_refusal,
     planned_unit_count,
-    unobserved_cards,
     workstream_closure,
 )
 from tests.test_orchestrator_unit_guards import REPO, WS, _board, _merged, _register, _rows, _seed  # noqa: E402
@@ -98,9 +98,31 @@ class TestClosureRule(unittest.TestCase):
         assert res is not None
         self.assertEqual((res["live_card_ids"], res["open_unit_keys"]), (["a", "b", "c"], ["u1", "u2", "u3"]))
         self.assertIn("live card(s) a, b, c", res["error"])
-        seen = [_card("a"), _card("b", "running")]
-        self.assertEqual(unobserved_cards(seen, [_card("a"), _card("x", "archived")]), [])
-        self.assertEqual(unobserved_cards(seen, [_card("a"), _card("b", "running"), _card("n", "done")]), ["b", "n"])
+
+    def test_manual_done_decision_applies_the_closure_rule_as_is_and_with_the_candidate_row(self):
+        def decide(cards: list[dict[str, Any]], merged: list[int], **kw: Any) -> tuple[Any, Any, Any]:
+            inputs = {"mode": kw.pop("mode", "feature"), "cards": cards, "merged_prs": _prs(*merged),
+                      "planned_units": kw.pop("planned_units", None), "marks": kw.pop("marks", None),
+                      "report_exists": kw.pop("report_exists", False)}
+            res = manual_done_decision(inputs, kw.pop("units", []), 500.0)
+            return res["action"], res["decision_id"], res["card_ids"] if res["action"] == "write" else res["error"]
+
+        merged = [_card("a", pr=1), _card("x", "archived")]
+        self.assertEqual(decide(merged, [1]), ("write", None, ["a", "x"]))
+        self.assertEqual(decide(merged, [1], planned_units=1), ("already_done", None, None))
+        held = {"marked_done_at": 400.0, "marked_done_id": "d_1", "card_ids": ["a", "x"]}
+        self.assertEqual(decide(merged, [1], marks=held), ("already_done", "d_1", None))
+        self.assertEqual(decide([*merged, _card("n")], [1], marks=held), ("write", None, ["a", "n", "x"]))
+        live = decide([*merged, _card("n", "running")], [1], marks=held)
+        self.assertEqual(live[:2], ("refuse", None))
+        self.assertIn("live card(s) n", live[2])
+        self.assertIn("unit(s) u1", decide(merged, [1], units=[{"key": "u1", "state": "open"}])[2])
+        define = [_card("d", phase="define")]
+        refused = decide(define, [], mode="investigate", marks=held)
+        self.assertEqual(refused[:2], ("refuse", None))
+        self.assertIn("report exists", refused[2])
+        self.assertEqual(decide(define, [], mode="investigate", report_exists=True), ("already_done", None, None))
+        self.assertEqual(decide([{**_card("a", pr=1), "id": 7}], [1])[0], "refuse")  # an unrecordable card id
 
 
 @contextlib.contextmanager
@@ -236,48 +258,67 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
                 conn.commit()
             self.assertNotEqual(_status(client)[0], "done")
 
-    def test_a_card_appearing_between_the_eligibility_reads_refuses(self):
+    def test_a_card_started_before_the_one_snapshot_refuses_even_once_done(self):
         from factonio.orchestrator import workstream_done as wd
 
-        original = wd._projection
-        for when, card_id in (("before", "t_new"), ("after", "t_late")):
-            def racing(workstream: str, board: Optional[str], when: str = when, card_id: str = card_id) -> Any:
-                if when == "before":
-                    _seed([(card_id, "[define] Next", WS, "running", None)])
-                read = original(workstream, board)
-                if when == "after":
-                    _seed([(card_id, "[define] Next", WS, "todo", None)])
-                return read
+        original = wd._snapshot
+        for done_first in (False, True):
+            def racing(*args: Any) -> Any:
+                _seed([("t_live", "[define] Next", WS, "running", None)])  # starts after any earlier read
+                return original(*args)
 
-            with self.subTest(when=when), _home():
+            with self.subTest(done_first=done_first), _home():
                 _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
                 _merged(5)
-                with mock.patch.object(wd, "_projection", side_effect=racing):
+                if done_first:
+                    self.assertTrue(wd.mark_workstream_done(WS)["done"])
+                rows = len(_rows("close_workstream", WS))
+                with mock.patch.object(wd, "_snapshot", side_effect=racing):
                     res = wd.mark_workstream_done(WS)
-                self.assertEqual((res["ok"], res["refused"], res["live_card_ids"]), (False, True, [card_id]), res)
-                self.assertEqual(_rows("close_workstream"), [])
+                self.assertEqual((res["ok"], res["refused"], res["live_card_ids"]), (False, True, ["t_live"]), res)
+                self.assertEqual(len(_rows("close_workstream", WS)), rows)
+                self.assertEqual(_status(_client())[0], "in_progress")
 
-    def test_concurrent_done_requests_record_one_row_and_the_loser_is_already_done(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-
+    def test_a_card_created_after_the_snapshot_is_not_covered_by_the_row(self):
         from factonio.orchestrator import workstream_done as wd
 
-        original, both_eligible = wd._gate, Barrier(2)
+        original = wd._snapshot
 
-        def gate_then_race(*args: Any) -> Any:
+        def late_card(*args: Any) -> Any:
             read = original(*args)
-            both_eligible.wait(timeout=20)  # both requests passed every eligibility read before either writes
+            _seed([("t_late", "[define] Next", WS, "todo", None)])
             return read
 
         with _home():
             _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
             _merged(5)
-            with mock.patch.object(wd, "_gate", side_effect=gate_then_race), ThreadPoolExecutor(2) as pool:
-                results = list(pool.map(lambda _: wd.mark_workstream_done(WS), range(2)))
+            with mock.patch.object(wd, "_snapshot", side_effect=late_card):
+                res = wd.mark_workstream_done(WS)
+            (row,) = _rows("close_workstream", WS)
+            self.assertEqual((res["decision_id"], row["evidence"]["card_ids"]), (row["id"], ["t_a"]))
+            self.assertNotEqual(_status(_client())[0], "done")  # the unobserved card reopens the workstream
+
+    def test_concurrent_done_requests_record_one_row_and_the_losers_are_already_done(self):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        from factonio.orchestrator import workstream_done as wd
+
+        original = wd._snapshot
+
+        def slow(*args: Any) -> Any:
+            read = original(*args)
+            time.sleep(0.05)  # widen the read-to-write window: the write transaction must serialize the requests
+            return read
+
+        with _home():
+            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
+            _merged(5)
+            with mock.patch.object(wd, "_snapshot", side_effect=slow), ThreadPoolExecutor(4) as pool:
+                results = list(pool.map(lambda _: wd.mark_workstream_done(WS), range(4)))
             (row,) = _rows("close_workstream", WS)
             self.assertTrue(all(r["ok"] and r["done"] and r["decision_id"] == row["id"] for r in results), results)
-            self.assertEqual(sorted(r["already_done"] for r in results), [False, True])
+            self.assertEqual(sorted(r["already_done"] for r in results), [False, True, True, True])
             from factonio.orchestrator import spawn_build_card
 
             late = spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)["task_id"]
@@ -285,6 +326,61 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             _merged(6)
             reopened = wd.mark_workstream_done(WS)  # the old row no longer holds: a new closure generation
             self.assertEqual((reopened["already_done"], len(_rows("close_workstream", WS))), (False, 2), reopened)
+
+    def test_an_investigation_without_its_report_refuses_and_stays_waiting(self):
+        from factonio import trail
+
+        with _home():
+            _seed([("t_define", "[define] Investigate", WS, "done", None)])
+            trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, evidence={"mode": "investigate"},
+                               result="started")
+            client = _client()
+            self.assertEqual(_status(client)[0], "waiting")
+            res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
+            self.assertEqual(res.status_code, 409, res.text)
+            self.assertIn("report exists", res.json()["detail"]["message"])
+            self.assertEqual((_status(client)[0], _rows("close_workstream", WS)), ("waiting", []))
+
+    def test_every_done_success_is_served_done_and_every_refusal_writes_nothing(self):
+        from factonio import trail
+        from factonio.foundation.validators import safe_workstream_dirname
+
+        def report(home: Any) -> None:
+            path = home / "plugin-data" / "factonio" / "runs" / safe_workstream_dirname(WS) / "investigation.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# Findings\n")
+
+        build = ("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})
+        investigate = [("t_define", "[define] Investigate", WS, "done", None)]
+        states: dict[str, tuple[list[Any], bool, bool]] = {  # cards, merged #5, investigate
+            "between_units": ([build], True, False),
+            "planned_reached": ([("t_plan", "[define] Plan", WS, "done", {"planned_units": 1}), build], True, False),
+            "live_card": ([build, ("t_r", "[implement] B", WS, "running", None)], True, False),
+            "open_change": ([build], False, False),
+            "investigation_no_report": (investigate, False, True),
+            "investigation_reported": (investigate, False, True),
+        }
+        for name, (cards, merged, investigation) in states.items():
+            with self.subTest(state=name), _home() as home:
+                _seed(cards)
+                if merged:
+                    _merged(5)
+                if investigation:
+                    trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO,
+                                       evidence={"mode": "investigate"}, result="started")
+                if name == "investigation_reported":
+                    report(home)
+                client = _client()
+                for attempt in range(2):  # the second request sees the first one's outcome
+                    rows = len(_rows("close_workstream", WS))
+                    res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
+                    if res.status_code == 200:
+                        self.assertEqual(_status(client)[0], "done", (name, attempt, res.json()))
+                    else:
+                        self.assertEqual(len(_rows("close_workstream", WS)), rows, (name, attempt, res.text))
+                outcomes = (res.status_code, res.json().get("already_done"))
+                self.assertEqual(outcomes[0] == 200, name in {"between_units", "planned_reached",
+                                                              "investigation_reported"}, (name, outcomes))
 
     def test_refusals_and_invalid_requests_write_nothing(self):
         with _home():

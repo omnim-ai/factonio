@@ -94,10 +94,10 @@ from .decisions import (
     summarize_trail as summarize_trail,
     trail_payload as trail_payload,
     validate_user_decision as validate_user_decision,
-    workstream_closure_marks_from_trail as workstream_closure_marks_from_trail,
     workstream_modes_from_trail as workstream_modes_from_trail,
     workstream_repos_from_trail as workstream_repos_from_trail,
 )
+from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
 from .gate_snapshots import (
     MAX_GATE_CHECKS as MAX_GATE_CHECKS,
     PENDING_TTL_S as PENDING_TTL_S,
