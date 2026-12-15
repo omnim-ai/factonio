@@ -1,12 +1,15 @@
 """`/v2` Unit rail facts: the current-iteration execution clocks (stage, Card / lane and unit timers read only the
 current attempt of the newest round) and the three additive served fields (`panel.expected_lanes`,
-`panel.decided_lanes`, `merge_gate.ready_to_land`) the Desktop rail renders without deciding anything."""
+`panel.decided_lanes`, `merge_gate.ready_to_land`) the Desktop rail renders without deciding anything, and the
+`change.merged_ms` landing date looked up in one `LandingIndex` per projection."""
 
 from __future__ import annotations
 
+import random
 import sys
 import unittest
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
@@ -14,9 +17,11 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.metrics.workstream_summary import compute_panels  # noqa: E402
+from factonio.metrics.workstream_summary import core as ws_core  # noqa: E402
 from factonio.projections import actions  # noqa: E402
+from factonio.projections import workstream_units as wu  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
-from tests.test_v2_workstreams import PANEL, T0, _card, _facts, _gate, _pr, _receipt, _schemas  # noqa: E402
+from tests.test_v2_workstreams import PANEL, SHA, T0, _card, _facts, _gate, _pr, _receipt, _schemas  # noqa: E402
 
 
 def _ms(seconds: float) -> int:
@@ -308,6 +313,66 @@ class TestRailServedFields(unittest.TestCase):
         self.assertEqual((act["kind"], act["endpoint"], act["pins"], act["confirmation"]),
                          ("recheck_panel", "/panels/evaluate", {"panel_id": "vp_0123abcdef", "workstream": "ws-a"},
                           "none"))
+
+
+class TestLandingIndex(unittest.TestCase):
+    def test_each_lookup_returns_exactly_the_first_entry_the_linear_reader_returns(self):
+        rng = random.Random(526)
+        repos, heads = (None, "", " ", "acme/api", "ACME/API ", "acme/web", 7), (SHA, SHA.upper(), "c" * 40, None)
+        for _ in range(1000):
+            entries: list[Any] = [rng.choice((None, "x", {"number": "7"})) if rng.random() < 0.1 else {
+                "repo": rng.choice(repos), "number": rng.choice((None, None, 0, 1, 2, True, 2.0)), "head_sha": rng.choice(heads),
+                "change_id": rng.choice(("feat-x", "feat-y", 3, None)), "base_branch": rng.choice((None, "main", "dev"))}
+                for _ in range(rng.randint(0, 8))]
+            index = ws_core.LandingIndex(entries)
+            for key in ("pr:acme/api#1", "pr:acme/api #2", "pr:#2", "pr:acme/web#2", "pr:acme/api#0", "local:x", None):
+                self.assertIs(index.pr_entry(key), ws_core.merged_pr_entry(key, entries), (key, entries))
+            seed = rng.choice([e for e in entries if isinstance(e, dict) and e["number"] is None] or [{}])  # near-hit
+            near = {k: seed.get(k) if rng.random() < 0.8 else rng.choice((None, "feat-x", SHA, "acme/api", "main"))
+                    for k in ("change_id", "head_sha", "repo", "base_branch")}
+            target = {"branch": near.pop("change_id"), **near}
+            card = {"local_target": rng.choice((target, target, target, None, "feat-x"))}
+            self.assertIs(index.local_entry(card), ws_core.landed_local_entry(card, entries), (card, entries))
+
+    def test_merged_ms_lookup_work_grows_linearly_with_merged_units(self):
+        for units in (32, 64, 128):
+            history = [{"repo": "acme/other", "number": n, "ts": T0} for n in range(1, units + 1)]
+            landed = [{"repo": "acme/api", "number": n, "ts": T0 + n} for n in range(1, units + 1)]
+            locals_ = [{"repo": "acme/api", "number": None, "change_id": f"b{n}", "head_sha": SHA, "base_branch": "main",
+                        "ts": T0 + n} for n in range(units)]
+            cards = [_card(f"t_p{n}", "build", "done", T0 + n, pr=_pr(n)) for n in range(1, units + 1)]
+            cards += [_card(f"t_l{n}", "build", "done", T0 + n, local_target={
+                "repo": "acme/api", "branch": f"b{n}", "head_sha": SHA, "base_branch": "main"}) for n in range(units)]
+            work = {"builds": 0, "compares": 0}
+            in_lookup = False
+            real_ms, real_init = wu.merged_ms, ws_core.LandingIndex.__init__
+
+            def looked_up(*args: Any) -> Any:
+                nonlocal in_lookup
+                in_lookup = True
+                try:
+                    return real_ms(*args)
+                finally:
+                    in_lookup = False
+
+            def built(index: Any, merged: Any) -> None:
+                work["builds"] += 1
+                real_init(index, merged)
+
+            def counted(real: Any) -> Any:
+                def compare(*args: Any) -> bool:
+                    work["compares"] += in_lookup
+                    return real(*args)
+                return compare
+
+            with mock.patch.object(wu, "merged_ms", looked_up), mock.patch.object(ws_core.LandingIndex, "__init__", built), \
+                    mock.patch.object(ws_core, "_merged_pr_matches", counted(ws_core._merged_pr_matches)), \
+                    mock.patch.object(ws_core, "_landed_local_matches", counted(ws_core._landed_local_matches)):
+                served = ws.project_workstream(_facts(cards, meta={"merged_prs": history + landed + locals_}))["units"]
+            self.assertEqual(sorted(u["change"]["merged_ms"] for u in served),
+                             sorted([int((T0 + n) * 1000) for n in range(1, units + 1)]
+                                    + [int((T0 + n) * 1000) for n in range(units)]))
+            self.assertEqual(work, {"builds": 1, "compares": units}, units)  # one per local bucket hit, none per PR
 
 
 class TestRailBackendProbe(unittest.TestCase):

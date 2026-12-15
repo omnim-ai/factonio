@@ -199,19 +199,60 @@ def _landed_local_matches(entry: Any, target: Mapping[str, Any]) -> bool:
     return (not repo or low_text(entry.get("repo")) == repo) and (not base or entry.get("base_branch") == base)
 
 
-def landed_local_entry(card: Card, merged_prs: Iterable[Any]) -> Optional[Mapping[str, Any]]:
-    """The merged local ``land_change`` entry of ``card``'s local branch target at its exact head, else ``None``."""
+def _landable_local_target(card: Card) -> Optional[Mapping[str, Any]]:
+    """``card``'s local branch target when it names a branch and a full head SHA, else ``None``."""
     target = card.get("local_target")
     if not isinstance(target, Mapping) or not barrier_str(target.get("branch")):
         return None
-    if not FULL_SHA_RE.fullmatch(low_text(target.get("head_sha"))):
-        return None
-    return next((entry for entry in merged_prs if _landed_local_matches(entry, target)), None)
+    return target if FULL_SHA_RE.fullmatch(low_text(target.get("head_sha"))) else None
+
+
+def landed_local_entry(card: Card, merged_prs: Iterable[Any]) -> Optional[Mapping[str, Any]]:
+    """The merged local ``land_change`` entry of ``card``'s local branch target at its exact head, else ``None``."""
+    target = _landable_local_target(card)
+    return None if target is None else next((e for e in merged_prs if _landed_local_matches(e, target)), None)
 
 
 def local_target_landed(card: Card, merged_prs: Iterable[Any]) -> bool:
     """``card``'s local branch target already landed at its exact head (a merged local ``land_change`` row)."""
     return landed_local_entry(card, merged_prs) is not None
+
+
+class LandingIndex:
+    """``merged_prs`` indexed in one pass so each lookup returns exactly the entry `merged_pr_entry` /
+    `landed_local_entry` would (the first matching one in list order) without rescanning the list."""
+
+    def __init__(self, merged_prs: Iterable[Any]) -> None:
+        self._prs: dict[tuple[int, str], tuple[int, Mapping[str, Any]]] = {}  # (number, repo_lower) -> first
+        self._numbers: dict[int, tuple[int, Mapping[str, Any]]] = {}  # number -> first entry of any repo
+        self._local: dict[tuple[str, str], list[Mapping[str, Any]]] = {}  # (branch, head_lower) -> entries
+        for pos, entry in enumerate(merged_prs):
+            if not isinstance(entry, Mapping):
+                continue
+            number, change_id = positive_int(entry.get("number")), entry.get("change_id")
+            if number is not None:
+                self._prs.setdefault((number, low_text(entry.get("repo"))), (pos, entry))
+                self._numbers.setdefault(number, (pos, entry))
+            elif isinstance(change_id, str):  # `_landed_local_matches` rechecks the rest in-bucket
+                self._local.setdefault((change_id, low_text(entry.get("head_sha"))), []).append(entry)
+
+    def pr_entry(self, unit_key: Optional[str]) -> Optional[Mapping[str, Any]]:
+        """`merged_pr_entry` by lookup: a blank repo on either side matches (`_merged_pr_matches`)."""
+        ref = parse_pr_unit_key(unit_key)
+        if ref is None:
+            return None
+        repo, number = ref
+        hits = [self._numbers.get(number)] if not repo else [self._prs.get((number, repo)), self._prs.get((number, ""))]
+        first = min((hit for hit in hits if hit is not None), key=lambda hit: hit[0], default=None)
+        return first[1] if first is not None else None
+
+    def local_entry(self, card: Card) -> Optional[Mapping[str, Any]]:
+        """`landed_local_entry` by lookup on the target's exact branch + head, then its repo / base agreement."""
+        target = _landable_local_target(card)
+        if target is None:
+            return None
+        bucket = self._local.get((target["branch"], low_text(target["head_sha"])), ())
+        return next((entry for entry in bucket if _landed_local_matches(entry, target)), None)
 
 
 def local_round_current(cards: Iterable[Card]) -> tuple[Optional[Card], list[Card]]:

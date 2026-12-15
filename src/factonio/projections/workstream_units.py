@@ -6,18 +6,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import cached_property
 from collections.abc import Mapping
 from typing import Any, Optional, Sequence
 
 from ..foundation.vocabulary import duration_or_none
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
+    LandingIndex,
     change_lifecycle,
     chrono_key,
     is_superseded_verdict,
-    landed_local_entry,
     local_round_current,
-    merged_pr_entry,
     norm_phase,
     publish_target,
     strip_tags,
@@ -178,6 +178,12 @@ class WorkstreamFacts:
     audit: Sequence[Mapping[str, Any]] = ()  # this workstream's open `trail --audit` rows (`ledger.flagged_on`)
     gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
     human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
+
+    @cached_property
+    def landings(self) -> LandingIndex:
+        """``meta["merged_prs"]`` indexed once per projection, so each unit's `merged_ms` is a lookup."""
+        merged = self.meta.get("merged_prs")
+        return LandingIndex(merged if isinstance(merged, (list, tuple)) else ())
 
 
 def stage_row(stage: str, label: str, status: str, started: Optional[int] = None,
@@ -452,16 +458,16 @@ def panel_view(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]],
                        "verdict": served_text(c.get("verdict"), 40, roots), **vendor_of(c, roots)} for c in lanes]}
 
 
-def merged_ms(unit: Mapping[str, Any], merged_prs: Any) -> Optional[int]:
+def merged_ms(unit: Mapping[str, Any], landings: LandingIndex) -> Optional[int]:
     """Epoch ms of the recorded landing (``ts``) of the `merged_prs_from_trail` entry settling ``unit`` (a PR by its
     repository + Change number through that reader's cross-workstream, alias-aware correlation; a local branch by
-    its current round's (`local_round_current`) exact head), else ``None``: never inferred."""
-    entries = merged_prs if isinstance(merged_prs, (list, tuple)) else ()
+    its current round's (`local_round_current`) exact head), looked up in ``landings``, else ``None``: never
+    inferred."""
     if unit["kind"] == "pr":
-        hit = merged_pr_entry(f"pr:{str(unit['repo']).lower()}#{unit['number']}", entries)
+        hit = landings.pr_entry(f"pr:{str(unit['repo']).lower()}#{unit['number']}")
     else:
         current, _ = local_round_current(unit["cards"])
-        hit = landed_local_entry(current, entries) if current is not None else None
+        hit = landings.local_entry(current) if current is not None else None
     return epoch_ms(hit.get("ts")) if hit is not None else None
 
 
@@ -469,7 +475,7 @@ def change_view(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dic
     """``{forge, change_id, url, head_sha, state, merged_ms}`` of a PR unit (forge / URL from the registry) or a
     local unit's branch; ``state`` is its `change_lifecycle`, ``merged_ms`` its recorded landing (`merged_ms`)."""
     state = change_lifecycle(unit, facts.meta.get("change_gates"))
-    landed = merged_ms(unit, facts.meta.get("merged_prs")) if state == "merged" else None
+    landed = merged_ms(unit, facts.landings) if state == "merged" else None
     if unit["kind"] == "pr" and unit["number"] is not None:
         hit = facts.changes.get((str(unit["repo"]).lower(), unit["number"])) or {}
         return {"forge": hit.get("forge"), "change_id": unit["number"], "url": hit.get("url"),
