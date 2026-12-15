@@ -604,7 +604,7 @@ def _workstream_key_cards(conn: sqlite3.Connection, keys: list[str], assignee: s
         )]
     ids = [r["id"] for r in rows]
     runs = decode_run_metadata(load_runs_by_task(conn, ids), memo) if ids else {}
-    parents = _card_parents(conn, ids) if ids else {}
+    parents = load_card_parents(conn, ids) if ids else {}
     cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, parents, memo)["cards"]
     return cards
 
@@ -737,11 +737,12 @@ def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], 
         f"SELECT {_task_columns(conn)} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC", params)]
     ids = [r["id"] for r in rows]
     runs = decode_run_metadata(load_runs_by_task(conn, ids)) if ids else {}
-    cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, _card_parents(conn, ids) if ids else {})["cards"]
+    cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, load_card_parents(conn, ids) if ids else {})["cards"]
     return cards
 
 
-def _card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
+def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
+    """Parent ids of each of ``task_ids`` from ``task_links`` (legacy ``task_deps``); ``{}`` when neither exists."""
     parents_by_child: dict[str, list[str]] = {}
     for link_table in ("task_links", "task_deps"):
         try:
@@ -973,7 +974,7 @@ def _thread_card_page(
         parents_by_child: dict[str, list[str]] = {}
         if task_ids:
             runs_by_task = decode_run_metadata(load_runs_by_task(conn, task_ids), memo)
-            parents_by_child = _card_parents(conn, task_ids)
+            parents_by_child = load_card_parents(conn, task_ids)
             remember_cards(rows, runs_by_task, memo)
         card_modes = _stamp_card_modes(rows, runs_by_task, memo)
         built = _build_thread_cards(rows, runs_by_task, parents_by_child, memo)

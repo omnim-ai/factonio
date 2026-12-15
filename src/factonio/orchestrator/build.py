@@ -162,7 +162,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
     overflow, entry = guard_unit_retry_budget(unit, repo, tasks, runs, allow_overflow)
     retry_number = (entry or {}).get("executions") or 0
-    ledger = retry_findings_ledger(workstream, unit, tasks, runs, retry_number=retry_number,
+    ledger = retry_findings_ledger(workstream, board, unit, tasks, runs, retry_number=retry_number,
                                    max_retries=resolve_repo_max_retries(repo)) if retry_number > 0 else ""
     return {
         **({"retry_overflow_override": True} if overflow else {}),

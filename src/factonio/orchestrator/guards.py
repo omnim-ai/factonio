@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
-from ..metrics import merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
+from ..metrics import load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
+from ..foundation.store_kanban import open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import contains_holdout_reference, query_decisions_by_name_safe
 from ..foundation.validators import safe_workstream_dirname
@@ -166,8 +168,21 @@ def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda r: str(r.get("ts") or ""))
 
 
-def retry_findings_ledger(workstream: str, unit: Optional[str], tasks: list[dict[str, Any]], runs: Mapping[str, Any],
-                          *, retry_number: int, max_retries: Optional[int]) -> str:
+def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to."""
+    try:
+        conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
+        parents: dict[str, list[str]] = {}
+        if conn is not None:
+            with closing(conn):
+                parents = load_card_parents(conn, [t["id"] for t in tasks])
+    except sqlite3.Error as exc:
+        raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
+    return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
+
+
+def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
+                          runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int]) -> str:
     """The generated ``## Findings Ledger`` of a Retry Build Card, read-only.
 
     Refuses (``ValueError``) while any Verify Card of the Unit is unfinished, so a Retry starts from complete rounds.
@@ -178,5 +193,5 @@ def retry_findings_ledger(workstream: str, unit: Optional[str], tasks: list[dict
             f"{unit_label(unit)}: a Retry needs every Verify Card of the Unit finished; still unfinished: "
             f"{', '.join(unfinished)}."
         )
-    ledger = build_findings_ledger(tasks, runs, mechanical_receipts(workstream), unit=unit)
+    ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit)
     return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries)

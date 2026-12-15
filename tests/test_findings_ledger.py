@@ -168,13 +168,44 @@ class TestLedgerRules(unittest.TestCase):
         runs["t_p1"] = [run("pass", [], prior_findings=[{"id": "t_c1#1", "status": "open"}])]
         self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status"], "open")
 
-    def test_a_same_round_sibling_never_decides_in_either_creation_order(self):
+    def test_a_same_panel_sibling_never_decides_in_either_creation_order(self):
         for first, second in (("t_a", "t_o"), ("t_o", "t_a")):
-            tasks = [card("t_b1", "build", 0), panel_lane(first, 1, "anthropic"), panel_lane(second, 2, "openai"),
-                     card("t_c9", "code", 3)]
+            tasks = [card("t_b1", "build", 0), panel_lane(first, 1, "anthropic"), panel_lane(second, 2, "openai")]
             runs = {"t_a": [run("reject", [{"rule": "r", "kind": "code", "location": "a.py:1", "issue": "bad"}])],
-                    "t_o": [run("pass", [])], "t_c9": [run("pass", [], prior_findings=[{"id": "t_a#1", "status": "fixed"}])]}
+                    "t_o": [run("pass", [], prior_findings=[{"id": "t_a#1", "status": "fixed"}])]}
             self.assertEqual(status_of(tasks, runs, "t_a#1"), "open", first)
+            tasks.append(card("t_c9", "code", 3))
+            runs["t_c9"] = [run("pass", [], prior_findings=[{"id": "t_a#1", "status": "fixed"}])]
+            self.assertEqual(status_of(tasks, runs, "t_a#1"), "fixed", first)
+
+    def test_re_verifying_the_same_build_decides_by_verify_card_order(self):
+        for lane, header in (("code", ""), ("behavior", ""), ("specialist", SPECIALIST.format(role="required"))):
+            tasks = [card("t_b1", "build", 0), card("t_old", lane, 1, header=header),
+                     card("t_new", lane, 2, header=header)]
+            runs = {"t_old": [run("reject", [{"rule": "r", "input": "i", "observed": "o", "expected": "e"}])],
+                    "t_new": [run("pass", [], prior_findings=[{"id": "t_old#1", "status": "fixed"}])]}
+            self.assertEqual(status_of(tasks, runs, "t_old#1"), "fixed", lane)
+        tasks = [card("t_b1", "build", 0), card("t_old", "code", 1), panel_lane("t_n1", 2, "openai", "vp_new"),
+                 panel_lane("t_n2", 3, "anthropic", "vp_new")]
+        runs = {"t_old": [run("reject", ["bad"])], "t_n1": [run("pass", [])], "t_n2": [run("pass", [])]}
+        self.assertEqual(status_of(tasks, runs, "t_old#1"), "fixed")
+
+    def test_the_newest_card_decides_even_when_it_verifies_the_findings_older_build(self):
+        tasks = [card("t_b1", "build", 0), card("t_old", "code", 1), card("t_b2", "build", 2),
+                 card("t_new", "code", 3), {**card("t_late", "code", 4), "parents": ["t_b1"]}]
+        runs = {"t_old": [run("reject", ["bad"])], "t_new": [run("pass", [])],
+                "t_late": [run("reject", [], prior_findings=[{"id": "t_old#1", "status": "open"}])]}
+        self.assertEqual(status_of(tasks, runs, "t_old#1"), "open")
+
+    def test_a_late_card_verifying_an_older_build_never_decides_a_newer_builds_finding(self):
+        for lane, header in (("code", ""), ("specialist", SPECIALIST.format(role="required"))):
+            tasks = [card("t_b1", "build", 0), card("t_b2", "build", 1), card("t_new", lane, 2, header=header),
+                     {**card("t_late", lane, 3, header=header), "parents": ["t_b1"]}]
+            runs = {"t_new": [run("reject", ["bad"])],
+                    "t_late": [run("pass", [], prior_findings=[{"id": "t_new#1", "status": "fixed"}])]}
+            ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+            self.assertEqual(by_id(ledger)["t_new#1"]["status"], "open", lane)
+            self.assertEqual([(e["id"], e["round"]) for e in ledger["entries"]], [("t_new#1", 2)], lane)
 
     def test_only_a_genuinely_later_panel_decides_a_panel_lanes_finding(self):
         tasks = [card("t_b1", "build", 0), panel_lane("t_a", 1, "anthropic"), panel_lane("t_o", 2, "openai"),
@@ -316,6 +347,8 @@ def _seed(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]]) ->
                 conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
                              "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
                              (t["id"], t["created_at"], t["created_at"] + 1, r["metadata"]))
+            for parent in t.get("parents", ()):
+                conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, t["id"]))
 
 
 def _bodies() -> dict[str, str]:
@@ -368,6 +401,19 @@ class TestRetryBuildCards(unittest.TestCase):
                 spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
             self.assertEqual(set(_bodies()), before)
             self.assertEqual(_spawn_rows(), [])
+
+    def test_a_late_verify_card_keeps_the_round_of_the_build_it_is_linked_to(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            _seed([card("t_b1", "build", 0), card("t_b2", "build", 1), card("t_new", "code", 2),
+                   {**card("t_late", "code", 3), "parents": ["t_b1"]}],
+                  {"t_new": [run("reject", ["broken"])], "t_late": [run("reject", ["stale"])]})
+            task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
+            body = _bodies()[task_id]
+            self.assertIn("`t_late#1` (lane `code`, round 1", body)
+            self.assertIn("`t_new#1` (lane `code`, round 2", body)
 
     def test_unstamped_builds_share_the_implicit_units_retry_budget(self):
         from factonio.orchestrator import spawn_build_card
