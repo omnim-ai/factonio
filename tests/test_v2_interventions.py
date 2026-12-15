@@ -1603,9 +1603,11 @@ class TestRecheckRoute(unittest.TestCase):
             (gitfile / "AGENTS.md").write_text("edited\n")
             (gitfile / ".git").write_text(f"gitdir: {outside / '.git'}\n")
             _list_worktree(local, gitfile)
+            _list_worktree(local, home / "alias" / "t_lw")  # listed literally, but through a symlinked component
             cases = {"t_out": [outside], "t_sym": [local / "inner" / "link"], "t_mix": [local, outside],
                      "t_rel": ["dev/sample"], "t_sub": [local / "inner"], "t_dot": [f"{local}/inner/.."],
-                     "t_alias": [home / "alias"], "t_unl": [local / ".worktrees" / "t_unlisted"]}
+                     "t_alias": [home / "alias"], "t_unl": [local / ".worktrees" / "t_unlisted"],
+                     "t_lw": [home / "alias" / "t_lw"]}
             for n, (cid, paths) in enumerate(cases.items()):
                 _drift(home, conn, cid, paths, offset=n)
             _drift(home, conn, "t_gf", [gitfile], offset=20)
@@ -1628,32 +1630,73 @@ class TestRecheckRoute(unittest.TestCase):
             for cid in cases:
                 self.assertEqual(_rows(cid), [])
 
-    def test_git_storage_redirected_outside_the_registered_checkout_is_never_read(self):
+    def test_git_storage_not_proven_self_contained_is_unavailable_and_git_never_runs(self):
+        from tests._harness_fixtures import _commit_all, _git
+
+        def move_out(rel: str) -> Any:
+            def redirect(local: Any, ext: Any) -> None:
+                inside = local / ".git" / rel
+                shutil.move(str(inside), str(ext / rel.replace("/", "_")))
+                inside.symlink_to(ext / rel.replace("/", "_"))
+            return redirect
+
+        def fanout(local: Any, ext: Any) -> None:
+            move_out("objects/" + next(d for d in os.listdir(local / ".git" / "objects") if len(d) == 2))(local, ext)
+
+        def pointer(rel: str, text: str) -> Any:
+            return lambda local, ext: (local / ".git" / rel).write_text(text.format(ext=ext))
+
+        def symlinked_git(local: Any, ext: Any) -> None:
+            shutil.move(str(local / ".git"), str(ext / "git"))
+            (local / ".git").symlink_to(ext / "git", target_is_directory=True)
+
+        def gitfile(local: Any, ext: Any) -> None:
+            shutil.move(str(local / ".git"), str(ext / "git"))
+            (local / ".git").write_text(f"gitdir: {ext / 'git'}\n")
+
+        redirects = {
+            "objects": move_out("objects"), "objects/pack": move_out("objects/pack"), "fan-out": fanout,
+            "refs": move_out("refs/heads"), "index": move_out("index"), ".git itself": symlinked_git,
+            "gitfile": gitfile, "commondir": pointer("commondir", "{ext}\n"),
+            "relative commondir": pointer("commondir", "../../ext/.git\n"),
+            "alternates": pointer("objects/info/alternates", "{ext}\n"), "grafts": pointer("info/grafts", "x\n"),
+            "config include": pointer("config", "[include]\n\tpath = {ext}/cfg\n"),
+            "fifo": lambda local, ext: os.mkfifo(local / ".git" / "info" / "attributes"),
+            "budget": lambda local, ext: None,
+        }
         with _store() as (home, conn):
             ti._register(home)
-            local = home / "dev" / "sample"
-            shutil.rmtree(local)
-            _git_checkout(local)
-            outside = _git_checkout(home / "outside")
-            (outside / "AGENTS.md").write_text("edited\n")
-            redirects = {  # each pointer resolved before git runs
-                "commondir": lambda: (local / ".git" / "commondir").write_text(f"{outside / '.git'}\n"),
-                "relative": lambda: (local / ".git" / "commondir").write_text("../../outside/.git\n"),
-                "garbled": lambda: (local / ".git" / "commondir").write_text("a\nb\n"),
-                "alternates": lambda: (local / ".git" / "objects" / "info" / "alternates").write_text(
-                    f"{outside / '.git' / 'objects'}\n"),
-            }
+            local, ext = home / "dev" / "sample", home / "ext"
             for n, (name, redirect) in enumerate(redirects.items()):
                 with self.subTest(redirect=name):
-                    redirect()
-                    _drift(home, conn, f"t_cd{n}", [local], offset=n)
-                    item = _items()[f"t_cd{n}"]
+                    shutil.rmtree(local, ignore_errors=True)
+                    shutil.rmtree(ext, ignore_errors=True)
+                    ext.mkdir()
+                    _git_checkout(local)
+                    _git(local, "gc", "-q")  # a pack beside a loose object
+                    (local / "README.md").write_text("again\n")
+                    _commit_all(local, "loose")
+                    redirect(local, ext)
+                    _drift(home, conn, f"t_sx{n}", [local], offset=n)
+                    item = _items()[f"t_sx{n}"]
                     self.assertEqual(item["intervention"]["condition"]["repo"], "acme-sample")
-                    with mock.patch("factonio.foundation.git_cli.run_git_ro", side_effect=AssertionError("git ran")):
+                    budget = 1 if name == "budget" else 100_000
+                    with mock.patch("subprocess.run", side_effect=AssertionError("git ran")) as run, \
+                            mock.patch("subprocess.Popen", side_effect=AssertionError("git ran")) as popen, \
+                            mock.patch("factonio.foundation.git_storage.MAX_STORAGE_ENTRIES", budget):
                         status, res = _recheck(item["id"], {})
-                    self.assertEqual((status, res["check"]), (200, "unavailable"))
-                    for leftover in ("commondir", "objects/info/alternates"):
-                        (local / ".git" / leftover).unlink(missing_ok=True)
+                    self.assertEqual((status, res["check"], run.called, popen.called), (200, "unavailable", False, False))
+            shutil.rmtree(local)
+            _git_checkout(local)  # controls: a clean root, then a dirty root, then a dirty listed worktree
+            linked = local / ".worktrees" / "t_ok"
+            _git(local, "worktree", "add", "-q", str(linked))
+            (linked / "README.md").write_text("edited\n")
+            for n, (paths, want) in enumerate((([local], "cleared"), ([local], "present"), ([linked], "present"))):
+                if n == 1:
+                    (local / "AGENTS.md").write_text("edited\n")
+                _drift(home, conn, f"t_ok{n}", paths, offset=40 + n)
+                self.assertEqual(_recheck(_items()[f"t_ok{n}"]["id"], {}), (200, mock.ANY))
+                self.assertEqual(_rows(f"t_ok{n}")[0]["evidence"]["check"], want)
 
     def test_an_embedded_repository_without_gitmodules_is_unavailable_never_cleared(self):
         from tests._harness_fixtures import _commit_all, _git

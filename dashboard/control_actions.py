@@ -173,6 +173,7 @@ def evaluate_arena(payload: Any) -> Any:
 # --- `POST /v2/inbox/{item_id}/recheck`: a read-only re-check of a guard-reported blocker ---------------------------
 
 _git_cli = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.git_cli")
+_git_storage = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.git_storage")
 _interventions = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.interventions")
 _intervention_reads = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.intervention_reads")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
@@ -189,53 +190,17 @@ class RecheckRefused(Exception):
         self.status, self.code, self.message = status, code, message
 
 
-def _one_line(path: Path) -> Optional[str]:
-    """The single line of a git pointer file (``.git`` gitfile, ``commondir``), else ``None``."""
-    try:
-        text = path.read_text(encoding="utf-8", errors="strict")
-    except (OSError, UnicodeDecodeError):
-        return None
-    line = text[:-1] if text.endswith("\n") else text
-    return line.strip() if line.strip() and "\n" not in line and "\0" not in line else None
-
-
-def _storage_contained(checkout: Path, storage: str) -> bool:
-    """Whether every git directory a read of ``checkout`` uses is the registered checkout's own git ``storage``:
-    its git dir (a ``.git`` directory, or a gitfile's ``gitdir:`` target) is ``storage`` or ``storage/worktrees/<id>``,
-    that git dir's common dir (``commondir``, if any) resolves to ``storage``, and ``storage`` borrows no object
-    store (``objects/info/alternates``). Every pointer is resolved before git runs; anything else is ``False``."""
-    entry = checkout / ".git"
-    if entry.is_dir() and not entry.is_symlink():
-        gitdir = os.path.realpath(entry)
-    else:
-        line = _one_line(entry) if entry.is_file() and not entry.is_symlink() else None
-        if line is None or not line.startswith("gitdir: "):
-            return False
-        gitdir = os.path.realpath(os.path.join(checkout, line[len("gitdir: "):].strip()))
-    if gitdir != storage and os.path.dirname(gitdir) != os.path.join(storage, "worktrees"):
-        return False
-    pointer = Path(gitdir, "commondir")
-    if os.path.lexists(pointer):
-        shared = _one_line(pointer)
-        common = os.path.realpath(os.path.join(gitdir, shared)) if shared is not None else None
-    else:
-        common = gitdir
-    return common == storage and not os.path.lexists(os.path.join(storage, "objects", "info", "alternates"))
-
-
 def _modified_now(path: str, slug: str, registry: dict[str, Any]) -> Optional[tuple[str, ...]]:
-    """The modified tracked files of one reported checkout now, or ``None`` (unavailable): the path must be the
-    registered ``slug``'s checkout or one of its listed worktrees (`intervention_reads.repo_of`), and every git
-    directory it uses that checkout's own storage (`_storage_contained`), so no read leaves that Repository; git
-    itself runs inert (`git_cli.inert_status_paths`)."""
-    storage = _intervention_reads.git_storage(slug, registry)
-    if storage is None or _intervention_reads.repo_of(path, registry) != slug:
-        return None
-    checkout = Path(os.path.realpath(path))
-    if not checkout.is_dir() or not _storage_contained(checkout, storage):
+    """The modified tracked files of one reported checkout now, or ``None`` (unavailable): the path must literally be
+    the registered ``slug``'s root or one of its listed worktrees (`intervention_reads.checkout_root`) and its git
+    storage proven self-contained (`git_storage.prove_storage`) before any git process starts; git then runs inert
+    and pinned to exactly that storage (`git_cli.inert_status_paths`)."""
+    root = _intervention_reads.checkout_root(path, slug, registry)
+    storage = _git_storage.prove_storage(os.path.normpath(path), root) if root is not None else None
+    if storage is None:
         return None
     try:
-        return _git_cli.inert_status_paths(checkout, timeout=_RECHECK_GIT_TIMEOUT_S)
+        return _git_cli.inert_status_paths(*storage, timeout=_RECHECK_GIT_TIMEOUT_S)
     except (RuntimeError, OSError):
         return None
 

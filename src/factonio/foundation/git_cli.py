@@ -300,9 +300,10 @@ def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
-# Settings that would make a status read run checkout-configured code or take a lock.
+# Settings that would make a status read run checkout-configured code, take a lock or read a file outside its storage.
 INERT_GIT_CONFIG: tuple[tuple[str, str], ...] = (
-    ("core.fsmonitor", "false"), ("core.untrackedCache", "false"), ("core.hooksPath", os.devnull))
+    ("core.fsmonitor", "false"), ("core.untrackedCache", "false"), ("core.hooksPath", os.devnull),
+    ("core.attributesFile", os.devnull), ("core.excludesFile", os.devnull))
 _FILTER_KEYS_RE = r"^filter\..+\.(clean|smudge|process|required)$"
 
 
@@ -331,38 +332,47 @@ def hidden_index_entries(ls_files_z: bytes) -> list[str]:
     return out
 
 
-def inert_status_paths(checkout: Path, *, timeout: float = 10, runner: Optional[Runner] = None) -> tuple[str, ...]:
-    """The modified or staged tracked files of ``checkout`` (an absolute directory with its own ``.git`` entry), read
-    without running anything the checkout configures and without taking locks: `INERT_GIT_CONFIG` and every
-    configured ``filter.<driver>`` neutralized (listed by a ``git config`` read first). ``RuntimeError`` when git
-    cannot run, times out or fails, and when the index holds an entry whose edits status would not show
+def pinned_git_env(work_tree: str, git_dir: str, common_dir: str,
+                   base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
+    """A scrubbed environment (`minimal_subprocess_env`, every inherited ``GIT_*`` dropped) that pins git to one
+    proven storage: explicit work tree, git dir, common dir, index and object directory, no alternates, no system or
+    global config, and discovery stopped above the work tree."""
+    env = {k: v for k, v in minimal_subprocess_env(base=base).items() if not k.startswith("GIT_")}
+    return {**env, "GIT_DIR": git_dir, "GIT_WORK_TREE": work_tree, "GIT_COMMON_DIR": common_dir,
+            "GIT_INDEX_FILE": os.path.join(git_dir, "index"), "GIT_OBJECT_DIRECTORY": os.path.join(common_dir, "objects"),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_CEILING_DIRECTORIES": os.path.dirname(work_tree.rstrip(os.sep)) or os.sep}
+
+
+def inert_status_paths(work_tree: str, git_dir: str, common_dir: str, *, timeout: float = 10,
+                       runner: Optional[Runner] = None) -> tuple[str, ...]:
+    """The modified or staged tracked files of ``work_tree``, read by git pinned to the already-proven storage
+    (`pinned_git_env`) without running anything the checkout configures and without taking locks: `INERT_GIT_CONFIG`
+    and every configured ``filter.<driver>`` neutralized (listed by a ``git config`` read first). ``RuntimeError``
+    when git cannot run, times out or fails, and when the index holds an entry whose edits status would not show
     (`hidden_index_entries`: nested repositories are never entered, so "nothing modified" cannot be confirmed).
 
     shortcut: with filters off, a stat-dirty file whose clean filter (e.g. Git LFS) normalizes it reads as modified
     (errs toward ``present``, never ``cleared``); upgrade to per-filter inert reads if that misleads owners."""
-    if not checkout.is_absolute():
-        raise RuntimeError("checkout path is not absolute")
-    try:
-        os.lstat(checkout / ".git")
-    except FileNotFoundError:
-        raise RuntimeError("not a git checkout (no .git entry)") from None
-    where = [f"--git-dir={checkout / '.git'}", f"--work-tree={checkout}"]
-    env, pairs = clean_git_env(), list(INERT_GIT_CONFIG)
-    listed = run_git_ro([*where, "config", "--null", "--name-only", "--get-regexp", _FILTER_KEYS_RE], cwd=checkout,
+    if not all(os.path.isabs(p) for p in (work_tree, git_dir, common_dir)):
+        raise RuntimeError("git storage paths are not absolute")
+    env, pairs = pinned_git_env(work_tree, git_dir, common_dir), list(INERT_GIT_CONFIG)
+    listed = run_git_ro(["config", "--null", "--name-only", "--get-regexp", _FILTER_KEYS_RE], cwd=work_tree,
                         env=_config_env(env, pairs), text=False, timeout=timeout, runner=runner, capture_errors=True)
     if listed.returncode not in (0, 1):  # 1: no filter configured
         raise RuntimeError(f"git config exited {listed.returncode}")
     drivers = sorted({key.rpartition(".")[0] for key in os.fsdecode(listed.stdout).split("\0") if key})
     pairs += [(f"{d}.{k}", v) for d in drivers for k, v in (("clean", ""), ("smudge", ""), ("process", ""),
                                                              ("required", "false"))]
-    index = run_git_ro([*where, "ls-files", "-z", "-s", "-v"], cwd=checkout, env=_config_env(env, pairs), text=False,
+    index = run_git_ro(["ls-files", "-z", "-s", "-v"], cwd=work_tree, env=_config_env(env, pairs), text=False,
                        timeout=timeout, runner=runner, capture_errors=True)
     if index.returncode != 0:
         raise RuntimeError(f"git ls-files exited {index.returncode}")
     if hidden_index_entries(index.stdout):
         raise RuntimeError("the index holds entries whose edits git status does not show")
-    proc = run_git_ro([*where, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all"],
-                      cwd=checkout, env=_config_env(env, pairs), text=False, timeout=timeout, runner=runner,
+    proc = run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all"],
+                      cwd=work_tree, env=_config_env(env, pairs), text=False, timeout=timeout, runner=runner,
                       capture_errors=True)
     if proc.returncode != 0:
         raise RuntimeError(f"git status exited {proc.returncode}")

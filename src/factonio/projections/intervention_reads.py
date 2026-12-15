@@ -12,6 +12,7 @@ import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
+from ..foundation.git_storage import symlink_free
 from ..foundation.store_kanban import chunked_in_query, read_snapshot, table_columns
 from ..trail.store import read_trail_snapshot
 from .interventions import BOUND_DECISIONS, COMMENT_MAX_BYTES, DETAIL_EVENT_KINDS, LOADED_DECISIONS, detail
@@ -69,10 +70,19 @@ def _replies_since(conn: sqlite3.Connection, ids: list[str]) -> dict[str, int]:
 _MAX_LISTED_WORKTREES = 512  # git's worktree list entries read per registered checkout; more are not recognized
 
 
+def _root(entry: Any) -> Optional[str]:
+    """A registered checkout's root, lexically normalized (``~`` expanded; symlinks are never resolved)."""
+    root = entry.get("path") if isinstance(entry, Mapping) else None
+    if not isinstance(root, str) or not root.strip() or "\0" in root:
+        return None
+    path = os.path.normpath(os.path.expanduser(root.strip()))
+    return path if os.path.isabs(path) else None
+
+
 def listed_worktrees(root: str) -> set[str]:
     """The linked worktrees git itself lists for the checkout at ``root``, read as files (nothing runs): each
-    ``<root>/.git/worktrees/<id>/gitdir`` names ``<worktree>/.git`` (absolute, or relative to that entry). Each is served as written and symlink-resolved;
-    an unreadable or malformed entry is skipped (that worktree is not recognized)."""
+    ``<root>/.git/worktrees/<id>/gitdir`` names ``<worktree>/.git`` (absolute, or relative to that entry), served
+    lexically normalized. An unreadable or malformed entry is skipped (that worktree is not recognized)."""
     base = os.path.join(root, ".git", "worktrees")
     try:
         names = sorted(os.listdir(base))[:_MAX_LISTED_WORKTREES] if not os.path.islink(base) else []
@@ -86,41 +96,26 @@ def listed_worktrees(root: str) -> set[str]:
         except (OSError, UnicodeDecodeError):
             continue
         if text and "\0" not in text and "\n" not in text and os.path.basename(text) == ".git":
-            tree = os.path.dirname(os.path.normpath(os.path.join(base, name, text)))  # relative: to its entry
-            out |= {tree, os.path.realpath(tree)}
+            out.add(os.path.dirname(os.path.normpath(os.path.join(base, name, text))))  # relative: to its entry
     return out
 
 
-def _spellings(entry: Any) -> set[str]:
-    """A registered checkout root and its listed worktrees, each as written and symlink-resolved."""
-    root = entry.get("path") if isinstance(entry, Mapping) else None
-    if not isinstance(root, str) or not root.strip() or "\0" in root:
-        return set()
-    roots = {os.path.normpath(os.path.expanduser(root.strip())), os.path.realpath(os.path.expanduser(root.strip()))}
-    return roots | {tree for r in roots for tree in listed_worktrees(r)}
-
-
 def repo_of(path: Any, registry: Mapping[str, Any]) -> Optional[str]:
-    """The registered slug whose checkout ``path`` is, else ``None``: an absolute path without a ``..`` component
-    that, as written and symlink-resolved, is exactly that Repository's registered root or one of its worktrees git
-    lists (`listed_worktrees`). A subdirectory, a traversal, a symlink alias from elsewhere or a path two slugs
-    claim fails closed to ``None``."""
+    """The registered slug whose checkout ``path`` is, else ``None``: an absolute path without a ``..`` component and
+    without a symlink in any component (`git_storage.symlink_free`) that, lexically normalized, is exactly that
+    Repository's registered root or one of its worktrees git lists (`listed_worktrees`). A subdirectory, a traversal,
+    a symlink alias (even one resolving exactly to the root) or a path two slugs claim fails closed to ``None``."""
     if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path or ".." in path.split(os.sep):
         return None
-    written, resolved = os.path.normpath(path), os.path.realpath(path)
-    found = [str(slug) for slug, entry in registry.items() if {written, resolved} <= _spellings(entry)]
-    return found[0] if len(found) == 1 else None
+    written = os.path.normpath(path)
+    found = [str(slug) for slug, entry in registry.items()
+             if (root := _root(entry)) is not None and (written == root or written in listed_worktrees(root))]
+    return found[0] if len(found) == 1 and symlink_free(written) else None
 
 
-def git_storage(slug: str, registry: Mapping[str, Any]) -> Optional[str]:
-    """The symlink-resolved ``.git`` directory of the registered checkout ``slug`` (the only git storage a re-check
-    may read), else ``None``."""
-    entry = registry.get(slug)
-    root = entry.get("path") if isinstance(entry, Mapping) else None
-    if not isinstance(root, str) or not root.strip() or "\0" in root:
-        return None
-    storage = os.path.join(os.path.realpath(os.path.expanduser(root.strip())), ".git")
-    return storage if os.path.isdir(storage) and not os.path.islink(storage) else None
+def checkout_root(path: Any, slug: str, registry: Mapping[str, Any]) -> Optional[str]:
+    """The registered root of ``slug`` when ``path`` is that Repository's checkout (`repo_of`), else ``None``."""
+    return _root(registry.get(slug)) if repo_of(path, registry) == slug else None
 
 
 def _evidence(decision: str, evidence: Any, registry: Mapping[str, Any]) -> Any:
