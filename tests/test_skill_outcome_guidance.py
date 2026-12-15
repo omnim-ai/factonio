@@ -296,6 +296,17 @@ class TestPairedHandoffScenarios(unittest.TestCase):
                 self.assertEqual(self._verdict(cand, "verify-code", head_sha=SHA), "not_acceptable")
         self.assertEqual(self._verdict(_verify(head_sha=None), "verify-code", head_sha=SHA), "unknown")
 
+    def test_retry_following_the_build_card_recording_instruction(self):
+        # The Build Card records the forge-neutral Change number as ``pr_number`` on every forge.
+        for forge, repo, url in (("gitlab", "g/p", "https://gitlab.com/g/p/-/merge_requests/42"),
+                                 ("github", "acme/app", "https://github.com/acme/app/pull/42")):
+            card = _retry(repo=repo, published_pr=url)
+            with self.subTest(acceptable=forge):
+                self.assertEqual(self._verdict(card, "build", head_sha=NEW_SHA, change=url), "acceptable")
+            with self.subTest(not_acceptable=forge):
+                self.assertEqual(self._verdict(_retry(repo=repo, published_pr=url, pr_number=43), "build",
+                                               head_sha=NEW_SHA, change=url), "not_acceptable")
+
     def test_retry_handoff_continues_the_same_change(self):
         url = "https://github.com/acme/app/pull/42"
         for label, cand, change in (
@@ -308,6 +319,8 @@ class TestPairedHandoffScenarios(unittest.TestCase):
             ("PR number with its own URL", _retry(published_pr=url), url),
             ("GitLab MR URL and shorthand", _retry(pr_number=None, published_pr="https://gitlab.com/g/App/-/merge_requests/42"),
              "g/app!42"),
+            ("PR and MR numbers both reported", _retry(mr_number=42), 42),
+            ("forge-neutral PR number for an expected MR", _retry(), "https://gitlab.com/acme/app/-/merge_requests/42"),
         ):
             with self.subTest(acceptable=label):
                 self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=change), "acceptable")
@@ -324,11 +337,9 @@ class TestPairedHandoffScenarios(unittest.TestCase):
             ("contradictory references", _retry(pr_number=41, published_pr=url), url),
             ("malformed reference", _retry(pr_number=42.0), 42),
             ("MR number for an expected PR", _retry(pr_number=None, mr_number=42), url),
-            ("PR number for an expected MR", _retry(), "https://gitlab.com/acme/app/-/merge_requests/42"),
-            ("PR and MR numbers both reported", _retry(mr_number=42), 42),
             ("PR number holding an MR reference", _retry(pr_number="acme/app!42"), url),
             ("MR number holding a PR URL", _retry(pr_number=None, mr_number=url), url),
-            ("PR number beside an MR URL", _retry(published_pr="https://github.com/acme/app/merge_requests/42"), 42),
+            ("PR number beside an MR URL", _retry(published_pr="https://github.com/acme/app/merge_requests/42"), url),
         ):
             with self.subTest(not_acceptable=label):
                 self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=change), "not_acceptable")

@@ -23,8 +23,8 @@ Candidate ``evidence`` schema (every field optional; a malformed field is ``unme
 
 Evaluator-owned ``expect``: ``{"head_sha": <target>, "verdict": <expected verify verdict>,
 "checks": {<check id>: "met" | "unmet"}, "change": <the Change a build Retry continues>}``; ``change`` adds the
-binding ``same_change`` check, comparing forge host, repository and Change kind (``pr_number`` is a pull request,
-``mr_number`` a merge request; a bare number is compared only within a known repository). The Task DAG's top-level
+binding ``same_change`` check, comparing forge host, repository and Change kind (``pr_number`` and ``change_id`` are forge-neutral Change
+numbers, ``mr_number`` a merge request; a bare number is compared only within a known repository). The Task DAG's top-level
 Unit count must match the define ``handoff``'s ``planned_units``; an omitted count leaves it ``unknown``. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
 taken as transcribed: commands are not re-run.
 """
@@ -303,7 +303,7 @@ _CHANGE_URL_RE = re.compile(
 _CHANGE_SHORT_RE = re.compile(r"^([\w.-]+(?:/[\w.-]+)+)([#!])([1-9]\d*)$")
 _REPO_RE = re.compile(r"^[\w.-]+(?:/[\w.-]+)+$")
 _BARE_RE = re.compile(r"^#?([1-9]\d*)$")
-_KEY_KINDS = {"pr_number": "pull", "mr_number": "merge_requests"}
+_KEY_KINDS = {"mr_number": "merge_requests"}  # pr_number is the forge-neutral Change number the Build Card records
 
 # (host, repository, kind, number, opaque id); None where the reference does not say.
 ChangeRef = tuple[Optional[str], Optional[str], Optional[str], Optional[int], Optional[str]]
