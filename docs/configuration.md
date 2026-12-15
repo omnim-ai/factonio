@@ -180,6 +180,7 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - A local-first round counts for a numbered Change only through a `published` `publish_change` row linking that branch, head and base to the Change.
 - An invalid stored policy, a malformed roster or an unreadable `trail.db` or `kanban.db` blocks both gates. It is never read as "no policy".
 - With no policy and no roster, both gates are exactly as before. A round with an advisory-only roster is still recorded on the gate's trail row.
+- `specialists status` (JSON and text) withholds a review reason or reviewer name, reason or finding (history included) naming a host path, such as the Hermes home, as `[redacted]`, as the Dashboard API does. Ids, digests, heads and revisions are kept.
 
 ### Owner countersign of failing specialist reviewers
 

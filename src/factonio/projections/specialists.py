@@ -115,6 +115,20 @@ def _reviewer(row: Mapping[str, Any], roots: Sequence[str]) -> dict[str, Any]:
             "action": act[:1].upper() + act[1:] if isinstance(act, str) and act else None}
 
 
+def redacted_review(review: Mapping[str, Any], roots: Sequence[str]) -> dict[str, Any]:
+    """``review`` (`specialist_gate.specialist_review`) in its own shape with the free text `review_view` serves
+    (the reason and every reviewer's name, reason and findings, history included) withheld under the host ``roots``
+    exactly as there; ids, digests, heads and revisions are kept as is."""
+    def row(r: Mapping[str, Any]) -> dict[str, Any]:
+        return {**r, "name": _text(r.get("name"), roots, 80) or r.get("id"), "reason": _text(r.get("reason"), roots),
+                "findings": [_text(f, roots) or HOLDOUT_REDACTED for f in r.get("findings") or ()]}
+
+    return {**review, "reason": _text(review.get("reason"), roots),
+            "reviewers": [row(r) for r in review.get("reviewers") or ()],
+            "history": [{**h, "reviewers": [row(r) for r in h.get("reviewers") or ()]}
+                        for h in review.get("history") or ()]}
+
+
 def _round(round_: Optional[Mapping[str, Any]], roots: Sequence[str]) -> Optional[dict[str, Any]]:
     if round_ is None:
         return None

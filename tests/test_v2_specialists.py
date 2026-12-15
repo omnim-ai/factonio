@@ -143,6 +143,27 @@ class TestUnitReview(_Home):
         self.assertIn("required policy revision changed", review["reason"])
         self.assertEqual([r["state"] for r in review["history"][0]["reviewers"]], ["pass", "pending"])
 
+    def test_status_cli_withholds_home_paths_like_the_api_and_keeps_safe_text_and_identities(self):
+        from tests._repo_fixtures import _cli
+
+        home = os.environ["HERMES_HOME"]
+        leak, safe = f"see {home}/plugin-data/factonio/repos.json for details", "removed Client.close"
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk", findings=[leak, safe], reason=f"read {home}/notes")
+        lg._finish(cards["maint"], "pass", "maint", findings=[safe])
+        argv = ("specialists", "status", lg.REPO, "--change", "21", "--base-branch", "main")
+        texts = [_cli()(*argv, "--head-sha", head, "--json")[1] for head in (SHA, OTHER)]
+        texts.append(_cli()(*argv, "--head-sha", SHA)[1])
+        self.assertFalse([t for t in texts if home in t])
+        current, moved = (json.loads(t)["specialist_review"] for t in texts[:2])
+        api = self._unit()["specialist_review"]
+        keys = ("id", "state", "verdict", "reason", "findings", "card_id", "head_sha", "brief_sha256")
+        for cli in (current["reviewers"], moved["history"][0]["reviewers"]):
+            self.assertEqual([{k: r[k] for k in keys} for r in cli], [{k: r[k] for k in keys} for r in api["reviewers"]])
+        self.assertEqual([r["findings"] for r in current["reviewers"]], [["[redacted]", safe], [safe]])
+        self.assertEqual((current["reviewers"][0]["reason"], current["policy_revision"]),
+                         ("[redacted]", lg._revision(POLICY)))
+
     def test_late_advisory_result_stays_under_the_round_and_head_it_reviewed(self):
         older = lg._round(POLICY)
         lg._finish(older["sdk"], "pass", "sdk")
