@@ -333,6 +333,8 @@ class TestOwnerContextCli(unittest.TestCase):
         with _hermes() as h:
             seed = ("from hermes_cli import kanban_db as kb\n"
                     "from hermes_cli.kanban_db_connect import connect_closing\n"
+                    "from factonio import trail\n"  # as `start` does: the Trail entry precedes the first Card
+                    "trail.log_decision('start_workstream', workstream='acme-ws', phase='build', result='spawned')\n"
                     "with connect_closing() as c:\n"
                     "    print(kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws',"
                     " skills=['factonio:build']))\n")
