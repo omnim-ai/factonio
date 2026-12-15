@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType
+from typing import Any, Optional
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +30,10 @@ def _load_run_tests() -> ModuleType:
 
 
 rt = _load_run_tests()
+
+
+def stat_mode(path: Path) -> int:
+    return os.stat(path).st_mode & 0o777
 
 
 class TestRunTestsTool(unittest.TestCase):
@@ -122,20 +130,28 @@ class TestRunTestsTool(unittest.TestCase):
             self.assertEqual(len(seen), 3)
             self.assertFalse(any(os.path.lexists(d) for d in seen))
 
-    def test_parse_shard_and_snake_partition(self):
+    def test_parse_shard_and_duration_weighted_partition(self):
         self.assertEqual(rt.parse_shard("1/4"), (1, 4))
         self.assertEqual(rt.parse_shard("4/4"), (4, 4))
         for bad in ("", "0/4", "5/4", "1/0", "a/b", "1/2/3", "-1/2"):
             with self.assertRaises(ValueError, msg=bad):
                 rt.parse_shard(bad)
         mods = [f"tests.test_{i}" for i in range(10)]
+        # Without weights the greedy split is round-robin.
         buckets = [rt.shard_modules(mods, i, 4) for i in range(1, 5)]
-        # Snake order balances heavy indices: shard 1 gets (0, 7, 8), shard 4 gets (3, 4).
-        self.assertEqual(buckets[0], ["tests.test_0", "tests.test_7", "tests.test_8"])
-        self.assertEqual(buckets[3], ["tests.test_3", "tests.test_4"])
-        flat = [m for b in buckets for m in b]
-        self.assertEqual(sorted(flat), sorted(mods))
-        self.assertEqual(len(flat), len(mods))
+        self.assertEqual(buckets[0], ["tests.test_0", "tests.test_4", "tests.test_8"])
+        self.assertEqual(buckets[3], ["tests.test_3", "tests.test_7"])
+        # One 100 s target fills its shard alone; the rest spread over the others by least assigned seconds.
+        seconds = {"tests.test_0": 100.0, "tests.test_1": 40.0, "tests.test_2": 30.0, "tests.test_3": 30.0,
+                   "tests.test_4": 20.0, "tests.test_5": 10.0, "tests.test_6": 10.0, "tests.test_7": 10.0}
+        buckets = [rt.shard_modules(mods, i, 3, seconds) for i in range(1, 4)]
+        self.assertEqual(buckets, [["tests.test_0"],
+                                   ["tests.test_1", "tests.test_4", "tests.test_5", "tests.test_7"],
+                                   ["tests.test_2", "tests.test_3", "tests.test_6", "tests.test_8", "tests.test_9"]])
+        for weights in (None, seconds):
+            flat = [m for i in range(1, 5) for m in rt.shard_modules(mods, i, 4, weights)]
+            self.assertEqual(sorted(flat), sorted(mods))
+            self.assertEqual(len(flat), len(mods))
 
     def test_main_validation_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -240,6 +256,32 @@ class TestClassLevelExpansion(unittest.TestCase):
             with mock.patch.object(rt, "_EXPAND_TIMEOUT_S", 0.001):
                 self.assertEqual(rt.expand_targets(root, mods), (mods, {}))
 
+    def test_shard_mode_refuses_any_expansion_fallback_and_runs_nothing(self):
+        # A fallback in one shard's run but not another's would make the shards partition different lists.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_EXPAND_MODULES", self._EXPANDABLE):
+            root = self._repo(tmp)
+            for module, why in (("tests.test_lt", "defines load_tests"), ("tests.test_zero", "no tests in TestCase"),
+                                ("tests.test_broken", "ImportError: boom"), ("tests.test_alias", "class tests 2 != module tests 4")):
+                with self.assertRaisesRegex(ValueError, f"{module} into class targets \\({why}"):
+                    rt.expand_targets(root, ["tests.test_plain", module], strict=True)
+            with self.assertRaisesRegex(ValueError, "tests.test_multi .*loader exited 1"):
+                rt.expand_targets(root, ["tests.test_multi"], python_exe="false", strict=True)
+            self.assertEqual(rt.expand_targets(root, ["tests.test_plain"], python_exe="false", strict=True),
+                             (["tests.test_plain"], {}))
+            mods = ["tests.test_plain", "tests.test_multi"]
+            with mock.patch.object(rt, "_EXPAND_TIMEOUT_S", 0.001), mock.patch.object(rt, "warm_npx_cache"), \
+                    mock.patch.object(rt, "run_suite", wraps=rt.run_suite) as suite, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                for i in (1, 2):
+                    self.assertEqual(rt.main(["--root", str(root), "--shard", f"{i}/2", *mods]), 2)
+                self.assertIn("cannot split tests.test_multi into class targets (loader timed out", err.getvalue())
+                suite.assert_not_called()
+                # Without --shard a single run cannot skip a target: the whole module still runs.
+                self.assertEqual(rt.main(["--root", str(root), "-j", "2", *mods]), 0)
+            suite.assert_called_once()
+            self.assertEqual(sorted(suite.call_args.args[1]), sorted(mods))
+
     def test_parse_expansion_rejects_malformed_payloads(self):
         mod = "tests.test_m"
         good = {mod: [["tests.test_m.A", 2]]}
@@ -250,53 +292,122 @@ class TestClassLevelExpansion(unittest.TestCase):
                     {mod: [["tests.test_m.A-x", 1]]}, {mod: [["tests.test_m.A", 1], "junk"]}):
             self.assertIsNone(rt._parse_expansion(bad, mod), bad)
 
-    def test_real_oversized_modules_expand_and_priority_targets_exist(self):
+    def test_real_oversized_modules_expand_and_the_duration_table_names_real_targets(self):
         modules = rt.discover_modules(ROOT)
         targets, counts = rt.expand_targets(ROOT, modules)
         self.assertTrue(rt._EXPAND_MODULES <= set(modules))
         self.assertFalse(rt._EXPAND_MODULES & set(targets), "an oversized module silently fell back")
         self.assertEqual(set(counts), {t for t in targets if t.rsplit(".", 1)[0] in rt._EXPAND_MODULES})
-        self.assertEqual(sorted(set(rt._PRIORITY_TARGETS) - set(targets)), [])
         self.assertEqual(len(targets), len(set(targets)))
+        table = rt.load_durations()
+        self.assertEqual(sorted(set(table) - set(targets)), [], "stale test_durations.json entries")
+        # Every split dogfood class is measured, and no target needs more than half the 900 s CI shard job timeout.
+        dogfood = [t for t in targets if t.startswith("tests.test_journey_dogfood.")]
+        self.assertGreater(len(dogfood), 1)
+        self.assertEqual([t for t in dogfood if t not in table], [])
+        self.assertLess(max(table.values()), 450)
+
+    def test_real_ci_shards_run_every_discovered_test_exactly_once(self):
+        modules = rt.discover_modules(ROOT)
+        targets, counts = rt.expand_targets(ROOT, modules)
+        seconds = rt.estimate_seconds(targets, rt._module_sizes(ROOT, modules), counts, rt.load_durations())
+        ordered = rt.order_targets(targets, seconds)
+        flat = [t for i in range(1, 5) for t in rt.shard_modules(ordered, i, 4, seconds)]  # CI runs --shard I/4
+        self.assertEqual(sorted(flat), sorted(targets))
+        script = (
+            "import json, sys, unittest\n"
+            "def ids(suite):\n"
+            "    for item in suite:\n"
+            "        yield from ids(item) if isinstance(item, unittest.TestSuite) else [item.id()]\n"
+            "loader = unittest.TestLoader()\n"
+            "full = sorted(ids(loader.discover('tests', pattern='test_*.py', top_level_dir='.')))\n"
+            "sharded = sorted(ids(loader.loadTestsFromNames(json.loads(sys.argv[1]))))\n"
+            "print(json.dumps([full, sharded, [str(e) for e in loader.errors]]))\n"
+        )
+        run = subprocess.run([sys.executable, "-c", script, json.dumps(flat)], cwd=str(ROOT), env=rt._build_env(ROOT),
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+        full, sharded, errors = json.loads(run.stdout)
+        self.assertEqual(errors, [])
+        self.assertGreater(len(full), 1000)
+        # Multiset equality: a class re-imported into another module is discovered (and run) once per module.
+        self.assertEqual(sharded, full, "the CI shards drop or repeat a discovered test")
+
+    def test_load_durations_rejects_malformed_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "d.json"
+            path.write_text('{"seconds": {"tests.test_a": 2, "tests.test_a.B": 0.5}}', encoding="utf-8")
+            self.assertEqual(rt.load_durations(path), {"tests.test_a": 2.0, "tests.test_a.B": 0.5})
+            for bad in ("", "[]", "{}", '{"seconds": []}', '{"seconds": {"tests/a": 1}}', '{"seconds": {"a": -1}}',
+                        '{"seconds": {"a": true}}', '{"seconds": {"a": "1"}}', '{"seconds": {"a": NaN}}',
+                        '{"seconds": {"a": Infinity}}', '{"seconds": {"a": null}}', '{"seconds": {"a": 1%s}}' % ("0" * 400)):
+                path.write_text(bad, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=bad):
+                    rt.load_durations(path)
+            with self.assertRaises(ValueError):
+                rt.load_durations(Path(tmp) / "missing.json")
+            # A corrupt table fails the run loudly instead of silently reshuffling the CI shards.
+            (Path(tmp) / "tests").mkdir()
+            (Path(tmp) / "tests" / "test_a.py").write_text("import unittest\n" + _cases("A", 1), encoding="utf-8")
+            with mock.patch.object(rt, "DURATIONS_FILE", path), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(rt.main(["--root", tmp, "--shard", "1/2"]), 2)
+            self.assertIn("Invalid test duration entry", err.getvalue())
 
 
 class TestOrderingShardingAndCoverageNames(unittest.TestCase):
-    def test_order_targets_priority_then_pro_rated_weight_then_name(self):
-        heavy_cls = rt._PRIORITY_TARGETS[0]
-        heavy_mod = rt._PRIORITY_TARGETS[1]
-        targets = ["tests.test_x.Small", "tests.test_y", "tests.test_z", heavy_mod, "tests.test_x.Big",
-                   heavy_cls, "tests.test_y", "tests.test_w"]
-        sizes = {"tests.test_x": 1000, "tests.test_y": 500, "tests.test_z": 500, "tests.test_w": 900}
-        counts = {"tests.test_x.Small": 1, "tests.test_x.Big": 4, heavy_cls: 1}
-        ordered = rt.order_targets(targets, sizes, counts)
-        # Big = 1000*4/5 = 800, Small = 200; y/z tie at 500 and break on name.
-        self.assertEqual(ordered, [heavy_cls, heavy_mod, "tests.test_w", "tests.test_x.Big", "tests.test_y",
-                                   "tests.test_z", "tests.test_x.Small"])
-        self.assertEqual(rt.order_targets(list(reversed(targets)), sizes, counts), ordered)
-        self.assertEqual(rt.order_targets([], {}, {}), [])
+    def test_estimate_seconds_prefers_the_table_then_pro_rates_then_falls_back_to_size(self):
+        targets = ["tests.test_x.Big", "tests.test_x.Small", "tests.test_y.A", "tests.test_y.B", "tests.test_z",
+                   "tests.test_w"]
+        counts = {"tests.test_x.Big": 3, "tests.test_x.Small": 1, "tests.test_y.A": 1, "tests.test_y.B": 1}
+        sizes = {"tests.test_x": 9000, "tests.test_y": 6000, "tests.test_z": 3000, "tests.test_w": 30000}
+        table = {"tests.test_x": 40.0, "tests.test_y.A": 7.0, "tests.test_z": 1.5}
+        self.assertEqual(rt.estimate_seconds(targets, sizes, counts, table), {
+            "tests.test_x.Big": 30.0, "tests.test_x.Small": 10.0, "tests.test_y.A": 7.0,
+            "tests.test_y.B": 6000 / rt._BYTES_PER_SECOND / 2, "tests.test_z": 1.5,
+            "tests.test_w": 30000 / rt._BYTES_PER_SECOND})
+
+    def test_order_targets_heaviest_seconds_first_then_name(self):
+        targets = ["tests.test_x.Small", "tests.test_y", "tests.test_z", "tests.test_x.Big", "tests.test_y",
+                   "tests.test_w", "tests.test_v"]
+        seconds = {"tests.test_x.Small": 1.0, "tests.test_y": 5.0, "tests.test_z": 5.0, "tests.test_x.Big": 80.0,
+                   "tests.test_w": 9.0}
+        ordered = rt.order_targets(targets, seconds)
+        self.assertEqual(ordered, ["tests.test_x.Big", "tests.test_w", "tests.test_y", "tests.test_z",
+                                   "tests.test_x.Small", "tests.test_v"])
+        self.assertEqual(rt.order_targets(list(reversed(targets)), seconds), ordered)
+        self.assertEqual(rt.order_targets([], {}), [])
 
     def test_shards_partition_ordered_targets_without_drops_or_duplicates(self):
         targets = [f"tests.test_m{i}" for i in range(9)] + [f"tests.test_big.C{i}" for i in range(23)]
         counts = {t: (i % 5) + 1 for i, t in enumerate(targets[9:])}
         sizes = {f"tests.test_m{i}": 100 * i for i in range(9)} | {"tests.test_big": 5000}
-        ordered = rt.order_targets(targets, sizes, counts)
+        seconds = rt.estimate_seconds(targets, sizes, counts, {"tests.test_m8": 50.0})
+        ordered = rt.order_targets(targets, seconds)
         self.assertEqual(sorted(ordered), sorted(targets))
         for n in range(1, 8):
-            shards = [rt.shard_modules(ordered, i, n) for i in range(1, n + 1)]
+            shards = [rt.shard_modules(ordered, i, n, seconds) for i in range(1, n + 1)]
             flat = [t for shard in shards for t in shard]
             self.assertEqual(len(flat), len(targets), n)
             self.assertEqual(set(flat), set(targets), n)
-            self.assertLessEqual(max(map(len, shards)) - min(map(len, shards)), 1 if n > 1 else 0)
+            loads = [sum(seconds[t] for t in shard) for shard in shards]
+            # Longest-processing-time bound: no shard exceeds the mean load by more than its largest target.
+            self.assertLessEqual(max(loads), sum(loads) / n + max(seconds.values()) + 1e-9, n)
 
     def test_resolve_target_modules_shards_cover_the_whole_expanded_suite(self):
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(rt, "_EXPAND_MODULES", TestClassLevelExpansion._EXPANDABLE):
+                mock.patch.object(rt, "_EXPAND_MODULES", frozenset({"tests.test_multi"})), \
+                mock.patch.object(rt, "shard_modules", wraps=rt.shard_modules) as shard:
             root = TestClassLevelExpansion()._repo(tmp)
             full = rt._resolve_target_modules(rt.build_parser().parse_args(["--root", str(root)]))
             self.assertIn("tests.test_multi.Big", full)
             self.assertNotIn("tests.test_multi", full)
             shards = [rt._resolve_target_modules(rt.build_parser().parse_args(["--root", str(root), "--shard",
                                                                                f"{i}/3"])) for i in (1, 2, 3)]
+            # Every shard index partitions the identical expanded list with the identical durations.
+            inputs = [(c.args[0], c.args[2], c.args[3]) for c in shard.call_args_list]
+            self.assertEqual([c.args[1] for c in shard.call_args_list], [1, 2, 3])
+            self.assertEqual(inputs, [inputs[0]] * 3)
+            self.assertEqual(inputs[0][0], full)
             flat = [t for shard in shards for t in shard]
             self.assertEqual(sorted(flat), sorted(full))
             self.assertEqual(len(flat), len(set(flat)))
@@ -375,10 +486,14 @@ class TestEmptyModuleExitStatus(unittest.TestCase):
             root = self._repo(tmp)
             self.assertEqual(rt.expand_targets(root, ["tests.test_zero"]), (["tests.test_zero"], {}))
             self.assertEqual(rt.main(["--root", str(root), "-j", "3", *mods]), 0)
-            for n in (1, 2, 3, 4):
-                for i in range(1, n + 1):
-                    self.assertEqual(rt.main(["--root", str(root), "-j", "2", "--shard", f"{i}/{n}", *mods]), 0,
-                                     f"shard {i}/{n}")
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(rt.main(["--root", str(root), "--shard", "1/2", *mods]), 2)
+            self.assertIn("cannot split tests.test_zero", err.getvalue())
+            with mock.patch.object(rt, "_EXPAND_MODULES", frozenset({"tests.test_other"})):
+                for n in (1, 2, 3, 4):
+                    for i in range(1, n + 1):
+                        self.assertEqual(rt.main(["--root", str(root), "-j", "2", "--shard", f"{i}/{n}", *mods]), 0,
+                                         f"shard {i}/{n}")
             code, res, _ = rt.run_suite(root, ["tests.test_zero"], workers=1)
             self.assertEqual((code, res[0].returncode, res[0].tests_ran), (0, 0, 0))
             # A real exit 5 without unittest's empty-run summary still fails the suite and its shard.
@@ -429,3 +544,281 @@ class TestNpxCacheWarmUp(unittest.TestCase):
                     self.assertEqual(rt.main(["--root", tmp, *argv]), 0)
                 self.assertEqual(warm.called, warmed, argv)
                 suite.assert_called_once()
+
+
+_HOLDER = """import importlib.util, pathlib, sys, time
+spec = importlib.util.spec_from_file_location("rt_holder", sys.argv[1])
+rt = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = rt
+spec.loader.exec_module(rt)
+logs, name = pathlib.Path(sys.argv[2]), sys.argv[3]
+with rt.host_hook_lock_shared() as marker:
+    (logs / (name + ".in")).write_text(str(marker))
+    deadline = time.time() + 60
+    while not (logs / (name + ".release")).exists() and time.time() < deadline:
+        time.sleep(0.02)
+(logs / (name + ".out")).write_text("")
+"""
+
+_LOCK_PROBE = """import fcntl, os, unittest
+class T(unittest.TestCase):
+    def test_lock(self):
+        marker = os.environ["FACTONIO_HOST_HOOK_LOCK"]
+        self.assertEqual(marker, os.environ["EXPECTED_LOCK"])
+        fd = os.open(marker, os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError):  # the runner still holds the lock shared
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # shared admission still works
+        finally:
+            os.close(fd)
+"""
+
+
+def _wait_for(path: Path, timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+@unittest.skipUnless(os.name == "posix", "flock host lock is POSIX-only")
+class TestRunnerHostHookLock(unittest.TestCase):
+    """The runner shares the Harness host hook lock from warm-up through the suite, so exclusive hooks never overlap it."""
+
+    def setUp(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="factonio-runner-lock-"))
+        self.root = Path(tmp) / "root"
+        self.data = self.root / "plugin-data" / "factonio"
+        self.data.mkdir(parents=True)
+        self.locks = self.data / "host-locks"
+        self.marker = os.path.realpath(self.locks / "hooks.lock")
+        self.logs = Path(tmp) / "logs"
+        self.logs.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {"HERMES_HOME": str(self.root)}))
+        self.enterContext(mock.patch.object(sys, "stdout", io.StringIO()))  # the runner's own summaries
+        os.environ.pop(rt.HOST_LOCK_ENV, None)
+
+    def _exclusive(self, blocking: bool = True) -> int:
+        """Take ``hooks.lock`` exclusive through the turnstile, exactly as an ``exclusive`` Harness hook does."""
+        import fcntl
+        self.locks.mkdir(mode=0o700, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
+        fd, turnstile = os.open(self.locks / "hooks.lock", flags, 0o600), os.open(self.locks / "hooks.turnstile", flags, 0o600)
+        try:
+            fcntl.flock(turnstile, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            os.close(fd)
+            raise
+        finally:
+            os.close(turnstile)
+        return fd
+
+    def _exclusive_free(self) -> bool:
+        try:
+            os.close(self._exclusive(blocking=False))
+        except BlockingIOError:
+            return False
+        return True
+
+    def _turnstile_held(self) -> bool:
+        import fcntl
+        fd = os.open(self.locks / "hooks.turnstile", os.O_RDWR | os.O_CLOEXEC)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
+    def _holder(self, name: str, **env: str) -> subprocess.Popen[bytes]:
+        child_env = {k: v for k, v in os.environ.items() if k != rt.HOST_LOCK_ENV}
+        proc = subprocess.Popen([sys.executable, "-S", "-c", _HOLDER, str(ROOT / "tools" / "run_tests.py"),
+                                 str(self.logs), name], env={**child_env, **env}, stdin=subprocess.DEVNULL)
+        self.addCleanup(proc.wait, 60)
+        self.addCleanup((self.logs / f"{name}.release").touch)
+        return proc
+
+    def _in_thread(self, body: Any) -> tuple[threading.Thread, threading.Event]:
+        entered = threading.Event()
+
+        def run() -> None:
+            with rt.host_hook_lock_shared():
+                entered.set()
+                body()
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, entered
+
+    def test_root_resolution_strips_a_terminal_profile_and_defaults_to_dot_hermes(self):
+        user = self.root.parent / "user"
+        cases = {str(self.root / "profiles" / "factonio"): self.root, str(self.root): self.root,
+                 "  ": user / ".hermes", f" {self.root}/profiles/x ": self.root}
+        for raw, expected in cases.items():
+            with mock.patch.dict(os.environ, {"HERMES_HOME": raw, "HOME": str(user)}), self.subTest(raw):
+                os.environ.pop("HERMES_DATA_DIR_SUFFIX", None)
+                self.assertEqual(rt.root_hermes_home(), expected)
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(self.root / "profiles" / "p")}):
+            with rt.host_hook_lock_shared() as marker:  # a profile run joins its root's lock
+                self.assertEqual((marker, os.environ[rt.HOST_LOCK_ENV]), (self.marker, self.marker))
+                self.assertFalse(self._exclusive_free())
+
+    def test_shared_runs_overlap_and_an_exclusive_holder_blocks_admission(self):
+        self._holder("a")
+        self.assertTrue(_wait_for(self.logs / "a.in"))
+        self.assertEqual((self.logs / "a.in").read_text(), self.marker)
+        self._holder("b")
+        self.assertTrue(_wait_for(self.logs / "b.in"), "a second shared run must overlap the first")
+        self.assertFalse(self._exclusive_free(), "a running suite must block exclusive access")
+        for name in ("a", "b"):
+            (self.logs / f"{name}.release").touch()
+            self.assertTrue(_wait_for(self.logs / f"{name}.out"))
+        fd = self._exclusive()
+        try:
+            self._holder("c")
+            time.sleep(0.5)
+            self.assertFalse((self.logs / "c.in").exists(), "a run started while an exclusive hook held the host")
+        finally:
+            os.close(fd)
+        self.assertTrue(_wait_for(self.logs / "c.in"))
+        self.assertEqual((stat_mode(self.locks), stat_mode(self.locks / "hooks.lock")), (0o700, 0o600))
+
+    def test_a_waiting_exclusive_writer_admits_no_new_readers(self):
+        self._holder("a")
+        self.assertTrue(_wait_for(self.logs / "a.in"))
+        writer_in, writer_release = threading.Event(), threading.Event()
+
+        def writer() -> None:
+            fd = self._exclusive()
+            writer_in.set()
+            writer_release.wait(60)
+            os.close(fd)
+        threading.Thread(target=writer, daemon=True).start()
+        deadline = time.monotonic() + 30
+        while not self._turnstile_held() and time.monotonic() < deadline:  # the writer waits on the shared reader
+            time.sleep(0.02)
+        self._holder("b")
+        time.sleep(0.5)
+        self.assertFalse(writer_in.is_set() or (self.logs / "b.in").exists())
+        (self.logs / "a.release").touch()
+        self.assertTrue(writer_in.wait(30))
+        time.sleep(0.3)
+        self.assertFalse((self.logs / "b.in").exists(), "a reader overtook the exclusive writer")
+        writer_release.set()
+        self.assertTrue(_wait_for(self.logs / "b.in"))
+
+    def test_nested_run_inherits_its_roots_lock_but_a_foreign_marker_does_not_bypass_it(self):
+        fd = self._exclusive()
+        try:
+            os.environ[rt.HOST_LOCK_ENV] = self.marker  # nested under the holder of this very lock
+            with rt.host_hook_lock_shared() as marker:
+                self.assertEqual((marker, os.environ[rt.HOST_LOCK_ENV]), (self.marker, self.marker))
+            self.assertEqual(os.environ[rt.HOST_LOCK_ENV], self.marker)
+            foreign = str(self.root.parent / "other" / "plugin-data" / "factonio" / "host-locks" / "hooks.lock")
+            os.environ[rt.HOST_LOCK_ENV] = foreign
+            seen: list[str] = []
+            thread, entered = self._in_thread(lambda: seen.append(os.environ[rt.HOST_LOCK_ENV]))
+            self.assertFalse(entered.wait(0.5), "another root's marker bypassed this root's lock")
+        finally:
+            os.close(fd)
+        thread.join(30)
+        self.assertEqual((seen, os.environ[rt.HOST_LOCK_ENV]), ([self.marker], foreign))
+
+    def test_main_holds_one_shared_lock_across_warm_up_and_suite_and_releases_on_failure(self):
+        tests = self.logs / "repo" / "tests"
+        tests.mkdir(parents=True)
+        for name in ("test_a", "test_b"):
+            (tests / f"{name}.py").write_text("x = 1\n", encoding="utf-8")
+        seen: list[tuple[str, Optional[str], bool]] = []
+
+        def observe(step: str, result: Any = None) -> Any:
+            def record(*args: Any, **kwargs: Any) -> Any:
+                env = args[1] if step == "warm" else os.environ
+                seen.append((step, env.get(rt.HOST_LOCK_ENV), self._exclusive_free()))
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return record
+        for outcome, expected in (((0, [], 0.0), 0), ((1, [], 0.0), 1)):
+            seen.clear()
+            os.environ[rt.HOST_LOCK_ENV] = "prior-value"
+            with mock.patch.object(rt, "warm_npx_cache", observe("warm")), \
+                    mock.patch.object(rt, "run_suite", observe("suite", outcome)):
+                self.assertEqual(rt.main(["--root", str(tests.parent), "-j", "2"]), expected)
+            self.assertEqual(seen, [("warm", self.marker, False), ("suite", self.marker, False)])
+            self.assertEqual(os.environ[rt.HOST_LOCK_ENV], "prior-value")
+            self.assertTrue(self._exclusive_free(), "the runner leaked its shared lock")
+        os.environ.pop(rt.HOST_LOCK_ENV)
+        with mock.patch.object(rt, "run_suite", observe("suite", RuntimeError("boom"))), \
+                self.assertRaises(RuntimeError):
+            rt.main(["--root", str(tests.parent), "-j", "1", "tests.test_a"])
+        self.assertNotIn(rt.HOST_LOCK_ENV, os.environ)
+        self.assertTrue(self._exclusive_free())
+
+    def test_real_workers_inherit_the_marker_while_the_runner_holds_the_lock(self):
+        repo = self.logs / "repo"
+        (repo / "tests").mkdir(parents=True)
+        (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        for name in ("test_a", "test_b"):
+            (repo / "tests" / f"{name}.py").write_text(_LOCK_PROBE, encoding="utf-8")
+        (repo / "tests" / "test_fail.py").write_text(_LOCK_PROBE + "        self.fail('boom')\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"EXPECTED_LOCK": self.marker}), \
+                mock.patch.object(rt, "warm_npx_cache"):
+            self.assertEqual(rt.main(["--root", str(repo), "-j", "2", "tests.test_a", "tests.test_b"]), 0)
+            self.assertEqual(rt.main(["--root", str(repo), "-j", "2", "tests.test_a", "tests.test_fail"]), 1)
+        self.assertNotIn(rt.HOST_LOCK_ENV, os.environ)
+        self.assertTrue(self._exclusive_free())
+        self.assertEqual(list(repo.rglob("__pycache__")), [])
+
+    def test_no_lock_state_without_factonio_data_or_off_posix_and_runnable_on_setup_errors(self):
+        self.data.rmdir()
+        with rt.host_hook_lock_shared() as marker:
+            self.assertEqual((marker, os.environ.get(rt.HOST_LOCK_ENV)), (None, None))
+        self.assertFalse(self.data.exists())
+        self.data.mkdir()
+        with mock.patch.dict(sys.modules, {"fcntl": None}), rt.host_hook_lock_shared() as marker:
+            self.assertEqual((marker, os.environ.get(rt.HOST_LOCK_ENV)), (None, None))
+        self.assertFalse(self.locks.exists())
+        self.locks.write_text("not a directory", encoding="utf-8")  # setup OSError: tests still run, unlocked
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr), rt.host_hook_lock_shared() as marker:
+            self.assertEqual((marker, os.environ.get(rt.HOST_LOCK_ENV)), (None, None))
+        self.assertIn("Host hook lock unavailable", stderr.getvalue())
+        self.locks.unlink()
+        if os.geteuid() != 0:
+            self.data.chmod(0o500)
+            self.addCleanup(self.data.chmod, 0o700)
+            with mock.patch.object(sys, "stderr", io.StringIO()), rt.host_hook_lock_shared() as marker:
+                self.assertIsNone(marker)
+            self.assertFalse(self.locks.exists())
+        tests = self.logs / "repo" / "tests"
+        tests.mkdir(parents=True)
+        (tests / "test_a.py").write_text("x = 1\n", encoding="utf-8")
+        with mock.patch.object(rt, "run_suite", return_value=(1, [], 0.0)), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(rt.main(["--root", str(tests.parent), "-j", "1"]), 1, "a failing suite must still fail")
+
+
+class TestDefaultWorkers(unittest.TestCase):
+    def test_default_is_one_per_cpu_up_to_four_and_explicit_overrides_stay(self):
+        for cpus, expected in ((None, 1), (1, 1), (2, 2), (4, 4), (8, 4), (128, 4)):
+            with mock.patch.object(rt.os, "cpu_count", return_value=cpus):
+                self.assertEqual(rt.default_workers(), expected, cpus)
+                self.assertEqual(rt.build_parser().parse_args([]).workers, expected)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "stdout", io.StringIO()):
+            tests = Path(tmp) / "tests"
+            tests.mkdir()
+            (tests / "test_a.py").write_text("x = 1\n", encoding="utf-8")
+            for argv, workers in ((["-j", "16"], 16), (["--workers", "6"], 6), (["-j", "1"], 1)):
+                with mock.patch.object(rt, "warm_npx_cache"), \
+                        mock.patch.object(rt, "run_suite", return_value=(0, [], 0.0)) as suite:
+                    self.assertEqual(rt.main(["--root", tmp, *argv]), 0)
+                self.assertEqual(suite.call_args.kwargs["workers"], workers, argv)
+            with mock.patch.object(rt, "run_suite") as suite, mock.patch.object(sys, "stderr", io.StringIO()):
+                for argv in (["-j", "0"], ["--workers", "-3"]):
+                    self.assertEqual(rt.main(["--root", tmp, *argv]), 2, argv)
+            suite.assert_not_called()

@@ -888,7 +888,8 @@
       "POST /v2/refresh",
       "POST /v2/trail/decisions",
       "POST /v2/trail/evidence-draft",
-      "POST /workstreams/{workstream}/archive"
+      "POST /workstreams/{workstream}/archive",
+      "POST /workstreams/{workstream}/done"
     ],
     "cli_commands": [
       "add",
@@ -899,6 +900,7 @@
       "close-change",
       "countersign",
       "doctor",
+      "done",
       "eval",
       "harness",
       "init",
