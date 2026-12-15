@@ -29,7 +29,13 @@ const action = (over: Rec = {}) => ({
   method: 'POST', pins: { repo: 'acme/api', change_id: 42 }, inputs: [], confirmation: 'none', accepts_idempotency_key: false, ...over,
 })
 
-const item = (over: Rec = {}) => ({
+/** A served intervention names its request (a detail built from the same fixture serves the same one). */
+const withKey = <T extends Rec>(it: T): T => {
+  const iv = it['intervention'] as Rec | undefined
+  return iv === undefined || 'request_key' in iv ? it : { ...it, intervention: { ...iv, request_key: `k-${String(it['id'])}-${String(iv['type'])}` } }
+}
+
+const item = (over: Rec = {}) => withKey({
   id: 'land_change-0000000000000001', kind: 'land_change', needs_you: true, title: 'PR #42 is ready to land',
   sentence: 'A verified Change with a green Merge Gate waits for you to land it.', context: 'Acme API retries', workstream: WS,
   unit_key: 'pr:42', repo: 'acme-api', card_id: 't_aaaa1111', created_ms: NOW - 5 * 60000, deep_link: `/v2/workstreams/${WS}`,
@@ -777,14 +783,28 @@ describe('Work tab: one coherent snapshot per opened card', () => {
     expect([view(c), c.props['data-settled']]).toEqual([{ ...DECISION_VIEW, message: true }, 'true'])
   })
 
-  test('without a key on either side nothing is compared: the list\u2019s options and drafts, the detail adds only its message, comments and history', () => {
-    for (const [list, detailItem] of [[DECISION, NEXT], [keyed(DECISION, 'k1'), NEXT], [DECISION, keyed(NEXT, 'k2')]] as const) {
-      cardEnv([list], read(detailOf(detailItem), Date.now() + 60000))
+  test('a key missing on either side never admits the detail: the list\u2019s message start, a details-unavailable note, no detail drafts, nothing read again', () => {
+    // Code Check's probe: the list moved to a newer block while the old block's detail is cached (or arrives late).
+    const CURRENT = 'CURRENT BLOCK MESSAGE'
+    const OLD = 'OLD BLOCK MESSAGE'
+    const msg = (key: string | null, context: string) => keyed(legacy({ context, intervention: { ...(legacy() as Rec)['intervention'] as Rec, message_clipped: false } }), key)
+    for (const [listed, served] of [[null, null], ['k-current', null], [null, 'k-old']] as const) {
+      cardEnv([msg(listed, CURRENT)], read(detailOf(msg(served, OLD), { message: { text: OLD, truncated: false, withheld_lines: 0, author: 'w', created_ms: 1 } }), Date.now() + 60000))
       const m = mountArea('page')
-      const c = card(at(m, hash))
-      expect([view(c), c.props['data-type'], find(c, n => n.props['data-check'] !== undefined), discs(c).map(d => d[0]), m.client.invalidated])
-        .toEqual([{ ...DECISION_VIEW, message: true }, 'decision', null, ['Worker message', 'Comments', 'What the worker tried', 'Technical details'], []])
+      const c = card(at(m, `#/factonio?tab=work&item=${String(legacy()['id'])}`))
+      expect([normText(c).includes(CURRENT), normText(c).includes(OLD), normText(get(c, byAttr('data-sec', 'Worker message'))), normText(get(c, byAttr('data-state', 'unkeyed'))),
+        discs(c).map(d => d[0]), findAll(c, byAttr('data-action', 'draft-response')).map(h => h.node.props['data-response']), c.props['data-read'], m.client.invalidated])
+        .toEqual([true, false, `Worker message ${CURRENT}`, 'Details unavailable. The worker message, comments and history could not be matched to this request.', ['Technical details'], ['reply'], 'unkeyed', []])
     }
+  })
+
+  test('a run-less card moving from block 40 to block 41 (two keys) withholds block 40\u2019s detail and shows block 41\u2019s message', () => {
+    const block = (event: number, context: string) => keyed(legacy({ context, intervention: { ...(legacy() as Rec)['intervention'] as Rec, message_clipped: false } }), `k-block-${event}`)
+    cardEnv([block(41, 'Block 41 message')], read(detailOf(block(40, 'Block 40 message'), { message: { text: 'Block 40 message', truncated: false, withheld_lines: 0, author: 'w', created_ms: 1 } }), Date.now() + 60000))
+    const m = mountArea('page')
+    const c = card(at(m, `#/factonio?tab=work&item=${String(legacy()['id'])}`))
+    expect([normText(get(c, byAttr('data-sec', 'Worker message'))), normText(c).includes('Block 40'), c.props['data-read'], m.client.invalidated])
+      .toEqual(['Worker message Block 41 message', false, 'mismatch', [`factonio/v2/inbox/item/${String(legacy()['id'])}`]])
   })
 
   test('placement is the list\'s: a maintenance list item and a needs_you detail of the same request settle', () => {

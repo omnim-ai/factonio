@@ -2,7 +2,8 @@
 // (`GET /v2/inbox/{item_id}`) are read independently, and an item id is stable across a card's runs, so they can
 // describe different requests. The list is authoritative: the card always renders the list's item, and the detail
 // adds supporting material only. Reads are matched by their served `request_key`, never by served wording or by when
-// they were read; a detail of another request is dropped and read again a bounded number of times (`retryDelay`).
+// they were read; a detail of another request is dropped and read again a bounded number of times (`retryDelay`), and
+// a detail is never shown when either read serves no key.
 import { useEffect, useQueryClient, useState } from '../../api/runtime'
 import { v2Key } from '../../api/v2'
 import type { InboxItemV2 } from '../../types/api.generated'
@@ -19,11 +20,12 @@ const key = (value: unknown): string | null => (typeof value === 'string' && val
 export const keyOf = (item: InboxItemV2 | null | undefined): string | null => key(item?.intervention?.request_key)
 
 /**
- * The card's read state: `idle` (no detail is read), `loading`, `settled` (the detail is of the listed request, or a
- * key is missing so nothing tells otherwise), `mismatch` (the detail is of another request: dropped, read again) and
- * `error` (the detail could not be read; its last good read, if any, stays shown with the error).
+ * The card's read state: `idle` (no detail is read), `loading`, `settled` (the detail is of the listed request),
+ * `unkeyed` (a read serves no key, so nothing says the detail is of the listed request: it is never shown and never
+ * read again), `mismatch` (the detail is of another request: dropped, read again) and `error` (the detail could not be
+ * read; its last good read, if any, stays shown with the error).
  */
-export type ReadState = 'idle' | 'loading' | 'settled' | 'mismatch' | 'error'
+export type ReadState = 'idle' | 'loading' | 'settled' | 'unkeyed' | 'mismatch' | 'error'
 
 export interface Snapshot {
   /** The item every part of the card renders: always the list's. */
@@ -38,6 +40,7 @@ export interface Snapshot {
 }
 
 const LOADING: DetailState = { state: 'loading' }
+const UNKEYED: DetailState = { state: 'unkeyed' }
 
 const stateOf = (detail: DetailState): ReadState => {
   if (detail.state === 'ready') return detail.error === null ? 'settled' : 'error'
@@ -46,15 +49,16 @@ const stateOf = (detail: DetailState): ReadState => {
 
 /**
  * The snapshot of the list's `item` and `detail`. They describe one request if and only if both serve a non-null,
- * equal `request_key`. When both serve one and the keys differ, the detail is dropped (shown as loading, or its error)
- * and read again. When either serves none (an older backend, no stable identity) the detail is shown, but it only
- * adds supporting material: the headline, options and drafts are the list's in every case.
+ * equal `request_key`: only then is the detail shown. When either serves none (an older backend, no stable identity)
+ * the detail is withheld (`unkeyed`) and not read again; when the keys differ, it is dropped (shown as loading, or
+ * its error) and read again. The headline, options and drafts are the list's in every case.
  */
 export function reconcile(item: InboxItemV2, detail: DetailState): Snapshot {
   if (detail.state !== 'ready') return { item, detail, state: stateOf(detail), settled: true, pair: null }
   const listed = keyOf(item)
   const served = keyOf(detail.data.item) ?? key(detail.data.request_key)
-  if (listed === null || served === null || listed === served) return { item, detail, state: stateOf(detail), settled: true, pair: null }
+  if (listed === null || served === null) return { item, detail: UNKEYED, state: 'unkeyed', settled: true, pair: null }
+  if (listed === served) return { item, detail, state: stateOf(detail), settled: true, pair: null }
   const dropped: DetailState = detail.error === null ? LOADING : { state: 'error', ...detail.error }
   return { item, detail: dropped, state: 'mismatch', settled: false, pair: `${listed} ${served}` }
 }

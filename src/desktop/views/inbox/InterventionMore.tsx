@@ -20,8 +20,9 @@ const FIRST: Cursor = { prior: null, decisions: null }
 /** A failed refresh, shown in place (`retry`: read again). */
 export interface DetailError { readonly message: string; readonly retry: () => void }
 
+/** `unkeyed`: a detail was read but cannot be matched to the listed request (`reconcile`), so none is shown. */
 export type DetailState =
-  | { readonly state: 'off' | 'loading' | 'closed' }
+  | { readonly state: 'off' | 'loading' | 'closed' | 'unkeyed' }
   | { readonly state: 'error' } & DetailError
   /** `at`: when `data` was read; `error`: its last refresh failed (`data` is the last good read); `stale`: paused feed. */
   | { readonly state: 'ready'; readonly data: InterventionDetailResponse; readonly at: number; readonly error: DetailError | null; readonly stale: boolean; readonly cursor: Cursor; readonly page: (c: Cursor) => void }

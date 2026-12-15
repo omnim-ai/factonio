@@ -282,6 +282,10 @@ type Open = Readonly<Record<string, boolean>>
 
 interface MoreProps { item: InboxItemV2; detail: DetailState; open: Open; toggle: (k: string, dflt: boolean) => void; label: (t: string) => string }
 
+/** A detail that cannot be matched to this request (`unkeyed`): the card shows the list's item alone. */
+const Unkeyed = ({ detail }: { detail: DetailState }) =>
+  detail.state === 'unkeyed' ? <p className="fc2-note" data-state="unkeyed" role="status">{'Details unavailable. The worker message, comments and history could not be matched to this request.'}</p> : null
+
 /** The supporting disclosures from the detail (each only when it has content), then `Technical details`. */
 function More({ item, detail, open, toggle, label }: MoreProps) {
   const id = (k: string) => `fc2-iv-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${k}`
@@ -289,6 +293,7 @@ function More({ item, detail, open, toggle, label }: MoreProps) {
     <Disc key={k} id={id(k)} name={name} open={open[k] ?? dflt} onToggle={() => toggle(k, dflt)}>{body}</Disc>
   return <div className="fc2-iv-more">
     <DetailStatus key="st" detail={detail} messageMissing={ivOf(item) !== null && item.kind === 'reply_blocked'} />
+    <Unkeyed key="unkeyed" detail={detail} />
     {detail.state === 'ready' ? <Loaded key="loaded" item={item} detail={detail} disc={disc} label={label} /> : null}
     {disc('technical', 'Technical details', false, () => <Technical item={item} d={detail.state === 'ready' ? detail.data : null} />)}
   </div>

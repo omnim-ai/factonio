@@ -7569,6 +7569,7 @@ var itemSig = (item) => JSON.stringify({ ...item, needs_you: null, lane: null, l
 var key = (value) => typeof value === "string" && value !== "" ? value : null;
 var keyOf = (item) => key(item?.intervention?.request_key);
 var LOADING = { state: "loading" };
+var UNKEYED = { state: "unkeyed" };
 var stateOf = (detail) => {
   if (detail.state === "ready")
     return detail.error === null ? "settled" : "error";
@@ -7579,7 +7580,9 @@ function reconcile(item, detail) {
     return { item, detail, state: stateOf(detail), settled: true, pair: null };
   const listed = keyOf(item);
   const served = keyOf(detail.data.item) ?? key(detail.data.request_key);
-  if (listed === null || served === null || listed === served)
+  if (listed === null || served === null)
+    return { item, detail: UNKEYED, state: "unkeyed", settled: true, pair: null };
+  if (listed === served)
     return { item, detail, state: stateOf(detail), settled: true, pair: null };
   const dropped = detail.error === null ? LOADING : { state: "error", ...detail.error };
   return { item, detail: dropped, state: "mismatch", settled: false, pair: `${listed} ${served}` };
@@ -8000,6 +8003,12 @@ function MessageStart({ item, detail }) {
     ]
   });
 }
+var Unkeyed = ({ detail }) => detail.state === "unkeyed" ? /* @__PURE__ */ jsx32("p", {
+  className: "fc2-note",
+  "data-state": "unkeyed",
+  role: "status",
+  children: "Details unavailable. The worker message, comments and history could not be matched to this request."
+}) : null;
 function More({ item, detail, open, toggle, label }) {
   const id = (k) => `fc2-iv-${item.id.replace(/[^A-Za-z0-9_-]+/g, "-")}-${k}`;
   const disc = (k, name, dflt, body) => /* @__PURE__ */ jsx32(Disc, {
@@ -8016,6 +8025,9 @@ function More({ item, detail, open, toggle, label }) {
         detail,
         messageMissing: ivOf(item) !== null && item.kind === "reply_blocked"
       }, "st"),
+      /* @__PURE__ */ jsx32(Unkeyed, {
+        detail
+      }, "unkeyed"),
       detail.state === "ready" ? /* @__PURE__ */ jsx32(Loaded, {
         item,
         detail,

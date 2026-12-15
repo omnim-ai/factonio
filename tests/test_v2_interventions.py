@@ -697,6 +697,27 @@ class TestItemIdShape(unittest.TestCase):
 
 
 class TestInterventionDetail(unittest.TestCase):
+    def test_run_less_blocks_of_one_card_each_serve_one_key_in_list_and_detail(self):
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            ti._insert(home, "ws-iv", [{"id": "t_nr", "title": "[define] t_nr", "status": "ready",
+                                        "skill": "factonio:define", "offset": 0}])
+            keys = []
+            for reason in ("First block", "Second block"):  # legacy block events: no run on either
+                if keys:
+                    self.assertTrue(kanban_db.unblock_task(conn, "t_nr"))
+                self.assertTrue(kanban_db.block_task(conn, "t_nr", reason=reason, kind="needs_input"))
+                conn.execute("UPDATE task_events SET run_id = NULL WHERE task_id = 't_nr'")
+                conn.commit()
+                listed = _items()["t_nr"]
+                status, body = _detail(item_id=listed["id"])
+                self.assertEqual((status, body["meta"]["run_id"], body["message"]["text"], body["request_key"]),
+                                 (200, None, reason, listed["intervention"]["request_key"]))
+                keys.append(body["request_key"])
+            self.assertRegex(keys[0], r"\Ak[0-9a-f]{20}\Z")
+            self.assertNotEqual(*keys)
+
     def test_answered_then_parked_card_serves_its_full_message_and_earlier_decision(self):
         from factonio import trail
         from hermes_cli import kanban_db

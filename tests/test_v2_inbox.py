@@ -228,12 +228,23 @@ class TestRequestKey(unittest.TestCase):
                   [{**row, "evidence": {**request, "run_id": 4}}]), self._brief(event, [{**row, "id": "d_q2"}]),
                   self._brief(event, [row], card="t_k2"), self._brief(event)]
         self.assertEqual(len({key, *(o["request_key"] for o in others)}), 6)
-        for event_ in (None, {**event, "run_id": None}, {**event, "id": "40"}):  # no stable identity: null
+        for event_ in (None, {**event, "id": "40"}):  # no block event with an integer id: no identity, null
             self.assertIsNone(self._brief(event_, [row])["request_key"])
+        self.assertIsNone(self._brief(event, [row], card=None)["request_key"])
         # A decision serves its option drafts, then the one generic draft (its id never an option's).
         drafts = [(r["id"], r["generic"]) for r in self._brief(event, [row])["responses"]]
         self.assertEqual(drafts, [("reply", False), ("b", False), ("_reply", True)])
         self.assertEqual([r["generic"] for r in self._brief(event)["responses"]], [True])  # a legacy message
+
+    def test_run_less_blocks_each_get_their_own_key(self):
+        """A run-less (legacy) block still has an identity: its card and block event, so blocks 40 and 41 differ."""
+        keys = [self._brief({"id": i, "run_id": None, "kind": "blocked", "payload": {}})["request_key"]
+                for i in (40, 41)]
+        for k in keys:
+            self.assertRegex(k, r"\Ak[0-9a-f]{20}\Z")
+        self.assertNotEqual(*keys)
+        again = self._brief({"id": 40, "run_id": None, "kind": "blocked", "payload": {}}, replies=2, reason="x")
+        self.assertEqual(again["request_key"], keys[0])
 
     def test_a_gate_key_moves_with_its_pinned_version_and_the_brief_reads_no_store(self):
         with mock.patch("sqlite3.connect", side_effect=AssertionError("no I/O")):

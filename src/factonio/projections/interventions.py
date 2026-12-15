@@ -494,12 +494,14 @@ def reply_brief(status: Any, card_id: Optional[str], title: Optional[str], block
 
 def block_key(card_id: Optional[str], event: Optional[Mapping[str, Any]], row: Optional[Mapping[str, Any]]
               ) -> Optional[str]:
-    """The `request_key` of a card's current block: its card, block event, run and bound Trail row (none: a
-    ``legacy`` message). ``None`` without a card id or a block event carrying an integer id and run id."""
+    """The `request_key` of a card's current block: its card, block event, run (none: a run-less block) and bound
+    Trail row (none: a ``legacy`` message). ``None`` only without a card id or a block event carrying an integer id:
+    every block has its own key, so two blocks of one card never share one."""
     event_id, run_id = (event or {}).get("id"), (event or {}).get("run_id")
-    if not (_int(event_id) and _int(run_id)):
+    if not (isinstance(card_id, str) and card_id and _int(event_id)):
         return None
-    return request_key("reply_blocked", card_id, event_id, run_id, "" if row is None else str(row.get("id")))
+    return request_key("reply_blocked", card_id, event_id, run_id if _int(run_id) else "",
+                       "" if row is None else str(row.get("id")))
 
 
 # --- detail (pure): `GET /v2/inbox/{item_id}` -----------------------------------------------------------------
