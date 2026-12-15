@@ -6,7 +6,8 @@ bounded worker pool, scheduling the slowest targets first so wall-clock time app
 critical-path target instead of the serial sum. The oversized modules in ``_EXPAND_MODULES`` are
 split into one ``tests.<mod>.<TestCase>`` target per class (via ``unittest.TestLoader`` in one
 clean-room subprocess), falling back to the whole module whenever the split cannot be proven to
-cover exactly the same tests.
+cover exactly the same tests. ``--shard I/N`` balances the measured seconds of ``tools/test_durations.json``
+over the N shards (greedy longest-first); refresh it from the CI shard logs' ``-v`` lines when they drift.
 
 Always sets ``PYTHONDONTWRITEBYTECODE=1``, unsets ``HERMES_DELEGATED_CHILD_CONTEXT``, gives every
 target a private ``TMPDIR`` (removed afterwards), and puts the checkout's ``src/`` directory on
@@ -24,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -60,6 +62,8 @@ _PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY
 
 # Modules large enough to dominate a worker or CI shard on their own; split per TestCase class.
 _EXPAND_MODULES: frozenset[str] = frozenset({
+    "tests.test_journey_dogfood",
+    "tests.test_projection_store",
     "tests.test_mechanical_checks",
     "tests.test_mechanical_verify_gate",
     "tests.test_harness_gates_and_baselines",
@@ -67,34 +71,11 @@ _EXPAND_MODULES: frozenset[str] = frozenset({
     "tests.test_watchdog_metrics_api",
 })
 
-# Heaviest targets first, in descending order of mean measured seconds (4 workers pinned to 4 CPUs), so
-# the snake split of --shard I/N spreads them evenly; the rest follow by estimated weight in order_targets.
-_PRIORITY_TARGETS: tuple[str, ...] = (
-    "tests.test_journey_dogfood",
-    "tests.test_worktree_audit",
-    "tests.test_formal_verification",
-    "tests.test_trail",
-    "tests.test_arena",
-    "tests.test_code_health_and_profiles",
-    "tests.test_generated_drift_restack",
-    "tests.test_metrics_history",
-    "tests.test_recall_and_principles",
-    "tests.test_pr_gate_and_git",
-    "tests.test_mutation_and_sensitivity",
-    "tests.test_publish_pr",
-    "tests.test_issue_intake",
-    "tests.test_mutation_hardening",
-    "tests.test_harness_gates_and_baselines.TestFrozenBaselinesAreRegularFiles",
-    "tests.test_harness_gates_and_baselines.TestVisualDiffByteIdenticalCommandAndMaxDiff",
-    "tests.test_mechanical_checks.TestMechanicalChecksMetricsTargetMatching",
-    "tests.test_summary_triggers",
-    "tests.test_mechanical_verify_setup_command",
-    "tests.test_orchestrator_unit_guards",
-    "tests.test_mechanical_verify_gate.TestSpawnGate",
-    "tests.test_mechanical_verify_gate.TestRunMechanicalVerify",
-    "tests.test_mechanical_verify_gate.TestRunMechanicalVerifyLocal",
-)
-_PRIORITY_TARGET_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY_TARGETS)}
+# Measured seconds per target (median of CI `-v` shard logs, under coverage on 4-core runners). Targets
+# missing from it are estimated: a class target pro-rates its module's entry by test count, anything else
+# weighs its file size at _BYTES_PER_SECOND (about the median CI ratio).
+DURATIONS_FILE = Path(__file__).resolve().with_name("test_durations.json")
+_BYTES_PER_SECOND = 3000
 _EXPAND_TIMEOUT_S = 120
 
 # Pinned packages tests run via `npx --yes`. Concurrent cold installs of one package race on the same
@@ -192,15 +173,21 @@ def parse_shard(spec: str) -> tuple[int, int]:
     return index, count
 
 
-def shard_modules(modules: list[str], index: int, count: int) -> list[str]:
-    """Deterministically assign heaviest-first ``modules`` to shard ``index`` of ``count`` (snake order)."""
-    target = index - 1
+def shard_modules(targets: list[str], index: int, count: int, seconds: Optional[dict[str, float]] = None) -> list[str]:
+    """Targets of 1-based shard ``index`` of ``count``: a greedy longest-first split by ``seconds``.
+
+    Each target of heaviest-first ``targets`` goes to the shard with the least assigned seconds, ties
+    broken by fewer targets, then the lower shard, so the split is deterministic and without weights
+    (or with equal ones) reduces to round-robin. The shard keeps the input order.
+    """
+    weights = seconds or {}
+    loads = [(0.0, 0)] * count
     selected: list[str] = []
-    for pos, mod in enumerate(modules):
-        row, col = divmod(pos, count)
-        bucket = col if row % 2 == 0 else (count - 1 - col)
-        if bucket == target:
-            selected.append(mod)
+    for target in targets:
+        bucket = min(range(count), key=lambda b: (loads[b], b))
+        loads[bucket] = (loads[bucket][0] + weights.get(target, 0.0), loads[bucket][1] + 1)
+        if bucket == index - 1:
+            selected.append(target)
     return selected
 
 
@@ -219,28 +206,47 @@ def discover_modules(root: Path, requested: Optional[list[str]] = None) -> list[
     return sorted(modules, key=lambda m: _sort_key(root, m))
 
 
-def order_targets(targets: list[str], sizes: dict[str, int], test_counts: dict[str, int]) -> list[str]:
-    """Order de-duplicated ``targets`` heaviest-first: known-slow priority targets, then by weight.
+def load_durations(path: Path = DURATIONS_FILE) -> dict[str, float]:
+    """Read the ``{"seconds": {target: seconds}}`` timing table; raise ValueError on any malformed entry."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Unreadable test duration table {path}: {exc}") from exc
+    table = raw.get("seconds") if isinstance(raw, dict) else None
+    if not isinstance(table, dict):
+        raise ValueError(f"Test duration table {path} needs a 'seconds' object")
+    for name, secs in table.items():
+        ok_value = type(secs) in (int, float) and math.isfinite(secs) and secs >= 0
+        if not (_MODULE_RE.fullmatch(name) and ok_value):
+            raise ValueError(f"Invalid test duration entry in {path}: {name!r}")
+    return {name: float(secs) for name, secs in table.items()}
 
-    An unexpanded module weighs its file size (``sizes[module]``); an expanded class target weighs its
-    module's size pro-rated by its share of that module's tests, so classes and modules compare in one
-    unit. Ties break on the target name, keeping the order (and every ``--shard`` split) deterministic.
-    """
-    unique = list(dict.fromkeys(targets))
+
+def estimate_seconds(
+    targets: list[str], sizes: dict[str, int], test_counts: dict[str, int], table: dict[str, float],
+) -> dict[str, float]:
+    """Seconds per target: its ``table`` entry, else its module's entry (or file size at ``_BYTES_PER_SECOND``),
+    pro-rated for a class target ``test_counts`` lists by its share of that module's listed tests."""
     totals: dict[str, int] = {}
-    for target in unique:
+    for target in dict.fromkeys(targets):
         if target in test_counts:
             module = target.rsplit(".", 1)[0]
             totals[module] = totals.get(module, 0) + test_counts[target]
 
-    def weight(target: str) -> int:
-        if target not in test_counts:
-            return sizes.get(target, 0)
-        module = target.rsplit(".", 1)[0]
-        return sizes.get(module, 0) * test_counts[target] // max(totals[module], 1)
+    def seconds(target: str) -> float:
+        if target in table:
+            return table[target]
+        module = target.rsplit(".", 1)[0] if target in test_counts else target
+        whole = table.get(module, sizes.get(module, 0) / _BYTES_PER_SECOND)
+        return whole * test_counts[target] / max(totals[module], 1) if target in test_counts else whole
 
-    fallback = len(_PRIORITY_TARGETS)
-    return sorted(unique, key=lambda t: (_PRIORITY_TARGET_RANK.get(t, fallback), -weight(t), t))
+    return {target: seconds(target) for target in targets}
+
+
+def order_targets(targets: list[str], seconds: dict[str, float]) -> list[str]:
+    """De-duplicated ``targets`` heaviest-first by ``seconds`` (missing: 0), ties broken on the name, so the
+    order (and every ``--shard`` split) is deterministic."""
+    return sorted(dict.fromkeys(targets), key=lambda t: (-seconds.get(t, 0.0), t))
 
 
 def coverage_data_file(coverage_dir: Path, target: str) -> Path:
@@ -570,8 +576,9 @@ def _resolve_target_modules(args: argparse.Namespace) -> list[str]:
     shard = parse_shard(args.shard) if args.shard is not None else None
     modules = discover_modules(args.root, args.modules or None)
     targets, counts = expand_targets(args.root, modules)
-    ordered = order_targets(targets, _module_sizes(args.root, modules), counts)
-    return shard_modules(ordered, *shard) if shard is not None else ordered
+    seconds = estimate_seconds(targets, _module_sizes(args.root, modules), counts, load_durations(DURATIONS_FILE))
+    ordered = order_targets(targets, seconds)
+    return shard_modules(ordered, *shard, seconds) if shard is not None else ordered
 
 
 def main(argv: Optional[list[str]] = None) -> int:
