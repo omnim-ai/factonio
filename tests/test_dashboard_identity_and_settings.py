@@ -1310,6 +1310,43 @@ class TestRepoViewsConfigReads(unittest.TestCase):
         self.assertEqual(settings.load_yaml_text(path, text), {"a": {"l": [1, {"d": 2}]}, "b": {"l": [1, {"d": 2}]},
                                                                 "c": {"k"}})
 
+    _RECURSIVE = "extra: &a [*a]\nloop: &m {self: *m, k: 1}\n"
+    _SETTINGS = "plugins: {entries: {factonio: {settings: {default_max_retries: 4}}}}\n"
+
+    def test_recursive_and_shared_yaml_aliases_load_cold_and_cached_as_deepcopy_graphs(self):
+        from factonio.config import config
+        from factonio.config.config import settings
+
+        text = self._RECURSIVE + "a: &x {l: [1]}\nb: *x\n" + self._SETTINGS
+        with isolated_hermes_home() as home:
+            (home / "config.yaml").write_text(text, encoding="utf-8")
+            for load in ("cold", "cached"):
+                self.assertEqual(config.read_plugin_settings_strict(), {"default_max_retries": 4}, load)
+                node = settings.load_yaml_text(home / "config.yaml", text)
+                self.assertIs(node["extra"][0], node["extra"], load)  # cycles and sharing kept, as deepcopy keeps
+                self.assertIs(node["loop"]["self"], node["loop"], load)
+                self.assertIs(node["a"], node["b"], load)
+                node["loop"]["k"], node["a"]["l"] = 2, []  # a caller's copy never reaches the cache
+            again = settings.load_yaml_text(home / "config.yaml", text)
+            self.assertEqual([again["loop"]["k"], again["a"]["l"], again["b"]["l"]], [1, [1], [1]])
+
+    def test_a_recursive_alias_in_an_unrelated_config_value_keeps_v2_reads_identical(self):
+        from factonio.projections import memo
+        from tests.test_v2_foundation import API, _client
+
+        with isolated_hermes_home(stores=True) as home:
+            bodies = []
+            for text in (self._SETTINGS, self._RECURSIVE + self._SETTINGS):
+                (home / "config.yaml").write_text(text, encoding="utf-8")
+                memo.clear()
+                _, client = _client()
+                with client:
+                    replies = [client.get(API + route) for route in ("/v2/repos", "/v2/inbox")]
+                bodies.append([(reply.status_code, reply.json()) for reply in replies])
+            memo.clear()
+        self.assertEqual([code for code, _ in bodies[1]], [200, 200])
+        self.assertEqual(bodies[1], bodies[0])
+
     def test_config_yaml_is_parsed_once_per_exact_text_never_stale_or_shared_mutably(self):
         import hermes_yaml
 
