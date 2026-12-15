@@ -1,8 +1,5 @@
 import { useEffect, useState } from './runtime'
 
-/** In-flight mutations of one `register(ctx)` and one kind, keyed by target (workstream, repository slug): the
- *  lock outlives any row, drawer, editor or tab, so a remounted control shows the pending request and cannot
- *  post a second one until it settles. */
 /** Listeners re-rendered on every change of a context-wide store. */
 class Emitter {
   private readonly listeners = new Set<() => void>()
@@ -15,6 +12,9 @@ class Emitter {
   }
 }
 
+/** In-flight mutations of one `register(ctx)` and one kind, keyed by target (workstream, repository slug): the
+ *  lock outlives any row, drawer, editor or tab, so a remounted control shows the pending request and cannot
+ *  post a second one until it settles. */
 export class PendingLocks extends Emitter {
   private readonly pending = new Set<string>()
   has(key: string): boolean { return this.pending.has(key) }
