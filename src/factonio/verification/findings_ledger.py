@@ -160,7 +160,8 @@ def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequenc
 
 
 def _specialist_status(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
-    return "fixed" if any(v["verdict"] == "pass" for v in verdicts if _decides_after(v, source)) else "open"
+    return "fixed" if any(v["verdict"] == "pass" for v in verdicts if v["completed"] and _decides_after(v, source)) \
+        else "open"
 
 
 def _mechanical_status(position: int, receipts: Sequence[Mapping[str, Any]]) -> str:
@@ -203,10 +204,20 @@ def behavior_details(item: Any, finding_id: str) -> dict[str, str]:
 
 
 def recorded_details(item: Any, finding_id: str) -> dict[str, str]:
-    """Code Check, Mechanical and specialist details as recorded (barrier-checked, length-capped)."""
-    if isinstance(item, Mapping):
-        return {str(k): _safe(v, finding_id) for k, v in item.items() if k not in ("rule", "kind")}
-    return {"finding": _safe(item, finding_id)}
+    """Code Check, Mechanical and specialist details as recorded (keys and values barrier-checked, length-capped)."""
+    if not isinstance(item, Mapping):
+        return {"finding": _safe(item, finding_id)}
+    out: dict[str, str] = {}
+    for key, value in item.items():
+        if key in ("rule", "kind"):
+            continue
+        base = _safe(str(key), finding_id)
+        label, n = base, 1
+        while label in out:  # two withheld or cut keys stay two visible details
+            n += 1
+            label = f"{base} ({n})"
+        out[label] = _safe(value, finding_id)
+    return out
 
 
 def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], head_sha: Optional[str],
@@ -325,7 +336,7 @@ def render_entry(entry: Mapping[str, Any]) -> str:
     round_no = entry["round"] if entry.get("round") is not None else "unknown"
     lines = [f"- `{entry['id']}` (lane `{entry['lane']}`, round {round_no}, head `{head}`, kind `{entry['kind']}`): "
              f"rule: {_indented(entry['rule'])}"]
-    lines += [f"  - {key}: {_indented(value)}" for key, value in entry["details"].items()]
+    lines += [f"  - {_indented(key)}: {_indented(value)}" for key, value in entry["details"].items()]
     return "\n".join(lines)
 
 

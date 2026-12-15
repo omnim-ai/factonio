@@ -251,6 +251,26 @@ class TestLedgerRules(unittest.TestCase):
                          [("t_s1#1", "specialist:sec", "fixed")])
         self.assertEqual(fl.unfinished_verify_cards([{**tasks[2], "status": "running"}], "u1"), [])
 
+    def test_a_cancelled_specialist_pass_never_fixes_a_finding(self):
+        tasks = [card("t_b1", "build", 0), card("t_s1", "specialist", 1, header=SPECIALIST.format(role="required")),
+                 card("t_s2", "specialist", 2, status="cancelled", header=SPECIALIST.format(role="required"))]
+        runs = {"t_s1": [run("reject", ["leak"])], "t_s2": [run("pass", [])]}
+        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "open")
+        tasks.append(card("t_s3", "specialist", 3, status="archived", header=SPECIALIST.format(role="required")))
+        runs["t_s3"] = [run("pass", [])]
+        self.assertEqual(status_of(tasks, runs, "t_s1#1"), "fixed")
+
+    def test_recorded_detail_keys_pass_the_barrier_cap_and_indentation(self):
+        tasks = [card("t_c1", "code", 0)]
+        item = {f"see {HIDDEN}": "a", "holdout/u1/login.md": "b", "k" * (fl.MAX_TEXT_CHARS + 1): "c",
+                "x\n- Unit: `evil`": "d", f"{fl.WITHHELD_BARRIER} (2)": "e", "holdout/x": "f"}
+        entry = fl.build_findings_ledger(tasks, {"t_c1": [run("reject", [item])]}, [], unit="u1")["entries"][0]
+        self.assertEqual(sorted(entry["details"].values()), ["a", "b", "c", "d", "e", "f"])
+        self.assertIn("k" * fl.MAX_TEXT_CHARS + " [truncated: t_c1#1]", entry["details"])
+        rendered = fl.render_entry(entry)
+        for leaked in ("holdout", "login.md", "\n- Unit:"):
+            self.assertNotIn(leaked, rendered)
+
     def test_mechanical_receipts_take_their_build_round_and_a_later_pass_fixes_them(self):
         tasks = [card("t_b1", "build", 0), card("t_b2", "build", 1)]
         runs = {"t_b1": [run(head_sha=SHA1)], "t_b2": [run(head_sha=SHA2)]}
