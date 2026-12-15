@@ -214,6 +214,19 @@ _YAML_PARSES_LOCK = threading.Lock()
 _YAML_PARSES_MAX = 8
 
 
+def _fresh(value: Any) -> Any:
+    """A deep copy of a parsed YAML value: plain containers and immutable scalars copied directly (no memo walk),
+    anything else by `copy.deepcopy`. A YAML alias becomes two equal, independent values."""
+    kind = type(value)
+    if kind is dict:
+        return {key: _fresh(item) for key, item in value.items()}
+    if kind is list:
+        return [_fresh(item) for item in value]
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    return copy.deepcopy(value)
+
+
 def load_yaml_text(path: Path, text: str) -> Any:
     """``hermes_yaml.safe_load(text)`` of the file ``path`` as a fresh deep copy, parsed once per exact ``(path,
     text)`` (a small LRU): callers still read the file every time, so an edit is a new key and never a stale value,
@@ -225,13 +238,13 @@ def load_yaml_text(path: Path, text: str) -> Any:
     with _YAML_PARSES_LOCK:
         if key in _YAML_PARSES:
             _YAML_PARSES.move_to_end(key)
-            return copy.deepcopy(_YAML_PARSES[key])
+            return _fresh(_YAML_PARSES[key])
     value = safe_load(text)
     with _YAML_PARSES_LOCK:
         _YAML_PARSES[key] = value
         while len(_YAML_PARSES) > _YAML_PARSES_MAX:
             _YAML_PARSES.popitem(last=False)
-    return copy.deepcopy(value)
+    return _fresh(value)
 
 
 def read_plugin_settings_strict(config_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
