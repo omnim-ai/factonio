@@ -124,6 +124,23 @@ def attempts_span(cards: Sequence[Card], attempts: Mapping[str, Attempt], runnin
     return min((s for s, _ in spans if s is not None), default=None), ended
 
 
+def current_iteration(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> list[Card]:
+    """A round's cards of its Build's current execution: the Build and every lane whose current attempt did not start
+    before the Build's, so a same-Card Build restart drops the checks that ran before it. A queued Build has not
+    started its iteration (only queued lanes stay); a round without a Build or a recorded Build start keeps every
+    card, and a lane without a recorded start stays, so missing evidence stays unavailable downstream."""
+    build = next((c for c in cards if norm_phase(c) == "build"), None)
+    if build is None:
+        return list(cards)
+    if build.get("status") in _QUEUED:
+        return [c for c in cards if c.get("status") in _QUEUED]
+    started = attempts.get(str(build.get("id")), (None, None))[0]
+    if started is None:
+        return list(cards)
+    starts = {str(c.get("id")): attempts.get(str(c.get("id")), (None, None))[0] for c in cards}
+    return [c for c in cards if c is build or (s := starts[str(c.get("id"))]) is None or s >= started]
+
+
 def round_clock(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tuple[Optional[int], list[int]]:
     """``(active_seconds, live_anchors_ms)`` summed over ``cards``' current attempts; a queued card has not run yet
     and adds a known nothing. Unavailable ``(None, [])`` once any other card lacks its recorded current attempt, so
@@ -194,12 +211,13 @@ def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
 
 def _ai_stage(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], attempts: Mapping[str, Attempt]
               ) -> tuple[str, Optional[int], Optional[int]]:
-    """The newest round's verify status, timed by its lanes' current attempts."""
+    """The newest round's verify status, timed by the current attempts of its lanes in the `current_iteration`."""
     verify = [c for c in rounds[-1] if norm_phase(c) != "build"] if rounds else []
     if not verify:
         return ("skipped" if unit["merged"] else "pending"), None, None
     status = _verify_status(unit, verify)
-    return (status, *attempts_span(verify, attempts, status == "running"))
+    timed = [c for c in current_iteration(rounds[-1], attempts) if norm_phase(c) != "build"]
+    return (status, *attempts_span(timed, attempts, status == "running"))
 
 
 def _gate_stage(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> str:

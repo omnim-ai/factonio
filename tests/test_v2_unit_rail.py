@@ -127,6 +127,42 @@ class TestCurrentAttempt(unittest.TestCase):
         self.assertEqual((_stage(waiting, "build"), _card_of(waiting, "t_b1")["active_seconds"]),
                          (("pending", None, None), None))
 
+    def test_a_same_card_build_restart_drops_the_verification_that_ran_before_it(self):
+        def restarted(build: str, prior: tuple[float, float] = (T0 + 200, T0 + 3200), lane: Any = None) -> Any:
+            """A Build that ran, a 3000s Code Check, a gap, the same Build Card restarted (``lane``: a Behavior
+            Check run after the restart, ``(status, run)``); the detail and its summary."""
+            cards = [_card("t_b1", "build", build, T0, pr=_pr(), completed_at=T0 + 10_050 if build == "done" else None),
+                     _card("t_vc", "verify-code", "done", T0 + 150, pr=_pr(), parents=["t_b1"], verdict="reject",
+                           completed_at=prior[1])]
+            again = {"ready": [], "running": [(T0 + 10_000, None)], "done": [(T0 + 10_000, T0 + 10_050)]}[build]
+            runs: dict[str, list[tuple[Any, Any]]] = {"t_b1": [(T0, T0 + 100), *again], "t_vc": [prior]}
+            if lane is not None:
+                cards.append(_card("t_vb", "verify-behavior", lane[0], T0 + 160, pr=_pr(), parents=["t_b1"],
+                                   completed_at=None))
+                runs["t_vb"] = lane[1]
+            detail = _detail(cards, runs)
+            return detail["units"][0], ws.summary_of(detail, [])["units"][0]
+
+        cases = (("ready", (0, [])), ("running", (0, [_ms(T0 + 10_000)])), ("done", (50, [])))
+        for build, want in cases:
+            for prior in ((T0 + 200, T0 + 3200), (T0 + 900, T0 + 9_999), (T0 - 40_000, T0 - 39_000)):
+                with self.subTest(build=build, prior=prior):
+                    unit, summary = restarted(build, prior)
+                    self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"]), want)
+                    self.assertEqual((summary["active_seconds"], summary["live_anchors_ms"]), want)
+                    self.assertEqual(_card_of(unit, "t_vc")["active_seconds"], (prior[1] - prior[0]))  # history kept
+                    self.assertEqual(_stage(unit, "ai_verification"), ("fail", None, None))  # status kept, no stale span
+        # Verification of the restarted iteration counts: ended, live, and unavailable without run evidence.
+        unit, _ = restarted("done", lane=("done", [(T0 + 10_100, T0 + 10_140)]))
+        self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"]), (90, []))
+        self.assertEqual(_stage(unit, "ai_verification"), ("fail", _ms(T0 + 10_100), _ms(T0 + 10_140)))
+        unit, _ = restarted("done", lane=("running", [(T0 + 10_100, None)]))
+        self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"]), (50, [_ms(T0 + 10_100)]))
+        self.assertEqual(_stage(unit, "ai_verification"), ("running", _ms(T0 + 10_100), None))
+        unit, _ = restarted("done", lane=("done", []))
+        self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"]), (None, []))
+        self.assertEqual(unit["wall_seconds"], 10_050)  # aggregate accounting still spans every attempt
+
     def test_missing_run_evidence_is_unavailable_never_a_card_age_or_a_cumulative_total(self):
         cards, _ = _retry_unit()
         unit = _unit(cards, {})
@@ -290,11 +326,12 @@ class TestRailBackendProbe(unittest.TestCase):
             report = json.loads(out.read_text(encoding="utf-8"))
             self.assertTrue((home / "probe" / ".hermes" / "kanban.db").is_file())  # everything lives under the home
         self.assertEqual(run.returncode, 0, [c for c in report["checks"] if not c["ok"]] or run.stderr[-2000:])
-        self.assertEqual(len(report["checks"]), 15)
+        self.assertEqual(len(report["checks"]), 24)
         facts = report["facts"]
         self.assertEqual([(facts[k]["consensus"], facts[k]["decided_lanes"], facts[k]["ready_to_land"]) for k in
                           ("pending", "pass")], [("pending", 2, False), ("pass", 4, True)])
         self.assertEqual(facts["restart"]["done"]["card_active_seconds"], 90)
+        self.assertEqual(sorted({tuple(m["unit"][:1]) for m in facts["mixed"].values()}), [(0,), (50,), (90,)])
 
 
 if __name__ == "__main__":

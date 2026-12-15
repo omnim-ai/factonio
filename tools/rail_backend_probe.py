@@ -14,6 +14,9 @@ through the real dashboard router in a fresh interpreter (no canned payloads, no
 * `restart`: one Build Card whose first attempt runs long, is reclaimed, waits through a long gap, then reruns
   briefly on the same Card. The Build clocks serve only the retry (never the first attempt or the gap) and stop at its
   end; shifting the first attempt changes nothing; a third, running attempt ticks from its own start.
+* `mixed`: a Build Card runs and blocks, a 3000s Code Check runs, then the same Build Card restarts. The Unit clock
+  serves nothing stale while it is queued, ticks only from the restarted run, ends at its 50s (plus a 40s Behavior
+  Check run after the restart: 90s), whatever the Code Check's timing; the Code Check keeps its own 3000s.
 
 With ``--baseline <checkout>`` (e.g. ``git worktree add --detach <dir> origin/main``) it also seeds a second pair of
 homes the same way and reads one with that checkout's code: the stage statuses, Unit state, badge, tone, featured stage,
@@ -169,6 +172,46 @@ def seed_restart(workstream: str, shift: int, live_third: bool) -> str:
     return card
 
 
+MIXED_STAGES = ("ready", "running", "done", "lane")
+CHECK, RESTART = 3000, 10_000  # the Code Check that ran before the restart; the restarted Build's start (from T0)
+
+
+def seed_mixed(workstream: str, stage: str, shift: int) -> str:
+    """A Build Card that ran and blocked, a long Code Check run (moved by ``shift``) linked under it, then the same Build
+    Card unblocked and restarted: left queued (``ready``), ``running``, ``done`` after 50s, or done followed by a 40s
+    Behavior Check run (``lane``). The checks carry no PR of their own, so they stay in the Build's Unit."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    body = "- Unit: `restart-unit`\n\n## Unit\nprobe"
+    pr = {"repo": REPO, "pr_number": 11, "head_sha": "e" * 40}
+    with connect_closing() as conn:
+        with _clock(T0):
+            build = kb.create_task(conn, title="[build] Restarted unit", tenant=workstream, assignee="factonio",
+                                   skills=["factonio:build"], body=body)
+        _run(conn, build, T0, None)
+        with _clock(T0 + 100):
+            if not kb.block_task(conn, build, reason="probe restart", kind="transient"):
+                raise RuntimeError("could not block the first Build attempt")
+        with _clock(T0 + 150):
+            check = kb.create_task(conn, title="[verify:code] Restarted unit", tenant=workstream, assignee="factonio",
+                                   skills=["factonio:verify-code"], body=body)
+        _run(conn, check, T0 + 200 + shift, T0 + 200 + shift + CHECK, {"verdict": "reject"})
+        kb.link_tasks(conn, build, check)  # after its run: a blocked parent would have held the check back
+        with _clock(T0 + RESTART - 1000):
+            if not kb.unblock_task(conn, build):
+                raise RuntimeError("could not unblock the Build")
+        if stage != "ready":
+            _run(conn, build, T0 + RESTART, None if stage == "running" else T0 + RESTART + 50, {"phase": "build", **pr})
+        if stage == "lane":
+            with _clock(T0 + RESTART + 60):
+                lane = kb.create_task(conn, title="[verify:behavior] Restarted unit", tenant=workstream,
+                                      assignee="factonio", skills=["factonio:verify-behavior"], body=body,
+                                      parents=[build])
+            _run(conn, lane, T0 + RESTART + 100, T0 + RESTART + 140, {"verdict": "pass"})
+    return build
+
+
 # --- reads (fresh interpreter each) ---------------------------------------------------------------------------------
 
 
@@ -296,8 +339,28 @@ def run_probe(home: Path) -> dict[str, Any]:
           {"build_started_ms": retry_ms, "build_ended_ms": None, "card_active_seconds": 0, "card_anchor_ms": retry_ms,
            "unit_active_seconds": 0, "unit_live_anchors_ms": [retry_ms], "rounds": 1}, running)
     check("restart: repeated fresh reads serve identical units", True, clocks["repeat_identical"])
+
+    mixed = [(f"ws-mixed-{stage}-{i}", stage, shift) for stage in MIXED_STAGES for i, shift in enumerate((0, 5000))]
+    for ws, stage, shift in mixed:
+        _child(home, "--_seed", "mixed", ws, stage, str(shift))
+    served = _fresh_read(home, [ws for ws, _, _ in mixed])
+    restart_ms = (T0 + RESTART) * 1000
+    want = {"ready": (0, []), "running": (0, [restart_ms]), "done": (50, []), "lane": (90, [])}
+    observed = {ws: _mixed_clock(served[ws][0]) for ws, _, _ in mixed}
+    for ws, stage, shift in mixed:
+        check(f"same-Card restart after a Code Check ({stage}, check moved {shift}s): the Unit clock counts only the "
+              "restarted execution; the Code Check keeps its own duration",
+              {"unit": want[stage], "check_seconds": CHECK}, observed[ws])
+    check("same-Card restart: repeated fresh reads serve identical units", True, served["repeat_identical"])
     return {"pass": all(c["ok"] for c in checks), "checks": checks,
-            "facts": {"pending": before, "pass": after, "restart": {"done": done, "shifted": shifted, "live": running}}}
+            "facts": {"pending": before, "pass": after, "restart": {"done": done, "shifted": shifted, "live": running},
+                      "mixed": observed}}
+
+
+def _mixed_clock(unit: dict[str, Any]) -> dict[str, Any]:
+    cards = [c for r in unit["rounds"] for c in r["cards"]]
+    check = next(c["active_seconds"] for c in cards if c["phase"] == "verify-code")
+    return {"unit": (unit["active_seconds"], unit["live_anchors_ms"]), "check_seconds": check}
 
 
 def panel_facts(home: Path, code: Path) -> dict[str, dict[str, Any]]:
@@ -341,6 +404,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args._seed:
         kind, *rest = args._seed
         result: Any = seed_panel(Path(os.environ["HOME"])) if kind == "panel" else \
+            seed_mixed(rest[0], rest[1], int(rest[2])) if kind == "mixed" else \
             seed_restart(rest[0], int(rest[1]), rest[2] == "1")
         print(json.dumps(result))
         return 0

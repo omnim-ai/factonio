@@ -88,6 +88,7 @@ from .workstream_units import (
     UNIT_STAGES,
     WorkstreamFacts,
     card_attempts,
+    current_iteration,
     card_view,
     change_view,
     checks_view,
@@ -150,14 +151,15 @@ _AI_TALLIES: tuple[tuple[str, str], ...] = (("verify-code", "Code"), ("verify-be
 
 
 def unit_timers(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> dict[str, Any]:
-    """The unit's current-iteration clock, the `round_clock` of its newest round's cards: integer ``active_seconds``
-    of the ended current attempts and every open one's start as ``live_anchors_ms`` (ascending; parallel lanes each
-    count; ``anchor_epoch_ms`` the earliest, else ``None``), so live time = ``active_seconds + sum(now - a)``, exactly
-    the sum of those cards' timers: earlier rounds, earlier attempts and queue gaps never count, and missing evidence
-    serves ``active_seconds: None`` (no clock), never a zero. ``wall_seconds`` stays the unit's aggregate wall span
-    over every round (``0`` before any completion)."""
+    """The unit's current-iteration clock, the `round_clock` of its newest round's `current_iteration`: integer
+    ``active_seconds`` of the ended current attempts and every open one's start as ``live_anchors_ms`` (ascending;
+    parallel lanes each count; ``anchor_epoch_ms`` the earliest, else ``None``), so live time = ``active_seconds +
+    sum(now - a)``, exactly the sum of those cards' timers: earlier rounds, earlier attempts, checks run before a
+    same-Card Build restart and queue gaps never count, and missing evidence serves ``active_seconds: None`` (no
+    clock), never a zero. ``wall_seconds`` stays the unit's aggregate wall span over every round (``0`` before any
+    completion)."""
     rounds = unit_rounds(sorted(cards, key=chrono_key))
-    active, anchors = round_clock(rounds[-1] if rounds else (), attempts)
+    active, anchors = round_clock(current_iteration(rounds[-1], attempts) if rounds else (), attempts)
     wall, _ = completion_durations(cards, [])
     return {"active_seconds": active, "wall_seconds": wall or 0, "anchor_epoch_ms": anchors[0] if anchors else None,
             "live_anchors_ms": anchors}
