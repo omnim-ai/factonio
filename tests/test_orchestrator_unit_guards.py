@@ -61,9 +61,14 @@ def _rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any
 
 
 def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, body: str = "") -> None:
-    """``(id, title, workstream, status, run_metadata)`` cards on Hermes's real schema (via a first real spawn)."""
+    """``(id, title, workstream, status, run_metadata)`` cards on Hermes's real schema (via a first real spawn), each
+    Workstream with the Trail entry its start records first (Cards without one are a lost history)."""
     from hermes_cli.kanban_db_connect import connect_closing
 
+    from factonio import trail
+
+    for workstream in sorted({card[2] for card in cards}):
+        trail.record_transition("start_workstream", workstream=workstream, phase="build", why="seed", result="spawned")
     with connect_closing(db_path=_board()) as conn:
         for i, (card_id, title, workstream, status, meta) in enumerate(cards):
             skill = "factonio:define" if title.startswith("[define]") else "factonio:implement"

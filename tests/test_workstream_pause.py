@@ -451,7 +451,6 @@ class TestPauseRealDispatchBoundary(unittest.TestCase):
                 queued = _create(conn, "[build] queued")
             first = A.pause_workstream(WS)
             self.assertEqual(first["held"], [queued])
-            self.assertIn("pause", first["not_held"])
             with _board() as conn:
                 self.assertTrue(kb.reclaim_task(conn, requeued, reason="worker crashed"))
                 direct = kb.create_task(conn, title="[build] direct", assignee="factonio", tenant=WS)
@@ -548,7 +547,12 @@ class TestOneCardCreationPoint(unittest.TestCase):
             self.assertEqual(_count(), 0)
             with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board() as conn:
                 create_workstream_task(conn, workstream=WS, title="[build] locked", assignee="factonio")
-            self.assertEqual(_count(), 1)
+                create_workstream_task(conn, workstream=WS, title="[build] same spawn", assignee="factonio")
+            self.assertEqual(_count(), 2)  # one spawn's own Cards are not a lost history; a later spawn's are
+            with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board() as conn, \
+                    self.assertRaisesRegex(CardCreationRefused, "has Cards but no Decision Trail entries"):
+                create_workstream_task(conn, workstream=WS, title="[build] later", assignee="factonio")
+            self.assertEqual(_count(), 2)
 
     def test_only_the_hold_and_the_owners_resume_of_that_pause_are_exempt(self):
         from factonio.config.config import kanban_spawn_lock

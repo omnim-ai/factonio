@@ -147,10 +147,6 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
 
 # --- pause -----------------------------------------------------------------------------------------------------------
 
-NOT_HELD = ("Pause does not hold a Card Hermes restarts after its worker crashes, or one a running worker creates "
-            "directly with Hermes; run `hermes factonio pause {workstream}` again to hold them.")
-
-
 def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", board: Optional[str] = None
                      ) -> dict[str, Any]:
     """Pause one Workstream at its next transition (owner-only, idempotent): record ``pause_workstream``, then hold
@@ -196,7 +192,7 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
                         f"queued Cards failed ({exc}); run `hermes factonio pause {workstream}` again.",
                         paused=True, decision_id=row["id"])
     return {"ok": True, "workstream": workstream, "paused": True, "already_paused": not written,
-            "decision_id": row["id"], **evidence, "held": held, "not_held": NOT_HELD.format(workstream=workstream)}
+            "decision_id": row["id"], **evidence, "held": held}
 
 
 # --- resume facts ----------------------------------------------------------------------------------------------------

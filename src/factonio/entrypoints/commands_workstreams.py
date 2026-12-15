@@ -758,8 +758,8 @@ def _print_pause(res: dict[str, Any]) -> None:
         print(f"    {op.get('kind')} {op.get('url') or ''} (card {op.get('card_id') or '-'})".rstrip())
     if sent:
         print("  Factonio cannot recall what was already sent.")
-    if res.get("not_held"):
-        print(f"  {res['not_held']}")
+    print(f"  Not held: a Card Hermes restarts after its worker crashes, or one a running worker creates directly "
+          f"with Hermes; run `hermes factonio pause {res['workstream']}` again to hold them.")
 
 
 def _print_resume(res: dict[str, Any]) -> None:

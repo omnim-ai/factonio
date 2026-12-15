@@ -193,10 +193,10 @@ class TestPauseStateUnknown(unittest.TestCase):
                                  (before, rows))
 
     def test_the_cli_refuses_as_json_with_exit_1_and_no_traceback(self):
-        """UC9 through the real `hermes factonio` subprocess: `verify` and `status` always; `pause` and `resume`
-        only outside a Kanban worker (they are owner-only and refuse there before reading any store)."""
+        """UC9 and UC11 through the real `hermes factonio` subprocess: `verify` and `status` always; `pause` and
+        `resume` only outside a Kanban worker (they are owner-only and refuse there before reading any store)."""
         from factonio.config.config import in_worker_context
-        from tests.test_owner_cli_e2e import CLI, CLI_TIMEOUT, _hermes
+        from tests.test_owner_cli_e2e import CLI_TIMEOUT, _hermes
 
         owner = not in_worker_context()
         with _hermes() as h:
@@ -206,23 +206,32 @@ class TestPauseStateUnknown(unittest.TestCase):
                     "with connect_closing() as c:\n"
                     "    kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws')\n")
             subprocess.run([sys.executable, "-c", seed], env=h.env(), check=True, timeout=CLI_TIMEOUT)
+            argvs: list[tuple[str, ...]] = [
+                ("verify", h.slug, "--workstream", "acme-ws", "--branch", "feat", "--head-sha", "a" * 40),
+                *([("pause", "acme-ws"), ("resume", "acme-ws")] if owner else [])]
             trail_db = h.data / "trail.db"
             trail_db.unlink()
-            argvs: list[tuple[str, ...]] = [("verify", h.slug, "--workstream", "acme-ws", "--branch", "feat", "--head-sha", "a" * 40)]
-            if owner:
-                argvs += [("pause", "acme-ws"), ("resume", "acme-ws")]
-            for argv in argvs:
-                with self.subTest(argv=argv[0]):
-                    proc = subprocess.run([*CLI, *argv, "--json"], env=h.env(), capture_output=True, text=True,
-                                          timeout=CLI_TIMEOUT, check=False)
-                    self.assertNotIn("Traceback", proc.stderr)
-                    res = json.loads(proc.stdout)
-                    self.assertEqual((proc.returncode, res["ok"], res.get("blocked_by"), res["workstream"]),
-                                     (1, False, "state_unknown", "acme-ws"), res)
-            code, status = h.run("status", "--workstream", "acme-ws")
-            self.assertEqual((code, status["paused"]), (0, None), status)
-            self.assertIn("trail.db is missing", status["pause_error"])
+            self._cli_refuses(h, argvs, "trail.db is missing")
             self.assertFalse(os.path.lexists(trail_db))
+            trail_db.write_bytes(b"not a database" * 100)
+            self._cli_refuses(h, argvs, "trail.db is corrupt")
+            self.assertEqual(trail_db.read_bytes(), b"not a database" * 100)
+
+    def _cli_refuses(self, h: Any, argvs: list[tuple[str, ...]], problem: str) -> None:
+        from tests.test_owner_cli_e2e import CLI, CLI_TIMEOUT
+
+        for argv in argvs:
+            with self.subTest(argv=argv[0], problem=problem):
+                proc = subprocess.run([*CLI, *argv, "--json"], env=h.env(), capture_output=True, text=True,
+                                      timeout=CLI_TIMEOUT, check=False)
+                self.assertNotIn("Traceback", proc.stderr)
+                res = json.loads(proc.stdout)
+                self.assertEqual((proc.returncode, res["ok"], res.get("blocked_by"), res["workstream"]),
+                                 (1, False, "state_unknown", "acme-ws"), res)
+                self.assertIn(problem, res["error"])
+        code, status = h.run("status", "--workstream", "acme-ws")
+        self.assertEqual((code, status["paused"]), (0, None), status)
+        self.assertIn(problem, status["pause_error"])
 
 
 class TestResumeIncomplete(unittest.TestCase):

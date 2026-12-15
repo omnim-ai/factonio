@@ -25,6 +25,7 @@ from ..foundation.store_kanban import (
     board_file,
     check_card_creation,
     create_workstream_task,
+    created_in_this_hold,
     open_board_ro,
     open_kanban_ro,
     resolve_kanban_db_path,
@@ -130,10 +131,11 @@ def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any
 
 def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
     """``{paused, decision}`` of ``workstream`` from its newest pause / resume row, checked against board ``conn``;
-    `CardStateUnknown` when it cannot be established."""
+    `CardStateUnknown` when it cannot be established. Cards this very spawn created under its lock hold are not the
+    Workstream's history."""
     tasks = _read_board(conn, workstream)
     row, known = _read_trail(workstream)
-    if tasks and not known:
+    if not known and {str(t["id"]) for t in tasks} - created_in_this_hold():
         raise CardStateUnknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
     state = pause_state([row] if row is not None else [])
     if not state["paused"] and open_holds(tasks):

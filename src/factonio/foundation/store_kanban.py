@@ -248,6 +248,7 @@ CardGate = Callable[[Any, str, Optional[str]], Optional[str]]
 _CARD_GATE: list[CardGate] = []
 _SPAWN_LOCKS = threading.local()
 _OPEN_BOARDS = threading.local()
+_CREATED = threading.local()  # Cards this thread created under its current `kanban_spawn_lock` holds
 
 
 def register_card_gate(gate: CardGate) -> None:
@@ -267,10 +268,18 @@ def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
     """Record that this thread holds `kanban_spawn_lock` for ``kanban_db`` (only that lock calls this)."""
     key = os.path.realpath(kanban_db)
     _thread_list(_SPAWN_LOCKS).append(key)
+    created = len(_thread_list(_CREATED))
     try:
         yield
     finally:
         _thread_list(_SPAWN_LOCKS).remove(key)
+        del _thread_list(_CREATED)[created:]
+
+
+def created_in_this_hold() -> frozenset[str]:
+    """The Cards this thread created under the `kanban_spawn_lock` hold it is in: one spawn's own earlier Cards,
+    which are not a Workstream's history (a multi-Card spawn of a new Workstream records its Trail row last)."""
+    return frozenset(_thread_list(_CREATED))
 
 
 def _board_identity(path: Path) -> tuple[int, int]:
@@ -415,7 +424,9 @@ def create_workstream_task(
         require_reasoning_effort_support([effort])
         kwargs["reasoning_effort"] = effort
     _require_card_creation(conn, workstream, resume_of=resume_of, pause_hold=pause_hold)
-    return kb.create_task(conn, tenant=workstream, **kwargs)
+    task_id = kb.create_task(conn, tenant=workstream, **kwargs)
+    _thread_list(_CREATED).append(str(task_id))
+    return task_id
 
 
 def task_workstream(task: Any) -> str:
