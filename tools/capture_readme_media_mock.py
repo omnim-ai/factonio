@@ -627,7 +627,7 @@ export const LANE_MAINTENANCE = [maintRejection(314, 'merged', 2880), maintRejec
   actions: V2_INBOX.items.find(i => i.kind === 'approve_harness').actions, lane: 'maintenance', lane_reason: 'No workstream is waiting on this harness.' }];
 const laned = (i) => ({ ...i, lane: i.needs_you ? 'needs_you' : 'handled', lane_reason: null });
 /** A unit with nothing waiting on the owner: no need, and no stage that needs attention (the calm scene has no warn tone). */
-const calmUnit = (u) => ({ ...u, need: null, spine: u.spine.map(s => (s === 'warn' ? 'pass' : s)),
+const calmUnit = (u) => ({ ...u, ...('merge_state' in u ? {} : { landable: fixtureLandable(u) }), need: null, spine: u.spine.map(s => (s === 'warn' ? 'pass' : s)),
   ...(u.stage_flow ? { stage_flow: u.stage_flow.map(s => (s.status === 'warn' ? { ...s, status: 'pass' } : s)) } : {}) });
 /** A workstream (summary or detail) with nothing waiting on the owner: no needs, no unit need, not `needs_you`. */
 const calmWs = (w) => {
@@ -679,14 +679,18 @@ const STATE_BADGE = { attention: 'Rejected', needs_input: 'Needs reply', human: 
 const STATE_ACTIVITY = { attention: 'attention', running: 'running', gate_wait: 'running', queued: 'queued' };
 const KIND_REASON = { land_change: 'Merge Gate ready: land #352', approve_design: 'Design waits for your approval',
   approve_harness: 'Harness waits for your approval', publish_change: 'Verified branch ready to publish', review_rejection: 'AI review rejected' };
+/** A fixture unit's Merge Gate readiness: its fixture-only `landable` fact, else its served `merge_gate.ready_to_land`,
+ * else a `land_change` need (removing a need never removes readiness: `calmUnit` keeps it as `landable`). */
+const fixtureLandable = (u) => u.landable ?? u.merge_gate?.ready_to_land ?? u.need?.kind === 'land_change';
 const fixtureMergeState = (u, merged, change) => merged ? 'merged' : !change ? 'not_started' : u.spine[2] !== 'pass' ? 'held'
-  : u.spine[3] === 'running' ? 'checking' : u.need?.kind === 'land_change' ? 'ready' : 'held';
-const servedUnit = (u) => {
-  if ('merge_state' in u) return u;
+  : u.spine[3] === 'running' ? 'checking' : fixtureLandable(u) ? 'ready' : 'held';
+const servedUnit = (fixture) => {
+  if ('merge_state' in fixture) return fixture;
+  const { landable: _landable, ...u } = fixture;
   const merged = u.state === 'merged' || u.change?.state === 'merged';
   const base = u.change ?? (merged ? { forge: 'github', change_id: Number(String(u.key).split(':')[1]) || 1, url: null, head_sha: null } : null);
   const change = base && { merged_ms: null, ...base, ...(merged ? { state: 'merged' } : {}) };
-  const merge_state = fixtureMergeState(u, merged, change);
+  const merge_state = fixtureMergeState(fixture, merged, change);
   const last = merged ? 'pass' : u.spine[3] === 'pass' ? 'pending' : u.spine[3];
   const badge = merged ? 'Merged' : change?.state === 'closed' ? 'Closed' : SERVED_BADGES.has(u.badge) ? u.badge
     : ({ ready: 'Ready to merge', checking: 'Checking' })[merge_state] ?? STATE_BADGE[u.state]
@@ -694,7 +698,7 @@ const servedUnit = (u) => {
   const activity = merged ? 'merged' : u.need || ['human', 'needs_input'].includes(u.state) ? 'needs_you'
     : change?.state === 'closed' ? 'closed' : STATE_ACTIVITY[u.state] ?? 'waiting';
   return { ...u, spine: [...u.spine.slice(0, 3), last], badge, tone: merged ? 'ok' : u.tone === 'ok' ? 'info' : u.tone, change, merge_state, activity,
-    ...(u.stage_flow ? { stage_flow: u.stage_flow.map((s, i) => (i === 3 ? { ...s, status: last } : s)) } : {}),
+    ...(u.stage_flow ? { stage_flow: u.stage_flow.map((s, i) => (i === 3 ? { ...s, status: last, ...(last === 'pending' ? { ended_ms: null } : {}) } : s)) } : {}),
     ...(u.merge_gate ? { merge_gate: { ...u.merge_gate, state: merged ? 'pass' : u.merge_gate.state === 'pass' ? 'pending' : u.merge_gate.state } } : {}) };
 };
 const servedItem = (i) => ('reason' in i ? i : { ...i, reason: i.needs_you ? KIND_REASON[i.kind] ?? null : null });

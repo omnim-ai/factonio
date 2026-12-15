@@ -425,6 +425,30 @@ class TestServedLocalChange(unittest.TestCase):
         _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(ws.with_attention(detail, {}), []))
 
 
+class TestCaptureFixturesServedContract(unittest.TestCase):
+    """The README capture fixtures serve the Merge Gate the way `workstream_units` does (`servedPayload`)."""
+
+    def test_a_green_landable_change_reads_ready_with_or_without_a_need_and_a_pending_gate_never_ended(self):
+        from tests.test_desktop_plugin import _HAS_NODE, _shim_probe
+        if not _HAS_NODE:
+            self.skipTest("node is required for the capture fixtures")
+        v2 = _shim_probe()["v2"]
+        details = [u for model, p in v2.values() if model == "WorkstreamDetailResponse" for u in p["units"]]
+        self.assertTrue(any(u["stage_flow"][3]["status"] == "pending" for u in details))
+        for unit in details:
+            if unit["stage_flow"][3]["status"] == "pending":
+                self.assertIsNone(unit["stage_flow"][3]["ended_ms"], unit["key"])
+        for scene, want in (("pass", "ready"), ("fastpath", "ready"), ("blocked", "held"), ("pending", "held")):
+            listed = v2[f"verify-{scene} /v2/workstreams?scope=session"][1]["workstreams"][0]["units"][0]
+            [detail] = v2[f"verify-{scene} /v2/workstreams/omnim-ai-factonio-search-filters"][1]["units"]
+            for unit in (listed, detail):
+                self.assertEqual(unit["merge_state"], want, scene)
+        for surface in ("sidebar", "dashboard"):  # the calm scene drops the land_change need, never the readiness
+            [calm] = [u for w in v2[f"calm/{surface} /v2/workstreams?scope=global"][1]["workstreams"]
+                      for u in w["units"] if u["key"] == "pr:352"]
+            self.assertEqual((calm["need"], calm["merge_state"], calm["badge"]), (None, "ready", "Ready to merge"))
+
+
 class TestRailBackendProbe(unittest.TestCase):
     """`tools/rail_backend_probe.py`, the Behavior Check's self-contained backend setup, run end to end: real Kanban /
     trail / gate stores in a throwaway home, read through the real router in fresh interpreters."""
