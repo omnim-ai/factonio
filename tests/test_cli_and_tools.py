@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -1644,7 +1645,18 @@ def _focus_module() -> Any:
 
 # A stand-in browser for `--remote-debugging-pipe`: answers one CDP command read on fd 3 with a reply on fd 4, or
 # (`FAKE_CHROME_FAIL` set) reports a startup error on stderr and exits 3 before reading anything.
-_FAKE_BROWSER = """import json, os, sys
+_FAKE_BROWSER = """import json, os, signal, sys, time
+if os.environ.get("FAKE_CHROME_HELPER") and os.fork() == 0:  # a helper that ignores SIGTERM and keeps writing the profile
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.close(3)
+    os.close(4)
+    prof = os.path.join([a.split("=", 1)[1] for a in sys.argv if a.startswith("--user-data-dir=")][0], "Default")
+    os.makedirs(prof, exist_ok=True)
+    with open(os.environ["FAKE_CHROME_HELPER"], "w") as f:
+        f.write(str(os.getpid()))
+    for n in range(10**9):
+        open(os.path.join(prof, str(n % 50)), "w").close()
+        time.sleep(0.001)
 if os.environ.get("FAKE_CHROME_FAIL"):
     sys.stderr.write("fake-chrome: error while loading shared libraries: libnss3.so\\n")
     sys.exit(3)
@@ -1706,6 +1718,53 @@ class TestCdpPipeLaunch(unittest.TestCase):
             page.close()
         self.assertIn("exit status 3", str(raised.exception))
         self.assertIn("libnss3.so", str(raised.exception))
+
+    @staticmethod
+    def _kill_group(group: int) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, 9)
+
+    def _helper_run(self, fail: bool) -> tuple[Path, int]:
+        pid_file = self.browser.parent / "helper.pid"
+        with mock.patch.dict(os.environ, {"FAKE_CHROME_HELPER": str(pid_file), **({"FAKE_CHROME_FAIL": "1"} if fail else {})}):
+            page = self.mod.CdpPipe(str(self.browser), 800, 600)
+        profile = Path(page._profile)
+        try:
+            for _ in range(200):
+                if pid_file.exists() and pid_file.read_text():
+                    break
+                time.sleep(0.02)
+            if fail:
+                self.assertRaises(RuntimeError, page.send, "Browser.getVersion", page=False)
+            else:
+                page.send("Browser.getVersion", page=False)
+        finally:
+            page.close()
+        return profile, int(pid_file.read_text())
+
+    def test_close_kills_every_helper_and_removes_the_profile_it_was_writing(self):
+        for fail in (False, True):  # a normal run and a browser that dies at startup leaving its helper behind
+            with self.subTest(fail=fail), mock.patch.object(self.mod, "GROUP_EXIT_TIMEOUT_S", 1.0):
+                profile, helper = self._helper_run(fail)
+                self.assertFalse(profile.exists())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(helper, 0)
+
+    def test_close_surfaces_a_process_group_that_outlives_sigkill_and_keeps_its_profile(self):
+        pid_file = self.browser.parent / "helper.pid"
+        with mock.patch.dict(os.environ, {"FAKE_CHROME_HELPER": str(pid_file)}):
+            page = self.mod.CdpPipe(str(self.browser), 800, 600)
+        group, profile = page._proc.pid, Path(page._profile)
+        self.addCleanup(self._kill_group, group)
+        page.send("Browser.getVersion", page=False)
+        real = os.killpg
+        with mock.patch.object(self.mod.os, "killpg", lambda pg, sig: real(pg, sig) if sig == 0 else None), \
+                mock.patch.object(self.mod, "GROUP_EXIT_TIMEOUT_S", 0.2), self.assertRaisesRegex(RuntimeError, "outlived SIGKILL"):
+            page.close()
+        self.assertTrue(profile.is_dir())  # never deleted under a live writer
+        real(group, 9)
+        page.close()  # retrying once the group is gone reaps it and removes the profile
+        self.assertFalse(profile.exists())
 
 
 class TestFocusProbeCli(unittest.TestCase):

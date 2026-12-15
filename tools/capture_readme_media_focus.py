@@ -25,6 +25,8 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -129,7 +131,7 @@ class CdpPipe:
     """A headless Chromium driven over `--remote-debugging-pipe` (NUL-delimited CDP JSON on fds 3 / 4)."""
 
     def __init__(self, chrome: str, width: int, height: int) -> None:
-        self._profile = tempfile.TemporaryDirectory(prefix="factonio-focus-")
+        self._profile = tempfile.mkdtemp(prefix="factonio-focus-")
         cmd_r, cmd_w = os.pipe()
         res_r, res_w = os.pipe()
         # Chrome reads commands on fd 3 and writes results on fd 4; lift the child's ends above both first.
@@ -137,11 +139,20 @@ class CdpPipe:
         for fd in (cmd_r, res_w):
             os.close(fd)
         args = [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--remote-debugging-pipe", "--no-first-run",
-                "--no-default-browser-check", f"--user-data-dir={self._profile.name}", f"--window-size={width},{height}", "about:blank"]
+                "--no-default-browser-check", f"--user-data-dir={self._profile}", f"--window-size={width},{height}", "about:blank"]
         # The browser's stderr goes to a file (never a pipe it could fill) so a startup failure can be reported.
         self._stderr = tempfile.TemporaryFile()
-        self._proc = subprocess.Popen([sys.executable, "-c", _EXEC_ON_FDS_3_4, str(child_r), str(child_w), *args],
-                                      pass_fds=(child_r, child_w), stdout=subprocess.DEVNULL, stderr=self._stderr)
+        try:
+            # Its own session: the browser and every helper it forks share one process group this probe owns.
+            self._proc = subprocess.Popen([sys.executable, "-c", _EXEC_ON_FDS_3_4, str(child_r), str(child_w), *args],
+                                          pass_fds=(child_r, child_w), stdout=subprocess.DEVNULL, stderr=self._stderr,
+                                          start_new_session=True)
+        except BaseException:
+            for fd in (child_r, child_w, cmd_w, res_r):
+                os.close(fd)
+            self._stderr.close()
+            shutil.rmtree(self._profile)
+            raise
         os.close(child_r)
         os.close(child_w)
         self._out, self._in = cmd_w, res_r
@@ -218,16 +229,51 @@ class CdpPipe:
         return dict(self.evaluate(FOCUS_JS))
 
     def close(self) -> None:
+        """Stop the browser's whole process group, then delete the profile; idempotent, so a raised error can be retried.
+
+        Chromium's helpers (zygote, renderer, network service) outlive the browser process and keep writing the
+        profile, so the group must be empty before the profile is removed. A group that survives SIGKILL raises and
+        keeps the profile rather than deleting it under a live writer."""
         for fd in (self._out, self._in):
-            os.close(fd)
-        self._proc.terminate()
-        try:
-            self._proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait()
+            if fd >= 0:
+                os.close(fd)
+        self._out = self._in = -1
+        _stop_group(self._proc)
         self._stderr.close()
-        self._profile.cleanup()
+        if os.path.lexists(self._profile):
+            shutil.rmtree(self._profile)
+
+
+# Seconds a signalled process group may take to exit before escalating (SIGTERM) or giving up (SIGKILL).
+GROUP_EXIT_TIMEOUT_S = 10.0
+
+
+def _group_gone(pgid: int, timeout_s: float) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+
+
+def _stop_group(proc: subprocess.Popen[bytes]) -> None:
+    """SIGTERM, then SIGKILL, the process group `proc` leads (its pid); reap `proc`; raise if any member survives."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=GROUP_EXIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            continue
+        if _group_gone(proc.pid, GROUP_EXIT_TIMEOUT_S):
+            return
+    raise RuntimeError(f"Chromium process group {proc.pid} outlived SIGKILL; its profile is kept")
 
 
 Check = Callable[[dict[str, Any]], bool]
