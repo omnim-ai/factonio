@@ -893,8 +893,9 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
                 live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
                 bases: dict[str, Hashable] = {
-                    n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
-                        json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
+                    n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]")
+                    for n in names_all}
                 grained = _grain_versions(bases, grain)
                 shares: dict[str, metrics.StatusShare] = {}
 
