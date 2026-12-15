@@ -75,6 +75,27 @@ def _dispatch(spawned: list[str], ticks: int = 3) -> None:
             kbd.dispatch_once(conn, spawn_fn=spawn)
 
 
+def _run_concurrently(*fns: Any) -> list[Any]:
+    """Run ``fns`` in parallel threads; return their results in order and re-raise the first worker exception."""
+    results: list[Any] = [None] * len(fns)
+    errors: list[BaseException] = []
+
+    def run(i: int, fn: Any) -> None:
+        try:
+            results[i] = fn()
+        except BaseException as exc:  # re-raised in the test thread below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(i, fn)) for i, fn in enumerate(fns)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    if errors:
+        raise errors[0]
+    return results
+
+
 def _register_repo(home: Path) -> tuple[Path, dict[str, Any]]:
     from factonio.repos import add_repo
 
@@ -209,6 +230,13 @@ class TestPauseCore(unittest.TestCase):
                 ({"panel_lanes": [lanes[0], "junk"]}, None)):
             with self.subTest(evidence=evidence):
                 self.assertEqual(round_card_ids(evidence), ids)
+        pair = {"verify_code_task_id": "c", "verify_behavior_task_id": "b"}
+        required, advisory = {"role": "required", "card_id": "s1"}, {"role": "advisory", "card_id": None}
+        for roster, ids in (({"reviewers": [required, advisory]}, ["c", "b", "s1"]),
+                            ({"reviewers": [{**required, "card_id": None}, advisory]}, None),
+                            ({"reviewers": [required, "junk"]}, None), ({"reviewers": None}, None), ("junk", None)):
+            with self.subTest(roster=roster):
+                self.assertEqual(round_card_ids({**pair, "specialists": roster}), ids)
 
     def test_any_unknown_fact_refuses(self):
         from factonio.verification.pause import resume_plan
@@ -521,6 +549,47 @@ class TestOneCardCreationPoint(unittest.TestCase):
                         sk.create_workstream_task(conn, workstream=OTHER, title="[build] other", assignee="factonio")
             self.assertEqual(_count(), before)
 
+    def test_a_failed_pause_state_read_raises_the_retryable_state_unknown_error(self):
+        """Regression (Code Check rejects t_74893a9d, t_6ae9666b): it was a plain refusal resume treated as final."""
+        import sqlite3
+
+        from factonio.config.config import kanban_spawn_lock
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator import pause as P
+
+        with isolated_hermes_home(stores=True):
+            with kanban_spawn_lock(sk.resolve_kanban_db_path(None)), sk.open_board() as conn, \
+                    mock.patch.object(P, "latest_pause_rows", side_effect=sqlite3.OperationalError("busy")), \
+                    self.assertRaisesRegex(sk.CardStateUnknown, "state_unknown") as caught:
+                sk.create_workstream_task(conn, workstream=WS, title="[build] x", assignee="factonio")
+            self.assertIsInstance(caught.exception, sk.CardCreationRefused)  # spawn paths keep their refusal text
+            self.assertEqual(_count(), 0)
+
+    def test_only_start_creates_a_missing_trail_and_only_with_its_entry_before_its_first_card(self):
+        from factonio import trail
+        from factonio.orchestrator import pause_actions as A, spawn_build_card, start_workstream
+
+        with isolated_hermes_home(stores=True) as home:
+            entry = _register_repo(home)[1]
+            path = trail.trail_db_path()
+            path.unlink()  # a fresh install: an initialized board, no Factonio Card, no trail.db
+            for refused in (lambda: A.pause_workstream(WS), lambda: A.resume_workstream(WS)):
+                self.assertEqual(refused()["blocked_by"], "state_unknown")
+            with self.assertRaisesRegex(ValueError, "state_unknown"):
+                spawn_build_card(entry["slug"], WS, "u", "body")
+            self.assertEqual((_count(), path.exists()), (0, False))
+            started = start_workstream(entry["slug"], "Fresh", mode="quick")
+            rows = trail.query_decisions(limit=50)
+            self.assertEqual([(r["decision"], r["card_id"]) for r in rows], [("start_workstream", started["task_id"])])
+            self.assertEqual(_count(), 1)
+            path.unlink()  # its Cards are on the board, its Trail entries are gone: lost state, never "never paused"
+            ws = started["workstream"]
+            with self.assertRaisesRegex(ValueError, "state_unknown"):
+                spawn_build_card(entry["slug"], ws, "u", "body")
+            with self.assertRaisesRegex(ValueError, "state_unknown"):
+                start_workstream(entry["slug"], "Again", mode="quick")
+            self.assertEqual((A.pause_workstream(ws)["blocked_by"], _count(), path.exists()), ("state_unknown", 1, False))
+
     def test_a_missing_or_unreadable_trail_refuses_every_card_including_a_workstreams_first(self):
         """Regression (Behavior Check reject t_920c004a): no first-Card exception."""
         from factonio import trail
@@ -707,12 +776,7 @@ class TestResumeIsIdempotent(unittest.TestCase):
             with _board() as conn:
                 queued = _create(conn, "[build] queued")
             A.pause_workstream(WS)
-            results: list[dict[str, Any]] = []
-            threads = [threading.Thread(target=lambda: results.append(A.resume_workstream(WS))) for _ in range(4)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+            results = _run_concurrently(*[partial(A.resume_workstream, WS)] * 4)
             again = A.resume_workstream(WS)
             self.assertEqual(len(_rows("resume_workstream")), 1)
             self.assertEqual(sorted(r["already_resumed"] for r in results), [False, True, True, True])
@@ -872,6 +936,75 @@ class TestOneBoardLockDecides(unittest.TestCase):
                 A.resume_workstream(WS)
             self.assertTrue(locked["latest"] and all(locked["latest"]), locked)
             self.assertEqual(locked["all"], [False, True])  # the unlocked read is only the never-paused hint
+
+
+class TestPauseIsBoardScoped(unittest.TestCase):
+    """Regression (Code Check rejects t_6ae9666b, t_74893a9d): a pause held another board that resume never
+    released. The pause entry records its board; holds live and are released only there."""
+
+    def test_holds_are_created_and_released_only_on_the_pause_board(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_boards import create_board
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.config.config import kanban_spawn_lock
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator import pause as P, pause_actions as A, pause_reconcile as R
+
+        with isolated_hermes_home(stores=True):
+            create_board("other")
+            with _board() as conn:
+                held = _create(conn, "[build] board A")
+            with connect_closing(board="other") as conn:
+                elsewhere = _create(conn, "[build] board B")
+            paused = A.pause_workstream(WS)
+            [row] = _rows("pause_workstream")
+            self.assertEqual(row["evidence"]["board"], os.path.realpath(sk.resolve_kanban_db_path(None)))
+            again = A.pause_workstream(WS, board="other")
+            self.assertEqual((again["already_paused"], again["decision_id"]), (True, paused["decision_id"]))
+            self.assertEqual(R.reconcile_holds(board="other"), {"held": []})
+            with connect_closing(board="other") as conn:
+                self.assertEqual((P.open_hold_ids(conn, WS), kb.get_task(conn, elsewhere).status), ([], "ready"))
+                run_id = kb.claim_task(conn, elsewhere).current_run_id
+            self.assertFalse(P.park_claim(elsewhere, run_id, board="other"))
+            with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
+                    self.assertRaisesRegex(sk.CardCreationRefused, "is paused"):
+                sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
+            wrong = A.resume_workstream(WS, board="other")
+            self.assertEqual((wrong["ok"], _rows("resume_workstream"), _status(held)), (False, [], "todo"))
+            self.assertIn("board", wrong["error"])
+            done = A.resume_workstream(WS)
+            self.assertEqual((done["ok"], done["resume_incomplete"], _status(held)), (True, False, "ready"))
+            self.assertEqual(_rows("resume_workstream")[0]["evidence"]["board"], row["evidence"]["board"])
+            self.assertEqual(R.reconcile_holds(board="other"), {"held": []})
+            with connect_closing(board="other") as conn:
+                self.assertEqual(P.open_hold_ids(conn, WS), [])
+            moved = A.pause_workstream(WS, board="other")  # after a finished resume any board may pause anew
+            [row] = [r for r in _rows("pause_workstream") if r["id"] == moved["decision_id"]]
+            self.assertEqual((moved["already_paused"], row["evidence"]["board"]),
+                             (False, os.path.realpath(sk.resolve_kanban_db_path("other"))))
+            self.assertEqual((R.reconcile_holds(), _status(held)), ({"held": []}, "ready"))
+
+    def test_an_unfinished_resume_on_its_board_refuses_creation_everywhere(self):
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio.config.config import kanban_spawn_lock
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            create_board("other")
+            with _board() as conn:
+                _create(conn, "[build] queued")
+            A.pause_workstream(WS)
+            with mock.patch.object(A, "release_holds", side_effect=RuntimeError("crash")), \
+                    self.assertRaisesRegex(RuntimeError, "crash"):
+                A.resume_workstream(WS)
+            with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
+                    self.assertRaisesRegex(sk.CardCreationRefused, "incomplete resume"):
+                sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
+            self.assertFalse(A.pause_workstream(WS, board="other")["ok"])
+            self.assertEqual(len(_rows("pause_workstream")), 1)
 
 
 class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
@@ -1170,11 +1303,7 @@ class TestResumeRecoversExactlyOnce(unittest.TestCase):
 
         with self._paused_with_finished_build() as ctx:
             self._crash_resume_before_finish()
-            workers = [threading.Thread(target=fn) for fn in (lambda: A.resume_workstream(WS), R.reconcile_holds) * 2]
-            for t in workers:
-                t.start()
-            for t in workers:
-                t.join()
+            _run_concurrently(*(partial(A.resume_workstream, WS), R.reconcile_holds) * 2)
             self.assertEqual((len(ctx["calls"]), _status(ctx["queued"])), (1, "ready"))
 
     def test_another_units_check_at_the_same_commit_does_not_suppress_verification(self):
@@ -1315,6 +1444,33 @@ class TestResumeRecoversExactlyOnce(unittest.TestCase):
                 self.assertTrue(P.open_hold_ids(conn, WS))
             self.assertEqual((_status(ctx["queued"]), len(first["started"]), len(ctx["calls"])), ("todo", 2, 1))
 
+    def test_a_pause_during_the_start_is_reported_by_the_resume(self):
+        from factonio.orchestrator import pause_actions as A
+
+        with self._paused_with_finished_build() as ctx:
+            def pause_meanwhile(repo_spec: str, ws: str, **kw: Any) -> dict[str, Any]:
+                self.assertTrue(A.pause_workstream(WS)["ok"])
+                return {"ok": False, "error": "paused meanwhile"}
+
+            with mock.patch("factonio.orchestrator.spawn_verification_pair", side_effect=pause_meanwhile):
+                res = A.resume_workstream(WS)
+            newer = A.pause_workstream(WS)  # already paused: names the pause that superseded this resume
+            self.assertEqual((res["paused"], res["paused_by"], _status(ctx["queued"])),
+                             (True, newer["decision_id"], "todo"))
+            self.assertEqual(len(_rows("pause_workstream")), 2)
+
+    def test_each_branch_head_is_resolved_once_per_resume_pass(self):
+        from factonio.orchestrator import pause_actions as A
+
+        with self._paused_with_finished_build() as ctx:
+            with _board() as conn:  # two held checks of the finished Build's branch
+                for _ in range(2):
+                    _verify_card(conn, ctx["entry"], "feat/c", ctx["head"])
+            with mock.patch.object(A, "live_head", wraps=A.live_head) as heads:
+                res = A.resume_workstream(WS)
+            self.assertEqual(res["resume_incomplete"], False)
+            self.assertEqual(heads.call_count, 2)  # one branch, two passes (plan, then the re-check at release)
+
     def test_a_pending_start_survives_a_new_pause_and_starts_once_after_it(self):
         from factonio.orchestrator import pause_actions as A
 
@@ -1404,6 +1560,84 @@ class TestVerificationRechecksThePause(unittest.TestCase):
             self.assertEqual({c["card_id"] for c in second["started"]}, {c["id"] for c in cards})
             self.assertEqual((second["resume_incomplete"], third["started"], len(_rows("spawn_verify"))),
                              (False, [], 1))
+
+    @contextlib.contextmanager
+    def _paused_finished_feature(self) -> Iterator[dict[str, Any]]:
+        """`_feature` whose Build finished while the Workstream was paused, with a queued Card held."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio.orchestrator import pause_actions as A
+
+        with self._feature() as ctx:
+            with _board() as conn:
+                kb.claim_task(conn, ctx["build"])
+                ctx["queued"] = _create(conn, "[build] queued")
+            A.pause_workstream(WS)
+            with _board() as conn:
+                kb.complete_task(conn, ctx["build"], result="ok", summary="done", force=True, metadata={
+                    "branch": "feat", "head_sha": ctx["head"], "base_branch": "main", "repo": ctx["entry"]["repo"]})
+            yield ctx
+
+    def test_a_failed_pause_read_at_creation_keeps_the_verification_due_and_the_hold(self):
+        """Regression (Code Check rejects t_74893a9d, t_6ae9666b): the read failed, a second read succeeded, the
+        start was classed a final refusal and resume released the hold with no Verification."""
+        import sqlite3
+
+        from factonio.orchestrator import pause as P, pause_actions as A, pause_reconcile as R, verify as V
+
+        real = V.create_verify_card
+
+        def failed_read(ctx: Any, conn: Any, **kw: Any) -> str:
+            with mock.patch.object(P, "latest_pause_rows", side_effect=sqlite3.OperationalError("busy")):
+                return real(ctx, conn, **kw)
+
+        with self._paused_finished_feature() as ctx:
+            with mock.patch.object(V, "create_verify_card", side_effect=failed_read):
+                first = A.resume_workstream(WS)
+            self.assertEqual((first["resume_incomplete"], first["started"], self._verify_cards()), (True, [], []))
+            self.assertFalse(any("nothing retries it" in n for n in first["next_steps"]), first["next_steps"])
+            R.reconcile_holds()
+            self.assertEqual(_status(ctx["queued"]), "todo")
+            second = A.resume_workstream(WS)
+            self.assertEqual((second["resume_incomplete"], _status(ctx["queued"])), (False, "ready"))
+            self.assertEqual(sorted(c["title"].split()[0] for c in self._verify_cards()),
+                             ["[verify:behavior]", "[verify:code]"])
+
+    def test_a_missing_required_specialist_keeps_resume_incomplete_and_the_next_creates_only_it(self):
+        """Regression (Code Check reject t_6ae9666b): the built-in pair alone counted as a started round."""
+        from factonio.config.config import list_repos, save_repos_store
+        from factonio.orchestrator import pause_actions as A, verify as V
+
+        real = V.create_verify_card
+
+        def no_specialist(ctx: Any, conn: Any, **kw: Any) -> str:
+            if kw["skill"] == "factonio:verify-specialist":
+                raise OSError("disk full on the required specialist")
+            return real(ctx, conn, **kw)
+
+        def cards() -> list[str]:
+            with _board() as conn:
+                return [r[0] for r in conn.execute("SELECT title FROM tasks WHERE (title LIKE '[verify:%' OR title "
+                                                   "LIKE '[specialist:%') AND status != 'archived' ORDER BY rowid")]
+
+        with self._paused_finished_feature() as ctx:
+            repos = list_repos()
+            repos[ctx["entry"]["slug"]]["specialist_reviewers"] = [
+                {"id": "maint", "name": "Maintainability", "role": "required", "brief": "Flag duplication.",
+                 "model": None},
+                {"id": "style", "name": "Style", "role": "advisory", "brief": "Note naming.", "model": None}]
+            save_repos_store(repos)
+            with mock.patch.object(V, "create_verify_card", side_effect=no_specialist):
+                first = A.resume_workstream(WS)
+            self.assertEqual((first["resume_incomplete"], _status(ctx["queued"])), (True, "todo"))
+            before = cards()
+            self.assertEqual(sorted(t.split()[0] for t in before), ["[verify:behavior]", "[verify:code]"])
+            second = A.resume_workstream(WS)
+            after = cards()
+            self.assertEqual(after[:2], before)
+            self.assertEqual(sorted(t.split()[0] for t in after[2:]), ["[specialist:maint]", "[specialist:style]"])
+            self.assertEqual((second["resume_incomplete"], _status(ctx["queued"])), (False, "ready"))
+            self.assertEqual((A.resume_workstream(WS)["started"], cards()), ([], after))
 
     def test_a_seeded_panel_round_creates_only_its_missing_lanes(self):
         from factonio import orchestrator

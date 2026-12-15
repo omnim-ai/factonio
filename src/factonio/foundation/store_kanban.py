@@ -308,7 +308,7 @@ def open_board(board: Optional[str] = None) -> Iterator[Any]:
             _open_board_ids().remove(id(conn))
 
 
-def _board_file(conn: Any) -> Optional[str]:
+def board_file(conn: Any) -> Optional[str]:
     """The real path of the board file ``conn`` writes, ``None`` when it cannot be told (fails closed)."""
     try:
         rows = conn.execute("PRAGMA database_list").fetchall()
@@ -330,7 +330,7 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
     gate, reading the Workstream's governing pause / resume row under that lock, allows a Card. ``resume_of`` is the
     incomplete resume finishing its own start (the gate passes only that resume, never a pause); ``pause_hold`` is the
     single exemption from the gate, for the pause hold Card itself."""
-    board = _board_file(conn)
+    board = board_file(conn)
     if board is None or board not in _held_spawn_locks():
         raise CardCreationRefused("a Factonio Card is created only while holding kanban_spawn_lock for its board")
     if id(conn) not in _open_board_ids():

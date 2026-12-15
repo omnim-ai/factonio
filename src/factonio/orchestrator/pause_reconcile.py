@@ -128,24 +128,24 @@ def _start_note(card_id: Any, outcome: str, res: Mapping[str, Any]) -> str:
     return f"Verification for build {card_id} is waiting: {why}; run resume again to retry."
 
 def start_verification(workstream: str, row_id: Any, starts: list[Mapping[str, Any]], board: Optional[str]
-                       ) -> tuple[list[dict[str, Any]], list[str], set[tuple[str, Any]]]:
-    """Start the planned Verification ``starts`` of resume ``row_id``: ``(started, notes, refused)``, ``refused``
-    holding the ``(card_id, head_sha)`` a gate refused for good (only those may stay unstarted in a finished resume).
-    Called without the board lock (Verification takes it and re-checks the pause there)."""
+                       ) -> tuple[list[dict[str, Any]], list[str], dict[tuple[str, Any], str]]:
+    """Start the planned Verification ``starts`` of resume ``row_id``: ``(started, notes, outcomes)``, ``outcomes``
+    mapping each ``(card_id, head_sha)`` to its `start_outcome` (only a ``refused`` one, a gate's final refusal, may
+    stay unstarted in a finished resume). Called without the board lock (Verification takes it and re-checks the
+    pause there)."""
     started: list[dict[str, Any]] = []
     notes: list[str] = []
-    refused: set[tuple[str, Any]] = set()
+    outcomes: dict[tuple[str, Any], str] = {}
     for item in starts:
         outcome, res = _spawn(workstream, row_id, item, board)
-        if outcome == "refused":
-            refused.add((str(item["card_id"]), item.get("head_sha")))
+        outcomes[(str(item["card_id"]), item.get("head_sha"))] = outcome
         if outcome != "started":
             notes.append(_start_note(item["card_id"], outcome, res))
             continue
         started.extend({"card_id": c, "phase": p} for c, p in (
             (res.get("verify_code_task_id"), "verify-code"), (res.get("verify_behavior_task_id"), "verify-behavior"))
             if c)
-    return started, notes, refused
+    return started, notes, outcomes
 
 def evidence_of(row: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
     raw = row.get("evidence") if row is not None else None

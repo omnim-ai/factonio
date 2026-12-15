@@ -24,9 +24,11 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     BoardUnavailable,
     CardCreationRefused,
+    board_file,
     check_card_creation,
     create_workstream_task,
     open_board,
+    open_kanban_ro,
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
@@ -82,10 +84,38 @@ def open_hold_ids(conn: sqlite3.Connection, workstream: str) -> list[str]:
     return _open_holds(workstream_tasks(conn, workstream))
 
 
+def row_board(row: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The board (real path of its `kanban.db`) a pause / resume row recorded, ``None`` when it names none."""
+    evidence = row.get("evidence") if row is not None else None
+    board = evidence.get("board") if isinstance(evidence, Mapping) else None
+    return board if isinstance(board, str) and board else None
+
+
+def on_pause_board(conn: sqlite3.Connection, row: Mapping[str, Any]) -> bool:
+    """Whether ``conn`` is the board pause / resume ``row`` holds: holds are created, reconciled and released only
+    there. A row that records no board holds the board that reads it."""
+    board = row_board(row)
+    return board is None or board == board_file(conn)
+
+
+def hold_open(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any]) -> bool:
+    """Whether ``row``'s board still has an open hold Card for ``workstream`` (under a resume: `Resume incomplete`),
+    read through ``conn`` on that board, else read-only there. A missing pause board is ``state_unknown``."""
+    if on_pause_board(conn, row):
+        return bool(open_hold_ids(conn, workstream))
+    other = open_kanban_ro(str(row_board(row)), strict=True)
+    if other is None:
+        raise ValueError(f"state_unknown: the board {row_board(row)} that holds workstream {workstream!r} is missing")
+    with closing(other):
+        other.row_factory = sqlite3.Row
+        return bool(open_hold_ids(other, workstream))
+
+
 def holding_decision(conn: sqlite3.Connection, workstream: str, row: Optional[Mapping[str, Any]]) -> Optional[str]:
-    """The decision whose hold keeps ``workstream`` held: its pause, or its resume while that resume is incomplete;
-    ``None`` when nothing holds it. ``row`` is the Workstream's newest pause / resume row."""
-    if row is None:
+    """The decision whose hold keeps ``workstream`` held on ``conn``'s board: its pause, or its resume while that
+    resume is incomplete; ``None`` when nothing holds it there (another board's pause never holds this one).
+    ``row`` is the Workstream's newest pause / resume row."""
+    if row is None or not on_pause_board(conn, row):
         return None
     return str(row["id"]) if pause_state([row])["paused"] or open_hold_ids(conn, workstream) else None
 
@@ -172,11 +202,12 @@ def governing_row(conn: sqlite3.Connection, workstream: str) -> Optional[dict[st
 def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str]) -> Optional[str]:
     """The pause gate of the single Card creation point (`store_kanban.create_workstream_task`, which runs it under
     `kanban_spawn_lock`): refuses while the governing pause / resume row read here is a pause, or a resume whose hold
-    is still open, unless ``resume_of`` is that incomplete resume finishing its own start. A missing or unreadable
-    Trail raises (`governing_row`), for every Workstream including one with no Card yet."""
+    is still open on its board, unless ``resume_of`` is that incomplete resume finishing its own start. It refuses on
+    every board, not only the pause's. A missing or unreadable Trail raises (`governing_row`), for every Workstream
+    including one with no Card yet."""
     row = governing_row(conn, workstream)
-    hold_open = row is not None and bool(open_hold_ids(conn, workstream))
-    return gate_refusal(workstream, row, hold_open=hold_open, action="creating a Card", resume_of=resume_of)
+    unfinished = row is not None and not pause_state([row])["paused"] and hold_open(conn, workstream, row)
+    return gate_refusal(workstream, row, hold_open=unfinished, action="creating a Card", resume_of=resume_of)
 
 
 def require_start_state(conn: sqlite3.Connection, workstream: str) -> None:
@@ -250,11 +281,10 @@ def pause_snapshot(workstream: str, *, board: Optional[str] = None) -> Optional[
     ``pending_decisions``: ``status`` (``Paused`` / ``Resume incomplete``), ``decision_id``, ``paused_at_ms``,
     ``actor``, ``why``, ``running``, ``held``, ``forge_operations``, ``review_href``. Reads only; ``ValueError`` when
     the pause state cannot be read."""
-    from ..foundation.store_kanban import open_kanban_ro
-
     try:
         rows = latest_pause_rows([workstream])
-        conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
+        held_on = row_board(rows.get(workstream))  # the pause's own board, whichever board asks
+        conn = open_kanban_ro(held_on or resolve_kanban_db_path(board), strict=True)
         tasks: list[dict[str, Any]] = []
         if conn is not None:
             with closing(conn):

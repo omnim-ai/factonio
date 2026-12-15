@@ -77,10 +77,22 @@ def gate_refusal(workstream: str, row: Optional[Mapping[str, Any]], *, hold_open
             f"until the owner runs `hermes factonio resume {workstream}` again.")
 
 
+def _required_reviewer_ids(evidence: Mapping[str, Any]) -> list[Any]:
+    """The Card id of every ``required`` reviewer on the round's recorded specialist roster (``None`` for one never
+    created); a roster that is present but unreadable yields ``[None]``."""
+    roster = evidence.get("specialists")
+    if roster is None:
+        return []
+    reviewers = roster.get("reviewers") if isinstance(roster, Mapping) else None
+    if not isinstance(reviewers, list) or not all(isinstance(r, Mapping) for r in reviewers):
+        return [None]
+    return [r.get("card_id") for r in reviewers if r.get("role") == "required"]
+
+
 def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
     """Every Card a recorded Verification round (``spawn_verify`` evidence) requires: the Code Check, the Behavior
-    Check unless a Mechanical Checks receipt replaced it, and both Cards of every Panel lane; ``None`` when one is
-    missing (a partial round never counts as started)."""
+    Check unless a Mechanical Checks receipt replaced it, both Cards of every Panel lane, and every required reviewer
+    on its specialist roster; ``None`` when one is missing (a partial round never counts as started)."""
     lanes = evidence.get("panel_lanes")
     if isinstance(lanes, list) and lanes:
         pairs = [(lane.get("verify_code_task_id"), lane.get("verify_behavior_task_id"))
@@ -90,6 +102,7 @@ def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
         ids = [evidence.get("verify_code_task_id")]
         if evidence.get("blackbox_mode") != "mechanical_only":
             ids.append(evidence.get("verify_behavior_task_id"))
+    ids.extend(_required_reviewer_ids(evidence))
     return [str(i) for i in ids] if all(isinstance(i, str) and i for i in ids) else None
 
 
