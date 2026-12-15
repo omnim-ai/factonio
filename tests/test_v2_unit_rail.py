@@ -334,45 +334,49 @@ class TestLandingIndex(unittest.TestCase):
             card = {"local_target": rng.choice((target, target, target, None, "feat-x"))}
             self.assertIs(index.local_entry(card), ws_core.landed_local_entry(card, entries), (card, entries))
 
+    def _lookup_work(self, units: int) -> dict[str, int]:
+        """`LandingIndex` builds and matcher calls made inside `merged_ms` while projecting ``units`` merged PR and
+        ``units`` landed local units over ``units`` unrelated history rows; each unit's served date is checked."""
+        history = [{"repo": "acme/other", "number": n, "ts": T0} for n in range(1, units + 1)]
+        landed = [{"repo": "acme/api", "number": n, "ts": T0 + n} for n in range(1, units + 1)]
+        local = [{"repo": "acme/api", "number": None, "change_id": f"b{n}", "head_sha": SHA, "base_branch": "main",
+                  "ts": T0 + n} for n in range(units)]
+        cards = [_card(f"t_p{n}", "build", "done", T0 + n, pr=_pr(n)) for n in range(1, units + 1)]
+        cards += [_card(f"t_l{n}", "build", "done", T0 + n, local_target={
+            "repo": "acme/api", "branch": f"b{n}", "head_sha": SHA, "base_branch": "main"}) for n in range(units)]
+        work = {"builds": 0, "compares": 0}
+        in_lookup = False
+        real_ms, real_init = wu.merged_ms, ws_core.LandingIndex.__init__
+
+        def looked_up(*args: Any) -> Any:
+            nonlocal in_lookup
+            in_lookup = True
+            try:
+                return real_ms(*args)
+            finally:
+                in_lookup = False
+
+        def built(index: Any, merged: Any) -> None:
+            work["builds"] += 1
+            real_init(index, merged)
+
+        def counted(real: Any) -> Any:
+            def compare(*args: Any) -> bool:
+                work["compares"] += in_lookup
+                return real(*args)
+            return compare
+
+        with mock.patch.object(wu, "merged_ms", looked_up), mock.patch.object(ws_core.LandingIndex, "__init__", built), \
+                mock.patch.object(ws_core, "_merged_pr_matches", counted(ws_core._merged_pr_matches)), \
+                mock.patch.object(ws_core, "_landed_local_matches", counted(ws_core._landed_local_matches)):
+            served = ws.project_workstream(_facts(cards, meta={"merged_prs": history + landed + local}))["units"]
+        self.assertEqual(sorted(u["change"]["merged_ms"] for u in served),
+                         sorted(int(e["ts"] * 1000) for e in landed + local))
+        return work
+
     def test_merged_ms_lookup_work_grows_linearly_with_merged_units(self):
-        for units in (32, 64, 128):
-            history = [{"repo": "acme/other", "number": n, "ts": T0} for n in range(1, units + 1)]
-            landed = [{"repo": "acme/api", "number": n, "ts": T0 + n} for n in range(1, units + 1)]
-            locals_ = [{"repo": "acme/api", "number": None, "change_id": f"b{n}", "head_sha": SHA, "base_branch": "main",
-                        "ts": T0 + n} for n in range(units)]
-            cards = [_card(f"t_p{n}", "build", "done", T0 + n, pr=_pr(n)) for n in range(1, units + 1)]
-            cards += [_card(f"t_l{n}", "build", "done", T0 + n, local_target={
-                "repo": "acme/api", "branch": f"b{n}", "head_sha": SHA, "base_branch": "main"}) for n in range(units)]
-            work = {"builds": 0, "compares": 0}
-            in_lookup = False
-            real_ms, real_init = wu.merged_ms, ws_core.LandingIndex.__init__
-
-            def looked_up(*args: Any) -> Any:
-                nonlocal in_lookup
-                in_lookup = True
-                try:
-                    return real_ms(*args)
-                finally:
-                    in_lookup = False
-
-            def built(index: Any, merged: Any) -> None:
-                work["builds"] += 1
-                real_init(index, merged)
-
-            def counted(real: Any) -> Any:
-                def compare(*args: Any) -> bool:
-                    work["compares"] += in_lookup
-                    return real(*args)
-                return compare
-
-            with mock.patch.object(wu, "merged_ms", looked_up), mock.patch.object(ws_core.LandingIndex, "__init__", built), \
-                    mock.patch.object(ws_core, "_merged_pr_matches", counted(ws_core._merged_pr_matches)), \
-                    mock.patch.object(ws_core, "_landed_local_matches", counted(ws_core._landed_local_matches)):
-                served = ws.project_workstream(_facts(cards, meta={"merged_prs": history + landed + locals_}))["units"]
-            self.assertEqual(sorted(u["change"]["merged_ms"] for u in served),
-                             sorted([int((T0 + n) * 1000) for n in range(1, units + 1)]
-                                    + [int((T0 + n) * 1000) for n in range(units)]))
-            self.assertEqual(work, {"builds": 1, "compares": units}, units)  # one per local bucket hit, none per PR
+        for units in (32, 64, 128):  # one build; one in-bucket compare per local unit, none per PR unit
+            self.assertEqual(self._lookup_work(units), {"builds": 1, "compares": units}, units)
 
 
 class TestRailBackendProbe(unittest.TestCase):
