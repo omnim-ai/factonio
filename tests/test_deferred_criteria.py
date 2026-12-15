@@ -3,12 +3,17 @@ supersession of a deferral-only ``inconclusive`` Behavior Check, and the landing
 
 from __future__ import annotations
 
+import json
 import math
+import re
 import unittest
 from typing import Any
 
 from factonio.verification.deferred_criteria import (
+    DEFERRED_CRITERIA_FIELD,
     DEFERRED_CRITERIA_KINDS,
+    INCONCLUSIVE_CAUSE_DEFERRED,
+    INCONCLUSIVE_CAUSE_FIELD,
     LAND_STORES,
     deferral_ci_status,
     deferred_kinds,
@@ -16,6 +21,7 @@ from factonio.verification.deferred_criteria import (
     store_loss_refusal,
     superseded_card_ids,
 )
+from tests._env import PLUGIN_ROOT
 
 CHECKS = {"criterion": "CI concludes success."}
 REVIEW = {"criterion": "No unresolved review threads."}
@@ -265,6 +271,42 @@ class StoreLossRefusal(unittest.TestCase):
         self.assertIn("card(s) b are", str(lost))
         empty = store_loss_refusal(HEALTHY, tracked=True)  # e.g. only a mechanical_verify row, board recreated empty
         self.assertIn("none of its Verification cards", str(empty))
+
+
+PARITY_SKILLS = {
+    "define": "references/spec-and-modes-reference.md",
+    "verify-behavior": "references/harness-and-verdict-reference.md",
+    "orchestrator": "references/workflow-reference.md",
+}
+
+
+class SkillVocabularyParity(unittest.TestCase):
+    """The skills that declare, defer and act on Merge Gate criteria name the code vocabulary verbatim, so a renamed
+    or added kind or field fails here instead of drifting silently out of the agents' instructions."""
+
+    def test_skills_name_every_kind_and_field(self):
+        names = (*DEFERRED_CRITERIA_KINDS, DEFERRED_CRITERIA_FIELD, INCONCLUSIVE_CAUSE_FIELD)
+        self.assertEqual(set(names), {"forge_checks", "forge_review", "deferred_criteria", "inconclusive_cause"})
+        for skill, ref in PARITY_SKILLS.items():
+            for rel in ("SKILL.md", ref):
+                text = (PLUGIN_ROOT / "skills" / skill / rel).read_text(encoding="utf-8")
+                for name in names:
+                    with self.subTest(skill=skill, file=rel, name=name):
+                        self.assertIn(f"`{name}", text)
+
+    def test_behavior_reference_examples_parse_as_well_formed_deferrals(self):
+        ref = (PLUGIN_ROOT / "skills" / "verify-behavior" / PARITY_SKILLS["verify-behavior"]).read_text(encoding="utf-8")
+        section = ref.split("## Merge Gate criteria", 1)[1].split("\n## ", 1)[0]
+        examples = [json.loads(m) for m in re.findall(r"```json\n(.*?)```", section, re.S)]
+        self.assertEqual([m["verdict"] for m in examples], ["pass", "inconclusive"])
+        for meta in examples:
+            with self.subTest(verdict=meta["verdict"]):
+                self.assertTrue(deferred_kinds(meta))
+        self.assertNotIn(INCONCLUSIVE_CAUSE_FIELD, examples[0])
+        self.assertEqual(examples[1][INCONCLUSIVE_CAUSE_FIELD], INCONCLUSIVE_CAUSE_DEFERRED)
+        earlier, later = ({k: v for k, v in m.items() if k != "verdict"} for m in examples[::-1])
+        lanes = [_lane("a", "inconclusive", 1.0, **earlier), _lane("b", "pass", 2.0, **later)]
+        self.assertEqual(superseded_card_ids(lanes), frozenset({"a"}))
 
 
 if __name__ == "__main__":

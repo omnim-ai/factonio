@@ -162,13 +162,67 @@ Apply when the Acceptance Contract or Holdouts involve APIs or client data flows
 
 ## Verdict detail
 
-- `pass`: only when every acceptance criterion and hidden scenario was actually executed and succeeded. Optional environment checks you could not reach may still be listed under `disclosed_limits`, but a skipped **required** scenario means the Verdict is not `pass`.
+- `pass`: only when every acceptance criterion and hidden scenario was actually executed and succeeded, except a declared Merge Gate criterion, which is deferred, never executed (see Merge Gate criteria below). Optional environment checks you could not reach may still be listed under `disclosed_limits`, but a skipped **required** scenario means the Verdict is not `pass`.
 - `reject`: any scenario fails, crashes, or disagrees with expected observable behavior. A failure outranks unrunnable scenarios. Describe failures purely in terms of inputs, observed behavior, and expected behavior; never quote hidden scenario filenames or scenario text if it would let a Build worker hardcode answers; summarize the failing behavioral contract instead.
 - `inconclusive`: required scenarios could not run. Do not round it up to `pass`, do not omit it from `summary`, and list every skipped or unrunnable surface, scenario, or check under `disclosed_limits` with the exact reason and the command or step that failed to run.
 - Any Verdict with a non-empty `disclosed_limits` must mention those limits in the Card `summary`.
 - `verified-unreachable`: prove with a concrete command and its observed output that a required surface or scenario cannot be reached from the user's point of view in this environment (service down, credential absent, platform unsupported, no browser), and record it as `verified-unreachable: <scenario or surface> — <command> -> <observed output>`. A `verified-unreachable` required scenario makes the Verdict `inconclusive`, never `pass`. It is outranked by `reject`: if any runnable scenario failed, the Verdict is `reject` and the `verified-unreachable` entries stay listed under `disclosed_limits`. "I did not try" is not `verified-unreachable`; run the probe first.
 - Owner-only surfaces: some commands intentionally refuse every Kanban worker context, Behavior Check included (`hermes factonio harness approve`, `hermes factonio cache prune`, `hermes factonio countersign`, or any admin-only gate exiting 1 with an `owner-only` error). Never bypass such a guard: do not strip or rewrite the worker environment, redirect `HERMES_HOME` to dodge it, spawn the command outside your process tree, or patch the guard. Verify the guard and every worker-reachable / read-only surface instead: the worker-context refusal (exit code, `owner-only` error, zero mutations to the state it would have changed) and the read-only or validate-only commands around it. When the Acceptance Contract or scenario only requires that refusal (owner-side execution being covered by Mechanical Verification / CI owner-context CLI tests and Code Check), the confirmed refusal is a passing check, not `verified-unreachable`. When a scenario explicitly requires running the owner-only command itself, record `verified-unreachable: <scenario> — <command> -> <owner-only refusal>` and the Verdict is `inconclusive` (outranked by `reject`); never fabricate its result.
 - `pre-existing-scenario-mismatch`: applies only to a failure caused by an incidental, out-of-scope scenario precondition or CLI-formatting assumption, e.g. pre-existing log noise on stdout or default formatting that fails even on a clean, unrelated input on base (`ktlint --stdin -F` printing `INFO` logs for a clean `fun foo() {}`). When such a prose scenario fails on head, run a baseline control before choosing `reject`: a separate scratch checkout of the unmodified base commit (the PR base, or `git merge-base <head_sha> <base ref>`), rebuilt and run with the identical command and assertion. Never use `git diff` to decide. If base fails identically on that incidental assumption, the scenario (not the Change) is wrong: record `pre-existing-scenario-mismatch: <scenario/surface> — <command> -> base: <observed>; head: <observed>` under `disclosed_limits`; the Verdict is `inconclusive`, never `pass`. It never covers the Change's own target bug, new feature, or required edge-case behavior: a scenario exercising target behavior that fails on head is `reject` even when base fails identically (the bug was not fixed or the feature not implemented). It is outranked by `reject`: a scenario that fails only on head, or fails differently on head than on base, is a head regression (`reject`). Mechanical Checks / required hooks and acceptance criteria are never downgraded to `inconclusive` by this rule; their failures stay `reject`.
+
+## Merge Gate criteria (deferred, never executed)
+
+A criterion under `### Merge Gate criteria` in the Acceptance Contract needs a published Change (forge CI or review state). Local Verify runs before publication, and the land gate enforces the criterion on the published Change, so judging it here would only ever produce a false `inconclusive`.
+
+- Never execute or judge a declared Merge Gate criterion, and never list it as `verified-unreachable` or under `disclosed_limits`.
+- Record each one in `deferred_criteria` as `{"kind": <kind>, "criterion": <the criterion text>}`. `kind` is the declared `forge_checks` or `forge_review`; the object has exactly these two keys and a non-empty `criterion`. A malformed entry or unknown kind makes every land path refuse.
+- Return `pass` when everything else passes. Any failure is still `reject`, and any other unrunnable required surface is still `inconclusive`.
+- **Undeclared criterion needing publication:** when an acceptance criterion is not under `### Merge Gate criteria` but needs a published Change (a forge CI run or review on the PR head), and every other criterion passed, return `inconclusive` with `inconclusive_cause: "deferred_criteria"` and that criterion in `deferred_criteria` under the matching kind. Never set `inconclusive_cause` when anything else is unrunnable or failed. The Orchestrator then declares it and re-verifies the same SHA, and a later `pass` that defers the same kinds supersedes this card.
+
+Deferring `pass` (completion `metadata`):
+
+```json
+{
+  "phase": "verify-behavior",
+  "verdict": "pass",
+  "repo": "owner/repo",
+  "pr_number": null,
+  "branch": "feature/contracts-ci",
+  "head_sha": "<40-char commit sha>",
+  "scenarios_run": 4,
+  "scenarios_passed": 4,
+  "mechanical_verify_receipt": "d_<id>",
+  "deferred_criteria": [
+    {"kind": "forge_checks", "criterion": "The GitHub Actions ci.yml run on the PR head SHA concludes success"}
+  ],
+  "disclosed_limits": [],
+  "findings": []
+}
+```
+
+Deferral-only `inconclusive` (completion `metadata`):
+
+```json
+{
+  "phase": "verify-behavior",
+  "verdict": "inconclusive",
+  "inconclusive_cause": "deferred_criteria",
+  "repo": "owner/repo",
+  "pr_number": null,
+  "branch": "feature/contracts-ci",
+  "head_sha": "<40-char commit sha>",
+  "scenarios_run": 4,
+  "scenarios_passed": 4,
+  "mechanical_verify_receipt": "d_<id>",
+  "deferred_criteria": [
+    {"kind": "forge_checks", "criterion": "The GitHub Actions ci.yml run on the PR head SHA concludes success"}
+  ],
+  "disclosed_limits": [
+    "undeclared Merge Gate criterion: the ci.yml run on the PR head needs a published Change; declare it under ### Merge Gate criteria and re-verify."
+  ],
+  "findings": []
+}
+```
 
 ## Full metadata example
 
