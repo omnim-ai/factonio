@@ -1,0 +1,353 @@
+"""Unit `findings-ledger`: the pure-core ledger (ids, lanes, rounds, kinds, statuses, the Behavior barrier), the generated
+`## Findings Ledger` on every Retry Build Card, the complete-round precondition and the implicit Unit's Retry budget."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Optional
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
+from factonio.verification.panel import summarize_unit_retries  # noqa: E402
+
+REPO = "acme/svc"
+WS = "acme-svc-ledger"
+SHA1, SHA2 = "1" * 40, "2" * 40
+HIDDEN = "/home/x/plugin-data/factonio/runs/ws/holdout/u1/login.md"
+SKILLS = {"build": "factonio:build", "code": "factonio:verify-code", "behavior": "factonio:verify-behavior",
+          "specialist": "factonio:verify-specialist"}
+SPECIALIST = "- Specialist reviewer: `sec` (role=`{role}`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
+
+
+def card(cid: str, kind: str, n: int, *, unit: Optional[str] = "u1", status: str = "done", header: str = "",
+         ) -> dict[str, Any]:
+    stamp = f"- Unit: `{unit}`\n" if unit is not None else ""
+    return {"id": cid, "title": f"[{kind}] {cid}", "status": status, "workstream": WS, "created_at": 100 + n,
+            "skills": json.dumps([SKILLS[kind]]), "body": f"## Factonio Card\n{stamp}{header}\n## Unit\nwork\n"}
+
+
+def run(verdict: Optional[str] = None, findings: Optional[list[Any]] = None, **meta: Any) -> dict[str, Any]:
+    data = {**({"verdict": verdict} if verdict else {}), **({"findings": findings} if findings is not None else {}),
+            **meta}
+    return {"metadata": json.dumps(data), "outcome": "completed"}
+
+
+def receipt(rid: str, status: str, errors: list[Any], *, unit: Optional[str] = "u1", card_id: str = "",
+            head: str = SHA1) -> dict[str, Any]:
+    return {"id": rid, "decision": "mechanical_verify", "card_id": card_id,
+            "evidence": {"status": status, "public_errors": errors, "unit": unit, "head_sha": head}}
+
+
+BEHAVIOR_FINDING = {"rule": "login works", "kind": "code", "input": "POST /login", "observed": f"see {HIDDEN}",
+                    "expected": "200", "script": "curl ...", "scenario": "login.md"}
+
+
+def round_one() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    tasks = [card("t_b1", "build", 0), card("t_code", "code", 1), card("t_beh", "behavior", 2)]
+    runs = {"t_b1": [run(head_sha=SHA1)],
+            "t_code": [run("reject", [{"rule": "r1", "kind": "code", "location": "a.py:1", "issue": "bad"},
+                                      "plain string finding"], head_sha=SHA1)],
+            "t_beh": [run("reject", [BEHAVIOR_FINDING], head_sha=SHA1)]}
+    return tasks, runs
+
+
+def round_two() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    tasks, runs = round_one()
+    tasks += [card("t_b2", "build", 3), card("t_code2", "code", 4), card("t_beh2", "behavior", 5)]
+    runs.update({
+        "t_b2": [run(head_sha=SHA2)],
+        "t_code2": [run("reject", [{"rule": "r3", "kind": "code", "issue": "new"}], head_sha=SHA2,
+                        prior_findings=[{"id": "t_code#1", "status": "fixed"}, {"id": "t_code#2", "status": "open"}])],
+        "t_beh2": [run("pass", [], head_sha=SHA2)],
+    })
+    return tasks, runs
+
+
+def by_id(ledger: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {e["id"]: e for e in ledger["entries"]}
+
+
+class TestLedgerUseCases(unittest.TestCase):
+    def test_round_one_lists_every_finding_open_with_behavior_symptoms_only(self):
+        ledger = fl.build_findings_ledger(*round_one(), [], unit="u1")
+        entries = by_id(ledger)
+        self.assertEqual(list(entries), ["t_code#1", "t_code#2", "t_beh#1"])
+        self.assertEqual({e["status"] for e in entries.values()}, {"open"})
+        self.assertEqual({e["kind"] for e in entries.values()}, {"code"})
+        self.assertEqual({e["round"] for e in entries.values()}, {1})
+        self.assertEqual({e["head_sha"] for e in entries.values()}, {SHA1})
+        beh = entries["t_beh#1"]
+        self.assertEqual((beh["lane"], beh["rule"]), ("behavior", "login works"))
+        self.assertEqual(beh["details"], {"input": "POST /login", "observed": fl.WITHHELD_BARRIER, "expected": "200"})
+        self.assertEqual(entries["t_code#1"]["details"], {"location": "a.py:1", "issue": "bad"})
+        self.assertEqual(entries["t_code#2"]["details"], {"finding": "plain string finding"})
+        self.assertEqual(entries["t_code#2"]["rule"], fl.RULE_NOT_STATED)
+        text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
+        for leaked in ("holdout", "login.md", "curl", "script", "scenario:"):
+            self.assertNotIn(leaked, text)
+        self.assertIn("Counts: open code 3, open non-code 0, fixed 0; this is Retry 1 of max_retries 3.", text)
+
+    def test_round_two_statuses_follow_the_newest_later_verdict_of_each_lane(self):
+        ledger = fl.build_findings_ledger(*round_two(), [], unit="u1")
+        groups = fl.ledger_groups(ledger)
+        self.assertEqual([e["id"] for e in groups[fl.GROUP_OPEN_CODE]], ["t_code#2", "t_code2#1"])
+        self.assertEqual([e["id"] for e in groups[fl.GROUP_FIXED]], ["t_code#1", "t_beh#1"])
+        self.assertEqual(groups[fl.GROUP_OPEN_NON_CODE], [])
+        self.assertEqual(by_id(ledger)["t_code2#1"]["round"], 2)
+        text = fl.render_findings_ledger(ledger, retry_number=2, max_retries=3)
+        order = [text.index(f"### {g}") for g in (fl.GROUP_OPEN_CODE, fl.GROUP_OPEN_NON_CODE, fl.GROUP_FIXED)]
+        self.assertEqual(order, sorted(order))
+        self.assertIn(f"### {fl.GROUP_OPEN_NON_CODE}\nnone\n", text)
+        self.assertIn(fl.NO_UNREQUESTED_SURFACE, text)
+
+    def test_bare_string_and_symptomless_behavior_findings_are_withheld_with_their_id(self):
+        tasks = [card("t_b1", "build", 0), card("t_beh", "behavior", 1)]
+        runs = {"t_beh": [run("reject", ["scenario 3 failed at step 2", {"rule": "r", "script": "x"}])]}
+        entries = by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))
+        self.assertEqual(entries["t_beh#1"]["details"], {"finding": fl.WITHHELD_UNSTRUCTURED})
+        self.assertEqual(entries["t_beh#2"]["details"], {"finding": fl.WITHHELD_UNSTRUCTURED})
+        self.assertEqual((entries["t_beh#2"]["rule"], entries["t_beh#1"]["round"]), ("r", 1))
+        rendered = fl.render_entry(entries["t_beh#1"])
+        self.assertIn("`t_beh#1` (lane `behavior`, round 1", rendered)
+        self.assertNotIn("scenario 3", rendered)
+
+    def test_unfinished_verify_cards_name_only_the_units_open_lanes(self):
+        tasks, _ = round_two()
+        tasks[-1] = {**tasks[-1], "status": "running"}
+        tasks.append(card("t_other", "code", 9, unit="u2", status="running"))
+        tasks.append(card("t_old", "code", 10, status="cancelled"))
+        self.assertEqual(fl.unfinished_verify_cards(tasks, "u1"), ["t_beh2"])
+        self.assertEqual(fl.unfinished_verify_cards(tasks, None), [])
+
+
+class TestLedgerRules(unittest.TestCase):
+    def test_kinds_fail_closed_to_code_and_route_non_code_to_their_own_group(self):
+        tasks = [card("t_b1", "build", 0), card("t_beh", "behavior", 1)]
+        items = [{"kind": k, "input": "i", "observed": "o", "expected": "e"}
+                 for k in ("scenario", "verification", "Scenario", None, 3)]
+        ledger = fl.build_findings_ledger(tasks, {"t_beh": [run("inconclusive", items)]}, [], unit="u1")
+        self.assertEqual([e["kind"] for e in ledger["entries"]], ["scenario", "verification", "code", "code", "code"])
+        groups = fl.ledger_groups(ledger)
+        self.assertEqual(len(groups[fl.GROUP_OPEN_NON_CODE]), 2)
+        self.assertEqual(len(groups[fl.GROUP_OPEN_CODE]), 3)
+
+    def test_a_later_reject_that_does_not_list_a_finding_keeps_it_open(self):
+        tasks = [card("t_c1", "code", 0), card("t_c2", "code", 1), card("t_c3", "code", 2, status="blocked")]
+        runs = {"t_c1": [run("reject", ["x"])], "t_c2": [run("reject", [])], "t_c3": [run("pass", [])]}
+        self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status"], "open")
+        runs["t_c2"] = [run("reject", [], prior_findings=[{"id": "t_c1#1", "status": "fixed"}])]
+        self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status"], "fixed")
+
+    def test_panel_lanes_decide_together_and_any_open_mark_wins(self):
+        def lane(cid: str, n: int, vendor: str) -> dict[str, Any]:
+            return card(cid, "code", n, header=f"- Verification panel: `vp_abc` (rigor=`high`, vendor=`{vendor}`, "
+                                               f"model=`m`)\n")
+        tasks = [card("t_c1", "code", 0), lane("t_p1", 1, "openai"), lane("t_p2", 2, "anthropic")]
+        runs = {"t_c1": [run("reject", ["x", "y"])], "t_p1": [run("pass", [])],
+                "t_p2": [run("reject", [], prior_findings=[{"id": "t_c1#1", "status": "fixed"},
+                                                           {"id": "t_c1#2", "status": "open"}])]}
+        entries = by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))
+        self.assertEqual((entries["t_c1#1"]["status"], entries["t_c1#2"]["status"]), ("fixed", "open"))
+        runs["t_p1"] = [run("pass", [], prior_findings=[{"id": "t_c1#1", "status": "open"}])]
+        self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status"], "open")
+
+    def test_newest_verdict_run_is_read_and_cards_without_a_verdict_are_skipped(self):
+        tasks = [card("t_c1", "code", 0), card("t_c2", "code", 1)]
+        runs = {"t_c1": [run("reject", ["old"]), run("reject", ["new"]), run(note="crash, no verdict")],
+                "t_c2": [run(findings=["no verdict"])]}
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        self.assertEqual([(e["id"], e["details"]) for e in ledger["entries"]], [("t_c1#1", {"finding": "new"})])
+
+    def test_required_specialists_only_and_fixed_by_a_later_pass_of_the_same_reviewer(self):
+        tasks = [card("t_s1", "specialist", 0, header=SPECIALIST.format(role="required")),
+                 card("t_a1", "specialist", 1, header=SPECIALIST.format(role="advisory")),
+                 card("t_s2", "specialist", 2, header=SPECIALIST.format(role="required"))]
+        runs = {"t_s1": [run("reject", ["leak"])], "t_a1": [run("reject", ["style"])], "t_s2": [run("pass", [])]}
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        self.assertEqual([(e["id"], e["lane"], e["status"]) for e in ledger["entries"]],
+                         [("t_s1#1", "specialist:sec", "fixed")])
+        self.assertEqual(fl.unfinished_verify_cards([{**tasks[1], "status": "running"}], "u1"), [])
+
+    def test_mechanical_receipts_take_their_build_round_and_a_later_pass_fixes_them(self):
+        tasks = [card("t_b1", "build", 0), card("t_b2", "build", 1)]
+        runs = {"t_b1": [run(head_sha=SHA1)], "t_b2": [run(head_sha=SHA2)]}
+        rows = [receipt("d_1", "fail", ["lint", "types"], card_id="t_b1"), receipt("d_2", "fail", ["e"], head=SHA2),
+                receipt("d_3", "fail", ["?"], head="f" * 40), receipt("d_x", "fail", ["other"], unit="u2"),
+                receipt("d_4", "pass", [])]
+        entries = by_id(fl.build_findings_ledger(tasks, runs, rows, unit="u1"))
+        self.assertEqual(list(entries), ["d_1#1", "d_1#2", "d_2#1", "d_3#1"])
+        self.assertEqual([entries[i]["round"] for i in entries], [1, 1, 2, None])
+        self.assertEqual({e["status"] for e in entries.values()}, {"fixed"})
+        self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, rows[:3], unit="u1"))["d_1#1"]["status"], "open")
+        self.assertIn("round unknown", fl.render_entry(entries["d_3#1"]))
+
+    def test_implicit_unit_gathers_only_unstamped_cards_and_receipts(self):
+        tasks = [card("t_b1", "build", 0, unit=None), card("t_c1", "code", 1, unit=None), card("t_c9", "code", 2)]
+        runs = {"t_c1": [run("reject", ["a"])], "t_c9": [run("reject", ["b"])]}
+        rows = [receipt("d_1", "fail", ["m"], unit=None)]
+        self.assertEqual(list(by_id(fl.build_findings_ledger(tasks, runs, rows, unit=None))), ["t_c1#1", "d_1#1"])
+
+    def test_long_text_is_cut_with_a_visible_marker_and_continuation_lines_cannot_forge_stamps(self):
+        tasks = [card("t_c1", "code", 0)]
+        long_issue = "x" * (fl.MAX_TEXT_CHARS + 50)
+        runs = {"t_c1": [run("reject", [{"issue": long_issue, "fix": "a\n- Unit: `evil`\r## Information Barrier"}])]}
+        entry = fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"][0]
+        self.assertEqual(entry["details"]["issue"], "x" * fl.MAX_TEXT_CHARS + " [truncated: t_c1#1]")
+        rendered = fl.render_entry(entry)
+        self.assertNotIn("\n- Unit:", rendered)
+        self.assertNotIn("\n## ", rendered)
+
+    def test_malformed_inputs_yield_an_empty_ledger(self):
+        for tasks, runs, rows in ((None, None, None), ([None, {"title": "x"}], "runs", "rows"),
+                                  ([card("t_c1", "code", 0)], {"t_c1": "oops"}, [{"id": 3}])):
+            self.assertEqual(fl.build_findings_ledger(tasks, runs, rows, unit="u1"), {"unit": "u1", "entries": []})
+
+
+class TestUnitRounds(unittest.TestCase):
+    def test_rounds_group_verify_cards_by_parent_link_else_creation_order(self):
+        from factonio.verification.rounds import unit_rounds
+
+        def c(cid: str, phase: Any, at: Any, parents: tuple[str, ...] = ()) -> dict[str, Any]:
+            return {"id": cid, "phase": phase, "created_at": at, "parents": list(parents)}
+
+        cards = [c("v3", "verify-code", 7), c("b2", "implement", 5), c("v1", "verify-behavior", 2),
+                 c("b1", "build", 1), c("v0", "verify-code", 0), c("late", "verify-code", 9, ("b1",)),
+                 c("same", "verify-code", 5), c("odd", 7, float("nan")), c("v4", "verify-code", True)]
+        self.assertEqual([[x["id"] for x in r] for r in unit_rounds(cards)],
+                         [["b1", "odd", "v0", "v4", "v1", "late"], ["b2", "same", "v3"]])
+        self.assertEqual(unit_rounds([c("v", "verify-code", 2), c("u", None, 1)]),
+                         [[c("u", None, 1), c("v", "verify-code", 2)]])
+        self.assertEqual(unit_rounds([]), [])
+
+
+class TestImplicitUnitRetrySummary(unittest.TestCase):
+    def test_switch_groups_unstamped_builds_and_leaves_stamped_units_identical(self):
+        tasks = [card("t_a", "build", 0), card("t_n1", "build", 1, unit=None), card("t_n2", "build", 2, unit=None)]
+        runs = {"t_a": [{}, {}]}
+        legacy = summarize_unit_retries(tasks, runs, max_retries=3)
+        implicit = summarize_unit_retries(tasks, runs, max_retries=3, implicit_unit=True)
+        self.assertEqual(list(legacy["by_unit"]), ["u1"])
+        self.assertEqual(implicit["by_unit"]["u1"], legacy["by_unit"]["u1"])
+        self.assertEqual(implicit["by_unit"][None]["executions"], 2)
+        self.assertEqual(implicit["by_unit"][None]["unit"], None)
+        self.assertEqual(summarize_unit_retries(tasks, runs, max_retries=3, implicit_unit=1)["by_unit"].keys(),
+                         legacy["by_unit"].keys())
+
+
+# --- Shell: `spawn_build_card` on a real Kanban board -------------------------------------------------------------
+
+
+def _register(home: Path, **kw: Any) -> None:
+    from factonio.repos import add_repo
+
+    local = home / "dev" / "svc"
+    (local / ".git").mkdir(parents=True, exist_ok=True)
+    add_repo(REPO, local_path=str(local), clone=False, inspect_remote=False, **kw)
+
+
+def _board() -> Path:
+    return Path(os.environ["HERMES_KANBAN_DB"])
+
+
+def _seed(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]]) -> None:
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(db_path=_board()) as conn:
+        for t in tasks:
+            conn.execute("INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at) "
+                         "VALUES (?, ?, ?, 'factonio', ?, ?, ?, ?)",
+                         (t["id"], t["title"], t["body"], t["status"], WS, t["skills"], t["created_at"]))
+            for r in runs.get(t["id"], []):
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                             "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                             (t["id"], t["created_at"], t["created_at"] + 1, r["metadata"]))
+
+
+def _bodies() -> dict[str, str]:
+    with contextlib.closing(sqlite3.connect(_board())) as conn:
+        return {r[0]: r[1] for r in conn.execute("SELECT id, body FROM tasks")}
+
+
+def _spawn_rows() -> list[dict[str, Any]]:
+    from factonio import trail
+
+    return [r for r in trail.query_decisions(workstream=WS, limit=500) if r["decision"] == "spawn_build"]
+
+
+class TestRetryBuildCards(unittest.TestCase):
+    def test_first_build_has_no_ledger_and_each_retry_gets_the_full_generated_ledger(self):
+        from factonio import trail
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            first = spawn_build_card(REPO, f"{WS}-new", "Unit", "Do it", unit="u1")
+            self.assertNotIn(fl.LEDGER_HEADING, _bodies()[first["task_id"]])
+            _seed(*round_two())
+            trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
+                               evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": "u1",
+                                         "head_sha": SHA2}, result="fail", why="mv")
+            res = spawn_build_card(REPO, WS, "Unit", "Fix the rest", unit="u1")
+            body = _bodies()[res["task_id"]]
+            ledger = body[body.index(fl.LEDGER_HEADING):]
+            self.assertIn("this is Retry 2 of max_retries 3", ledger)
+            self.assertIn("open code 3, open non-code 0, fixed 2", ledger)
+            open_code = ledger.split(f"### {fl.GROUP_OPEN_CODE}", 1)[1].split("\n### ", 1)[0]
+            for fid in ("`t_code#2`", "`t_code2#1`", "#1` (lane `mechanical`, round 2"):
+                self.assertIn(fid, open_code)
+            self.assertIn(fl.NO_UNREQUESTED_SURFACE, body)
+            self.assertNotIn("holdout", ledger)
+            self.assertNotIn(HIDDEN, body)
+            self.assertNotIn("login.md", body)
+
+    def test_retry_is_refused_while_a_verify_card_of_the_unit_is_unfinished(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            tasks, runs = round_two()
+            tasks[-1] = {**tasks[-1], "status": "running"}
+            _seed(tasks, runs)
+            before = set(_bodies())
+            with self.assertRaisesRegex(ValueError, r"still unfinished: t_beh2\."):
+                spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
+            self.assertEqual(set(_bodies()), before)
+            self.assertEqual(_spawn_rows(), [])
+
+    def test_unstamped_builds_share_the_implicit_units_retry_budget(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            _seed([card("t_n1", "build", 0, unit=None), card("t_n2", "build", 1, unit=None)], {})
+            before = set(_bodies())
+            with self.assertRaisesRegex(ValueError, r"implicit Unit .*Retry budget exhausted"):
+                spawn_build_card(REPO, WS, "Again", "Do it")
+            self.assertEqual(set(_bodies()), before)
+            self.assertEqual(_spawn_rows(), [])
+
+    def test_implicit_unit_retry_within_budget_carries_its_ledger(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=2)
+            _seed([card("t_n1", "build", 0, unit=None), card("t_c", "code", 1, unit=None)],
+                  {"t_c": [run("reject", ["broken"])]})
+            task_id = spawn_build_card(REPO, WS, "Again", "Do it")["task_id"]
+            body = _bodies()[task_id]
+            self.assertIn("this is Retry 1 of max_retries 2", body)
+            self.assertIn("`t_c#1`", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

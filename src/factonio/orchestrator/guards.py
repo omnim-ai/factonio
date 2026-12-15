@@ -8,7 +8,8 @@ from typing import Any, Mapping, Optional
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
 from ..metrics import merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..trail import contains_holdout_reference
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
+from ..trail import contains_holdout_reference, query_decisions_by_name_safe
 from ..foundation.validators import safe_workstream_dirname
 from ..verification.panel import (
     card_targets,
@@ -17,6 +18,7 @@ from ..verification.panel import (
     parse_workstream_mode,
     summarize_unit_retries,
 )
+from ..verification.findings_ledger import build_findings_ledger, render_findings_ledger, unfinished_verify_cards
 from .common import facade
 
 
@@ -130,19 +132,51 @@ def guard_closed_workstream(workstream: str, board: Optional[str], allow: bool
 
 
 def guard_unit_retry_budget(unit: Optional[str], repo: Mapping[str, Any], tasks: list[dict[str, Any]],
-                            runs: Mapping[str, Any], allow: bool) -> bool:
-    """Unified `Retry` budget for another Build card on ``unit``; returns whether the override was used."""
-    if unit is None:
-        return False
+                            runs: Mapping[str, Any], allow: bool) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Unified `Retry` budget for another Build card on ``unit`` (``None``: the Workstream's implicit Unit).
+
+    Returns ``(override used, the Unit's retry entry or None before its first Build)``.
+    """
     limit = resolve_repo_max_retries(repo)
-    entry = summarize_unit_retries(tasks, runs, max_retries=limit)["by_unit"].get(unit)
+    entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
     allowed, reason = check_unit_retry_budget(entry, limit)
     if allowed:
-        return False
+        return False, entry
     if not allow:
         used = (entry or {}).get("retries")
         raise ValueError(
-            f"Unit {unit!r}: {reason} (retries used: {used}, max_retries: {limit}). Escalate, or pass "
+            f"{unit_label(unit)}: {reason} (retries used: {used}, max_retries: {limit}). Escalate, or pass "
             "allow_retry_overflow=True to spawn another Build card (recorded in trail.db)."
         )
-    return True
+    return True, entry
+
+
+def unit_label(unit: Optional[str]) -> str:
+    return f"Unit {unit!r}" if unit is not None else "The implicit Unit (no `- Unit:` stamp)"
+
+
+def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
+    """The Workstream's Mechanical Verification receipts oldest first; ``ValueError`` when `trail.db` is unreadable."""
+    rows: list[dict[str, Any]] = []
+    for name in MECHANICAL_VERIFY_DECISIONS:
+        found = query_decisions_by_name_safe(name, workstream=workstream)
+        if found is None:
+            raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.")
+        rows += reversed(found)  # newest first per name; the stable sort keeps same-`ts` rows in append order
+    return sorted(rows, key=lambda r: str(r.get("ts") or ""))
+
+
+def retry_findings_ledger(workstream: str, unit: Optional[str], tasks: list[dict[str, Any]], runs: Mapping[str, Any],
+                          *, retry_number: int, max_retries: Optional[int]) -> str:
+    """The generated ``## Findings Ledger`` of a Retry Build Card, read-only.
+
+    Refuses (``ValueError``) while any Verify Card of the Unit is unfinished, so a Retry starts from complete rounds.
+    """
+    unfinished = unfinished_verify_cards(tasks, unit)
+    if unfinished:
+        raise ValueError(
+            f"{unit_label(unit)}: a Retry needs every Verify Card of the Unit finished; still unfinished: "
+            f"{', '.join(unfinished)}."
+        )
+    ledger = build_findings_ledger(tasks, runs, mechanical_receipts(workstream), unit=unit)
+    return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries)

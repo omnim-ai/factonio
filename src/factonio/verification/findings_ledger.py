@@ -1,0 +1,321 @@
+"""Findings ledger of one Unit (Pure Core, zero I/O): every recorded finding of every round and lane, with its status.
+
+The shells pass the Workstream's Kanban cards (chronological, as `query_workstream_cards` returns them), their runs and
+the Workstream's Mechanical Verification receipts (oldest first); nothing here reads a store or asks the orchestrator.
+
+- **Identity** is recorded, never matched on text: ``<source>#<n>``, the Verify Card id (or Mechanical receipt id) and
+  the 1-based index in that Verdict's ``findings`` (receipt: ``public_errors``).
+- **Lanes:** ``code``, ``behavior``, ``mechanical`` and ``specialist:<reviewer_id>`` (required reviewers only).
+- **Unit:** the card's ``- Unit:`` stamp; unstamped cards and receipts form the Workstream's implicit Unit (``None``).
+- **Status** is exactly ``fixed`` or ``open`` (`_verify_status`, `_specialist_status`, `_mechanical_status`).
+- **Barrier:** a Behavior Check entry carries only ``rule``, ``input``, ``observed`` and ``expected``; any text that
+  mentions a holdout is withheld, and over-long text is cut with a visible marker naming the finding id.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Mapping, Optional, Sequence
+
+# Foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
+from .panel import (
+    FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
+    explicit_verify_verdict, parse_json_dict, parse_panel_tag, parse_unit_slug,
+)
+from .panel_parts.stamps import parse_specialist_stamp
+from .rounds import unit_rounds
+
+LEDGER_HEADING = "## Findings Ledger"
+FINDING_KINDS = ("code", "scenario", "verification")
+FINDING_STATUSES = ("fixed", "open")
+BEHAVIOR_SYMPTOMS = ("input", "observed", "expected")
+RULE_NOT_STATED = "(not stated)"
+WITHHELD_BARRIER = "[withheld: barrier]"
+WITHHELD_UNSTRUCTURED = "[withheld: unstructured Behavior Check finding]"
+MAX_TEXT_CHARS = 800
+GROUP_OPEN_CODE = "Open: fix in this Change"
+GROUP_OPEN_NON_CODE = "Open: routed to a scenario or verification fix (change no code for these)"
+GROUP_FIXED = "Fixed in earlier rounds (keep fixed)"
+NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or CLI flag that the Specification does "
+                          "not ask for.")
+_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
+_COMPLETED_STATUSES = ("done", "archived")
+
+
+# --- Cards of one Unit -------------------------------------------------------------------------------------------
+
+
+def card_lane(card: Mapping[str, Any]) -> Optional[str]:
+    """The ledger lane of a Verify Card: ``code``, ``behavior``, ``specialist:<id>`` (required only), else ``None``."""
+    phase = classify_phase_from_card(card)
+    if phase in _LANE_OF_PHASE:
+        return _LANE_OF_PHASE[phase]
+    stamp = parse_specialist_stamp(card.get("body")) if phase == SPECIALIST_PHASE else None
+    if stamp is not None and stamp["role"] == "required":
+        return f"specialist:{stamp['reviewer_id']}"
+    return None
+
+
+def unit_cards(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
+    """The Build and ledger-lane Verify Cards stamped ``unit`` (``None``: unstamped), input order, with ``phase``."""
+    out: list[dict[str, Any]] = []
+    for task in tasks if isinstance(tasks, (list, tuple)) else []:
+        if not isinstance(task, Mapping) or task.get("id") is None or parse_unit_slug(task.get("body")) != unit:
+            continue
+        projected = {**task, "phase": classify_phase_from_card(task)}
+        if projected["phase"] == "build" or card_lane(projected) is not None:
+            out.append(projected)
+    return out
+
+
+def unfinished_verify_cards(tasks: Any, unit: Optional[str]) -> list[str]:
+    """Ids of the Unit's ledger-lane Verify Cards that are not ``done``, ``archived`` or ``cancelled``."""
+    return [str(c["id"]) for c in unit_cards(tasks, unit)
+            if c["phase"] != "build" and str(c.get("status") or "").strip().lower() not in INACTIVE_CARD_STATUSES]
+
+
+def _round_numbers(cards: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    return {str(card.get("id")): number for number, rnd in enumerate(unit_rounds(cards), start=1) for card in rnd}
+
+
+def _verdict_run(runs: Any) -> tuple[Optional[str], dict[str, Any]]:
+    """``(verdict, metadata)`` of the newest run that carries a verdict, else ``(None, {})``."""
+    for run in reversed(runs if isinstance(runs, (list, tuple)) else []):
+        verdict = explicit_verify_verdict([dict(run)]) if isinstance(run, Mapping) else None
+        if verdict:
+            return verdict, parse_json_dict(run.get("metadata"))
+    return None, {}
+
+
+def _full_sha(value: Any) -> Optional[str]:
+    return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value.lower()) else None
+
+
+def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any]) -> list[dict[str, Any]]:
+    out = []
+    for index, card in enumerate(cards):
+        lane = card_lane(card) if card["phase"] != "build" else None
+        verdict, meta = _verdict_run(runs_by_task.get(card["id"])) if lane else (None, {})
+        if verdict is None:
+            continue
+        panel = parse_panel_tag(card.get("body"))
+        out.append({"index": index, "card_id": str(card["id"]), "lane": lane, "verdict": verdict, "meta": meta,
+                    "panel_id": panel["panel_id"] if panel else None,
+                    "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES})
+    return out
+
+
+# --- Status rules ------------------------------------------------------------------------------------------------
+
+
+def _prior_mark(meta: Mapping[str, Any], finding_id: str) -> Optional[str]:
+    """``open`` when any ``prior_findings`` item lists ``finding_id`` open, ``fixed`` when one lists it fixed."""
+    items = meta.get("prior_findings")
+    marks = {item.get("status") for item in items if isinstance(item, Mapping) and item.get("id") == finding_id} \
+        if isinstance(items, list) else set()
+    if "open" in marks:
+        return "open"
+    return "fixed" if "fixed" in marks else None
+
+
+def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
+    """The newest completed same-lane Verdict after ``source`` decides (with its whole panel lane type)."""
+    later = [v for v in verdicts if v["lane"] == source["lane"] and v["index"] > source["index"] and v["completed"]]
+    if not later:
+        return "open"
+    decider = later[-1]
+    deciding = [v for v in later if v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
+    marks = [(_prior_mark(v["meta"], finding_id), v["verdict"]) for v in deciding]
+    if any(mark == "open" for mark, _ in marks):
+        return "open"
+    return "fixed" if all(mark == "fixed" or (mark is None and verdict == "pass") for mark, verdict in marks) \
+        else "open"
+
+
+def _specialist_status(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
+    later = (v for v in verdicts if v["lane"] == source["lane"] and v["index"] > source["index"])
+    return "fixed" if any(v["verdict"] == "pass" for v in later) else "open"
+
+
+def _mechanical_status(position: int, receipts: Sequence[Mapping[str, Any]]) -> str:
+    return "fixed" if any(_receipt_evidence(r).get("status") == "pass" for r in receipts[position + 1:]) else "open"
+
+
+# --- Entry projection --------------------------------------------------------------------------------------------
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+
+
+def _safe(value: Any, finding_id: str) -> str:
+    """``value`` as text: withheld when it mentions a holdout, cut with a visible marker when over-long."""
+    text = _text(value)
+    if contains_holdout_reference(text):
+        return WITHHELD_BARRIER
+    if len(text) > MAX_TEXT_CHARS:
+        return f"{text[:MAX_TEXT_CHARS]} [truncated: {finding_id}]"
+    return text
+
+
+def _kind(item: Any) -> str:
+    kind = item.get("kind") if isinstance(item, Mapping) else None
+    return kind if kind in FINDING_KINDS else "code"
+
+
+def _rule(item: Any, finding_id: str) -> str:
+    rule = item.get("rule") if isinstance(item, Mapping) else None
+    return _safe(rule, finding_id) if isinstance(rule, str) and rule.strip() else RULE_NOT_STATED
+
+
+def behavior_details(item: Any, finding_id: str) -> dict[str, str]:
+    """The Behavior Check symptom projection: only ``input`` / ``observed`` / ``expected``, never another key."""
+    if not isinstance(item, Mapping) or not any(isinstance(item.get(k), str) for k in BEHAVIOR_SYMPTOMS):
+        return {"finding": WITHHELD_UNSTRUCTURED}
+    return {k: _safe(item[k], finding_id) if isinstance(item.get(k), str) and item[k].strip() else RULE_NOT_STATED
+            for k in BEHAVIOR_SYMPTOMS}
+
+
+def recorded_details(item: Any, finding_id: str) -> dict[str, str]:
+    """Code Check, Mechanical and specialist details as recorded (barrier-checked, length-capped)."""
+    if isinstance(item, Mapping):
+        return {str(k): _safe(v, finding_id) for k, v in item.items() if k not in ("rule", "kind")}
+    return {"finding": _safe(item, finding_id)}
+
+
+def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], head_sha: Optional[str],
+           status: str) -> dict[str, Any]:
+    details = behavior_details(item, finding_id) if lane == "behavior" else recorded_details(item, finding_id)
+    return {"id": finding_id, "lane": lane, "round": round_no, "head_sha": head_sha, "kind": _kind(item),
+            "rule": _rule(item, finding_id), "status": status, "details": details}
+
+
+def _findings(meta: Mapping[str, Any]) -> list[Any]:
+    found = meta.get("findings")
+    return found if isinstance(found, list) else []
+
+
+def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], rounds: Mapping[str, int]
+                  ) -> list[dict[str, Any]]:
+    lane = source["lane"]
+    head = _full_sha(source["meta"].get("head_sha"))
+    out = []
+    for n, item in enumerate(_findings(source["meta"]), start=1):
+        fid = f"{source['card_id']}#{n}"
+        status = _specialist_status(source, verdicts) if lane.startswith("specialist:") \
+            else _verify_status(fid, source, verdicts)
+        out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=head, status=status))
+    return out
+
+
+# --- Mechanical receipts -----------------------------------------------------------------------------------------
+
+
+def _receipt_evidence(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    evidence = row.get("evidence")
+    return evidence if isinstance(evidence, Mapping) else {}
+
+
+def unit_receipts(receipts: Any, unit: Optional[str]) -> list[Mapping[str, Any]]:
+    """The Unit's receipts among the Mechanical Verification rows the shell read (input order); an unstamped receipt
+    is the implicit Unit's."""
+    return [r for r in (receipts if isinstance(receipts, (list, tuple)) else [])
+            if isinstance(r, Mapping) and isinstance(r.get("id"), str) and _receipt_evidence(r).get("unit") == unit]
+
+
+def _build_heads(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any],
+                 rounds: Mapping[str, int]) -> dict[str, int]:
+    heads: dict[str, int] = {}
+    for card in cards:
+        runs = runs_by_task.get(card["id"])
+        for run in runs if card["phase"] == "build" and isinstance(runs, (list, tuple)) else []:
+            sha = _full_sha(parse_json_dict(run.get("metadata") if isinstance(run, Mapping) else None).get("head_sha"))
+            if sha is not None:
+                heads[sha] = rounds[str(card["id"])]
+    return heads
+
+
+def _receipt_round(row: Mapping[str, Any], cards: Sequence[Mapping[str, Any]], rounds: Mapping[str, int],
+                   heads: Mapping[str, int]) -> Optional[int]:
+    """The round of the receipt's Build Card (``card_id``), else of the Build that reported its head, else ``None``."""
+    builds = {str(c["id"]) for c in cards if c["phase"] == "build"}
+    card_id = str(row.get("card_id") or "")
+    if card_id in builds:
+        return rounds[card_id]
+    sha = _full_sha(_receipt_evidence(row).get("head_sha"))
+    return heads.get(sha) if sha is not None else None
+
+
+def _receipt_entries(receipts: Sequence[Mapping[str, Any]], cards: Sequence[Mapping[str, Any]],
+                     runs_by_task: Mapping[Any, Any], rounds: Mapping[str, int]) -> list[dict[str, Any]]:
+    heads = _build_heads(cards, runs_by_task, rounds)
+    out = []
+    for position, row in enumerate(receipts):
+        evidence = _receipt_evidence(row)
+        errors = evidence.get("public_errors")
+        round_no = _receipt_round(row, cards, rounds, heads)
+        status = _mechanical_status(position, receipts)
+        for n, item in enumerate(errors if isinstance(errors, list) else [], start=1):
+            out.append(_entry(f"{row['id']}#{n}", "mechanical", item, round_no=round_no,
+                              head_sha=_full_sha(evidence.get("head_sha")), status=status))
+    return out
+
+
+# --- Assembly and rendering --------------------------------------------------------------------------------------
+
+
+def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str]) -> dict[str, Any]:
+    """``{unit, entries}``: one entry ``{id, lane, round, head_sha, kind, rule, status, details}`` per finding.
+
+    ``tasks`` are the Workstream's cards in creation order, ``receipts`` its Mechanical Verification trail rows
+    oldest first. Entries list Verify Card findings in card order, then receipt findings in receipt order.
+    """
+    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
+    cards = unit_cards(tasks, unit)
+    rounds = _round_numbers(cards)
+    verdicts = _verdicts(cards, runs)
+    entries = [e for source in verdicts for e in _card_entries(source, verdicts, rounds)]
+    entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, rounds)
+    return {"unit": unit, "entries": entries}
+
+
+def ledger_groups(ledger: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Entries by Build-facing group: open ``code`` kind, open non-code kinds, then fixed."""
+    entries = list(ledger.get("entries") or [])
+    return {
+        GROUP_OPEN_CODE: [e for e in entries if e["status"] == "open" and e["kind"] == "code"],
+        GROUP_OPEN_NON_CODE: [e for e in entries if e["status"] == "open" and e["kind"] != "code"],
+        GROUP_FIXED: [e for e in entries if e["status"] == "fixed"],
+    }
+
+
+def _indented(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n      ")
+
+
+def render_entry(entry: Mapping[str, Any]) -> str:
+    """One entry as a Markdown list item; every continuation line is indented, so it cannot forge a stamp."""
+    head = entry["head_sha"][:12] if entry.get("head_sha") else "unknown"
+    round_no = entry["round"] if entry.get("round") is not None else "unknown"
+    lines = [f"- `{entry['id']}` (lane `{entry['lane']}`, round {round_no}, head `{head}`, kind `{entry['kind']}`): "
+             f"rule: {_indented(entry['rule'])}"]
+    lines += [f"  - {key}: {_indented(value)}" for key, value in entry["details"].items()]
+    return "\n".join(lines)
+
+
+def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int]) -> str:
+    """The generated ``## Findings Ledger`` section of a Retry Build Card (counts line, then three groups)."""
+    groups = ledger_groups(ledger)
+    counts = (f"Counts: open code {len(groups[GROUP_OPEN_CODE])}, open non-code {len(groups[GROUP_OPEN_NON_CODE])}, "
+              f"fixed {len(groups[GROUP_FIXED])}; this is Retry {retry_number} of max_retries {max_retries}.")
+    parts = [
+        f"\n{LEDGER_HEADING}\n",
+        "Generated by Factonio from the recorded Verdicts and Mechanical Verification receipts of this Unit.\n",
+        f"{counts}\n",
+        f"Resolve every `{GROUP_OPEN_CODE}` entry (each with a test or a stated proof) and keep every `Fixed` entry "
+        f"fixed. {NO_UNREQUESTED_SURFACE}\n",
+    ]
+    for title, entries in groups.items():
+        body = "\n".join(render_entry(e) for e in entries) if entries else "none"
+        parts.append(f"\n### {title}\n{body}\n")
+    return "".join(parts)

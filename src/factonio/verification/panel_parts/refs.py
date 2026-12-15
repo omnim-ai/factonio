@@ -100,7 +100,7 @@ def task_run_count(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
     return len(runs) if isinstance(runs, (list, tuple)) else 0
 
 
-def retry_entry(workstream: str, unit: str, card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int]) -> dict[str, Any]:
+def retry_entry(workstream: str, unit: Optional[str], card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int]) -> dict[str, Any]:
     run_count = sum(task_run_count(runs, tid) for tid in card_ids)
     executions = sum(max(task_run_count(runs, tid), 1) for tid in card_ids)
     retries = max(0, executions - 1)
