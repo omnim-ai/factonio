@@ -242,31 +242,63 @@ class TestPauseStateUnknown(unittest.TestCase):
             self._cli_refuses(h, argvs, "trail.db is corrupt")
             self.assertEqual(trail_db.read_bytes(), b"not a database" * 100)
 
-    def test_a_read_only_or_locked_trail_refuses_pause_and_resume_before_any_board_change(self):
-        """Regression (Code Check reject t_dfbc4565): a readable `trail.db` that takes no write (mode 0444, or a
-        write lock that does not clear) is ``state_unknown`` for pause and resume; neither touches the board."""
+    def test_every_pause_and_resume_branch_refuses_an_unwritable_trail_before_touching_the_board(self):
+        """Regression (Code Check rejects t_dfbc4565, t_b89e602d): pause and resume check that `trail.db` takes a
+        write before reading any state, so a readable Trail that takes no write (mode 0444, or a write lock that
+        does not clear) refuses every branch through the real command dispatch with the structured ``state_unknown``
+        result and exit 1; the board, its holds and the Trail stay exactly as they were."""
+        import argparse
+        import io
+
         from factonio import trail
-        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.entrypoints.commands import handle_cli, setup_parser
         from factonio.orchestrator import pause_actions as A
 
         if os.geteuid() == 0:
             self.skipTest("root writes a mode-0444 file")
-        with _paused_finished_feature() as ctx:
+
+        def first_pause(ctx: dict[str, Any]) -> tuple[str, str]:
             with _board() as conn:
                 _create(conn, "[build] other queued", ws=OTHER)
-            path = trail.trail_db_path()
-            for ws, action in ((OTHER, A.pause_workstream), (WS, A.resume_workstream)):
-                for damage in ("mode0444", "locked"):
-                    with self.subTest(action=action.__name__, damage=damage):
-                        before = (_board_state(), _open_holds(), len(trail.query_decisions(limit=500)))
-                        with _unwritable_trail(path, damage), self.assertRaisesRegex(
-                                StateUnknown, "state_unknown: the Decision Trail trail.db is unreadable") as refused:
-                            action(ws)
-                        self.assertEqual((refused.exception.blocked_by, refused.exception.workstream),
-                                         ("state_unknown", ws))
-                        self.assertEqual((_board_state(), _open_holds(), len(trail.query_decisions(limit=500))),
-                                         before)
-            self.assertEqual((_status(ctx["queued"]), _verify_cards(), _rows("resume_workstream")), ("todo", [], []))
+            return "pause", OTHER
+
+        def repeat_pause(ctx: dict[str, Any]) -> tuple[str, str]:
+            with _board() as conn:  # queued after the pause, straight through Hermes
+                _create(conn, "[define] newly queued", skill="factonio:define")
+            return "pause", WS
+
+        def repeat_resume(ctx: dict[str, Any]) -> tuple[str, str]:
+            self.assertTrue(A.resume_workstream(WS)["ok"])
+            return "resume", WS
+
+        def interrupted_resume(ctx: dict[str, Any]) -> tuple[str, str]:
+            with _failing("factonio:verify-behavior", OSError("crash after the Code Check Card")):
+                self.assertTrue(A.resume_workstream(WS)["resume_incomplete"])
+            return "resume", WS
+
+        branches = {"first pause": first_pause, "repeat pause": repeat_pause, "resume": lambda ctx: ("resume", WS),
+                    "repeat resume": repeat_resume, "interrupted resume": interrupted_resume}
+        parser = argparse.ArgumentParser(prog="hermes factonio")
+        setup_parser(parser)
+        for branch, arrange in branches.items():
+            for damage in ("mode0444", "locked"):
+                with self.subTest(branch=branch, damage=damage), _paused_finished_feature() as ctx:
+                    command, ws = arrange(ctx)
+                    with _board() as conn:
+                        before = (list(conn.iterdump()), _open_holds(), trail.query_decisions(limit=500))
+                    out = io.StringIO()
+                    with _unwritable_trail(trail.trail_db_path(), damage), \
+                            mock.patch.object(A, "in_worker_context", return_value=False), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                            self.assertRaises(SystemExit) as caught:
+                        handle_cli(parser.parse_args([command, ws, "--json"]), PLUGIN_ROOT)
+                    res = json.loads(out.getvalue())
+                    self.assertEqual((caught.exception.code, res["ok"], res["blocked_by"], res["workstream"]),
+                                     (1, False, "state_unknown", ws), res)
+                    self.assertIn("state_unknown: the Decision Trail trail.db is unreadable", res["error"])
+                    with _board() as conn:
+                        after = (list(conn.iterdump()), _open_holds(), trail.query_decisions(limit=500))
+                    self.assertEqual(after, before)
 
     def test_the_cli_turns_a_read_only_trail_into_a_refusal_in_json_and_plain_output(self):
         """Regression (Code Check reject t_dfbc4565): `hermes factonio pause` / `resume` through the real command

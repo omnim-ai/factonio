@@ -166,6 +166,7 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
     if refusal is not None:
         return refusal
     with board_errors(workstream), board_lock(board), open_board(board) as conn:
+        require_writable(workstream)  # every branch, before any read: a Trail that takes no write is unknown
         return _locked_pause(conn, workstream, clean_why, actor)
 
 
@@ -391,6 +392,7 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", b
     if refusal is not None:
         return refusal
     with board_errors(workstream), resume_lock(board, workstream):
+        require_writable(workstream)  # every branch, before any read: a Trail that takes no write is unknown
         return _resume(workstream, clean_why, actor, board)
 
 
@@ -425,7 +427,6 @@ def _prepare(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[dict[s
         return _refused(workstream, f"Resume refused; the workstream stays paused: its pause {row['id']} holds board "
                         f"{row_board(row)}; run `hermes factonio resume {workstream}` on that board.",
                         paused=True), None, None
-    require_writable(workstream)  # before any board write: resume ends by recording its row
     plan = _plan(conn, workstream, str(row["id"]))
     if plan["state_unknown"]:
         raise CardStateUnknown("; ".join(plan["unknown"]), workstream)
