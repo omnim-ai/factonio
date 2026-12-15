@@ -215,13 +215,15 @@ class TestCommandDigest(unittest.TestCase):
         self.assertFalse(evaluate_approval_match(digest, record, required_commands=[["make", "arch"]])[0])
 
 
-# The live schema-v4 dogfood harness digest (its four report hooks included); update it only when `.factonio/`
+# The live schema-v4 dogfood harness digest (its five report hooks included); update it only when `.factonio/`
 # intentionally changes an auto-executed command or a hook `report`.
-DOGFOOD_DIGEST = "5815b84307cf6f71009c37ae5ba3d6b316733bf032f8c3859c1790009a638c2c"
+DOGFOOD_DIGEST = "7850424e748a67c051c0530f4e84b24a394f5f6e347bbf2327b96041b789c3b6"
 # The active cold sidebar journeys hook is the documented example verbatim (`tests/test_journey_dogfood.py` pins
 # live == example); the digest normalizes it to sorted journeys and empty thresholds.
 _COLD_SIDEBAR = json.loads((PLUGIN_ROOT / "docs" / "examples" / "journey-contracts" / "factonio-cold-sidebar.json")
                            .read_text(encoding="utf-8"))
+_SIDEBAR_HISTORY = json.loads((PLUGIN_ROOT / "docs" / "examples" / "journey-contracts" / "factonio-sidebar-history.json")
+                               .read_text(encoding="utf-8"))
 # The synthetic report-free `MANIFEST` digest, pinned so report support never moves report-free harnesses.
 REPORT_FREE_MANIFEST_DIGEST = "8a4810bb631642c3287bdd6658cdaea5d282353543b838dc0795582a5cd7b036"
 _SARIF_ZERO_ERRORS = {"max_error_count": 0.0, "max_note_count": None, "max_total_count": None, "max_warning_count": None}
@@ -241,6 +243,10 @@ DOGFOOD_HOOK_REPORTS = [
      "command": "python3 tools/journeys/cold_sidebar_probe.py --scale proposal --out build/factonio/journeys/cold-sidebar.json",
      "report": {"parser": "journey_perf", "path": "build/factonio/journeys/cold-sidebar.json", "thresholds": {},
                 "journeys": sorted(_COLD_SIDEBAR["report"]["journeys"], key=lambda j: j["id"])}},
+    {"hook": "journeys-sidebar-history",
+     "command": "python3 tools/journeys/sidebar_history_probe.py measure --scale contract --out build/factonio/journeys/sidebar-history.json",
+     "report": {"parser": "journey_perf", "path": "build/factonio/journeys/sidebar-history.json", "thresholds": {},
+                "journeys": sorted(_SIDEBAR_HISTORY["report"]["journeys"], key=lambda j: j["id"])}},
 ]
 REPORT = {"parser": "sarif", "path": "out/lint.sarif"}
 

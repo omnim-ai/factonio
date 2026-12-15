@@ -290,6 +290,9 @@ class TestDogfoodSchemaV4Harness(unittest.TestCase):
             "journeys-cold-sidebar": ("custom", False, json.loads(
                 (PLUGIN_ROOT / "docs" / "examples" / "journey-contracts" / "factonio-cold-sidebar.json")
                 .read_text(encoding="utf-8"))["report"]),
+            "journeys-sidebar-history": ("custom", False, json.loads(
+                (PLUGIN_ROOT / "docs" / "examples" / "journey-contracts" / "factonio-sidebar-history.json")
+                .read_text(encoding="utf-8"))["report"]),
         })
         self.assertIn("build", self.manifest["regenerable_dirs"])
 

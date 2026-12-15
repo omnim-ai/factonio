@@ -1,6 +1,7 @@
-"""Factonio cold sidebar dogfood: the live Harness's required `journeys-cold-sidebar` hook is the documented example
-(`docs/examples/journey-contracts/factonio-cold-sidebar.json`) verbatim, runs alone with a 600 s budget and any raised
-target is journey loosening; `tools/journeys/cold_sidebar_probe.py` seeds an isolated synthetic home, measures every journey in fresh
+"""Factonio sidebar journey dogfood: the live Harness's required `journeys-cold-sidebar` (strict 2 s, runs alone within
+600 s) and `journeys-sidebar-history` (nine representative-history journeys, strict 3 s) hooks are their documented
+examples in `docs/examples/journey-contracts/`, and a raised target, an edited probe or fixture or a removed hook is
+journey loosening; `tools/journeys/cold_sidebar_probe.py` seeds an isolated synthetic home, measures every journey in fresh
 processes and writes evidence Factonio evaluates: a smoke run is the positive control; a wrong workload, a wrong head,
 an unmeetable target, an unseeded home (the boundary never observed), reads slowed past 2 s by an injected
 `sitecustomize` and synthetic contract-scale evidence at and around the strict bound are the negative controls."""
@@ -117,7 +118,7 @@ class TestColdSidebarProposal(unittest.TestCase):
     def test_the_live_harness_runs_the_example_hook_required_exclusive_within_600_s(self) -> None:
         live = json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
         self.assertEqual(hs.validate_manifest(live), [])
-        [hook] = [h for h in live["hooks"] if (h.get("report") or {}).get("parser") == "journey_perf"]
+        [hook] = [h for h in live["hooks"] if h["name"] == "journeys-cold-sidebar"]
         example = _proposal()
         self.assertEqual({k: v for k, v in hook.items() if k not in ("exclusive", "timeout")}, example,
                          "the live hook is the documented example, contracts field for field")
@@ -340,19 +341,102 @@ class _HistoryProbeCase(unittest.TestCase):
         return run_history_probe(self, self.trace_env, *args, **env)
 
 
-class TestHistorySidebarProbe(_HistoryProbeCase):
+HISTORY_EXAMPLE = PROPOSAL.parent / "factonio-sidebar-history.json"
+HISTORY_SCALES = {"1x": {"workstreams": 203, "listed": 189, "cards": 4546, "trail_rows": 12420},
+                  "2x": {"workstreams": 406, "listed": 378, "cards": 9092, "trail_rows": 24840}}
+HISTORY_KINDS = {"first-useful": ("first_useful_result", 1, "sidebar.workstreams"),
+                 "complete": ("completion", 1, "sidebar.inbox"), "concurrent-batch": ("completion", 8, "sidebar.batch")}
+HISTORY_IDS = sorted(f"factonio.sidebar.history.{case}.{kind}" for case in ("restart-1x", "restart-2x", "rebuild-1x")
+                     for kind in HISTORY_KINDS)
 
-    def test_inactive_history_proposal_is_valid_without_changing_live_journeys(self) -> None:
-        example = json.loads((PROPOSAL.parent / "factonio-sidebar-history.json").read_text())
-        [hook] = hs.validate_hooks([example])
-        self.assertEqual(len(hook["report"]["journeys"]), 9)
-        self.assertEqual(journey_probe_errors(PLUGIN_ROOT, [example]), [])
-        live = json.loads((PLUGIN_ROOT / ".factonio/harness.json").read_text())
-        self.assertEqual(sorted(j["id"] for h in live["hooks"] for j in (h.get("report") or {}).get("journeys", [])), IDS)
-        for j in hook["report"]["journeys"]:
-            self.assertEqual((j["target"], j["target_comparison"], j["samples"]),
-                             (2000, "lt", {"min": 10, "warmup": 1, "max_failures": 0, "timeout_ms": 30000}))
-            self.assertNotIn("ceiling", j)
+
+def _history_hooks() -> tuple[list[Any], dict[str, Any]]:
+    hooks = json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))["hooks"]
+    return hooks, next(h for h in hooks if h["name"] == "journeys-sidebar-history")
+
+
+class TestHistoryContracts(unittest.TestCase):
+    """The nine `factonio.sidebar.history.*` contracts are active: the live hook is the documented example verbatim,
+    every sample must be strictly under 3000 ms (owner decision d_50759eaae332) and any weakening is loosening."""
+
+    def test_the_live_harness_runs_the_history_example_hook_required_exclusive_with_a_timeout(self) -> None:
+        live = json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+        self.assertEqual(hs.validate_manifest(live), [])
+        hooks, hook = _history_hooks()
+        self.assertEqual(hook, json.loads(HISTORY_EXAMPLE.read_text(encoding="utf-8")),
+                         "the live hook is the documented example, contracts field for field")
+        self.assertEqual((hook["kind"], hook["optional"], hook["exclusive"], hook["timeout"], hook["command"]),
+                         ("custom", False, True, 1600, "python3 tools/journeys/sidebar_history_probe.py measure "
+                          "--scale contract --out build/factonio/journeys/sidebar-history.json"))
+        self.assertEqual(journey_probe_errors(PLUGIN_ROOT, [hook]), [])
+        self.assertEqual(sorted(j["id"] for h in hooks for j in (h.get("report") or {}).get("journeys", [])),
+                         sorted(IDS + HISTORY_IDS))
+        [valid] = hs.validate_hooks([hook])
+        self.assertEqual(sorted(j["id"] for j in valid["report"]["journeys"]), HISTORY_IDS)
+        for j in valid["report"]["journeys"]:
+            with self.subTest(j["id"]):
+                case, kind = j["id"].split(".")[3:]
+                phase, concurrency, signal = HISTORY_KINDS[kind]
+                self.assertEqual((j["statistic"], j["target"], j["target_comparison"], j["scope"], j["samples"]),
+                                 ("max", 3000, "lt", "proxy",
+                                  {"min": 10, "warmup": 1, "max_failures": 0, "timeout_ms": 30000}))
+                self.assertNotIn("ceiling", j)
+                self.assertEqual((j["phase"], j["concurrency"], j["end_boundary"]["signal"], j["cache"]),
+                                 (phase, concurrency, signal, "warm" if case.startswith("restart") else "cold"))
+                self.assertEqual(j["workload"]["scale"], HISTORY_SCALES[case.split("-")[1]])
+                self.assertEqual((j["probe"], j["fixtures"]), ("tools/journeys/sidebar_history_probe.py", [
+                    "tools/journeys/cold_sidebar_probe.py", "tools/journeys/history_workload.py"]))
+
+    def test_raising_a_target_editing_the_probe_or_generator_or_removing_the_hook_is_journey_loosening(self) -> None:
+        hooks, _ = _history_hooks()
+        self.assertEqual(journey_loosening(hooks, hooks, [], match=any_match), [])
+        raised = json.loads(json.dumps(hooks))
+        for j in next(h for h in raised if h["name"] == "journeys-sidebar-history")["report"]["journeys"]:
+            j["target"] = 3001
+        removed = [h for h in hooks if h["name"] != "journeys-sidebar-history"]
+        cases = {"raised": (raised, [], "raises `target` from 3000 to 3001 ms"),
+                 "removed": (removed, [], "removes the journey")}
+        for path in ("tools/journeys/sidebar_history_probe.py", "tools/journeys/history_workload.py",
+                     "tools/journeys/cold_sidebar_probe.py"):
+            cases[path] = (hooks, [path], None)
+        for name, (live, changed, reason) in cases.items():
+            with self.subTest(name):
+                found = [f for f in journey_loosening(hooks, live, changed, match=any_match)
+                         if f["journey"] in HISTORY_IDS]
+                self.assertEqual([(f["hook"], f["journey"]) for f in found],
+                                 [("journeys-sidebar-history", i) for i in HISTORY_IDS])
+                if reason is not None:
+                    self.assertEqual({f["reason"] for f in found}, {reason})
+                else:
+                    self.assertTrue(all(name in f["reason"] for f in found), found)
+
+    def test_samples_just_under_3000_ms_meet_and_one_sample_at_exactly_3000_ms_misses(self) -> None:
+        _, hook = _history_hooks()
+        contracts = [(hook["name"], validate_journey(raw)) for raw in hook["report"]["journeys"]]
+
+        def evidence(head: str, last: float) -> dict[str, Any]:
+            journeys = []
+            for c in hook["report"]["journeys"]:
+                sample = {"outcome": "success", "duration_ms": 2999.999, "signal": c["end_boundary"]["signal"]}
+                journeys.append({"id": c["id"], "scope": c["scope"], "phase": c["phase"], "cache": c["cache"],
+                                 "concurrency": c["concurrency"], "warmup": 1, "workload_scale": c["workload"]["scale"],
+                                 "samples": [sample] * 9 + [{**sample, "duration_ms": last}]})
+            return {"schema_version": 1, "head_sha": head, "journeys": journeys}
+
+        head, today = "a" * 40, datetime.now(timezone.utc).date()
+        met = evaluate_journeys(contracts, parse_journey_evidence(json.dumps(evidence(head, 2999.999)).encode()),
+                                today, head)
+        self.assertEqual((met["ok"], met["target_misses"]), (True, []))
+        self.assertEqual({(j["verdict"], j["successes"], j["failures"]) for j in met["journeys"]}, {("met", 10, 0)})
+        at_bound = evaluate_journeys(contracts, parse_journey_evidence(json.dumps(evidence(head, 3000.0)).encode()),
+                                     today, head)
+        self.assertEqual((at_bound["ok"], sorted(at_bound["target_misses"])), (False, HISTORY_IDS))
+        stale = evaluate_journeys(contracts, parse_journey_evidence(json.dumps(evidence("b" * 40, 1.0)).encode()),
+                                  today, head)
+        self.assertEqual({v["code"] for j in stale["journeys"] for v in j["violations"]}, {"stale_evidence"})
+
+
+class TestHistorySidebarProbe(_HistoryProbeCase):
 
     def test_measure_smoke(self) -> None:
         scale = "smoke"
@@ -361,7 +445,13 @@ class TestHistorySidebarProbe(_HistoryProbeCase):
             # Untraced keeps sample reads well inside their timeout; other tests trace the functional child paths.
             self.run_probe("measure", "--scale", scale, "--out", str(out), COVERAGE_PROCESS_START="")
             raw = json.loads(out.read_text())
-            parse_journey_evidence(out.read_bytes())
+            evidence = parse_journey_evidence(out.read_bytes())
+        _, hook = _history_hooks()
+        judged = evaluate_journeys([(hook["name"], validate_journey(c)) for c in hook["report"]["journeys"]], evidence,
+                                   datetime.now(timezone.utc).date(), _head())
+        self.assertFalse(judged["ok"])
+        for j in judged["journeys"]:
+            self.assertTrue({"evidence_mismatch", "insufficient_samples"} <= {v["code"] for v in j["violations"]}, j)
         self.assertEqual((raw["schema_version"], raw["head_sha"], len(raw["journeys"])), (1, _head(), 12))
         for j in raw["journeys"]:
             self.assertEqual(len(j["samples"]), 10 if scale == "contract" else 1)

@@ -3,9 +3,9 @@
   "kind": "custom",
   "command": "python3 tools/journeys/sidebar_history_probe.py measure --scale contract --out build/factonio/journeys/sidebar-history.json",
   "optional": false,
-  "description": "Inactive representative history proposal; excludes Desktop render.",
+  "description": "Active, merge-blocking Factonio sidebar history journeys: synthetic representative history at pinned 1x and 2x scales (restart and never-read rebuild), a proxy of the dashboard API reads, not an Electron render guarantee, every sample strictly under 3 s max per decision d_50759eaae332.",
   "exclusive": true,
-  "timeout": 1800,
+  "timeout": 1600,
   "report": {
     "parser": "journey_perf",
     "path": "build/factonio/journeys/sidebar-history.json",
@@ -19,7 +19,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
@@ -59,7 +59,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
@@ -99,7 +99,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
@@ -139,7 +139,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
@@ -179,7 +179,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
@@ -219,7 +219,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
@@ -259,7 +259,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
@@ -299,7 +299,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
@@ -339,7 +339,7 @@
         "metric": "latency",
         "statistic": "max",
         "unit": "ms",
-        "target": 2000,
+        "target": 3000,
         "target_comparison": "lt",
         "workload": {
           "description": "Deterministic representative synthetic history; pinned counts, fixed small inbox",
