@@ -273,5 +273,29 @@ class TestRailServedFields(unittest.TestCase):
                           "none"))
 
 
+class TestRailBackendProbe(unittest.TestCase):
+    """`tools/rail_backend_probe.py`, the Behavior Check's self-contained backend setup, run end to end: real Kanban /
+    trail / gate stores in a throwaway home, read through the real router in fresh interpreters."""
+
+    def test_the_probe_seeds_reads_and_passes_every_check_in_a_throwaway_home(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home, out = Path(tmp) / "home", Path(tmp) / "report.json"
+            run = subprocess.run([sys.executable, str(PLUGIN_ROOT / "tools" / "rail_backend_probe.py"), "--keep-home",
+                                  str(home), "--out", str(out)], capture_output=True, text=True, timeout=600, check=False)
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertTrue((home / "probe" / ".hermes" / "kanban.db").is_file())  # everything lives under the home
+        self.assertEqual(run.returncode, 0, [c for c in report["checks"] if not c["ok"]] or run.stderr[-2000:])
+        self.assertEqual(len(report["checks"]), 15)
+        facts = report["facts"]
+        self.assertEqual([(facts[k]["consensus"], facts[k]["decided_lanes"], facts[k]["ready_to_land"]) for k in
+                          ("pending", "pass")], [("pending", 2, False), ("pass", 4, True)])
+        self.assertEqual(facts["restart"]["done"]["card_active_seconds"], 90)
+
+
 if __name__ == "__main__":
     unittest.main()
