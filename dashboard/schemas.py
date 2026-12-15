@@ -77,8 +77,7 @@ InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
 
-class AttentionPreviewV2(_Wire):
-    kind: InboxKindV2; title: str
+class AttentionPreviewV2(_Wire): kind: InboxKindV2; title: str
 
 
 class AttentionSummaryV2(_Wire):
@@ -573,8 +572,7 @@ def _non_negative(value: Optional[int], field: str) -> None:
         raise ValueError(f"{field} must be a non-negative integer")
 
 
-class FramingV2(_Wire):
-    define: Optional[str]; design: Optional[str]
+class FramingV2(_Wire): define: Optional[str]; design: Optional[str]
 
 
 class ChangeV2(_Wire):
@@ -829,8 +827,7 @@ class PanelV2(_Wire):
         return self
 
 
-class CountersignV2(_Wire):
-    id: str; panel_id: Optional[str]
+class CountersignV2(_Wire): id: str; panel_id: Optional[str]
 
 
 # A Unit's specialist review (#471): server-decided states, labels, tones and `ActionV2` pins; open enums for clients.
@@ -847,9 +844,7 @@ class SpecialistReviewV2(_Wire):
     reviewers: list[SpecialistReviewerV2]; history: list[SpecialistHistoryV2]; actions: list[ActionV2]
 
 
-class RetryV2(_Wire):  # a queued or running Build retry: its 1-based ``round`` of ``max_rounds`` (null: unconfigured)
-    round: int = Field(ge=1)
-    max_rounds: Optional[int] = Field(ge=1)
+class RetryV2(_Wire): round: int = Field(ge=1); max_rounds: Optional[int] = Field(ge=1)  # a running Build retry: ``round`` of ``max_rounds`` (null: unconfigured)
 
 
 class UnitDetailV2(_UnitFieldsV2):
