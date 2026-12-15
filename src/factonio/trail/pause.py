@@ -2,9 +2,9 @@
 
 `latest_pause_rows` reads, in one chunked query, each Workstream's newest ``pause_workstream`` /
 ``resume_workstream`` row; `verification.pause.pause_state` decides what it means. `latest_on` reads the same on a
-caller's connection (the owner writers check it inside their append transaction). Neither ever creates `trail.db`: an
-absent one raises `TrailMissing` (Workstream start writes its row before its first Card, so a missing Trail is lost
-state, never "never paused") and an unreadable one raises ``sqlite3.Error`` / ``OSError``, so every caller fails closed.
+caller's connection (the owner writers check it inside their append transaction). `pause_row` adds whether the
+Workstream has any Trail row at all. None ever creates `trail.db`: an absent one raises `TrailMissing` and an
+unreadable or corrupt one raises ``sqlite3.Error`` / ``OSError``, so every caller fails closed (``state_unknown``).
 """
 
 from __future__ import annotations
@@ -27,8 +27,7 @@ class TrailMissing(FileNotFoundError):
 
 def _require_store(path: Path) -> None:
     if not trail_db_exists(path):
-        raise TrailMissing(f"state_unknown: the Decision Trail {path.name} is missing, so the pause state cannot be "
-                           "read")
+        raise TrailMissing(f"the Decision Trail {path.name} is missing")
 
 
 def _decision_params() -> tuple[str, list[str]]:
@@ -49,29 +48,23 @@ def latest_on(conn: sqlite3.Connection, names: list[str]) -> dict[str, dict[str,
     return out
 
 
-def latest_pause_rows(
-    workstreams: Iterable[Any], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None,
-) -> dict[str, dict[str, Any]]:
+def latest_pause_rows(workstreams: Iterable[Any], *, db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
     """``{workstream: newest pause / resume row}`` (rows shaped like `query_decisions`, without supersession); a
-    Workstream never paused is absent. A borrowed read-only ``conn`` is read as is."""
+    Workstream never paused is absent."""
     names = sorted({w for w in workstreams if isinstance(w, str) and w})
     if not names:
         return {}
-    if conn is not None:
-        return latest_on(conn, names)
     path = resolve_db_path(db_path)
     _require_store(path)
     with closing(query_trail_ro(path)) as own, read_trail_snapshot(own):
         return latest_on(own, names)
 
 
-def all_latest_pause_rows(*, db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
-    """`latest_pause_rows` of every Workstream that was ever paused (one read; the dispatch-tick reconciliation)."""
+def pause_row(workstream: str, *, db_path: Optional[Path] = None) -> tuple[Optional[dict[str, Any]], bool]:
+    """``(newest pause / resume row or None, whether the Trail has any row of workstream)`` from one snapshot."""
     path = resolve_db_path(db_path)
     _require_store(path)
-    marks, params = _decision_params()
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
         col = workstream_column(conn, "decisions")
-        names = [str(r[0]) for r in conn.execute(
-            f"SELECT DISTINCT {col} FROM decisions WHERE decision IN ({marks})", params).fetchall() if r[0]]
-        return latest_on(conn, names) if names else {}
+        known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
+        return latest_on(conn, [workstream]).get(workstream), known is not None

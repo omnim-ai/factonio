@@ -215,7 +215,7 @@ def _count(value: Any) -> Any:
 def _pause_lines(res: dict[str, Any]) -> list[str]:
     pause = res.get("pause")
     if pause:
-        return [f"{pause['status']} (decision {pause['decision_id']}): {len(pause['running'])} running, "
+        return [f"Paused (decision {pause['decision_id']}): {len(pause['running'])} running, "
                 f"{len(pause['held'])} held, {_count(pause['pending_decisions'])} waiting for your decision. Resume: hermes "
                 f"factonio resume {res['workstream']}"]
     return [f"Warning: {res['pause_error']}"] if res.get("pause_error") else []
@@ -758,6 +758,8 @@ def _print_pause(res: dict[str, Any]) -> None:
         print(f"    {op.get('kind')} {op.get('url') or ''} (card {op.get('card_id') or '-'})".rstrip())
     if sent:
         print("  Factonio cannot recall what was already sent.")
+    if res.get("not_held"):
+        print(f"  {res['not_held']}")
 
 
 def _print_resume(res: dict[str, Any]) -> None:

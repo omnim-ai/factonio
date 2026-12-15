@@ -225,27 +225,23 @@ def settings_value(key: str, resolve_default: Callable[[], str]) -> dict[str, An
 
 
 def _pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, Any]:
-    """``paused``, ``resume_incomplete``, ``pause_status`` (``Paused`` / ``Resume incomplete`` / ``None``) and
-    ``pause`` (`orchestrator.pause.pause_snapshot` plus ``pending_decisions``) of one named Workstream;
-    ``pause_error`` instead when its pause state cannot be read (never reported as not paused)."""
+    """``paused`` and ``pause`` (`orchestrator.pause.pause_snapshot` plus ``pending_decisions``) of one named
+    Workstream; ``paused: None`` and ``pause_error`` when its state is unknown (never reported as not paused)."""
     if not workstream:
         return {}
     from ..projections.workstreams import needs_you_total
-    from ..verification.pause import RESUME_INCOMPLETE
     from .pause import pause_snapshot
 
     try:
         summary = pause_snapshot(workstream, board=board)
-    except ValueError as exc:
-        return {"paused": None, "resume_incomplete": None, "pause_status": None, "pause": None, "pause_error": str(exc)}
+    except (ValueError, sqlite3.Error, OSError) as exc:
+        return {"paused": None, "pause": None, "pause_error": str(exc)}
     if summary is not None:
         try:
             summary["pending_decisions"] = needs_you_total(workstream)
         except Exception:  # an unreadable store is reported as an unknown count, never as zero
             summary["pending_decisions"] = None
-    status = summary["status"] if summary is not None else None
-    return {"paused": status == "Paused", "resume_incomplete": status == RESUME_INCOMPLETE, "pause_status": status,
-            "pause": summary}
+    return {"paused": summary is not None, "pause": summary}
 
 
 def workstream_status(

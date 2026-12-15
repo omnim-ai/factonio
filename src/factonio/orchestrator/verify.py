@@ -10,8 +10,10 @@ from typing import Any, Mapping, Optional
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_verify_panel, spec_file_path
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..foundation.store_kanban import (
+    CardStateUnknown,
     create_workstream_task,
     open_board,
+    require_known_state,
     require_reasoning_effort_support,
     resolve_calling_session_id,
 )
@@ -47,7 +49,7 @@ from .verify_cards import (
     verify_task_ids,
 )
 from .contracts import format_journey_section
-from .pause import board_lock
+from .pause import board_lock, open_holds, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
 
@@ -77,9 +79,9 @@ def mechanical_only_receipt(
 
 
 def _seeded(ctx: Mapping[str, Any], *lane: Any) -> Optional[str]:
-    """For a resume's own start (``resume_of``), a digest of the round's identity (repository, Workstream, Unit,
-    target, head commit) and ``lane``, never a pause or resume id; ``None`` otherwise or without a head. A re-paused,
-    re-run resume therefore replays the same Cards."""
+    """For the owner's resume (``resume_of``), a digest of the round's identity (repository, Workstream, Unit, target,
+    head commit) and ``lane`` (title and skill: phase, Panel vendor or reviewer id), never a pause or resume id, a
+    model, a provider or an effort; ``None`` otherwise or without a head. A re-run resume replays the same Cards."""
     target = ctx["target_info"]
     if ctx.get("resume_of") is None or not target.get("head_sha"):
         return None
@@ -88,11 +90,21 @@ def _seeded(ctx: Mapping[str, Any], *lane: Any) -> Optional[str]:
     return hashlib.sha256("\0".join(map(str, identity)).encode()).hexdigest()
 
 
+def _parents(ctx: Mapping[str, Any], conn: Any) -> list[str]:
+    """The Card's parents: its Build, plus, for the owner's resume, the pause hold Card that keeps it unstarted."""
+    if ctx.get("resume_of") is None:
+        return list(ctx["parents"])
+    holds = open_holds(workstream_tasks(conn, ctx["workstream"]))
+    if not holds:
+        raise CardStateUnknown("the pause hold Card is missing; run resume again", ctx["workstream"])
+    return [*ctx["parents"], holds[0]]
+
+
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
                        model: dict[str, Any]) -> str:
     """One Verification Card. In a resume's start each Card is keyed by the round's identity and its lane, so repeating
     an interrupted round returns the Cards that already exist and creates only the missing ones."""
-    key = _seeded(ctx, title, skill, model["model_override"], model["provider_override"])
+    key = _seeded(ctx, title, skill)
     return create_workstream_task(
         conn,
         title=title,
@@ -102,7 +114,7 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
         workspace_kind="scratch",
         project_id="",
         workstream=ctx["workstream"],
-        parents=ctx["parents"],
+        parents=_parents(ctx, conn),
         skills=[skill],
         model_override=model["model_override"],
         provider_override=model["provider_override"],
@@ -451,13 +463,15 @@ def spawn_verification_pair(
     ``reviewers[]`` of ``id``, ``role``, ``card_id``, ``status`` ``pending`` / ``not_started``, ``model``) and
     ``specialist_cards``; ``spawned_cards`` still lists only built-in Cards. No reviewer: no new key, no extra Card.
 
-    Every Card of the round is created in one `kanban_spawn_lock` hold, where the Card creation point refuses
-    (`CardCreationRefused`, a ``ValueError``) a paused Workstream or one whose resume is incomplete, so a pause
-    recorded while the gate ran creates no Card. ``resume_of`` (the owner's resume finishing its own start) passes
-    only that incomplete resume and keys every Card by repository, Workstream, Unit, target, head and lane, so a
-    repeat creates only the Cards an interrupted round is missing.
+    The Workstream's state is read first (`require_known_state`): when it is unknown, ``CardStateUnknown`` is raised
+    before any Trail row or Mechanical Verification. Every Card of the round is created in one `kanban_spawn_lock`
+    hold, where the Card creation point refuses (`CardCreationRefused`, a ``ValueError``) a paused Workstream, so a
+    pause recorded while the gate ran creates no Card. ``resume_of`` (the owner's resume of that pause) creates the
+    Cards under the pause hold Card and keys each by repository, Workstream, Unit, target, head and lane, so a repeat
+    creates only the Cards an interrupted round is missing.
     """
     validate_workstream_slug(workstream)
+    require_known_state(workstream, board)
     clean_unit = optional_unit(unit)
     require_supplied_unit_stamp(clean_unit, workstream, run_hint)
     repo = facade().get_repo(repo_spec)

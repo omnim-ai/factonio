@@ -26,6 +26,7 @@ from ...foundation.store_kanban import (
     auto_subscribe_task,
     create_workstream_task,
     open_board,
+    require_known_state,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
@@ -308,6 +309,7 @@ def spawn_arena(
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
     workstream_arg = workstream
     workstream = workstream or validate_workstream_slug(make_workstream(slug, label=short_title))
+    require_known_state(workstream, board)  # unknown state: refused before any preparation
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = arena_dir_path(workstream, arena_id)
     manifest_path = arena_dir / MANIFEST_NAME

@@ -621,7 +621,31 @@ def _uses(source: str, name: str) -> list[int]:
                    or (isinstance(node, ast.Constant) and node.value == name)})
 
 
+# The pause state is read in one place (#476): only the gate's module and the owner actions read the Trail's pause rows,
+# only these modules reach the gate's state read (Card creation, owner pause / resume, status), and no hook
+# `register()` installs is a pause callback, so nothing on a tick, claim or completion reads or acts on it.
+PAUSE_STATE_READERS: dict[str, frozenset[str]] = {
+    "trail.pause": frozenset({"orchestrator.pause", "orchestrator.pause_actions"}),
+    "orchestrator.pause": frozenset({"", "orchestrator.pause_actions", "orchestrator.panel", "orchestrator.start",
+                                     "orchestrator.verify"}),
+}
+
+
 class TestOneCardCreationPoint(unittest.TestCase):
+    def test_only_the_gate_and_the_owner_actions_read_the_pause_state(self):
+        for reader, allowed in PAUSE_STATE_READERS.items():
+            importers = {m for m, scan in SCANS.items() if reader in scan.top | scan.lazy}
+            self.assertEqual(sorted(importers - allowed), [], reader)
+            self.assertTrue(importers, reader)
+
+    def test_no_registered_hook_is_a_pause_callback(self):
+        calls = [n for n in ast.walk(ast.parse(_source(""))) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == "register_hook" and len(n.args) == 2]
+        callbacks = [ast.unparse(call.args[1]) for call in calls]
+        self.assertTrue(callbacks)
+        self.assertEqual([c for c in callbacks if "pause" in c], [])
+        self.assertNotIn("kanban_task_claimed", (ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+
     def test_only_store_kanban_calls_hermes_create_task(self):
         for name, owners in CARD_CREATION_OWNERS.items():
             found = {m or "__init__": lines for m in MODULES if m not in owners and (lines := _uses(_source(m), name))}
@@ -1312,7 +1336,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "status_watchdog_finding"),
     **_domain("orchestrator", "define_executable_tests", "journey_receipts", "mechanical_verify_gate", "orchestrator_and_repos",
               "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes",
-              "workstream_pause"),
+              "workstream_pause", "workstream_pause_state"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood"),
     **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
