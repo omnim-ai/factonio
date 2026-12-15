@@ -179,3 +179,5 @@ hermes factonio harness journeys . --evidence "$TMPDIR/cold-sidebar.json" --json
 ```
 
 `tests/test_journey_contracts.py` validates every JSON example on this page against the contract schema, and pins this sidebar example to `factonio-cold-sidebar.json`.
+
+A second required, exclusive hook, `journeys-sidebar-history`, adds nine journeys on a representative synthetic history: a restart at 1x and 2x of the live board's size and a never-read rebuild at 1x, every sample strictly under 3,000 ms (owner decision `d_50759eaae332`). [`factonio-sidebar-history.json`](examples/journey-contracts/factonio-sidebar-history.json) is that hook verbatim, and [the example README](examples/journey-contracts/README.md#representative-history-journeys-journeys-sidebar-history) records its scales, calibration and measurements.
