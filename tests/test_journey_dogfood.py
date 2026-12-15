@@ -569,15 +569,18 @@ class TestHistorySyntheticHomes(_HistoryProbeCase):
                     self.assertEqual(read["outcome"], "success", read)
 
 
-def check_pinned_scale(case: _HistoryProbeCase, scale: str, counts: tuple[int, int, int, int], **env: str) -> None:
-    """Seeds pinned ``scale`` (probe children get ``env``) and checks its exact physical ``counts`` (workstreams,
-    listed, cards, trail rows), representative body shape and a successful read; the calibration scale also pins its
-    full history shape."""
+def check_pinned_scale(case: _HistoryProbeCase, scale: str, counts: tuple[int, int, int, int]) -> None:
+    """Seeds pinned ``scale`` and checks its exact physical ``counts`` (workstreams, listed, cards, trail rows),
+    representative body shape and a successful read; the calibration scale also pins its full history shape."""
     import sqlite3
     import statistics
+    def untraced(*args: str) -> dict[str, Any]:
+        # Seeding thousands of rows under a child trace overloads the host; the smoke tests trace these paths.
+        return case.run_probe(*args, COVERAGE_PROCESS_START="")
+
     with tempfile.TemporaryDirectory(prefix="factonio-history-scales-") as tmp:
         directory = Path(tmp) / scale
-        result = case.run_probe("seed", "--scale", scale, "--dir", str(directory), **env)
+        result = untraced("seed", "--scale", scale, "--dir", str(directory))
         home = directory / "home"
         with sqlite3.connect(f"{(home / 'kanban.db').as_uri()}?mode=ro", uri=True) as conn:
             physical = (conn.execute("SELECT count(DISTINCT tenant) FROM tasks").fetchone()[0],
@@ -597,12 +600,12 @@ def check_pinned_scale(case: _HistoryProbeCase, scale: str, counts: tuple[int, i
             trail_rows = conn.execute("SELECT count(*) FROM decisions").fetchone()[0]
         case.assertEqual((*physical, trail_rows), counts)
         case.assertEqual(tuple(result[k] for k in ("workstreams", "listed", "cards", "trail_rows")), counts)
-        read = case.run_probe("read", "--dir", str(directory), **env)
+        read = untraced("read", "--dir", str(directory))
         case.assertEqual((read["outcome"], read["projected_workstreams"]), ("success", counts[1]))
         if scale == "calibration":
             for _ in range(2):
-                case.run_probe("mutate", "--dir", str(directory), "--change", "gate-snapshot")
-                read = case.run_probe("read", "--dir", str(directory))
+                untraced("mutate", "--dir", str(directory), "--change", "gate-snapshot")
+                read = untraced("read", "--dir", str(directory))
                 case.assertEqual(read["outcome"], "success", read)
 
 
@@ -618,9 +621,7 @@ class TestHistory1xScale(_HistoryProbeCase):
 
 class TestHistory2xScale(_HistoryProbeCase):
     def test_2x_scale_seeds_exact_physical_counts_and_representative_shape(self) -> None:
-        # Untraced: under coverage the 2x seed child can exceed the probe's own 150 s child timeout on a loaded CI
-        # shard; the calibration and 1x scales trace the same seed and read paths.
-        check_pinned_scale(self, "2x", (406, 378, 9092, 24840), COVERAGE_PROCESS_START="")
+        check_pinned_scale(self, "2x", (406, 378, 9092, 24840))
 
 
 if __name__ == "__main__":
