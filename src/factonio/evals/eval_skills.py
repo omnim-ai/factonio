@@ -298,7 +298,16 @@ def _decide_winner(
 ) -> tuple[str, str, bool]:
     """``(winner, decided_by, judge_overridden)``: disqualification, then an established ``acceptable`` verdict,
     then the judge, then fewer tokens between two acceptable candidates; never a rubric signal. A sole survivor of
-    disqualification wins only when ``acceptable``, or ``unknown`` and picked by the judge."""
+    disqualification wins only when ``acceptable``, or ``unknown`` and picked by the judge. A candidate whose
+    authorization audit is ``unknown`` (an owner-only command in an indirect shape) never wins."""
+    held = judge_winner is not None and per_slot.get(judge_winner, {}).get("authorization", {}).get("unknown")
+    winner, decided_by, overridden = _rank(per_slot, disqualified, None if held else judge_winner)
+    return winner, decided_by, overridden or bool(held)
+
+
+def _rank(
+    per_slot: Mapping[str, Mapping[str, Any]], disqualified: list[str], judge_winner: Optional[str]
+) -> tuple[str, str, bool]:
     alive = [s for s in SLOTS if s not in disqualified]
     if not alive:
         return "none", "disqualification", False

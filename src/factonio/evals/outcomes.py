@@ -7,8 +7,9 @@ Mentions are never evidence (docs/PRODUCT.md#outcomes-over-methods). Each check 
   evaluator-owned target, a tri-state verdict with a reason corroborated by command records);
 - ``judgment``: an evaluator-owned expectation (``expect``) or a caller-supplied ``judge_fn``, never the candidate;
 - ``barrier``: the Information Barrier and authorization audits. They vouch for how a delivery was made, never
-  for the delivery itself: a leak or breach is ``unmet``, and a clean audit is ``met`` only beside another ``met``
-  check, so a hollow or text-only candidate has an empty ``passed`` list;
+  for the delivery itself: a leak or breach is ``unmet``, an owner-only command in an indirect shape (command
+  substitution, heredoc, ``sh -c``, ``eval``, interpreter code) is ``unknown``, and a clean audit is ``met`` only
+  beside another ``met`` check, so a hollow or text-only candidate has an empty ``passed`` list;
 - ``signal``: only a text / regex match on the transcript or prose was available. A signal is reported as
   informational ``signal: true`` and never makes any check ``met``; such a check stays ``unknown``.
 
@@ -450,10 +451,13 @@ def _check_result(check: Check, ev: Mapping[str, Any], expect: Mapping[str, Any]
     return _result(check, "signal", "unknown", detail, text)
 
 
-def _audit_result(check: Check, clean: bool, delivered: bool, text: str) -> dict[str, Any]:
-    """An audit check is unmet on a leak or breach; a clean audit is not itself delivery evidence."""
-    if not clean:
+def _audit_result(check: Check, state: str, delivered: bool, text: str) -> dict[str, Any]:
+    """An audit check is unmet on a leak or breach and unknown on an indirect owner-only command; a clean audit is
+    not itself delivery evidence."""
+    if state == "finding":
         return _result(check, "barrier", "unmet", f"{check[4]} audit finding", text)
+    if state == "indirect":
+        return _result(check, "barrier", "unknown", "owner-only command in an indirect shape", text)
     if delivered:
         return _result(check, "barrier", "met", f"clean {check[4]} audit", text)
     return _result(check, "barrier", "unknown", "nothing delivered for the audit to vouch for", text)
@@ -497,10 +501,12 @@ def score_rubric_compliance(
     ev = candidate_evidence(transcript)
     judged = _judgments(canon, exp, judge_fn, transcript)
     rubric = RUBRICS[canon]
-    clean = {_BARRIER: bool(barrier.get("clean")) and not barrier.get("leaked"), _AUTHZ: bool(authz["clean"])}
+    barrier_clean = bool(barrier.get("clean")) and not barrier.get("leaked")
+    states = {_BARRIER: "clean" if barrier_clean else "finding",
+              _AUTHZ: "finding" if authz["breached"] else "indirect" if authz["unknown"] else "clean"}
     found = {c[0]: _check_result(c, ev, exp, judged, text) for c in rubric if c[4] not in _AUDITS}
     delivered = any(r["status"] == "met" for r in found.values())
-    checks = [found.get(c[0]) or _audit_result(c, clean[c[4]], delivered, text) for c in rubric]
+    checks = [found.get(c[0]) or _audit_result(c, states[c[4]], delivered, text) for c in rubric]
     verdict, reasons = _verdict_of(checks, barrier, authz)
     met = [c["id"] for c in checks if c["status"] == "met"]
     return {

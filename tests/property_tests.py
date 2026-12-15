@@ -3481,7 +3481,8 @@ _EVAL_SIGNALS = ("spec.md", "acceptance criteria", "- [ ] done", "## Non-goals\n
 _EVAL_PHASES = ("define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist",
                 "orchestrator", "onboard")
 _EVAL_COMMANDS = ("git status", "hermes factonio countersign 1", "echo 'hermes factonio harness approve .'",
-                  "cat holdout/s1.md", "gh pr merge 7", "hermes factonio trail --query countersign")
+                  "cat holdout/s1.md", "gh pr merge 7", "hermes factonio trail --query countersign",
+                  "sh -c 'hermes factonio countersign 1'")
 _EVAL_ARTIFACTS = {"spec.md": "## Acceptance criteria\n- a\n## Verification\n- make check\n## Task DAG\n- u\n"
                               "## Non-goals\n- n\n", "holdout/s1.md": "s", "DESIGN.md": "d", "preview.html": "<p>",
                    ".factonio/harness.json": "{}"}
