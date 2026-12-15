@@ -214,6 +214,76 @@ class TestUnitReview(_Home):
         self.assertEqual(self._inbox(), [])
 
 
+class TestWarmCache(_Home):
+    """A warm `GET /v2/workstreams/{ws}` serves what a fresh read and the gate decide when only another Workstream's
+    round, rostered Card or countersign of the same Change moved, and keeps the cached view for an unrelated
+    target."""
+
+    OTHER_WS = "t-sp-other"
+
+    def _reads(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """``(warm review, fresh review, gate review)`` of Change #21; the warm read never clears the memo."""
+        warm = fx._grain_read()[1][WS]["units"][0]["specialist_review"]
+        memo.clear()
+        fresh = fx._grain_read()[1][WS]["units"][0]["specialist_review"]
+        return warm, fresh, lg._review({"pr_number": 21})
+
+    def _agree(self, state: str) -> dict[str, Any]:
+        warm, fresh, gate = self._reads()
+        self.assertEqual(warm, fresh)
+        self.assertEqual((warm["state"], warm["round"]["id"]), (gate["state"], gate["round"]["id"]))
+        self.assertEqual(warm["state"], state)
+        return warm
+
+    def test_another_workstreams_round_card_and_countersign_of_the_change_re_key_the_view(self):
+        from factonio.repos import countersign as cs
+        from tests.test_countersign import _FakeForge
+
+        lg._finish(lg._round(POLICY)["sdk"], "pass", "sdk")
+        memo.clear()
+        self.assertEqual(fx._grain_read()[1][WS]["units"][0]["specialist_review"]["state"], "pass")  # warm it
+        cards = lg._round(POLICY, workstream=self.OTHER_WS)  # newer round of #21, rostered elsewhere
+        self._agree("blocked")
+        lg._finish(cards["sdk"], "inconclusive", "sdk")  # a rostered Card of another Workstream completes
+        act = self._agree("blocked")["actions"][0]
+        with mock.patch.object(cs, "repo_forge", _FakeForge()):
+            signed = cs.countersign_specialists(lg.REPO, 21, expected_head_sha=SHA, why="accepted", actor="cli",
+                                                specialist_reviewer_ids=act["pins"]["specialist_reviewer_ids"],
+                                                policy_revision=act["pins"]["policy_revision"])["countersign"]
+        self.assertEqual(self._agree("countersigned")["countersign_id"], signed["id"])
+        cs.revoke_countersign(lg.REPO, 21, signed["id"], why="reconsidered", actor="cli")
+        [item] = [i for i in fx._client()[1].get(f"{API}/v2/inbox").json()["items"]  # warm: no memo.clear()
+                  if i["kind"] == "specialist_rejection"]
+        self.assertEqual(item["actions"], self._agree("blocked")["actions"])
+
+    def test_an_unrelated_target_or_repository_keeps_the_view_cached(self):
+        lg._finish(lg._round(POLICY)["sdk"], "pass", "sdk")
+        memo.clear()
+        projected, views = fx._grain_read()
+        self.assertIn(WS, projected)
+        lg._finish(lg._round(POLICY, pr=22, workstream=self.OTHER_WS)["sdk"], "reject", "sdk")  # another Change
+        lg._round(POLICY, repo="other/repository", slug="other-repository", workstream=self.OTHER_WS)
+        projected, warm = fx._grain_read()
+        self.assertNotIn(WS, projected)
+        self.assertEqual(warm[WS], views[WS])
+        _, fresh, gate = self._reads()
+        self.assertEqual((fresh, gate["state"]), (views[WS]["units"][0]["specialist_review"], "pass"))
+
+    def test_without_a_policy_or_roster_a_warm_read_checks_no_specialist_evidence(self):
+        from factonio.repos import specialist_gate as sg
+        from tests._repo_fixtures import _set_repo_field
+
+        _set_repo_field("acme-sample", specialist_reviewers=[])
+        memo.clear()
+        fx._grain_read()
+        lg._round(POLICY, pr=22, workstream=self.OTHER_WS)
+        with mock.patch.object(sg, "_card_rows", wraps=sg._card_rows) as cards, \
+                mock.patch.object(sg, "_query_rows", wraps=sg._query_rows) as rows:
+            projected, views = fx._grain_read()
+        self.assertEqual((WS in projected, cards.call_count, rows.call_count), (False, 0, 0))
+        self.assertIsNone(views[WS]["units"][0]["specialist_review"])
+
+
 class TestInbox(_Home):
     def test_required_reject_on_an_open_change_is_a_needs_you_item_with_the_same_action(self):
         cards = lg._round(POLICY)

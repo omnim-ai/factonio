@@ -457,7 +457,7 @@ def _specialist_card(reviewer: dict[str, Any], revision: Any, target: str, *, ti
             f"{specialist_stamp_line(reviewer['id'], reviewer['role'], revision, brief_sha256(reviewer['brief']))}")
     with connect_closing() as conn:
         return kb.create_task(conn, title=title or f"[specialist:{reviewer['id']}] {repo}", body=body,
-                              assignee="factonio", tenant="t-sp", skills=["factonio:verify-specialist"])
+                              assignee="factonio", tenant=workstream, skills=["factonio:verify-specialist"])
 
 
 def _pr_lines(pr: int = 21, head: str = SHA, repo: str = REPO) -> str:

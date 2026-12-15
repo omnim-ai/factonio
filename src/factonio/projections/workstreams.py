@@ -695,11 +695,12 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
                    reads: Optional[dict[str, ReadSet]] = None,
-                   shares: Optional[dict[str, metrics.StatusShare]] = None) -> dict[str, WorkstreamView]:
+                   shares: Optional[dict[str, metrics.StatusShare]] = None,
+                   reviewed: Optional[dict[str, specialists.Reviewed]] = None) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
-    (`metrics.thread_cards` ``status_shares``)."""
+    (`metrics.thread_cards` ``status_shares``), ``reviewed`` each name's `specialists.reviewed`."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys: dict[str, Any] = {}
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
@@ -721,6 +722,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         if facts is not None:
             facts = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
                                              repos=sorted(_card_repos(facts.cards)))
+            if reviewed is not None:
+                reviewed[ws] = specialists.reviewed(facts)
             out[ws] = project_view(facts)
     return out
 
@@ -845,7 +848,9 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     memo entry always holds the state its key versions. The key: the workstream's ``k``/``t`` version, the exact
     rows anchoring it, both stores' file identities and resolved paths (a same-path recreation reusing low ids
     misses), the policy / repos fingerprints, the exact gate snapshot files and `summaries.db` rows the workstream
-    read (`_grain_versions`: another workstream's gate or summary write keeps it cached), the host roots, the
+    read (`_grain_versions`: another workstream's gate or summary write keeps it cached), the digest of the specialist
+    reviews it decided, re-decided for its exact targets per read (`specialists.review_versions`: a round, rostered
+    Card or countersign of the same target in any workstream re-keys it), the host roots, the
     workstream's open audit rows (a
     correction anywhere in the trail that closes one re-keys it) and the workstream's active live Mechanical
     Verification progress (read once per request, already filtered for a dead writer or a stale snapshot, and the
@@ -942,18 +947,20 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
                     json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
             grained = _grain_versions(bases, grain)
+            final = specialists.review_versions(grained, registry, store=mark, trail_conn=tconn, kanban_conn=kconn)
             shares: dict[str, metrics.StatusShare] = {}
+            reviewed: dict[str, specialists.Reviewed] = {}
 
             def compute(own: list[str]) -> dict[str, Any]:
                 names_own = [n for n in own if n != _STATUS_SHARES]
                 out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                    o, registry, versions, roots, kconn, tconn, live, audits, reads, shares)) \
+                    o, registry, versions, roots, kconn, tconn, live, audits, reads, shares, reviewed)) \
                     if kconn is not None and names_own else {}
                 if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it
                     out[_STATUS_SHARES] = MappingProxyType(dict(shares))
                 return out
 
-            batch.claim({**{n: (("v2_workstream", n), grained[n]) for n in names_all},
+            batch.claim({**{n: (("v2_workstream", n), final[n]) for n in names_all},
                          _STATUS_SHARES: (status_shares_key(paths), status_version(mark))}, compute)
             (running, loose), focus_extras = copy.deepcopy(memo.coalesce(("v2_scope_extras", *scope_key), lambda: (
                 _scope_extras(kconn, tconn, session_id, only, roots, registry),
@@ -963,7 +970,9 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     cached = batch.values  # stored only once both snapshots closed unchanged; waited-on names included
+    for name, done in reviewed.items():  # likewise recorded only from a clean read
+        specialists.record_reviews(name, grained[name], final[name], done)
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,
-                     tuple((n, grained[n]) for n in names if n in cached))
+                     tuple((n, final[n]) for n in names if n in cached))

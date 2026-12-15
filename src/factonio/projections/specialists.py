@@ -6,15 +6,19 @@ Pure core (zero I/O): `unit_request` names the target, live head and base a Unit
 server's labels, tones and pinned `ActionV2` list, and `policy_view` / `policy_summary` serve the stored policy.
 Thin shell: `with_reviews` decides the reviews of one workstream through `specialist_gate.specialist_reviews` over
 the request's lent read snapshots, only when a Unit's Repository stores a policy or the workstream recorded a roster
-(otherwise it reads nothing).
+(otherwise it reads nothing); `review_versions` keys a memoized view by the reviews it decided, re-decided per read,
+since a target's rounds, rostered Cards and countersigns may live in any Workstream.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import sqlite3
-from collections.abc import Mapping, Sequence
-from typing import Any, Optional
+import threading
+from collections.abc import Hashable, Mapping, Sequence
+from typing import Any, NamedTuple, Optional
 
 from ..config.config import get_repo, resolve_phase_model
 from ..config.config.specialists import specialist_policy_view, stored_policy
@@ -199,6 +203,77 @@ def with_reviews(facts: WorkstreamFacts, registry: Mapping[str, Any], *, trail_c
         return facts
     decided = specialist_reviews(requests, registry, trail_conn=trail_conn, kanban_conn=kanban_conn)
     return dataclasses.replace(facts, specialist_reviews={k: {**requests[k], "review": v} for k, v in decided.items()})
+
+
+Requests = tuple[tuple[str, str], ...]  # sorted ``(Unit key, canonical JSON `unit_request`)`` of one view
+Reviewed = tuple[Requests, str]  # its requests and the digest of the reviews decided for them (`reviewed`)
+
+
+def _digest(requests: Requests, decided: Mapping[str, Any]) -> str:
+    rows = [(k, r, decided.get(k)) for k, r in requests]
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def reviewed(facts: WorkstreamFacts) -> Reviewed:
+    """The requests ``facts``' reviews were decided for (`with_reviews`) and the digest of those decisions (``((),
+    "")`` when it decided none). Pure."""
+    if not facts.specialist_reviews:
+        return (), ""
+    requests = tuple(sorted((k, json.dumps({f: v for f, v in d.items() if f != "review"}, sort_keys=True))
+                            for k, d in facts.specialist_reviews.items()))
+    return requests, _digest(requests, {k: d["review"] for k, d in facts.specialist_reviews.items()})
+
+
+def _recheck(sets: Mapping[str, Requests], registry: Mapping[str, Any], *, trail_conn: Optional[sqlite3.Connection],
+             kanban_conn: Optional[sqlite3.Connection]) -> dict[str, str]:
+    """Each name's `reviewed` digest as `specialist_reviews` decides its recorded requests now: one batched read over
+    the lent snapshots, nothing read without requests."""
+    flat = {f"{n}\0{k}": json.loads(r) for n, reqs in sets.items() for k, r in reqs}
+    if not flat:
+        return {}
+    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn)
+    return {n: _digest(reqs, {k: decided[f"{n}\0{k}"] for k, _ in reqs}) for n, reqs in sets.items()}
+
+
+class _Record(NamedTuple):
+    under: Hashable  # the memo version without specialist state the view was projected at
+    reviewed: Reviewed
+    version: Hashable  # the memo version the view was stored under
+
+
+_RECORDS: dict[str, _Record] = {}
+_RECORDS_MAX = 512  # one per memoized workstream view (`memo.MAX_ENTRIES`; not imported, keeping this module stable)
+_LOCK = threading.Lock()
+
+
+def review_versions(unders: Mapping[str, Hashable], registry: Mapping[str, Any], *, store: Hashable,
+                    trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection]
+                    ) -> dict[str, Hashable]:
+    """The memo version of each workstream view given its version ``unders[name]`` without specialist state: the
+    version its last projection was stored under while the reviews it decided (its exact targets, whichever
+    Workstream recorded their rounds, rostered Cards or countersigns) still decide the same over the caller's read
+    snapshots; else ``under`` plus the new decisions' digest, or, with no record of ``under`` yet, plus the whole
+    ``store`` state (its watermark: only reads of that exact state share the cold projection). A view that decided
+    no review reads nothing here."""
+    with _LOCK:
+        known = {n: r for n, u in unders.items() if (r := _RECORDS.get(n)) is not None and r.under == u}
+    now = _recheck({n: r.reviewed[0] for n, r in known.items() if r.reviewed[0]}, registry, trail_conn=trail_conn,
+                   kanban_conn=kanban_conn)
+    out: dict[str, Hashable] = {}
+    for name, under in unders.items():
+        r = known.get(name)
+        out[name] = r.version if r is not None and now.get(name, "") == r.reviewed[1] \
+            else (under, now[name] if name in now else ("unrecorded", store))
+    return out
+
+
+def record_reviews(name: str, under: Hashable, version: Hashable, done: Reviewed) -> None:
+    """Record what the view of ``name`` stored under ``version`` decided (`review_versions` reads it back)."""
+    with _LOCK:
+        _RECORDS.pop(name, None)
+        _RECORDS[name] = _Record(under, done, version)
+        while len(_RECORDS) > _RECORDS_MAX:
+            del _RECORDS[next(iter(_RECORDS))]
 
 
 # --- Repository policy (pure view, read only when a policy is stored) ----------------------------------------------
