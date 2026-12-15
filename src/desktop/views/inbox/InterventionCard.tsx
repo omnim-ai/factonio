@@ -42,9 +42,22 @@ const knownEnums = (iv: InterventionV2) => TYPES.has(iv.type) && PROVENANCES.has
   && (iv.parked === null || PARKED_CODES.has(iv.parked.code))
 
 /**
+ * The served generic draft a fallback card keeps: the one `reply` draft, and only while no served option could be it
+ * (`reply` is a legal option id, and an option's draft shares its id): no option or recommendation names `reply` and
+ * the draft quotes no option label. Otherwise none.
+ */
+function genericDraft(iv: InterventionV2): InterventionResponseV2[] {
+  const named = iv.options.some(o => o.id === GENERIC_DRAFT) || iv.recommendation?.option_id === GENERIC_DRAFT
+  const kept = iv.responses.filter(r => r.id === GENERIC_DRAFT)
+  const only = kept.length === 1 ? kept[0] : undefined
+  if (named || only === undefined || iv.options.some(o => only.draft.includes(o.label))) return []
+  return [only]
+}
+
+/**
  * The intervention as the card presents it (every reader of the card goes through this). Any unknown open-enum value
- * presents the whole card as a legacy message: no headline, why, recommendation, options or condition, and only the
- * served generic draft; an `unavailable` request keeps its reason.
+ * presents the whole card as a legacy message: no headline, why, recommendation, options or condition, and at most
+ * the served generic draft (`genericDraft`); an `unavailable` request keeps its reason.
  */
 export function presentedIntervention(item: InboxItemV2): InterventionV2 | null {
   const iv = item.intervention ?? null
@@ -53,7 +66,7 @@ export function presentedIntervention(item: InboxItemV2): InterventionV2 | null 
   return {
     ...iv, type: 'message', provenance: unavailable ? 'unavailable' : 'legacy', unavailable_reason: unavailable ? iv.unavailable_reason : null,
     headline: null, why: null, options: [], recommendation: null, condition: null, parked: null,
-    responses: iv.responses.filter(r => r.id === GENERIC_DRAFT),
+    responses: genericDraft(iv),
   }
 }
 
@@ -110,7 +123,7 @@ interface DraftProps { ctx: PluginContext; item: InboxItemV2; fill?: boolean; co
  * draft (or a lone draft) is the card's one filled button. `compact`: the sidebar's small buttons. `settled`: false
  * while the card's list and detail reads disagree.
  */
-export function DraftResponses({ ctx, item, fill = false, compact = false, settled = true }: DraftProps) {
+function DraftResponses({ ctx, item, fill = false, compact = false, settled = true }: DraftProps) {
   const [placed, setPlaced] = useState<ReplyPlacement | null>(null)
   const list = offered(item, settled)
   if (list.length === 0) return null
@@ -212,22 +225,25 @@ function withCheck(item: InboxItemV2, c: Checked | null): InboxItemV2 {
   return c.checked_ms > (cond.checked_ms ?? 0) ? { ...item, intervention: { ...iv, condition: { ...cond, checked_ms: c.checked_ms } } } : item
 }
 
+type Variant = 'page' | 'insp' | 'rail'
+
 interface CardProps {
   ctx: PluginContext
   item: InboxItemV2
-  /** `page`: the Work tab's detail column; `insp`: the Inspector's owner action block. */
-  variant?: 'page' | 'insp'
+  /** `page`: the Work tab's detail column; `insp`: the Inspector's owner action block; `rail`: a sidebar item opened in
+   * place (small draft buttons, none filled). */
+  variant?: Variant
   /** The actions to offer for the shown item (default: its served `actions[]`). */
   actions?: (item: InboxItemV2) => readonly ActionV2[]
 }
 
 /** The header: the headline in full (else the title), type · title · repository · age, then the lead. */
-function Head({ item, variant, taxonomy, lead }: { item: InboxItemV2; variant: 'page' | 'insp'; taxonomy: TaxonomyResponse | undefined; lead: ReactNode }) {
+function Head({ item, variant, taxonomy, lead }: { item: InboxItemV2; variant: Variant; taxonomy: TaxonomyResponse | undefined; lead: ReactNode }) {
   const iv = ivOf(item)
   const headline = iv?.headline ?? item.title
   const by = iv?.provenance === 'structured' && iv.condition === null ? 'worker' : undefined
   const meta = [typeLabel(item, taxonomy), headline === item.title ? null : item.title, item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' \u00b7 ')
-  const H = variant === 'insp' ? 'h3' : 'h2'
+  const H = variant === 'page' ? 'h2' : 'h3'
   return <header className="fc2-iv-head">
     <H key="h" className="fc2-iv-headline" data-by={by}>{headline}</H>
     <p key="m" className="fc2-iv-meta">{meta}</p>
@@ -322,15 +338,15 @@ function Says({ item }: { item: InboxItemV2 }) {
   </>
 }
 
-interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; settled: boolean; onDone: (r: unknown) => void }
+interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; settled: boolean; compact: boolean; onDone: (r: unknown) => void }
 
 /** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */
-function Body({ ctx, item, actions, detail, settled, onDone }: BodyProps) {
+function Body({ ctx, item, actions, detail, settled, compact, onDone }: BodyProps) {
   const iv = ivOf(item)
   const fill = emphasis(item, actions)
   const handled = laneOf(item) === 'handled'
   const acts = <ServedActions key="acts" ctx={ctx} actions={handled ? [] : actions} fill={fill.acts} onDone={onDone} />
-  const drafts = handled ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts} settled={settled} />
+  const drafts = handled ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} settled={settled} />
   return <>
     <Says key="says" item={item} />
     {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} />}
@@ -343,7 +359,8 @@ function Body({ ctx, item, actions, detail, settled, onDone }: BodyProps) {
 const servedActions = (item: InboxItemV2) => item.actions
 
 /**
- * The shared intervention card of one inbox item (the Work tab's selected gate, the Inspector's owner action block).
+ * The shared intervention card of one inbox item (the Work tab's selected gate, the Inspector's owner action block, an
+ * opened sidebar item).
  * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
  * part renders from one snapshot (`useSnapshot`): the list's item, or a newer detail's own item.
  */
@@ -364,7 +381,7 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
     <Head key="head" item={item} variant={variant} taxonomy={taxonomy} lead={lead} />
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
-      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} settled={settled} onDone={r => setChecked(checkedOf(sig, r))} />,
+      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} settled={settled} compact={variant === 'rail'} onDone={r => setChecked(checkedOf(sig, r))} />,
         <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
   </div>
 }

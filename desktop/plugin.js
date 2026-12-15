@@ -7552,6 +7552,14 @@ var NOTICE = {
   older: "This Factonio backend does not serve decision details. Update Factonio, then reload Hermes. Below is what it did serve."
 };
 var knownEnums = (iv) => TYPES.has(iv.type) && PROVENANCES.has(iv.provenance) && (iv.condition === null || CONDITION_CODES.has(iv.condition.code) && CHECKS.has(iv.condition.check)) && (iv.parked === null || PARKED_CODES.has(iv.parked.code));
+function genericDraft(iv) {
+  const named = iv.options.some((o) => o.id === GENERIC_DRAFT) || iv.recommendation?.option_id === GENERIC_DRAFT;
+  const kept = iv.responses.filter((r) => r.id === GENERIC_DRAFT);
+  const only = kept.length === 1 ? kept[0] : undefined;
+  if (named || only === undefined || iv.options.some((o) => only.draft.includes(o.label)))
+    return [];
+  return [only];
+}
 function presentedIntervention(item) {
   const iv = item.intervention ?? null;
   if (iv === null || knownEnums(iv))
@@ -7568,7 +7576,7 @@ function presentedIntervention(item) {
     recommendation: null,
     condition: null,
     parked: null,
-    responses: iv.responses.filter((r) => r.id === GENERIC_DRAFT)
+    responses: genericDraft(iv)
   };
 }
 var ivOf = presentedIntervention;
@@ -7828,7 +7836,7 @@ function Head({ item, variant, taxonomy, lead }) {
   const headline = iv?.headline ?? item.title;
   const by = iv?.provenance === "structured" && iv.condition === null ? "worker" : undefined;
   const meta = [typeLabel(item, taxonomy), headline === item.title ? null : item.title, item.repo, createdAgo(item.created_ms)].filter(Boolean).join(" · ");
-  const H = variant === "insp" ? "h3" : "h2";
+  const H = variant === "page" ? "h2" : "h3";
   return /* @__PURE__ */ jsxs27("header", {
     className: "fc2-iv-head",
     children: [
@@ -8000,7 +8008,7 @@ function Says({ item }) {
     ]
   });
 }
-function Body({ ctx, item, actions, detail, settled, onDone }) {
+function Body({ ctx, item, actions, detail, settled, compact, onDone }) {
   const iv = ivOf(item);
   const fill = emphasis(item, actions);
   const handled = laneOf(item) === "handled";
@@ -8013,7 +8021,8 @@ function Body({ ctx, item, actions, detail, settled, onDone }) {
   const drafts = handled ? null : /* @__PURE__ */ jsx32(DraftResponses, {
     ctx,
     item,
-    fill: fill.drafts,
+    fill: fill.drafts && !compact,
+    compact,
     settled
   }, "drafts");
   return /* @__PURE__ */ jsxs27(Fragment2, {
@@ -8078,6 +8087,7 @@ function InterventionCard({ ctx, item: listed, variant = "page", actions: action
           actions: actionsOf(snap.item),
           detail,
           settled,
+          compact: variant === "rail",
           onDone: (r) => setChecked(checkedOf(sig, r))
         }, "body"),
         /* @__PURE__ */ jsx32(More, {
@@ -8212,28 +8222,27 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }) {
     ]
   });
 }
+var onRow = () => [];
 function RailDetail({ ctx, item, taxonomy, onShowUnit }) {
   const { workstream, unit_key: unitKey } = item;
   const lane = laneOf(item);
   return /* @__PURE__ */ jsxs28(Fragment3, {
     children: [
-      lane === "needs_you" ? /* @__PURE__ */ jsx33("p", {
-        className: "fc2-item-context",
-        children: item.sentence
-      }, "s") : null,
-      item.context && item.context !== item.sentence ? /* @__PURE__ */ jsx33("p", {
-        className: "fc2-item-context",
-        children: item.context
-      }, "c") : null,
-      lane === "needs_you" ? /* @__PURE__ */ jsx33(DraftResponses, {
+      lane === "needs_you" ? /* @__PURE__ */ jsx33(InterventionCard, {
         ctx,
         item,
-        compact: true
-      }, "drafts") : null,
-      /* @__PURE__ */ jsx33(Chips, {
-        item,
-        taxonomy
-      }, "chips"),
+        variant: "rail",
+        actions: onRow
+      }, "card") : [
+        item.context && item.context !== item.sentence ? /* @__PURE__ */ jsx33("p", {
+          className: "fc2-item-context",
+          children: item.context
+        }, "c") : null,
+        /* @__PURE__ */ jsx33(Chips, {
+          item,
+          taxonomy
+        }, "chips")
+      ],
       /* @__PURE__ */ jsxs28("div", {
         className: "fc2-links",
         children: [

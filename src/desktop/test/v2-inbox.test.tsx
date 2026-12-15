@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, patchHost, text, tick } from './harness'
+import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, must, normText, patchHost, text, tick } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -663,6 +663,26 @@ describe('Work tab: the intervention card', () => {
     const { c } = shownWith({ type: 'future_choice', provenance: 'unavailable', unavailable_reason: 'withheld' })
     expect([structure(c).options, normText(get(c, byAttr('data-part', 'notice'))).startsWith('Part of the worker\u2019s request is withheld'), normText(get(c, byAttr('data-sec', 'Worker message')))])
       .toEqual([0, true, 'Worker message Which cold cases?'])
+  })
+
+  test('a fallback card never keeps an option\u2019s draft: an option, a recommendation or a draft that could be an option leaves no draft at all', () => {
+    // `reply` is a legal option id, and a decision's drafts share its options' ids.
+    const [first, ...rest] = OPTIONS
+    const opts = [{ ...must(first, 'option'), id: 'reply' }, ...rest]
+    const collide: Rec = { options: opts, responses: opts.map(draftOf), condition: null, parked: null }
+    const quoting: Rec = { responses: [{ ...REPLY_DRAFT, draft: `${REPLY_DRAFT.draft}${opts[0]?.label ?? ''}` }] }
+    const cases: Rec[] = [{ ...collide, parked: { code: 'new_park', recurrences: 1, limit: null } }, { ...collide, type: 'future_choice' }, { ...collide, provenance: 'future_source' },
+      { type: 'future_choice', recommendation: { option_id: 'reply', why: 'x' } }, { type: 'future_choice', ...quoting }, { type: 'future_choice', responses: [REPLY_DRAFT, REPLY_DRAFT] }]
+    for (const over of cases) {
+      const { c } = shownWith(over, it => ok(detailOf(it)))
+      expect([structure(c).options, structure(c).drafts, filled(c), normText(c).includes('Restart at 1x only'), get(c, n => n.type === 'pre').props['children']])
+        .toEqual([0, [], [], false, 'Should the export keep the old column order,\nor follow the new schema?'])
+      expect(normText(get(c, byAttr('data-part', 'notice')))).toBe('The worker left a message, not a structured request. No options or recommendation were recorded.')
+    }
+    // A plain message of an unknown type keeps its one served generic draft.
+    cardEnv([legacy({ intervention: { ...(legacy() as Rec)['intervention'] as Rec, type: 'poll' } })])
+    const odd = card(at(mountArea('page'), '#/factonio?tab=work&item=reply_blocked-00000000000000e1'))
+    expect(findAll(odd, byAttr('data-action', 'draft-response')).map(h => String(h.node.props['data-response']))).toEqual(['reply'])
   })
 
   test('property: every known type, provenance and check keeps the served structure (options, drafts, condition, parked)', () => {

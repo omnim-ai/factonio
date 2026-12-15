@@ -11,10 +11,10 @@ import { ActionControl } from '../../components/ActionControl'
 import { CHEVRON } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
 import type { GlyphKind } from '../../components/Glyph'
-import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
+import type { ActionV2, InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
 import { NavLink } from '../rail/NavLink'
 import { ArchiveWorkstream } from '../rail/WorkstreamMenu'
-import { DraftResponses, InterventionCard } from './InterventionCard'
+import { InterventionCard } from './InterventionCard'
 import { createdAgo } from './text'
 
 interface ItemLink { readonly label: string; readonly href: string }
@@ -102,16 +102,20 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }: HeadPr
 /** Opens an item's unit in the sidebar (its Signal Spine, scrolled into view); never navigates. */
 export type ShowUnit = (workstream: string, unitKey: string) => void
 
-/** The rail item's expanded body: the served sentence and context, a needs-you item's served draft buttons, its chips,
- * `Show unit` and the one way out (`↗`); a maintenance item shows its chips and its gate in `Work`, where its actions live. */
+/** A rail item's served actions sit on its row (`ItemActions`), so its opened card offers none. */
+const onRow = (): readonly ActionV2[] => []
+
+/** The rail item's expanded body: a needs-you item's intervention card (its full brief before any draft; opening it
+ * reads its detail), else the served context and chips; then `Show unit` and the one way out (`↗`). A maintenance item
+ * shows its gate in `Work`, where its actions live. */
 function RailDetail({ ctx, item, taxonomy, onShowUnit }: { ctx: PluginContext; item: InboxItemV2; taxonomy: TaxonomyResponse | undefined; onShowUnit: ShowUnit | undefined }) {
   const { workstream, unit_key: unitKey } = item
   const lane = laneOf(item)
   return <>
-    {lane === 'needs_you' ? <p key="s" className="fc2-item-context">{item.sentence}</p> : null}
-    {item.context && item.context !== item.sentence ? <p key="c" className="fc2-item-context">{item.context}</p> : null}
-    {lane === 'needs_you' ? <DraftResponses key="drafts" ctx={ctx} item={item} compact /> : null}
-    <Chips key="chips" item={item} taxonomy={taxonomy} />
+    {lane === 'needs_you'
+      ? <InterventionCard key="card" ctx={ctx} item={item} variant="rail" actions={onRow} />
+      : [item.context && item.context !== item.sentence ? <p key="c" className="fc2-item-context">{item.context}</p> : null,
+        <Chips key="chips" item={item} taxonomy={taxonomy} />]}
     <div key="links" className="fc2-links">
       {onShowUnit && workstream && unitKey && lane !== 'maintenance'
         ? <button key="unit" type="button" className="fc2-link" data-action="show-unit" onClick={() => onShowUnit(workstream, unitKey)}>{'Show unit'}</button>
