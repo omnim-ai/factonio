@@ -171,7 +171,8 @@ def log_decision_idempotent(decision: str, **kwargs: Any) -> tuple[dict[str, Any
 
 def log_decision_once(
     decision: str, *, existing: Callable[[sqlite3.Connection], Optional[str]],
-    request_evidence: Optional[Mapping[str, Any]] = None, **kwargs: Any,
+    request_evidence: Optional[Mapping[str, Any]] = None, before_commit: Optional[Callable[[], None]] = None,
+    **kwargs: Any,
 ) -> tuple[dict[str, Any], str]:
     """`log_decision_idempotent` that appends at most one row per ``existing`` identity: ``(row, status)``.
 
@@ -179,8 +180,11 @@ def log_decision_once(
     (``"replayed"``); else ``existing(conn)`` names an already recorded row id, which is returned (``"existing"``)
     and the key, if any, is bound to it; else the row is appended (``"written"``). ``request_evidence`` (default:
     the evidence) is what the key's request fingerprint covers, so mutable observations can stay out of it.
+    ``before_commit`` runs inside that transaction once the row is staged (not on a replay): an exception from it
+    rolls the row back, and nothing it does happens unless the Trail took the row.
     """
-    return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
+    return _append_decision(decision, existing=existing, request_evidence=request_evidence,
+                            before_commit=before_commit, **kwargs)
 
 
 Chain = Callable[[list[dict[str, Any]]], Optional[str]]
@@ -238,6 +242,7 @@ def _append_decision(
     existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
     request_evidence: Optional[Mapping[str, Any]] = None,
     chain: Optional[Chain] = None,
+    before_commit: Optional[Callable[[], None]] = None,
 ) -> tuple[dict[str, Any], str]:
     text = str(decision or "").strip()
     if not text:
@@ -279,6 +284,8 @@ def _append_decision(
                 if status == "replayed":
                     conn.rollback()
                 else:
+                    if before_commit is not None:
+                        before_commit()
                     conn.commit()
             except BaseException:
                 conn.rollback()

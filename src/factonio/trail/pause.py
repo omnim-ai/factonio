@@ -3,7 +3,8 @@
 `latest_pause_rows` reads, in one chunked query, each Workstream's newest ``pause_workstream`` /
 ``resume_workstream`` row; `verification.pause.pause_state` decides what it means. `latest_on` reads the same on a
 caller's connection (the owner writers check it inside their append transaction). `pause_row` adds whether the
-Workstream has any Trail row at all. None ever creates `trail.db`: an absent one raises `TrailMissing` and an
+Workstream has any Trail row at all. `require_writable` proves the store takes a write now, appending nothing. None
+ever creates `trail.db`: an absent one raises `TrailMissing` and an
 unreadable or corrupt one raises ``sqlite3.Error`` / ``OSError``, so every caller fails closed (``state_unknown``).
 """
 
@@ -15,7 +16,15 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS
-from .store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists, workstream_column
+from .store import (
+    busy_timeout_ms,
+    query_trail_ro,
+    read_trail_snapshot,
+    resolve_db_path,
+    row_to_dict,
+    trail_db_exists,
+    workstream_column,
+)
 
 _LATEST_SQL = "SELECT * FROM decisions WHERE decision IN ({decisions}) AND {ws} IN ({names}) ORDER BY ts DESC, rowid DESC"
 _CHUNK = 400  # well under SQLite's bound-variable limit
@@ -68,3 +77,18 @@ def pause_row(workstream: str, *, db_path: Optional[Path] = None) -> tuple[Optio
         col = workstream_column(conn, "decisions")
         known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
         return latest_on(conn, [workstream]).get(workstream), known is not None
+
+
+
+def require_writable(*, db_path: Optional[Path] = None) -> None:
+    """Raise unless `trail.db` exists and takes a write within the busy timeout: a no-op ``DELETE`` in a write
+    transaction that is rolled back. Opens ``mode=rw``, so it never creates the store."""
+    path = resolve_db_path(db_path)
+    _require_store(path)
+    uri = f"{path.resolve().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms() / 1000)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DELETE FROM decisions WHERE 0")
+        finally:
+            conn.rollback()

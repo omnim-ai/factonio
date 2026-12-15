@@ -144,7 +144,8 @@ def _start_error(exc: BaseException) -> str:
 def _create(ctx: Mapping[str, Any], conn: Any, entry: Mapping[str, Any], create_card: CreateCard) -> str:
     # The title is display only (never classified: the skill decides the phase) and never starts with `[verify`.
     return create_card(ctx, conn, title=f"[specialist:{entry['reviewer']['id']}] {ctx['pr_ref']}",
-                       body=entry["body"], skill=SPECIALIST_SKILL, model=entry["model"])
+                       body=entry["body"], skill=SPECIALIST_SKILL, model=entry["model"],
+                       lane=f"specialist:{entry['reviewer']['id']}")
 
 
 def _subscribe(ctx: Mapping[str, Any], conn: Any, card_id: str) -> bool:

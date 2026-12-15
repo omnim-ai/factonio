@@ -93,6 +93,30 @@ def _failing(skill: str, exc: BaseException) -> Any:
     return mock.patch.object(V, "create_verify_card", side_effect=create)
 
 
+@contextlib.contextmanager
+def _unwritable_trail(path: Path, damage: str) -> Iterator[None]:
+    """`trail.db` readable but taking no write: mode 0444, or another writer's lock held past a short busy wait."""
+    from factonio import trail
+
+    if damage == "mode0444":
+        path.chmod(0o444)
+        try:
+            yield
+        finally:  # SQLite creates a missing -wal / -shm with the store's mode
+            for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
+                with contextlib.suppress(FileNotFoundError):
+                    path.with_name(name).chmod(0o600)
+        return
+    holder = sqlite3.connect(str(path))
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with mock.patch.multiple(trail, _BUSY_TIMEOUT_MS=50, _RETRY_ATTEMPTS=1, _DURABLE_DEADLINE_S=0.5):
+            yield
+    finally:
+        holder.rollback()
+        holder.close()
+
+
 class TestPauseStateUnknown(unittest.TestCase):
     """UC9 to UC13 and UC19: a missing, unreadable or corrupt Trail or board, or Cards with no Trail entry, refuse
     pause, resume, Verify and start with ``state_unknown``; status reports ``paused: null``; nothing changes."""
@@ -212,6 +236,65 @@ class TestPauseStateUnknown(unittest.TestCase):
             self._cli_refuses(h, argvs, "trail.db is corrupt")
             self.assertEqual(trail_db.read_bytes(), b"not a database" * 100)
 
+    def test_a_read_only_or_locked_trail_refuses_pause_and_resume_before_any_board_change(self):
+        """Regression (Code Check reject t_dfbc4565): a readable `trail.db` that takes no write (mode 0444, or a
+        write lock that does not clear) is ``state_unknown`` for pause and resume; neither touches the board."""
+        from factonio import trail
+        from factonio.orchestrator import pause_actions as A
+
+        if os.geteuid() == 0:
+            self.skipTest("root writes a mode-0444 file")
+        with _paused_finished_feature() as ctx:
+            with _board() as conn:
+                _create(conn, "[build] other queued", ws=OTHER)
+            path = trail.trail_db_path()
+            for ws, action in ((OTHER, A.pause_workstream), (WS, A.resume_workstream)):
+                for damage in ("mode0444", "locked"):
+                    with self.subTest(action=action.__name__, damage=damage):
+                        before = (_board_state(), _open_holds(), len(trail.query_decisions(limit=500)))
+                        with _unwritable_trail(path, damage):
+                            res = action(ws)
+                        self.assertEqual((res["ok"], res["blocked_by"], res["workstream"]),
+                                         (False, "state_unknown", ws), res)
+                        self.assertIn("state_unknown: the Decision Trail trail.db is unreadable", res["error"])
+                        self.assertEqual((_board_state(), _open_holds(), len(trail.query_decisions(limit=500))),
+                                         before)
+            self.assertEqual((_status(ctx["queued"]), _verify_cards(), _rows("resume_workstream")), ("todo", [], []))
+
+    def test_the_cli_turns_a_read_only_trail_into_a_refusal_in_json_and_plain_output(self):
+        """Regression (Code Check reject t_dfbc4565): `hermes factonio pause` / `resume` through the real command
+        dispatch, as JSON and as text: exit 1, the structured refusal, no exception. The owner-only check is
+        stubbed: under a Kanban worker it refuses before reading any store."""
+        import argparse
+        import io
+
+        from factonio import trail
+        from factonio.entrypoints.commands import handle_cli, setup_parser
+        from factonio.orchestrator import pause_actions as A
+
+        if os.geteuid() == 0:
+            self.skipTest("root writes a mode-0444 file")
+        parser = argparse.ArgumentParser(prog="hermes factonio")
+        setup_parser(parser)
+        with _paused_finished_feature():
+            with _board() as conn:
+                _create(conn, "[build] other queued", ws=OTHER)
+            with _unwritable_trail(trail.trail_db_path(), "mode0444"), \
+                    mock.patch.object(A, "in_worker_context", return_value=False):
+                for argv in (("pause", OTHER), ("resume", WS)):
+                    for fmt in (("--json",), ()):
+                        with self.subTest(argv=argv[0], json=bool(fmt)):
+                            out, err = io.StringIO(), io.StringIO()
+                            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                                    self.assertRaises(SystemExit) as caught:
+                                handle_cli(parser.parse_args([*argv, *fmt]), PLUGIN_ROOT)
+                            self.assertEqual(caught.exception.code, 1)
+                            self.assertIn("state_unknown: the Decision Trail trail.db is unreadable",
+                                          (out if fmt else err).getvalue())
+                            if fmt:
+                                res = json.loads(out.getvalue())
+                                self.assertEqual((res["ok"], res["blocked_by"]), (False, "state_unknown"), res)
+
     def _cli_refuses(self, h: Any, argvs: list[tuple[str, ...]], problem: str) -> None:
         from tests.test_owner_cli_e2e import CLI, CLI_TIMEOUT
 
@@ -300,6 +383,47 @@ class TestResumeIncomplete(unittest.TestCase):
             self.assertEqual(len(_verify_cards()), 2)
 
 
+    def test_a_trail_that_stops_taking_writes_or_a_failed_release_leaves_everything_held(self):
+        """Regression (Code Check reject t_dfbc4565): resume completes the hold only inside its own row's Trail write
+        transaction. A Trail that stops taking writes after the fresh round exists, or a failed release, records no
+        row, releases nothing and keeps the Workstream paused; the owner's next resume finishes."""
+        from factonio import trail
+        from factonio.orchestrator import pause_actions as A
+
+        real = A._start
+        disk = sqlite3.OperationalError("disk I/O error")
+        for damage in ("locked", "release") + (() if os.geteuid() == 0 else ("mode0444",)):
+            with self.subTest(damage=damage), _paused_finished_feature() as ctx, contextlib.ExitStack() as faults:
+                fault = (mock.patch.object(A, "release_holds", side_effect=disk) if damage == "release"
+                         else _unwritable_trail(trail.trail_db_path(), damage))
+
+                def start(*args: Any, _fault: Any = fault, _faults: Any = faults, **kw: Any) -> Any:
+                    note = real(*args, **kw)
+                    _faults.enter_context(_fault)  # the fresh round exists: fault the finishing step
+                    return note
+
+                with mock.patch.object(A, "_start", side_effect=start):
+                    first = A.resume_workstream(WS)
+                faults.close()
+                self._assert_incomplete(first, ctx["decision"], "could not be recorded")
+                self.assertEqual(len(_open_holds()), 1)
+                self.assertEqual((_status(ctx["queued"]), {c["status"] for c in _verify_cards()}), ("todo", {"todo"}))
+                self.assertEqual(sorted(c["card_id"] for c in first["started"]), sorted(c["id"] for c in _verify_cards()))
+                earlier = [c["id"] for c in _verify_cards()]
+                self._assert_one_fresh_round(A.resume_workstream(WS), earlier, ["[verify:code]", "[verify:behavior]"])
+                self.assertEqual(_status(ctx["queued"]), "ready")
+
+    def test_a_store_error_while_finishing_reports_the_cards_it_created_and_stays_paused(self):
+        from factonio.orchestrator import pause_actions as A
+
+        with _paused_finished_feature() as ctx:
+            with mock.patch.object(A, "_finish", side_effect=sqlite3.DatabaseError("database disk image is malformed")):
+                res = A.resume_workstream(WS)
+            self._assert_incomplete(res, ctx["decision"], "database disk image is malformed")
+            self.assertIn("state_unknown", res["error"])
+            self.assertEqual(sorted(c["card_id"] for c in res["started"]), sorted(c["id"] for c in _verify_cards()))
+            self.assertEqual((len(res["started"]), _status(ctx["queued"]), len(_open_holds())), (2, "todo", 1))
+
     def test_re_pausing_and_changing_the_model_yields_one_card_per_lane_with_the_new_model(self):
         """UC6: the interrupted run's Code Check is archived; the fresh round uses the current settings."""
         from factonio.config.config import list_repos, save_repos_store
@@ -384,6 +508,34 @@ class TestResumeIncomplete(unittest.TestCase):
             self.assertTrue(all(k.startswith(f"factonio-resume:{ctx['decision']}:") for k in keys), keys)
             self.assertFalse(any(m.split("/")[-1] in k for k in keys for m in PANEL), keys)
             self.assertEqual({c["status"] for c in _verify_cards()}, {"todo"})
+
+
+    def test_panel_members_of_one_vendor_family_each_get_their_own_cards(self):
+        """Regression (Code Check reject t_b295a26d): resume keys each Card by its lane and panel member, never by
+        its title, so two members of one vendor family get a Card each; within one run a lane's key is stable."""
+        from collections import Counter
+
+        from factonio.config.config import list_repos, save_repos_store
+        from factonio.orchestrator import pause_actions as A, verify as V
+
+        panel = ["anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-5", "openai/gpt-5"]
+        with _paused_finished_feature() as ctx:
+            repos = list_repos()
+            repos[ctx["entry"]["slug"]].update(default_rigor="high", models={"verify_panel": panel})
+            save_repos_store(repos)
+            res = A.resume_workstream(WS)
+            self.assertTrue(res["ok"], res)
+            cards = _verify_cards()
+            with _board() as conn:
+                models = Counter(r[0] for r in conn.execute(
+                    "SELECT model_override FROM tasks WHERE title LIKE '[verify:%' AND status != 'archived'"))
+            self.assertEqual((len(cards), sorted(models.values()), len(models)), (6, [2, 2, 2], 3), models)
+            self.assertEqual(sorted(c["card_id"] for c in res["started"]), sorted(c["id"] for c in cards))
+            again = A.resume_workstream(WS)
+            self.assertEqual((again["already_resumed"], again["started"], len(_verify_cards())), (True, [], 6))
+        run = {"resume_of": "d_x", "resume_nonce": "n1", "unit": "u", "target_info": {"head_sha": "a" * 40}}
+        self.assertEqual(V._resume_key(run, "panel:1:code"), V._resume_key(dict(run), "panel:1:code"))
+        self.assertNotEqual(V._resume_key(run, "panel:0:code"), V._resume_key(run, "panel:1:code"))
 
 
 class TestResumeDueFromRecords(unittest.TestCase):

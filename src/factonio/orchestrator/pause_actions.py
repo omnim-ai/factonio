@@ -13,7 +13,7 @@ Resume approves nothing and refuses (``state_unknown``) while any fact it needs 
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, in_worker_context, kanban_spawn_lock
 from ..foundation.store_kanban import (
@@ -21,6 +21,7 @@ from ..foundation.store_kanban import (
     board_file,
     load_runs_by_task,
     open_board,
+    open_board_ro,
     resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
@@ -55,9 +56,11 @@ from .pause import (
     on_pause_board,
     read_state,
     release_holds,
+    require_trail_writable,
     row_board,
     running_cards,
     started_cards,
+    trail_unknown,
     unfinished_verify_cards,
     work_cards,
     workstream_tasks,
@@ -103,6 +106,17 @@ def _state_unknown(workstream: str, error: str) -> dict[str, Any]:
     return _refused(workstream, error, blocked_by="state_unknown")
 
 
+def _store_error(exc: BaseException, workstream: str) -> CardStateUnknown:
+    """Any store error the action did not name itself (a `CardStateUnknown` passes unchanged)."""
+    if isinstance(exc, CardStateUnknown):
+        return exc
+    return CardStateUnknown(f"the board kanban.db or the Decision Trail is unreadable ({exc})", workstream)
+
+
+class _ReleaseFailed(RuntimeError):
+    """Releasing the hold failed inside the resume row's Trail write transaction, which is rolled back."""
+
+
 def _clean_why(why: Any) -> Optional[str]:
     if why is None:
         return None
@@ -133,9 +147,10 @@ def repo_slug(workstream: str) -> str:
 
 
 def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
-                      result: str) -> tuple[dict[str, Any], bool]:
+                      result: str, before_commit: Optional[Callable[[], None]] = None) -> tuple[dict[str, Any], bool]:
     """Append one ``decision`` row unless the Workstream's newest pause / resume row already is one, checked inside
-    the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged."""
+    the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged.
+    ``before_commit`` runs inside that transaction. A Trail store error is `CardStateUnknown`."""
     if decision not in WORKSTREAM_PAUSE_DECISIONS:
         raise ValueError(f"decision must be one of {', '.join(WORKSTREAM_PAUSE_DECISIONS)}")
 
@@ -143,9 +158,12 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
         latest = latest_on(conn, [workstream]).get(workstream)
         return str(latest["id"]) if latest is not None and latest["decision"] == decision else None
 
-    row, status = log_decision_once(
-        decision, existing=existing, workstream=workstream, repo_slug=repo_slug(workstream), phase="gate",
-        actor=actor, why=why, evidence=dict(evidence), result=result)
+    try:
+        row, status = log_decision_once(
+            decision, existing=existing, workstream=workstream, repo_slug=repo_slug(workstream), phase="gate",
+            actor=actor, why=why, evidence=dict(evidence), result=result, before_commit=before_commit)
+    except (sqlite3.Error, OSError) as exc:
+        raise trail_unknown(exc, workstream) from None
     return row, status == "written"
 
 
@@ -163,8 +181,8 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
     try:
         with board_lock(board), open_board(board) as conn:
             return _locked_pause(conn, workstream, clean_why, actor)
-    except CardStateUnknown as exc:
-        return _state_unknown(workstream, f"Pause refused: {exc}")
+    except (CardStateUnknown, sqlite3.Error, OSError) as exc:
+        return _state_unknown(workstream, f"Pause refused: {_store_error(exc, workstream)}")
 
 
 def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str) -> dict[str, Any]:
@@ -391,8 +409,8 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", b
     try:
         with resume_lock(board, workstream):
             return _resume(workstream, clean_why, actor, board)
-    except CardStateUnknown as exc:
-        return _state_unknown(workstream, f"Resume refused; the workstream stays paused: {exc}")
+    except (CardStateUnknown, sqlite3.Error, OSError) as exc:
+        return _state_unknown(workstream, f"Resume refused; the workstream stays paused: {_store_error(exc, workstream)}")
 
 
 def _resume(workstream: str, why: Optional[str], actor: str, board: Optional[str]) -> dict[str, Any]:
@@ -408,8 +426,12 @@ def _resume(workstream: str, why: Optional[str], actor: str, board: Optional[str
             handled.add((str(item["card_id"]), str(item["head_sha"])))
         else:
             notes[str(item["card_id"])] = note
-    with board_lock(board), open_board(board) as conn:
-        return _finish(conn, workstream, row, plan, handled, notes, why, actor)
+    try:
+        with board_lock(board), open_board(board) as conn:
+            return _finish(conn, workstream, row, plan, handled, notes, why, actor)
+    except (CardStateUnknown, sqlite3.Error, OSError) as exc:  # Cards may exist: they stay held, nothing released
+        return _incomplete_result(_partial(workstream, row, plan, board),
+                                  [f"The resume could not finish: {_store_error(exc, workstream)}"])
 
 
 def _prepare(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[dict[str, Any]], Any, Any]:
@@ -423,6 +445,7 @@ def _prepare(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[dict[s
         return _refused(workstream, f"Resume refused; the workstream stays paused: its pause {row['id']} holds board "
                         f"{row_board(row)}; run `hermes factonio resume {workstream}` on that board.",
                         paused=True), None, None
+    require_trail_writable(workstream)  # before any board write: resume ends by recording its row
     plan = _plan(conn, workstream, str(row["id"]))
     if plan["state_unknown"]:
         raise CardStateUnknown("; ".join(plan["unknown"]), workstream)
@@ -456,21 +479,51 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
               "pending_decisions": plan.get("pending_decisions", first["pending_decisions"]),
               "next_steps": list(plan.get("next_steps") or first["next_steps"])}
     if incomplete:
-        return {"ok": False, "paused": True, "already_resumed": False, "resume_incomplete": True,
-                "incomplete": incomplete, "released": [], "unblocked": [], **result,
-                "error": f"Resume incomplete; the workstream stays paused: {'; '.join(incomplete)}. Run "
-                         f"`hermes factonio resume {workstream}` again."}
+        return _incomplete_result(result, incomplete)
     released = list(plan["released"])
-    unblocked = release_holds(conn, workstream, plan["unblock"],
-                              summary=f"Workstream {workstream} resumed (pause {row['id']})")
+    unblocked: list[str] = []
+
+    def release() -> None:  # inside the row's write transaction: nothing is released unless the Trail takes the row
+        try:
+            unblocked.extend(release_holds(conn, workstream, plan["unblock"],
+                                           summary=f"Workstream {workstream} resumed (pause {row['id']})"))
+        except Exception as exc:
+            raise _ReleaseFailed(f"releasing the hold failed ({exc})") from exc
+
     evidence = {"pause_decision_id": row["id"], "board": row_board(row) or board_file(conn), "released": released,
-                "invalidated": invalidated, "started": result["started"], "unblocked": unblocked,
+                "invalidated": invalidated, "started": result["started"], "unblocked": list(plan["unblock"]),
                 "pending_decisions": result["pending_decisions"], "next_steps": result["next_steps"]}
-    resumed, written = record_pause_once(
-        RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
-        why=_why(f"Resumed workstream {workstream}", why), evidence=evidence, result="resumed")
+    try:
+        resumed, written = record_pause_once(
+            RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
+            why=_why(f"Resumed workstream {workstream}", why), evidence=evidence, result="resumed",
+            before_commit=release)
+    except (CardStateUnknown, _ReleaseFailed) as exc:
+        return _incomplete_result(result, [f"The resume decision could not be recorded: {exc}"])
     return {"ok": True, "paused": False, "already_resumed": not written, "resume_incomplete": False,
             "incomplete": [], "released": released, "unblocked": unblocked, **result, "decision_id": resumed["id"]}
+
+
+def _incomplete_result(result: Mapping[str, Any], incomplete: list[str]) -> dict[str, Any]:
+    """``resume_incomplete``: no resume row, still paused, every Card this run created held."""
+    workstream = result["workstream"]
+    return {"ok": False, "paused": True, "already_resumed": False, "resume_incomplete": True,
+            "incomplete": incomplete, "released": [], "unblocked": [], **result,
+            "error": f"Resume incomplete; the workstream stays paused: {'; '.join(incomplete)}. Run "
+                     f"`hermes factonio resume {workstream}` again."}
+
+
+def _partial(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any], board: Optional[str]
+             ) -> dict[str, Any]:
+    """What a resume that failed while finishing had done: its archived Cards and, when the board still reads, the
+    Cards it created."""
+    try:
+        with open_board_ro(board) as conn:
+            started = started_cards(workstream_tasks(conn, workstream), str(row["id"]))
+    except (CardStateUnknown, sqlite3.Error, OSError):
+        started = []
+    return {"workstream": workstream, "decision_id": row["id"], "invalidated": list(plan["invalidated"]),
+            "started": started, "pending_decisions": plan["pending_decisions"], "next_steps": list(plan["next_steps"])}
 
 
 def _already_resumed(workstream: str, row: Optional[Mapping[str, Any]]) -> dict[str, Any]:

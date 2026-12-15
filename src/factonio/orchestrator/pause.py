@@ -32,7 +32,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
-from ..trail.pause import TrailMissing, pause_row
+from ..trail.pause import TrailMissing, pause_row, require_writable
 from ..trail.store import parse_iso, resolve_db_path, trail_db_exists, trail_writable
 from ..verification.panel import classify_phase
 from ..verification.pause import TERMINAL_STATUSES, VERIFY_CARD_PHASES, pause_refusal, pause_state
@@ -126,12 +126,25 @@ def _problem(exc: BaseException) -> str:
     return "corrupt" if "not a database" in text or "malformed" in text else "unreadable"
 
 
+def trail_unknown(exc: BaseException, workstream: str) -> CardStateUnknown:
+    """A Decision Trail store error as ``state_unknown``, naming the store and what is wrong with it."""
+    name = resolve_db_path(None).name
+    return CardStateUnknown(f"the Decision Trail {name} is {_problem(exc)} ({exc})", workstream)
+
+
 def _read_trail(workstream: str) -> tuple[Optional[dict[str, Any]], bool]:
     try:
         return pause_row(workstream)
     except (sqlite3.Error, OSError) as exc:
-        name = resolve_db_path(None).name
-        raise CardStateUnknown(f"the Decision Trail {name} is {_problem(exc)} ({exc})", workstream) from None
+        raise trail_unknown(exc, workstream) from None
+
+
+def require_trail_writable(workstream: str) -> None:
+    """`CardStateUnknown` unless the Decision Trail takes a write now (read-only, locked or gone is unknown)."""
+    try:
+        require_writable()
+    except (sqlite3.Error, OSError) as exc:
+        raise trail_unknown(exc, workstream) from None
 
 
 def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any]]:

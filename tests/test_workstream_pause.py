@@ -871,9 +871,10 @@ class TestResumeIsIdempotent(unittest.TestCase):
                     raise RuntimeError("crash between unblocks")
                 return real(conn, task_id)
 
-            with mock.patch.object(kb, "unblock_task", side_effect=crash_on_second), \
-                    self.assertRaisesRegex(RuntimeError, "between unblocks"):
-                A.resume_workstream(WS)
+            with mock.patch.object(kb, "unblock_task", side_effect=crash_on_second):
+                crashed = A.resume_workstream(WS)
+            self.assertEqual((crashed["ok"], crashed["paused"], crashed["resume_incomplete"]), (False, True, True))
+            self.assertIn("crash between unblocks", crashed["error"])
             first_round = [c["id"] for c in _verify_cards()]
             self.assertEqual((_open_holds(), _rows("resume_workstream"), _status(ctx["queued"])), ([], [], "ready"))
             self.assertEqual({_status(c) for c in first_round}, {"ready"})

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -79,13 +78,13 @@ def mechanical_only_receipt(
     return scrub_mechanical_checks_receipt(fast_path)
 
 
-def _resume_key(ctx: Mapping[str, Any], title: str, skill: str) -> Optional[str]:
+def _resume_key(ctx: Mapping[str, Any], lane: str) -> Optional[str]:
     """For the owner's resume (``resume_of``), the Card's idempotency key: the pause, this run's nonce, the Unit, the
-    head and a digest of the lane (title and skill), never a model, provider or effort. The nonce makes it unique to
-    the run, so Hermes never returns a Card created before it (it replays any unarchived Card for a known key)."""
+    head and the ``lane`` (its check, and its panel member's index or its reviewer), never a title, model, provider
+    or effort. The nonce makes it unique to the run, so Hermes never returns a Card created before it (it replays
+    any unarchived Card for a known key)."""
     if ctx.get("resume_of") is None:
         return None
-    lane = hashlib.sha256(f"{title}\0{skill}".encode()).hexdigest()[:12]
     return (f"{RESUME_CARD_KEY_PREFIX}{ctx['resume_of']}:{ctx['resume_nonce']}:{ctx.get('unit') or '-'}:"
             f"{ctx['target_info'].get('head_sha') or '-'}:{lane}")
 
@@ -101,8 +100,9 @@ def _parents(ctx: Mapping[str, Any], conn: Any) -> list[str]:
 
 
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
-                       model: dict[str, Any]) -> str:
-    """One Verification Card; under the owner's resume, a child of the pause hold Card keyed by `_resume_key`."""
+                       model: dict[str, Any], lane: str) -> str:
+    """One Verification Card for ``lane``; under the owner's resume, a child of the pause hold Card keyed by
+    `_resume_key`."""
     return create_workstream_task(
         conn,
         title=title,
@@ -122,7 +122,7 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
         board=ctx["board"],
         completion_contract="local-only",
         resume_of=ctx.get("resume_of"),
-        idempotency_key=_resume_key(ctx, title, skill),
+        idempotency_key=_resume_key(ctx, lane),
     )
 
 
@@ -257,10 +257,10 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     require_reasoning_effort_support([code_lane_model["reasoning_effort"], (behavior_lane_model or {}).get("reasoning_effort")])
     with open_board(ctx["board"]) as conn:
         diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
-                                     skill="factonio:verify-code", model=code_lane_model)
+                                     skill="factonio:verify-code", model=code_lane_model, lane="code")
         if behavior_lane_model is not None and bb_body is not None:
             bb_id = create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']}", body=bb_body,
-                                       skill="factonio:verify-behavior", model=behavior_lane_model)
+                                       skill="factonio:verify-behavior", model=behavior_lane_model, lane="behavior")
         # A list, not a generator: every card is subscribed even after one subscription fails.
         subscribed = all([facade().auto_subscribe_task(conn, tid, session_id=ctx["session_id"]) for tid in (diff_id, bb_id) if tid])
     fields = blackbox_fields(bb_id, receipt)
@@ -322,15 +322,17 @@ def panel_lane_bodies(ctx: dict[str, Any], panel_id: str, entry: dict[str, Any],
     return diff_body, bb_body
 
 
-def spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], entry: dict[str, Any],
-                     bodies: tuple[str, str]) -> dict[str, Any]:
+def spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], member: int, bodies: tuple[str, str]
+                     ) -> dict[str, Any]:
+    """The Code Check and Behavior Check of panel member ``member`` (its index: two members may share a vendor)."""
+    entry = panel["entries"][member]
     vendor = entry.get("vendor") or "unknown"
     model = panel_lane_model(panel, entry)
     diff_body, bb_body = bodies
     diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']} [panel:{vendor}]", body=diff_body,
-                                 skill="factonio:verify-code", model=model)
+                                 skill="factonio:verify-code", model=model, lane=f"panel:{member}:code")
     bb_id = create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']} [panel:{vendor}]", body=bb_body,
-                               skill="factonio:verify-behavior", model=model)
+                               skill="factonio:verify-behavior", model=model, lane=f"panel:{member}:behavior")
     subscribed = facade().auto_subscribe_task(conn, diff_id, session_id=ctx["session_id"])
     subscribed = facade().auto_subscribe_task(conn, bb_id, session_id=ctx["session_id"]) and subscribed
     return {
@@ -355,7 +357,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
     require_verify_unit_stamps(ctx, [body for pair in bodies for body in pair])
     require_reasoning_effort_support([entry.get("reasoning_effort") for entry in panel["entries"]])
     with open_board(ctx["board"]) as conn:
-        lanes = [spawn_panel_lane(ctx, conn, panel, entry, pair) for entry, pair in zip(panel["entries"], bodies, strict=True)]
+        lanes = [spawn_panel_lane(ctx, conn, panel, member, pair) for member, pair in enumerate(bodies)]
     # A list, not a generator: the private key is popped from every lane before aggregating.
     all_subscribed = all([bool(lane.pop("_subscribed")) for lane in lanes])
     first = lanes[0]

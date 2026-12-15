@@ -1422,10 +1422,10 @@ class TestSpecialistSpawn(unittest.TestCase):
 
         real = verify.create_verify_card
 
-        def flaky(ctx: Any, conn: Any, *, title: str, body: str, skill: str, model: Any) -> str:
+        def flaky(ctx: Any, conn: Any, *, title: str, body: str, skill: str, model: Any, lane: str) -> str:
             if skill == "factonio:verify-specialist" and "`black-box`" in body:
                 raise RuntimeError("board full at holdout/secret.md")
-            return real(ctx, conn, title=title, body=body, skill=skill, model=model)
+            return real(ctx, conn, title=title, body=body, skill=skill, model=model, lane=lane)
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
@@ -1470,10 +1470,10 @@ class TestSpecialistSpawn(unittest.TestCase):
 
         real = verify.create_verify_card
 
-        def flaky(ctx: Any, conn: Any, *, title: str, body: str, skill: str, model: Any) -> str:
+        def flaky(ctx: Any, conn: Any, *, title: str, body: str, skill: str, model: Any, lane: str) -> str:
             if skill == "factonio:verify-specialist" and "`black-box`" in body:
                 raise RuntimeError("board full")
-            return real(ctx, conn, title=title, body=body, skill=skill, model=model)
+            return real(ctx, conn, title=title, body=body, skill=skill, model=model, lane=lane)
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
