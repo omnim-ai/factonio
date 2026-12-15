@@ -183,10 +183,10 @@ function QuietAct({ ctx, item, acts }: { ctx: PluginContext; item: InboxItemV2 |
 function ActionBlock({ ctx, actions, item, tone }: ActProps) {
   const acts = actions.filter(a => !IN_STAGE_PANEL.has(a.kind))
   if (item?.needs_you === true) {
-    // A blocked card's own served action (`Check again`) is the item's, not the unit's.
-    const own = item.kind === 'reply_blocked' ? item.actions.filter(a => !acts.some(b => actionId(b) === actionId(a))) : []
+    // A blocked card's own served action (`Check again`) is the shown item's, not the unit's.
+    const own = (it: InboxItemV2) => (it.kind === 'reply_blocked' ? it.actions.filter(a => !acts.some(b => actionId(b) === actionId(a))) : [])
     return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
-      <InterventionCard key={item.id} ctx={ctx} item={item} variant="insp" actions={[...acts, ...own]} />
+      <InterventionCard key={item.id} ctx={ctx} item={item} variant="insp" actions={it => [...acts, ...own(it)]} />
     </div>
   }
   if (item !== undefined || acts.length > 0) return <QuietAct ctx={ctx} item={item} acts={acts} />

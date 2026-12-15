@@ -12,6 +12,8 @@ type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
 
 const WS = 'acme-api-i42'
+// One clock for every fixture: a list item and a detail built from the same fixture serve the same item.
+const NOW = Date.now()
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
 const CAPS = ['v2_inbox', 'v2_meta_taxonomy', 'v2_workstreams']
@@ -30,7 +32,7 @@ const action = (over: Rec = {}) => ({
 const item = (over: Rec = {}) => ({
   id: 'land_change-0000000000000001', kind: 'land_change', needs_you: true, title: 'PR #42 is ready to land',
   sentence: 'A verified Change with a green Merge Gate waits for you to land it.', context: 'Acme API retries', workstream: WS,
-  unit_key: 'pr:42', repo: 'acme-api', card_id: 't_aaaa1111', created_ms: Date.now() - 5 * 60000, deep_link: `/v2/workstreams/${WS}`,
+  unit_key: 'pr:42', repo: 'acme-api', card_id: 't_aaaa1111', created_ms: NOW - 5 * 60000, deep_link: `/v2/workstreams/${WS}`,
   actions: [action()], ...over,
 })
 
@@ -378,7 +380,7 @@ const blocker = (cond: Rec = {}, over: Rec = {}) => item({
   card_id: 't_bbbb1111', actions: [RECHECK],
   intervention: iv({ type: 'blocker', headline: 'A guard stopped this card after it reported modified tracked files in its checkout', why: 'A Define card may not edit the Repository.',
     who_can_act: 'The Repository owner, or whoever changed files in that checkout.', parked: { code: 'block_loop', recurrences: 2, limit: null },
-    condition: { code: 'role_drift', reported_ms: Date.now() - 42 * 60000, check: 'not_checked', checked_ms: null, repo: 'omnim-ai-factonio', facts: ['AGENTS.md', 'README.md'], facts_withheld: 0, ...cond },
+    condition: { code: 'role_drift', reported_ms: NOW - 42 * 60000, check: 'not_checked', checked_ms: null, repo: 'omnim-ai-factonio', facts: ['AGENTS.md', 'README.md'], facts_withheld: 0, ...cond },
     responses: cond['check'] === 'cleared' ? [RESUME] : [] }),
   ...over,
 })
@@ -478,7 +480,7 @@ describe('Work tab: the intervention card', () => {
     fire(find(failed, byAttr('data-action', 'retry-detail')))
     cardEnv([DECISION], err(503, detailOf(DECISION)))
     const stale = card(at(mountArea('page'), hash))
-    expect([normText(get(stale, hasCls('fc2-iv-more'))).startsWith('Live updates paused · retrying Worker message'), find(stale, byAttr('data-state', 'error'))]).toEqual([true, null])
+    expect(normText(get(stale, hasCls('fc2-iv-more'))).startsWith('Could not refresh the rest: kanban.db is unreadable. Try again Worker message')).toBe(true)
     cardEnv([DECISION], err(404))
     const closed = card(at(mountArea('page'), hash))
     expect([normText(get(closed, byAttr('data-state', 'closed'))), findAll(closed, byAttr('data-action', 'draft-response')).length, find(closed, hasCls('fc2-iv-lead'))])
@@ -490,7 +492,7 @@ describe('Work tab: the intervention card', () => {
     return Promise.resolve().then(() => tick()).then(() => { expect(refetched).toBe(1) })
   })
 
-  test('earlier blocks page newest first through prior_next / decisions_next; a 422 on a later page restarts from the first', async () => {
+  test('paging restarts on 422: earlier blocks page newest first through prior_next / decisions_next; a 422 on a later page restarts from the first', async () => {
     const decision = (i: number) => ({ id: `d_${i}`, label: 'Note', why: `Decision ${i}`, result: 'Recorded', ts_ms: Date.now() - i * 60000 })
     const prior = { asked_ms: Date.now() - 190 * 60000, type: 'decision', headline: 'Which cold cases must stay under 2 seconds?', message: null, closed: { at_ms: Date.now() - 71 * 60000, how: 'Answered, then unblocked by the orchestrator' },
       replies: [{ author: 'tozes', created_ms: Date.now() - 74 * 60000, text: 'Restart at 1x and 2x.', truncated: false, by_worker: false }], replies_total: 1, decisions: [decision(1)], decisions_total: 21, decisions_next: 'dc:1' }
@@ -519,14 +521,14 @@ describe('Work tab: the intervention card', () => {
     again(m)
     c = card(again(m))
     expect([last()?.queryKey.slice(5), find(c, byAttr('data-state', 'error'))]).toEqual([['', ''], null])
-    // A later refresh of that page fails: the page read before stays, with the paused note, and no error replaces it.
+    // A later refresh of that page fails: the page read before stays, with the error in place above it.
     answer = () => ({ data: detailOf(blocker(), { prior: [prior], prior_total: 21, prior_next: 'pc:20' }), isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'x', message: 'down' } } } })
     c = card(again(m))
-    expect([normText(get(c, hasCls('fc2-iv-more'))).startsWith('Live updates paused · retrying'), find(c, byAttr('data-state', 'error')), findAll(c, hasCls('fc2-iv-prior')).length, m.posts()])
-      .toEqual([true, null, 1, []])
+    expect([normText(get(c, byAttr('data-state', 'error'))), findAll(c, hasCls('fc2-iv-prior')).length, m.posts()])
+      .toEqual(['Could not refresh the rest: down Try again', 1, []])
   })
 
-  test('a blocker: reported with its age and files, Check again filled (its consequence shown), no reply wording; parked', async () => {
+  test('a blocker: reported with its age and files, Check again filled (its consequence shown), no reply wording; parked; shows throttled re-check as its checked age', async () => {
     cardEnv([blocker()])
     const m = mountArea('page', { rest: () => Promise.resolve({ ok: true, check: 'present', checked_ms: Date.now(), throttled: true }) })
     const hash = `#/factonio?tab=work&item=${B_ID}`
@@ -540,7 +542,20 @@ describe('Work tab: the intervention card', () => {
     fire(find(c, byAttr('data-action', 'run')))
     await tick()
     c = card(again(m))
-    expect([m.posts(), normText(get(c, byAttr('data-part', 'throttled')))]).toEqual([[{ path: `/v2/inbox/${B_ID}/recheck`, opts: { method: 'POST', body: { confirmed: true } } }], 'Already checked in the last 10 seconds. This is that check.'])
+    // A result with another check than the shown one waits for the refreshed item (it serves no file names).
+    expect([m.posts(), normText(get(c, byAttr('data-check', 'not_checked'))).startsWith('Reported 42m ago.'), m.client.invalidated]).toEqual([[{ path: `/v2/inbox/${B_ID}/recheck`, opts: { method: 'POST', body: { confirmed: true } } }], true, ['factonio/v2']])
+  })
+
+  test('shows throttled re-check: the stored check is its own feedback (its checked age), no separate throttle message', async () => {
+    const checked = NOW - 60000
+    cardEnv([blocker({ check: 'present', checked_ms: checked })])
+    const m = mountArea('page', { rest: () => Promise.resolve({ ok: true, check: 'present', checked_ms: checked, throttled: true }) })
+    const hash = `#/factonio?tab=work&item=${B_ID}`
+    fire(find(card(at(m, hash)), byAttr('data-action', 'run')))
+    await tick()
+    const c = card(again(m))
+    expect([m.posts().length, normText(get(c, byAttr('data-check', 'present'))), find(c, byAttr('data-part', 'throttled')), normText(c).includes('10 seconds')])
+      .toEqual([1, 'Still present. Checked 1m ago. Modified now in omnim-ai-factonio: AGENTS.md README.md', null, false])
   })
 
   test('re-check results: still present (files now, withheld count), cleared (out of date, resume draft filled first), unreadable, no registered repository', () => {
@@ -619,9 +634,9 @@ describe('Work tab: the intervention card', () => {
   const COND: Rec = { code: 'role_drift', reported_ms: Date.now() - 60000, check: 'present', checked_ms: Date.now(), repo: 'omnim-ai-factonio', facts: ['AGENTS.md'], facts_withheld: 0 }
   const FULL: Rec = { ...(DECISION as Rec)['intervention'] as Rec, parked: { code: 'block_loop', recurrences: 2, limit: null }, condition: COND,
     responses: [...OPTIONS.map(draftOf), REPLY_DRAFT] }
-  const shownWith = (over: Rec, d: QueryResult = LOADING) => {
+  const shownWith = (over: Rec, d: (it: Rec) => QueryResult = () => LOADING) => {
     const it = { ...DECISION, intervention: { ...FULL, ...over } }
-    cardEnv([it], d)
+    cardEnv([it], d(it))
     const m = mountArea('page')
     return { m, c: card(at(m, `#/factonio?tab=work&item=${DECISION.id}`)) }
   }
@@ -637,7 +652,7 @@ describe('Work tab: the intervention card', () => {
     const unknowns: Rec[] = [{ type: 'future_choice' }, { provenance: 'future_source' }, { condition: { ...COND, check: 'later' } }, { condition: { ...COND, code: 'new_guard' } },
       { parked: { code: 'new_park', recurrences: 1, limit: null } }]
     for (const over of unknowns) {
-      const { m, c } = shownWith(over, ok(detailOf(DECISION)))
+      const { m, c } = shownWith(over, it => ok(detailOf(it)))
       expect([structure(c), normText(get(c, hasCls('fc2-iv-headline'))), normText(get(c, hasCls('fc2-iv-meta'))).split(' · ')[0], normText(get(c, byAttr('data-part', 'notice')))]).toEqual([
         { options: 0, drafts: ['reply'], secs: ['Who can act'], condition: false, parked: false }, DECISION.title, 'Message',
         'The worker left a message, not a structured request. No options or recommendation were recorded.'])
@@ -664,3 +679,112 @@ describe('Work tab: the intervention card', () => {
   })
 })
 
+describe('Work tab: one coherent snapshot per opened card', () => {
+  const hash = `#/factonio?tab=work&item=${DECISION.id}`
+  // The next run of the same card: a guard stopped it, and the item id is stable across runs.
+  const NEXT = blocker({}, { id: DECISION.id, card_id: 't_dddd4444' })
+  const read = (data: unknown, at: number, over: Partial<QueryResult> = {}): QueryResult => ({ ...ok(data), dataUpdatedAt: at, ...over })
+  const view = (c: HostNode) => ({
+    headline: normText(get(c, hasCls('fc2-iv-headline'))),
+    check: find(c, n => n.props['data-check'] !== undefined)?.node.props['data-check'] ?? null,
+    options: findAll(c, n => n.props['data-option'] !== undefined).length,
+    drafts: findAll(c, byAttr('data-action', 'draft-response')).map(h => String(h.node.props['data-response'])),
+    old: normText(c).includes('Restart at 1x'),
+    message: find(c, byAttr('data-disc', 'Worker message')) !== null,
+  })
+  const BLOCKER_VIEW = { headline: 'A guard stopped this card after it reported modified tracked files in its checkout', check: 'not_checked', options: 0, drafts: [], old: false }
+
+  test('a list decision followed by a newer current-run blocker detail shows only the blocker: no old options or drafts; the list is read again', () => {
+    cardEnv([DECISION], read(detailOf(NEXT, { meta: { card_id: 't_dddd4444', run_id: 8, request_id: null, workstream: WS, unit_key: 'pr:42', repo: 'acme-api' } }), Date.now() + 60000))
+    const m = mountArea('page')
+    let c = card(at(m, hash))
+    expect([view(c), c.props['data-type'], primaryAction(c), normText(get(c, hasCls('fc2-iv-meta'))).split(' · ')[0]])
+      .toEqual([{ ...BLOCKER_VIEW, message: true }, 'blocker', ['Check again'], 'Blocker'])
+    expect(m.client.invalidated).toEqual(['factonio/v2/inbox'])
+    // The list catches up: one snapshot again, nothing more is read.
+    cardEnv([NEXT], read(detailOf(NEXT), Date.now() - 1000))
+    c = card(again(m))
+    expect([view(c), c.props['data-settled'], m.client.invalidated]).toEqual([{ ...BLOCKER_VIEW, message: true }, 'true', ['factonio/v2/inbox']])
+  })
+
+  test('a newer decision detail shows its options but no option draft until the list agrees', () => {
+    const NEWER = { ...DECISION, intervention: { ...(DECISION as Rec)['intervention'] as Rec, headline: 'Which warm cases must stay under 1 second?' } }
+    cardEnv([DECISION], read(detailOf(NEWER), Date.now() + 60000))
+    const m = mountArea('page')
+    let c = card(at(m, hash))
+    expect([view(c).headline, view(c).options, view(c).drafts, c.props['data-settled']]).toEqual(['Which warm cases must stay under 1 second?', OPTIONS.length, [], 'false'])
+    cardEnv([NEWER], read(detailOf(NEWER), Date.now() + 60000))
+    c = card(again(m))
+    expect([view(c).drafts, c.props['data-settled']]).toEqual([OPTIONS.map(o => o.id), 'true'])
+  })
+
+  test('a newer list item after an older cached detail discards the detail and reads it again', () => {
+    cardEnv([DECISION], read(detailOf(DECISION), 1))
+    const m = mountArea('page')
+    let c = card(at(m, hash))
+    expect([view(c).message, view(c).drafts, m.client.invalidated]).toEqual([true, OPTIONS.map(o => o.id), []])
+    // The list moved to the next run; the cached detail still describes the answered decision.
+    cardEnv([NEXT], read(detailOf(DECISION), 1))
+    c = card(again(m))
+    expect([view(c), normText(get(c, byAttr('data-state', 'loading'))), m.client.invalidated])
+      .toEqual([{ ...BLOCKER_VIEW, message: false }, 'Loading the rest\u2026', [`factonio/v2/inbox/item/${DECISION.id}`]])
+    // The detail read again agrees with the list.
+    cardEnv([NEXT], read(detailOf(NEXT), Date.now() + 60000))
+    c = card(again(m))
+    expect([view(c), c.props['data-settled'], m.client.invalidated.length]).toEqual([{ ...BLOCKER_VIEW, message: true }, 'true', 1])
+  })
+
+  test('a failed refresh keeps the last good detail readable (an open message stays open) with the error in place; a newer list still drops it', () => {
+    cardEnv([DECISION], read(detailOf(DECISION), 1))
+    const m = mountArea('page')
+    openDisc(card(at(m, hash)), 'Worker message')
+    // The host dropped its cached data on an events reset, then the refresh answered 500.
+    const failed: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } }
+    cardEnv([DECISION], failed)
+    let c = card(again(m))
+    expect([normText(get(c, byAttr('data-state', 'error'))), discs(c)[0], get(get(c, byAttr('data-disc', 'Worker message')), n => n.type === 'pre').props['children']])
+      .toEqual(['Could not refresh the rest: trail.db is unreadable. Try again', ['Worker message', 'true'], 'Should the export keep the old column order,\nor follow the new schema?'])
+    cardEnv([NEXT], failed)
+    c = card(again(m))
+    expect([view(c), normText(get(c, byAttr('data-state', 'error')))]).toEqual([{ ...BLOCKER_VIEW, message: false }, 'The rest could not be loaded: trail.db is unreadable. Try again'])
+  })
+
+  test('a re-check result and a list refresh converge to the newest state in either order; a result for a moved snapshot is ignored', async () => {
+    const t0 = NOW - 10 * 60000
+    const t1 = Date.now() - 1000
+    const B_HASH = `#/factonio?tab=work&item=${B_ID}`
+    const shown = (c: HostNode) => normText(get(c, n => n.props['data-check'] !== undefined))
+    const run = async (resultFirst: boolean) => {
+      let answer: (v: unknown) => void = () => undefined
+      cardEnv([blocker({ check: 'present', checked_ms: t0 })])
+      const m = mountArea('page', { rest: () => new Promise(r => { answer = r }) })
+      fire(find(card(at(m, B_HASH)), byAttr('data-action', 'run')))
+      const result = async () => { answer({ ok: true, check: 'present', checked_ms: t1, throttled: false }); await tick() }
+      const refresh = () => { cardEnv([blocker({ check: 'present', checked_ms: t1 })]) }
+      if (resultFirst) {
+        await result()
+        const early = shown(card(again(m)))
+        refresh()
+        return [early, shown(card(again(m)))]
+      }
+      refresh()
+      again(m)
+      await result()
+      return [null, shown(card(again(m)))]
+    }
+    const NEWEST = 'Still present. Checked 1s ago. Modified now in omnim-ai-factonio: AGENTS.md README.md'
+    const fresh = (t: string | null) => t?.replace(/Checked (just now|\d+s ago)/, 'Checked 1s ago') ?? null
+    expect((await run(true)).map(fresh)).toEqual([NEWEST, NEWEST])
+    expect((await run(false)).map(fresh)).toEqual([null, NEWEST])
+    // The snapshot moved on (cleared) before an older result arrived: the result is ignored.
+    let answer: (v: unknown) => void = () => undefined
+    cardEnv([blocker({ check: 'present', checked_ms: t0 })])
+    const m = mountArea('page', { rest: () => new Promise(r => { answer = r }) })
+    fire(find(card(at(m, B_HASH)), byAttr('data-action', 'run')))
+    cardEnv([blocker({ check: 'cleared', checked_ms: t1 })])
+    again(m)
+    answer({ ok: true, check: 'cleared', checked_ms: t1 + 500, throttled: false })
+    await tick()
+    expect(fresh(shown(card(again(m))))).toBe('Cleared. Checked 1s ago. This report is out of date. No tracked file is modified in omnim-ai-factonio now.')
+  })
+})

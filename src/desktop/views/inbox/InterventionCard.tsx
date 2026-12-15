@@ -16,6 +16,7 @@ import type { ActionV2, InboxItemV2, InterventionConditionV2, InterventionRespon
 import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
 import type { DetailState } from './InterventionMore'
+import { itemSig, useSnapshot } from './snapshot'
 import { FileName, Tone, createdAgo } from './text'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
@@ -89,17 +90,31 @@ const PLACED: Readonly<Record<ReplyPlacement, string>> = {
   failed: 'Could not copy the draft.',
 }
 
+/** The drafts to offer: without `settled` (list and detail disagree) none that answers one of the options. */
+function offered(item: InboxItemV2, settled: boolean): readonly InterventionResponseV2[] {
+  const options = new Set((ivOf(item)?.options ?? []).map(o => o.id))
+  return responsesOf(item).filter(r => settled || !options.has(r.id))
+}
+
+/** Which draft is filled: with `fill`, a lone draft or the recommended option's. */
+function filledBy(item: InboxItemV2, list: readonly InterventionResponseV2[], fill: boolean) {
+  const rec = ivOf(item)?.recommendation?.option_id ?? null
+  return (r: InterventionResponseV2) => fill && (list.length === 1 || r.id === rec)
+}
+
+interface DraftProps { ctx: PluginContext; item: InboxItemV2; fill?: boolean; compact?: boolean; settled?: boolean }
+
 /**
  * Draft buttons: each shows its served label, the served effect is visible under the group before any press, and a
  * press puts the served draft in the chat composer (else the clipboard); nothing is sent. `fill`: the recommended
- * draft (or a lone draft) is the card's one filled button. `compact`: the sidebar's small buttons.
+ * draft (or a lone draft) is the card's one filled button. `compact`: the sidebar's small buttons. `settled`: false
+ * while the card's list and detail reads disagree.
  */
-export function DraftResponses({ ctx, item, fill = false, compact = false }: { ctx: PluginContext; item: InboxItemV2; fill?: boolean; compact?: boolean }) {
+export function DraftResponses({ ctx, item, fill = false, compact = false, settled = true }: DraftProps) {
   const [placed, setPlaced] = useState<ReplyPlacement | null>(null)
-  const list = responsesOf(item)
+  const list = offered(item, settled)
   if (list.length === 0) return null
-  const rec = ivOf(item)?.recommendation?.option_id ?? null
-  const filled = (r: InterventionResponseV2) => fill && (list.length === 1 || r.id === rec)
+  const filled = filledBy(item, list, fill)
   return <div className="fc2-iv-act" data-part="responses">
     <div key="r" className="fc2-iv-resp">
       {list.map(r => <button key={r.id} type="button" className={`fc2-btn${compact ? ' fc2-btn--sm' : ''}${filled(r) ? ' fc2-btn--pri' : ''}`} data-action="draft-response" data-response={r.id}
@@ -136,15 +151,14 @@ function Files({ c, label }: { c: InterventionConditionV2; label: string | null 
   </>
 }
 
-/** A blocker's reported condition: one state line, then its files; `throttled`: the last press returned a stored check. */
-function Condition({ c, throttled }: { c: InterventionConditionV2; throttled: boolean }) {
+/** A blocker's reported condition: one state line (its checked age is a re-check's feedback), then its files. */
+function Condition({ c }: { c: InterventionConditionV2 }) {
   // No registered Repository: nothing was or can be checked, so it reads as reported.
   const check = c.repo === null ? 'not_checked' : c.check
   const v = checkView(check, c)
   return <div className="fc2-iv-sec" data-check={check} data-repo={c.repo === null ? 'none' : 'known'}>
     <p key="s" className="fc2-iv-state"><Tone key="g" tone={v.tone} kind={v.kind} /><span key="t">{v.words}</span></p>
     <Files key="files" c={c} label={v.files} />
-    {throttled ? <p key="th" className="fc2-iv-files fc2-help" data-part="throttled">{'Already checked in the last 10 seconds. This is that check.'}</p> : null}
   </div>
 }
 
@@ -179,15 +193,32 @@ function ServedActions({ ctx, actions, fill, onDone }: ActsProps) {
   </div>
 }
 
-const isThrottled = (result: unknown) => typeof result === 'object' && result !== null && (result as { throttled?: unknown }).throttled === true
+/** A re-check's served result and the snapshot (`itemSig`) it was issued against. */
+interface Checked { readonly sig: string; readonly check: string; readonly checked_ms: number }
+
+function checkedOf(sig: string, result: unknown): Checked | null {
+  const r = typeof result === 'object' && result !== null ? result as { check?: unknown; checked_ms?: unknown } : {}
+  return typeof r.check === 'string' && typeof r.checked_ms === 'number' && Number.isFinite(r.checked_ms) ? { sig, check: r.check, checked_ms: r.checked_ms } : null
+}
+
+/**
+ * `item` with a re-check's age, only while it is the snapshot the re-check was issued against and the check is the
+ * one it shows (the result carries no file names, so another check waits for the refreshed item).
+ */
+function withCheck(item: InboxItemV2, c: Checked | null): InboxItemV2 {
+  const iv = item.intervention
+  const cond = iv?.condition
+  if (c === null || iv == null || cond == null || c.sig !== itemSig(item) || c.check !== cond.check) return item
+  return c.checked_ms > (cond.checked_ms ?? 0) ? { ...item, intervention: { ...iv, condition: { ...cond, checked_ms: c.checked_ms } } } : item
+}
 
 interface CardProps {
   ctx: PluginContext
   item: InboxItemV2
   /** `page`: the Work tab's detail column; `insp`: the Inspector's owner action block. */
   variant?: 'page' | 'insp'
-  /** The actions to offer (default: the item's served `actions[]`). */
-  actions?: readonly ActionV2[]
+  /** The actions to offer for the shown item (default: its served `actions[]`). */
+  actions?: (item: InboxItemV2) => readonly ActionV2[]
 }
 
 /** The header: the headline in full (else the title), type · title · repository · age, then the lead. */
@@ -291,43 +322,49 @@ function Says({ item }: { item: InboxItemV2 }) {
   </>
 }
 
-interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; throttled: boolean; onDone: (r: unknown) => void }
+interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; settled: boolean; onDone: (r: unknown) => void }
 
 /** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */
-function Body({ ctx, item, actions, detail, throttled, onDone }: BodyProps) {
+function Body({ ctx, item, actions, detail, settled, onDone }: BodyProps) {
   const iv = ivOf(item)
   const fill = emphasis(item, actions)
   const handled = laneOf(item) === 'handled'
   const acts = <ServedActions key="acts" ctx={ctx} actions={handled ? [] : actions} fill={fill.acts} onDone={onDone} />
-  const drafts = handled ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts} />
+  const drafts = handled ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts} settled={settled} />
   return <>
     <Says key="says" item={item} />
-    {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} throttled={throttled} />}
+    {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} />}
     {iv === null ? null : <Decision key="dec" iv={iv} />}
     {fill.cleared ? [drafts, acts] : [acts, drafts]}
     <MessageStart key="start" item={item} detail={detail} />
   </>
 }
 
+const servedActions = (item: InboxItemV2) => item.actions
+
 /**
  * The shared intervention card of one inbox item (the Work tab's selected gate, the Inspector's owner action block).
- * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it.
+ * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
+ * part renders from one snapshot (`useSnapshot`): the list's item, or a newer detail's own item.
  */
-export function InterventionCard({ ctx, item, variant = 'page', actions = item.actions }: CardProps) {
+export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
-  const detail = useInterventionDetail(ctx, item)
+  const snap = useSnapshot(listed, useInterventionDetail(ctx, listed))
   const [open, setOpen] = useState<Open>({})
-  const [throttled, setThrottled] = useState(false)
+  const [checked, setChecked] = useState<Checked | null>(null)
   const toggle = (k: string, dflt: boolean) => setOpen(o => ({ ...o, [k]: !(o[k] ?? dflt) }))
+  const { detail, settled } = snap
+  const item = withCheck(snap.item, checked)
+  const sig = itemSig(snap.item)
   const iv = ivOf(item)
   const closed = detail.state === 'closed'
   const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, comments: true }))} />
   const label = (t: string) => (TYPES.has(t) ? taxonomyLabel(taxonomy, 'intervention_types', t) : 'Message')
-  return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant}>
+  return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant} data-settled={settled ? 'true' : 'false'}>
     <Head key="head" item={item} variant={variant} taxonomy={taxonomy} lead={lead} />
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
-      : [<Body key="body" ctx={ctx} item={item} actions={actions} detail={detail} throttled={throttled} onDone={r => setThrottled(isThrottled(r))} />,
+      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} settled={settled} onDone={r => setChecked(checkedOf(sig, r))} />,
         <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
   </div>
 }

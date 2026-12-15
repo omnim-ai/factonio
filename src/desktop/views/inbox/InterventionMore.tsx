@@ -17,38 +17,61 @@ import { Tone, createdAgo } from './text'
 interface Cursor { readonly prior: string | null; readonly decisions: string | null }
 const FIRST: Cursor = { prior: null, decisions: null }
 
+/** A failed refresh, shown in place (`retry`: read again). */
+export interface DetailError { readonly message: string; readonly retry: () => void }
+
 export type DetailState =
   | { readonly state: 'off' | 'loading' | 'closed' }
-  | { readonly state: 'error'; readonly message: string; readonly retry: () => void }
-  | { readonly state: 'ready'; readonly data: InterventionDetailResponse; readonly stale: boolean; readonly cursor: Cursor; readonly page: (c: Cursor) => void }
+  | { readonly state: 'error' } & DetailError
+  /** `at`: when `data` was read; `error`: its last refresh failed (`data` is the last good read); `stale`: paused feed. */
+  | { readonly state: 'ready'; readonly data: InterventionDetailResponse; readonly at: number; readonly error: DetailError | null; readonly stale: boolean; readonly cursor: Cursor; readonly page: (c: Cursor) => void }
+
+interface Good { readonly key: string; readonly data: InterventionDetailResponse; readonly at: number }
 
 /**
  * The detail of `item`, read only when the backend advertises `v2_interventions` and serves `intervention` (an older
  * backend: `off`, never a request). A `404` means the item closed since the list was read (a `405`: no detail route,
- * `off`); a `422` on a later page means the history moved, so the reader restarts from the first page.
+ * `off`); a `422` on a later page means the history moved, so the reader restarts from the first page. The last good
+ * read of the shown page stays readable while a refresh loads or fails, even when the host dropped its cached data.
  */
 export function useInterventionDetail(ctx: PluginContext, item: InboxItemV2): DetailState {
   const { status } = useStatusQuery(ctx)
   const [cursor, setCursor] = useState<Cursor>(FIRST)
   const enabled = hasCapability(status.data, 'v2_interventions') && item.intervention != null
+  const queryKey = v2Key('inbox', 'item', item.id, cursor.prior ?? '', cursor.decisions ?? '')
   const { query, paused } = useV2Query<InterventionDetailResponse>(ctx, {
-    queryKey: v2Key('inbox', 'item', item.id, cursor.prior ?? '', cursor.decisions ?? ''),
+    queryKey,
     queryFn: () => getInboxItem(ctx, item.id, { prior_before: cursor.prior, decisions_before: cursor.decisions }),
     enabled,
   })
+  const kept = useLastGood(JSON.stringify(queryKey), query)
   const failed = enabled && query.isError ? parseV2Error(query.error) : null
   const restart = failed?.status === 422 && cursor !== FIRST
   useEffect(() => { if (restart) setCursor(FIRST) }, [restart])
   if (!enabled) return { state: 'off' }
-  return detailState(query, failed, { cursor, page: setCursor, paused })
+  return detailState(query, failed, { kept, cursor, page: setCursor, paused })
 }
 
-/** The read's state from an enabled query and its parsed failure (`null`: none). */
-function detailState(query: UseQueryResult<InterventionDetailResponse>, failed: V2ClientError | null, at: { cursor: Cursor; page: (c: Cursor) => void; paused: boolean }): DetailState {
+/** The query's data with when it was read, else the last good read under the same `key` (a host that drops cached
+ * data on invalidation still shows it while the refresh loads or fails). */
+function useLastGood(key: string, query: UseQueryResult<InterventionDetailResponse>): Good | null {
+  const [last, setLast] = useState<Good | null>(null)
+  const data = query.data
+  const at = typeof query.dataUpdatedAt === 'number' ? query.dataUpdatedAt : 0
+  useEffect(() => { if (data !== undefined) setLast({ key, data, at }) }, [key, data, at])
+  if (data !== undefined) return { key, data, at }
+  return last?.key === key ? last : null
+}
+
+interface At { kept: Good | null; cursor: Cursor; page: (c: Cursor) => void; paused: boolean }
+
+/** The read's state from an enabled query, its parsed failure (`null`: none) and the last good read of its page. */
+function detailState(query: UseQueryResult<InterventionDetailResponse>, failed: V2ClientError | null, at: At): DetailState {
   if (failed?.status === 405) return { state: 'off' }
   if (failed?.status === 404) return { state: 'closed' }
-  if (query.data !== undefined) return { state: 'ready', data: query.data, stale: failed !== null || at.paused, cursor: at.cursor, page: at.page }
-  if (failed !== null) return { state: 'error', message: failed.message, retry: () => { Promise.resolve().then(() => query.refetch()).catch(() => undefined) } }
+  const error = failed === null ? null : { message: failed.message, retry: () => { Promise.resolve().then(() => query.refetch()).catch(() => undefined) } }
+  if (at.kept !== null) return { state: 'ready', data: at.kept.data, at: at.kept.at, error, stale: at.paused, cursor: at.cursor, page: at.page }
+  if (error !== null) return { state: 'error', ...error }
   return { state: 'loading' }
 }
 
@@ -151,14 +174,16 @@ export function Technical({ item, d }: { item: InboxItemV2; d: InterventionDetai
   </>
 }
 
-/** The in-place states of the read: loading, error (with `Try again`), stale content, and a capability missing where it
- * hides a worker message (`messageMissing`: a blocked card on a backend that serves `intervention` but no detail). */
+/** The in-place states of the read: loading, error (with `Try again`; above the last good content when a refresh
+ * failed), paused, and a capability missing where it hides a worker message (`messageMissing`: a blocked card on a
+ * backend that serves `intervention` but no detail). */
 export function DetailStatus({ detail, messageMissing }: { detail: DetailState; messageMissing: boolean }) {
   if (detail.state === 'loading') return <div className="fc2-state" data-state="loading" role="status" aria-busy="true">{'Loading the rest\u2026'}</div>
-  if (detail.state === 'error') {
+  const failed = detail.state === 'error' ? detail : detail.state === 'ready' ? detail.error : null
+  if (failed !== null) {
     return <div className="fc2-state" data-state="error" role="alert">
-      <p key="m" className="fc2-state-msg">{`The rest could not be loaded: ${detail.message}`}</p>
-      <button key="r" type="button" className="fc2-link" data-action="retry-detail" onClick={detail.retry}>{'Try again'}</button>
+      <p key="m" className="fc2-state-msg">{`${detail.state === 'ready' ? 'Could not refresh the rest' : 'The rest could not be loaded'}: ${failed.message}`}</p>
+      <button key="r" type="button" className="fc2-link" data-action="retry-detail" onClick={failed.retry}>{'Try again'}</button>
     </div>
   }
   if (detail.state === 'off' && messageMissing) {

@@ -7167,11 +7167,13 @@ function useInterventionDetail(ctx, item) {
   const { status } = useStatusQuery(ctx);
   const [cursor, setCursor] = useState(FIRST);
   const enabled = hasCapability(status.data, "v2_interventions") && item.intervention != null;
+  const queryKey = v2Key("inbox", "item", item.id, cursor.prior ?? "", cursor.decisions ?? "");
   const { query, paused } = useV2Query(ctx, {
-    queryKey: v2Key("inbox", "item", item.id, cursor.prior ?? "", cursor.decisions ?? ""),
+    queryKey,
     queryFn: () => getInboxItem(ctx, item.id, { prior_before: cursor.prior, decisions_before: cursor.decisions }),
     enabled
   });
+  const kept = useLastGood(JSON.stringify(queryKey), query);
   const failed = enabled && query.isError ? parseV2Error(query.error) : null;
   const restart = failed?.status === 422 && cursor !== FIRST;
   useEffect(() => {
@@ -7180,21 +7182,34 @@ function useInterventionDetail(ctx, item) {
   }, [restart]);
   if (!enabled)
     return { state: "off" };
-  return detailState(query, failed, { cursor, page: setCursor, paused });
+  return detailState(query, failed, { kept, cursor, page: setCursor, paused });
+}
+function useLastGood(key, query) {
+  const [last, setLast] = useState(null);
+  const data = query.data;
+  const at = typeof query.dataUpdatedAt === "number" ? query.dataUpdatedAt : 0;
+  useEffect(() => {
+    if (data !== undefined)
+      setLast({ key, data, at });
+  }, [key, data, at]);
+  if (data !== undefined)
+    return { key, data, at };
+  return last?.key === key ? last : null;
 }
 function detailState(query, failed, at) {
   if (failed?.status === 405)
     return { state: "off" };
   if (failed?.status === 404)
     return { state: "closed" };
-  if (query.data !== undefined)
-    return { state: "ready", data: query.data, stale: failed !== null || at.paused, cursor: at.cursor, page: at.page };
-  if (failed !== null)
-    return { state: "error", message: failed.message, retry: () => {
-      Promise.resolve().then(() => query.refetch()).catch(() => {
-        return;
-      });
-    } };
+  const error = failed === null ? null : { message: failed.message, retry: () => {
+    Promise.resolve().then(() => query.refetch()).catch(() => {
+      return;
+    });
+  } };
+  if (at.kept !== null)
+    return { state: "ready", data: at.kept.data, at: at.kept.at, error, stale: at.paused, cursor: at.cursor, page: at.page };
+  if (error !== null)
+    return { state: "error", ...error };
   return { state: "loading" };
 }
 function Disc({ id, name, open, onToggle, children }) {
@@ -7452,7 +7467,8 @@ function DetailStatus({ detail, messageMissing }) {
       "aria-busy": "true",
       children: "Loading the rest…"
     });
-  if (detail.state === "error") {
+  const failed = detail.state === "error" ? detail : detail.state === "ready" ? detail.error : null;
+  if (failed !== null) {
     return /* @__PURE__ */ jsxs26("div", {
       className: "fc2-state",
       "data-state": "error",
@@ -7460,13 +7476,13 @@ function DetailStatus({ detail, messageMissing }) {
       children: [
         /* @__PURE__ */ jsx31("p", {
           className: "fc2-state-msg",
-          children: `The rest could not be loaded: ${detail.message}`
+          children: `${detail.state === "ready" ? "Could not refresh the rest" : "The rest could not be loaded"}: ${failed.message}`
         }, "m"),
         /* @__PURE__ */ jsx31("button", {
           type: "button",
           className: "fc2-link",
           "data-action": "retry-detail",
-          onClick: detail.retry,
+          onClick: failed.retry,
           children: "Try again"
         }, "r")
       ]
@@ -7485,6 +7501,39 @@ function DetailStatus({ detail, messageMissing }) {
     role: "status",
     children: PAUSED_NOTE
   }) : null;
+}
+
+// src/desktop/views/inbox/snapshot.ts
+var itemSig = (item) => JSON.stringify({ ...item, in_session: null });
+var LOADING = { state: "loading" };
+function reconcile(item, listAt, detail) {
+  if (detail.state !== "ready")
+    return { item, detail, settled: true, refresh: null };
+  const served = detail.data.item;
+  const same = served !== undefined && served !== null && served.id === item.id;
+  if (same && itemSig(served) === itemSig(item))
+    return { item, detail, settled: true, refresh: null };
+  if (same && detail.at >= listAt)
+    return { item: served, detail, settled: false, refresh: "list" };
+  return { item, detail: detail.error === null ? LOADING : { state: "error", ...detail.error }, settled: false, refresh: "detail" };
+}
+function useSnapshot(item, detail) {
+  const client = useQueryClient();
+  const sig = itemSig(item);
+  const [seen, setSeen] = useState(() => ({ sig, at: Date.now() }));
+  useEffect(() => {
+    setSeen((s) => s.sig === sig ? s : { sig, at: Date.now() });
+  }, [sig]);
+  const snap = reconcile(item, seen.sig === sig ? seen.at : Number.POSITIVE_INFINITY, detail);
+  const version = detail.state === "ready" ? detail.data.version : "";
+  const want = snap.refresh === null ? "" : JSON.stringify([snap.refresh, item.id, version, sig]);
+  useEffect(() => {
+    if (want === "")
+      return;
+    const [side, id] = JSON.parse(want);
+    client.invalidateQueries({ queryKey: side === "list" ? v2Key("inbox") : v2Key("inbox", "item", id) });
+  }, [client, want]);
+  return snap;
 }
 
 // src/desktop/views/inbox/InterventionCard.tsx
@@ -7553,13 +7602,20 @@ var PLACED = {
   clipboard: "Copied. No chat composer is open.",
   failed: "Could not copy the draft."
 };
-function DraftResponses({ ctx, item, fill = false, compact = false }) {
+function offered(item, settled) {
+  const options = new Set((ivOf(item)?.options ?? []).map((o) => o.id));
+  return responsesOf(item).filter((r) => settled || !options.has(r.id));
+}
+function filledBy(item, list, fill) {
+  const rec = ivOf(item)?.recommendation?.option_id ?? null;
+  return (r) => fill && (list.length === 1 || r.id === rec);
+}
+function DraftResponses({ ctx, item, fill = false, compact = false, settled = true }) {
   const [placed, setPlaced] = useState(null);
-  const list = responsesOf(item);
+  const list = offered(item, settled);
   if (list.length === 0)
     return null;
-  const rec = ivOf(item)?.recommendation?.option_id ?? null;
-  const filled = (r) => fill && (list.length === 1 || r.id === rec);
+  const filled = filledBy(item, list, fill);
   return /* @__PURE__ */ jsxs27("div", {
     className: "fc2-iv-act",
     "data-part": "responses",
@@ -7633,7 +7689,7 @@ function Files({ c, label }) {
     ]
   });
 }
-function Condition({ c, throttled }) {
+function Condition({ c }) {
   const check = c.repo === null ? "not_checked" : c.check;
   const v = checkView(check, c);
   return /* @__PURE__ */ jsxs27("div", {
@@ -7656,12 +7712,7 @@ function Condition({ c, throttled }) {
       /* @__PURE__ */ jsx32(Files, {
         c,
         label: v.files
-      }, "files"),
-      throttled ? /* @__PURE__ */ jsx32("p", {
-        className: "fc2-iv-files fc2-help",
-        "data-part": "throttled",
-        children: "Already checked in the last 10 seconds. This is that check."
-      }, "th") : null
+      }, "files")
     ]
   });
 }
@@ -7761,7 +7812,17 @@ function ServedActions({ ctx, actions, fill, onDone }) {
     }, actionId(a)))
   });
 }
-var isThrottled = (result) => typeof result === "object" && result !== null && result.throttled === true;
+function checkedOf(sig, result) {
+  const r = typeof result === "object" && result !== null ? result : {};
+  return typeof r.check === "string" && typeof r.checked_ms === "number" && Number.isFinite(r.checked_ms) ? { sig, check: r.check, checked_ms: r.checked_ms } : null;
+}
+function withCheck(item, c) {
+  const iv = item.intervention;
+  const cond = iv?.condition;
+  if (c === null || iv == null || cond == null || c.sig !== itemSig(item) || c.check !== cond.check)
+    return item;
+  return c.checked_ms > (cond.checked_ms ?? 0) ? { ...item, intervention: { ...iv, condition: { ...cond, checked_ms: c.checked_ms } } } : item;
+}
 function Head({ item, variant, taxonomy, lead }) {
   const iv = ivOf(item);
   const headline = iv?.headline ?? item.title;
@@ -7939,7 +8000,7 @@ function Says({ item }) {
     ]
   });
 }
-function Body({ ctx, item, actions, detail, throttled, onDone }) {
+function Body({ ctx, item, actions, detail, settled, onDone }) {
   const iv = ivOf(item);
   const fill = emphasis(item, actions);
   const handled = laneOf(item) === "handled";
@@ -7952,7 +8013,8 @@ function Body({ ctx, item, actions, detail, throttled, onDone }) {
   const drafts = handled ? null : /* @__PURE__ */ jsx32(DraftResponses, {
     ctx,
     item,
-    fill: fill.drafts
+    fill: fill.drafts,
+    settled
   }, "drafts");
   return /* @__PURE__ */ jsxs27(Fragment2, {
     children: [
@@ -7960,8 +8022,7 @@ function Body({ ctx, item, actions, detail, throttled, onDone }) {
         item
       }, "says"),
       iv?.condition == null ? null : /* @__PURE__ */ jsx32(Condition, {
-        c: iv.condition,
-        throttled
+        c: iv.condition
       }, "cond"),
       iv === null ? null : /* @__PURE__ */ jsx32(Decision, {
         iv
@@ -7974,12 +8035,16 @@ function Body({ ctx, item, actions, detail, throttled, onDone }) {
     ]
   });
 }
-function InterventionCard({ ctx, item, variant = "page", actions = item.actions }) {
+var servedActions = (item) => item.actions;
+function InterventionCard({ ctx, item: listed, variant = "page", actions: actionsOf = servedActions }) {
   const taxonomy = useTaxonomy2(ctx);
-  const detail = useInterventionDetail(ctx, item);
+  const snap = useSnapshot(listed, useInterventionDetail(ctx, listed));
   const [open, setOpen] = useState({});
-  const [throttled, setThrottled] = useState(false);
+  const [checked, setChecked] = useState(null);
   const toggle = (k, dflt) => setOpen((o) => ({ ...o, [k]: !(o[k] ?? dflt) }));
+  const { detail, settled } = snap;
+  const item = withCheck(snap.item, checked);
+  const sig = itemSig(snap.item);
   const iv = ivOf(item);
   const closed = detail.state === "closed";
   const lead = closed ? null : /* @__PURE__ */ jsx32(Lead, {
@@ -7993,6 +8058,7 @@ function InterventionCard({ ctx, item, variant = "page", actions = item.actions 
     "data-type": iv?.type ?? "none",
     "data-provenance": iv?.provenance ?? "none",
     "data-variant": variant,
+    "data-settled": settled ? "true" : "false",
     children: [
       /* @__PURE__ */ jsx32(Head, {
         item,
@@ -8009,10 +8075,10 @@ function InterventionCard({ ctx, item, variant = "page", actions = item.actions 
         /* @__PURE__ */ jsx32(Body, {
           ctx,
           item,
-          actions,
+          actions: actionsOf(snap.item),
           detail,
-          throttled,
-          onDone: (r) => setThrottled(isThrottled(r))
+          settled,
+          onDone: (r) => setChecked(checkedOf(sig, r))
         }, "body"),
         /* @__PURE__ */ jsx32(More, {
           item,
@@ -10406,7 +10472,7 @@ function QuietAct({ ctx, item, acts }) {
 function ActionBlock({ ctx, actions, item, tone }) {
   const acts = actions.filter((a) => !IN_STAGE_PANEL.has(a.kind));
   if (item?.needs_you === true) {
-    const own = item.kind === "reply_blocked" ? item.actions.filter((a) => !acts.some((b) => actionId(b) === actionId(a))) : [];
+    const own = (it) => it.kind === "reply_blocked" ? it.actions.filter((a) => !acts.some((b) => actionId(b) === actionId(a))) : [];
     return /* @__PURE__ */ jsx42("div", {
       className: "fc2-insp-act",
       "data-lane": "needs_you",
@@ -10416,7 +10482,7 @@ function ActionBlock({ ctx, actions, item, tone }) {
         ctx,
         item,
         variant: "insp",
-        actions: [...acts, ...own]
+        actions: (it) => [...acts, ...own(it)]
       }, item.id)
     });
   }
