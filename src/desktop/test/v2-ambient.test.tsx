@@ -58,6 +58,49 @@ const ATT = (need: number) => ({ need_you_count: need, running_count: 1, preview
 
 interface Answers { [key: string]: unknown }
 
+describe('ambient rows reveal a blocked card\'s intervention row', () => {
+  const IV_TAXONOMY = { ...TAXONOMY, intervention_types: [{ code: 'decision', label: 'Decision' }, { code: 'blocker', label: 'Blocker' }, { code: 'message', label: 'Message' }] }
+  const intervention = { type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which store holds the signing keys for every staging and production deploy?', why: 'w',
+    who_can_act: 'The Repository owner.', options: [{ id: 'vault', label: 'Vault', consequence: 'c', recommended: true }], recommendation: { option_id: 'vault', why: 'r' }, condition: null, parked: null,
+    replies_since: 0, message_clipped: false, request_key: 'rk', responses: [{ id: 'vault', label: 'Draft answer: Vault', effect: 'e', draft: 'd' }] }
+  const dec = item('dec:7', 'reply_blocked', true, { title: 'Pick a key \u202estore', card_id: 't_7', context: 'A clipped worker message', in_session: true, intervention })
+  const items = [dec, ...COCKPIT_INBOX.items.slice(0, 2)]
+  const answers = () => cockpit({ status: status(ATT(3), [...CAPS, 'v2_interventions']), 'meta/taxonomy': IV_TAXONOMY, [`inbox/session/${S}`]: { ...COCKPIT_INBOX, items },
+    'inbox/global': { ...GLOBAL_INBOX, items }, 'workstreams/global/in_progress': RUNNING })
+  const reads = () => env.queries.filter(q => q.key[3] === 'item' && q.enabled).length
+
+  test('Beacon and ::your-turn rows show served text through the marker renderer; a blocked card\'s popover line is its type, never its clipped message', () => {
+    const pop = get(openBeacon(answers()).tree, byAttr('role', 'dialog'))
+    const row = revealRow(pop, 'dec:7').node
+    expect([normText(row), find(row, byAttr('data-mark', 'U+202E')) !== null]).toEqual(['Pick a key U+202E store Decision', true])
+    const yt = revealRow(renderYourTurn({ attrs: { do: 'x' }, sessionId: S }, {}, { focused: S })(), 'dec:7').node
+    expect([normText(yt), find(yt, byAttr('data-mark', 'U+202E')) !== null]).toEqual(['Pick a key U+202E store', true])
+  })
+
+  test('the revealed row is closed with its question in full and its head focused; no detail is read until it opens, then once', async () => {
+    for (const [name, click] of [
+      ['beacon', (storage: Storage) => { fire(revealRow(openBeacon(answers(), { focused: S, storage }).tree, 'dec:7')) }],
+      ['your-turn', (storage: Storage) => { fire(revealRow(renderYourTurn({ attrs: { do: 'x' }, sessionId: S }, {}, { focused: S, storage })(), 'dec:7')) }],
+    ] as const) {
+      const storage = makeStorage()
+      const rail = mountRail({ width: 260, storage, answers: answers() })
+      rail.render()
+      withReveal(() => { click(storage) })
+      rail.render()
+      rail.render()
+      await settle()
+      const headText = `${intervention.headline} Decision · Recommended: Vault`
+      const row = stackItem(rail.render(), 'dec:7')
+      expect([name, row.props['data-open'], normText(get(row, byAttr('data-action', 'toggle-item'))), rail.focusLog.at(-1), storage.data['rail.focus'], reads()])
+        .toEqual([name, 'false', headText, headText, null, 0])
+      fire(find(stackItem(rail.render(), 'dec:7'), byAttr('data-action', 'toggle-item')))
+      rail.render()
+      expect([name, reads() > 0, [...new Set(env.queries.filter(q => q.key[3] === 'item' && q.enabled).map(q => q.key[4]))]]).toEqual([name, true, ['dec:7']])
+      rail.unmount()
+    }
+  })
+})
+
 /** Answer `['factonio','v2',...rest]` queries by `rest.join('/')`; anything unlisted stays loading. */
 function serve(answers: Answers) {
   env.queryData = { v2: (o: Opts) => {

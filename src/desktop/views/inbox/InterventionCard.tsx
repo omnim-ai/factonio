@@ -238,7 +238,8 @@ interface CardProps {
   actions?: (item: InboxItemV2) => readonly ActionV2[]
 }
 
-/** The header: the headline in full (else the title), type · title · repository · age, then the lead. */
+/** The header: the headline in full (else the title; in the rail the row's head carries it), type · title ·
+ * repository · age, then the lead. */
 function Head({ item, variant, taxonomy, lead }: { item: InboxItemV2; variant: Variant; taxonomy: TaxonomyResponse | undefined; lead: ReactNode }) {
   const iv = ivOf(item)
   const headline = iv?.headline ?? item.title
@@ -246,7 +247,7 @@ function Head({ item, variant, taxonomy, lead }: { item: InboxItemV2; variant: V
   const meta = [typeLabel(item, taxonomy), headline === item.title ? null : item.title, item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' \u00b7 ')
   const H = variant === 'page' ? 'h2' : 'h3'
   return <header className="fc2-iv-head">
-    <H key="h" className="fc2-iv-headline" data-by={by}>{marked(headline)}</H>
+    {variant === 'rail' ? null : <H key="h" className="fc2-iv-headline" data-by={by}>{marked(headline)}</H>}
     <p key="m" className="fc2-iv-meta">{marked(meta)}</p>
     {lead}
   </header>
@@ -350,9 +351,11 @@ interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly A
 function Body({ ctx, item, actions, detail, compact, onDone }: BodyProps) {
   const iv = ivOf(item)
   const fill = emphasis(item, actions)
-  const handled = laneOf(item) === 'handled'
+  const lane = laneOf(item)
+  const handled = lane === 'handled'
   const acts = <ServedActions key="acts" ctx={ctx} actions={handled ? [] : actions} fill={fill.acts} onDone={onDone} />
-  const drafts = handled ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} />
+  // In the sidebar only a needs-you item offers drafts (a maintenance item acts in `Work`).
+  const drafts = handled || (compact && lane !== 'needs_you') ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} />
   return <>
     <Says key="says" item={item} />
     {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} />}
