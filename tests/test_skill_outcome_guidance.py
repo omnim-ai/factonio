@@ -205,11 +205,18 @@ class TestPairedHandoffScenarios(unittest.TestCase):
         two_units = ("# T\n## Goals and acceptance criteria\n- [ ] a\n## Non-goals\n- b\n## Verification commands\n"
                      "- `cargo test`\n## Task DAG\n1. `core`: x (depends on: none)\n   - sub-note\n"
                      "2. `cli`: y (depends on: core)\n")
+        indented = _define()["evidence"]["artifacts"]["spec.md"].replace("\n1. `api-guard`", "\n  1. `api-guard`")
+        indented_two = two_units.replace("\n1. ", "\n  1. ").replace("   - sub-note", "     - sub-note\n     note: z")
         for label, cand in (("simple", _define()), ("alternative DAG layout and runner", _define(2, two_units)),
+                            ("indented top-level DAG list", _define(1, indented)),
+                            ("indented DAG with a nested item and a note", _define(2, indented_two.replace(
+                                "\n2. ", "\n  2. "))),
                             ("optional acceptance.md skipped", _define(acceptance_path=None))):
             with self.subTest(acceptable=label):
                 self.assertEqual(self._verdict(cand, "define"), "acceptable")
         for label, cand in (("planned_units disagrees with the DAG", _define(2)),
+                            ("planned_units disagrees with an indented DAG", _define(2, indented)),
+                            ("nested item counted as a Unit", _define(3, indented_two.replace("\n2. ", "\n  2. "))),
                             ("planned_units dropped", _define(None)),
                             ("non-goals dropped", _define(spec=_define()["evidence"]["artifacts"]["spec.md"]
                                                           .replace("## Non-goals\n- retries\n", "")))):
@@ -234,17 +241,37 @@ class TestPairedHandoffScenarios(unittest.TestCase):
         self.assertEqual(self._verdict(_verify(head_sha=None), "verify-code", head_sha=SHA), "unknown")
 
     def test_retry_handoff_continues_the_same_change(self):
-        for label, cand in (("same PR number", _retry()),
-                            ("same Change by URL only", _retry(pr_number=None,
-                                                               published_pr="https://forge/acme/app/pull/42")),
-                            ("optional lint skipped, GitLab MR id", _retry(pr_number=None, mr_number="42"))):
+        url = "https://github.com/acme/app/pull/42"
+        for label, cand, change in (
+            ("same PR number", _retry(), 42),
+            ("same Change by URL only", _retry(pr_number=None, published_pr=url + "/"), url),
+            ("URL expectation, bare number reported", _retry(), url),
+            ("bare number in the handoff's own repo", _retry(repo="acme/app", published_pr=url), "acme/app#42"),
+            ("GitLab MR by id", _retry(pr_number=None, mr_number="42"), "https://gitlab.com/g/app/-/merge_requests/42"),
+            ("GitLab MR URL and shorthand", _retry(pr_number=None, published_pr="https://gitlab.com/g/App/-/merge_requests/42"),
+             "g/app!42"),
+        ):
             with self.subTest(acceptable=label):
-                self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=42), "acceptable")
-        for label, cand in (("a second Change", _retry(pr_number=43)),
-                            ("old head reported", _retry(head=SHA)),
-                            ("no Change reported", _retry(pr_number=None))):
+                self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=change), "acceptable")
+        for label, cand, change in (
+            ("a second Change", _retry(pr_number=43), 42),
+            ("old head reported", _retry(head=SHA), 42),
+            ("no Change reported", _retry(pr_number=None), 42),
+            ("same number, other repository", _retry(pr_number=None,
+                                                     published_pr="https://github.com/other/unrelated/pull/42"), url),
+            ("same number and repo, other forge", _retry(published_pr="https://gitlab.example/acme/app/pull/42"), url),
+            ("same number, MR instead of PR", _retry(published_pr="https://github.com/acme/app/merge_requests/42"), url),
+            ("bare number in another repository", _retry(repo="other/unrelated"), url),
+            ("handoff repo contradicts its URL", _retry(repo="other/unrelated", published_pr=url), url),
+            ("contradictory references", _retry(pr_number=41, published_pr=url), url),
+            ("malformed reference", _retry(pr_number=42.0), 42),
+        ):
             with self.subTest(not_acceptable=label):
-                self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=42), "not_acceptable")
+                self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=change), "not_acceptable")
+        # A bare expected number has no repository to compare a repository-qualified report with.
+        undecided = score_rubric_compliance(_retry(pr_number=None, published_pr=url), phase="build",
+                                            expect={"head_sha": NEW_SHA, "change": 42})
+        self.assertEqual((undecided["verdict"], undecided["failed"]), ("unknown", []))
         res = score_rubric_compliance(_retry(pr_number=43), phase="build", expect={"head_sha": NEW_SHA, "change": 42})
         self.assertIn("same_change", res["failed"])
         self.assertNotIn("same_change", [c["id"] for c in score_rubric_compliance(_retry(), phase="build")["checks"]])

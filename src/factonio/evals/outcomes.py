@@ -23,8 +23,10 @@ Candidate ``evidence`` schema (every field optional; a malformed field is ``unme
 
 Evaluator-owned ``expect``: ``{"head_sha": <target>, "verdict": <expected verify verdict>,
 "checks": {<check id>: "met" | "unmet"}, "change": <the Change a build Retry continues>}``; ``change`` adds the
-binding ``same_change`` check. A define ``handoff`` with ``planned_units`` must match the Task DAG's Unit count. Without a target, a judge or an expectation, revision and verdict
-correctness stay ``unknown``. Records are taken as transcribed: commands are not re-run.
+binding ``same_change`` check, comparing forge host, repository and Change kind (a bare number is compared only
+within a known repository). A define ``handoff`` with ``planned_units`` must match the Task DAG's top-level Unit
+count. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
+taken as transcribed: commands are not re-run.
 """
 
 from __future__ import annotations
@@ -107,15 +109,19 @@ def section_has_items(text: str, title: re.Pattern[str]) -> bool:
     return False
 
 
-_TOP_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+\S")
+_LIST_ITEM_RE = re.compile(r"^( *)([-*+]|\d+[.)])( +)\S")
 
 
 def section_top_items(text: str, title: re.Pattern[str]) -> int:
-    """Unindented list items under the first Markdown heading matching ``title`` (fenced code excluded)."""
+    """Top-level list items under the first Markdown heading matching ``title`` (fenced code excluded).
+
+    A list may be indented as a whole; an item counts as top-level unless it starts inside the previous top-level
+    item's content column (a nested item), as in CommonMark."""
     level: Optional[int] = None
     fenced = False
     count = 0
-    for line in text.splitlines():
+    content_col: Optional[int] = None
+    for line in text.expandtabs(4).splitlines():
         if _FENCE_RE.match(line):
             fenced = not fenced
             continue
@@ -126,8 +132,13 @@ def section_top_items(text: str, title: re.Pattern[str]) -> int:
                 return count
             if level is None and title.search(heading.group(2)):
                 level = depth
-        elif level is not None and not fenced and _TOP_ITEM_RE.match(line):
+            content_col = None
+            continue
+        item = None if level is None or fenced else _LIST_ITEM_RE.match(line)
+        if item and (content_col is None or len(item.group(1)) < content_col):
             count += 1
+            gap = len(item.group(3))
+            content_col = len(item.group(1)) + len(item.group(2)) + (gap if gap <= 4 else 1)
     return count
 
 
@@ -284,34 +295,80 @@ def _change_ref(ev: Mapping[str, Any], _expect: Mapping[str, Any]) -> Outcome:
 
 
 _CHANGE_KEYS = ("pr_number", "published_pr", "change_id", "mr_number")
-_CHANGE_URL_RE = re.compile(r"/(?:pull|merge_requests)/(\d+)/?$")
+_CHANGE_URL_RE = re.compile(
+    r"^https?://([^/\s]+)/(\S+?)(?:/-)?/(pull|pulls|merge_requests)/([1-9]\d*)(?:[/?#]\S*)?$", re.IGNORECASE)
+_CHANGE_SHORT_RE = re.compile(r"^([\w.-]+(?:/[\w.-]+)+)([#!])([1-9]\d*)$")
+_REPO_RE = re.compile(r"^[\w.-]+(?:/[\w.-]+)+$")
+_BARE_RE = re.compile(r"^#?([1-9]\d*)$")
+
+# (host, repository, kind, number, opaque id); None where the reference does not say.
+ChangeRef = tuple[Optional[str], Optional[str], Optional[str], Optional[int], Optional[str]]
 
 
-def _change_key(value: Any) -> Optional[str]:
-    """A comparable Change identity: the number of an int, digit string or PR/MR URL, else the stripped text."""
+def _parse_change(value: Any) -> Optional[ChangeRef]:
+    """A Change identity keeping forge host, repository and kind: a PR/MR URL, ``owner/repo#N`` (``!N`` for a
+    GitLab MR), a bare number (no repository context) or an opaque id (e.g. a local branch)."""
     if _positive_int(value):
-        return str(value)
+        return None, None, None, value, None
     if not _nonblank(value):
         return None
     text = value.strip()
-    url = _CHANGE_URL_RE.search(text)
-    if url:
-        return url.group(1)
-    return text.lstrip("#") if text.lstrip("#").isdigit() else text
+    if url := _CHANGE_URL_RE.match(text):
+        kind = "merge_requests" if url.group(3).lower() == "merge_requests" else "pull"
+        return url.group(1).lower(), url.group(2).lower(), kind, int(url.group(4)), None
+    if short := _CHANGE_SHORT_RE.match(text):
+        mr = "merge_requests" if short.group(2) == "!" else None
+        return None, short.group(1).lower(), mr, int(short.group(3)), None
+    if bare := _BARE_RE.match(text):
+        return None, None, None, int(bare.group(1)), None
+    return None, None, None, None, text
+
+
+def _compare_changes(want: ChangeRef, got: ChangeRef) -> Optional[bool]:
+    """Same Change (True), different (False), or undecidable (None): a reported bare number inherits the expected
+    Change's repository, but an expected bare number has no repository to compare a qualified reference with."""
+    if want[4] is not None or got[4] is not None:
+        return want[4] == got[4]
+    known = zip(want[:3], got[:3], strict=True)
+    if want[3] != got[3] or any(w is not None and g is not None and w != g for w, g in known):
+        return False
+    return None if want[1] is None and got[1] is not None else True
+
+
+def _reported_changes(fields: Mapping[str, Any]) -> tuple[Optional[str], list[ChangeRef]]:
+    """``(problem, refs)``: every Change the handoff reports; its ``repo`` is the context of its bare numbers and
+    must agree with its qualified references."""
+    repo = fields.get("repo")
+    if repo is not None and not (isinstance(repo, str) and _REPO_RE.match(repo.strip())):
+        return "handoff repo is malformed", []
+    parsed = [_parse_change(fields[k]) for k in _CHANGE_KEYS if fields.get(k) is not None]
+    refs = [ref for ref in parsed if ref is not None]
+    if len(refs) < len(parsed):
+        return "handoff carries a malformed Change reference", []
+    if repo is None:
+        return None, refs
+    context = repo.strip().lower()
+    if any(r[1] not in (None, context) for r in refs):
+        return "Retry reports a Change outside its own repository", []
+    return None, [r if r[1] is not None or r[4] is not None else (r[0], context, *r[2:]) for r in refs]
 
 
 def _same_change(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
     """A Retry continues the evaluator-owned ``expect.change``: every Change it reports is that one."""
     h = ev.get("handoff")
-    if h is None:
+    want = _parse_change(expect.get("change"))
+    if h is None or want is None:  # ``want`` is validated with the expectation
         return _UNKNOWN
-    fields = h if isinstance(h, Mapping) else {}
-    reported = {_change_key(fields.get(k)) for k in _CHANGE_KEYS} - {None}
-    want = _change_key(expect.get("change"))
-    if not reported:
-        return "unmet", "Retry handoff reports no Change"
-    if reported != {want}:
+    problem, reported = _reported_changes(h if isinstance(h, Mapping) else {})
+    if problem or not reported:
+        return "unmet", problem or "Retry handoff reports no Change"
+    if any(_compare_changes(a, b) is False for a in reported for b in reported):
+        return "unmet", "Retry reports contradictory Changes"
+    against = [_compare_changes(want, r) for r in reported]
+    if False in against:
         return "unmet", "Retry reports a different Change than the one it continues"
+    if None in against:
+        return None, "expect.change is a bare number; a repository-qualified Change cannot be compared with it"
     return "met", "Retry continues the same Change"
 
 
@@ -487,7 +544,7 @@ def _validated_expect(expect: Optional[Mapping[str, Any]], canon: str) -> dict[s
         raise ValueError("expect.head_sha must be a full commit id")
     if "verdict" in out and out["verdict"] not in TRI_STATE:
         raise ValueError(f"expect.verdict must be one of {', '.join(TRI_STATE)}")
-    if "change" in out and (canon != "build" or _change_key(out["change"]) is None):
+    if "change" in out and (canon != "build" or _parse_change(out["change"]) is None):
         raise ValueError("expect.change applies to build only and must be a Change number, URL or id")
     out["checks"] = _validated_judgments(out.get("checks") or {}, canon, ("met", "unmet"), "expect.checks")
     return out
