@@ -340,40 +340,60 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
     snapshots (``None``: that store is absent): one row read per Repository and one Card read for every request,
     so every review of a read describes one store state. An unreadable store blocks the reviews it feeds."""
     plans = {}
-    rows_by_repo: dict[str, Optional[list[dict[str, Any]]]] = {}
     for key, req in requests.items():
         entry = get_repo(str(req["repo"]), dict(registry)) or {"repo": str(req["repo"]), "slug": ""}
         plans[key] = (entry, *_policy(entry))
-        name = str(entry.get("repo") or "").lower()
-        if plans[key][1] is None and name not in rows_by_repo:
-            try:
-                rows_by_repo[name] = _trail_rows(entry, trail_conn)
-            except (sqlite3.Error, OSError, ValueError):
-                rows_by_repo[name] = None
-    rounds: dict[str, list[tuple[dict[str, Any], Any]]] = {}
-    for key, (entry, error, _, _) in plans.items():
-        rows = rows_by_repo.get(str(entry.get("repo") or "").lower())
-        if error is None and rows is not None:
-            rounds[key] = _rounds_of(rows, requests[key]["target"])
-    wanted = sorted({i for r in rounds.values() for i in _card_ids(r)})
-    try:
-        tasks, runs = _card_rows(kanban_conn, wanted) if wanted and kanban_conn is not None else ([], {})
-        cards_error = None
-    except (sqlite3.Error, OSError):
-        tasks, runs, cards_error = [], {}, _KANBAN_UNREADABLE
+    rows_by_repo = _repo_trail_rows([p[0] for p in plans.values() if p[1] is None], trail_conn)
+    rounds = {key: _rounds_of(rows, requests[key]["target"]) for key, (entry, error, _, _) in plans.items()
+              if error is None and (rows := rows_by_repo[_repo_key(entry)]) is not None}
+    tasks, runs, cards_error = _lent_cards(kanban_conn, sorted({i for r in rounds.values() for i in _card_ids(r)}))
     out = {}
     for key, (entry, error, reviewers, revision) in plans.items():
-        rows = rows_by_repo.get(str(entry.get("repo") or "").lower())
         gathered: Gathered = (error, False, [], {}, [])
-        if error is None and rows is None:
-            gathered = (_TRAIL_UNREADABLE, True, [], {}, [])
-        elif error is None and rows is not None:
-            ids = set(_card_ids(rounds[key]))
-            gathered = (cards_error, True, rounds[key], {}, []) if cards_error else _gathered(
-                rows, rounds[key], _cards_of([t for t in tasks if str(t["id"]) in ids], runs, _owners(rows)))
+        if error is None:
+            gathered = _request_gathered(rows_by_repo[_repo_key(entry)], rounds.get(key, []), tasks, runs,
+                                         cards_error)
         out[key] = _assemble(entry, requests[key]["target"], reviewers, revision, gathered,
                              live_head=requests[key]["live_head"], target_base=requests[key]["target_base"])
     return out
+
+
+def _repo_key(entry: Mapping[str, Any]) -> str:
+    return str(entry.get("repo") or "").lower()
+
+
+def _repo_trail_rows(entries: list[Mapping[str, Any]], trail_conn: Any) -> dict[str, Optional[list[dict[str, Any]]]]:
+    """One `_trail_rows` read per Repository of ``entries`` (``None``: that read failed)."""
+    rows_by_repo: dict[str, Optional[list[dict[str, Any]]]] = {}
+    for entry in entries:
+        if _repo_key(entry) not in rows_by_repo:
+            try:
+                rows_by_repo[_repo_key(entry)] = _trail_rows(entry, trail_conn)
+            except (sqlite3.Error, OSError, ValueError):
+                rows_by_repo[_repo_key(entry)] = None
+    return rows_by_repo
+
+
+def _lent_cards(kanban_conn: Any, wanted: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any], Optional[str]]:
+    """The ``wanted`` Cards and their runs from the lent `kanban.db` (none when nothing is wanted or it is absent),
+    plus the read error, if any."""
+    if not wanted or kanban_conn is None:
+        return [], {}, None
+    try:
+        return (*_card_rows(kanban_conn, wanted), None)
+    except (sqlite3.Error, OSError):
+        return [], {}, _KANBAN_UNREADABLE
+
+
+def _request_gathered(rows: Optional[list[dict[str, Any]]], rounds: list[tuple[dict[str, Any], Any]],
+                      tasks: list[dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]) -> Gathered:
+    """One valid-policy request's evidence from its Repository's ``rows`` (``None``: unreadable) and the Card read."""
+    if rows is None:
+        return (_TRAIL_UNREADABLE, True, [], {}, [])
+    if cards_error:
+        return (cards_error, True, rounds, {}, [])
+    ids = set(_card_ids(rounds))
+    return _gathered(rows, rounds, _cards_of([t for t in tasks if str(t["id"]) in ids], runs, _owners(rows)))
 
 
 def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str, Any]], revision: Optional[str],

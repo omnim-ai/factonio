@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import sys
 import unittest
 from typing import Any, Iterator
@@ -183,6 +184,11 @@ class TestUnitReview(_Home):
             review = self._unit()["specialist_review"]
         self.assertEqual((review["state"], review["actions"]), ("blocked", []))
         self.assertIn("kanban.db could not be read", review["reason"])
+        with mock.patch.object(specialist_gate, "_query_rows", side_effect=sqlite3.DatabaseError("malformed")), \
+                mock.patch.object(specialist_gate, "_card_rows") as card_rows:
+            review = self._unit()["specialist_review"]
+        self.assertEqual((review["state"], review["actions"], card_rows.call_count), ("blocked", [], 0))
+        self.assertIn("trail.db could not be read", review["reason"])
         _set_repo_field("acme-sample", specialist_reviewers=[{"id": "BAD"}])
         review = self._unit()["specialist_review"]
         self.assertEqual((review["state"], review["label"]), ("blocked", "Blocked"))
