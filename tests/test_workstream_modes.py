@@ -585,7 +585,7 @@ class TestDefinePlannedUnits(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in home.iterdir()), listing)
 
 
-USE_CASES = "## Goals and acceptance criteria\n### Use cases\n- Starting state: s. Action: a. Expected: e.\n"
+USE_CASES = "## Goals and acceptance criteria\n### Use cases\n- Starting state: s. Action: a. Expected: e.\n## Non-goals\n"
 DAG_SPEC = "# Spec\n\n" + USE_CASES + "\n## Task DAG\n1. `unit-a`: the work (depends on: none)\n"
 
 

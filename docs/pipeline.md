@@ -57,7 +57,7 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 - **Refused Define handoff:** a Define Card carrying the `factonio:define` skill gets its `kanban_complete` refused, naming each failed check, until its declared outputs pass. The Card stays `running` meanwhile. The [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/#the-handoff-gate) explains the gate.
   - `spec_missing`, `spec_task_dag_missing`, `spec_references_hidden_scenarios`: `spec.md` with a `## Task DAG` Unit line naming no hidden scenario path or file.
   - `acceptance_missing`: a non-empty `acceptance.md`.
-  - `use_cases_missing`: `spec.md` and `acceptance.md` each need, inside `## Goals and acceptance criteria`, a `Use cases` heading (level 3 or deeper) with at least one use case carrying `Starting state:`, `Action:` and `Expected:` in that order. The line names the file.
+  - `use_cases_missing`: `spec.md` and `acceptance.md` each need a `### Use cases` heading (level 3 to 6) inside `## Goals and acceptance criteria`, outside code fences. Only unindented one-line entries `- Starting state: ... Action: ... Expected: ...` may follow it, each label once, in that case and order, none empty. The line names the file and the expected shape.
   - `scenarios_missing`, `scenarios_not_prose`: one or more non-empty prose `.md` scenarios and nothing else.
   - `report_missing`: `investigate` needs only the report.
   - `outputs_undeclared`: the Card header is malformed. Restart the Workstream.

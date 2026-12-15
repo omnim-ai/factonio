@@ -33,7 +33,7 @@ from ..foundation.store_kanban import (
 from ..foundation.vocabulary import contains_holdout_reference
 from ..verification.panel import classify_phase, parse_arena_tag, parse_workstream_mode
 from ..verification.panel_parts.stamps import card_header_block, parse_json_list
-from ..verification.use_cases import has_use_cases
+from ..verification.use_cases import USE_CASE_SHAPE, has_use_cases
 
 SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")
 INVESTIGATE_MODE = "investigate"
@@ -215,8 +215,9 @@ def _not_prose_line(bad: list[tuple[str, str]]) -> str:
 
 
 def _use_cases_line(name: str) -> str:
-    return (f"use_cases_missing: {name} has no `Use cases` heading (level 3 or deeper) inside `## Goals and acceptance "
-            "criteria` with a use case giving `Starting state:`, `Action:` and `Expected:` in that order.")
+    return (f"use_cases_missing: {name} needs, inside `## Goals and acceptance criteria` and outside code fences, a "
+            f"`### Use cases` heading (level 3 to 6) followed only by unindented one-line entries `{USE_CASE_SHAPE}` "
+            "(each label once, in this case and order, each value non-empty).")
 
 
 def _spec_failures(scenario_dir: Path, state: HandoffState) -> list[str]:

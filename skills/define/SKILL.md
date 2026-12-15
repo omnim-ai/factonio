@@ -67,7 +67,7 @@ State the proposed direction, its boundaries and each material trade-off; record
 
 ### 2. Write `spec.md`
 
-Write `spec.md` at the Card's path with these sections, in order: `# <Title>`, `## Goals and acceptance criteria` (observable checkboxes; `### Use cases` of `Starting state:`, `Action:`, `Expected:` entries covering the promise's edge cases), `## Non-goals`, `## Technical approach` (verified paths, owner decisions, constraints, §1d), `## Verification commands`, and `## Task DAG` (numbered `` `<unit-slug>`: <deliverable> (depends on: ...) `` lines).
+Write `spec.md` at the Card's path with these sections, in order: `# <Title>`, `## Goals and acceptance criteria` (observable checkboxes; `### Use cases` of one-line `- Starting state: ... Action: ... Expected: ...` entries covering the promise's edge cases), `## Non-goals`, `## Technical approach` (verified paths, owner decisions, constraints, §1d), `## Verification commands`, and `## Task DAG` (numbered `` `<unit-slug>`: <deliverable> (depends on: ...) `` lines).
 
 Never mention or leak `holdout/` scenarios inside `spec.md`.
 
