@@ -327,10 +327,12 @@ def _merge_gate(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], fact
 def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> dict[str, Any]:
     if not unit["merged"] and change_lifecycle(unit, facts.meta.get("change_gates")) == "merged":
         unit = {**unit, "merged": True}  # merged on the forge outside Factonio: its Change is merged all the same
+    if (change := change_view(unit, facts)) is None and unit["merged"]:
+        unit = {**unit, "merged": False}  # no servable Change to rest it on: never claim merged (fail closed)
     gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
     flow, roots = stage_flow(unit, gate, facts.attempts), facts.host_roots
     key = served_text(unit["key"], roots=roots)
-    change, merge_gate = change_view(unit, facts), _merge_gate(unit, gate, facts)
+    merge_gate = _merge_gate(unit, gate, facts)
     gate_state = merge_state(unit, gate, flow[2]["status"], bool(merge_gate and merge_gate["ready_to_land"]),
                              change is not None)
     badge, tone = unit_word(unit["badge"], unit["tone"], gate_state, (change or {}).get("state"))

@@ -5,6 +5,7 @@ current attempt of the newest round) and the three additive served fields (`pane
 
 from __future__ import annotations
 
+import json
 import random
 import sys
 import unittest
@@ -21,7 +22,9 @@ from factonio.metrics.workstream_summary import core as ws_core  # noqa: E402
 from factonio.projections import actions  # noqa: E402
 from factonio.projections import workstream_units as wu  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
-from tests.test_v2_workstreams import PANEL, SHA, T0, _card, _facts, _gate, _pr, _receipt, _schemas  # noqa: E402
+from tests.test_v2_workstreams import (  # noqa: E402
+    OTHER_SHA, PANEL, SHA, T0, _card, _facts, _gate, _pr, _receipt, _schemas, _verified_pr_unit,
+)
 
 
 def _ms(seconds: float) -> int:
@@ -377,6 +380,49 @@ class TestLandingIndex(unittest.TestCase):
     def test_merged_ms_lookup_work_grows_linearly_with_merged_units(self):
         for units in (32, 64, 128):  # one build; one in-bucket compare per local unit, none per PR unit
             self.assertEqual(self._lookup_work(units), {"builds": 1, "compares": units}, units)
+
+
+class TestServedLocalChange(unittest.TestCase):
+    """A served Change agrees with its merge truth: head, landing and redaction never break the unit."""
+
+    def test_a_late_build_for_an_older_head_never_becomes_the_served_head(self):
+        old = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        cards = [_card("t_b1", "build", "done", T0, local_target=old),
+                 _card("t_b2", "build", "done", T0 + 20, local_target={**old, "head_sha": OTHER_SHA}),
+                 _card("t_b3", "build", "done", T0 + 30, local_target=old)]
+        row = {"repo": "acme/api", "number": None, "change_id": "feat-x", "base_branch": "main"}
+        landed = [{**row, "head_sha": SHA, "ts": T0 + 10}, {**row, "head_sha": OTHER_SHA, "ts": T0 + 25}]
+        change = ws.project_workstream(_facts(cards, meta={"merged_prs": landed}))["units"][0]["change"]
+        self.assertEqual((change["head_sha"], change["state"], change["merged_ms"]),
+                         (OTHER_SHA, "merged", int((T0 + 25) * 1000)))
+
+    def test_a_merged_local_unit_with_a_withheld_branch_still_serves_its_merged_change(self):
+        target = {"repo": "acme/api", "branch": "/srv/checkouts/acme/feat", "head_sha": SHA, "base_branch": "main"}
+        entry = {"repo": "acme/api", "number": None, "change_id": target["branch"], "head_sha": SHA,
+                 "base_branch": "main", "ts": T0 + 100}
+        facts = _facts([_card("t_b1", "build", "done", T0, local_target=target)], meta={"merged_prs": [entry]},
+                       host_roots=("/srv/checkouts/acme",))
+        detail = ws.project_workstream(facts)
+        unit = detail["units"][0]
+        self.assertEqual(unit["change"], {"forge": "local", "change_id": "[redacted]", "url": None, "head_sha": SHA,
+                                          "state": "merged", "merged_ms": int((T0 + 100) * 1000)})
+        self.assertEqual((unit["merge_state"], unit["badge"], unit["activity"]), ("merged", "Merged", "merged"))
+        self.assertNotIn("/srv/checkouts", json.dumps(detail))
+        _schemas().WorkstreamDetailResponse.model_validate(detail)
+        _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(ws.with_attention(detail, {}), []))
+
+    def test_a_merged_unit_without_a_servable_change_never_reads_merged(self):
+        detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"merged_prs": [{"repo": "acme/api",
+                                                                                       "number": 7, "ts": T0}]}))
+        self.assertEqual(detail["units"][0]["merge_state"], "merged")
+        with mock.patch.object(ws, "change_view", return_value=None):
+            detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"merged_prs": [{"repo": "acme/api",
+                                                                                           "number": 7, "ts": T0}]}))
+        unit = detail["units"][0]
+        self.assertEqual((unit["change"], unit["spine"][-1], unit["badge"]), (None, "pending", "Verifying"))
+        self.assertNotIn("merged", (unit["merge_state"], unit["activity"]))
+        _schemas().WorkstreamDetailResponse.model_validate(detail)
+        _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(ws.with_attention(detail, {}), []))
 
 
 class TestRailBackendProbe(unittest.TestCase):
