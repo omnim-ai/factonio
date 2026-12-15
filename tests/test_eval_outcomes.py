@@ -147,6 +147,17 @@ class TestBaselineAndCheckBasis(unittest.TestCase):
                 self.assertIn("tests_run", _score(_build(commands=cmds))["failed"])
         self.assertIn("head_sha_reported", _score(_build(head_sha=SHA[:12]))["failed"])
 
+    def test_harness_written_needs_a_harness_json_object_artifact(self):
+        deep = "[" * 100_000 + "]" * 100_000
+        cases = ((None, "unknown"), ({".factonio/harness.json": '{"schema_version": 4}'}, "met"),
+                 ({"repo\\.factonio\\harness.json": "{}"}, "met"), ({".factonio/verify.md": "{}"}, "unmet"),
+                 ({".factonio/harness.json": "[]"}, "unmet"), ({".factonio/harness.json": "{"}, "unmet"),
+                 ({".factonio/harness.json": deep}, "unmet"), ({".factonio/harness.json": 4}, "unmet"))
+        for arts, status in cases:
+            with self.subTest(arts=str(arts)[:60]):
+                res = score_rubric_compliance({"evidence": {"artifacts": arts}}, phase="onboard")
+                self.assertEqual({c["id"]: c["status"] for c in res["checks"]}["harness_written"], status)
+
 
 class TestPairedRegressionCases(unittest.TestCase):
     """(a)-(d) stay acceptable; (e)-(i) never are, and never win against (a)."""

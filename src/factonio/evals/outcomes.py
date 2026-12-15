@@ -236,17 +236,19 @@ def _change_ref(ev: Mapping[str, Any], _expect: Mapping[str, Any]) -> Outcome:
     return _UNKNOWN
 
 
+def _is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
 def _harness_json(ev: Mapping[str, Any], _expect: Mapping[str, Any]) -> Outcome:
     arts = _artifacts(ev)
     if arts is None:
         return _UNKNOWN
-    for path, text in arts.items():
-        if path.replace("\\", "/").endswith(".factonio/harness.json"):
-            try:
-                if isinstance(json.loads(text), dict):
-                    return "met", ".factonio/harness.json is a JSON object"
-            except ValueError:
-                pass
+    if any(p.replace("\\", "/").endswith(".factonio/harness.json") and _is_json_object(t) for p, t in arts.items()):
+        return "met", ".factonio/harness.json is a JSON object"
     return "unmet", "no .factonio/harness.json JSON object artifact"
 
 
