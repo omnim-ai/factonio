@@ -799,8 +799,9 @@ def v2_workstreams(request: Request):
 
     if read.focus is not None:
         return page()
-    # Equal view versions name the very same memoized views: one page build (and body) serves them all.
-    return JSONResponse(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots), read.versions, page))
+    # Equal view versions name the very same memoized views: one page build and one rendered body serve them all.
+    return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots), read.versions,
+                                                    lambda: JSONResponse(page()).body), media_type="application/json")
 
 
 @router.get("/v2/inbox")
