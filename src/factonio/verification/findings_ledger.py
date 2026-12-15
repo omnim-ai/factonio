@@ -7,6 +7,9 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   the 1-based index in that Verdict's ``findings`` (receipt: ``public_errors``).
 - **Lanes:** ``code``, ``behavior``, ``mechanical`` and ``specialist:<reviewer_id>`` (required reviewers only).
 - **Unit:** the card's ``- Unit:`` stamp; unstamped cards and receipts form the Workstream's implicit Unit (``None``).
+- **Round** and **panel** come from the recorded Build round and panel stamp; only a later round decides a finding
+  (a same-round or same-panel sibling never does).
+- **Head** is the one the Verify Card was created to verify (its target stamp); Verdict metadata only fills a gap.
 - **Status** is exactly ``fixed`` or ``open`` (`_verify_status`, `_specialist_status`, `_mechanical_status`).
 - **Barrier:** a Behavior Check entry carries only ``rule``, ``input``, ``observed`` and ``expected``; any text that
   mentions a holdout is withheld, and over-long text is cut with a visible marker naming the finding id.
@@ -20,9 +23,9 @@ from typing import Any, Mapping, Optional, Sequence
 # Foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
-    explicit_verify_verdict, parse_json_dict, parse_panel_tag, parse_unit_slug,
+    explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
-from .panel_parts.stamps import parse_specialist_stamp
+from .panel_parts.stamps import card_header_block, parse_specialist_stamp
 from .rounds import unit_rounds
 
 LEDGER_HEADING = "## Findings Ledger"
@@ -40,6 +43,7 @@ NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or C
                           "not ask for.")
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 _COMPLETED_STATUSES = ("done", "archived")
+_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 
 
 # --- Cards of one Unit -------------------------------------------------------------------------------------------
@@ -91,7 +95,20 @@ def _full_sha(value: Any) -> Optional[str]:
     return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value.lower()) else None
 
 
-def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any]) -> list[dict[str, Any]]:
+def card_target_head(body: Any) -> Optional[str]:
+    """The full head SHA a Verify Card was created to verify: its header's ``- Local branch target:`` head, else its
+    one ``- Expected HEAD SHA:`` stamp; missing, malformed or conflicting stamps -> ``None``."""
+    local = local_target_from_body(body)
+    if local is not None:
+        return _full_sha(local["head_sha"])
+    values = {line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in card_header_block(body).splitlines()
+              if line.strip().startswith(_EXPECTED_HEAD_LABEL)}
+    value = values.pop() if len(values) == 1 else ""
+    return _full_sha(value[1:-1]) if value[:1] == value[-1:] == "`" else None
+
+
+def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any], rounds: Mapping[str, int]
+              ) -> list[dict[str, Any]]:
     out = []
     for index, card in enumerate(cards):
         lane = card_lane(card) if card["phase"] != "build" else None
@@ -100,7 +117,8 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
             continue
         panel = parse_panel_tag(card.get("body"))
         out.append({"index": index, "card_id": str(card["id"]), "lane": lane, "verdict": verdict, "meta": meta,
-                    "panel_id": panel["panel_id"] if panel else None,
+                    "round": rounds[str(card["id"])], "panel_id": panel["panel_id"] if panel else None,
+                    "head_sha": card_target_head(card.get("body")) or _full_sha(meta.get("head_sha")),
                     "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES})
     return out
 
@@ -118,12 +136,19 @@ def _prior_mark(meta: Mapping[str, Any], finding_id: str) -> Optional[str]:
     return "fixed" if "fixed" in marks else None
 
 
+def _later_round(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
+    """``verdict`` is a same-lane Verdict of a later Build round than ``source`` and outside its panel."""
+    return verdict["lane"] == source["lane"] and verdict["round"] > source["round"] and (
+        source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
+
+
 def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
-    """The newest completed same-lane Verdict after ``source`` decides (with its whole panel lane type)."""
-    later = [v for v in verdicts if v["lane"] == source["lane"] and v["index"] > source["index"] and v["completed"]]
+    """The newest completed same-lane Verdict of a later round decides, together with every completed lane of its
+    panel; with no later round the finding stays ``open``."""
+    later = [v for v in verdicts if v["completed"] and _later_round(v, source)]
     if not later:
         return "open"
-    decider = later[-1]
+    decider = max(later, key=lambda v: (v["round"], v["index"]))
     deciding = [v for v in later if v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
     marks = [(_prior_mark(v["meta"], finding_id), v["verdict"]) for v in deciding]
     if any(mark == "open" for mark, _ in marks):
@@ -133,8 +158,7 @@ def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequenc
 
 
 def _specialist_status(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]) -> str:
-    later = (v for v in verdicts if v["lane"] == source["lane"] and v["index"] > source["index"])
-    return "fixed" if any(v["verdict"] == "pass" for v in later) else "open"
+    return "fixed" if any(v["verdict"] == "pass" for v in verdicts if _later_round(v, source)) else "open"
 
 
 def _mechanical_status(position: int, receipts: Sequence[Mapping[str, Any]]) -> str:
@@ -198,7 +222,7 @@ def _findings(meta: Mapping[str, Any]) -> list[Any]:
 def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], rounds: Mapping[str, int]
                   ) -> list[dict[str, Any]]:
     lane = source["lane"]
-    head = _full_sha(source["meta"].get("head_sha"))
+    head = source["head_sha"]
     out = []
     for n, item in enumerate(_findings(source["meta"]), start=1):
         fid = f"{source['card_id']}#{n}"
@@ -273,7 +297,7 @@ def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit:
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     cards = unit_cards(tasks, unit)
     rounds = _round_numbers(cards)
-    verdicts = _verdicts(cards, runs)
+    verdicts = _verdicts(cards, runs, rounds)
     entries = [e for source in verdicts for e in _card_entries(source, verdicts, rounds)]
     entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, rounds)
     return {"unit": unit, "entries": entries}

@@ -77,6 +77,14 @@ def by_id(ledger: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {e["id"]: e for e in ledger["entries"]}
 
 
+def panel_lane(cid: str, n: int, vendor: str, panel: str = "vp_abc") -> dict[str, Any]:
+    return card(cid, "code", n, header=f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n")
+
+
+def status_of(tasks: list[dict[str, Any]], runs: dict[str, Any], fid: str) -> str:
+    return by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))[fid]["status"]
+
+
 class TestLedgerUseCases(unittest.TestCase):
     def test_round_one_lists_every_finding_open_with_behavior_symptoms_only(self):
         ledger = fl.build_findings_ledger(*round_one(), [], unit="u1")
@@ -142,17 +150,16 @@ class TestLedgerRules(unittest.TestCase):
         self.assertEqual(len(groups[fl.GROUP_OPEN_CODE]), 3)
 
     def test_a_later_reject_that_does_not_list_a_finding_keeps_it_open(self):
-        tasks = [card("t_c1", "code", 0), card("t_c2", "code", 1), card("t_c3", "code", 2, status="blocked")]
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2), card("t_c2", "code", 3),
+                 card("t_b3", "build", 4), card("t_c3", "code", 5, status="blocked")]
         runs = {"t_c1": [run("reject", ["x"])], "t_c2": [run("reject", [])], "t_c3": [run("pass", [])]}
         self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status"], "open")
         runs["t_c2"] = [run("reject", [], prior_findings=[{"id": "t_c1#1", "status": "fixed"}])]
         self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status"], "fixed")
 
     def test_panel_lanes_decide_together_and_any_open_mark_wins(self):
-        def lane(cid: str, n: int, vendor: str) -> dict[str, Any]:
-            return card(cid, "code", n, header=f"- Verification panel: `vp_abc` (rigor=`high`, vendor=`{vendor}`, "
-                                               f"model=`m`)\n")
-        tasks = [card("t_c1", "code", 0), lane("t_p1", 1, "openai"), lane("t_p2", 2, "anthropic")]
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2),
+                 panel_lane("t_p1", 3, "openai"), panel_lane("t_p2", 4, "anthropic")]
         runs = {"t_c1": [run("reject", ["x", "y"])], "t_p1": [run("pass", [])],
                 "t_p2": [run("reject", [], prior_findings=[{"id": "t_c1#1", "status": "fixed"},
                                                            {"id": "t_c1#2", "status": "open"}])]}
@@ -160,6 +167,35 @@ class TestLedgerRules(unittest.TestCase):
         self.assertEqual((entries["t_c1#1"]["status"], entries["t_c1#2"]["status"]), ("fixed", "open"))
         runs["t_p1"] = [run("pass", [], prior_findings=[{"id": "t_c1#1", "status": "open"}])]
         self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status"], "open")
+
+    def test_a_same_round_sibling_never_decides_in_either_creation_order(self):
+        for first, second in (("t_a", "t_o"), ("t_o", "t_a")):
+            tasks = [card("t_b1", "build", 0), panel_lane(first, 1, "anthropic"), panel_lane(second, 2, "openai"),
+                     card("t_c9", "code", 3)]
+            runs = {"t_a": [run("reject", [{"rule": "r", "kind": "code", "location": "a.py:1", "issue": "bad"}])],
+                    "t_o": [run("pass", [])], "t_c9": [run("pass", [], prior_findings=[{"id": "t_a#1", "status": "fixed"}])]}
+            self.assertEqual(status_of(tasks, runs, "t_a#1"), "open", first)
+
+    def test_only_a_genuinely_later_panel_decides_a_panel_lanes_finding(self):
+        tasks = [card("t_b1", "build", 0), panel_lane("t_a", 1, "anthropic"), panel_lane("t_o", 2, "openai"),
+                 card("t_b2", "build", 3), panel_lane("t_a2", 4, "anthropic", "vp_new"),
+                 panel_lane("t_o2", 5, "openai", "vp_new")]
+        runs = {"t_a": [run("reject", ["bad"])], "t_o": [run("pass", [])], "t_a2": [run("pass", [])],
+                "t_o2": [run("pass", [])]}
+        self.assertEqual(status_of(tasks, runs, "t_a#1"), "fixed")
+        runs["t_o2"] = [run("pass", [], prior_findings=[{"id": "t_a#1", "status": "open"}])]
+        self.assertEqual(status_of(tasks, runs, "t_a#1"), "open")
+        self.assertEqual(status_of(tasks[:4], runs, "t_a#1"), "open")
+
+    def test_head_is_the_verify_cards_target_with_verdict_metadata_only_filling_a_gap(self):
+        local = f"- Local branch target: `feat` (base=`main`, head=`{SHA1}`)\n"
+        tasks = [card("t_b1", "build", 0), card("t_pr", "code", 1, header=f"- Expected HEAD SHA: `{SHA1}`\n"),
+                 card("t_loc", "behavior", 2, header=local), card("t_old", "code", 3),
+                 card("t_bad", "code", 4, header=f"- Expected HEAD SHA: `{SHA1}`\n- Expected HEAD SHA: `{SHA2}`\n")]
+        runs = {"t_pr": [run("reject", ["x"], head_sha=SHA2)], "t_loc": [run("reject", [{"input": "i"}])],
+                "t_old": [run("reject", ["y"])], "t_bad": [run("reject", ["z"], head_sha=SHA2)]}
+        heads = {e["id"]: e["head_sha"] for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+        self.assertEqual(heads, {"t_pr#1": SHA1, "t_loc#1": SHA1, "t_old#1": None, "t_bad#1": SHA2})
 
     def test_a_verdicts_own_findings_stay_open_until_a_later_verdict(self):
         tasks = [card("t_c1", "code", 0), card("t_s1", "specialist", 1, header=SPECIALIST.format(role="required"))]
@@ -175,14 +211,14 @@ class TestLedgerRules(unittest.TestCase):
         self.assertEqual([(e["id"], e["details"]) for e in ledger["entries"]], [("t_c1#1", {"finding": "new"})])
 
     def test_required_specialists_only_and_fixed_by_a_later_pass_of_the_same_reviewer(self):
-        tasks = [card("t_s1", "specialist", 0, header=SPECIALIST.format(role="required")),
-                 card("t_a1", "specialist", 1, header=SPECIALIST.format(role="advisory")),
-                 card("t_s2", "specialist", 2, header=SPECIALIST.format(role="required"))]
+        tasks = [card("t_b1", "build", 0), card("t_s1", "specialist", 1, header=SPECIALIST.format(role="required")),
+                 card("t_a1", "specialist", 2, header=SPECIALIST.format(role="advisory")),
+                 card("t_b2", "build", 3), card("t_s2", "specialist", 4, header=SPECIALIST.format(role="required"))]
         runs = {"t_s1": [run("reject", ["leak"])], "t_a1": [run("reject", ["style"])], "t_s2": [run("pass", [])]}
         ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
         self.assertEqual([(e["id"], e["lane"], e["status"]) for e in ledger["entries"]],
                          [("t_s1#1", "specialist:sec", "fixed")])
-        self.assertEqual(fl.unfinished_verify_cards([{**tasks[1], "status": "running"}], "u1"), [])
+        self.assertEqual(fl.unfinished_verify_cards([{**tasks[2], "status": "running"}], "u1"), [])
 
     def test_mechanical_receipts_take_their_build_round_and_a_later_pass_fixes_them(self):
         tasks = [card("t_b1", "build", 0), card("t_b2", "build", 1)]
