@@ -144,6 +144,22 @@ describe('typed wrappers send only documented query parameters', () => {
       ['/v2/inbox/reply_blocked-00000000000000b1?prior_before=p%3A1&decisions_before=d%3A2', null],
     ])
   })
+
+  test('GET /v2/inbox/{item_id}: a served message whose text is not a string is no message; a valid one keeps its served fields', async () => {
+    const MSG = { text: 'Line 1\nline 2', truncated: true, withheld_lines: 2, author: 'w', created_ms: 5 }
+    const read = async (message: unknown) => ((await getInboxItem(fakeCtx(() => ({ item: {}, message, comments: [] })).ctx, 'i')) as unknown as Rec)['message']
+    for (const bad of [{ ...MSG, text: 42 }, { ...MSG, text: null }, { ...MSG, text: ['a'] }, { truncated: false }, 'text', 7, null, undefined, ['text']]) {
+      expect(await read(bad)).toBeNull()
+    }
+    expect(await read(MSG)).toEqual(MSG)
+    expect(await read({ text: '', truncated: 'yes', withheld_lines: Number.NaN, author: 7, created_ms: Number.POSITIVE_INFINITY }))
+      .toEqual({ text: '', truncated: false, withheld_lines: 0, author: null, created_ms: null })
+    expect(await read({ ...MSG, withheld_lines: -1 })).toEqual({ ...MSG, withheld_lines: 0 })
+    expect(await read({ ...MSG, withheld_lines: 1.5 })).toEqual({ ...MSG, withheld_lines: 0 })
+    // The rest of the body is untouched; a body that is not an object passes through for the caller's own state.
+    expect(await getInboxItem(fakeCtx(() => ({ item: { id: 'i' }, message: MSG, comments: [1] })).ctx, 'i')).toEqual({ item: { id: 'i' }, message: MSG, comments: [1] } as never)
+    expect(await getInboxItem(fakeCtx(() => null).ctx, 'i')).toBeNull()
+  })
 })
 
 // --- capability gate ----------------------------------------------------------------------------

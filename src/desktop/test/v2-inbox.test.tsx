@@ -406,9 +406,9 @@ const detailOf = (it: Rec, over: Rec = {}) => ({
 const IV_CAPS = [...CAPS, 'v2_interventions']
 
 /** `/status` (with `v2_interventions`), taxonomy and inbox; `detail` answers every `inbox/item` query. */
-function cardEnv(items: unknown[], detail: QueryResult | ((o: Opts) => QueryResult) = LOADING, caps: string[] = IV_CAPS): void {
+function cardEnv(items: unknown[], detail: QueryResult | ((o: Opts) => QueryResult) = LOADING, caps: string[] = IV_CAPS, taxonomy: unknown = TAXONOMY): void {
   seen = []
-  const answers: Record<string, QueryResult> = { status: ok(statusOf(caps)), taxonomy: ok(TAXONOMY), inbox: ok(inboxOf(items)) }
+  const answers: Record<string, QueryResult> = { status: ok(statusOf(caps)), taxonomy: ok(taxonomy), inbox: ok(inboxOf(items)) }
   env.queryData = { v2: (o: Opts) => {
     seen.push(o)
     if (o.queryKey[3] === 'item') return typeof detail === 'function' ? detail(o) : detail
@@ -634,6 +634,73 @@ describe('Work tab: the intervention card', () => {
     expect(/[\u202E\u2066\u200B\uFEFF]/.test(text(c))).toBe(false)
     // A multi-line string keeps its line break as a line break, never a marker.
     expect(text(get(get(c, byAttr('data-disc', 'Worker message')), n => n.type === 'pre')).split('\n').length).toBe(2)
+  })
+
+  test('served text sweep: every served string of every card surface, in every state, renders through the marker renderer', async () => {
+    // Every served string of the list, the detail and the taxonomy carries U+202E, except the codes and ids the card
+    // reads as values (`KEEP`): any served string the card renders raw leaves the character itself in the page.
+    const KEEP = new Set(['id', 'option_id', 'type', 'provenance', 'unavailable_reason', 'code', 'check', 'kind', 'lane', 'confirmation', 'method', 'endpoint', 'pins', 'deep_link', 'draft', 'version'])
+    const poison = (v: unknown, k = ''): unknown => (KEEP.has(k) ? v : typeof v === 'string' ? `${v}\u202E` : Array.isArray(v) ? v.map(x => poison(x))
+      : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k2, x]) => [k2, poison(x, k2)])) : v)
+    const reply = { author: 'tozes', created_ms: NOW, text: 'Reply', truncated: false, by_worker: false }
+    const prior = { asked_ms: NOW, type: 'decision', headline: 'Asked', message: null, closed: { how: 'unblocked', at_ms: NOW }, replies: [reply], replies_total: 1,
+      decisions: [{ id: 'd_1', label: 'Note', why: null, result: 'approved', ts_ms: NOW }, { id: 'd_2', label: 'Resumed', why: 'Go', result: null, ts_ms: NOW }], decisions_total: 2, decisions_next: null }
+    const full = (it: Rec) => detailOf(it, { evidence: [{ label: 'Log', detail: 'line 3' }], comments: [reply, { ...reply, author: null, by_worker: true }], prior: [prior], prior_total: 1 })
+    const ACTS = [action(), action({ kind: 'countersign', label: 'Countersign', enabled: false, disabled_reason: 'A Build retry is running.' }),
+      action({ kind: 'archive', label: 'Archive', confirmation: 'confirm', inputs: [{ name: 'why', label: 'Why', type: 'text', required: true, max_length: 200 }] }),
+      action({ kind: 'approve_harness', label: 'Approve harness', confirmation: 'hold_or_sha', pins: { expected_head_sha: 'abcdef0123' } })]
+    const ERROR: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'x', message: 'trail.db is unreadable.\u202E' } } } }
+    const variants: [string, Rec, QueryResult][] = [
+      ['decision', DECISION, ok(full(DECISION))],
+      ['decision, detail failed', DECISION, ERROR],
+      ['blocker present', blocker({ check: 'present', checked_ms: NOW }), ok(full(blocker()))],
+      ['blocker cleared', blocker({ check: 'cleared', checked_ms: NOW, facts: [] }), LOADING],
+      ['gate, older backend', item({ actions: ACTS }), LOADING],
+      ['gate', item({ actions: ACTS, intervention: iv({ type: 'gate', provenance: 'projected', who_can_act: null }) }), LOADING],
+      ['blocked card, older backend', { ...legacy(), intervention: null }, LOADING],
+      ['maintenance', { ...DECISION, needs_you: false, lane: 'maintenance', lane_reason: 'No workstream is waiting on this.' }, ok(full(DECISION))],
+      ['being handled', { ...HANDLED, lane: 'handled' }, LOADING],
+    ]
+    const seenParts = new Set<string>()
+    const PARTS: [string, (n: HostNode) => boolean][] = [
+      ['meta', hasCls('fc2-iv-meta')], ['effect', byAttr('data-part', 'effect')], ['condition repo', hasCls('fc2-iv-files')], ['quiet reason', hasCls('fc2-lane-reason')],
+      ['sentence', byAttr('data-part', 'sentence')], ['gate context', hasCls('fc2-item-context')], ['action label', n => n.type === 'button' && hasCls('fc2-btn')(n)],
+      ['action consequence', n => hasCls('fc2-act-consequence')(n) || byAttr('data-part', 'consequence')(n)], ['disabled reason', hasCls('fc2-act-reason')],
+      ['input label', hasCls('fc2-label')], ['authors', n => hasCls('fc2-help')(n) && /tozes|factonio/.test(text(n))], ['closed state', n => hasCls('fc2-iv-state')(n) && text(n).includes('unblocked')],
+      ['decision label', n => hasCls('fc2-help')(n) && text(n).startsWith('Ledger')], ['technical value', hasCls('fc2-mono')], ['run', n => n.type === 'span' && text(n).startsWith('Run ')],
+      ['detail error', byAttr('data-state', 'error')], ['message', n => n.type === 'pre'],
+    ]
+    for (const [name, it, d] of variants) {
+      cardEnv([poison(it)], d.data === undefined ? d : ok(poison(d.data)), IV_CAPS, poison(TAXONOMY))
+      const m = mountArea('page')
+      let c = card(at(m, `#/factonio?tab=work&item=${String(it['id'])}`))
+      for (const opener of [(n: HostNode) => hasCls('fc2-disc-btn')(n) && n.props['aria-expanded'] === 'false', byAttr('data-action', 'open-confirm')]) {
+        for (let hit = find(c, opener); hit !== null; hit = find(c, opener)) { fire(hit); c = card(again(m)) }
+      }
+      expect([name, text(c).includes('\u202E')]).toEqual([name, false])
+      for (const [part, pred] of PARTS) if (findAll(c, pred).some(h => find(h.node, hasCls('fc2-iv-mark')) !== null)) seenParts.add(part)
+    }
+    // The fixtures reach every surface: each one rendered with its marker.
+    expect(PARTS.map(([p]) => p).filter(p => !seenParts.has(p))).toEqual([])
+  })
+
+  test('overlapping draft presses: the status shows the latest press\u2019s placement, never an earlier press settling after it', async () => {
+    cardEnv([DECISION])
+    const m = mountArea('page')
+    const c = card(at(m, `#/factonio?tab=work&item=${DECISION.id}`))
+    // Press A finds no composer yet (it answers late, then falls back to the clipboard); press B places the draft.
+    let late: (v: boolean) => void = () => undefined
+    const answers = [new Promise<boolean>(r => { late = r }), Promise.resolve(true)]
+    const restore = patchHost({ composer: { insertText: () => answers.shift(), focus: () => undefined } })
+    try {
+      fire(find(c, byAttr('data-response', 'one')))
+      fire(find(c, byAttr('data-response', 'two')))
+      await tick()
+      late(false)
+      await tick()
+      await tick()
+    } finally { restore() }
+    expect(get(card(again(m)), n => n.props['role'] === 'status' && hasCls('fc2-iv-status')(n)).props['data-placed']).toBe('composer')
   })
 
   test('missing context: legacy and each unavailable reason say what is missing, show the served message and only the generic draft', () => {

@@ -9,9 +9,10 @@ import { prefillReply } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
 import { actionId } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
-import { useState } from '../../api/runtime'
+import { useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
+import { marked } from '../../components/Marked'
 import { plural } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, InterventionConditionV2, InterventionResponseV2, InterventionV2, TaxonomyResponse } from '../../types/api.generated'
 import { useTaxonomy } from '../workstreams/data'
@@ -19,7 +20,7 @@ import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, us
 import type { DetailState } from './InterventionMore'
 import { itemSig, useSnapshot } from './snapshot'
 import type { CardSnapshot } from './snapshot'
-import { FileName, Tone, createdAgo, marked } from './text'
+import { FileName, Tone, createdAgo } from './text'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
 const TYPES: ReadonlySet<string> = new Set(['decision', 'blocker', 'message', 'gate'])
@@ -119,15 +120,21 @@ interface DraftProps { ctx: PluginContext; item: InboxItemV2; fill?: boolean; co
  */
 function DraftResponses({ ctx, item, fill = false, compact = false }: DraftProps) {
   const [placed, setPlaced] = useState<ReplyPlacement | null>(null)
+  // Each press's number: only the latest press's placement is shown (an earlier one can settle after it).
+  const pressesRef = useRef(0)
+  const press = (draft: string) => {
+    const n = ++pressesRef.current
+    void prefillReply(ctx, draft).then(p => { if (pressesRef.current === n) setPlaced(p) })
+  }
   const list = responsesOf(item)
   if (list.length === 0) return null
   const filled = filledBy(item, list, fill)
   return <div className="fc2-iv-act" data-part="responses">
     <div key="r" className="fc2-iv-resp">
       {list.map(r => <button key={r.id} type="button" className={`fc2-btn${compact ? ' fc2-btn--sm' : ''}${filled(r) ? ' fc2-btn--pri' : ''}`} data-action="draft-response" data-response={r.id}
-        aria-label={compact ? `${r.label}: ${item.title}` : undefined} onClick={() => { void prefillReply(ctx, r.draft).then(setPlaced) }}>{marked(r.label)}</button>)}
+        aria-label={compact ? `${r.label}: ${item.title}` : undefined} onClick={() => { press(r.draft) }}>{marked(r.label)}</button>)}
     </div>
-    {[...new Set(list.map(r => r.effect))].map(e => <p key={e} className="fc2-help" data-part="effect">{e}</p>)}
+    {[...new Set(list.map(r => r.effect))].map(e => <p key={e} className="fc2-help" data-part="effect">{marked(e)}</p>)}
     <p key="s" className={placed === 'failed' ? 'fc2-err fc2-iv-status' : 'fc2-help fc2-iv-status'} role="status" data-placed={placed ?? undefined}>{placed === null ? '' : PLACED[placed]}</p>
   </div>
 }
@@ -147,10 +154,10 @@ function checkView(check: string, c: InterventionConditionV2): CheckView {
 /** The served file names under the state line and how many were withheld; cleared: that none is modified now. */
 function Files({ c, label }: { c: InterventionConditionV2; label: string | null }) {
   const where = c.repo === null ? '' : ` in ${c.repo}`
-  if (label === null) return <p className="fc2-iv-files">{`No tracked file is modified${where} now.`}</p>
+  if (label === null) return <p className="fc2-iv-files">{marked(`No tracked file is modified${where} now.`)}</p>
   return <>
     {c.facts.length > 0
-      ? <p key="f" className="fc2-iv-files"><span key="l">{`${label}${where}:`}</span>{c.facts.map((f, i) => <FileName key={i} name={f} />)}</p>
+      ? <p key="f" className="fc2-iv-files"><span key="l">{marked(`${label}${where}:`)}</span>{c.facts.map((f, i) => <FileName key={i} name={f} />)}</p>
       : null}
     {c.facts_withheld > 0
       ? <p key="w" className="fc2-iv-files fc2-help" data-part="facts-withheld">{`${c.facts.length > 0 ? plural(c.facts_withheld, 'more file name is', 'more file names are') : plural(c.facts_withheld, 'file name is', 'file names are')} withheld by the information barrier.`}</p>
@@ -240,7 +247,7 @@ function Head({ item, variant, taxonomy, lead }: { item: InboxItemV2; variant: V
   const H = variant === 'page' ? 'h2' : 'h3'
   return <header className="fc2-iv-head">
     <H key="h" className="fc2-iv-headline" data-by={by}>{marked(headline)}</H>
-    <p key="m" className="fc2-iv-meta">{meta}</p>
+    <p key="m" className="fc2-iv-meta">{marked(meta)}</p>
     {lead}
   </header>
 }
@@ -263,7 +270,7 @@ function QuietReason({ item }: { item: InboxItemV2 }) {
   if (lane === 'needs_you') return null
   return <p className="fc2-lane-reason">
     {lane === 'maintenance' ? <Tone key="g" tone="muted" kind="dash" label="Maintenance" /> : <Tone key="g" tone="muted" kind="ring" label="Being handled" />}
-    <span key="t">{item.lane_reason || item.sentence}</span>
+    <span key="t">{marked(item.lane_reason || item.sentence)}</span>
   </p>
 }
 
@@ -332,8 +339,8 @@ function Says({ item }: { item: InboxItemV2 }) {
   return <>
     {notice === null ? null : <p key="n" className="fc2-note" data-tone="muted" role="status" data-part="notice">{notice}</p>}
     <QuietReason key="q" item={item} />
-    {plain && laneOf(item) === 'needs_you' ? <p key="s" className="fc2-iv-text" data-part="sentence">{item.sentence}</p> : null}
-    {gateContext && item.context !== null ? <p key="ctx" className="fc2-item-context">{item.context}</p> : null}
+    {plain && laneOf(item) === 'needs_you' ? <p key="s" className="fc2-iv-text" data-part="sentence">{marked(item.sentence)}</p> : null}
+    {gateContext && item.context !== null ? <p key="ctx" className="fc2-item-context">{marked(item.context)}</p> : null}
   </>
 }
 

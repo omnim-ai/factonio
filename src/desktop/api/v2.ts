@@ -3,7 +3,7 @@
 // capability gate, the session taxonomy cache and the throttled `POST /v2/refresh`.
 import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-sdk'
 import type {
-  EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsResponse, InterventionDetailResponse, LedgerResponse, PolicyResponse, RepoHarnessV2, RepoV2, ReposResponse,
+  EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoHarnessV2, RepoV2, ReposResponse,
   StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
 
@@ -137,6 +137,20 @@ export const getInbox = (ctx: Rest, query?: InboxQuery) => ctx.rest<InboxRespons
 /** `GET /v2/inbox/{item_id}` (`v2_interventions`): one item's worker message, comments, attempts, earlier blocks, ids. */
 export const getInboxItem = (ctx: Rest, itemId: string, query?: InboxItemQuery) =>
   ctx.rest<InterventionDetailResponse>(withQuery(`/v2/inbox/${seg(itemId)}`, QUERY_PARAMS.inboxItem, query))
+    .then(d => (isRecord(d) ? { ...d, message: messageOf(d['message']) } : d))
+
+/** A served detail `message`, narrowed: one whose `text` is not a string is no message (never a throw). */
+export function messageOf(raw: unknown): InterventionMessageV2 | null {
+  if (!isRecord(raw) || typeof raw['text'] !== 'string') return null
+  const lines = raw['withheld_lines']
+  const at = raw['created_ms']
+  return {
+    text: raw['text'], truncated: raw['truncated'] === true,
+    withheld_lines: typeof lines === 'number' && Number.isSafeInteger(lines) && lines > 0 ? lines : 0,
+    author: typeof raw['author'] === 'string' ? raw['author'] : null,
+    created_ms: typeof at === 'number' && Number.isFinite(at) ? at : null,
+  }
+}
 export const getTrail = (ctx: Rest, query?: TrailQuery) => ctx.rest<LedgerResponse>(withQuery('/v2/trail', QUERY_PARAMS.trail, query))
 export const postTrailDecision = (ctx: Rest, body: Record<string, unknown>) =>
   ctx.rest<TrailDecisionResponseV2>('/v2/trail/decisions', { method: 'POST', body })

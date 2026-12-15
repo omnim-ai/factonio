@@ -162,6 +162,39 @@ describe('the opened card reads a bounded number of times', () => {
         .toEqual([[2, 3, 4, 5], 1, 5, 'decision', ['a', 'b'], 'mismatch', null, 'Still updating. The worker message, comments and history return once the details match this request.'])
     }
   })
+
+  test('(c) agreeing keys end the disagreement: the same pair after an agreement gets a fresh bounded budget; without one the cap holds', async () => {
+    for (const keep of [false, true]) {
+      // The list keeps serving the decision; the detail serves the blocker (another key) unless `agree`.
+      const state = { agree: false }
+      const { m, counts } = mount({ list: () => inboxOf([decision()]), detail: () => (state.agree ? detailOf(decision(), 'ri-a') : detailOf(blocker('not_checked', null), 'ri-9')) }, keep)
+      const reread = async () => { await m.client.invalidateQueries({ queryKey: ['factonio', 'v2', 'inbox', 'item', B_ID] }); return idle(m, 60_000) }
+      let tree = await idle(m, 60_000)
+      const capped = counts.detail
+      // Still the same pair, no agreement in between: one read (the reread itself), the cap holds.
+      tree = await reread()
+      const held = counts.detail - capped
+      state.agree = true
+      tree = await reread()
+      const agreed = [cardOf(tree).props['data-read'], find(cardOf(tree), byAttr('data-part', 'still-updating'))]
+      const before = counts.detail
+      state.agree = false
+      tree = await reread()
+      // The same pair again: the reread, then at once, after 1 s, 2 s and 4 s, then the cap.
+      expect([capped, held, agreed, counts.detail - before, cardOf(tree).props['data-read'], normText(get(cardOf(tree), byAttr('data-part', 'still-updating'))).startsWith('Still updating.')])
+        .toEqual([5, 1, ['settled', null], 5, 'mismatch', true])
+    }
+  })
+
+  test('a served message whose text is not a string is no message: the card renders the rest of the detail and never throws', async () => {
+    // A legacy message opens its worker message by default, so a malformed one would render at once.
+    const legacy = (): Rec => ({ ...decision(), intervention: { ...(decision()['intervention'] as Rec), type: 'message', provenance: 'legacy' } })
+    for (const [it, text] of [legacy, decision].flatMap(f => [42, null, { a: 1 }, ['x']].map(t => [f(), t] as const))) {
+      const { m } = mount({ list: () => inboxOf([it]), detail: () => ({ ...detailOf(it, 'ri-a'), message: { text, truncated: false, withheld_lines: 0, author: 'w', created_ms: NOW } }) })
+      const c = cardOf(await settle(m))
+      expect([c.props['data-read'], find(c, byAttr('data-disc', 'Worker message')), find(c, byAttr('data-disc', 'Technical details')) !== null]).toEqual(['settled', null, true])
+    }
+  })
 })
 
 describe('a failed refresh keeps the card', () => {

@@ -78,8 +78,9 @@ export interface CardSnapshot extends Snapshot {
 
 /**
  * `reconcile` for one card, plus its one read machine. A detail of another request is read again at once, again after
- * each `BACKOFF_MS` step while the same two keys differ, then no more (`stillUpdating`); another pair of keys starts
- * over. Nothing else reads: an agreeing read, a re-render or a cache update never does. A detail read in flight
+ * each `BACKOFF_MS` step while the same two keys differ, then no more (`stillUpdating`); another pair of keys, or the
+ * same pair after the keys agreed, starts over. Nothing else reads: an agreeing read, a re-render or a cache update
+ * never does. A detail read in flight
  * (`detailBusy`), or the refresh a successful post started (`onPosted`), stands for the read, so the card never starts
  * a second request beside it.
  */
@@ -89,6 +90,9 @@ export function useSnapshot(item: InboxItemV2, detail: DetailState, detailBusy: 
   const { pair } = snap
   const [tries, setTries] = useState<{ readonly pair: string | null; readonly n: number }>({ pair: null, n: 0 })
   const attempt = tries.pair === pair ? tries.n : 0
+  // Agreeing keys (the only snapshot whose detail is ready) end the disagreement: a later one gets a fresh budget.
+  const agreed = snap.detail.state === 'ready'
+  useEffect(() => { if (agreed && tries.pair !== null) setTries({ pair: null, n: 0 }) }, [agreed, tries.pair])
   // A successful post already reads the detail again, until the card's next read (a post whose refresh agreed only
   // delays a later disagreement's first read to its first back-off).
   const [posted, setPosted] = useState(false)

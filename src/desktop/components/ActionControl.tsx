@@ -6,6 +6,7 @@ import type { InputValues } from '../api/actions'
 import { useEffect, useQueryClient, useState } from '../api/runtime'
 import type { V2ClientError } from '../api/v2'
 import type { ActionInputV2, ActionV2 } from '../types/api.generated'
+import { marked } from './Marked'
 
 export const HOLD_MS = 1000
 export const SHA_PREFIX_LEN = 7
@@ -51,7 +52,7 @@ function useActionRun(ctx: PluginContext, action: ActionV2, onDone?: (result: un
 }
 
 const ErrorLine = ({ error }: { error: V2ClientError | null }) =>
-  error ? <p className="fc2-err" role="alert">{error.message}</p> : null
+  error ? <p className="fc2-err" role="alert">{marked(error.message)}</p> : null
 
 /** `compact`: the sidebar's small buttons. */
 export type ActionDensity = 'regular' | 'compact'
@@ -87,11 +88,11 @@ function InputField({ id, input, value, error, onChange, inputRef }: { id: strin
   }
   return <label className="fc2-field">
     <span key="l" className="fc2-label">
-      {input.label}
+      {marked(input.label)}
       {input.required ? <span key="r" className="fc2-req">{' (required)'}</span> : null}
     </span>
     {input.type === 'multiline' ? <textarea key="i" {...common} /> : <input key="i" type="text" {...common} />}
-    {error ? <span key="e" className="fc2-err">{error}</span> : null}
+    {error ? <span key="e" className="fc2-err">{marked(error)}</span> : null}
   </label>
 }
 
@@ -99,8 +100,8 @@ function DisabledAction({ action, compact, name, focus }: Omit<Shared, 'ctx'>) {
   const reason = domId(action, 'reason')
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   return <div className="fc2-act" data-kind={action.kind} data-state="disabled" data-density={density(compact)}>
-    <button key="b" ref={ref} type="button" className={btn(compact)} disabled aria-label={name} aria-describedby={reason}>{action.label}</button>
-    <p key="r" id={reason} className="fc2-act-reason">{action.disabled_reason ?? 'Not available right now.'}</p>
+    <button key="b" ref={ref} type="button" className={btn(compact)} disabled aria-label={name} aria-describedby={reason}>{marked(action.label)}</button>
+    <p key="r" id={reason} className="fc2-act-reason">{marked(action.disabled_reason ?? 'Not available right now.')}</p>
   </div>
 }
 
@@ -110,9 +111,9 @@ function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help 
   const helpId = help ? domId(action, 'help') : undefined
   return <div className="fc2-act" data-kind={action.kind} data-confirmation="none" data-density={density(compact)}>
     <button key="b" ref={ref} type="button" className={btn(compact)} data-action="run" title={help ? undefined : action.consequence_label} aria-label={name} aria-describedby={helpId} disabled={r.busy} aria-busy={r.busy ? 'true' : 'false'} onClick={() => { void r.run({}) }}>
-      {action.label}
+      {marked(action.label)}
     </button>
-    {help || explain === true ? <p key="c" id={helpId} className="fc2-help" data-part="consequence">{action.consequence_label}</p> : null}
+    {help || explain === true ? <p key="c" id={helpId} className="fc2-help" data-part="consequence">{marked(action.consequence_label)}</p> : null}
     <ErrorLine key="e" error={r.error} />
   </div>
 }
@@ -128,7 +129,7 @@ function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   const first = action.inputs.length > 0
   if (!open) {
     return <div className="fc2-act" data-kind={action.kind} data-confirmation="confirm" data-density={density(compact)}>
-      <button ref={ref} type="button" className={btn(compact)} data-action="open-confirm" aria-label={name} aria-expanded="false" onClick={() => { setOpen(true); setFieldFocus(n => n + 1) }}>{action.label}</button>
+      <button ref={ref} type="button" className={btn(compact)} data-action="open-confirm" aria-label={name} aria-expanded="false" onClick={() => { setOpen(true); setFieldFocus(n => n + 1) }}>{marked(action.label)}</button>
     </div>
   }
   const confirm = async () => {
@@ -140,7 +141,7 @@ function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
     }
   }
   return <div className="fc2-act fc2-confirm" data-kind={action.kind} data-confirmation="confirm" data-density={density(compact)} role="group" aria-label={name ?? action.label}>
-    <p key="c" className="fc2-act-consequence">{action.consequence_label}</p>
+    <p key="c" className="fc2-act-consequence">{marked(action.consequence_label)}</p>
     {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={values[input.name] ?? ''} error={r.fields[input.name]} inputRef={i === 0 ? ref : undefined}
       onChange={v => setValues(prev => ({ ...prev, [input.name]: v }))} />)}
     <div key="row" className="fc2-act-row">
@@ -227,11 +228,11 @@ function HoldAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   const what = pinWhat(action.pins)
   const holdButton = <button key="b" ref={fieldOpen ? undefined : ref} type="button" className={btn(compact, ' fc2-hold')} data-action="hold" data-holding={hold.holding ? 'true' : 'false'} disabled={r.busy} aria-label={name} aria-describedby={help}
     onPointerDown={hold.start} onPointerUp={hold.cancel} onPointerLeave={hold.cancel} onPointerCancel={hold.cancel} onBlur={hold.cancel} onKeyDown={hold.onKey(true)} onKeyUp={hold.onKey(false)}>
-    {action.label}
+    {marked(action.label)}
   </button>
   return <div className="fc2-act" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)}>
     <div key="row" className="fc2-act-row">{holdButton}{typed && !typing ? <TypeInstead key="alt" what={what} onOpen={() => setTyping(true)} /> : null}</div>
-    <p key="h" id={help} className="fc2-help">{`${action.consequence_label} Press and hold for 1 second.`}</p>
+    <p key="h" id={help} className="fc2-help">{marked(`${action.consequence_label} Press and hold for 1 second.`)}</p>
     {fieldOpen ? <ShaField key="s" action={action} what={what} onMatch={() => { void r.run({}) }} inputRef={ref} /> : null}
     <ErrorLine key="e" error={r.error} />
   </div>

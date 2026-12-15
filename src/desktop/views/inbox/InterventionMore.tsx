@@ -9,9 +9,10 @@ import { getInboxItem, hasCapability, parseV2Error, v2Key } from '../../api/v2'
 import type { V2ClientError } from '../../api/v2'
 import { CHEVRON } from '../../components/Disclosure'
 import { KeyValue } from '../../components/KeyValue'
+import { marked } from '../../components/Marked'
 import { PAUSED_NOTE } from '../../components/ScreenState'
 import type { InboxItemV2, InterventionCommentV2, InterventionDetailResponse, InterventionMessageV2, InterventionPriorV2 } from '../../types/api.generated'
-import { Tone, createdAgo, marked } from './text'
+import { Tone, createdAgo } from './text'
 
 /** Which page of earlier blocks (`prior_before`) and of one block's decisions (`decisions_before`) is shown. */
 interface Cursor { readonly prior: string | null; readonly decisions: string | null }
@@ -89,7 +90,7 @@ export function Disc({ id, name, open, onToggle, children }: { id: string; name:
 }
 
 const by = (author: string | null, byWorker: boolean) => (byWorker ? 'worker' : author ?? 'someone')
-const stamp = (who: string, ms: number | null) => [who, createdAgo(ms)].filter(Boolean).join(' \u00b7 ')
+const stamp = (who: string, ms: number | null) => marked([who, createdAgo(ms)].filter(Boolean).join(' \u00b7 '))
 
 const Rows = <T,>({ list, row }: { list: readonly T[]; row: (x: T) => ReactNode }) =>
   <ul className="fc2-iv-rows">{list.map((x, i) => <li key={i} className="fc2-iv-row">{row(x)}</li>)}</ul>
@@ -133,13 +134,13 @@ function PriorBlock({ p, typeLabel, older }: { p: InterventionPriorV2; typeLabel
   const what = p.headline ?? p.message
   return <li className="fc2-iv-prior" data-closed={p.closed === null ? 'false' : 'true'}>
     <p key="s" className="fc2-iv-state">{p.closed === null ? <Tone key="g" tone="muted" kind="ring" /> : <Tone key="g" tone="ok" kind="dot" />}
-      <span key="t">{p.closed === null ? 'Still open' : [p.closed.how, createdAgo(p.closed.at_ms)].filter(Boolean).join(' ')}</span></p>
+      <span key="t">{p.closed === null ? 'Still open' : marked([p.closed.how, createdAgo(p.closed.at_ms)].filter(Boolean).join(' '))}</span></p>
     {what === null ? null : <p key="w" className="fc2-iv-opt-c fc2-iv-pre" data-by="worker">{marked(what, true)}</p>}
-    <p key="m" className="fc2-help">{[typeLabel(p.type), p.asked_ms === null ? null : `raised ${createdAgo(p.asked_ms) ?? ''}`].filter(Boolean).join(' \u00b7 ')}</p>
+    <p key="m" className="fc2-help">{marked([typeLabel(p.type), p.asked_ms === null ? null : `raised ${createdAgo(p.asked_ms) ?? ''}`].filter(Boolean).join(' \u00b7 '))}</p>
     {p.replies.map((r, i) => <p key={`r${i}`} className="fc2-iv-row"><Comment c={r} /></p>)}
     {p.replies_total > p.replies.length ? <p key="rn" className="fc2-help">{`Showing the first ${p.replies.length} of ${p.replies_total} replies.`}</p> : null}
     {p.decisions.map(d => <p key={`d${d.id}`} className="fc2-iv-row" data-decision={d.id}>
-      <span key="h" className="fc2-help">{['Ledger', d.result ?? d.label, createdAgo(d.ts_ms)].filter(Boolean).join(' \u00b7 ')}</span>
+      <span key="h" className="fc2-help">{marked(['Ledger', d.result ?? d.label, createdAgo(d.ts_ms)].filter(Boolean).join(' \u00b7 '))}</span>
       <span key="t" className="fc2-iv-opt-c" data-by="person">{marked(d.why ?? d.label)}</span>
     </p>)}
     {older === null ? null : PAGE_BTN('older-decisions', `Older decisions (${p.decisions_total} in all)`, older)}
@@ -171,8 +172,8 @@ export function Technical({ item, d }: { item: InboxItemV2; d: InterventionDetai
   add('Since', item.created_ms === null ? null : new Date(item.created_ms).toLocaleString())
   add('Item', item.id)
   return <>
-    <KeyValue key="kv" rows={rows.map(([k, v]) => [k, <span key="v" className="fc2-mono">{v}</span>])} />
-    {d !== null && d.runs.length > 0 ? <Rows key="runs" list={d.runs} row={r => <span>{['Run', String(r.index), r.outcome, createdAgo(r.started_ms), r.summary].filter(Boolean).join(' \u00b7 ')}</span>} /> : null}
+    <KeyValue key="kv" rows={rows.map(([k, v]) => [k, <span key="v" className="fc2-mono">{marked(v)}</span>])} />
+    {d !== null && d.runs.length > 0 ? <Rows key="runs" list={d.runs} row={r => <span>{marked(['Run', String(r.index), r.outcome, createdAgo(r.started_ms), r.summary].filter(Boolean).join(' \u00b7 '))}</span>} /> : null}
   </>
 }
 
@@ -184,7 +185,7 @@ export function DetailStatus({ detail, messageMissing }: { detail: DetailState; 
   const failed = detail.state === 'error' ? detail : detail.state === 'ready' ? detail.error : null
   if (failed !== null) {
     return <div className="fc2-state" data-state="error" role="alert">
-      <p key="m" className="fc2-state-msg">{`${detail.state === 'ready' ? 'Could not refresh the rest' : 'The rest could not be loaded'}: ${failed.message}`}</p>
+      <p key="m" className="fc2-state-msg">{marked(`${detail.state === 'ready' ? 'Could not refresh the rest' : 'The rest could not be loaded'}: ${failed.message}`)}</p>
       <button key="r" type="button" className="fc2-link" data-action="retry-detail" onClick={failed.retry}>{'Try again'}</button>
     </div>
   }
