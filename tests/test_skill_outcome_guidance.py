@@ -11,6 +11,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, profile_free_temp_root
 
@@ -256,16 +257,23 @@ class TestPairedHandoffScenarios(unittest.TestCase):
                      "2. `cli`: y (depends on: core)\n")
         indented = _define()["evidence"]["artifacts"]["spec.md"].replace("\n1. `api-guard`", "\n  1. `api-guard`")
         indented_two = two_units.replace("\n1. ", "\n  1. ").replace("   - sub-note", "     - sub-note\n     note: z")
+        # One Unit holding a heading, a bullet, a paragraph and fenced code; then fenced and indented code after the
+        # list, neither of which is a list item (Code Check t_02df82d9 repro).
+        rich_unit = (_define()["evidence"]["artifacts"]["spec.md"] + "\n   ### Acceptance detail\n"
+                     "   - Empty bodies return 400.\n\n   More prose.\n\n   ```\n   - not a unit\n   ```\n\n"
+                     "```\n1. fenced, not a unit\n```\n\n    1. indented code, not a unit\n")
         for label, cand in (("simple", _define()), ("alternative DAG layout and runner", _define(2, two_units)),
                             ("indented top-level DAG list", _define(1, indented)),
                             ("indented DAG with a nested item and a note", _define(2, indented_two.replace(
                                 "\n2. ", "\n  2. "))),
+                            ("one Unit with a nested heading, bullet, prose and code", _define(1, rich_unit)),
                             ("optional acceptance.md skipped", _define(acceptance_path=None))):
             with self.subTest(acceptable=label):
                 self.assertEqual(self._verdict(cand, "define"), "acceptable")
         for label, cand in (("planned_units disagrees with the DAG", _define(2)),
                             ("planned_units disagrees with an indented DAG", _define(2, indented)),
                             ("nested item counted as a Unit", _define(3, indented_two.replace("\n2. ", "\n  2. "))),
+                            ("nested heading's bullet counted as a Unit", _define(2, rich_unit)),
                             ("empty handoff", _with_handoff(_define(), {})),
                             ("planned_units invalid", _define(0)),
                             ("non-goals dropped", _define(spec=_define()["evidence"]["artifacts"]["spec.md"]
@@ -278,6 +286,12 @@ class TestPairedHandoffScenarios(unittest.TestCase):
             with self.subTest(unknown=label):
                 res = score_rubric_compliance(cand, phase="define")
                 self.assertEqual((res["verdict"], res["failed"], res["unknown"]), ("unknown", [], ["task_dag"]))
+        # Without the CommonMark parser the Unit count is unknown (fail closed), never met nor guessed.
+        with mock.patch.dict(sys.modules, {"markdown_it": None}):
+            for label, cand in (("simple", _define()), ("nested heading", _define(1, rich_unit))):
+                with self.subTest(parser_unavailable=label):
+                    res = score_rubric_compliance(cand, phase="define")
+                    self.assertEqual((res["verdict"], res["failed"], res["unknown"]), ("unknown", [], ["task_dag"]))
 
     def test_build_to_verify_handoff(self):
         for label, cand in (("simple", _verify()),
