@@ -825,7 +825,18 @@ def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) 
     `repos.json` is unreadable or corrupt."""
     read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
     roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
-    return _projection_inbox.scope_inbox(read, session_id is not None, _projection_repos.load_repos(), roots)
+    repos_version, repos = _projection_repos.load_repos_versioned()
+    try:
+        rest = None if session_id is not None or read.focus is not None else \
+            json.dumps([read.flagged, read.running_count, read.loose_replies], sort_keys=True)
+    except (TypeError, ValueError):
+        rest = None
+    if rest is None:
+        return _projection_inbox.scope_inbox(read, session_id is not None, repos, roots)
+    # Equal view versions, open audit rows, running count, loose replies and repos version are every input of the
+    # pure `scope_inbox`: one global build serves them all (callers never mutate the shared body).
+    return _projection_memo.get_or_compute(("v2_inbox_global", roots), (read.versions, rest, repos_version),
+                                           lambda: _projection_inbox.scope_inbox(read, False, repos, roots))
 
 
 @router.get("/v2/inbox/{item_id}")
