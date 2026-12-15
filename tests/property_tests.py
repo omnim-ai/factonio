@@ -1476,6 +1476,31 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         self.assertEqual(res["waiting_reason"] == "between_units",
                          kind != "investigate" and base["closed"] and not res["closed"])
 
+    @BOUNDED
+    @given(cards=st.lists(RETRY_CARD, max_size=8), merged=st.lists(st.integers(1, 3), max_size=3),
+           kind=st.sampled_from([None, "feature", "quick", "investigate"]), report=st.booleans(),
+           planned=st.one_of(st.none(), st.integers(0, 3)), held=st.booleans(),
+           units=st.lists(st.sampled_from(["merged", "closed", "open", "unknown"]), max_size=3))
+    def test_manual_done_succeeds_only_when_the_closure_rule_then_closes(
+            self, cards: list[dict[str, Any]], merged: list[int], kind: Any, report: bool, planned: Any, held: bool,
+            units: list[str]) -> None:
+        tasks = [{**t, "created_at": 100.0} for t in _retry_inputs(cards)[0]]
+        marks = {"marked_done_at": 200.0, "marked_done_id": "d_1", "card_ids": ["c0", "c1"]} if held else None
+        inputs = {"mode": kind, "cards": tasks, "merged_prs": [{"repo": "a/b", "number": n} for n in merged],
+                  "planned_units": planned, "marks": marks, "report_exists": report}
+        started = [{"key": f"u{i}", "state": state} for i, state in enumerate(units)]
+        res = closure.manual_done_decision(inputs, started, 300.0)
+        self.assertIn(res["action"], ("refuse", "already_done", "write"))
+        if res["action"] == "refuse":
+            self.assertTrue(res["error"])
+            return
+        self.assertIsNone(closure.manual_done_refusal(tasks, started))
+        row = {"marked_done_at": 300.0, "marked_done_id": "d_2", "card_ids": res["card_ids"]}
+        after = {**inputs, "marks": row} if res["action"] == "write" else inputs
+        self.assertIs(closure.workstream_closure(**after)["closed"], True)  # every success is served done
+        again = closure.manual_done_decision(after, started, 301.0)
+        self.assertEqual(again["action"], "already_done")  # idempotent: a repeat never writes a second row
+
 
 def _load_formal_tool() -> types.ModuleType:
     if "_formal_trace_check_props" not in sys.modules:
