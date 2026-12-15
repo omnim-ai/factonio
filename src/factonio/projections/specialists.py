@@ -329,10 +329,15 @@ def review_versions(unders: Mapping[str, Hashable], registry: Mapping[str, Any],
     now = _recheck({n: r.reviewed[0] for n, r in known.items() if r.reviewed[0]}, registry, trail_conn=trail_conn,
                    kanban_conn=kanban_conn)
     out: dict[str, Hashable] = {}
+    inert = not index.rostered and not any(_has_policy(registry, slug) for slug in registry)
     for name, under in unders.items():
         r = known.get(name)
-        out[name] = r.version if r is not None and now.get(name, "") == r.reviewed[1] \
-            else (under, now[name] if name in now else ("unrecorded", store))
+        if r is not None and now.get(name, "") == r.reviewed[1]:
+            out[name] = r.version
+        elif name in now:
+            out[name] = (under, now[name])
+        else:  # no record: only a read where no review can apply shares (or restores) the plain version
+            out[name] = under if inert else (under, ("unrecorded", store))
     return out
 
 
