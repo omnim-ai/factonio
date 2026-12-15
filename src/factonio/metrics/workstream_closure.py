@@ -24,11 +24,25 @@ def _finite(value: Any) -> Optional[float]:
     return float(value) if type(value) in (int, float) and math.isfinite(value) else None
 
 
-def _reopened(cards: Sequence[Mapping[str, Any]], done_at: float) -> bool:
-    """A card created at or after the Done row's second (kanban ``created_at`` is whole seconds), or with no readable
-    creation time, reopens the workstream (fail closed: never ``done`` on doubt)."""
-    floor = math.floor(done_at)
-    return any((created := _finite(c.get("created_at"))) is None or created >= floor for c in cards)
+def _reopened(cards: Sequence[Mapping[str, Any]], marks: Mapping[str, Any], done_at: float) -> bool:
+    """Does a card the Done row did not observe exist? With the row's recorded ``card_ids`` (every card id seen when
+    Done was accepted): any card outside that set. A legacy row without them: a card created strictly after
+    ``done_at``. A malformed record or a card with no readable id / creation time reopens (fail closed)."""
+    seen = marks.get("card_ids")
+    if seen is not None:
+        if not isinstance(seen, (list, tuple)) or not all(isinstance(i, str) for i in seen):
+            return True
+        known = set(seen)
+        return any(not isinstance(c.get("id"), str) or c["id"] not in known for c in cards)
+    return any((created := _finite(c.get("created_at"))) is None or created > done_at for c in cards)
+
+
+def unobserved_cards(observed: Sequence[Mapping[str, Any]], current: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Sorted ids of ``current`` cards that are live or, unless archived, absent from ``observed``: what appeared or
+    started since manual Done's eligibility read (an empty list keeps that read valid)."""
+    seen = {c.get("id") for c in observed}
+    return sorted(str(c.get("id")) for c in current if c.get("status") not in INACTIVE_CARD_STATUSES
+                  or (c.get("status") != "archived" and c.get("id") not in seen))
 
 
 def workstream_closure(
@@ -43,11 +57,12 @@ def workstream_closure(
     """``{closed, reason, waiting_reason, units_total, merged_units, active_cards}``: the single closure decision.
 
     ``marks`` are the trail facts of `trail.workstream_closure_marks_from_trail` (``quick``: the start row skipped
-    Define; ``marked_done_at``: the newest ``close_workstream`` row, epoch seconds). ``investigate`` is unchanged
+    Define; ``marked_done_at``: the newest ``close_workstream`` row, epoch seconds; ``card_ids``: the card ids it
+    observed, ``None`` on a legacy row). ``investigate`` is unchanged
     (`evaluate_workstream_closure`). Delivery closes with ``planned_units_merged`` when the planned count is known (a
     quick workstream, mode ``quick`` or ``marks.quick``, counts 1), at least that many units exist, every unit is
-    merged and no card is active; else with ``marked_done`` when a Done row exists, no card is active and none was
-    created since. Not closed with every unit merged and no active card: ``waiting_reason`` ``between_units``.
+    merged and no card is active; else with ``marked_done`` when a Done row exists, no card is active and none is new
+    since (`_reopened`). Not closed with every unit merged and no active card: ``waiting_reason`` ``between_units``.
     Malformed input stays open."""
     base = evaluate_workstream_closure(mode, cards, merged_prs, report_exists=report_exists)
     out = {**base, "waiting_reason": None}
@@ -60,7 +75,7 @@ def workstream_closure(
         return {**out, "closed": True, "reason": "planned_units_merged"}
     rows = [c for c in (cards if isinstance(cards, (list, tuple)) else []) if isinstance(c, Mapping)]
     done_at = _finite(marks.get("marked_done_at"))
-    if done_at is not None and base["active_cards"] == 0 and not _reopened(rows, done_at):
+    if done_at is not None and base["active_cards"] == 0 and not _reopened(rows, marks, done_at):
         return {**out, "closed": True, "reason": "marked_done"}
     return {**out, "closed": False, "reason": None, "waiting_reason": BETWEEN_UNITS if all_merged else None}
 

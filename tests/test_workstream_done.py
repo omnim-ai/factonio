@@ -20,6 +20,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.metrics.workstream_closure import (  # noqa: E402
     manual_done_refusal,
     planned_unit_count,
+    unobserved_cards,
     workstream_closure,
 )
 from tests.test_orchestrator_unit_guards import REPO, WS, _board, _merged, _register, _rows, _seed  # noqa: E402
@@ -64,8 +65,15 @@ class TestClosureRule(unittest.TestCase):
     def test_a_done_row_closes_until_a_newer_card_or_a_live_card(self):
         merged = [_card("a", pr=1)]
         self.assertEqual(self._close(merged, [1], marks={"marked_done_at": 200.7}), (True, "marked_done", None))
-        self.assertEqual(self._close([_card("a", pr=1, created=200.0)], [1], marks={"marked_done_at": 200.7}),
-                         (False, None, "between_units"))  # same second: reopened (fail closed)
+        seen = {"marked_done_at": 200.7, "card_ids": ["a"]}  # the cards the Done row observed decide, not time
+        self.assertEqual(self._close([_card("a", pr=1, created=900.0)], [1], marks=seen), (True, "marked_done", None))
+        for cards in ([*merged, _card("b", created=200.0)], [{**_card("x", created=1.0), "id": None}]):
+            self.assertEqual(self._close(cards, [1], marks=seen)[0], False)  # a card the row never saw reopens
+        for bad in ("a", ["a", 1], {"a": 1}):
+            self.assertEqual(self._close(merged, [1], marks={**seen, "card_ids": bad})[0], False, bad)
+        legacy = {"marked_done_at": 200.7}  # a row without card_ids: only a strictly later card reopens
+        self.assertEqual(self._close([_card("a", pr=1, created=200.0)], [1], marks=legacy)[0], True)
+        self.assertEqual(self._close([_card("a", pr=1, created=201.0)], [1], marks=legacy)[0], False)
         reopened = [*merged, _card("b", "running", pr=2, created=300.0)]
         self.assertEqual(self._close(reopened, [1], marks={"marked_done_at": 200.7}), (False, None, None))
         self.assertEqual(self._close([*merged, _card("c", "todo", created=50.0)], [1], marks={"marked_done_at": 200.7}),
@@ -90,6 +98,9 @@ class TestClosureRule(unittest.TestCase):
         assert res is not None
         self.assertEqual((res["live_card_ids"], res["open_unit_keys"]), (["a", "b", "c"], ["u1", "u2", "u3"]))
         self.assertIn("live card(s) a, b, c", res["error"])
+        seen = [_card("a"), _card("b", "running")]
+        self.assertEqual(unobserved_cards(seen, [_card("a"), _card("x", "archived")]), [])
+        self.assertEqual(unobserved_cards(seen, [_card("a"), _card("b", "running"), _card("n", "done")]), ["b", "n"])
 
 
 @contextlib.contextmanager
@@ -168,7 +179,8 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual((row["id"], row["actor"], row["phase"], row["result"]),
                              (body["decision_id"], "human", "merge", "done"))
             self.assertEqual(row["evidence"]["units"], [{"key": "pr:acme/svc#5", "change_id": 5, "state": "merged"}])
-            self.assertEqual((row["evidence"]["actor"], row["evidence"]["why"]), ("human", "Scope complete"))
+            self.assertEqual((row["evidence"]["actor"], row["evidence"]["why"], row["evidence"]["card_ids"]),
+                             ("human", "Scope complete", ["t_a"]))
             self.assertEqual(_status(client), ("done", None))  # the memoized view re-keys on the new row
             again = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(again.json(), {"ok": True, "done": True, "already_done": True,
@@ -179,6 +191,49 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
             self.assertIs(_rows("spawn_build", WS)[0]["evidence"]["closed_workstream_override"], True)
             self.assertNotEqual(_status(client)[0], "done")  # the new unit reopened it
+
+    def test_done_in_the_second_an_existing_card_was_created_holds_until_a_new_card(self):
+        with _home(), mock.patch("factonio.trail.decisions.now_iso", return_value="1970-01-01T00:03:20.700000+00:00"):
+            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
+            _merged(5)
+            with contextlib.closing(sqlite3.connect(_board())) as conn:
+                conn.execute("UPDATE tasks SET created_at = 200")  # the Done row's own second (200.7)
+                conn.commit()
+            client = _client()
+            first = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True}).json()
+            self.assertEqual((first["done"], first["already_done"]), (True, False), first)
+            self.assertEqual(_status(client), ("done", None))
+            again = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True}).json()
+            self.assertEqual((again["already_done"], again["decision_id"]), (True, first["decision_id"]))
+            self.assertEqual(len(_rows("close_workstream", WS)), 1)
+            from factonio.orchestrator import spawn_build_card
+
+            late = spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)["task_id"]
+            with contextlib.closing(sqlite3.connect(_board())) as conn:
+                conn.execute("UPDATE tasks SET created_at = 200 WHERE id = ?", (late,))  # same second, after Done
+                conn.commit()
+            self.assertNotEqual(_status(client)[0], "done")
+
+    def test_a_card_appearing_between_the_eligibility_reads_refuses(self):
+        from factonio.orchestrator import workstream_done as wd
+
+        original = wd._projection
+        for when, card_id in (("before", "t_new"), ("after", "t_late")):
+            def racing(workstream: str, board: Optional[str], when: str = when, card_id: str = card_id) -> Any:
+                if when == "before":
+                    _seed([(card_id, "[define] Next", WS, "running", None)])
+                read = original(workstream, board)
+                if when == "after":
+                    _seed([(card_id, "[define] Next", WS, "todo", None)])
+                return read
+
+            with self.subTest(when=when), _home():
+                _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
+                _merged(5)
+                with mock.patch.object(wd, "_projection", side_effect=racing):
+                    res = wd.mark_workstream_done(WS)
+                self.assertEqual((res["ok"], res["refused"], res["live_card_ids"]), (False, True, [card_id]), res)
+                self.assertEqual(_rows("close_workstream"), [])
 
     def test_refusals_and_invalid_requests_write_nothing(self):
         with _home():
