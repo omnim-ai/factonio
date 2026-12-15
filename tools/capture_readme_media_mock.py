@@ -696,7 +696,7 @@ const servedUnit = (fixture) => {
     : ({ ready: 'Ready to merge', checking: 'Checking' })[merge_state] ?? STATE_BADGE[u.state]
       ?? (u.state === 'running' && u.spine[0] === 'running' ? 'Building' : 'Verifying');
   const activity = merged ? 'merged' : u.need || ['human', 'needs_input'].includes(u.state) ? 'needs_you'
-    : change?.state === 'closed' ? 'closed' : STATE_ACTIVITY[u.state] ?? 'waiting';
+    : STATE_ACTIVITY[u.state] ?? (change?.state === 'closed' ? 'closed' : 'waiting');
   return { ...u, spine: [...u.spine.slice(0, 3), last], badge, tone: merged ? 'ok' : u.tone === 'ok' ? 'info' : u.tone, change, merge_state, activity,
     ...(u.stage_flow ? { stage_flow: u.stage_flow.map((s, i) => (i === 3 ? { ...s, status: last, ...(last === 'pending' ? { ended_ms: null } : {}) } : s)) } : {}),
     ...(u.merge_gate ? { merge_gate: { ...u.merge_gate, state: merged ? 'pass' : u.merge_gate.state === 'pass' ? 'pending' : u.merge_gate.state } } : {}) };
