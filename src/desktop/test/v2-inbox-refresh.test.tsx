@@ -1,7 +1,7 @@
 // The opened intervention card's refresh machine under a stateful host query cache (the capture host's, whose
 // invalidation drops the cached data, and a TanStack-like one, which keeps it while refetching) and fake timers, with a counter of every
 // request: a re-check settles in a bounded number of reads and stays idle, a failed list refresh keeps the list and the
-// card, a persistent disagreement stops at the back-off cap, and a double press posts once.
+// card, a detail of another request key stops at the back-off cap, and a double press posts once.
 import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test'
 import type { PluginRestOptions, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
@@ -22,13 +22,13 @@ const blocker = (check: string, checked: number | null, over: Rec = {}): Rec => 
   id: B_ID, kind: 'reply_blocked', needs_you: true, lane: 'needs_you', lane_reason: null, title: 'Define: budget', sentence: 'A guard stopped this card.', context: 'Refused.',
   workstream: 'ws', unit_key: 'pr:1', repo: 'r', card_id: 't_b', created_ms: NOW - 60000, deep_link: '/v2/workstreams/ws', actions: [RECHECK], in_session: null,
   intervention: { type: 'blocker', provenance: 'structured', unavailable_reason: null, headline: 'A guard stopped this card', why: 'A Define card may not edit files.', who_can_act: 'The owner.',
-    options: [], recommendation: null, parked: null, replies_since: 0, message_clipped: false, responses: check === 'cleared' ? [RESUME] : [],
+    options: [], recommendation: null, parked: null, replies_since: 0, message_clipped: false, responses: check === 'cleared' ? [RESUME] : [], request_key: 'k-blocker',
     condition: { code: 'role_drift', reported_ms: NOW - 60000, check, checked_ms: checked, repo: 'r', facts: check === 'cleared' ? [] : ['AGENTS.md'], facts_withheld: 0 } },
   ...over,
 })
 const decision = (): Rec => ({ ...blocker('not_checked', null), actions: [],
   intervention: { type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which cases?', why: 'Why.', who_can_act: 'The owner.', options: OPTIONS,
-    recommendation: { option_id: 'a', why: 'Safe.' }, condition: null, parked: null, replies_since: 0, message_clipped: false,
+    recommendation: { option_id: 'a', why: 'Safe.' }, condition: null, parked: null, replies_since: 0, message_clipped: false, request_key: 'k-decision',
     responses: OPTIONS.map(o => ({ id: o.id, label: `Draft: ${o.label}`, effect: 'Puts this draft in the chat composer.', draft: o.label })) } })
 const detailOf = (it: Rec, version: string) => ({
   item: it, message: { text: 'The worker message.', truncated: false, withheld_lines: 0, author: 'w', created_ms: NOW }, attempts: [], evidence: [], runs: [],
@@ -137,7 +137,7 @@ describe('the opened card reads a bounded number of times', () => {
     for (const variant of [
       { version: (check: string) => `d${check.length}${check}` },
       { version: (check: string) => (check === 'cleared' ? 'ri-2' : 'ri-1') },
-      // The detail's served wording of the same request differs from the list's: still one request, still idle.
+      // The detail's served wording of the same request (one key) differs from the list's: still one request, still idle.
       { version: () => 'ri-1', detailOver: { sentence: 'The detail words this differently.', created_ms: NOW } },
     ]) {
       for (const keep of [false, true]) {
@@ -146,20 +146,20 @@ describe('the opened card reads a bounded number of times', () => {
     }
   })
 
-  test('(c) a persistent disagreement reads the stale side at once, then after 1 s, 2 s and 4 s, then stops with drafts withheld', async () => {
+  test('(c) a detail of another request key is read again at once, then after 1 s, 2 s and 4 s, then stops; the list\u2019s card and drafts stay', async () => {
     for (const keep of [false, true]) {
-      // The list keeps serving a decision; every detail read serves a blocker of the same item.
+      // The list keeps serving a decision; every detail read serves a blocker (another request key) of the same item.
       const { m, counts } = mount({ list: () => inboxOf([decision()]), detail: () => detailOf(blocker('not_checked', null), 'ri-9') }, keep)
       let tree = await settle(m)
-      const reads = [counts.list]
+      const reads = [counts.detail]
       for (const step of [1000, 2000, 4000]) {
         tree = await idle(m, step)
-        reads.push(counts.list)
+        reads.push(counts.detail)
       }
       tree = await idle(m, 60_000)
       const c = cardOf(tree)
-      expect([reads, counts.list, counts.detail, c.props['data-type'], drafts(c), c.props['data-read'], normText(get(c, byAttr('data-part', 'still-updating')))])
-        .toEqual([[2, 3, 4, 5], 5, 1, 'blocker', [], 'mismatch', 'Still updating. Drafts return once the list and the details agree.'])
+      expect([reads, counts.list, counts.detail, c.props['data-type'], drafts(c), c.props['data-read'], find(c, byAttr('data-disc', 'Worker message')), normText(get(c, byAttr('data-part', 'still-updating')))])
+        .toEqual([[2, 3, 4, 5], 1, 5, 'decision', ['a', 'b'], 'mismatch', null, 'Still updating. The worker message, comments and history return once the details match this request.'])
     }
   })
 })

@@ -2,6 +2,7 @@
 // order: headline, lead (comments since, parked), a notice of missing context, the blocker's condition, why it matters,
 // who can act, the recommendation, the options with their consequences, the actions and draft buttons, then the lazy
 // supporting material and `Technical details` last. The one client-built text is an older backend's generic draft.
+// Every served prose string renders through `marked`, so an invisible format character shows as a marker.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { prefillReply } from '../../api/host'
@@ -18,7 +19,7 @@ import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, us
 import type { DetailState } from './InterventionMore'
 import { itemSig, useSnapshot } from './snapshot'
 import type { CardSnapshot } from './snapshot'
-import { FileName, Tone, createdAgo } from './text'
+import { FileName, Tone, createdAgo, marked } from './text'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
 const TYPES: ReadonlySet<string> = new Set(['decision', 'blocker', 'message', 'gate'])
@@ -26,8 +27,6 @@ const PROVENANCES: ReadonlySet<string> = new Set(['structured', 'projected', 'le
 const CONDITION_CODES: ReadonlySet<string> = new Set(['role_drift'])
 const CHECKS: ReadonlySet<string> = new Set(['not_checked', 'present', 'cleared', 'unavailable'])
 const PARKED_CODES: ReadonlySet<string> = new Set(['block_loop'])
-/** The served id of a message's one generic draft (every other draft belongs to structured context). */
-const GENERIC_DRAFT = 'reply'
 
 const NOTICE = {
   legacy: 'The worker left a message, not a structured request. No options or recommendation were recorded.',
@@ -42,23 +41,20 @@ const knownEnums = (iv: InterventionV2) => TYPES.has(iv.type) && PROVENANCES.has
   && (iv.condition === null || (CONDITION_CODES.has(iv.condition.code) && CHECKS.has(iv.condition.check)))
   && (iv.parked === null || PARKED_CODES.has(iv.parked.code))
 
-/**
- * The served generic draft a fallback card keeps: the one `reply` draft, and only while no served option could be it
- * (`reply` is a legal option id, and an option's draft shares its id): no option or recommendation names `reply` and
- * the draft quotes no option label. Otherwise none.
- */
+/** Whether the server marked `r` as the item's one generic draft (an older backend marks none). */
+const isGeneric = (r: InterventionResponseV2) => r.generic === true
+
+/** The one served generic draft (none when the server serves none, or more than one). */
 function genericDraft(iv: InterventionV2): InterventionResponseV2[] {
-  const named = iv.options.some(o => o.id === GENERIC_DRAFT) || iv.recommendation?.option_id === GENERIC_DRAFT
-  const kept = iv.responses.filter(r => r.id === GENERIC_DRAFT)
-  const only = kept.length === 1 ? kept[0] : undefined
-  if (named || only === undefined || iv.options.some(o => only.draft.includes(o.label))) return []
-  return [only]
+  const kept = iv.responses.filter(isGeneric)
+  return kept.length === 1 ? kept : []
 }
 
 /**
  * The intervention as the card presents it (every reader of the card goes through this). Any unknown open-enum value
- * presents the whole card as a legacy message: no headline, why, recommendation, options or condition, and at most
- * the served generic draft (`genericDraft`); an `unavailable` request keeps its reason.
+ * presents the whole card as a legacy message: no headline, why, recommendation, options or condition, and only the
+ * draft the server marks `generic` (never one picked by id: `reply` is a legal option id); an `unavailable` request
+ * keeps its reason.
  */
 export function presentedIntervention(item: InboxItemV2): InterventionV2 | null {
   const iv = item.intervention ?? null
@@ -90,12 +86,13 @@ export function typeLabel(item: InboxItemV2, taxonomy: TaxonomyResponse | undefi
 
 const OLDER_EFFECT = 'Puts this draft in the chat composer. Nothing is sent or changed until you send it.'
 
-/** The served draft responses; an older backend's blocked card gets one generic draft naming the card (nothing quoted). */
+/** The served draft responses, the generic one last; an older backend's blocked card gets one generic draft naming the
+ * card (nothing quoted). */
 function responsesOf(item: InboxItemV2): readonly InterventionResponseV2[] {
   const iv = ivOf(item)
-  if (iv !== null) return iv.responses
+  if (iv !== null) return [...iv.responses.filter(r => !isGeneric(r)), ...genericDraft(iv)]
   if (item.kind !== 'reply_blocked' || item.card_id === null) return []
-  return [{ id: 'reply', label: 'Draft a reply', effect: OLDER_EFFECT, draft: `Re: Factonio card ${item.card_id} (${item.title})\n\nMy reply: ` }]
+  return [{ id: 'reply', label: 'Draft a reply', effect: OLDER_EFFECT, draft: `Re: Factonio card ${item.card_id} (${item.title})\n\nMy reply: `, generic: true }]
 }
 
 const PLACED: Readonly<Record<ReplyPlacement, string>> = {
@@ -104,35 +101,31 @@ const PLACED: Readonly<Record<ReplyPlacement, string>> = {
   failed: 'Could not copy the draft.',
 }
 
-/** The drafts to offer: without `settled` (list and detail disagree) none that answers one of the options. */
-function offered(item: InboxItemV2, settled: boolean): readonly InterventionResponseV2[] {
-  const options = new Set((ivOf(item)?.options ?? []).map(o => o.id))
-  return responsesOf(item).filter(r => settled || !options.has(r.id))
-}
-
-/** Which draft is filled: with `fill`, a lone draft or the recommended option's. */
+/** Which draft is filled: with `fill`, the recommended option's, else a lone specific draft, else a lone generic one
+ * (the generic draft is secondary beside any other). */
 function filledBy(item: InboxItemV2, list: readonly InterventionResponseV2[], fill: boolean) {
   const rec = ivOf(item)?.recommendation?.option_id ?? null
-  return (r: InterventionResponseV2) => fill && (list.length === 1 || r.id === rec)
+  const specific = list.filter(r => !isGeneric(r))
+  const lone = specific.find(r => r.id === rec) ?? (specific.length === 1 ? specific[0] : specific.length === 0 && list.length === 1 ? list[0] : undefined)
+  return (r: InterventionResponseV2) => fill && r === lone
 }
 
-interface DraftProps { ctx: PluginContext; item: InboxItemV2; fill?: boolean; compact?: boolean; settled?: boolean }
+interface DraftProps { ctx: PluginContext; item: InboxItemV2; fill?: boolean; compact?: boolean }
 
 /**
- * Draft buttons: each shows its served label, the served effect is visible under the group before any press, and a
- * press puts the served draft in the chat composer (else the clipboard); nothing is sent. `fill`: the recommended
- * draft (or a lone draft) is the card's one filled button. `compact`: the sidebar's small buttons. `settled`: false
- * while the card's list and detail reads disagree.
+ * Draft buttons, all from the list's item: each shows its served label, the served effect is visible under the group
+ * before any press, and a press puts the served draft in the chat composer (else the clipboard); nothing is sent.
+ * `fill`: one draft (`filledBy`) is the card's one filled button. `compact`: the sidebar's small buttons.
  */
-function DraftResponses({ ctx, item, fill = false, compact = false, settled = true }: DraftProps) {
+function DraftResponses({ ctx, item, fill = false, compact = false }: DraftProps) {
   const [placed, setPlaced] = useState<ReplyPlacement | null>(null)
-  const list = offered(item, settled)
+  const list = responsesOf(item)
   if (list.length === 0) return null
   const filled = filledBy(item, list, fill)
   return <div className="fc2-iv-act" data-part="responses">
     <div key="r" className="fc2-iv-resp">
       {list.map(r => <button key={r.id} type="button" className={`fc2-btn${compact ? ' fc2-btn--sm' : ''}${filled(r) ? ' fc2-btn--pri' : ''}`} data-action="draft-response" data-response={r.id}
-        aria-label={compact ? `${r.label}: ${item.title}` : undefined} onClick={() => { void prefillReply(ctx, r.draft).then(setPlaced) }}>{r.label}</button>)}
+        aria-label={compact ? `${r.label}: ${item.title}` : undefined} onClick={() => { void prefillReply(ctx, r.draft).then(setPlaced) }}>{marked(r.label)}</button>)}
     </div>
     {[...new Set(list.map(r => r.effect))].map(e => <p key={e} className="fc2-help" data-part="effect">{e}</p>)}
     <p key="s" className={placed === 'failed' ? 'fc2-err fc2-iv-status' : 'fc2-help fc2-iv-status'} role="status" data-placed={placed ?? undefined}>{placed === null ? '' : PLACED[placed]}</p>
@@ -184,15 +177,15 @@ function Decision({ iv }: { iv: InterventionV2 }) {
   const by = iv.provenance === 'structured' && iv.condition === null ? 'worker' : undefined
   const rec = iv.recommendation === null ? undefined : iv.options.find(o => o.id === iv.recommendation?.option_id)
   return <>
-    {iv.why === null ? null : <Sec key="why" label="Why it matters"><p className="fc2-iv-text" data-by={by}>{iv.why}</p></Sec>}
-    {iv.who_can_act ? <Sec key="who" label="Who can act"><p className="fc2-iv-text">{iv.who_can_act}</p></Sec> : null}
+    {iv.why === null ? null : <Sec key="why" label="Why it matters"><p className="fc2-iv-text" data-by={by}>{marked(iv.why)}</p></Sec>}
+    {iv.who_can_act ? <Sec key="who" label="Who can act"><p className="fc2-iv-text">{marked(iv.who_can_act)}</p></Sec> : null}
     {iv.recommendation === null ? null : <Sec key="rec" label={'Worker\u2019s recommendation'}><p className="fc2-iv-text">
-      {rec === undefined ? null : <strong key="l" data-by={by}>{`${rec.label}. `}</strong>}
-      <span key="w" data-by={by}>{iv.recommendation.why}</span>
+      {rec === undefined ? null : <strong key="l" data-by={by}>{marked(`${rec.label}. `)}</strong>}
+      <span key="w" data-by={by}>{marked(iv.recommendation.why)}</span>
     </p></Sec>}
     {iv.options.length === 0 ? null : <Sec key="opts" label="Options"><ul className="fc2-iv-opts">{iv.options.map(o => <li key={o.id} className="fc2-iv-opt" data-option={o.id}>
-      <span key="h" className="fc2-iv-opt-h"><span key="l" data-by={by} data-part="option-label">{o.label}</span>{o.recommended ? <span key="r" className="fc2-iv-rec">{'Recommended'}</span> : null}</span>
-      <span key="c" className="fc2-iv-opt-c" data-by={by}>{o.consequence}</span>
+      <span key="h" className="fc2-iv-opt-h"><span key="l" data-by={by} data-part="option-label">{marked(o.label)}</span>{o.recommended ? <span key="r" className="fc2-iv-rec">{'Recommended'}</span> : null}</span>
+      <span key="c" className="fc2-iv-opt-c" data-by={by}>{marked(o.consequence)}</span>
     </li>)}</ul></Sec>}
   </>
 }
@@ -246,7 +239,7 @@ function Head({ item, variant, taxonomy, lead }: { item: InboxItemV2; variant: V
   const meta = [typeLabel(item, taxonomy), headline === item.title ? null : item.title, item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' \u00b7 ')
   const H = variant === 'page' ? 'h2' : 'h3'
   return <header className="fc2-iv-head">
-    <H key="h" className="fc2-iv-headline" data-by={by}>{headline}</H>
+    <H key="h" className="fc2-iv-headline" data-by={by}>{marked(headline)}</H>
     <p key="m" className="fc2-iv-meta">{meta}</p>
     {lead}
   </header>
@@ -280,7 +273,7 @@ function MessageStart({ item, detail }: { item: InboxItemV2; detail: DetailState
   if (!messageOnly || item.context === null) return null
   if (detail.state === 'ready' && detail.data.message !== null) return null
   return <Sec label="Worker message">
-    <p key="t" className="fc2-iv-text fc2-iv-pre" data-by="worker">{item.context}</p>
+    <p key="t" className="fc2-iv-text fc2-iv-pre" data-by="worker">{marked(item.context, true)}</p>
     {ivOf(item)?.message_clipped === true ? <p key="c" className="fc2-help">{'This is the start of the message.'}</p> : null}
   </Sec>
 }
@@ -339,15 +332,15 @@ function Says({ item }: { item: InboxItemV2 }) {
   </>
 }
 
-interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; settled: boolean; compact: boolean; onDone: (r: unknown) => void }
+interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; compact: boolean; onDone: (r: unknown) => void }
 
 /** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */
-function Body({ ctx, item, actions, detail, settled, compact, onDone }: BodyProps) {
+function Body({ ctx, item, actions, detail, compact, onDone }: BodyProps) {
   const iv = ivOf(item)
   const fill = emphasis(item, actions)
   const handled = laneOf(item) === 'handled'
   const acts = <ServedActions key="acts" ctx={ctx} actions={handled ? [] : actions} fill={fill.acts} onDone={onDone} />
-  const drafts = handled ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} settled={settled} />
+  const drafts = handled ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts && !compact} compact={compact} />
   return <>
     <Says key="says" item={item} />
     {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} />}
@@ -359,16 +352,16 @@ function Body({ ctx, item, actions, detail, settled, compact, onDone }: BodyProp
 
 const servedActions = (item: InboxItemV2) => item.actions
 
-/** The list and the detail still describe different requests after every read: say so (drafts stay withheld). */
+/** The detail still describes another request after every read: say so (its material stays withheld). */
 const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
-  snap.stillUpdating && snap.detail.state !== 'closed' ? <p className="fc2-note" data-part="still-updating" role="status">{'Still updating. Drafts return once the list and the details agree.'}</p> : null
+  snap.stillUpdating && snap.detail.state !== 'closed' ? <p className="fc2-note" data-part="still-updating" role="status">{'Still updating. The worker message, comments and history return once the details match this request.'}</p> : null
 
 /**
  * The shared intervention card of one inbox item (the Work tab's selected gate, the Inspector's owner action block, an
  * opened sidebar item).
  * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
- * part renders from one snapshot (`useSnapshot`): the newer of the list's item and the detail's own item, read again
- * only a bounded number of times while they describe different requests.
+ * part renders from one snapshot (`useSnapshot`): the list's item, with the detail's supporting material only while
+ * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
  */
 export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
@@ -390,7 +383,7 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
     <StillUpdating key="upd" snap={snap} />
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
-      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} settled={settled} compact={variant === 'rail'} onDone={onDone} />,
+      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} compact={variant === 'rail'} onDone={onDone} />,
         <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
   </div>
 }

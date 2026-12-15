@@ -1,46 +1,40 @@
 // One coherent snapshot of an opened intervention card. The list (`GET /v2/inbox`) and the detail
-// (`GET /v2/inbox/{item_id}`, which serves the item again as `item`) are read independently, and an item id is stable
-// across a card's runs, so they can describe different requests. The card never mixes them: it renders the newer read
-// whole. Reads are compared by identity, never by served wording: two reads of one request whose wording or timestamps
-// differ agree, and a disagreement is read again a bounded number of times (`retryDelay`), never until it agrees.
+// (`GET /v2/inbox/{item_id}`) are read independently, and an item id is stable across a card's runs, so they can
+// describe different requests. The list is authoritative: the card always renders the list's item, and the detail
+// adds supporting material only. Reads are matched by their served `request_key`, never by served wording or by when
+// they were read; a detail of another request is dropped and read again a bounded number of times (`retryDelay`).
 import { useEffect, useQueryClient, useState } from '../../api/runtime'
 import { v2Key } from '../../api/v2'
 import type { InboxItemV2 } from '../../types/api.generated'
 import type { DetailState } from './InterventionMore'
 
-/** The fields the server derives per inbox scope (the list's own, the detail's global): where the list places the
- * item, not which run it describes. */
-const placement = ({ needs_you, lane, lane_reason, in_session }: InboxItemV2) => ({ needs_you, lane, lane_reason, in_session })
-
-/** An item's served content without its placement: the same run reads the same in every scope. */
+/** An item's served content without its placement (the list's scope decides that): what a re-check result is for. */
 export const itemSig = (item: InboxItemV2): string =>
   JSON.stringify({ ...item, needs_you: null, lane: null, lane_reason: null, in_session: null })
 
-/** Which request an item describes: its id, kind, card, intervention type and provenance, headline, option and draft
- * ids. Never its placement, condition, timestamps or other served wording. */
-export function identityOf(item: InboxItemV2): string {
-  const iv = item.intervention ?? null
-  const request = iv === null ? null : [iv.type, iv.provenance, iv.headline, iv.options.map(o => o.id), iv.responses.map(r => r.id)]
-  return JSON.stringify([item.id, item.kind, item.card_id, request])
-}
+/** A served `request_key` (null: none, or not a non-empty string). */
+const key = (value: unknown): string | null => (typeof value === 'string' && value !== '' ? value : null)
+
+/** The served `request_key` of an item (null: no stable identity, or an older backend that serves none). */
+export const keyOf = (item: InboxItemV2 | null | undefined): string | null => key(item?.intervention?.request_key)
 
 /**
- * The card's read state: `idle` (no detail is read), `loading`, `settled` (list and detail describe one request),
- * `mismatch` (they do not; `refresh` names the older read) and `error` (the detail could not be read; its last good
- * read, if any, stays shown with the error).
+ * The card's read state: `idle` (no detail is read), `loading`, `settled` (the detail is of the listed request, or a
+ * key is missing so nothing tells otherwise), `mismatch` (the detail is of another request: dropped, read again) and
+ * `error` (the detail could not be read; its last good read, if any, stays shown with the error).
  */
 export type ReadState = 'idle' | 'loading' | 'settled' | 'mismatch' | 'error'
 
 export interface Snapshot {
-  /** The item every part of the card renders. */
+  /** The item every part of the card renders: always the list's. */
   readonly item: InboxItemV2
-  /** Its supporting material: a detail that describes another request is never shown. */
+  /** Its supporting material: a detail of another request is never shown. */
   readonly detail: DetailState
   readonly state: ReadState
-  /** List and detail agree: until then no option-specific draft is offered. */
+  /** No detail of another request: nothing is read again. */
   readonly settled: boolean
-  /** Which read is out of date. */
-  readonly refresh: 'list' | 'detail' | null
+  /** While not `settled`: the two keys that differ (a new pair starts the bounded reads again). */
+  readonly pair: string | null
 }
 
 const LOADING: DetailState = { state: 'loading' }
@@ -51,20 +45,18 @@ const stateOf = (detail: DetailState): ReadState => {
 }
 
 /**
- * The snapshot of the list's `item` (its identity first seen at `listAt`) and `detail`. A detail of the same request
- * (`identityOf`) is the same snapshot, and the newer read renders. Otherwise the newer read wins: a detail read after
- * the list renders its own `item` (the list is out of date); a detail read before it is dropped (it is out of date, its
- * error still shown). A detail's item is always placed as the list places it.
+ * The snapshot of the list's `item` and `detail`. They describe one request if and only if both serve a non-null,
+ * equal `request_key`. When both serve one and the keys differ, the detail is dropped (shown as loading, or its error)
+ * and read again. When either serves none (an older backend, no stable identity) the detail is shown, but it only
+ * adds supporting material: the headline, options and drafts are the list's in every case.
  */
-export function reconcile(item: InboxItemV2, listAt: number, detail: DetailState): Snapshot {
-  if (detail.state !== 'ready') return { item, detail, state: stateOf(detail), settled: true, refresh: null }
-  const served: InboxItemV2 | undefined = detail.data.item
-  const same = served !== undefined && served !== null && served.id === item.id
-  const newer = same && detail.at >= listAt
-  const shown = newer ? { ...served, ...placement(item) } : item
-  if (same && identityOf(served) === identityOf(item)) return { item: shown, detail, state: stateOf(detail), settled: true, refresh: null }
-  if (newer) return { item: shown, detail, state: 'mismatch', settled: false, refresh: 'list' }
-  return { item, detail: detail.error === null ? LOADING : { state: 'error', ...detail.error }, state: 'mismatch', settled: false, refresh: 'detail' }
+export function reconcile(item: InboxItemV2, detail: DetailState): Snapshot {
+  if (detail.state !== 'ready') return { item, detail, state: stateOf(detail), settled: true, pair: null }
+  const listed = keyOf(item)
+  const served = keyOf(detail.data.item) ?? key(detail.data.request_key)
+  if (listed === null || served === null || listed === served) return { item, detail, state: stateOf(detail), settled: true, pair: null }
+  const dropped: DetailState = detail.error === null ? LOADING : { state: 'error', ...detail.error }
+  return { item, detail: dropped, state: 'mismatch', settled: false, pair: `${listed} ${served}` }
 }
 
 /** Back-off before each read of one disagreement after the first (immediate) one; then the card stops reading. */
@@ -73,52 +65,37 @@ export const BACKOFF_MS: readonly number[] = [1000, 2000, 4000]
 /** The delay before read `attempt` (0-based) of one disagreement; null once the cap is reached. */
 export const retryDelay = (attempt: number): number | null => (attempt === 0 ? 0 : BACKOFF_MS[attempt - 1] ?? null)
 
-/** The list reads an opened card can come from (never an item's detail, which a prefix `inbox` key would match). */
-const LIST_KEYS = [v2Key('inbox', 'global'), v2Key('inbox', 'session')]
-
 export interface CardSnapshot extends Snapshot {
-  /** The disagreement outlasted every read: the newer read stays shown, without option drafts, until a read ends it. */
+  /** The detail stayed of another request after every read: the card says so until a read ends it. */
   readonly stillUpdating: boolean
   /** A post for this snapshot succeeded (a re-check): the post itself refreshes the list and the detail once. */
   readonly onPosted: () => void
 }
 
-type Side = 'list' | 'detail'
-const NONE_POSTED: Readonly<Record<Side, boolean>> = { list: false, detail: false }
-const ALL_POSTED: Readonly<Record<Side, boolean>> = { list: true, detail: true }
-
 /**
- * `reconcile` for one card, plus its one read machine. A disagreement reads its out-of-date side once at once, again
- * after each `BACKOFF_MS` step while it lasts, then stops (`stillUpdating`); the attempts reset once the reads agree.
- * Nothing else reads: an agreeing read, a re-render or a cache update of the same request never does. A detail read in
- * flight (`detailBusy`), or the refresh a successful post started (`onPosted`), stands for the side's read, so the
- * card never starts a second request beside it.
+ * `reconcile` for one card, plus its one read machine. A detail of another request is read again at once, again after
+ * each `BACKOFF_MS` step while the same two keys differ, then no more (`stillUpdating`); another pair of keys starts
+ * over. Nothing else reads: an agreeing read, a re-render or a cache update never does. A detail read in flight
+ * (`detailBusy`), or the refresh a successful post started (`onPosted`), stands for the read, so the card never starts
+ * a second request beside it.
  */
 export function useSnapshot(item: InboxItemV2, detail: DetailState, detailBusy: boolean): CardSnapshot {
   const client = useQueryClient()
-  const id = identityOf(item)
-  const [seen, setSeen] = useState(() => ({ id, at: Date.now() }))
-  useEffect(() => { setSeen(s => (s.id === id ? s : { id, at: Date.now() })) }, [id])
-  // A list identity not yet timed arrived just now: newer than any detail read so far.
-  const snap = reconcile(item, seen.id === id ? seen.at : Number.POSITIVE_INFINITY, detail)
-  const [attempt, setAttempt] = useState(0)
-  // A side a successful post already reads again, until the card's next read of that side (a post whose refresh
-  // agreed only delays a later disagreement's first read to its first back-off).
-  const [posted, setPosted] = useState<Readonly<Record<Side, boolean>>>(NONE_POSTED)
-  const side = snap.refresh
+  const snap = reconcile(item, detail)
+  const { pair } = snap
+  const [tries, setTries] = useState<{ readonly pair: string | null; readonly n: number }>({ pair: null, n: 0 })
+  const attempt = tries.pair === pair ? tries.n : 0
+  // A successful post already reads the detail again, until the card's next read (a post whose refresh agreed only
+  // delays a later disagreement's first read to its first back-off).
+  const [posted, setPosted] = useState(false)
   useEffect(() => {
-    if (side === null) {
-      setAttempt(a => (a === 0 ? a : 0))
-      return undefined
-    }
+    if (pair === null) return undefined
     const delay = retryDelay(attempt)
     if (delay === null) return undefined
     const read = () => {
-      if (!posted[side] && !(side === 'detail' && detailBusy)) {
-        for (const queryKey of side === 'list' ? LIST_KEYS : [v2Key('inbox', 'item', item.id)]) void client.invalidateQueries({ queryKey })
-      }
-      setPosted(p => (p[side] ? { ...p, [side]: false } : p))
-      setAttempt(a => a + 1)
+      if (!posted && !detailBusy) void client.invalidateQueries({ queryKey: v2Key('inbox', 'item', item.id) })
+      setPosted(false)
+      setTries({ pair, n: attempt + 1 })
     }
     if (delay === 0) {
       read()
@@ -126,7 +103,7 @@ export function useSnapshot(item: InboxItemV2, detail: DetailState, detailBusy: 
     }
     const timer = setTimeout(read, delay)
     return () => { clearTimeout(timer) }
-  }, [client, side, attempt, posted, detailBusy, item.id])
-  const onPosted = () => { setPosted(ALL_POSTED) }
-  return { ...snap, stillUpdating: side !== null && retryDelay(attempt) === null, onPosted }
+  }, [client, pair, attempt, posted, detailBusy, item.id])
+  const onPosted = () => { setPosted(true) }
+  return { ...snap, stillUpdating: pair !== null && retryDelay(attempt) === null, onPosted }
 }

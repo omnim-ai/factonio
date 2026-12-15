@@ -387,7 +387,7 @@ const blocker = (cond: Rec = {}, over: Rec = {}) => item({
 const legacy = (over: Rec = {}) => item({
   id: 'reply_blocked-00000000000000e1', kind: 'reply_blocked', title: 'Build: column order', sentence: 'A worker is blocked and left a message.', context: 'Should the export keep the old column order',
   card_id: 't_eeee5555', actions: [],
-  intervention: iv({ type: 'message', provenance: 'legacy', message_clipped: true, responses: [{ id: 'reply', label: 'Draft a reply', effect: EFFECT, draft: 'Re: Factonio card t_eeee5555 (Build: column order)\n\nMy reply: ' }] }),
+  intervention: iv({ type: 'message', provenance: 'legacy', message_clipped: true, responses: [{ id: 'reply', label: 'Draft a reply', effect: EFFECT, draft: 'Re: Factonio card t_eeee5555 (Build: column order)\n\nMy reply: ', generic: true }] }),
   ...over,
 })
 const detailOf = (it: Rec, over: Rec = {}) => ({
@@ -581,7 +581,7 @@ describe('Work tab: the intervention card', () => {
     cardEnv([blocker({ facts: names })])
     const files = findAll(card(at(mountArea('page'), `#/factonio?tab=work&item=${B_ID}`)), byAttr('data-part', 'file')).map(h => h.node)
     expect(files.map(f => [f.type, f.props['className']])).toEqual(names.map(() => ['code', 'fc2-mono fc2-iv-file']))
-    const runs = (f: HostNode) => (f.props['children'] as unknown[]).filter(p => p !== '').map(p => (typeof p === 'string' ? p : `[${String((p as HostNode).props['data-mark'])}]`))
+    const runs = (f: HostNode) => [f.props['children']].flat().filter(p => p !== '').map(p => (typeof p === 'string' ? p : `[${String((p as HostNode).props['data-mark'])}]`))
     expect(files.map(runs)).toEqual([['  two  spaces.md'], ['evil', '[U+202E]', 'gnp.js'], ['a', '[U+2066]', 'b', '[U+2069]', '[U+200E]', '[U+200F]', '.md'], ['x\\x0ay.md'], ['<b>tag</b>.md']])
     expect(files.some(f => /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(text(f).replace(/U\+[0-9A-F]{4}/g, '')))).toBe(false)
   })
@@ -601,6 +601,33 @@ describe('Work tab: the intervention card', () => {
     const files = findAll(card(at(mountArea('page'), `#/factonio?tab=work&item=${B_ID}`)), byAttr('data-part', 'file')).map(h => h.node)
     const runs = (f: HostNode) => (f.props['children'] as unknown[]).filter(p => p !== '').map(p => (typeof p === 'string' ? p : `[${String((p as HostNode).props['data-mark'])}]`))
     expect(files.map(runs)).toEqual(hidden.map(ch => ['a', `[${hex(ch)}]`, 'b']))
+  })
+
+  test('served prose: every invisible format character in each surface of the card is a visible marker; line breaks stay', () => {
+    const odd = (t: string) => `${t} \u202Eab\u2066c\u200Bd\uFEFF`
+    const MARKS = ['U+202E', 'U+2066', 'U+200B', 'U+FEFF']
+    const opts = OPTIONS.map(o => ({ ...o, label: odd(o.label), consequence: odd(o.consequence) }))
+    const it = { ...DECISION, intervention: { ...(DECISION as Rec)['intervention'] as Rec, headline: odd('Which?'), why: odd('Why'), who_can_act: odd('Who'),
+      options: opts, recommendation: { option_id: 'two', why: odd('Because') }, responses: opts.map(draftOf) } }
+    const reply = { author: 'tozes', created_ms: NOW, text: odd('Reply\nline 2'), truncated: false, by_worker: false }
+    const prior = { asked_ms: NOW, type: 'decision', headline: null, message: odd('Asked\nbefore'), closed: null, replies: [reply], replies_total: 1,
+      decisions: [{ id: 'd_1', label: 'Note', why: odd('Decided'), result: null, ts_ms: NOW }], decisions_total: 1, decisions_next: null }
+    cardEnv([it], ok(detailOf(it, { message: { text: odd('Message\nline 2'), truncated: false, withheld_lines: 0, author: 'w', created_ms: NOW },
+      attempts: [{ what: odd('Tried'), result: odd('Result') }], comments: [reply], prior: [prior], prior_total: 1 })))
+    const m = mountArea('page')
+    for (const name of ['Worker message', 'Comments', 'What the worker tried', 'Earlier on this card']) openDisc(card(at(m, `#/factonio?tab=work&item=${DECISION.id}`)), name)
+    const c = card(again(m))
+    const surfaces: [string, HostNode][] = [['headline', get(c, hasCls('fc2-iv-headline'))], ...['Why it matters', 'Who can act', 'Worker\u2019s recommendation'].map(k => [k, get(c, byAttr('data-sec', k))] as [string, HostNode]),
+      ...findAll(c, n => n.props['data-option'] !== undefined).map(h => [String(h.node.props['data-option']), h.node] as [string, HostNode]),
+      ...findAll(c, byAttr('data-action', 'draft-response')).map(h => [`draft ${String(h.node.props['data-response'])}`, h.node] as [string, HostNode]),
+      ...['Worker message', 'Comments', 'What the worker tried', 'Earlier on this card'].map(k => [k, get(c, byAttr('data-disc', k))] as [string, HostNode])]
+    const marks = (n: HostNode) => findAll(n, hasCls('fc2-iv-mark')).map(h => String(h.node.props['data-mark']))
+    // Each served string carries the four markers (an option: its label and consequence; a recommendation: label and why).
+    const per: Record<string, number> = { 'Worker\u2019s recommendation': 2, one: 2, two: 2, all: 2, 'What the worker tried': 2, 'Earlier on this card': 3 }
+    expect(surfaces.map(([k, n]) => [k, marks(n).join(' ')])).toEqual(surfaces.map(([k]) => [k, Array(per[k] ?? 1).fill(MARKS.join(' ')).join(' ')]))
+    expect(/[\u202E\u2066\u200B\uFEFF]/.test(text(c))).toBe(false)
+    // A multi-line string keeps its line break as a line break, never a marker.
+    expect(text(get(get(c, byAttr('data-disc', 'Worker message')), n => n.type === 'pre')).split('\n').length).toBe(2)
   })
 
   test('missing context: legacy and each unavailable reason say what is missing, show the served message and only the generic draft', () => {
@@ -630,7 +657,7 @@ describe('Work tab: the intervention card', () => {
   })
 
   // Every open enum filled in: a decision with a recommendation, options and their drafts, a condition, parked, a message.
-  const REPLY_DRAFT = { id: 'reply', label: 'Draft a reply', effect: EFFECT, draft: 'Re: Factonio card t_dddd4444 (Define: cold-start budget)\n\nMy reply: ' }
+  const REPLY_DRAFT = { id: 'reply', label: 'Draft a reply', effect: EFFECT, draft: 'Re: Factonio card t_dddd4444 (Define: cold-start budget)\n\nMy reply: ', generic: true }
   const COND: Rec = { code: 'role_drift', reported_ms: Date.now() - 60000, check: 'present', checked_ms: Date.now(), repo: 'omnim-ai-factonio', facts: ['AGENTS.md'], facts_withheld: 0 }
   const FULL: Rec = { ...(DECISION as Rec)['intervention'] as Rec, parked: { code: 'block_loop', recurrences: 2, limit: null }, condition: COND,
     responses: [...OPTIONS.map(draftOf), REPLY_DRAFT] }
@@ -665,24 +692,27 @@ describe('Work tab: the intervention card', () => {
       .toEqual([0, true, 'Worker message Which cold cases?'])
   })
 
-  test('a fallback card never keeps an option\u2019s draft: an option, a recommendation or a draft that could be an option leaves no draft at all', () => {
-    // `reply` is a legal option id, and a decision's drafts share its options' ids.
+  test('a fallback card offers exactly the draft the server marks generic, never one picked by id; none when none is served', async () => {
+    // `reply` is a legal option id: the option's draft keeps that id, the generic draft another one.
     const [first, ...rest] = OPTIONS
     const opts = [{ ...must(first, 'option'), id: 'reply' }, ...rest]
-    const collide: Rec = { options: opts, responses: opts.map(draftOf), condition: null, parked: null }
-    const quoting: Rec = { responses: [{ ...REPLY_DRAFT, draft: `${REPLY_DRAFT.draft}${opts[0]?.label ?? ''}` }] }
-    const cases: Rec[] = [{ ...collide, parked: { code: 'new_park', recurrences: 1, limit: null } }, { ...collide, type: 'future_choice' }, { ...collide, provenance: 'future_source' },
-      { type: 'future_choice', recommendation: { option_id: 'reply', why: 'x' } }, { type: 'future_choice', ...quoting }, { type: 'future_choice', responses: [REPLY_DRAFT, REPLY_DRAFT] }]
-    for (const over of cases) {
-      const { c } = shownWith(over, it => ok(detailOf(it)))
-      expect([structure(c).options, structure(c).drafts, filled(c), normText(c).includes('Restart at 1x only'), get(c, n => n.type === 'pre').props['children']])
-        .toEqual([0, [], [], false, 'Should the export keep the old column order,\nor follow the new schema?'])
-      expect(normText(get(c, byAttr('data-part', 'notice')))).toBe('The worker left a message, not a structured request. No options or recommendation were recorded.')
+    const collide: Rec = { options: opts, recommendation: { option_id: 'reply', why: 'x' }, responses: [...opts.map(draftOf), { ...REPLY_DRAFT, id: '_reply' }], condition: null, parked: null }
+    const shown = (c: HostNode) => [structure(c).options, findAll(c, byAttr('data-action', 'draft-response')).map(h => [h.node.props['data-response'], normText(h.node)]), filled(c), normText(c).includes('Restart at 1x only')]
+    for (const over of [{ type: 'future_choice' }, { provenance: 'future_source' }, { parked: { code: 'new_park', recurrences: 1, limit: null } }]) {
+      for (const base of [{}, collide]) {
+        const { m, c } = shownWith({ ...base, ...over }, it => ok(detailOf(it)))
+        const id = base === collide ? '_reply' : 'reply'
+        expect(shown(c)).toEqual([0, [[id, 'Draft a reply']], ['Draft a reply'], false])
+        const drafts: string[] = []
+        const restore = patchHost({ composer: { insertText: async (_s: unknown, t: string) => { drafts.push(t); return true }, focus: () => undefined } })
+        try { fire(find(c, byAttr('data-response', id))); await tick() } finally { restore() }
+        expect([drafts, m.posts()]).toEqual([[REPLY_DRAFT.draft], []])
+      }
     }
-    // A plain message of an unknown type keeps its one served generic draft.
-    cardEnv([legacy({ intervention: { ...(legacy() as Rec)['intervention'] as Rec, type: 'poll' } })])
-    const odd = card(at(mountArea('page'), '#/factonio?tab=work&item=reply_blocked-00000000000000e1'))
-    expect(findAll(odd, byAttr('data-action', 'draft-response')).map(h => String(h.node.props['data-response']))).toEqual(['reply'])
+    // An older backend marks no draft generic, or a malformed one marks two: the fallback offers none.
+    for (const responses of [opts.map(draftOf), [{ ...REPLY_DRAFT, generic: undefined }], [REPLY_DRAFT, { ...REPLY_DRAFT, id: '_reply' }]]) {
+      expect(shown(shownWith({ ...collide, type: 'future_choice', responses }).c)).toEqual([0, [], [], false])
+    }
   })
 
   test('property: every known type, provenance and check keeps the served structure (options, drafts, condition, parked)', () => {
@@ -693,6 +723,8 @@ describe('Work tab: the intervention card', () => {
           const got = structure(c)
           expect([c.props['data-type'], c.props['data-provenance'], find(c, byAttr('data-part', 'notice')), got.options, got.drafts, got.condition, got.parked, get(c, n => n.props['data-check'] !== undefined).props['data-check']])
             .toEqual([type, provenance, null, OPTIONS.length, [...OPTIONS.map(o => o.id), 'reply'], true, true, check])
+          // The generic draft is secondary, after the option drafts: the recommended one stays the one filled button.
+          expect(filled(c)).toEqual(['Draft answer: Restart at 1x and 2x, rebuild at 1x'])
         }
       }
     }
@@ -701,89 +733,82 @@ describe('Work tab: the intervention card', () => {
 
 describe('Work tab: one coherent snapshot per opened card', () => {
   const hash = `#/factonio?tab=work&item=${DECISION.id}`
+  const keyed = (it: Rec, request_key: string | null): Rec => ({ ...it, intervention: { ...(it['intervention'] as Rec), request_key } })
   // The next run of the same card: a guard stopped it, and the item id is stable across runs.
   const NEXT = blocker({}, { id: DECISION.id, card_id: 't_dddd4444' })
   const read = (data: unknown, at: number, over: Partial<QueryResult> = {}): QueryResult => ({ ...ok(data), dataUpdatedAt: at, ...over })
   const view = (c: HostNode) => ({
     headline: normText(get(c, hasCls('fc2-iv-headline'))),
-    check: find(c, n => n.props['data-check'] !== undefined)?.node.props['data-check'] ?? null,
     options: findAll(c, n => n.props['data-option'] !== undefined).length,
     drafts: findAll(c, byAttr('data-action', 'draft-response')).map(h => String(h.node.props['data-response'])),
-    old: normText(c).includes('Restart at 1x'),
     message: find(c, byAttr('data-disc', 'Worker message')) !== null,
   })
-  // A list read again: its global and session reads, never an item's detail.
-  const LIST_READ = ['factonio/v2/inbox/global', 'factonio/v2/inbox/session']
-  const BLOCKER_VIEW = { headline: 'A guard stopped this card after it reported modified tracked files in its checkout', check: 'not_checked', options: 0, drafts: [], old: false }
+  const DETAIL_READ = `factonio/v2/inbox/item/${DECISION.id}`
+  const DECISION_VIEW = { headline: 'Which cold cases must stay under 2 seconds?', options: OPTIONS.length, drafts: OPTIONS.map(o => o.id) }
 
-  test('a list decision followed by a newer current-run blocker detail shows only the blocker: no old options or drafts; the list is read again', () => {
-    cardEnv([DECISION], read(detailOf(NEXT, { meta: { card_id: 't_dddd4444', run_id: 8, request_id: null, workstream: WS, unit_key: 'pr:42', repo: 'acme-api' } }), Date.now() + 60000))
+  test('a newer list request with the same headline and option ids but another key shows and drafts the list\u2019s; the detail is dropped and read again', async () => {
+    // Code Check's probe: the old request and its detail, then the list moves to a newer request of the same card.
+    const request = (label: string, key: string) => keyed({ ...DECISION, intervention: { ...(DECISION as Rec)['intervention'] as Rec,
+      options: OPTIONS.map((o, i) => (i === 0 ? { ...o, label } : o)), responses: OPTIONS.map((o, i) => draftOf(i === 0 ? { ...o, label } : o)) } }, key)
+    const OLD = request('Keep private', 'k-old')
+    const NEW = request('Make public', 'k-new')
+    cardEnv([OLD], read(detailOf(OLD), Date.now() + 60000))
     const m = mountArea('page')
     let c = card(at(m, hash))
-    expect([view(c), c.props['data-type'], primaryAction(c), normText(get(c, hasCls('fc2-iv-meta'))).split(' · ')[0]])
-      .toEqual([{ ...BLOCKER_VIEW, message: true }, 'blocker', ['Check again'], 'Blocker'])
-    expect(m.client.invalidated).toEqual(LIST_READ)
-    // The list catches up: one snapshot again, nothing more is read.
-    cardEnv([NEXT], read(detailOf(NEXT), Date.now() - 1000))
+    expect([view(c).message, c.props['data-read'], m.client.invalidated]).toEqual([true, 'settled', []])
+    cardEnv([NEW], read(detailOf(OLD), Date.now() + 60000))
     c = card(again(m))
-    expect([view(c), c.props['data-settled'], m.client.invalidated]).toEqual([{ ...BLOCKER_VIEW, message: true }, 'true', LIST_READ])
+    expect([normText(get(c, byAttr('data-option', 'one'))).startsWith('Make public'), normText(c).includes('Keep private'), view(c).message, c.props['data-read'], c.props['data-settled'], m.client.invalidated])
+      .toEqual([true, false, false, 'mismatch', 'false', [DETAIL_READ]])
+    const drafts: string[] = []
+    const restore = patchHost({ composer: { insertText: async (_s: unknown, t: string) => { drafts.push(t); return true }, focus: () => undefined } })
+    try { fire(find(c, byAttr('data-response', 'one'))); await tick() } finally { restore() }
+    expect([drafts, m.posts()]).toEqual([[draftOf({ id: 'one', label: 'Make public' }).draft], []])
+    // The detail read again is of the listed request: it settles, and nothing more is read.
+    cardEnv([NEW], read(detailOf(NEW), Date.now() + 60000))
+    c = card(again(m))
+    expect([view(c).message, c.props['data-read'], m.client.invalidated]).toEqual([true, 'settled', [DETAIL_READ]])
   })
 
-  test('a newer decision detail shows its options but no option draft until the list agrees', () => {
-    const NEWER = { ...DECISION, intervention: { ...(DECISION as Rec)['intervention'] as Rec, headline: 'Which warm cases must stay under 1 second?' } }
-    cardEnv([DECISION], read(detailOf(NEWER), Date.now() + 60000))
-    const m = mountArea('page')
-    let c = card(at(m, hash))
-    expect([view(c).headline, view(c).options, view(c).drafts, c.props['data-settled']]).toEqual(['Which warm cases must stay under 1 second?', OPTIONS.length, [], 'false'])
-    cardEnv([NEWER], read(detailOf(NEWER), Date.now() + 60000))
-    c = card(again(m))
-    expect([view(c).drafts, c.props['data-settled']]).toEqual([OPTIONS.map(o => o.id), 'true'])
+  test('the same key settles whatever either read says: the list\u2019s headline, options and drafts, the detail\u2019s message; nothing is read again', () => {
+    const WORDED = { ...DECISION, intervention: { ...(DECISION as Rec)['intervention'] as Rec, headline: 'Which warm cases must stay under 1 second?' } }
+    cardEnv([keyed(DECISION, 'k1')], read(detailOf(keyed(WORDED, 'k1')), 1))
+    const c = card(at(mountArea('page'), hash))
+    expect([view(c), c.props['data-settled']]).toEqual([{ ...DECISION_VIEW, message: true }, 'true'])
   })
 
-  test('placement is the list\'s: a maintenance list item and a needs_you detail of the same run settle with drafts; another run does not', () => {
+  test('without a key on either side nothing is compared: the list\u2019s options and drafts, the detail adds only its message, comments and history', () => {
+    for (const [list, detailItem] of [[DECISION, NEXT], [keyed(DECISION, 'k1'), NEXT], [DECISION, keyed(NEXT, 'k2')]] as const) {
+      cardEnv([list], read(detailOf(detailItem), Date.now() + 60000))
+      const m = mountArea('page')
+      const c = card(at(m, hash))
+      expect([view(c), c.props['data-type'], find(c, n => n.props['data-check'] !== undefined), discs(c).map(d => d[0]), m.client.invalidated])
+        .toEqual([{ ...DECISION_VIEW, message: true }, 'decision', null, ['Worker message', 'Comments', 'What the worker tried', 'Technical details'], []])
+    }
+  })
+
+  test('placement is the list\'s: a maintenance list item and a needs_you detail of the same request settle', () => {
     const QUIET = { needs_you: false, lane: 'maintenance', lane_reason: 'No workstream is waiting on this.' }
-    const placed = (c: HostNode) => [normText(get(c, hasCls('fc2-lane-reason'))), c.props['data-settled']]
-    cardEnv([{ ...DECISION, ...QUIET }], read(detailOf(DECISION), Date.now() + 60000))
+    cardEnv([keyed({ ...DECISION, ...QUIET }, 'k1')], read(detailOf(keyed(DECISION, 'k1')), Date.now() + 60000))
     const m = mountArea('page')
-    let c = card(at(m, hash))
-    expect([view(c).drafts, ...placed(c), m.client.invalidated]).toEqual([OPTIONS.map(o => o.id), 'No workstream is waiting on this.', 'true', []])
-    // A newer detail of another run (still read in its own scope) renders whole but placed as the list places it.
-    const NEWER = { ...DECISION, intervention: { ...(DECISION as Rec)['intervention'] as Rec, headline: 'Which warm cases must stay under 1 second?' } }
-    cardEnv([{ ...DECISION, ...QUIET }], read(detailOf(NEWER), Date.now() + 60000))
-    c = card(again(m))
-    expect([view(c).headline, view(c).drafts, ...placed(c), m.client.invalidated])
-      .toEqual(['Which warm cases must stay under 1 second?', [], 'No workstream is waiting on this.', 'false', LIST_READ])
+    const c = card(at(m, hash))
+    expect([normText(get(c, hasCls('fc2-lane-reason'))), c.props['data-settled'], m.client.invalidated]).toEqual(['No workstream is waiting on this.', 'true', []])
   })
 
-  test('a newer list item after an older cached detail discards the detail and reads it again', () => {
-    cardEnv([DECISION], read(detailOf(DECISION), 1))
-    const m = mountArea('page')
-    let c = card(at(m, hash))
-    expect([view(c).message, view(c).drafts, m.client.invalidated]).toEqual([true, OPTIONS.map(o => o.id), []])
-    // The list moved to the next run; the cached detail still describes the answered decision.
-    cardEnv([NEXT], read(detailOf(DECISION), 1))
-    c = card(again(m))
-    expect([view(c), normText(get(c, byAttr('data-state', 'loading'))), m.client.invalidated])
-      .toEqual([{ ...BLOCKER_VIEW, message: false }, 'Loading the rest\u2026', [`factonio/v2/inbox/item/${DECISION.id}`]])
-    // The detail read again agrees with the list.
-    cardEnv([NEXT], read(detailOf(NEXT), Date.now() + 60000))
-    c = card(again(m))
-    expect([view(c), c.props['data-settled'], m.client.invalidated.length]).toEqual([{ ...BLOCKER_VIEW, message: true }, 'true', 1])
-  })
-
-  test('a failed refresh keeps the last good detail readable (an open message stays open) with the error in place; a newer list still drops it', () => {
-    cardEnv([DECISION], read(detailOf(DECISION), 1))
+  test('a failed refresh keeps the last good detail readable (an open message stays open) with the error in place; another key still drops it', () => {
+    cardEnv([keyed(DECISION, 'k1')], read(detailOf(keyed(DECISION, 'k1')), 1))
     const m = mountArea('page')
     openDisc(card(at(m, hash)), 'Worker message')
     // The host dropped its cached data on an events reset, then the refresh answered 500.
     const failed: QueryResult = { data: undefined, isLoading: false, isError: true, refetch: () => Promise.resolve(), error: { status: 500, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } }
-    cardEnv([DECISION], failed)
+    cardEnv([keyed(DECISION, 'k1')], failed)
     let c = card(again(m))
     expect([normText(get(c, byAttr('data-state', 'error'))), discs(c)[0], get(get(c, byAttr('data-disc', 'Worker message')), n => n.type === 'pre').props['children']])
       .toEqual(['Could not refresh the rest: trail.db is unreadable. Try again', ['Worker message', 'true'], 'Should the export keep the old column order,\nor follow the new schema?'])
-    cardEnv([NEXT], failed)
+    cardEnv([keyed(NEXT, 'k2')], failed)
     c = card(again(m))
-    expect([view(c), normText(get(c, byAttr('data-state', 'error')))]).toEqual([{ ...BLOCKER_VIEW, message: false }, 'The rest could not be loaded: trail.db is unreadable. Try again'])
+    expect([view(c).headline, view(c).message, normText(get(c, byAttr('data-state', 'error')))])
+      .toEqual(['A guard stopped this card after it reported modified tracked files in its checkout', false, 'The rest could not be loaded: trail.db is unreadable. Try again'])
   })
 
   test('a re-check result and a list refresh converge to the newest state in either order; a result for a moved snapshot is ignored', async () => {

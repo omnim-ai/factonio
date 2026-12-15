@@ -7199,17 +7199,25 @@ var Tone = ({ tone, kind, label }) => /* @__PURE__ */ jsx30("span", {
 });
 var HIDDEN_CHARS = /([\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}])/u;
 var codePoint = (ch) => `U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`;
+var LAYOUT = new Set([`
+`, "\t"]);
+function marked(text, lines = false) {
+  const parts = text.split(HIDDEN_CHARS);
+  const shown = (p, i) => i % 2 === 0 || lines && LAYOUT.has(p);
+  if (parts.every(shown))
+    return text;
+  return parts.map((p, i) => shown(p, i) ? p : /* @__PURE__ */ jsx30("span", {
+    className: "fc2-iv-mark",
+    "data-mark": codePoint(p),
+    title: codePoint(p),
+    children: codePoint(p)
+  }, i));
+}
 function FileName({ name }) {
-  const parts = name.split(HIDDEN_CHARS);
   return /* @__PURE__ */ jsx30("code", {
     className: "fc2-mono fc2-iv-file",
     "data-part": "file",
-    children: parts.map((p, i) => i % 2 === 1 ? /* @__PURE__ */ jsx30("span", {
-      className: "fc2-iv-mark",
-      "data-mark": codePoint(p),
-      title: codePoint(p),
-      children: codePoint(p)
-    }, i) : p)
+    children: marked(name)
   });
 }
 
@@ -7317,7 +7325,7 @@ function MessageBlock({ m }) {
         tabIndex: 0,
         "aria-label": "Worker message",
         "data-by": "worker",
-        children: m.text
+        children: marked(m.text, true)
       }, "m"),
       /* @__PURE__ */ jsx31("p", {
         className: "fc2-help",
@@ -7334,7 +7342,7 @@ var Comment = ({ c }) => [
   /* @__PURE__ */ jsx31("span", {
     className: "fc2-iv-opt-c fc2-iv-pre",
     "data-by": c.by_worker ? "worker" : "person",
-    children: c.text
+    children: marked(c.text, true)
   }, "t"),
   c.truncated ? /* @__PURE__ */ jsx31("span", {
     className: "fc2-help",
@@ -7365,11 +7373,11 @@ function Tried({ d }) {
         row: (a) => [/* @__PURE__ */ jsx31("span", {
           className: "fc2-iv-text",
           "data-by": "worker",
-          children: a.what
+          children: marked(a.what)
         }, "w"), /* @__PURE__ */ jsx31("span", {
           className: "fc2-iv-opt-c",
           "data-by": "worker",
-          children: a.result
+          children: marked(a.result)
         }, "r")]
       }, "a") : null,
       d.evidence.length > 0 ? [
@@ -7382,11 +7390,11 @@ function Tried({ d }) {
           row: (e) => [/* @__PURE__ */ jsx31("span", {
             className: "fc2-iv-text",
             "data-by": "worker",
-            children: e.label
+            children: marked(e.label)
           }, "l"), /* @__PURE__ */ jsx31("span", {
             className: "fc2-iv-opt-c",
             "data-by": "worker",
-            children: e.detail
+            children: marked(e.detail)
           }, "d")]
         }, "e")
       ] : null
@@ -7424,7 +7432,7 @@ function PriorBlock({ p, typeLabel, older }) {
       what === null ? null : /* @__PURE__ */ jsx31("p", {
         className: "fc2-iv-opt-c fc2-iv-pre",
         "data-by": "worker",
-        children: what
+        children: marked(what, true)
       }, "w"),
       /* @__PURE__ */ jsx31("p", {
         className: "fc2-help",
@@ -7451,7 +7459,7 @@ function PriorBlock({ p, typeLabel, older }) {
           /* @__PURE__ */ jsx31("span", {
             className: "fc2-iv-opt-c",
             "data-by": "person",
-            children: d.why ?? d.label
+            children: marked(d.why ?? d.label)
           }, "t")
         ]
       }, `d${d.id}`)),
@@ -7557,63 +7565,45 @@ function DetailStatus({ detail, messageMissing }) {
 }
 
 // src/desktop/views/inbox/snapshot.ts
-var placement = ({ needs_you, lane, lane_reason, in_session }) => ({ needs_you, lane, lane_reason, in_session });
 var itemSig = (item) => JSON.stringify({ ...item, needs_you: null, lane: null, lane_reason: null, in_session: null });
-function identityOf(item) {
-  const iv = item.intervention ?? null;
-  const request = iv === null ? null : [iv.type, iv.provenance, iv.headline, iv.options.map((o) => o.id), iv.responses.map((r) => r.id)];
-  return JSON.stringify([item.id, item.kind, item.card_id, request]);
-}
+var key = (value) => typeof value === "string" && value !== "" ? value : null;
+var keyOf = (item) => key(item?.intervention?.request_key);
 var LOADING = { state: "loading" };
 var stateOf = (detail) => {
   if (detail.state === "ready")
     return detail.error === null ? "settled" : "error";
   return detail.state === "off" || detail.state === "closed" ? "idle" : detail.state;
 };
-function reconcile(item, listAt, detail) {
+function reconcile(item, detail) {
   if (detail.state !== "ready")
-    return { item, detail, state: stateOf(detail), settled: true, refresh: null };
-  const served = detail.data.item;
-  const same = served !== undefined && served !== null && served.id === item.id;
-  const newer = same && detail.at >= listAt;
-  const shown = newer ? { ...served, ...placement(item) } : item;
-  if (same && identityOf(served) === identityOf(item))
-    return { item: shown, detail, state: stateOf(detail), settled: true, refresh: null };
-  if (newer)
-    return { item: shown, detail, state: "mismatch", settled: false, refresh: "list" };
-  return { item, detail: detail.error === null ? LOADING : { state: "error", ...detail.error }, state: "mismatch", settled: false, refresh: "detail" };
+    return { item, detail, state: stateOf(detail), settled: true, pair: null };
+  const listed = keyOf(item);
+  const served = keyOf(detail.data.item) ?? key(detail.data.request_key);
+  if (listed === null || served === null || listed === served)
+    return { item, detail, state: stateOf(detail), settled: true, pair: null };
+  const dropped = detail.error === null ? LOADING : { state: "error", ...detail.error };
+  return { item, detail: dropped, state: "mismatch", settled: false, pair: `${listed} ${served}` };
 }
 var BACKOFF_MS = [1000, 2000, 4000];
 var retryDelay = (attempt) => attempt === 0 ? 0 : BACKOFF_MS[attempt - 1] ?? null;
-var LIST_KEYS = [v2Key("inbox", "global"), v2Key("inbox", "session")];
-var NONE_POSTED = { list: false, detail: false };
-var ALL_POSTED = { list: true, detail: true };
 function useSnapshot(item, detail, detailBusy) {
   const client = useQueryClient();
-  const id = identityOf(item);
-  const [seen, setSeen] = useState(() => ({ id, at: Date.now() }));
+  const snap = reconcile(item, detail);
+  const { pair } = snap;
+  const [tries, setTries] = useState({ pair: null, n: 0 });
+  const attempt = tries.pair === pair ? tries.n : 0;
+  const [posted, setPosted] = useState(false);
   useEffect(() => {
-    setSeen((s) => s.id === id ? s : { id, at: Date.now() });
-  }, [id]);
-  const snap = reconcile(item, seen.id === id ? seen.at : Number.POSITIVE_INFINITY, detail);
-  const [attempt, setAttempt] = useState(0);
-  const [posted, setPosted] = useState(NONE_POSTED);
-  const side = snap.refresh;
-  useEffect(() => {
-    if (side === null) {
-      setAttempt((a) => a === 0 ? a : 0);
+    if (pair === null)
       return;
-    }
     const delay = retryDelay(attempt);
     if (delay === null)
       return;
     const read = () => {
-      if (!posted[side] && !(side === "detail" && detailBusy)) {
-        for (const queryKey of side === "list" ? LIST_KEYS : [v2Key("inbox", "item", item.id)])
-          client.invalidateQueries({ queryKey });
-      }
-      setPosted((p) => p[side] ? { ...p, [side]: false } : p);
-      setAttempt((a) => a + 1);
+      if (!posted && !detailBusy)
+        client.invalidateQueries({ queryKey: v2Key("inbox", "item", item.id) });
+      setPosted(false);
+      setTries({ pair, n: attempt + 1 });
     };
     if (delay === 0) {
       read();
@@ -7623,11 +7613,11 @@ function useSnapshot(item, detail, detailBusy) {
     return () => {
       clearTimeout(timer);
     };
-  }, [client, side, attempt, posted, detailBusy, item.id]);
+  }, [client, pair, attempt, posted, detailBusy, item.id]);
   const onPosted = () => {
-    setPosted(ALL_POSTED);
+    setPosted(true);
   };
-  return { ...snap, stillUpdating: side !== null && retryDelay(attempt) === null, onPosted };
+  return { ...snap, stillUpdating: pair !== null && retryDelay(attempt) === null, onPosted };
 }
 
 // src/desktop/views/inbox/InterventionCard.tsx
@@ -7637,7 +7627,6 @@ var PROVENANCES = new Set(["structured", "projected", "legacy", "unavailable"]);
 var CONDITION_CODES = new Set(["role_drift"]);
 var CHECKS = new Set(["not_checked", "present", "cleared", "unavailable"]);
 var PARKED_CODES = new Set(["block_loop"]);
-var GENERIC_DRAFT = "reply";
 var NOTICE = {
   legacy: "The worker left a message, not a structured request. No options or recommendation were recorded.",
   invalid_request: "The worker’s request could not be read, so its options are not shown. Its message is below.",
@@ -7646,13 +7635,10 @@ var NOTICE = {
   older: "This Factonio backend does not serve decision details. Update Factonio, then reload Hermes. Below is what it did serve."
 };
 var knownEnums = (iv) => TYPES.has(iv.type) && PROVENANCES.has(iv.provenance) && (iv.condition === null || CONDITION_CODES.has(iv.condition.code) && CHECKS.has(iv.condition.check)) && (iv.parked === null || PARKED_CODES.has(iv.parked.code));
+var isGeneric = (r) => r.generic === true;
 function genericDraft(iv) {
-  const named = iv.options.some((o) => o.id === GENERIC_DRAFT) || iv.recommendation?.option_id === GENERIC_DRAFT;
-  const kept = iv.responses.filter((r) => r.id === GENERIC_DRAFT);
-  const only = kept.length === 1 ? kept[0] : undefined;
-  if (named || only === undefined || iv.options.some((o) => only.draft.includes(o.label)))
-    return [];
-  return [only];
+  const kept = iv.responses.filter(isGeneric);
+  return kept.length === 1 ? kept : [];
 }
 function presentedIntervention(item) {
   const iv = item.intervention ?? null;
@@ -7692,29 +7678,27 @@ var OLDER_EFFECT = "Puts this draft in the chat composer. Nothing is sent or cha
 function responsesOf(item) {
   const iv = ivOf(item);
   if (iv !== null)
-    return iv.responses;
+    return [...iv.responses.filter((r) => !isGeneric(r)), ...genericDraft(iv)];
   if (item.kind !== "reply_blocked" || item.card_id === null)
     return [];
   return [{ id: "reply", label: "Draft a reply", effect: OLDER_EFFECT, draft: `Re: Factonio card ${item.card_id} (${item.title})
 
-My reply: ` }];
+My reply: `, generic: true }];
 }
 var PLACED = {
   composer: "In the chat composer. Not sent.",
   clipboard: "Copied. No chat composer is open.",
   failed: "Could not copy the draft."
 };
-function offered(item, settled) {
-  const options = new Set((ivOf(item)?.options ?? []).map((o) => o.id));
-  return responsesOf(item).filter((r) => settled || !options.has(r.id));
-}
 function filledBy(item, list, fill) {
   const rec = ivOf(item)?.recommendation?.option_id ?? null;
-  return (r) => fill && (list.length === 1 || r.id === rec);
+  const specific = list.filter((r) => !isGeneric(r));
+  const lone = specific.find((r) => r.id === rec) ?? (specific.length === 1 ? specific[0] : specific.length === 0 && list.length === 1 ? list[0] : undefined);
+  return (r) => fill && r === lone;
 }
-function DraftResponses({ ctx, item, fill = false, compact = false, settled = true }) {
+function DraftResponses({ ctx, item, fill = false, compact = false }) {
   const [placed, setPlaced] = useState(null);
-  const list = offered(item, settled);
+  const list = responsesOf(item);
   if (list.length === 0)
     return null;
   const filled = filledBy(item, list, fill);
@@ -7733,7 +7717,7 @@ function DraftResponses({ ctx, item, fill = false, compact = false, settled = tr
           onClick: () => {
             prefillReply(ctx, r.draft).then(setPlaced);
           },
-          children: r.label
+          children: marked(r.label)
         }, r.id))
       }, "r"),
       [...new Set(list.map((r) => r.effect))].map((e) => /* @__PURE__ */ jsx32("p", {
@@ -7839,14 +7823,14 @@ function Decision({ iv }) {
         children: /* @__PURE__ */ jsx32("p", {
           className: "fc2-iv-text",
           "data-by": by,
-          children: iv.why
+          children: marked(iv.why)
         })
       }, "why"),
       iv.who_can_act ? /* @__PURE__ */ jsx32(Sec, {
         label: "Who can act",
         children: /* @__PURE__ */ jsx32("p", {
           className: "fc2-iv-text",
-          children: iv.who_can_act
+          children: marked(iv.who_can_act)
         })
       }, "who") : null,
       iv.recommendation === null ? null : /* @__PURE__ */ jsx32(Sec, {
@@ -7856,11 +7840,11 @@ function Decision({ iv }) {
           children: [
             rec === undefined ? null : /* @__PURE__ */ jsx32("strong", {
               "data-by": by,
-              children: `${rec.label}. `
+              children: marked(`${rec.label}. `)
             }, "l"),
             /* @__PURE__ */ jsx32("span", {
               "data-by": by,
-              children: iv.recommendation.why
+              children: marked(iv.recommendation.why)
             }, "w")
           ]
         })
@@ -7879,7 +7863,7 @@ function Decision({ iv }) {
                   /* @__PURE__ */ jsx32("span", {
                     "data-by": by,
                     "data-part": "option-label",
-                    children: o.label
+                    children: marked(o.label)
                   }, "l"),
                   o.recommended ? /* @__PURE__ */ jsx32("span", {
                     className: "fc2-iv-rec",
@@ -7890,7 +7874,7 @@ function Decision({ iv }) {
               /* @__PURE__ */ jsx32("span", {
                 className: "fc2-iv-opt-c",
                 "data-by": by,
-                children: o.consequence
+                children: marked(o.consequence)
               }, "c")
             ]
           }, o.id))
@@ -7937,7 +7921,7 @@ function Head({ item, variant, taxonomy, lead }) {
       /* @__PURE__ */ jsx32(H, {
         className: "fc2-iv-headline",
         "data-by": by,
-        children: headline
+        children: marked(headline)
       }, "h"),
       /* @__PURE__ */ jsx32("p", {
         className: "fc2-iv-meta",
@@ -8007,7 +7991,7 @@ function MessageStart({ item, detail }) {
       /* @__PURE__ */ jsx32("p", {
         className: "fc2-iv-text fc2-iv-pre",
         "data-by": "worker",
-        children: item.context
+        children: marked(item.context, true)
       }, "t"),
       ivOf(item)?.message_clipped === true ? /* @__PURE__ */ jsx32("p", {
         className: "fc2-help",
@@ -8102,7 +8086,7 @@ function Says({ item }) {
     ]
   });
 }
-function Body({ ctx, item, actions, detail, settled, compact, onDone }) {
+function Body({ ctx, item, actions, detail, compact, onDone }) {
   const iv = ivOf(item);
   const fill = emphasis(item, actions);
   const handled = laneOf(item) === "handled";
@@ -8116,8 +8100,7 @@ function Body({ ctx, item, actions, detail, settled, compact, onDone }) {
     ctx,
     item,
     fill: fill.drafts && !compact,
-    compact,
-    settled
+    compact
   }, "drafts");
   return /* @__PURE__ */ jsxs27(Fragment2, {
     children: [
@@ -8143,7 +8126,7 @@ var StillUpdating = ({ snap }) => snap.stillUpdating && snap.detail.state !== "c
   className: "fc2-note",
   "data-part": "still-updating",
   role: "status",
-  children: "Still updating. Drafts return once the list and the details agree."
+  children: "Still updating. The worker message, comments and history return once the details match this request."
 }) : null;
 function InterventionCard({ ctx, item: listed, variant = "page", actions: actionsOf = servedActions }) {
   const taxonomy = useTaxonomy2(ctx);
@@ -8195,7 +8178,6 @@ function InterventionCard({ ctx, item: listed, variant = "page", actions: action
           item,
           actions: actionsOf(snap.item),
           detail,
-          settled,
           compact: variant === "rail",
           onDone
         }, "body"),
