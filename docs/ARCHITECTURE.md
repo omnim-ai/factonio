@@ -200,6 +200,11 @@ contract: every label, state, eligibility and change notification a `/v2` client
   and Trail rows with a fixed number of card-id-indexed queries, inside one snapshot per store. The read is redone
   unless the watermark is unchanged since the inbox item was read. `interventions.detail` serves the whole worker
   message through `served.served_lines`, the line policy the investigation report viewer also uses.
+  Only `POST /v2/inbox/{item_id}/recheck` re-checks a guard-reported blocker (`dashboard/control_actions.py`). Each
+  reported checkout, its symlink target and its `.git` target must resolve to the registered Repository the item
+  names (`intervention_reads.repo_of`). `git_cli.inert_status_paths` then reads it with checkout-configured code and
+  locks off. One `blocker_recheck` Trail row records the verdict (`interventions.recheck_verdict`), and the throttle
+  check shares its write transaction. The list brief projects the newest row into `condition.check`.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`. It computes pure Repository > global > default inheritance

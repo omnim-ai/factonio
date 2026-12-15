@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 from ..foundation.store_kanban import chunked_in_query, read_snapshot, table_columns
 from ..trail.store import read_trail_snapshot
-from .interventions import BOUND_DECISIONS, COMMENT_MAX_BYTES, DETAIL_EVENT_KINDS, detail
+from .interventions import BOUND_DECISIONS, COMMENT_MAX_BYTES, DETAIL_EVENT_KINDS, LOADED_DECISIONS, detail
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -66,13 +66,7 @@ def _replies_since(conn: sqlite3.Connection, ids: list[str]) -> dict[str, int]:
     return {str(task_id): int(count) for task_id, count in rows}
 
 
-def _repo_of(path: Any, registry: Mapping[str, Any]) -> Optional[str]:
-    """The registered slug whose checkout ``path`` is (or contains, e.g. a ``.worktrees/`` checkout), else ``None``.
-    The deepest matching root wins whatever the slug order (a checkout nested in another registered one is its own);
-    two slugs tied at that root are ambiguous and fail closed to ``None``."""
-    if not isinstance(path, str) or not os.path.isabs(path):
-        return None
-    target = os.path.normpath(path)
+def _deepest_root(target: str, registry: Mapping[str, Any]) -> Optional[str]:
     depth: dict[str, int] = {}
     for slug, entry in registry.items():
         root = entry.get("path") if isinstance(entry, Mapping) else None
@@ -86,12 +80,23 @@ def _repo_of(path: Any, registry: Mapping[str, Any]) -> Optional[str]:
     return best[0] if len(best) == 1 else None
 
 
+def repo_of(path: Any, registry: Mapping[str, Any]) -> Optional[str]:
+    """The registered slug whose checkout ``path`` is (or contains, e.g. a ``.worktrees/`` checkout), else ``None``.
+    The deepest matching root wins whatever the slug order (a checkout nested in another registered one is its own);
+    two slugs tied at that root are ambiguous and fail closed to ``None``. The path as written and its symlink-resolved
+    target must name the same slug, so a symlink never leads a reader out of (or across) registered checkouts."""
+    if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+        return None
+    slug = _deepest_root(os.path.normpath(path), registry)
+    return slug if slug is not None and _deepest_root(os.path.realpath(path), registry) == slug else None
+
+
 def _evidence(decision: str, evidence: Any, registry: Mapping[str, Any]) -> Any:
     """Row evidence with every ``role_drift`` checkout ``path`` replaced by its registered ``repo`` (or ``None``) and
     copy paths dropped: no host path reaches the pure core."""
     if decision != "role_drift" or not isinstance(evidence, dict):
         return evidence
-    checkouts = [{"repo": _repo_of(c.get("path"), registry), "files": c.get("files")}
+    checkouts = [{"repo": repo_of(c.get("path"), registry), "files": c.get("files")}
                  for c in evidence.get("checkouts") or () if isinstance(c, Mapping)]
     return {"run_id": evidence.get("run_id"), "checkouts": checkouts, "copies": bool(evidence.get("copies"))}
 
@@ -100,7 +105,7 @@ def _trail_rows(conn: Optional[sqlite3.Connection], ids: list[str], registry: Ma
                 ) -> dict[str, list[dict[str, Any]]]:
     if conn is None or not has_table(conn, "decisions"):
         return {}
-    names = ", ".join(f"'{name}'" for name in BOUND_DECISIONS)
+    names = ", ".join(f"'{name}'" for name in LOADED_DECISIONS)
     rows = chunked_in_query(
         conn, "SELECT d.card_id, d.id, d.ts, d.decision, d.evidence_json, EXISTS (SELECT 1 FROM decisions s WHERE "
         f"s.supersedes_id = d.id) FROM decisions d WHERE d.decision IN ({names}) AND d.card_id IN ({{placeholders}}) "
@@ -116,7 +121,7 @@ def _trail_rows(conn: Optional[sqlite3.Connection], ids: list[str], registry: Ma
 def load_blocks(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], cards: Sequence[Mapping[str, Any]],
                 registry: Mapping[str, Any]) -> BlockFacts:
     """``{card id: {reason, event, rows, replies_since}}`` of every ``blocked`` / ``triage`` card in ``cards``:
-    its newest block event (``reason`` is that event's), the comments since it and its `BOUND_DECISIONS` Trail rows
+    its newest block event (``reason`` is that event's), the comments since it and its `LOADED_DECISIONS` Trail rows
     (oldest first, host paths replaced by registered slugs). ``sqlite3.Error`` propagates (callers fail closed)."""
     ids = sorted({str(c.get("id")) for c in cards if c.get("status") in ("blocked", "triage")})
     if not ids or not has_table(kconn, "task_events"):
@@ -129,6 +134,33 @@ def load_blocks(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], 
         if card_id in out:
             out[card_id]["rows"] = rows
     return out
+
+
+def card_trail_rows(tconn: Optional[sqlite3.Connection], card_id: str) -> list[dict[str, Any]]:
+    """The card's `LOADED_DECISIONS` Trail rows on ``tconn``, oldest first, with their evidence as stored (raw
+    checkout paths: resolve each through `repo_of` before reading anything). One card-id-indexed query."""
+    if tconn is None or not has_table(tconn, "decisions"):
+        return []
+    names = ", ".join(f"'{name}'" for name in LOADED_DECISIONS)
+    rows = tconn.execute("SELECT d.id, d.ts, d.decision, d.evidence_json, EXISTS (SELECT 1 FROM decisions s WHERE "
+                         f"s.supersedes_id = d.id) FROM decisions d WHERE d.card_id = ? AND d.decision IN ({names}) "
+                         "ORDER BY d.rowid", (card_id,)).fetchall()
+    return [{"id": i, "ts_ms": epoch_ms(ts), "decision": d, "evidence": _json(raw), "superseded": bool(s)}
+            for i, ts, d, raw, s in rows]
+
+
+def load_recheck(card_id: str) -> dict[str, Any]:
+    """``{event, rows}`` of one card for `POST /v2/inbox/{item_id}/recheck`: its newest block event and its
+    `card_trail_rows`, each store read in one snapshot. Never called by a read route. `StoreUnavailableError` when a
+    store cannot be read."""
+    try:
+        with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
+            found = _events(kconn, [card_id]).get(card_id) if kconn is not None and has_table(
+                kconn, "task_events") else None
+            rows = card_trail_rows(tconn, card_id)
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    return {"event": (found or {}).get("event"), "rows": rows}
 
 
 # --- `GET /v2/inbox/{item_id}`: one card's detail facts from one read snapshot per store ---------------------------

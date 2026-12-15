@@ -300,6 +300,58 @@ def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
+# Settings that would make a status read run checkout-configured code or take a lock.
+INERT_GIT_CONFIG: tuple[tuple[str, str], ...] = (
+    ("core.fsmonitor", "false"), ("core.untrackedCache", "false"), ("core.hooksPath", os.devnull))
+_FILTER_KEYS_RE = r"^filter\..+\.(clean|smudge|process|required)$"
+
+
+def _config_env(env: Mapping[str, str], pairs: list[tuple[str, str]]) -> dict[str, str]:
+    """``env`` plus ``pairs`` as ``GIT_CONFIG_COUNT`` / ``GIT_CONFIG_KEY_n`` / ``GIT_CONFIG_VALUE_n`` (a key may hold
+    ``=``, which ``-c key=value`` would split on)."""
+    out = {k: v for k, v in env.items() if k != "GIT_CONFIG_PARAMETERS" and not k.startswith(
+        ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    for n, (key, value) in enumerate(pairs):
+        out[f"GIT_CONFIG_KEY_{n}"], out[f"GIT_CONFIG_VALUE_{n}"] = key, value
+    return {**out, "GIT_CONFIG_COUNT": str(len(pairs)), "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def inert_status_paths(checkout: Path, *, timeout: float = 10, runner: Optional[Runner] = None) -> tuple[str, ...]:
+    """The modified or staged tracked files of ``checkout`` (an absolute directory with its own ``.git`` entry), read
+    without running anything the checkout configures and without taking locks: `INERT_GIT_CONFIG`, every configured
+    ``filter.<driver>`` neutralized (listed by a ``git config`` read first) and submodule working trees not entered
+    (``--ignore-submodules=dirty``: git would run each submodule's own filters there). ``RuntimeError`` when git
+    cannot run, times out or fails, and when it finds nothing in a checkout with a ``.gitmodules`` file (an edit
+    inside a submodule working tree is not seen, so "nothing modified" cannot be confirmed).
+
+    shortcut: with filters off, a stat-dirty file whose clean filter (e.g. Git LFS) normalizes it reads as modified;
+    a gitlink without a ``.gitmodules`` entry is not detected. Upgrade to per-submodule inert reads if either matters."""
+    if not checkout.is_absolute():
+        raise RuntimeError("checkout path is not absolute")
+    try:
+        os.lstat(checkout / ".git")
+    except FileNotFoundError:
+        raise RuntimeError("not a git checkout (no .git entry)") from None
+    where = [f"--git-dir={checkout / '.git'}", f"--work-tree={checkout}"]
+    env, pairs = clean_git_env(), list(INERT_GIT_CONFIG)
+    listed = run_git_ro([*where, "config", "--null", "--name-only", "--get-regexp", _FILTER_KEYS_RE], cwd=checkout,
+                        env=_config_env(env, pairs), text=False, timeout=timeout, runner=runner, capture_errors=True)
+    if listed.returncode not in (0, 1):  # 1: no filter configured
+        raise RuntimeError(f"git config exited {listed.returncode}")
+    drivers = sorted({key.rpartition(".")[0] for key in os.fsdecode(listed.stdout).split("\0") if key})
+    pairs += [(f"{d}.{k}", v) for d in drivers for k, v in (("clean", ""), ("smudge", ""), ("process", ""),
+                                                             ("required", "false"))]
+    proc = run_git_ro([*where, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=dirty"],
+                      cwd=checkout, env=_config_env(env, pairs), text=False, timeout=timeout, runner=runner,
+                      capture_errors=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git status exited {proc.returncode}")
+    paths = tuple(sorted({path for _, path in parse_status_z(proc.stdout.decode("utf-8", "replace"))}))
+    if not paths and os.path.lexists(checkout / ".gitmodules"):
+        raise RuntimeError("submodule working trees were not inspected")
+    return paths
+
+
 def git_err(proc: subprocess.CompletedProcess, what: str) -> str:
     detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
     return f"git {what} failed: {detail}"
