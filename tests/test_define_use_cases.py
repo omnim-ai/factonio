@@ -81,6 +81,8 @@ REFUSED = {
     "label repeated inside a value": "### Use cases\n- Starting state: no Action: yet. Action: a. Expected: e.\n",
     "entry split over two lines": "### Use cases\n- Starting state: s. Action: a.\n  Expected: e.\n",
     "complete entries only under an empty-titled heading": f"### Use cases\n\n### ###\n{CASE}",
+    "setext Use cases heading": f"Use cases\n---------\n{CASE}",
+    "setext level-one Use cases heading": f"Use cases\n=========\n{CASE}",
     **{f"value {value!r}": f"### Use cases\n- Starting state: {value}. Action: a. Expected: e.\n"
        for value in ("&nbsp;", "&#32;", "&#x20;", "<span></span>", "<br>")},
 }
@@ -97,6 +99,10 @@ ACCEPTED = {
     "incomplete entry before a complete one": f"### Use cases\n- Starting state: s. Expected: e.\n{CASE}",
     "complete entry beside an indented line and prose": f"### Use cases\nNotes first.\n{CASE}  - Starting state: s.\n",
     "an empty block beside a complete one": f"#### Use cases\n### Unit 2\n#### Use cases\n{CASE}",
+    "blank-separated --- before the entry": f"### Use cases\n\n---\n\n{CASE}",
+    "blank-separated --- after the entry": f"### Use cases\n{CASE}\n---\n\n",
+    "blank-separated === before the entry": f"### Use cases\n\n===\n\n{CASE}",
+    "prose underlined like a setext heading": f"### Use cases\nOther\n---\n{CASE}",
 }
 
 
@@ -140,10 +146,23 @@ class TestUseCasesCheck(unittest.TestCase):
 
     def test_heading_must_sit_inside_goals(self):
         for text in (f"# T\n\n{GOALS}\n## Non-goals\n### Use cases\n{CASE}", f"# T\n\n### Use cases\n{CASE}",
-                     f"# T\n\n## Goals\n### Use cases\n{CASE}", f"# T\n\n{GOALS}Other\n---\n### Use cases\n{CASE}",
+                     f"# T\n\n## Goals\n### Use cases\n{CASE}",
                      f"# T\n\n```\n{GOALS}```\n### Use cases\n{CASE}", COMPLETE.replace("## Goals", "### Goals")):
             with self.subTest(text=text):
                 self.assertFalse(has_use_cases(text))
+
+    def test_only_atx_headings_count(self):
+        setext_goals = f"# T\n\nGoals and acceptance criteria\n{{}}\n- [ ] x\n### Use cases\n{CASE}"
+        for underline in ("---", "===", "-----------------------------"):
+            with self.subTest(setext_goals=underline):
+                self.assertFalse(has_use_cases(setext_goals.format(underline)))
+        for rule in ("---", "===", "- - -"):
+            with self.subTest(break_after_entry=rule):
+                forbidden = f"# T\n\n{GOALS}### Use cases\n{CASE}\n{rule}\n\n- [ ] a < b & c\n"
+                self.assertEqual([f.split(" needs")[0] for f in _failures(forbidden, forbidden)],
+                                 ["use_cases_missing: spec.md", "use_cases_missing: acceptance.md"])
+                valid = f"# T\n\n{GOALS}### Use cases\n\n{rule}\n\n{CASE}\n{rule}\n\n## Non-goals\n<b> &\n"
+                self.assertEqual(_failures(valid, valid), [])
 
     def test_missing_files_keep_their_own_checks_and_investigate_has_none(self):
         state = dg.HandoffState(spec_text=None, acceptance_text=None, report_ok=True, scenario_entries=())

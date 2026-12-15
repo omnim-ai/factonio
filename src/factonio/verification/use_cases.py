@@ -1,7 +1,7 @@
 """Pure, fail-closed check that a Define output (`spec.md` / `acceptance.md`) states concrete use cases.
 
 ``## Goals and acceptance criteria`` is plain text: no Markdown inside it is interpreted. The document passes when a
-``Use cases`` heading of level 3 to 6 inside that section (closing hashes allowed) is followed, before the next heading,
+``Use cases`` ATX heading of level 3 to 6 inside that section (closing hashes allowed; setext headings never count) is followed, before the next heading,
 by at least one complete unindented one-line entry `USE_CASE_SHAPE`: each label exactly once, in this case and order,
 each value with a letter or digit. Every other line there is ignored. From the top of the file to the end of that
 section no line holds a fence marker (three backticks or tildes), ``<`` or ``&``, so no code block, HTML, comment or
@@ -17,7 +17,6 @@ USE_CASE_SHAPE = "- Starting state: the state before. Action: what happens. Expe
 _GOALS_TITLE = "Goals and acceptance criteria"
 _USE_CASES_TITLE = "Use cases"
 _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))??(?:[ \t]+#+)?[ \t]*$")
-_SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 _NOT_PLAIN_RE = re.compile(r"```|~~~|[<&]")
 _ENTRY_RE = re.compile(r"- Starting state: (.+) Action: (.+) Expected: (.+)")
 _WORD_RE = re.compile(r"[^\W_]")
@@ -26,11 +25,10 @@ _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
 def _heading(line: str) -> tuple[int, str] | None:
-    """``(level, title)`` of an ATX heading; a setext underline counts as a level-2 boundary with no title."""
+    """``(level, title)`` of an ATX heading. Only ATX headings count: a line of only ``-`` or ``=`` is never a heading,
+    so a thematic break never ends a section and a setext Goals or Use cases heading is not found."""
     match = _HEADING_RE.match(line)
-    if match:
-        return len(match.group(1)), match.group(2) or ""
-    return (2, "") if _SETEXT_RE.match(line) else None
+    return (len(match.group(1)), match.group(2) or "") if match else None
 
 
 def _use_case_blocks(lines: list[str]) -> tuple[list[list[str]], int]:
