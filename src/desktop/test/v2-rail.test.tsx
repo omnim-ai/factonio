@@ -1158,11 +1158,71 @@ describe('sidebar intervention rows', () => {
     m.unmount()
   })
 
+  const RECHECK = { ...LAND, kind: 'recheck_blocker', label: 'Check again', consequence_label: 'Reads git status. Changes nothing.', endpoint: '/v2/inbox/rep/recheck', pins: {}, confirmation: 'none', accepts_idempotency_key: false }
+  const lane = (id: string) => (tree: unknown) => get(tree, n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
+  const rowActs = (row: HostNode) => findAll(row, hasCls('fc2-item-main')).flatMap(h => findAll(h.node, hasCls('fc2-item-act')))
+
+  test('an opened blocker\'s served action sits in its card after the brief, before the disclosures; its closed row keeps it; never filled (560, 320, 260 px)', () => {
+    const rep = { ...item('rep', 'reply_blocked', true, { title: 'Item rep', card_id: 't_rep', actions: [RECHECK], intervention: ROWS[1]?.[1] }) }
+    for (const width of [560, 320, 260]) {
+      const m = mountRail({ width, answers: answers([rep]) })
+      const row = () => lane('rep')(m.render())
+      expect([width, rowActs(row()).map(h => normText(h.node)), find(row(), hasCls('fc2-iv'))]).toEqual([width, ['Check again'], null])
+      fire(find(row(), byAttr('data-action', 'toggle-item')))
+      const text = normText(get(row(), hasCls('fc2-iv')))
+      const at = ['Reported', 'Why it matters', 'Who can act', 'Check again', 'Reads git status. Changes nothing.', 'Technical details'].map(t => text.indexOf(t))
+      expect([width, rowActs(row()), at.every((i, k) => i >= 0 && (k === 0 || i > (at[k - 1] ?? 0)))]).toEqual([width, [], true])
+      const acts = get(get(row(), hasCls('fc2-iv')), byAttr('data-part', 'actions'))
+      expect([acts.props['data-emphasis'], findAll(row(), hasCls('fc2-btn--pri')).length, findAll(row(), byAttr('data-action', 'run')).length]).toEqual([undefined, 0, 1])
+      fire(find(row(), byAttr('data-action', 'toggle-item')))
+      expect([width, rowActs(row()).map(h => normText(h.node))]).toEqual([width, ['Check again']])
+      m.unmount()
+    }
+  })
+
+  test('an opened card in any lane stays open through a list refresh, a settled detail, a list reload, a lane move and a remount; Being handled reads who can act, never an action (560, 320, 260 px)', async () => {
+    const hdl = quiet[0] as Rec
+    const items = [blocked[2] as Rec, ...quiet]
+    const detail = (it: Rec) => ({ item: it, message: null, attempts: [], evidence: [], runs: [], meta: {}, version: 'v', comments: [], comments_total: 0, prior: [], prior_total: 0, prior_next: null, request_key: 'rk' })
+    const settled = Object.fromEntries(items.map(it => [`inbox/item/${String(it['id'])}//`, detail(it)]))
+    const open = (m: Mounted) => ['pre', 'hdl', 'mnt'].map(id => lane(id)(m.render()).props['data-open'])
+    for (const width of [560, 320, 260]) {
+      const storage = makeStorage()
+      const m = mountRail({ width, storage, answers: answers(items) })
+      for (const disc of findAll(m.render(), n => hasCls('fc2-disc-btn')(n) && String(n.props['aria-controls'] ?? '').endsWith('-list'))) fire(disc)
+      for (const id of ['pre', 'hdl', 'mnt']) fire(find(lane(id)(m.render()), byAttr('data-action', 'toggle-item')))
+      expect([width, open(m), reads()]).toEqual([width, ['true', 'true', 'true'], ['pre', 'hdl', 'mnt']])
+      serve(answers(items.map(it => ({ ...it }))))
+      m.render()
+      serve({ ...answers(items), ...settled })
+      m.render()
+      await settle()
+      const row = lane('hdl')(m.render())
+      expect([width, open(m), get(row, hasCls('fc2-iv')).props['data-read'], normText(get(row, byAttr('data-sec', 'Who can act'))), findAll(row, hasCls('fc2-act')), findAll(row, byAttr('data-action', 'draft-response'))])
+        .toEqual([width, ['true', 'true', 'true'], 'settled', 'Who can act The Repository owner.', [], []])
+      // The list reloads from empty (a host that drops cached data): the cockpit remounts, the cards stay open.
+      serve({ ...answers(items), [`inbox/session/${S}`]: undefined })
+      m.render()
+      serve({ ...answers(items), ...settled })
+      expect([width, open(m)]).toEqual([width, ['true', 'true', 'true']])
+      // A card that moves lane (Being handled now needs you) stays open.
+      serve({ ...answers([...items, { ...hdl, id: 'mv', lane: 'needs_you', needs_you: true }]), ...settled })
+      fire(find(lane('mv')(m.render()), byAttr('data-action', 'toggle-item')))
+      serve({ ...answers([...items, { ...hdl, id: 'mv', lane: 'handled', needs_you: false }]), ...settled })
+      expect([width, lane('mv')(m.render()).props['data-open']]).toEqual([width, 'true'])
+      m.unmount()
+      const again = mountRail({ width, storage, answers: { ...answers(items), ...settled } })
+      expect([width, open(again)]).toEqual([width, ['true', 'true', 'true']])
+      again.unmount()
+    }
+  })
+
   test('styles: a rail row\'s headline and summary wrap in full (no clamp, ellipsis or nowrap); an open row is one tinted block', () => {
     const rules = STYLES.split('\n').filter(l => /\.fc2-item(?:\[[^\]]*\])*[^{]*\.fc2-item-(?:title|sub|text)\b/.test(l) || /^\.fc2-item-(?:title|sub|text)\b/.test(l))
     expect(rules.length).toBeGreaterThan(0)
     for (const r of rules) expect([r, /line-clamp|ellipsis|nowrap|overflow: hidden/.test(r)]).toEqual([r, false])
     expect(STYLES).toContain('.fc2-item[data-variant="rail"] :is(.fc2-item-title, .fc2-item-sub, .fc2-item-context, .fc2-help, .fc2-err) { overflow-wrap: anywhere; }')
     expect(STYLES).toContain('.fc2-item[data-variant="rail"][data-open="true"] {')
+    expect(STYLES).toContain('.fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }')
   })
 })

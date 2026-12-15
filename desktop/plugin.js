@@ -358,8 +358,11 @@ function readIds(storage, key, cap) {
 function usePersistedSet(ctx, key, cap) {
   const storage = ctx?.storage;
   const [ids, setIds] = useState(() => readIds(storage, key, cap));
+  const latestRef = useRef(ids);
   const toggle = (id) => {
-    const next = ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id].slice(-cap);
+    const cur = latestRef.current;
+    const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id].slice(-cap);
+    latestRef.current = next;
     setIds(next);
     try {
       if (typeof storage?.set === "function")
@@ -367,7 +370,7 @@ function usePersistedSet(ctx, key, cap) {
     } catch {}
   };
   const add = (id) => {
-    if (!ids.includes(id))
+    if (!latestRef.current.includes(id))
       toggle(id);
   };
   return { has: (id) => ids.includes(id), toggle, add };
@@ -987,6 +990,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-item[data-variant="rail"] .fc2-iv { gap: 14px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-item[data-variant="rail"] .fc2-iv-opts { gap: 8px; }
 .fc2-item[data-variant="rail"] .fc2-iv-resp { gap: 6px; }
+/* An opened rail item's actions sit in its card, after the brief, aligned with it. */
+.fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }
 /* An open item reads as one block, as an open unit does: the same tint, nothing else. */
 .fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
 .fc2-item[data-variant="rail"] .fc2-iv-more .fc2-disc-body:not([hidden]) { padding: 2px 0 8px; }
@@ -2642,8 +2647,10 @@ var CHEVRON = /* @__PURE__ */ jsx7("svg", {
     d: "m6 3.5 4.5 4.5L6 12.5"
   })
 });
-function Disclosure({ id, summary, defaultOpen = false, children }) {
-  const [open, setOpen] = useState(defaultOpen);
+function Disclosure({ id, summary, defaultOpen = false, open: held, onToggle, children }) {
+  const [own, setOwn] = useState(defaultOpen);
+  const open = held ?? own;
+  const toggle = onToggle ?? (() => setOwn((o) => !o));
   return /* @__PURE__ */ jsxs5("div", {
     className: "fc2-disc",
     "data-open": open ? "true" : "false",
@@ -2653,7 +2660,7 @@ function Disclosure({ id, summary, defaultOpen = false, children }) {
         className: "fc2-disc-btn",
         "aria-expanded": open ? "true" : "false",
         "aria-controls": id,
-        onClick: () => setOpen((o) => !o),
+        onClick: toggle,
         children: [
           CHEVRON,
           summary
@@ -3184,8 +3191,9 @@ function filledBy(item, list, fill) {
   const lone = specific.find((r) => r.id === rec) ?? (specific.length === 1 ? specific[0] : specific.length === 0 && list.length === 1 ? list[0] : undefined);
   return (r) => fill && r === lone;
 }
-function DraftResponses({ ctx, item, fill = false, compact = false }) {
+function DraftResponses({ ctx, item, fill = false, compact = false, focus }) {
   const [placed, setPlaced] = useState(null);
+  const first = useFocusWhen(focus);
   const pressesRef = useRef(0);
   const press = (draft) => {
     const n = ++pressesRef.current;
@@ -3204,7 +3212,8 @@ function DraftResponses({ ctx, item, fill = false, compact = false }) {
     children: [
       /* @__PURE__ */ jsx11("div", {
         className: "fc2-iv-resp",
-        children: list.map((r) => /* @__PURE__ */ jsx11("button", {
+        children: list.map((r, i) => /* @__PURE__ */ jsx11("button", {
+          ref: i === 0 ? first : undefined,
           type: "button",
           className: `fc2-btn${compact ? " fc2-btn--sm" : ""}${filled(r) ? " fc2-btn--pri" : ""}`,
           "data-action": "draft-response",
@@ -3379,18 +3388,21 @@ function Decision({ iv }) {
     ]
   });
 }
-function ServedActions({ ctx, actions, fill, onDone }) {
+function ServedActions({ ctx, actions, fill, onDone, compact, target, focus }) {
   if (actions.length === 0)
     return null;
   return /* @__PURE__ */ jsx11("div", {
     className: "fc2-item-act",
     "data-part": "actions",
     "data-emphasis": fill ? "primary" : undefined,
-    children: actions.map((a) => /* @__PURE__ */ jsx11(ActionControl, {
+    children: actions.map((a, i) => /* @__PURE__ */ jsx11(ActionControl, {
       ctx,
       action: a,
       onDone,
-      explain: true
+      explain: true,
+      density: compact ? "compact" : "regular",
+      target: compact ? target : undefined,
+      focus: i === 0 ? focus : undefined
     }, actionId(a)))
   });
 }
@@ -3591,23 +3603,39 @@ function Says({ item }) {
     ]
   });
 }
-function Body({ ctx, item, actions, detail, compact, onDone }) {
-  const iv = ivOf(item);
-  const fill = emphasis(item, actions);
+var offersDrafts = (item, compact) => {
   const lane = laneOf(item);
-  const handled = lane === "handled";
+  return lane !== "handled" && (!compact || lane === "needs_you") && responsesOf(item).length > 0;
+};
+function revealControl(item, actions, compact) {
+  if (offersDrafts(item, compact))
+    return "draft";
+  return laneOf(item) !== "handled" && actions.length > 0 ? "action" : null;
+}
+function Respond({ ctx, item, actions, compact, onDone, focus }) {
+  const fill = emphasis(item, actions);
+  const takes = revealControl(item, actions, compact);
   const acts = /* @__PURE__ */ jsx11(ServedActions, {
     ctx,
-    actions: handled ? [] : actions,
-    fill: fill.acts,
-    onDone
+    actions: laneOf(item) === "handled" ? [] : actions,
+    fill: fill.acts && !compact,
+    onDone,
+    compact,
+    target: item.title,
+    focus: takes === "action" ? focus : undefined
   }, "acts");
-  const drafts = handled || compact && lane !== "needs_you" ? null : /* @__PURE__ */ jsx11(DraftResponses, {
+  const drafts = offersDrafts(item, compact) ? /* @__PURE__ */ jsx11(DraftResponses, {
     ctx,
     item,
     fill: fill.drafts && !compact,
-    compact
-  }, "drafts");
+    compact,
+    focus: takes === "draft" ? focus : undefined
+  }, "drafts") : null;
+  return fill.cleared ? [drafts, acts] : [acts, drafts];
+}
+function Body({ detail, ...respond }) {
+  const { item } = respond;
+  const iv = ivOf(item);
   return /* @__PURE__ */ jsxs7(Fragment2, {
     children: [
       /* @__PURE__ */ jsx11(Says, {
@@ -3619,7 +3647,9 @@ function Body({ ctx, item, actions, detail, compact, onDone }) {
       iv === null ? null : /* @__PURE__ */ jsx11(Decision, {
         iv
       }, "dec"),
-      fill.cleared ? [drafts, acts] : [acts, drafts],
+      /* @__PURE__ */ jsx11(Respond, {
+        ...respond
+      }, "respond"),
       /* @__PURE__ */ jsx11(MessageStart, {
         item,
         detail
@@ -3634,7 +3664,7 @@ var StillUpdating = ({ snap }) => snap.stillUpdating && snap.detail.state !== "c
   role: "status",
   children: "Still updating. The worker message, comments and history return once the details match this request."
 }) : null;
-function InterventionCard({ ctx, item: listed, variant = "page", actions: actionsOf = servedActions }) {
+function InterventionCard({ ctx, item: listed, variant = "page", actions: actionsOf = servedActions, focus }) {
   const taxonomy = useTaxonomy(ctx);
   const read = useInterventionDetail(ctx, listed);
   const snap = useSnapshot(listed, read.detail, read.busy);
@@ -3685,7 +3715,8 @@ function InterventionCard({ ctx, item: listed, variant = "page", actions: action
           actions: actionsOf(snap.item),
           detail,
           compact: variant === "rail",
-          onDone
+          onDone,
+          focus
         }, "body"),
         /* @__PURE__ */ jsx11(More, {
           item,
@@ -8352,7 +8383,7 @@ function headSub(item, rail, open, taxonomy) {
 var headCtx = (item, open, rail) => open || rail ? null : item.context;
 var railTitle = (item) => presentedIntervention(item)?.headline ?? item.title;
 function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef, taxonomy }) {
-  const ref = useFocusWhen(open, focus);
+  const ref = useFocusWhen(open && !rail, focus);
   const attach = (el) => {
     ref.current = el;
     if (headRef)
@@ -8394,7 +8425,8 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef, taxonomy
   });
 }
 var onRow = () => [];
-function RailDetail({ ctx, item, onShowUnit }) {
+var railActions = (item) => laneOf(item) === "needs_you" ? item.actions : [];
+function RailDetail({ ctx, item, onShowUnit, focus }) {
   const { workstream, unit_key: unitKey } = item;
   const lane = laneOf(item);
   return /* @__PURE__ */ jsxs28(Fragment3, {
@@ -8403,7 +8435,8 @@ function RailDetail({ ctx, item, onShowUnit }) {
         ctx,
         item,
         variant: "rail",
-        actions: onRow
+        actions: railActions,
+        focus
       }, "card"),
       /* @__PURE__ */ jsxs28("div", {
         className: "fc2-links",
@@ -8425,8 +8458,12 @@ function RailDetail({ ctx, item, onShowUnit }) {
   });
 }
 var hasActionControl = (item) => item.actions.length > 0;
-var showsActions = (item, rail) => !rail || laneOf(item) === "needs_you";
-var headTakesReveal = (item, rail) => !(showsActions(item, rail) && hasActionControl(item));
+var showsActions = (item, rail, open) => !rail || laneOf(item) === "needs_you" && !open;
+function headTakesReveal(item, rail, open) {
+  if (rail && open)
+    return revealControl(item, railActions(item), true) === null;
+  return !(showsActions(item, rail, open) && hasActionControl(item));
+}
 function ItemActions({ ctx, item, rail, focus }) {
   if (!hasActionControl(item))
     return null;
@@ -8468,7 +8505,7 @@ function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focu
                 bodyId,
                 onToggle,
                 rail,
-                focus: headTakesReveal(item, rail) ? focus : undefined,
+                focus: headTakesReveal(item, rail, open) ? focus : undefined,
                 headRef,
                 taxonomy
               }, "head"),
@@ -8478,7 +8515,7 @@ function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focu
               }, "chips")
             ]
           }, "lead"),
-          showsActions(item, rail) ? /* @__PURE__ */ jsx34(ItemActions, {
+          showsActions(item, rail, open) ? /* @__PURE__ */ jsx34(ItemActions, {
             ctx,
             item,
             rail,
@@ -8492,7 +8529,8 @@ function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focu
         children: rail ? /* @__PURE__ */ jsx34(RailDetail, {
           ctx,
           item,
-          onShowUnit
+          onShowUnit,
+          focus
         }) : /* @__PURE__ */ jsxs28(Fragment3, {
           children: [
             /* @__PURE__ */ jsx34(InterventionCard, {
@@ -11665,10 +11703,7 @@ function groupsOf(items, grouped) {
   return [{ key: "mine", label: "In this chat", items: mine }, { key: "other", label: "Other chats", items: other }].filter((g) => g.items.length > 0);
 }
 var isMarked = (rows) => rows.some((r) => typeof r.in_session === "boolean");
-function useOpenIds() {
-  const [ids, setIds] = useState([]);
-  return { has: (id) => ids.includes(id), toggle: (id) => setIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]) };
-}
+var opensOnReveal = (item) => item.kind === "reply_blocked";
 function GroupRows({ ctx, taxonomy, reveal, revealRefs, onShowUnit, group, open }) {
   const [unfolded, setUnfolded] = useState(false);
   const all = group.items;
@@ -11690,7 +11725,7 @@ function GroupRows({ ctx, taxonomy, reveal, revealRefs, onShowUnit, group, open 
         ctx,
         item: i,
         variant: "rail",
-        open: open.has(i.id),
+        open: open.has(i.id) || i.id === reveal?.itemId && opensOnReveal(i),
         onToggle: () => open.toggle(i.id),
         taxonomy: taxonomy ?? undefined,
         onShowUnit,
@@ -11747,9 +11782,21 @@ function useConsumeReveal(reveal, items, absent, onRevealed) {
   }, [at, found, absent]);
   return { row, head };
 }
+function useRevealOpens(reveal, items, open) {
+  const addRef = useRef(open.add);
+  useEffect(() => {
+    addRef.current = open.add;
+  });
+  const id = reveal !== null && items.some((i) => i.id === reveal.itemId && opensOnReveal(i)) ? reveal.itemId : null;
+  const at = reveal?.at ?? null;
+  useEffect(() => {
+    if (id !== null)
+      addRef.current(id);
+  }, [id, at]);
+}
 function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }) {
-  const open = useOpenIds();
   const revealRefs = useConsumeReveal(rest.reveal, items, absent, onRevealed);
+  useRevealOpens(rest.reveal, items, rest.open);
   const others = scope === "session" && outside !== null && outside > 0 ? outside : 0;
   if (items.length === 0) {
     return others === 0 ? null : /* @__PURE__ */ jsx49("p", {
@@ -11776,8 +11823,7 @@ function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, .
         children: groupsOf(items, scope === "global" && isMarked(items)).map((g) => /* @__PURE__ */ jsx49(GroupRows, {
           ...rest,
           revealRefs,
-          group: g,
-          open
+          group: g
         }, g.key))
       }, "l"),
       others === 0 ? null : /* @__PURE__ */ jsx49("div", {
@@ -11805,8 +11851,7 @@ function Maintenance(p) {
   });
 }
 var QUIET_ID = { handled: "fc2-handled-list", maintenance: "fc2-maintenance-list" };
-function QuietLane({ ctx, items, taxonomy, onShowUnit, lane, label }) {
-  const open = useOpenIds();
+function QuietLane({ ctx, items, taxonomy, onShowUnit, open, lanes, lane, label }) {
   if (items.length === 0)
     return null;
   return /* @__PURE__ */ jsx49("div", {
@@ -11816,6 +11861,8 @@ function QuietLane({ ctx, items, taxonomy, onShowUnit, lane, label }) {
     children: /* @__PURE__ */ jsx49(Disclosure, {
       id: QUIET_ID[lane],
       summary: `${label} · ${items.length}`,
+      open: lanes.has(lane),
+      onToggle: () => lanes.toggle(lane),
       children: /* @__PURE__ */ jsx49("ul", {
         className: "fc2-items fc2-handled-list",
         children: items.map((i) => /* @__PURE__ */ jsx49(InboxItem, {
@@ -12265,6 +12312,8 @@ function useUnits(ctx) {
 }
 function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }) {
   const units = useUnits(list.ctx);
+  const open = usePersistedSet(list.ctx, "rail.items", OPEN_MAX);
+  const lanes = usePersistedSet(list.ctx, "rail.lanes", 2);
   const outside = list.scope === "session" ? box.summary.outside_need_you_count ?? null : null;
   const stack = /* @__PURE__ */ jsx52(NeedsStack, {
     ctx: list.ctx,
@@ -12276,7 +12325,8 @@ function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }) {
     reveal,
     absent,
     onRevealed,
-    onShowUnit: units.show
+    onShowUnit: units.show,
+    open
   }, "needs");
   if (list.data.total_count === 0 && box.items.length === 0) {
     return /* @__PURE__ */ jsxs45("div", {
@@ -12308,13 +12358,17 @@ function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }) {
         ctx: list.ctx,
         items: inLane(box.items, "handled"),
         taxonomy: list.taxonomy,
-        onShowUnit: units.show
+        onShowUnit: units.show,
+        open,
+        lanes
       }, "handled"),
       /* @__PURE__ */ jsx52(Maintenance, {
         ctx: list.ctx,
         items: inLane(box.items, "maintenance"),
         taxonomy: list.taxonomy,
-        onShowUnit: units.show
+        onShowUnit: units.show,
+        open,
+        lanes
       }, "maintenance"),
       /* @__PURE__ */ jsx52(Workstreams, {
         ...list,

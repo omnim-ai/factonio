@@ -589,6 +589,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-item[data-variant="rail"] .fc2-iv { gap: 14px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-item[data-variant="rail"] .fc2-iv-opts { gap: 8px; }
 .fc2-item[data-variant="rail"] .fc2-iv-resp { gap: 6px; }
+/* An opened rail item's actions sit in its card, after the brief, aligned with it. */
+.fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }
 /* An open item reads as one block, as an open unit does: the same tint, nothing else. */
 .fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
 .fc2-item[data-variant="rail"] .fc2-iv-more .fc2-disc-body:not([hidden]) { padding: 2px 0 8px; }

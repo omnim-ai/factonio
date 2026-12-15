@@ -16,7 +16,7 @@ import { plural } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, InterventionConditionV2, TaxonomyResponse } from '../../types/api.generated'
 import { NavLink } from '../rail/NavLink'
 import { ArchiveWorkstream } from '../rail/WorkstreamMenu'
-import { InterventionCard, presentedIntervention, typeLabel } from './InterventionCard'
+import { InterventionCard, presentedIntervention, revealControl, typeLabel } from './InterventionCard'
 import { createdAgo } from './text'
 
 interface ItemLink { readonly label: string; readonly href: string }
@@ -113,11 +113,12 @@ const headCtx = (item: InboxItemV2, open: boolean, rail: boolean) => (open || ra
  * item's title. */
 const railTitle = (item: InboxItemV2) => presentedIntervention(item)?.headline ?? item.title
 
-/** The toggle row; an opened (routed) item scrolls into view and takes focus on its head, once per opening (or per
- * `focus`, a reveal of an item without an action control). In the
+/** The toggle row; an opened (routed) page item scrolls into view and takes focus on its head, once per opening (or
+ * per `focus`, a reveal of an item without an action control). In the
  * rail the head is the headline in full and, closed, one summary line (`headSub`); opened, its card says the rest. */
 function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef, taxonomy }: HeadProps) {
-  const ref = useFocusWhen<HTMLButtonElement>(open, focus)
+  // In the rail an item opens by its own head (already focused) or by a reveal, whose focus goes to its card.
+  const ref = useFocusWhen<HTMLButtonElement>(open && !rail, focus)
   const attach = (el: HTMLButtonElement | null) => {
     ref.current = el
     if (headRef) headRef.current = el
@@ -138,17 +139,20 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef, taxonomy
 /** Opens an item's unit in the sidebar (its Signal Spine, scrolled into view); never navigates. */
 export type ShowUnit = (workstream: string, unitKey: string) => void
 
-/** An item's served actions have one owner, its row (`ItemActions`, as on the closed row), so its opened card offers none. */
+/** On the page an item's served actions have one owner, its row (`ItemActions`), so its opened card offers none. */
 const onRow = (): readonly ActionV2[] => []
+/** In the rail a needs-you item's served actions sit on its closed row and, opened, in its card after the brief (one
+ * owner at a time); other lanes act in `Work`. */
+const railActions = (item: InboxItemV2): readonly ActionV2[] => (laneOf(item) === 'needs_you' ? item.actions : [])
 
-/** The rail item's expanded body: its intervention card (the rail variant: no draft outside Needs you; opening it
- * reads its detail), then `Show unit` and the one way out (`↗`). A maintenance item shows its gate in `Work`, where
- * its actions live. */
-function RailDetail({ ctx, item, onShowUnit }: { ctx: PluginContext; item: InboxItemV2; onShowUnit: ShowUnit | undefined }) {
+/** The rail item's expanded body: its intervention card (the rail variant: its actions after the brief, no draft
+ * outside Needs you; opening it reads its detail; a reveal's `focus` goes to its first draft, else its first action),
+ * then `Show unit` and the one way out (`↗`). A maintenance item shows its gate in `Work`, where its actions live. */
+function RailDetail({ ctx, item, onShowUnit, focus }: { ctx: PluginContext; item: InboxItemV2; onShowUnit: ShowUnit | undefined; focus: unknown }) {
   const { workstream, unit_key: unitKey } = item
   const lane = laneOf(item)
   return <>
-    <InterventionCard key="card" ctx={ctx} item={item} variant="rail" actions={onRow} />
+    <InterventionCard key="card" ctx={ctx} item={item} variant="rail" actions={railActions} focus={focus} />
     <div key="links" className="fc2-links">
       {onShowUnit && workstream && unitKey && lane !== 'maintenance'
         ? <button key="unit" type="button" className="fc2-link" data-action="show-unit" onClick={() => onShowUnit(workstream, unitKey)}>{'Show unit'}</button>
@@ -160,10 +164,15 @@ function RailDetail({ ctx, item, onShowUnit }: { ctx: PluginContext; item: Inbox
 
 /** With any served action, the item has an action control to focus (draft buttons sit in the opened item). */
 const hasActionControl = (item: InboxItemV2) => item.actions.length > 0
-/** In the rail only a needs-you item acts (maintenance actions live in `Work`); a reveal of an item with no action
- * control focuses its head. */
-const showsActions = (item: InboxItemV2, rail: boolean) => !rail || laneOf(item) === 'needs_you'
-const headTakesReveal = (item: InboxItemV2, rail: boolean) => !(showsActions(item, rail) && hasActionControl(item))
+/** In the rail only a closed needs-you row shows its actions (opened, its card does; maintenance actions live in
+ * `Work`). */
+const showsActions = (item: InboxItemV2, rail: boolean, open: boolean) => !rail || (laneOf(item) === 'needs_you' && !open)
+/** A reveal focuses the first control in front: an opened rail item's card control (`revealControl`), else a row
+ * action, else the head. */
+function headTakesReveal(item: InboxItemV2, rail: boolean, open: boolean): boolean {
+  if (rail && open) return revealControl(item, railActions(item), true) === null
+  return !(showsActions(item, rail, open) && hasActionControl(item))
+}
 
 interface ActionsProps { ctx: PluginContext; item: InboxItemV2; rail: boolean; focus: unknown }
 
@@ -201,11 +210,11 @@ export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page
   return <li ref={rowRef} className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-lane={laneOf(item)} data-open={open ? 'true' : 'false'}>
     <div key="main" className="fc2-item-main">
       <div key="lead" className="fc2-item-lead">
-        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} focus={headTakesReveal(item, rail) ? focus : undefined} headRef={headRef} taxonomy={taxonomy} />
+        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} focus={headTakesReveal(item, rail, open) ? focus : undefined} headRef={headRef} taxonomy={taxonomy} />
         {rail ? null : <Chips key="chips" item={item} taxonomy={taxonomy} />}
       </div>
-      {showsActions(item, rail) ? <ItemActions key="act" ctx={ctx} item={item} rail={rail} focus={focus} /> : null}
+      {showsActions(item, rail, open) ? <ItemActions key="act" ctx={ctx} item={item} rail={rail} focus={focus} /> : null}
     </div>
-    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} onShowUnit={onShowUnit} /> : <><InterventionCard key="card" ctx={ctx} item={item} actions={onRow} /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
+    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} onShowUnit={onShowUnit} focus={focus} /> : <><InterventionCard key="card" ctx={ctx} item={item} actions={onRow} /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
   </li>
 }
