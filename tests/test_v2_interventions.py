@@ -292,21 +292,30 @@ class TestBindAndBrief(unittest.TestCase):
                 {"repo": "acme-api", "files": names[:size]}]})]))
             self.assertEqual(boundary["condition"]["facts"], names[:size])
 
-    def test_nested_checkouts_attribute_to_the_deepest_registered_root_whatever_the_slug_order(self):
+    def test_repo_of_names_only_a_registered_root_or_a_worktree_git_lists(self):
+        import tempfile
+
         from factonio.projections.intervention_reads import repo_of
-        for outer, inner in (("a-outer", "z-inner"), ("z-outer", "a-inner")):
-            registry = {outer: {"path": "/repos/project"}, inner: {"path": "/repos/project/vendor/inner/"}}
-            for reg in (registry, dict(reversed(list(registry.items())))):
-                self.assertEqual(repo_of("/repos/project/vendor/inner", reg), inner)
-                self.assertEqual(repo_of("/repos/project/vendor/inner/.worktrees/t_1", reg), inner)
-                self.assertEqual(repo_of("/repos/project/.worktrees/t_1", reg), outer)
-                self.assertEqual(repo_of("/repos/project/vendor/innerx", reg), outer)
-                self.assertIsNone(repo_of("/repos/other", reg))
-        tied = {"a": {"path": "/repos/project"}, "b": {"path": "/repos/project/"}, "c": {"path": "/repos"}}
-        self.assertIsNone(repo_of("/repos/project/.worktrees/t_1", tied))
-        self.assertEqual(repo_of("/repos/x", tied), "c")
-        for bad in (None, "", "repos/project", 3):
-            self.assertIsNone(repo_of(bad, tied))
+        with tempfile.TemporaryDirectory() as tmp:
+            outer, inner = os.path.join(tmp, "project"), os.path.join(tmp, "project", "vendor", "inner")
+            for root in (outer, inner):
+                os.makedirs(os.path.join(root, ".git"))
+            _list_worktree(outer, os.path.join(outer, ".worktrees", "t_1"))
+            _list_worktree(inner, os.path.join(inner, ".worktrees", "t_1"), relative=True)
+            for a, b in (("a-outer", "z-inner"), ("z-outer", "a-inner")):
+                registry = {a: {"path": outer}, b: {"path": inner + "/"}}
+                for reg in (registry, dict(reversed(list(registry.items())))):
+                    self.assertEqual(repo_of(inner, reg), b)
+                    self.assertEqual(repo_of(f"{inner}/.worktrees/t_1", reg), b)
+                    self.assertEqual(repo_of(f"{outer}/.worktrees/t_1", reg), a)
+                    self.assertEqual(repo_of(outer, reg), a)
+                    for other in (f"{outer}/vendor", f"{inner}x", f"{outer}/.worktrees/t_2", f"{inner}/.worktrees",
+                                  f"{inner}/..", f"{outer}/vendor/../vendor/inner", tmp, "/repos/other"):
+                        self.assertIsNone(repo_of(other, reg), other)
+            tied = {"a": {"path": outer}, "b": {"path": outer + "/"}}
+            self.assertIsNone(repo_of(outer, tied))
+            for bad in (None, "", "repos/project", 3, outer + "\0"):
+                self.assertIsNone(repo_of(bad, {"a": {"path": outer}}))
 
     def test_parked_whatever_the_type_and_replies_since(self):
         for block in (None, _block(1, [_row("intervention_request", _request(1))], replies=2)):
@@ -441,6 +450,8 @@ class TestInterventionRoutes(unittest.TestCase):
             ti._register(home)
             local = home / "dev" / "sample"
             paths = [local, local / ".worktrees" / "t_a", local / ".worktrees" / "t_b"]
+            for tree in paths[1:]:
+                _list_worktree(local, tree)
             expected = {}
             for cid, size in (("t_d20", 20), ("t_d21", 21)):
                 run = _seed(home, conn, cid, offset=size)
@@ -1436,6 +1447,15 @@ class TestRecheckCore(unittest.TestCase):
         self.assertIsNone(iv.recheck_target({**event, "run_id": 4}, [raw]))  # an earlier run's report
 
 
+def _list_worktree(root: Any, tree: Any, relative: bool = False) -> None:
+    """Record ``tree`` in ``root``'s own worktree list (``.git/worktrees/<id>/gitdir``), as `git worktree add` does."""
+    entry = os.path.join(root, ".git", "worktrees", os.path.basename(tree))
+    os.makedirs(entry, exist_ok=True)
+    target = os.path.join(tree, ".git")
+    with open(os.path.join(entry, "gitdir"), "w", encoding="utf-8") as fh:
+        fh.write((os.path.relpath(target, entry) if relative else target) + "\n")
+
+
 def _git_checkout(path: Any) -> Any:
     from tests._harness_fixtures import _commit_all, _git
 
@@ -1577,15 +1597,18 @@ class TestRecheckRoute(unittest.TestCase):
             (outside / "AGENTS.md").write_text("edited\n")
             (local / "inner").mkdir()
             (local / "inner" / "link").symlink_to(outside, target_is_directory=True)
+            (home / "alias").symlink_to(local, target_is_directory=True)
             gitfile = local / ".worktrees" / "t_gf"
             gitfile.mkdir(parents=True)
             (gitfile / "AGENTS.md").write_text("edited\n")
             (gitfile / ".git").write_text(f"gitdir: {outside / '.git'}\n")
+            _list_worktree(local, gitfile)
             cases = {"t_out": [outside], "t_sym": [local / "inner" / "link"], "t_mix": [local, outside],
-                     "t_rel": ["dev/sample"]}
+                     "t_rel": ["dev/sample"], "t_sub": [local / "inner"], "t_dot": [f"{local}/inner/.."],
+                     "t_alias": [home / "alias"], "t_unl": [local / ".worktrees" / "t_unlisted"]}
             for n, (cid, paths) in enumerate(cases.items()):
                 _drift(home, conn, cid, paths, offset=n)
-            _drift(home, conn, "t_gf", [gitfile], offset=9)
+            _drift(home, conn, "t_gf", [gitfile], offset=20)
             items = _items()
             with mock.patch("factonio.foundation.git_cli.run_git_ro", side_effect=AssertionError("git ran")):
                 for cid in cases:
@@ -1595,13 +1618,62 @@ class TestRecheckRoute(unittest.TestCase):
                         self.assertEqual(item["actions"], [])
                         status, res = _recheck(item["id"], {})
                         self.assertEqual((status, res["detail"]["code"]), (409, "not_recheckable"))
-                # a registered worktree path whose gitfile points outside: served, but never read
+                        detail = fx._client()[1].get(f"{fx.API}/v2/inbox/{item['id']}").json()["item"]
+                        self.assertEqual((detail["intervention"]["condition"]["repo"], detail["actions"]), (None, []))
+                # a worktree git lists whose gitfile points outside: served, but never read
                 self.assertEqual(items["t_gf"]["intervention"]["condition"]["repo"], "acme-sample")
                 status, res = _recheck(items["t_gf"]["id"], {})
             self.assertEqual((status, res["check"]), (200, "unavailable"))
             self.assertEqual([r["card_id"] for r in _rows("t_gf")], ["t_gf"])
             for cid in cases:
                 self.assertEqual(_rows(cid), [])
+
+    def test_git_storage_redirected_outside_the_registered_checkout_is_never_read(self):
+        with _store() as (home, conn):
+            ti._register(home)
+            local = home / "dev" / "sample"
+            shutil.rmtree(local)
+            _git_checkout(local)
+            outside = _git_checkout(home / "outside")
+            (outside / "AGENTS.md").write_text("edited\n")
+            redirects = {  # each pointer resolved before git runs
+                "commondir": lambda: (local / ".git" / "commondir").write_text(f"{outside / '.git'}\n"),
+                "relative": lambda: (local / ".git" / "commondir").write_text("../../outside/.git\n"),
+                "garbled": lambda: (local / ".git" / "commondir").write_text("a\nb\n"),
+                "alternates": lambda: (local / ".git" / "objects" / "info" / "alternates").write_text(
+                    f"{outside / '.git' / 'objects'}\n"),
+            }
+            for n, (name, redirect) in enumerate(redirects.items()):
+                with self.subTest(redirect=name):
+                    redirect()
+                    _drift(home, conn, f"t_cd{n}", [local], offset=n)
+                    item = _items()[f"t_cd{n}"]
+                    self.assertEqual(item["intervention"]["condition"]["repo"], "acme-sample")
+                    with mock.patch("factonio.foundation.git_cli.run_git_ro", side_effect=AssertionError("git ran")):
+                        status, res = _recheck(item["id"], {})
+                    self.assertEqual((status, res["check"]), (200, "unavailable"))
+                    for leftover in ("commondir", "objects/info/alternates"):
+                        (local / ".git" / leftover).unlink(missing_ok=True)
+
+    def test_an_embedded_repository_without_gitmodules_is_unavailable_never_cleared(self):
+        from tests._harness_fixtures import _commit_all, _git
+
+        with _store() as (home, conn):
+            ti._register(home)
+            local = home / "dev" / "sample"
+            shutil.rmtree(local)
+            _git_checkout(local)
+            nested = _git_checkout(local / "nested")
+            _commit_all(local, "embed")  # a mode-160000 gitlink, no .gitmodules
+            self.assertIn("160000", _git(local, "ls-files", "-s", "nested"))
+            self.assertFalse((local / ".gitmodules").exists())
+            (nested / "AGENTS.md").write_text("edited inside\n")
+            _drift(home, conn, "t_emb", [local])
+            item_id = _items()["t_emb"]["id"]
+            status, res = _recheck(item_id, {})
+            self.assertEqual((status, res["check"]), (200, "unavailable"))
+            brief = _items()["t_emb"]["intervention"]
+            self.assertEqual((brief["condition"]["check"], brief["responses"]), ("unavailable", []))
 
     def test_a_linked_worktree_of_the_registered_checkout_is_read(self):
         from tests._harness_fixtures import _git
@@ -1705,6 +1777,7 @@ class TestRecheckRoute(unittest.TestCase):
         with _store() as (home, conn):
             ti._register(home)
             local = home / "dev" / "sample"  # a stub `.git` directory: git cannot read it
+            _list_worktree(local, local / ".worktrees" / "missing")  # listed by git, gone from disk
             _drift(home, conn, "t_un", [local, local / ".worktrees" / "missing"])
             status, res = _recheck(_items()["t_un"]["id"], {})
             self.assertEqual((status, res["check"]), (200, "unavailable"))

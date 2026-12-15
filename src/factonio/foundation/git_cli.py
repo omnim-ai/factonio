@@ -316,16 +316,30 @@ def _config_env(env: Mapping[str, str], pairs: list[tuple[str, str]]) -> dict[st
     return {**out, "GIT_CONFIG_COUNT": str(len(pairs)), "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
 
 
+def hidden_index_entries(ls_files_z: bytes) -> list[str]:
+    """Pure: the paths in ``git ls-files -z -s -v`` output whose edits ``git status`` would not show: gitlinks (mode
+    ``160000``: a submodule or embedded repository, with or without ``.gitmodules``) and entries marked
+    assume-unchanged (a lowercase tag) or skip-worktree (``S``). Unparseable records count as hidden."""
+    out = []
+    for record in os.fsdecode(ls_files_z).split("\0"):
+        if not record:
+            continue
+        meta, tab, path = record.partition("\t")
+        fields = meta.split(" ")
+        if not tab or len(fields) != 4 or fields[1] == "160000" or fields[0] == "S" or fields[0].islower():
+            out.append(path or record)
+    return out
+
+
 def inert_status_paths(checkout: Path, *, timeout: float = 10, runner: Optional[Runner] = None) -> tuple[str, ...]:
     """The modified or staged tracked files of ``checkout`` (an absolute directory with its own ``.git`` entry), read
-    without running anything the checkout configures and without taking locks: `INERT_GIT_CONFIG`, every configured
-    ``filter.<driver>`` neutralized (listed by a ``git config`` read first) and submodule working trees not entered
-    (``--ignore-submodules=dirty``: git would run each submodule's own filters there). ``RuntimeError`` when git
-    cannot run, times out or fails, and when it finds nothing in a checkout with a ``.gitmodules`` file (an edit
-    inside a submodule working tree is not seen, so "nothing modified" cannot be confirmed).
+    without running anything the checkout configures and without taking locks: `INERT_GIT_CONFIG` and every
+    configured ``filter.<driver>`` neutralized (listed by a ``git config`` read first). ``RuntimeError`` when git
+    cannot run, times out or fails, and when the index holds an entry whose edits status would not show
+    (`hidden_index_entries`: nested repositories are never entered, so "nothing modified" cannot be confirmed).
 
-    shortcut: with filters off, a stat-dirty file whose clean filter (e.g. Git LFS) normalizes it reads as modified;
-    a gitlink without a ``.gitmodules`` entry is not detected. Upgrade to per-submodule inert reads if either matters."""
+    shortcut: with filters off, a stat-dirty file whose clean filter (e.g. Git LFS) normalizes it reads as modified
+    (errs toward ``present``, never ``cleared``); upgrade to per-filter inert reads if that misleads owners."""
     if not checkout.is_absolute():
         raise RuntimeError("checkout path is not absolute")
     try:
@@ -341,15 +355,18 @@ def inert_status_paths(checkout: Path, *, timeout: float = 10, runner: Optional[
     drivers = sorted({key.rpartition(".")[0] for key in os.fsdecode(listed.stdout).split("\0") if key})
     pairs += [(f"{d}.{k}", v) for d in drivers for k, v in (("clean", ""), ("smudge", ""), ("process", ""),
                                                              ("required", "false"))]
-    proc = run_git_ro([*where, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=dirty"],
+    index = run_git_ro([*where, "ls-files", "-z", "-s", "-v"], cwd=checkout, env=_config_env(env, pairs), text=False,
+                       timeout=timeout, runner=runner, capture_errors=True)
+    if index.returncode != 0:
+        raise RuntimeError(f"git ls-files exited {index.returncode}")
+    if hidden_index_entries(index.stdout):
+        raise RuntimeError("the index holds entries whose edits git status does not show")
+    proc = run_git_ro([*where, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=all"],
                       cwd=checkout, env=_config_env(env, pairs), text=False, timeout=timeout, runner=runner,
                       capture_errors=True)
     if proc.returncode != 0:
         raise RuntimeError(f"git status exited {proc.returncode}")
-    paths = tuple(sorted({path for _, path in parse_status_z(proc.stdout.decode("utf-8", "replace"))}))
-    if not paths and os.path.lexists(checkout / ".gitmodules"):
-        raise RuntimeError("submodule working trees were not inspected")
-    return paths
+    return tuple(sorted({path for _, path in parse_status_z(proc.stdout.decode("utf-8", "replace"))}))
 
 
 def git_err(proc: subprocess.CompletedProcess, what: str) -> str:

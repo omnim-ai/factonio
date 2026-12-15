@@ -189,36 +189,50 @@ class RecheckRefused(Exception):
         self.status, self.code, self.message = status, code, message
 
 
-def _gitdir_targets(checkout: Path) -> Optional[list[str]]:
-    """The directories git reads for a checkout: its ``.git`` directory, or a gitfile's ``gitdir:`` target plus that
-    directory's ``commondir`` (a linked worktree's main ``.git``), each relative paths resolved; ``None`` when the
-    entry is anything else or cannot be read."""
-    entry = checkout / ".git"
-    if entry.is_dir() and not entry.is_symlink():
-        return [str(entry)]
+def _one_line(path: Path) -> Optional[str]:
+    """The single line of a git pointer file (``.git`` gitfile, ``commondir``), else ``None``."""
     try:
-        text = entry.read_text(encoding="utf-8", errors="strict") if entry.is_file() else ""
-        head, _, rest = text.partition("\n")
-        if not head.startswith("gitdir: ") or rest.strip() or "\0" in head:
-            return None
-        gitdir = os.path.join(checkout, head[len("gitdir: "):].strip())
-        common = Path(gitdir, "commondir")
-        shared = common.read_text(encoding="utf-8", errors="strict").strip() if common.is_file() else None
+        text = path.read_text(encoding="utf-8", errors="strict")
     except (OSError, UnicodeDecodeError):
         return None
-    if shared is not None and (not shared or "\0" in shared or "\n" in shared):
-        return None
-    return [gitdir, *([os.path.join(gitdir, shared)] if shared else [])]
+    line = text[:-1] if text.endswith("\n") else text
+    return line.strip() if line.strip() and "\n" not in line and "\0" not in line else None
+
+
+def _storage_contained(checkout: Path, storage: str) -> bool:
+    """Whether every git directory a read of ``checkout`` uses is the registered checkout's own git ``storage``:
+    its git dir (a ``.git`` directory, or a gitfile's ``gitdir:`` target) is ``storage`` or ``storage/worktrees/<id>``,
+    that git dir's common dir (``commondir``, if any) resolves to ``storage``, and ``storage`` borrows no object
+    store (``objects/info/alternates``). Every pointer is resolved before git runs; anything else is ``False``."""
+    entry = checkout / ".git"
+    if entry.is_dir() and not entry.is_symlink():
+        gitdir = os.path.realpath(entry)
+    else:
+        line = _one_line(entry) if entry.is_file() and not entry.is_symlink() else None
+        if line is None or not line.startswith("gitdir: "):
+            return False
+        gitdir = os.path.realpath(os.path.join(checkout, line[len("gitdir: "):].strip()))
+    if gitdir != storage and os.path.dirname(gitdir) != os.path.join(storage, "worktrees"):
+        return False
+    pointer = Path(gitdir, "commondir")
+    if os.path.lexists(pointer):
+        shared = _one_line(pointer)
+        common = os.path.realpath(os.path.join(gitdir, shared)) if shared is not None else None
+    else:
+        common = gitdir
+    return common == storage and not os.path.lexists(os.path.join(storage, "objects", "info", "alternates"))
 
 
 def _modified_now(path: str, slug: str, registry: dict[str, Any]) -> Optional[tuple[str, ...]]:
-    """The modified tracked files of one reported checkout now, or ``None`` (unavailable): the path, its resolved
-    target and every git directory it uses must resolve to the registered ``slug`` (`intervention_reads.repo_of`
-    checks a path as written and symlink-resolved), so no read leaves that Repository's checkouts; git itself runs
-    inert (`git_cli.inert_status_paths`)."""
+    """The modified tracked files of one reported checkout now, or ``None`` (unavailable): the path must be the
+    registered ``slug``'s checkout or one of its listed worktrees (`intervention_reads.repo_of`), and every git
+    directory it uses that checkout's own storage (`_storage_contained`), so no read leaves that Repository; git
+    itself runs inert (`git_cli.inert_status_paths`)."""
+    storage = _intervention_reads.git_storage(slug, registry)
+    if storage is None or _intervention_reads.repo_of(path, registry) != slug:
+        return None
     checkout = Path(os.path.realpath(path))
-    gitdirs = _gitdir_targets(checkout) if checkout.is_dir() else None
-    if gitdirs is None or any(_intervention_reads.repo_of(p, registry) != slug for p in [str(checkout), *gitdirs]):
+    if not checkout.is_dir() or not _storage_contained(checkout, storage):
         return None
     try:
         return _git_cli.inert_status_paths(checkout, timeout=_RECHECK_GIT_TIMEOUT_S)

@@ -419,6 +419,16 @@ class TestGitCli(unittest.TestCase):
         text = "R  new.txt\0old.txt\0 M a b.py\0?? x\0!! build/\0"
         self.assertEqual(git_cli.parse_status_z(text), [("R ", "new.txt"), (" M", "a b.py"), ("??", "x"), ("!!", "build/")])
 
+    def test_hidden_index_entries_flags_gitlinks_and_status_hiding_flags(self):
+        from factonio.foundation.git_cli import hidden_index_entries
+
+        oid = "0" * 40
+        raw = (f"H 100644 {oid} 0\ta b.py\0H 160000 {oid} 0\tnested\0h 100644 {oid} 0\tassumed\0"
+               f"S 100644 {oid} 0\tskipped\0H 120000 {oid} 0\tlink\0garbage\0").encode()
+        self.assertEqual(hidden_index_entries(raw), ["nested", "assumed", "skipped", "garbage"])
+        self.assertEqual(hidden_index_entries(f"H 100644 {oid} 0\tok\0".encode()), [])
+        self.assertEqual(hidden_index_entries(b""), [])
+
     def test_dirty_status_entries_tolerates_only_untracked_top_level_worktrees(self):
         from factonio.foundation.git_cli import MANAGED_WORKTREES_DIR, dirty_status_entries
 
