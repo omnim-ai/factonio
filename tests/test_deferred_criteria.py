@@ -310,14 +310,15 @@ class SkillVocabularyParity(unittest.TestCase):
 
     def test_every_documented_example_defers_only_the_enforced_aggregate(self):
         """Each documented deferral parses with ``deferred_kinds``, and no ``forge_checks`` example names a specific
-        workflow or check: the gates enforce only the aggregate, named checks are the forge's branch protection."""
+        workflow or check: the gates enforce only the aggregate, named checks are the forge's branch protection (the
+        named-check example records one only as a deferral-only ``inconclusive``, `NamedCheckRecovery`)."""
         entries: list[dict[str, Any]] = []
         for path in sorted((PLUGIN_ROOT / "skills").glob("*/**/*.md")) + sorted((PLUGIN_ROOT / "docs").glob("*.md")):
             text = path.read_text(encoding="utf-8")
             entries += [{"kind": k, "criterion": c, "at": path.name}
                         for k, c in re.findall(r"^\s*- \[ \] `(\w+)`: (.+)$", text, re.M)]
             for block in re.findall(r"```json\n(.*?)```", text, re.S):
-                if DEFERRED_CRITERIA_FIELD in block:
+                if DEFERRED_CRITERIA_FIELD in block and json.loads(block) != named_check_example():
                     entries += [{**e, "at": path.name} for e in json.loads(block)[DEFERRED_CRITERIA_FIELD]]
         self.assertGreaterEqual(len(entries), 4)
         for entry in entries:
@@ -329,21 +330,113 @@ class SkillVocabularyParity(unittest.TestCase):
                     self.assertRegex(entry["criterion"], r"SUCCESS.*none failed or pending")
 
 
-    def test_named_check_criterion_fails_closed_never_deferred(self):
-        """A named-check criterion never vanishes from the Verdict: Behavior Check lists it as verified-unreachable
-        (``inconclusive``), and the Orchestrator and Define references say how the contract is amended."""
-        limit = "verified-unreachable: <criterion> - named forge check; belongs to branch protection"
-        for skill, rel in (("verify-behavior", PARITY_SKILLS["verify-behavior"]), ("orchestrator", PARITY_SKILLS["orchestrator"])):
+    def test_named_check_rule_reuses_the_deferral_path(self):
+        """A named-check criterion is a deferral-only ``inconclusive`` (never ``pass``), and the Orchestrator and
+        Define references say how the contract is amended so a later aggregate deferral supersedes it."""
+        limit = ("named forge check: <criterion> - aggregate forge_checks only; named-check enforcement belongs to "
+                 "branch protection")
+        for skill in ("verify-behavior", "orchestrator"):
             with self.subTest(skill=skill):
-                self.assertIn(limit, (PLUGIN_ROOT / "skills" / skill / rel).read_text(encoding="utf-8"))
-        ref = (PLUGIN_ROOT / "skills" / "verify-behavior" / PARITY_SKILLS["verify-behavior"]).read_text(encoding="utf-8")
+                self.assertIn(limit, (PLUGIN_ROOT / "skills" / skill / PARITY_SKILLS[skill]).read_text(encoding="utf-8"))
+        ref = _reference("verify-behavior")
         rule = next(line for line in ref.splitlines() if line.startswith("- **Named-check criterion**"))
-        for phrase in ("never defer it as `forge_checks`", f"never set `{INCONCLUSIVE_CAUSE_FIELD}`",
-                       "never return `pass`", "`inconclusive` (outranked by `reject`)"):
+        for phrase in ("never return `pass`", f'`{INCONCLUSIVE_CAUSE_FIELD}: "{INCONCLUSIVE_CAUSE_DEFERRED}"`',
+                       '{"kind": "forge_checks", "criterion": <the criterion text>}', "A `reject` outranks it"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, rule)
-        define = (PLUGIN_ROOT / "skills" / "define" / PARITY_SKILLS["define"]).read_text(encoding="utf-8")
-        self.assertIn("never as a criterion or deferral: Behavior Check fails such a criterion closed", define)
+        self.assertNotIn("never set `inconclusive_cause`", rule)
+        self.assertIn("Behavior Check returns a deferral-only `inconclusive` for it", _reference("define"))
+
+
+def _reference(skill: str) -> str:
+    return (PLUGIN_ROOT / "skills" / skill / PARITY_SKILLS[skill]).read_text(encoding="utf-8")
+
+
+def _section_json(heading: str) -> list[dict[str, Any]]:
+    section = _reference("verify-behavior").split(f"\n## {heading}", 1)[1].split("\n## ", 1)[0]
+    return [json.loads(m) for m in re.findall(r"```json\n(.*?)```", section, re.S)]
+
+
+def named_check_example() -> dict[str, Any]:
+    (meta,) = _section_json("Named-check criteria")
+    return meta
+
+
+def aggregate_pass_example() -> dict[str, Any]:
+    return next(m for m in _section_json("Merge Gate criteria") if m["verdict"] == "pass")
+
+
+def _meta(meta: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in meta.items() if k != "verdict"}
+
+
+class NamedCheckRecovery(unittest.TestCase):
+    """The documented named-check recovery (amend the contract, re-verify the same SHA) runs through the real
+    supersession: the earlier named-check ``inconclusive`` stops blocking only via the deferral path."""
+
+    def test_named_check_example_is_a_well_formed_forge_checks_deferral(self):
+        meta = named_check_example()
+        self.assertEqual(meta["verdict"], "inconclusive")
+        self.assertEqual(meta[INCONCLUSIVE_CAUSE_FIELD], INCONCLUSIVE_CAUSE_DEFERRED)
+        self.assertEqual(deferred_kinds(meta), frozenset({"forge_checks"}))
+        (entry,) = meta[DEFERRED_CRITERIA_FIELD]
+        self.assertRegex(entry["criterion"], r"\.ya?ml")
+        self.assertIn(f"named forge check: {entry['criterion']} - aggregate forge_checks only; named-check "
+                      "enforcement belongs to branch protection", meta["disclosed_limits"])
+
+    def _lanes(self, earlier: dict[str, Any], later: dict[str, Any]) -> list[dict[str, Any]]:
+        return [_lane("old", "inconclusive", 100, **_meta(earlier)), _lane("new", "pass", 101, **_meta(later)),
+                _lane("code", "pass", 100, phase="verify-code")]
+
+    def test_a_later_aggregate_deferring_pass_supersedes_the_named_check_card(self):
+        self.assertEqual(superseded_card_ids(self._lanes(named_check_example(), aggregate_pass_example())),
+                         frozenset({"old"}))
+
+    def test_negative_controls_keep_the_earlier_card_blocking(self):
+        no_cause = {k: v for k, v in named_check_example().items() if k != INCONCLUSIVE_CAUSE_FIELD}
+        no_defer = {k: v for k, v in aggregate_pass_example().items() if k != DEFERRED_CRITERIA_FIELD}
+        for name, (earlier, later) in {"no inconclusive_cause": (no_cause, aggregate_pass_example()),
+                                       "later pass defers nothing": (named_check_example(), no_defer)}.items():
+            with self.subTest(name):
+                self.assertEqual(superseded_card_ids(self._lanes(earlier, later)), frozenset())
+
+    def test_local_branch_status_is_verified_only_after_the_superseding_pass(self):
+        """End to end through `local_branch_verification_status` on a real (isolated) `kanban.db`."""
+        from factonio.verification.panel import local_branch_verification_status
+        from tests._env import isolated_hermes_home
+        from tests._repo_fixtures import _complete
+
+        sha, branch = "a" * 40, "feat/named"
+        cases = {"recovered": (named_check_example(), aggregate_pass_example(), True),
+                 "no inconclusive_cause": ({k: v for k, v in named_check_example().items()
+                                            if k != INCONCLUSIVE_CAUSE_FIELD}, aggregate_pass_example(), False),
+                 "later pass defers nothing": (named_check_example(), {k: v for k, v in aggregate_pass_example().items()
+                                                                     if k != DEFERRED_CRITERIA_FIELD}, False)}
+        for name, (earlier, later, verified) in cases.items():
+            with self.subTest(name), isolated_hermes_home() as home:
+                from hermes_cli import kanban_db as kb
+                from hermes_cli.kanban_db_connect import connect_closing
+
+                body = f"- Repository: `acme/sample`\n- Local branch target: `{branch}` (base=`main`, head=`{sha}`)\n"
+                cards = [("code", "pass", {}, 100), ("behavior", "inconclusive", earlier, 100),
+                         ("behavior", "pass", later, 101)]
+                ids = []
+                for kind, verdict, meta, created_at in cards:
+                    with connect_closing() as conn:
+                        task_id = kb.create_task(conn, title=f"[verify:{kind}] acme/sample@{branch}", body=body,
+                                                 assignee="factonio", tenant="t-pub",
+                                                 skills=[f"factonio:verify-{kind}"])
+                        conn.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (created_at, task_id))
+                        conn.commit()
+                    _complete(task_id, verdict, phase=f"verify-{kind}", head_sha=sha,
+                              **{k: v for k, v in _meta(meta).items() if k not in ("phase", "head_sha")})
+                    ids.append(task_id)
+                status = local_branch_verification_status(home / "kanban.db", repo="acme/sample", branch=branch,
+                                                          head_sha=sha)
+                self.assertIs(status["verified"], verified, status["reason"])
+                if not verified:
+                    self.assertIn(ids[1], status["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

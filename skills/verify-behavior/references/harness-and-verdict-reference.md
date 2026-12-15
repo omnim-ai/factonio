@@ -177,7 +177,7 @@ A criterion under `### Merge Gate criteria` in the Acceptance Contract needs a p
 - Never execute or judge a declared Merge Gate criterion, and never list it as `verified-unreachable` or under `disclosed_limits` (except a named-check criterion, below).
 - Record each one in `deferred_criteria` as `{"kind": <kind>, "criterion": <the criterion text>}`. `kind` is the declared `forge_checks` or `forge_review`; the object has exactly these two keys and a non-empty `criterion`. A malformed entry or unknown kind makes every land path refuse.
 - A `forge_checks` deferral covers only the aggregate (at least one SUCCESS, none failed or pending), never a specific named check or workflow.
-- **Named-check criterion** (a specific check or workflow must succeed, e.g. `ci.yml` on the PR head), declared under `### Merge Gate criteria` or not: never defer it as `forge_checks`, never set `inconclusive_cause` for it, and never return `pass` around it. Record `verified-unreachable: <criterion> - named forge check; belongs to branch protection` under `disclosed_limits`; the Verdict is `inconclusive` (outranked by `reject`). It overrides the `pass` and undeclared-criterion rules below.
+- **Named-check criterion** (a specific check or workflow must succeed, e.g. `ci.yml` on the PR head), declared under `### Merge Gate criteria` or not: never return `pass` around it. When every other criterion passed, return `inconclusive` with `inconclusive_cause: "deferred_criteria"`, the criterion in `deferred_criteria` as `{"kind": "forge_checks", "criterion": <the criterion text>}`, and `named forge check: <criterion> - aggregate forge_checks only; named-check enforcement belongs to branch protection` under `disclosed_limits` (example below). A `reject` outranks it; any other unrunnable surface makes it a plain `inconclusive` without `inconclusive_cause`. It overrides the `pass` rule below.
 - Return `pass` when everything else passes. Any failure is still `reject`, and any other unrunnable required surface is still `inconclusive`.
 - **Undeclared criterion needing publication:** when an acceptance criterion is not under `### Merge Gate criteria` but needs a published Change (a forge CI run or review on the PR head), and every other criterion passed, return `inconclusive` with `inconclusive_cause: "deferred_criteria"` and that criterion in `deferred_criteria` under the matching kind. Never set `inconclusive_cause` when anything else is unrunnable or failed. The Orchestrator then declares it and re-verifies the same SHA, and a later `pass` that defers the same kinds supersedes this card.
 
@@ -221,6 +221,32 @@ Deferral-only `inconclusive` (completion `metadata`):
   ],
   "disclosed_limits": [
     "undeclared Merge Gate criterion: forge CI at the PR head needs a published Change; declare it under ### Merge Gate criteria and re-verify."
+  ],
+  "findings": []
+}
+```
+
+## Named-check criteria (deferral-only `inconclusive`)
+
+The aggregate deferral the land gate enforces is recorded, and the named check is disclosed for branch protection. After the Orchestrator amends the contract, a later `pass` deferring `forge_checks` at the same SHA supersedes this card. Completion `metadata`:
+
+```json
+{
+  "phase": "verify-behavior",
+  "verdict": "inconclusive",
+  "inconclusive_cause": "deferred_criteria",
+  "repo": "owner/repo",
+  "pr_number": null,
+  "branch": "feature/contracts-ci",
+  "head_sha": "<40-char commit sha>",
+  "scenarios_run": 4,
+  "scenarios_passed": 4,
+  "mechanical_verify_receipt": "d_<id>",
+  "deferred_criteria": [
+    {"kind": "forge_checks", "criterion": "The ci.yml workflow on the PR head concludes success"}
+  ],
+  "disclosed_limits": [
+    "named forge check: The ci.yml workflow on the PR head concludes success - aggregate forge_checks only; named-check enforcement belongs to branch protection"
   ],
   "findings": []
 }
