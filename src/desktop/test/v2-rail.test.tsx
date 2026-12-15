@@ -256,9 +256,8 @@ describe('session watch rail', () => {
     expect(rule(':root[data-renderer-animations-paused] .fc2-spin')).toContain('animation: none !important;')
     expect(STYLES).toMatch(/@media \(prefers-reduced-motion: reduce\) \{[^@]*\n {2}\.fc2-spin \{ animation: none; \}/)
     expect(STYLES).not.toMatch(/fc2-rs\b/)
-    // No rail-level side pane any more: from 560px only an open unit goes two columns.
-    expect(STYLES).not.toMatch(/fc2-rd\b|fc2-rd-|fc2-rail-body/)
-    expect(rule('.fc2-u-body[data-layout="side"]')).toContain('grid-template-columns: minmax(0, 300px) minmax(0, 1fr);')
+    // One layout at every width: no rail-level side pane and no two-column unit.
+    expect(STYLES).not.toMatch(/fc2-rd\b|fc2-rd-|fc2-rail-body|data-layout|fc2-u-main|fc2-u-side/)
     expect(STYLES).toContain('--fc2-fg-2: color-mix(in srgb, var(--ui-text-primary) 70%, transparent);')
     expect(STYLES).toContain('--fc2-ok: var(--ui-success, var(--ui-green, var(--ui-text-secondary)));')
     // The mask is the generated inline PNG: no request, and it is painted in a theme colour, never a literal.
@@ -468,8 +467,8 @@ describe('session watch rail', () => {
     fire(at('ws-menu'))
     fire(at('ws-archive'))
     fire(at('confirm-archive'))
-    // A background refresh moves alpha to waiting: the Active filter drops its row, unmounting its menu.
-    answers[`workstreams/session/${S}`] = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream === 'alpha' ? { ...w, status: 'waiting' } : w)) }
+    // A background refresh moves alpha to done: the Active filter drops its row, unmounting its menu.
+    answers[`workstreams/session/${S}`] = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream === 'alpha' ? { ...w, status: 'done' } : w)) }
     expect(wsIds(m.render())).toEqual(['beta'])
     fire(segBtn(m.render(), 'all'))
     fire(at('ws-menu'))

@@ -7,11 +7,30 @@ import { useQuery } from '../../api/runtime'
 import type { RailScope } from '../../api/host'
 import { getInbox, getWorkstream, getWorkstreams, parseV2Error, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
 import type { InboxQuery, WorkstreamsQuery } from '../../api/v2'
-import type { InboxResponse, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
+import type { InboxResponse, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { unitStageLabels } from '../workstreams/UnitRow'
 
-/** The rail's `Active` filter: the served statuses that still move or wait on you. */
-export const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'in_progress'])
+/** The rail's `Active` filter, and the workstreams open by default: the served statuses not yet `done`. */
+export const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'in_progress', 'waiting'])
+/** Units open by default: served `activity` that needs you or is moving (a backend without it: closed). */
+export const OPEN_ACTIVITIES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'running'])
+/** Stage details open by default inside an open unit: served stage `status` in trouble. */
+export const OPEN_STAGE_STATUSES: ReadonlySet<string> = new Set(['fail', 'warn'])
+/** Manual open/closed overrides of workstreams, units and stages (`useDisclosure`). */
+export const DISCLOSURE_KEY = 'rail.disclosure'
+export const DISCLOSURE_MAX = 500
+/** A served status code as stored with an override; a missing field (older backend) is the empty code. */
+export const servedCode = (v: unknown): string => (typeof v === 'string' ? v : '')
+
+/** `[override key status, default open]` of a workstream (served `status`) and of a unit (served `activity`). */
+export const workstreamOpenRule = (ws: Pick<WorkstreamSummaryV2, 'status'>) => {
+  const status = servedCode(ws.status)
+  return [status, ACTIVE_STATUSES.has(status)] as const
+}
+export const unitOpenRule = (u: Pick<UnitSummaryV2, 'activity'>) => {
+  const status = servedCode(u.activity)
+  return [status, OPEN_ACTIVITIES.has(status)] as const
+}
 
 export function useTaxonomy(ctx: PluginContext): TaxonomyResponse | null {
   return useQuery<TaxonomyResponse>({ queryKey: v2Key('meta', 'taxonomy'), queryFn: () => taxonomyOnce(ctx) }).data ?? null

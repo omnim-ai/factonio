@@ -449,6 +449,7 @@ const RW_PILL = 'omnim-ai-factonio-status-pill';
 const RW_CHK = 'omnim-ai-factonio-checkout-retry';
 const RW_TRAIL = 'omnim-ai-factonio-trail-keyset';
 const RW_CACHE = 'omnim-ai-factonio-cache-miss-spike';
+const RW_CLARITY = 'omnim-ai-factonio-sidebar-clarity';
 const P = 'pass';
 const RAIL_LAND_ID = `land_change:${V2_REPO}:352`;
 const RAIL_DESIGN_ID = `approve_design:${V2_REPO}:pill`;
@@ -515,6 +516,9 @@ export const RAIL_WORKSTREAMS = railList('session', [
     railUnit('pr:53', 'Change feed cursor', 'running', [P, 'running', 'pending', 'pending'], { live: 95, active_seconds: 2100,
       status_line: 'Mechanical Verification · Harness 2/4' }),
   ]),
+  railWs(RW_CLARITY, 'Sidebar clarity', 'waiting', [
+    railUnit('pr:527', 'One closure rule and manual Done', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok' }),
+  ], { status_reason: 'Between units', planned_units: 4 }),
   railWs(RW_CACHE, 'Cache-miss spike investigation', 'done', [], { mode: 'investigate', framing: { define: 'done', design: null }, planned_units: 0 }),
 ]);
 export const RAIL_INBOX = railInbox('session', [
@@ -570,8 +574,10 @@ export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: 
     ledgerItem({ id: 'd_railfixture001', ts_ms: V2_NOW - 86400000, canonical_code: 'approve_harness', label: 'Harness approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'verify', why: 'Reviewed the four harness commands before Mechanical Verification.' }),
   ] };
 export const RAIL_TRAIL_PATH = `/v2/trail?workstream=${RW_UI}&preset=human&limit=5`;
-/** The units the sidebar scene opens (`ctx.storage` `rail.open` ids: workstream NUL unit key). */
-export const RAIL_OPEN = [`${RW_UI}\u0000pr:352`];
+/** `ctx.storage` `rail.disclosure` overrides that open `[workstream, unit summary]` pairs at their served activity. */
+export const railOpened = (pairs) => pairs.map(([ws, u]) => ({ id: `${ws}\u0000${u.key}`, open: true, status_at_toggle: servedUnit(u).activity }));
+/** The sidebar scene's stored overrides: none, so every workstream, unit and stage shows its served default. */
+export const RAIL_OPEN = [];
 /** The inbox items the sidebar scene opens in its stack (`ctx.storage` `rail.items`): the worker's decision. */
 export const RAIL_ITEMS_OPEN = [RAIL_REPLY_ID];
 export const RAIL_STATUS = { ...V2_STATUS, attention: { ...V2_ATTENTION, need_you_count: 4, running_count: 5, preview: RAIL_GLOBAL_INBOX.summary.preview } };
