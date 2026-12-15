@@ -7,14 +7,14 @@ agent tool ``factonio_mark_done``); the closure the row feeds is `metrics.workst
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..metrics import thread_cards
 from ..metrics.workstream_summary import change_lifecycle, norm_phase, workstream_projection
-from ..trail import IdempotencyConflictError, log_decision_idempotent, workstream_closure_marks_from_trail
-from ..metrics.workstream_closure import manual_done_refusal, unobserved_cards
+from ..trail import IdempotencyConflictError, log_decision_once, workstream_closure_marks_from_trail
+from ..metrics.workstream_closure import done_row_current, manual_done_refusal, unobserved_cards
 from .common import facade
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent")
@@ -57,8 +57,8 @@ def _projection(workstream: str, board: Optional[str]) -> Optional[tuple[list[di
 
 
 def _gate(res: dict[str, Any], workstream: str, board: Optional[str]
-          ) -> tuple[Optional[dict[str, Any]], Mapping[str, Any], list[dict[str, Any]], list[str]]:
-    """``(final result or None, workstream meta, started units, observed card ids)``: every read and refusal before
+          ) -> tuple[Optional[dict[str, Any]], Mapping[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """``(final result or None, workstream meta, started units, observed cards)``: every read and refusal before
     the one write. One `_projection` read feeds both the live-card / open-unit refusal and the units; a last
     `query_workstream_cards` read (every card, archived included) refuses any card live or new since, and its ids
     are what the Done row records (a card appearing after it is new to the row and reopens the workstream)."""
@@ -86,7 +86,16 @@ def _gate(res: dict[str, Any], workstream: str, board: Optional[str]
     drift = manual_done_refusal([{"id": i} for i in unobserved_cards(cards, tasks)], [])
     if drift is not None:
         return {**res, "refused": True, **drift}, meta, units, []
-    return None, meta, units, sorted(str(t["id"]) for t in tasks)
+    return None, meta, units, tasks
+
+
+def _current_done_row(workstream: str, cards: list[dict[str, Any]]) -> Callable[[sqlite3.Connection], Optional[str]]:
+    """`log_decision_once` predicate: the id of ``workstream``'s newest ``close_workstream`` row while it is still in
+    force for ``cards`` (`done_row_current`), read in the append's own write transaction."""
+    def existing(conn: sqlite3.Connection) -> Optional[str]:
+        marks = workstream_closure_marks_from_trail([workstream], conn=conn).get(workstream) or {}
+        return marks["marked_done_id"] if done_row_current(cards, marks) else None
+    return existing
 
 
 def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli", idempotency_key: Any = None,
@@ -97,7 +106,9 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     Already ``done`` (planned count reached, or an earlier Done still in force) returns ``already_done`` and writes
     nothing. A live card or a started unit whose Change is neither merged nor closed refuses (nothing written).
     Otherwise one ``close_workstream`` row (phase ``merge``, result ``done``, evidence ``card_ids``: the cards it
-    observed) is appended; an ``idempotency_key`` replays it. Unknown workstream: ``not_found``; an unreadable store: ``db_error`` (fail closed, nothing written)."""
+    observed) is appended, unless a concurrent Done committed one still in force first (``already_done`` with its
+    id: the check and the append share one write transaction); an ``idempotency_key`` replays it. Unknown
+    workstream: ``not_found``; an unreadable store: ``db_error`` (fail closed, nothing written)."""
     res = _result(workstream)
     try:
         clean, clean_why = validate_workstream_slug(workstream), _clean_why(why)
@@ -106,15 +117,16 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     except ValueError as exc:
         return {**res, "error": str(exc)}
     res["workstream"] = clean
-    final, meta, units, card_ids = _gate(res, clean, board)
+    final, meta, units, cards = _gate(res, clean, board)
     if final is not None:
         return final
     try:
-        row, _ = log_decision_idempotent(
-            "close_workstream", workstream=clean, repo_slug=str(meta.get("repo") or ""), phase="merge", actor=actor,
+        row, status = log_decision_once(
+            "close_workstream", existing=_current_done_row(clean, cards), workstream=clean,
+            repo_slug=str(meta.get("repo") or ""), phase="merge", actor=actor,
             why=clean_why or f"Workstream {clean} marked Done", result="done", idempotency_key=idempotency_key,
             evidence={"actor": actor, "why": clean_why, "units": units, "planned_units": meta.get("planned_units"),
-                      "card_ids": card_ids},
+                      "card_ids": sorted(str(c["id"]) for c in cards)},
         )
     except IdempotencyConflictError as exc:
         return {**res, "refused": True, "error": str(exc)}
@@ -122,4 +134,4 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         return {**res, "error": str(exc)}
     except (sqlite3.Error, OSError):
         return {**res, "db_error": True, "error": "trail.db is unwritable; nothing was recorded"}
-    return {**res, "ok": True, "done": True, "decision_id": row["id"]}
+    return {**res, "ok": True, "done": True, "already_done": status == "existing", "decision_id": row["id"]}

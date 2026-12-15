@@ -235,6 +235,35 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
                 self.assertEqual((res["ok"], res["refused"], res["live_card_ids"]), (False, True, [card_id]), res)
                 self.assertEqual(_rows("close_workstream"), [])
 
+    def test_concurrent_done_requests_record_one_row_and_the_loser_is_already_done(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from factonio.orchestrator import workstream_done as wd
+
+        original, both_eligible = wd._gate, Barrier(2)
+
+        def gate_then_race(*args: Any) -> Any:
+            read = original(*args)
+            both_eligible.wait(timeout=20)  # both requests passed every eligibility read before either writes
+            return read
+
+        with _home():
+            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
+            _merged(5)
+            with mock.patch.object(wd, "_gate", side_effect=gate_then_race), ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(lambda _: wd.mark_workstream_done(WS), range(2)))
+            (row,) = _rows("close_workstream", WS)
+            self.assertTrue(all(r["ok"] and r["done"] and r["decision_id"] == row["id"] for r in results), results)
+            self.assertEqual(sorted(r["already_done"] for r in results), [False, True])
+            from factonio.orchestrator import spawn_build_card
+
+            late = spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)["task_id"]
+            _finish(late, 6)
+            _merged(6)
+            reopened = wd.mark_workstream_done(WS)  # the old row no longer holds: a new closure generation
+            self.assertEqual((reopened["already_done"], len(_rows("close_workstream", WS))), (False, 2), reopened)
+
     def test_refusals_and_invalid_requests_write_nothing(self):
         with _home():
             _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO}),
@@ -282,7 +311,7 @@ class TestMarkDoneFailClosed(unittest.TestCase):
             trail.log_decision_idempotent("note", workstream=WS, why="other request", idempotency_key="k-1")
             res = mark_workstream_done(WS, idempotency_key="k-1")
             self.assertEqual((res["ok"], res["refused"]), (False, True))
-            with mock.patch("factonio.orchestrator.workstream_done.log_decision_idempotent",
+            with mock.patch("factonio.orchestrator.workstream_done.log_decision_once",
                             side_effect=sqlite3.OperationalError("disk I/O error")):
                 res = mark_workstream_done(WS)
             self.assertEqual((res["ok"], res["db_error"]), (False, True))

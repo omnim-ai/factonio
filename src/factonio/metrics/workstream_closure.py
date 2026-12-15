@@ -37,6 +37,12 @@ def _reopened(cards: Sequence[Mapping[str, Any]], marks: Mapping[str, Any], done
     return any((created := _finite(c.get("created_at"))) is None or created > done_at for c in cards)
 
 
+def done_row_current(cards: Sequence[Mapping[str, Any]], marks: Mapping[str, Any]) -> bool:
+    """Is the newest ``close_workstream`` row of ``marks`` still in force for ``cards`` (none new since, `_reopened`)?"""
+    done_at = _finite(marks.get("marked_done_at"))
+    return done_at is not None and not _reopened(cards, marks, done_at)
+
+
 def unobserved_cards(observed: Sequence[Mapping[str, Any]], current: Sequence[Mapping[str, Any]]) -> list[str]:
     """Sorted ids of ``current`` cards that are live or, unless archived, absent from ``observed``: what appeared or
     started since manual Done's eligibility read (an empty list keeps that read valid)."""
@@ -74,8 +80,7 @@ def workstream_closure(
     if all_merged and planned is not None and base["units_total"] >= planned:
         return {**out, "closed": True, "reason": "planned_units_merged"}
     rows = [c for c in (cards if isinstance(cards, (list, tuple)) else []) if isinstance(c, Mapping)]
-    done_at = _finite(marks.get("marked_done_at"))
-    if done_at is not None and base["active_cards"] == 0 and not _reopened(rows, marks, done_at):
+    if base["active_cards"] == 0 and done_row_current(rows, marks):
         return {**out, "closed": True, "reason": "marked_done"}
     return {**out, "closed": False, "reason": None, "waiting_reason": BETWEEN_UNITS if all_merged else None}
 
