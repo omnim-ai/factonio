@@ -59,20 +59,23 @@ def _full_sha(value: Any) -> Optional[str]:
 
 
 def unit_request(unit: Mapping[str, Any], change_gates: Any) -> Optional[dict[str, Any]]:
-    """``{repo, target, live_head, target_base, change_id}`` of an unmerged Unit's Change: a numbered Change at its
-    pinned Merge Gate snapshot head (else the Unit's head) against that snapshot's base; a local branch at its
-    newest stamped head and base. ``None`` for a merged Unit or one without a Change. A missing head or base is
-    passed as ``None``, so a required review blocks as ``stale`` (fail closed)."""
+    """``{repo, target, live_head, target_base, change_id}`` of an unmerged Unit's Change: a numbered Change at the
+    ``(head, base)`` pair its newest Merge Gate snapshot records, only while that snapshot is ``ok`` and fresh for the
+    Unit's head (the pair the landing gate reads live), else at the Unit's head against an unknown base; a local
+    branch at its newest stamped head and base. ``None`` for a merged Unit or one without a Change. A missing head or
+    base is passed as ``None``, so a required review blocks as ``stale`` (fail closed)."""
     change = None if unit["merged"] else unit_change(str(unit["key"]), unit["cards"])
     if change is None:
         return None
     repo, cid = change
     if unit["kind"] == "pr" and type(cid) is int:
         gate = unit_gate_snapshot(unit, change_gates)
-        snap = gate["snapshot"] if gate is not None else {}
-        head = _full_sha(snap.get("head_sha")) if gate is not None and not gate["stale"] else None
+        snap = gate["snapshot"] if gate is not None and not gate["stale"] and gate["snapshot"].get("ok") is True \
+            else {}
+        head, base = _full_sha(snap.get("head_sha")), snap.get("base_branch")
+        pinned = head is not None and isinstance(base, str) and bool(base.strip())
         return {"repo": repo, "target": {"pr_number": cid}, "change_id": cid,
-                "live_head": head or unit_head(unit["cards"]), "target_base": snap.get("base_branch")}
+                "live_head": head if pinned else unit_head(unit["cards"]), "target_base": base if pinned else None}
     stamped = [t for c in sorted(unit["cards"], key=chrono_key) if isinstance(t := c.get("local_target"), Mapping)
                and t.get("branch") == cid and _full_sha(t.get("head_sha"))]
     newest = stamped[-1] if stamped else {}

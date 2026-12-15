@@ -284,6 +284,51 @@ class TestWarmCache(_Home):
         self.assertIsNone(views[WS]["units"][0]["specialist_review"])
 
 
+class TestTargetIdentity(_Home):
+    """A Unit's review is decided at one consistent ``(head, base)`` pair, the one its fresh ``ok`` Merge Gate
+    snapshot records (the pair the landing gate reads live), warm, cold and after a restart; a snapshot stale for the
+    current head never lends its base, so the review fails closed until a fresh snapshot pins both."""
+
+    def _agree(self, state: str, head: str, base: Any) -> dict[str, Any]:
+        from tests import test_projection_store as ps
+
+        warm = fx._grain_read()[1][WS]["units"][0]["specialist_review"]  # never clears the memo
+        memo.clear()
+        cold = fx._grain_read()[1][WS]["units"][0]["specialist_review"]
+        ps._restart()
+        restarted = fx._grain_read()[1][WS]["units"][0]["specialist_review"]
+        gate = lg._review({"pr_number": 21}, head=head, base=base)
+        self.assertEqual(warm, cold)
+        self.assertEqual(warm, restarted)
+        self.assertEqual((warm["state"], warm["reason"], warm["head_sha"], warm["base_branch"]),
+                         (gate["state"], gate["reason"], head, base))
+        self.assertEqual(warm["state"], state)
+        return warm
+
+    def test_a_base_only_retarget_re_decides_at_the_new_base(self):
+        lg._finish(lg._round(POLICY)["sdk"], "pass", "sdk")
+        memo.clear()
+        self._agree("pass", SHA, "main")  # healthy control
+        _snapshot(base="release")  # same head, retargeted
+        review = self._agree("blocked", SHA, "release")
+        self.assertIn("is not the target base release", review["reason"])
+        _snapshot(base="main")  # retargeted back
+        self._agree("pass", SHA, "main")
+
+    def test_a_snapshot_stale_for_a_new_head_never_lends_its_base(self):
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
+                                                                       "offset": 2}])
+        lg._finish(lg._round(POLICY, head=OTHER)["sdk"], "pass", "sdk", head=OTHER)  # round of the new head on main
+        memo.clear()
+        review = self._agree("blocked", OTHER, None)  # snapshot still at SHA / main: the base is unknown
+        self.assertIn("is not the target base unknown", review["reason"])
+        self.assertEqual(review["actions"], [])
+        _snapshot(head=OTHER, base="release")  # the live Change moved to release with the new head
+        self._agree("blocked", OTHER, "release")
+        _snapshot(head=OTHER, base="main")  # healthy control: a fresh snapshot pins both
+        self._agree("pass", OTHER, "main")
+
+
 class TestCrossWorkstreamRoster(_Home):
     """A Unit whose Change another Workstream verified (its roster, rounds and Cards live there) serves the gate's
     review before and after the last required reviewer is removed, cold and warm, including a linked local-first
@@ -455,8 +500,12 @@ class TestPureViews(unittest.TestCase):
                 "cards": [fx._card("t_b", "build", "done", fx.T0, pr=fx._pr())]}
         req = sp.unit_request(unit, [{**fx._gate(), "base_branch": "main"}])
         self.assertEqual((req["target"], req["live_head"], req["target_base"]), ({"pr_number": 7}, SHA, "main"))
-        req = sp.unit_request(unit, [])
-        self.assertEqual((req["live_head"], req["target_base"]), (SHA, None))
+        for gates in ([], [fx._gate(OTHER)], [{**fx._gate(), "ok": False, "base_branch": "main"}],
+                      [{**fx._gate(), "base_branch": " "}], [fx._gate()]):  # none, stale, failed, blank, baseless
+            req = sp.unit_request(unit, gates)
+            self.assertEqual((req["live_head"], req["target_base"]), (SHA, None), gates)
+        stale = {**fx._gate(OTHER), "base_branch": "release", "checked_at": "2027-02-01T00:00:00+00:00"}
+        self.assertIsNone(sp.unit_request(unit, [{**fx._gate(), "base_branch": "main"}, stale])["target_base"])
         self.assertIsNone(sp.unit_request({**unit, "merged": True}, []))
         local = {"key": "local:feat/x", "kind": "local", "number": None, "repo": "", "merged": False, "cards": [
             fx._card("t_l", "build", "done", fx.T0, local_target={"repo": "acme/api", "branch": "feat/x",
