@@ -31,6 +31,11 @@ RETIRED_MANDATES = (
     "Then run each declared hook's command", "until they pass", "Read every candidate artifact listed above in full",
     "(mandatory when present)", "Inspect the repository at", "first inspect prior comments",
     "Implement the scoped change in this worktree, run repository tests",
+    # Optional techniques that named no guarantee: a repeated check's script, test placement, mutant-test files.
+    "(script repeated checks)", "turn it into a test or script", "plan a recurring manual check as",
+    "no per-PR test file unless", "Create a new test file only when", "test each rule once at its lowest layer",
+    "Test each rule once at its lowest layer:", "Extend the owning domain suite:", "put mutant-killing tests in",
+    "put tests written to kill surviving mutants in", "flag gratuitous per-PR",
 )
 SKILL_FILES = sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
 GUIDANCE_FILES = sorted((PLUGIN_ROOT / "skills").glob("**/*.md"))
@@ -113,6 +118,19 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
         for needle in ("callers and call sites", "tests and fixtures", "config, schemas, exports",
                        "How you find those places is yours", "instead of silently widening scope"):
             self.assertIn(needle, scope)
+
+    def test_optional_build_techniques_read_as_suggestions(self):
+        skill = (PLUGIN_ROOT / "skills/build/SKILL.md").read_text(encoding="utf-8")
+        ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")
+        for text, needles in (
+            (skill, ("**Build the Lever** (optional:", "**Test placement (suggested):**",
+                     "only a `spec.md`/`repro/` destination binds", "can hold mutant-killing tests")),
+            (ref, ("Build the Lever (optional):", "- Test placement (suggestions; any placement",
+                   "a `repro/` regression test names, which binds", "so either suite can change without silently")),
+        ):
+            for needle in needles:
+                with self.subTest(needle=needle):
+                    self.assertIn(needle, text)
 
     def test_rendered_cards_state_binding_outcomes(self):
         cards = rendered_cards()

@@ -1202,21 +1202,21 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
         build = self._read("skills/build/SKILL.md")
         hygiene = build.split("### 2b. Pre-PR Code and Comment Hygiene", 1)[1].split("\n### ", 1)[0]
-        rule = hygiene.split("**Test placement & minimalism:**", 1)[1].split("\n", 1)[0]
+        rule = hygiene.split("**Test placement (suggested):**", 1)[1].split("\n", 1)[0]
         self._assert_all_in(rule, (
-            "extend the owning domain suite", "reuse shared fixtures", "no per-PR test file unless adding a new subsystem",
-            "required by `spec.md`/`repro/`", "test each rule once at its lowest layer", "pure core",
+            "the owning domain suite", "shared fixtures", "each rule tested once at its lowest layer", "pure core",
+            "only a `spec.md`/`repro/` destination binds",
         ), "build 2b")
         long_form = self._read("skills/build/references/workflow-reference.md").split(
             "\n## Code and comment hygiene (long form)", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(long_form, (
-            "- Test placement & minimalism:", "Extend the owning domain suite", "Reuse shared fixtures",
-            "Create a new test file only when", "Test each rule once at its lowest layer", "thin-shell tests only prove the wiring",
+            "- Test placement (suggestions;", "Prefer the owning domain suite", "Reuse shared fixtures", "A new test file fits",
+            "Prefer testing each rule once at its lowest layer", "a `repro/` regression test names, which binds",
         ), "build reference 2b")
 
         code = self._read("skills/verify-code/SKILL.md")
         item5 = code.split("5. **Test substance:**", 1)[1].split("\n6. ", 1)[0]
-        self._assert_all_in(item5, ("gratuitous per-PR test files when an owning domain suite exists",
+        self._assert_all_in(item5, ("note (non-blocking) gratuitous per-PR test files when an owning domain suite exists",
                                     "duplicated fixtures", "cross-layer pure-core re-testing"), "verify-code item 5")
         item10 = code.split("10. **Gate-Integrity Audit (mandatory):**", 1)[1].split("\n11. ", 1)[0]
         self.assertIn("Behavior-preserving test consolidation or fixture deduplication (every assertion kept) is not "

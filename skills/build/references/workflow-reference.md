@@ -64,7 +64,7 @@ Working rules:
 
 - Idempotency: every step is safe to re-run; check before creating branches, PRs, comments, or files.
 - Minimize Reader Load: commits, PR bodies, and comments state results, not narration.
-- Build the Lever: when you repeat a manual check, turn it into a test or script in the PR when it is in scope.
+- Build the Lever (optional): a manual check you keep repeating may be worth a test or script in the PR when it is in scope.
 
 ## Build and Verify locally (long form)
 
@@ -153,12 +153,12 @@ Your diff against the base (`origin/<default_branch>...HEAD`) is clean:
 - No unjustified suppressions: remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests, and widened `except`/`catch` blocks unless each carries a one-line justification tied to a real constraint.
 - Behavioral tests: tests assert observable behavior (return values, state transitions, CLI exit codes, API responses), not that an internal helper was merely called.
 - Small verifiable commits: prefer commits that each build, pass tests and do one thing, with mechanical moves/renames apart from behavior changes.
-- Test placement & minimalism:
-  - Extend the owning domain suite: add cases to the existing test file that already covers the subsystem (the file `spec.md` names per Unit) instead of creating a per-PR test file such as `tests/test_<issue>_fix.py`.
+- Test placement (suggestions; any placement that keeps the tests findable and passing is acceptable, except a destination `spec.md` or a `repro/` regression test names, which binds):
+  - Prefer the owning domain suite: cases in the existing test file that already covers the subsystem usually read better than a per-PR test file such as `tests/test_<issue>_fix.py`.
   - Reuse shared fixtures and helpers (e.g. the Repository's `tests/_*.py` modules or `conftest.py`) rather than copying setup code into a new file.
-  - Create a new test file only when the Unit adds a new subsystem with no owning suite, or when `spec.md` or a `repro/` regression test requires one.
-  - Test each rule once at its lowest layer: assert decision logic directly against the pure core; thin-shell tests only prove the wiring (one happy path, one error path), not every rule again.
-- Mutation-hardening tests: when the Repository enables a `mutation` hook, put tests written to kill surviving mutants in a dedicated test file/module (e.g. `tests/test_mutation_hardening.py`), separate from core behavioral/acceptance tests, so either suite can change without silently weakening the other.
+  - A new test file fits a Unit that adds a new subsystem with no owning suite.
+  - Prefer testing each rule once at its lowest layer: decision logic against the pure core, with thin-shell tests proving the wiring (one happy path, one error path).
+- Mutation-hardening tests: when the Repository enables a `mutation` hook, a dedicated test file/module (e.g. `tests/test_mutation_hardening.py`) for tests written to kill surviving mutants keeps them apart from core behavioral/acceptance tests, so either suite can change without silently weakening the other.
 
 ## Stacked Units (long form)
 

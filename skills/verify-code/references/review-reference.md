@@ -58,7 +58,7 @@ A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) car
 - **Specification fidelity:** check every requirement and non-goal in `spec.md` against the diff. Flag missing requirements or unrequested scope creep.
 - **Correctness and edge cases:** trace boundary values, error paths, concurrency/race conditions, resource cleanup, and backwards compatibility.
 - **Security and hygiene:** check for secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, or bypassed validation.
-- **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths. Also flag test bloat:
+- **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths. Also note test bloat (non-blocking):
   - a gratuitous per-PR test file when an owning domain suite already covers the subsystem (unless `spec.md` names a new file for a new subsystem or a `repro/` destination);
   - duplicated fixtures or setup copied instead of reusing the Repository's shared fixtures;
   - cross-layer re-testing: the same pure-core rule asserted again through a thin shell (CLI, HTTP, UI) when the core already pins it; shell tests should prove wiring only.

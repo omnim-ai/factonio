@@ -38,7 +38,7 @@ On a Retry, know what exists (comments, local/remote branch, open PR; forge: `gh
 - **Resume** when state is coherent (builds, tests run, PR matches); never open a second PR.
 - **Cold-restart** when state is corrupted or circular: comment why, reset to `origin/<base>`, redo, reuse the PR (`--force-with-lease`).
 
-Rules: **Idempotency** (check before creating); **Minimize Reader Load** (results, not narration); **Build the Lever** (script repeated checks).
+Rules: **Idempotency** (check before creating); **Minimize Reader Load** (results, not narration); **Build the Lever** (optional: script checks you repeat).
 
 ### 2. Build and Verify Locally
 
@@ -80,8 +80,8 @@ The diff against `origin/<base>` is clean:
 - **No unjustified suppressions:** remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests and widened `except`/`catch` unless each has a one-line justification.
 - **Behavioral tests:** assert observable behavior, not helper calls.
 - **Small verifiable commits:** prefer commits that build, pass and do one thing; moves apart from behavior.
-- **Test placement & minimalism:** extend the owning domain suite, reuse shared fixtures, no per-PR test file unless adding a new subsystem or required by `spec.md`/`repro/`; test each rule once at its lowest layer (pure core, not thin shells).
-- **Mutation-hardening tests:** with a `mutation` hook, put mutant-killing tests in a dedicated test file (e.g. `tests/test_mutation_hardening.py`).
+- **Test placement (suggested):** the owning domain suite and shared fixtures, each rule tested once at its lowest layer (pure core); only a `spec.md`/`repro/` destination binds.
+- **Mutation-hardening tests:** with a `mutation` hook, a dedicated test file (e.g. `tests/test_mutation_hardening.py`) can hold mutant-killing tests.
 
 ### 2c. Stacked Units
 

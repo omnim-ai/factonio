@@ -24,7 +24,7 @@ Define is done when Build can start without guessing product requirements and Co
 - **Evidence over ritual:** support each consequential decision with evidence; supplied evidence stands unless contradicted. A small change needs no invented alternative, probe or extra Unit.
 - **Boundary discipline:** each Unit owns its state behind a narrow interface; validate at the boundary.
 - **Smallest change, deletion bias:** reuse beats a parallel path; new abstractions need a second concrete caller.
-- **Build the Lever:** plan a recurring manual check as a test or Harness hook.
+- **Build the Lever:** a recurring manual check may earn a test or Harness hook.
 - **Idempotency:** every Unit is safe to re-run.
 - **Minimize Reader Load:** `spec.md` for a zero-context reader: short sections, concrete paths, each rule stated as its target behaviour (a prohibition only as a hard guardrail, paired with its target).
 - **"No is an acceptable answer":** for an unsafe, solved, contradicted or not-worth-its-cost request, say so with evidence and an alternative (`needs_input`).

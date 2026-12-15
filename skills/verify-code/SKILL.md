@@ -48,7 +48,7 @@ A `[verify:code] <owner/repo>@<branch>` Card carries `branch`, `expected_head_sh
 2. **Specification fidelity:** every requirement and non-goal in `spec.md` vs the diff; flag gaps and scope creep.
 3. **Correctness and edge cases:** boundary values, error paths, races, resource cleanup, backwards compatibility.
 4. **Security and hygiene:** secret leaks, injection, unsafe shell/SQL, path traversal, bypassed validation.
-5. **Test substance:** tests verify real behavior (not mocked tautologies), happy and failure paths; flag gratuitous per-PR test files when an owning domain suite exists, duplicated fixtures, or cross-layer pure-core re-testing.
+5. **Test substance:** tests verify real behavior (not mocked tautologies), happy and failure paths; note (non-blocking) gratuitous per-PR test files when an owning domain suite exists, duplicated fixtures, or cross-layer pure-core re-testing.
 6. **Simplicity:** flag needless abstractions, dead code or indirection.
 7. **Blast-radius proof:** For each non-trivial change, name **the one fact it's safe because of** — beyond grepable callers: schemas/persisted data, wire formats/API keys, lifecycle/teardown, config defaults, downstream consumers. Prove it by running code or mark it `unproven`. Grade every `blast_radius` entry on the **Blast-Radius Certainty Ladder** as `level: 1..5`: 1. `asserted`, 2. `file:line`, 3. `traced impossible`, 4. `ran test/probe` (command + output in `proof`), 5. `reproduced in running app`. Level 1-2 entries on schemas, persisted data, wire formats or lifecycle/teardown stay `unproven` until level 4.
 8. **Base-vs-PR attribution:** rerun each repro on `origin/<default_branch>` in a scratch Worktree. Pre-existing base defects block only if the PR newly reaches or copies them.
