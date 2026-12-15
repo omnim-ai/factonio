@@ -774,24 +774,36 @@ class TestServedUnitTruth(unittest.TestCase):
         self.assertEqual(set(wu.UNIT_BADGES), set(_schemas().UnitBadgeV2.__args__))
         self.assertEqual(wu.UNIT_ACTIVITIES, _schemas().UnitActivityV2.__args__)
 
-    def test_merged_ms_is_the_governing_landing_row_of_that_change_only(self):
-        row = {"decision": "land_change", "result": "merged", "ts": T0 + 100, "is_superseded": False,
-               "evidence": {"change_id": 7, "repo": "ACME/api"}}
+    def test_merged_ms_is_the_recorded_landing_of_the_correlated_merged_change_only(self):
+        entry = {"repo": "acme/api", "number": 7, "ts": T0 + 100}
 
-        def landed(*rows: dict[str, Any]) -> dict[str, Any]:
-            meta = {"merged_prs": [{"repo": "acme/api", "number": 7}], "governing_trail": list(rows)}
+        def landed(*entries: dict[str, Any], gates: Any = ()) -> dict[str, Any]:
+            meta = {"merged_prs": list(entries), "change_gates": list(gates)}
             return ws.project_workstream(_facts(_verified_pr_unit(), meta=meta))
 
-        detail = landed({**row, "ts": T0 + 50, "is_superseded": True}, row)
+        detail = landed(entry)
         unit = detail["units"][0]
         self.assertEqual(unit["change"]["merged_ms"], int((T0 + 100) * 1000))
         self.assertEqual((unit["merge_state"], unit["spine"][-1], unit["badge"], unit["tone"], unit["activity"]),
                          ("merged", "pass", "Merged", "ok", "merged"))
         _schemas().WorkstreamDetailResponse.model_validate(detail)
-        for other in ({**row, "is_superseded": True}, {**row, "evidence": {"change_id": 8, "repo": "acme/api"}},
-                      {**row, "evidence": {"change_id": "7", "repo": "acme/api"}}, {**row, "evidence": {"change_id": 7}},
-                      {**row, "evidence": {"change_id": 7, "repo": "acme/web"}}, {**row, "result": "refused"}):
+        self.assertEqual(landed({**entry, "ts": "2026-01-01T00:00:00Z"})["units"][0]["change"]["merged_ms"],
+                         1767225600000)
+        self.assertEqual(landed({**entry, "repo": None})["units"][0]["change"]["merged_ms"], int((T0 + 100) * 1000))
+        for other in ({**entry, "ts": None}, {**entry, "ts": "soon"}, {"repo": "acme/api", "number": 7}):
             self.assertIsNone(landed(other)["units"][0]["change"]["merged_ms"], other)
+        for other in ({**entry, "number": 8}, {**entry, "repo": "acme/web"}):  # not this Change: never merged
+            unit = landed(other, gates=[_gate() | {"state": "merged"}])["units"][0]
+            self.assertEqual((unit["change"]["state"], unit["change"]["merged_ms"]), ("merged", None), other)
+
+    def test_merged_ms_of_a_local_branch_is_its_current_target_landing(self):
+        target = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        entry = {"repo": "acme/api", "number": None, "change_id": "feat-x", "head_sha": SHA, "base_branch": "main",
+                 "ts": T0 + 100}
+        cards = [_card("t_b1", "build", "done", T0, local_target=target)]
+        for entries, want in (([entry], int((T0 + 100) * 1000)), ([{**entry, "head_sha": OTHER_SHA}], None), ([], None)):
+            change = ws.project_workstream(_facts(cards, meta={"merged_prs": entries}))["units"][0]["change"]
+            self.assertEqual((change["state"], change["merged_ms"]), ("merged" if want else "open", want))
 
     def test_the_schema_fails_closed_on_an_untruthful_merge_gate(self):
         detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]}))

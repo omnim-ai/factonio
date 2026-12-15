@@ -15,11 +15,12 @@ from ..metrics.workstream_summary import (
     change_lifecycle,
     chrono_key,
     is_superseded_verdict,
+    landed_local_entry,
+    merged_pr_entry,
     norm_phase,
     publish_target,
     strip_tags,
     ts_seconds,
-    unit_change,
     unit_head,
     unit_rounds,
     verdict_tone,
@@ -450,37 +451,34 @@ def panel_view(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]],
                        "verdict": served_text(c.get("verdict"), 40, roots), **vendor_of(c, roots)} for c in lanes]}
 
 
-def merged_ms(change_id: Any, repo: Any, rows: Any) -> Optional[int]:
-    """Epoch ms of the newest unsuperseded merged ``land_change`` (or historical ``merge_pr``) governing row naming
-    exactly this Change (its ``change_id`` and, case-insensitively, its ``repo``), else ``None``: never inferred."""
-    want = repo.strip().lower() if isinstance(repo, str) else ""
-    for row in map(_mapping, rows if isinstance(rows, (list, tuple)) else ()):
-        ev = _mapping(row.get("evidence"))
-        if want and row.get("decision") in ("land_change", "merge_pr") and row.get("result") == "merged" \
-                and row.get("is_superseded") is not True and type(ev.get("change_id")) is type(change_id) \
-                and ev.get("change_id") == change_id and str(ev.get("repo") or "").strip().lower() == want:
-            return epoch_ms(row.get("ts"))
-    return None
+def merged_ms(unit: Mapping[str, Any], merged_prs: Any) -> Optional[int]:
+    """Epoch ms of the recorded landing (``ts``) of the `merged_prs_from_trail` entry settling ``unit`` (a PR by its
+    repository + Change number through that reader's cross-workstream, alias-aware correlation; a local branch by
+    its current target's exact head), else ``None``: never inferred."""
+    entries = merged_prs if isinstance(merged_prs, (list, tuple)) else ()
+    if unit["kind"] == "pr":
+        hit = merged_pr_entry(f"pr:{str(unit['repo']).lower()}#{unit['number']}", entries)
+    else:
+        targeted = [c for c in sorted(unit["cards"], key=chrono_key) if isinstance(c.get("local_target"), Mapping)]
+        hit = landed_local_entry(targeted[-1], entries) if targeted else None
+    return epoch_ms(hit.get("ts")) if hit is not None else None
 
 
 def change_view(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dict[str, Any]]:
     """``{forge, change_id, url, head_sha, state, merged_ms}`` of a PR unit (forge / URL from the registry) or a
     local unit's branch; ``state`` is its `change_lifecycle`, ``merged_ms`` its recorded landing (`merged_ms`)."""
     state = change_lifecycle(unit, facts.meta.get("change_gates"))
-    rows = facts.meta.get("governing_trail") if state == "merged" else None
+    landed = merged_ms(unit, facts.meta.get("merged_prs")) if state == "merged" else None
     if unit["kind"] == "pr" and unit["number"] is not None:
         hit = facts.changes.get((str(unit["repo"]).lower(), unit["number"])) or {}
         return {"forge": hit.get("forge"), "change_id": unit["number"], "url": hit.get("url"),
-                "head_sha": unit_head(unit["cards"]), "state": state,
-                "merged_ms": merged_ms(unit["number"], unit["repo"], rows)}
+                "head_sha": unit_head(unit["cards"]), "state": state, "merged_ms": landed}
     if unit["kind"] != "local":
         return None
     heads = [t[2] for c in sorted(unit["cards"], key=chrono_key) if (t := publish_target(c))]
-    raw = str(unit["key"])[len("local:"):]
-    branch = served_text(raw, 200, facts.host_roots)
-    repo = (unit_change(str(unit["key"]), unit["cards"]) or (None,))[0]
+    branch = served_text(str(unit["key"])[len("local:"):], 200, facts.host_roots)
     return {"forge": "local", "change_id": branch, "url": None, "head_sha": heads[-1] if heads else None,
-            "state": state, "merged_ms": merged_ms(raw, repo, rows)} if branch else None
+            "state": state, "merged_ms": landed} if branch else None
 
 
 # --- served unit truth: Merge Gate state, word and activity (`UnitSummaryV2` / `UnitDetailV2`) ----------------

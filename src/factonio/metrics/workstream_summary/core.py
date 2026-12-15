@@ -178,9 +178,14 @@ def _merged_pr_matches(entry: Any, repo: str, number: int) -> bool:
     return not repo or not other or other == repo
 
 
-def key_is_merged(unit_key: Optional[str], merged_prs: Iterable[Any]) -> bool:
+def merged_pr_entry(unit_key: Optional[str], merged_prs: Iterable[Any]) -> Optional[Mapping[str, Any]]:
+    """The ``merged_prs`` entry settling the ``pr:<repo>#<n>`` unit key (`_merged_pr_matches`), else ``None``."""
     ref = parse_pr_unit_key(unit_key)
-    return ref is not None and any(_merged_pr_matches(entry, *ref) for entry in merged_prs)
+    return None if ref is None else next((e for e in merged_prs if _merged_pr_matches(e, *ref)), None)
+
+
+def key_is_merged(unit_key: Optional[str], merged_prs: Iterable[Any]) -> bool:
+    return merged_pr_entry(unit_key, merged_prs) is not None
 
 
 def _landed_local_matches(entry: Any, target: Mapping[str, Any]) -> bool:
@@ -194,14 +199,19 @@ def _landed_local_matches(entry: Any, target: Mapping[str, Any]) -> bool:
     return (not repo or low_text(entry.get("repo")) == repo) and (not base or entry.get("base_branch") == base)
 
 
-def local_target_landed(card: Card, merged_prs: Iterable[Any]) -> bool:
-    """``card``'s local branch target already landed at its exact head (a merged local ``land_change`` row)."""
+def landed_local_entry(card: Card, merged_prs: Iterable[Any]) -> Optional[Mapping[str, Any]]:
+    """The merged local ``land_change`` entry of ``card``'s local branch target at its exact head, else ``None``."""
     target = card.get("local_target")
     if not isinstance(target, Mapping) or not barrier_str(target.get("branch")):
-        return False
+        return None
     if not FULL_SHA_RE.fullmatch(low_text(target.get("head_sha"))):
-        return False
-    return any(_landed_local_matches(entry, target) for entry in merged_prs)
+        return None
+    return next((entry for entry in merged_prs if _landed_local_matches(entry, target)), None)
+
+
+def local_target_landed(card: Card, merged_prs: Iterable[Any]) -> bool:
+    """``card``'s local branch target already landed at its exact head (a merged local ``land_change`` row)."""
+    return landed_local_entry(card, merged_prs) is not None
 
 
 def local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool:
