@@ -192,6 +192,28 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertIs(_rows("spawn_build", WS)[0]["evidence"]["closed_workstream_override"], True)
             self.assertNotEqual(_status(client)[0], "done")  # the new unit reopened it
 
+    def test_manual_done_settles_a_closed_rejected_change_until_a_live_card_reopens(self):
+        from factonio.trail.gate_snapshots import build_gate_snapshot, write_gate_snapshot
+
+        with _home():
+            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO}),
+                   ("t_rej", "[verify:code] A", WS, "done", {"pr_number": 5, "repo": REPO, "verdict": "reject"})])
+            snap = build_gate_snapshot(
+                {"ok": True, "repo": REPO, "state": "CLOSED"}, repo_slug=REPO, forge="github", change_id=5,
+                url=f"https://github.com/{REPO}/pull/5", entry_has_required_checks=False, source="manual_refresh",
+                checked_at="2026-12-15T12:00:00+00:00")
+            assert snap is not None
+            write_gate_snapshot(snap)
+            client = _client()
+            self.assertEqual(_status(client)[0], "attention")
+            res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
+            self.assertEqual((res.status_code, res.json()["done"]), (200, True), res.text)
+            self.assertEqual(_status(client), ("done", None))  # the closure outranks the historical rejection
+            from factonio.orchestrator import spawn_build_card
+
+            spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
+            self.assertEqual(_status(client)[0], "attention")  # a new card reopens: today's precedence decides again
+
     def test_done_in_the_second_an_existing_card_was_created_holds_until_a_new_card(self):
         with _home(), mock.patch("factonio.trail.decisions.now_iso", return_value="1970-01-01T00:03:20.700000+00:00"):
             _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])

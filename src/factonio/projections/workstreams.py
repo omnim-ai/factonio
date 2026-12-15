@@ -204,17 +204,20 @@ NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_
 
 
 def workstream_status(summary: Mapping[str, Any], units: Sequence[Mapping[str, Any]], needs: Mapping[str, int]) -> str:
-    """5-state status, highest first: ``needs_you`` (a live human gate of `needs_you_counts`: reply, design awaiting,
-    publish, land-ready or an enabled countersign of an open Change) > ``attention`` (unresolved reject / block /
-    inconclusive or a held unit) > ``in_progress`` (a running card or live check) > ``done`` (the one closure rule,
-    `metrics.workstream_closure.workstream_closure`) > ``waiting`` (between units, CI wait, queued, defined-only)."""
+    """5-state status: ``done`` whenever the one closure rule (`metrics.workstream_closure.workstream_closure`) holds,
+    so a standing Done outranks historical rejections (a new or live card reopens it); otherwise, highest first,
+    ``needs_you`` (a live human gate of `needs_you_counts`: reply, design awaiting, publish, land-ready or an enabled
+    countersign of an open Change) > ``attention`` (unresolved reject / block / inconclusive or a held unit) >
+    ``in_progress`` (a running card or live check) > ``waiting`` (between units, CI wait, queued, defined-only)."""
+    if summary["closed"]:
+        return "done"
     if any(needs.get(k) for k in NEEDS_YOU_KINDS):
         return "needs_you"
     if summary["state"] == "attention":
         return "attention"
     if summary["running_count"] or summary["has_live_checks"] or any(u["state"] == "running" for u in units):
         return "in_progress"
-    return "done" if summary["closed"] else "waiting"
+    return "waiting"
 
 
 # Served ``status_reason`` of a ``waiting`` workstream, keyed by the closure's ``waiting_reason``.
