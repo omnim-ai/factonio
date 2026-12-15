@@ -749,6 +749,37 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         self.assertIsNotNone(parse_roster({**good, "policy_revision": None, "reviewers": []}))
 
 
+class TestRepoRoundsIndex(unittest.TestCase):
+    def test_indexed_lookup_finds_exactly_the_rows_the_matching_rule_finds(self):
+        from itertools import product
+
+        from factonio.repos import specialist_gate as sg
+
+        rows: list[dict[str, Any]] = []
+        for pr, branch, head, base in product((21, 21.0, True, 22, None, [21], "21"), ("feat/a", None, 5),
+                                              (SHA, OTHER.upper()), ("main", "release")):
+            rows.append({"id": f"d_{len(rows)}", "decision": "spawn_verify", "evidence": {
+                "pr_number": pr, "branch": branch, "head_sha": head, "base_branch": base}})
+        for change, result, base in product((21, 1, 22, [21], None), ("published", "refused"), ("main", "release")):
+            rows.append({"id": f"d_{len(rows)}", "decision": "publish_change", "result": result, "evidence": {
+                "change_id": change, "branch": "feat/a", "head_sha": SHA, "base_branch": base}})
+        rows.insert(9, {"id": "d_cs", "decision": "countersign_specialist", "evidence": {}})
+        index = sg.RepoRounds(rows)
+        targets: list[dict[str, Any]] = [{"pr_number": 21}, {"pr_number": 1}, {"pr_number": 22}, {"pr_number": 23},
+                                         {"branch": "feat/a"}, {"branch": "feat/b"}, {"branch": "feat/a", "pr_number": 21}]
+        found, by_id = {}, {r["id"]: r for r in rows}
+        for target in targets:
+            links = sg._published_branches(rows, target["pr_number"]) if "pr_number" in target else {}
+            expected = [r["id"] for r in rows if r["decision"] == "spawn_verify"
+                        and sg._round_matches(r["evidence"], target, links)]
+            self.assertEqual([r["id"] for r, _ in index.rounds_of(target)], expected, target)
+            self.assertEqual([r["id"] for r in sg.target_rounds(rows, target)], expected, target)
+            found[json.dumps(target)] = [by_id[i]["evidence"]["pr_number"] for i in expected]
+        self.assertEqual(sorted(set(map(str, found['{"pr_number": 21}']))), ["21", "21.0", "None"])  # linked too
+        self.assertEqual(set(map(str, found['{"branch": "feat/a"}'])), {"None"})
+        self.assertEqual([r["id"] for r in index.countersigns], ["d_cs"])
+
+
 class TestGatesObeyTheSpecialistReview(unittest.TestCase):
     """Publication and every landing path refuse with ``check: specialist_review`` and record the review."""
 

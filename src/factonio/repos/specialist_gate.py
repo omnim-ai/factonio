@@ -132,8 +132,7 @@ def target_rounds(rows: list[dict[str, Any]], target: Target) -> list[dict[str, 
     """The target's active ``spawn_verify`` rows among ``rows`` (`_trail_rows`), newest first: a local branch's own
     rows; a numbered Change's rows plus the rows of a branch a ``published`` ``publish_change`` row links to it at
     the same head and base."""
-    links = _published_branches(rows, target["pr_number"]) if "pr_number" in target else {}
-    return [r for r in rows if r["decision"] == "spawn_verify" and _round_matches(r["evidence"], target, links)]
+    return [row for row, _ in RepoRounds(rows).rounds_of(target)]
 
 
 def repo_spellings(entry: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -214,15 +213,71 @@ def roster_index(conn: Optional[sqlite3.Connection], *, after: int = 0, upto: in
     return index_rosters((str(r[0] or ""), r[1], r[2], decode_evidence(r[3])) for r in rows)
 
 
-def _owners(rows: list[dict[str, Any]]) -> dict[str, set[str]]:
-    """Card id -> the ids of every active ``spawn_verify`` round of the Repository whose roster names it."""
-    owners: dict[str, set[str]] = {}
-    for row in rows:
-        roster = parse_roster(row["evidence"].get("specialists")) if row["decision"] == "spawn_verify" else None
-        for r in (roster or {}).get("reviewers", []):
-            if r["card_id"]:
-                owners.setdefault(str(r["card_id"]), set()).add(str(row["id"]))
-    return owners
+def _hashable(value: Any) -> bool:
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+class RepoRounds:
+    """One pass over a Repository's active rows (`_trail_rows`): its rounds by Change number and by local branch, its
+    ``published`` links by Change and its owner countersign rows; each round's roster is parsed at most once. A batch
+    looks every target up here, so it scans the Repository's rows once however many targets it decides."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.countersigns: list[dict[str, Any]] = []  # `_ROUND_SQL` reads only unsuperseded rows
+        self._rounds: list[int] = []
+        self._by_pr: dict[Any, list[int]] = {}
+        self._by_branch: dict[str, list[int]] = {}
+        self._links: dict[Any, dict[str, list[tuple[str, str]]]] = {}
+        self._rosters: dict[int, Any] = {}
+        self._owners: Optional[dict[str, set[str]]] = None
+        for at, row in enumerate(rows):
+            ev = row["evidence"]
+            pr, branch = ev.get("pr_number"), ev.get("branch")
+            if row["decision"] == "spawn_verify":
+                self._rounds.append(at)
+                if pr is None and isinstance(branch, str):
+                    self._by_branch.setdefault(branch, []).append(at)
+                elif pr is not None and _hashable(pr):
+                    self._by_pr.setdefault(pr, []).append(at)
+            elif row["decision"] == "publish_change" and row.get("result") == "published" \
+                    and isinstance(branch, str) and _hashable(ev.get("change_id")):
+                self._links.setdefault(ev.get("change_id"), {}).setdefault(branch, []).append(
+                    (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")))
+            elif row["decision"] == SPECIALIST_COUNTERSIGN_DECISION:
+                self.countersigns.append({**row, "is_superseded": False})
+
+    def _roster(self, at: int) -> Any:
+        if at not in self._rosters:
+            self._rosters[at] = parse_roster(self.rows[at]["evidence"].get("specialists"))
+        return self._rosters[at]
+
+    def rounds_of(self, target: Target) -> list[tuple[dict[str, Any], Any]]:
+        """``[(round row, parsed roster)]`` of ``target`` (the rows `target_rounds` finds), newest first."""
+        links: Mapping[str, list[tuple[str, str]]] = {}
+        if "branch" in target:
+            found = self._by_branch.get(target["branch"], []) if _hashable(target["branch"]) else []
+        else:
+            number = target["pr_number"]
+            own = self._by_pr.get(number, []) if _hashable(number) else []
+            links = self._links.get(number, {}) if _hashable(number) else {}
+            found = sorted({*own, *(at for branch in links for at in self._by_branch.get(branch, []))})
+        return [(self.rows[at], self._roster(at)) for at in found
+                if _round_matches(self.rows[at]["evidence"], target, links)]
+
+    def owners(self) -> dict[str, set[str]]:
+        """Card id -> the ids of every active ``spawn_verify`` round of the Repository whose roster names it."""
+        if self._owners is None:
+            self._owners = {}
+            for at in self._rounds:
+                for r in (self._roster(at) or {}).get("reviewers", []):
+                    if r["card_id"]:
+                        self._owners.setdefault(str(r["card_id"]), set()).add(str(self.rows[at]["id"]))
+        return self._owners
 
 
 def card_identity(body: Any, round_id: Optional[str]) -> Optional[dict[str, Any]]:
@@ -336,37 +391,29 @@ _TRAIL_UNREADABLE = "trail.db could not be read"
 _KANBAN_UNREADABLE = "kanban.db could not be read"
 
 
-def _rounds_of(every: list[dict[str, Any]], target: Target) -> list[tuple[dict[str, Any], Any]]:
-    """``[(round row, parsed roster)]`` of ``target`` among the Repository's rows, newest first."""
-    return [(row, parse_roster(row["evidence"].get("specialists"))) for row in target_rounds(every, target)]
-
-
 def _card_ids(rounds: list[tuple[dict[str, Any], Any]]) -> list[str]:
     return sorted({str(r["card_id"]) for _, roster in rounds if roster for r in roster["reviewers"] if r["card_id"]})
 
 
-def _gathered(every: list[dict[str, Any]], rounds: list[tuple[dict[str, Any], Any]], cards: dict[str, Any]
-              ) -> Gathered:
-    # `_ROUND_SQL` reads only unsuperseded rows.
-    countersigns = [{**r, "is_superseded": False} for r in every if r["decision"] == SPECIALIST_COUNTERSIGN_DECISION]
+def _gathered(index: RepoRounds, rounds: list[tuple[dict[str, Any], Any]], cards: dict[str, Any]) -> Gathered:
     if rounds and rounds[0][1] is None:
         return "the newest Verify round's specialist roster is malformed", False, rounds, cards, []
-    return None, False, rounds, cards, countersigns
+    return None, False, rounds, cards, index.countersigns
 
 
 def _gather(entry: Mapping[str, Any], target: Target) -> Gathered:
     """``(evidence error, whether a store was unreadable, [(round row, parsed roster)] newest first, rostered Cards,
     active countersign rows)``."""
     try:
-        every = _trail_rows(entry)
-        rounds = _rounds_of(every, target)
+        index = RepoRounds(_trail_rows(entry))
+        rounds = index.rounds_of(target)
     except (sqlite3.Error, OSError, ValueError):
         return _TRAIL_UNREADABLE, True, [], {}, []
     try:
-        cards = _read_cards(_card_ids(rounds), _owners(every))
+        cards = _read_cards(_card_ids(rounds), index.owners())
     except (sqlite3.Error, OSError):
         return _KANBAN_UNREADABLE, True, rounds, {}, []
-    return _gathered(every, rounds, cards)
+    return _gathered(index, rounds, cards)
 
 
 def _repo_policy(repo_spec: str) -> tuple[Optional[dict[str, Any]], Optional[str], list[dict[str, Any]],
@@ -427,15 +474,16 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
         plans[key] = (entry, *_policy(entry))
     landed = [plans[k][0] for k, req in requests.items() if req.get("landed")]
     rows_by_repo = _repo_trail_rows([p[0] for p in plans.values() if p[1] is None or p[0] in landed], trail_conn)
+    indexes = {repo: RepoRounds(rows) for repo, rows in rows_by_repo.items() if rows is not None}
     landings = _repo_trail_rows(landed, trail_conn, read=_landing_rows)
-    rounds = {key: _rounds_of(rows, requests[key]["target"]) for key, (entry, error, _, _) in plans.items()
-              if (error is None or requests[key].get("landed"))
-              and (rows := rows_by_repo[_repo_key(entry)]) is not None}
+    rounds = {key: index.rounds_of(requests[key]["target"]) for key, (entry, error, _, _) in plans.items()
+              if (error is None or requests[key].get("landed")) and (index := indexes.get(_repo_key(entry))) is not None}
     tasks, runs, cards_error = _lent_cards(kanban_conn, sorted({i for r in rounds.values() for i in _card_ids(r)}))
+    by_id = {str(t["id"]): t for t in tasks}
     out = {}
     for key, (entry, error, reviewers, revision) in plans.items():
         req = requests[key]
-        lent = (rows_by_repo.get(_repo_key(entry)), rounds.get(key, []), tasks, runs, cards_error)
+        lent = (indexes.get(_repo_key(entry)), rounds.get(key, []), by_id, runs, cards_error)
         if req.get("landed"):  # a landed review reads neither the current policy nor the newest round's roster
             out[key] = landed_review(entry, req["target"], _recorded_evidence(*lent), landings[_repo_key(entry)])
             continue
@@ -543,24 +591,26 @@ def _lent_cards(kanban_conn: Any, wanted: list[str]) -> tuple[list[dict[str, Any
         return [], {}, _KANBAN_UNREADABLE
 
 
-def _recorded_evidence(rows: Optional[list[dict[str, Any]]], rounds: list[tuple[dict[str, Any], Any]],
-                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]) -> Gathered:
-    """A request's evidence from its Repository's ``rows`` (``None``: unreadable) and the Card read (its error
-    blocks only a request whose rounds roster Cards, as `_gather` reads Cards only then): every round as recorded,
-    with no check of the newest one's roster and no countersign rows."""
-    if rows is None:
+def _recorded_evidence(index: Optional[RepoRounds], rounds: list[tuple[dict[str, Any], Any]],
+                       tasks: Mapping[str, dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]
+                       ) -> Gathered:
+    """A request's evidence from its Repository's `RepoRounds` (``None``: unreadable) and the Card read (``tasks``
+    by id; its error blocks only a request whose rounds roster Cards, as `_gather` reads Cards only then): every
+    round as recorded, with no check of the newest one's roster and no countersign rows."""
+    if index is None:
         return (_TRAIL_UNREADABLE, True, [], {}, [])
-    ids = set(_card_ids(rounds))
+    ids = _card_ids(rounds)
     if cards_error and ids:
         return (cards_error, True, rounds, {}, [])
-    return None, False, rounds, _cards_of([t for t in tasks if str(t["id"]) in ids], runs, _owners(rows)), []
+    return None, False, rounds, _cards_of([tasks[i] for i in ids if i in tasks], runs, index.owners()), []
 
 
-def _request_gathered(rows: Optional[list[dict[str, Any]]], rounds: list[tuple[dict[str, Any], Any]],
-                      tasks: list[dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]) -> Gathered:
+def _request_gathered(index: Optional[RepoRounds], rounds: list[tuple[dict[str, Any], Any]],
+                      tasks: Mapping[str, dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]
+                      ) -> Gathered:
     """One valid-policy live request's `_recorded_evidence` checked like `_gather`."""
-    recorded = _recorded_evidence(rows, rounds, tasks, runs, cards_error)
-    return recorded if recorded[0] is not None else _gathered(rows or [], rounds, recorded[3])
+    recorded = _recorded_evidence(index, rounds, tasks, runs, cards_error)
+    return recorded if recorded[0] is not None or index is None else _gathered(index, rounds, recorded[3])
 
 
 def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str, Any]], revision: Optional[str],

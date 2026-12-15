@@ -196,6 +196,31 @@ class TestUnitReview(_Home):
         self.assertEqual((rows.call_count, card_rows.call_count), (1, 1))
         self.assertEqual(sorted(u["specialist_review"]["round"]["pr_number"] for u in units), [21, 22])
 
+    def test_a_poll_parses_each_round_once_however_many_units_share_the_repository(self):
+        # spec.md Scale: rounds and Card owners are indexed once per batched read, never rescanned per Unit or target.
+        from factonio.repos import specialist_gate as sg
+
+        units, rounds = 4, 4
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build(pr=pr) for pr in range(22, 21 + units)])
+        for pr in range(21, 21 + units):
+            _snapshot(pr=pr)
+            for _ in range(rounds - 1):
+                lg._round(POLICY, pr=pr, ids={})
+            lg._finish(lg._round(POLICY, pr=pr)["sdk"], "reject", "sdk")
+        memo.clear()
+        client = fx._client()[1]
+        served = []
+        for read in ("cold", "warm"):
+            with mock.patch.object(sg, "parse_roster", wraps=sg.parse_roster) as parse, \
+                    mock.patch.object(sp, "specialist_reviews", wraps=sp.specialist_reviews) as batches:
+                res = client.get(f"{API}/v2/workstreams/{WS}")
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertLessEqual(parse.call_count, batches.call_count * units * rounds, read)
+            served.append({u["key"]: u["specialist_review"] for u in res.json()["units"]})
+        self.assertEqual(served[0], served[1])
+        self.assertEqual(sorted((r["round"]["pr_number"], r["round"]["index"], r["failing_reviewer_ids"])
+                                for r in served[0].values()), [(pr, rounds, ["sdk"]) for pr in range(21, 21 + units)])
+
     def test_unreadable_store_or_invalid_policy_fails_closed(self):
         from factonio.repos import specialist_gate
         from tests._repo_fixtures import _set_repo_field
