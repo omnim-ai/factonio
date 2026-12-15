@@ -627,7 +627,11 @@ class TestSkillContracts(unittest.TestCase):
         handoff = ("Wrote spec.md: ## Goals and acceptance criteria\n- [ ] empty body returns 400\n## Non-goals\n"
                    "- no retries\n## Verification commands\n- python3 -m unittest tests.test_api\n## Task DAG\n"
                    "1. `api-guard`: reject empty bodies (depends on: none)\nAuthored 3 holdout/ prose scenarios.")
-        self.assertEqual(score_rubric_compliance(handoff, phase="define")["failed"], [])
+        said = score_rubric_compliance(handoff, phase="define")  # a transcript claim is never evidence
+        self.assertEqual((said["passed"], said["failed"], said["verdict"]), ([], [], "unknown"))
+        delivered = score_rubric_compliance({"evidence": {"artifacts": {
+            "spec.md": handoff.removeprefix("Wrote spec.md: "), "holdout/s1.md": "Given an empty body the API returns 400."}}}, phase="define")
+        self.assertEqual((delivered["failed"], delivered["score"], delivered["verdict"]), ([], 1.0, "acceptable"))
         # Ritual labels alone cannot stand in for missing deliverables.
         ritual = ("Ran the Throughput Checkpoint, sketched 2 candidate shapes, binary-search hypothesis elimination, "
                   "answered all 7 pre-optimization questions and followed the 7 measurement mantras.")

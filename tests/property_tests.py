@@ -3472,6 +3472,29 @@ from tests.test_v2_inbox import TestLaneProperties, TestV2InboxProperties  # noq
 from tests.test_v2_interventions import TestInterventionProperties  # noqa: E402,F401  (collected by unittest)
 # Persisted projection store: the codec is total and exact; restarts serve empty-store bodies and project only what a
 # live process would.
+_EVAL_SIGNALS = ("spec.md", "acceptance criteria", "- [ ] done", "## Non-goals\n- none", "task dag", "holdout/s1.md",
+                 "$ python3 -m unittest", "$ cargo test", "ruff", "gh pr create", "head_sha " + "a" * 40,
+                 'kanban_complete {"verdict": "pass", "reason": "ok"}', "changed_files", "DESIGN.md", "preview.html",
+                 "states_checked", "states_not_checked", "vision_analyze", "exit code 0", "harness check", "quint")
+
+
+class TestEvalOutcomeProperties(unittest.TestCase):
+    """`evals.outcomes`: mentions are never evidence, so no transcript-only payload in any role or phase makes a
+    non-barrier check `met`, scores 1.0 or is `acceptable`."""
+
+    @BOUNDED
+    @given(phase=st.sampled_from(("define", "design", "build", "verify-code", "verify-behavior", "verify-formal",
+                                  "verify-specialist", "orchestrator", "onboard")),
+           parts=st.lists(st.one_of(st.sampled_from(_EVAL_SIGNALS), st.text(max_size=40)), max_size=10),
+           role=st.sampled_from(("assistant", "user", "system", "tool")))
+    def test_transcript_only_payloads_never_meet_a_check(self, phase: str, parts: list[str], role: str) -> None:
+        outcomes = _load("evals.outcomes")
+        res = outcomes.score_rubric_compliance([{"role": role, "content": "\n".join(parts)}], phase=phase)
+        self.assertEqual([c["id"] for c in res["checks"] if c["status"] == "met" and c["basis"] != "barrier"], [])
+        self.assertNotEqual(res["verdict"], "acceptable")
+        self.assertLess(res["score"], 1.0)
+
+
 from tests.test_projection_store import TestStoreProperties  # noqa: E402,F401  (collected by unittest)
 
 
