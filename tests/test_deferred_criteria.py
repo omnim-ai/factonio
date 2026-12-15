@@ -308,6 +308,26 @@ class SkillVocabularyParity(unittest.TestCase):
         lanes = [_lane("a", "inconclusive", 1.0, **earlier), _lane("b", "pass", 2.0, **later)]
         self.assertEqual(superseded_card_ids(lanes), frozenset({"a"}))
 
+    def test_every_documented_example_defers_only_the_enforced_aggregate(self):
+        """Each documented deferral parses with ``deferred_kinds``, and no ``forge_checks`` example names a specific
+        workflow or check: the gates enforce only the aggregate, named checks are the forge's branch protection."""
+        entries: list[dict[str, Any]] = []
+        for path in sorted((PLUGIN_ROOT / "skills").glob("*/**/*.md")) + sorted((PLUGIN_ROOT / "docs").glob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            entries += [{"kind": k, "criterion": c, "at": path.name}
+                        for k, c in re.findall(r"^\s*- \[ \] `(\w+)`: (.+)$", text, re.M)]
+            for block in re.findall(r"```json\n(.*?)```", text, re.S):
+                if DEFERRED_CRITERIA_FIELD in block:
+                    entries += [{**e, "at": path.name} for e in json.loads(block)[DEFERRED_CRITERIA_FIELD]]
+        self.assertGreaterEqual(len(entries), 4)
+        for entry in entries:
+            with self.subTest(entry=entry):
+                meta = {DEFERRED_CRITERIA_FIELD: [{"kind": entry["kind"], "criterion": entry["criterion"]}]}
+                self.assertEqual(deferred_kinds(meta), frozenset({entry["kind"]}))
+                if entry["kind"] == "forge_checks":
+                    self.assertNotRegex(entry["criterion"], r"(?i)\.ya?ml|workflow|named")
+                    self.assertRegex(entry["criterion"], r"SUCCESS.*none failed or pending")
+
 
 if __name__ == "__main__":
     unittest.main()

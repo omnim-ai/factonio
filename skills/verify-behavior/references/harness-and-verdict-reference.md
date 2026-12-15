@@ -176,6 +176,7 @@ A criterion under `### Merge Gate criteria` in the Acceptance Contract needs a p
 
 - Never execute or judge a declared Merge Gate criterion, and never list it as `verified-unreachable` or under `disclosed_limits`.
 - Record each one in `deferred_criteria` as `{"kind": <kind>, "criterion": <the criterion text>}`. `kind` is the declared `forge_checks` or `forge_review`; the object has exactly these two keys and a non-empty `criterion`. A malformed entry or unknown kind makes every land path refuse.
+- A `forge_checks` deferral covers only the aggregate (at least one SUCCESS, none failed or pending), never a specific named check or workflow; that is the forge's branch protection, so never defer or judge it here.
 - Return `pass` when everything else passes. Any failure is still `reject`, and any other unrunnable required surface is still `inconclusive`.
 - **Undeclared criterion needing publication:** when an acceptance criterion is not under `### Merge Gate criteria` but needs a published Change (a forge CI run or review on the PR head), and every other criterion passed, return `inconclusive` with `inconclusive_cause: "deferred_criteria"` and that criterion in `deferred_criteria` under the matching kind. Never set `inconclusive_cause` when anything else is unrunnable or failed. The Orchestrator then declares it and re-verifies the same SHA, and a later `pass` that defers the same kinds supersedes this card.
 
@@ -193,7 +194,7 @@ Deferring `pass` (completion `metadata`):
   "scenarios_passed": 4,
   "mechanical_verify_receipt": "d_<id>",
   "deferred_criteria": [
-    {"kind": "forge_checks", "criterion": "The GitHub Actions ci.yml run on the PR head SHA concludes success"}
+    {"kind": "forge_checks", "criterion": "Forge CI at the PR head: at least one check concludes SUCCESS and none failed or pending"}
   ],
   "disclosed_limits": [],
   "findings": []
@@ -215,10 +216,10 @@ Deferral-only `inconclusive` (completion `metadata`):
   "scenarios_passed": 4,
   "mechanical_verify_receipt": "d_<id>",
   "deferred_criteria": [
-    {"kind": "forge_checks", "criterion": "The GitHub Actions ci.yml run on the PR head SHA concludes success"}
+    {"kind": "forge_checks", "criterion": "Forge CI at the PR head: at least one check concludes SUCCESS and none failed or pending"}
   ],
   "disclosed_limits": [
-    "undeclared Merge Gate criterion: the ci.yml run on the PR head needs a published Change; declare it under ### Merge Gate criteria and re-verify."
+    "undeclared Merge Gate criterion: forge CI at the PR head needs a published Change; declare it under ### Merge Gate criteria and re-verify."
   ],
   "findings": []
 }

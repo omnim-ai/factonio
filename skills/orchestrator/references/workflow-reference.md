@@ -213,6 +213,7 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 6. Afterwards the normal flow resumes: CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).
 7. **Merge Gate criteria (`forge_checks`, `forge_review`):** Define declares each criterion that needs a published Change under `### Merge Gate criteria`. Behavior Check records it in `deferred_criteria` and still returns `pass`, and every land path refuses until the forge evidence exists at the exact head. Local Verify can never observe forge CI or review, so:
    - A deferral is by rule: never add a `run_hint` or re-run Verify to make it pass.
+   - `forge_checks` enforces only the aggregate (at least one check SUCCESS, none failed or pending). A specific named check or workflow is the forge's required-check / branch-protection configuration, never a deferral.
    - A Behavior Check `inconclusive` with `inconclusive_cause: "deferred_criteria"` (deferral-only) means Define missed a declaration. Amend the acceptance contract (`spec.md` and `acceptance.md`) to declare the criterion, then re-verify the same SHA. The newer passing card supersedes the old one at that SHA only when it defers every kind the old one did.
    - Never archive a `reject` or `inconclusive` Verify card to unblock publishing: archiving hides the evidence the gate decides on. Amend the acceptance contract and re-verify instead; any other `inconclusive` still needs its `disclosed_limits` fixed.
 
