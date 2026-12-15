@@ -22,7 +22,7 @@ const { ROUTE } = await import('../api/host')
 const { PAUSED_NOTE, ScreenState } = await import('../components/ScreenState')
 const { BACKOFF_CAP_MS, EVENTS_TIMEOUT_MS, FALLBACK_REFETCH_MS, IDLE_MIN_CYCLE_MS, LiveFeed, backoffMs, invalidationKeys, isEventsResponse } = await import('../api/live')
 const {
-  REFRESH_WORKSTREAM_MS, getEvents, getInbox, getInsights, getPolicy, getRepo, getRepoHarness, getRepos, getStatus, getTaxonomy, getTrail,
+  REFRESH_WORKSTREAM_MS, getEvents, getInbox, getInboxItem, getInsights, getPolicy, getRepo, getRepoHarness, getRepos, getStatus, getTaxonomy, getTrail,
   getWorkstream, getWorkstreams, hasCapability, missingCapabilities, parseV2Error, postRefresh, postTrailDecision, refreshOnOpen,
   refreshWorkstream, taxonomyLabel, taxonomyOnce, withQuery,
 } = await import('../api/v2')
@@ -131,6 +131,17 @@ describe('typed wrappers send only documented query parameters', () => {
     expect(calls[3]?.opts).toEqual({ timeoutMs: 30000 })
     expect(calls.slice(-3).map(c => c.opts)).toEqual([
       { method: 'POST', body: { kind: 'note' } }, { method: 'POST', body: {} }, { method: 'POST', body: { workstream: 'ws-a' } },
+    ])
+  })
+
+  test('GET /v2/inbox/{item_id}: the id as one path segment, only served cursors (blank or null dropped), in documented order', async () => {
+    const { ctx, calls } = fakeCtx()
+    await getInboxItem(ctx, 'reply_blocked-00000000000000b1')
+    await getInboxItem(ctx, 'x/../y z', { prior_before: null, decisions_before: '  ' })
+    await getInboxItem(ctx, 'reply_blocked-00000000000000b1', { decisions_before: 'd:2', prior_before: 'p:1', item: 'x' } as never)
+    expect(calls.map(c => [c.path, c.opts])).toEqual([
+      ['/v2/inbox/reply_blocked-00000000000000b1', null], ['/v2/inbox/x%2F..%2Fy%20z', null],
+      ['/v2/inbox/reply_blocked-00000000000000b1?prior_before=p%3A1&decisions_before=d%3A2', null],
     ])
   })
 })

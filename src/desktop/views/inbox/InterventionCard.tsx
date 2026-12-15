@@ -1,0 +1,309 @@
+// The shared intervention card: one inbox item as the decision it needs. It renders served fields only, in a fixed
+// order: headline, lead (comments since, parked), a notice of missing context, the blocker's condition, why it matters,
+// who can act, the recommendation, the options with their consequences, the actions and draft buttons, then the lazy
+// supporting material and `Technical details` last. The one client-built text is an older backend's generic draft.
+import type { PluginContext } from '@hermes/plugin-sdk'
+import type { ReactNode } from 'react'
+import { prefillReply } from '../../api/host'
+import type { ReplyPlacement } from '../../api/host'
+import { actionId } from '../../api/actions'
+import { laneOf } from '../../api/lanes'
+import { useState } from '../../api/runtime'
+import { taxonomyLabel } from '../../api/v2'
+import { ActionControl } from '../../components/ActionControl'
+import { plural } from '../../pure/formatters'
+import type { ActionV2, InboxItemV2, InterventionConditionV2, InterventionResponseV2, InterventionV2, TaxonomyResponse } from '../../types/api.generated'
+import { useTaxonomy } from '../workstreams/data'
+import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
+import type { DetailState } from './InterventionMore'
+import { FileName, Tone, createdAgo } from './text'
+
+// Wire words this card knows; any other `type` / `provenance` reads as a message without structured context.
+const TYPES: ReadonlySet<string> = new Set(['decision', 'blocker', 'message', 'gate'])
+const PROVENANCES: ReadonlySet<string> = new Set(['structured', 'projected', 'legacy', 'unavailable'])
+
+const NOTICE = {
+  legacy: 'The worker left a message, not a structured request. No options or recommendation were recorded.',
+  invalid_request: 'The worker\u2019s request could not be read, so its options are not shown. Its message is below.',
+  unsupported_schema: 'The worker\u2019s request uses a newer format than this Factonio reads. Update Factonio to see its options. Its message is below.',
+  withheld: 'Part of the worker\u2019s request is withheld by the information barrier, so the request is not shown. What can be shown of its message is below.',
+  older: 'This Factonio backend does not serve decision details. Update Factonio, then reload Hermes. Below is what it did serve.',
+} as const
+
+const ivOf = (item: InboxItemV2): InterventionV2 | null => item.intervention ?? null
+
+/** What structured context is missing, in words; null when the served intervention is complete. */
+export function noticeOf(item: InboxItemV2): string | null {
+  const iv = ivOf(item)
+  if (iv === null) return NOTICE.older
+  if (iv.provenance === 'unavailable') return iv.unavailable_reason === 'unsupported_schema' || iv.unavailable_reason === 'withheld' ? NOTICE[iv.unavailable_reason] : NOTICE.invalid_request
+  return iv.provenance === 'legacy' || !TYPES.has(iv.type) || !PROVENANCES.has(iv.provenance) ? NOTICE.legacy : null
+}
+
+/** The type word: a gate's served kind label, a blocked card's served intervention type (unknown: `Message`). */
+export function typeLabel(item: InboxItemV2, taxonomy: TaxonomyResponse | undefined): string {
+  const type = ivOf(item)?.type
+  if (item.kind !== 'reply_blocked') return taxonomyLabel(taxonomy, 'inbox_kinds', item.kind)
+  return type !== undefined && TYPES.has(type) && type !== 'gate' ? taxonomyLabel(taxonomy, 'intervention_types', type) : 'Message'
+}
+
+const OLDER_EFFECT = 'Puts this draft in the chat composer. Nothing is sent or changed until you send it.'
+
+/** The served draft responses; an older backend's blocked card gets one generic draft naming the card (nothing quoted). */
+function responsesOf(item: InboxItemV2): readonly InterventionResponseV2[] {
+  const iv = ivOf(item)
+  if (iv !== null) return iv.responses
+  if (item.kind !== 'reply_blocked' || item.card_id === null) return []
+  return [{ id: 'reply', label: 'Draft a reply', effect: OLDER_EFFECT, draft: `Re: Factonio card ${item.card_id} (${item.title})\n\nMy reply: ` }]
+}
+
+const PLACED: Readonly<Record<ReplyPlacement, string>> = {
+  composer: 'In the chat composer. Not sent.',
+  clipboard: 'Copied. No chat composer is open.',
+  failed: 'Could not copy the draft.',
+}
+
+/**
+ * Draft buttons: each shows its served label, the served effect is visible under the group before any press, and a
+ * press puts the served draft in the chat composer (else the clipboard); nothing is sent. `fill`: the recommended
+ * draft (or a lone draft) is the card's one filled button. `compact`: the sidebar's small buttons.
+ */
+export function DraftResponses({ ctx, item, fill = false, compact = false }: { ctx: PluginContext; item: InboxItemV2; fill?: boolean; compact?: boolean }) {
+  const [placed, setPlaced] = useState<ReplyPlacement | null>(null)
+  const list = responsesOf(item)
+  if (list.length === 0) return null
+  const rec = ivOf(item)?.recommendation?.option_id ?? null
+  const filled = (r: InterventionResponseV2) => fill && (list.length === 1 || r.id === rec)
+  return <div className="fc2-iv-act" data-part="responses">
+    <div key="r" className="fc2-iv-resp">
+      {list.map(r => <button key={r.id} type="button" className={`fc2-btn${compact ? ' fc2-btn--sm' : ''}${filled(r) ? ' fc2-btn--pri' : ''}`} data-action="draft-response" data-response={r.id}
+        aria-label={compact ? `${r.label}: ${item.title}` : undefined} onClick={() => { void prefillReply(ctx, r.draft).then(setPlaced) }}>{r.label}</button>)}
+    </div>
+    {[...new Set(list.map(r => r.effect))].map(e => <p key={e} className="fc2-help" data-part="effect">{e}</p>)}
+    <p key="s" className={placed === 'failed' ? 'fc2-err fc2-iv-status' : 'fc2-help fc2-iv-status'} role="status" data-placed={placed ?? undefined}>{placed === null ? '' : PLACED[placed]}</p>
+  </div>
+}
+
+interface CheckView { tone: string; kind: 'dia' | 'dot' | 'ring'; words: string; files: string | null }
+
+const at = (ms: number | null) => { const a = createdAgo(ms); return a ? ` ${a}` : '' }
+
+/** The state line of a known `check` (unknown, or no registered Repository: as reported, `not_checked`). */
+function checkView(check: string, c: InterventionConditionV2): CheckView {
+  if (check === 'present') return { tone: 'warn', kind: 'dia', words: `Still present. Checked${at(c.checked_ms)}.`, files: 'Modified now' }
+  if (check === 'cleared') return { tone: 'ok', kind: 'dot', words: `Cleared. Checked${at(c.checked_ms)}. This report is out of date.`, files: null }
+  if (check === 'unavailable') return { tone: 'muted', kind: 'ring', words: `The checkout could not be read. Checked${at(c.checked_ms)}.`, files: 'Last reported as modified' }
+  return { tone: 'warn', kind: 'dia', words: `Reported${at(c.reported_ms)}. Not checked since.`, files: 'Reported as modified' }
+}
+
+const CHECKS: ReadonlySet<string> = new Set(['present', 'cleared', 'unavailable'])
+
+/** The served file names under the state line and how many were withheld; cleared: that none is modified now. */
+function Files({ c, label }: { c: InterventionConditionV2; label: string | null }) {
+  const where = c.repo === null ? '' : ` in ${c.repo}`
+  if (label === null) return <p className="fc2-iv-files">{`No tracked file is modified${where} now.`}</p>
+  return <>
+    {c.facts.length > 0
+      ? <p key="f" className="fc2-iv-files"><span key="l">{`${label}${where}:`}</span>{c.facts.map((f, i) => <FileName key={i} name={f} />)}</p>
+      : null}
+    {c.facts_withheld > 0
+      ? <p key="w" className="fc2-iv-files fc2-help" data-part="facts-withheld">{`${c.facts.length > 0 ? plural(c.facts_withheld, 'more file name is', 'more file names are') : plural(c.facts_withheld, 'file name is', 'file names are')} withheld by the information barrier.`}</p>
+      : null}
+  </>
+}
+
+/** A blocker's reported condition: one state line, then its files; `throttled`: the last press returned a stored check. */
+function Condition({ c, throttled }: { c: InterventionConditionV2; throttled: boolean }) {
+  // No registered Repository: nothing was or can be checked, so it reads as reported.
+  const check = c.repo !== null && CHECKS.has(c.check) ? c.check : 'not_checked'
+  const v = checkView(check, c)
+  return <div className="fc2-iv-sec" data-check={check} data-repo={c.repo === null ? 'none' : 'known'}>
+    <p key="s" className="fc2-iv-state"><Tone key="g" tone={v.tone} kind={v.kind} /><span key="t">{v.words}</span></p>
+    <Files key="files" c={c} label={v.files} />
+    {throttled ? <p key="th" className="fc2-iv-files fc2-help" data-part="throttled">{'Already checked in the last 10 seconds. This is that check.'}</p> : null}
+  </div>
+}
+
+const Sec = ({ label, children }: { label: string; children: ReactNode }) =>
+  <section className="fc2-iv-sec" data-sec={label}><h3 key="h" className="fc2-stage-sub">{label}</h3>{children}</section>
+
+/** Why, who can act, the recommendation and the options with their consequences (each served in full). */
+function Decision({ iv }: { iv: InterventionV2 }) {
+  const by = iv.provenance === 'structured' && iv.condition === null ? 'worker' : undefined
+  const rec = iv.recommendation === null ? undefined : iv.options.find(o => o.id === iv.recommendation?.option_id)
+  return <>
+    {iv.why === null ? null : <Sec key="why" label="Why it matters"><p className="fc2-iv-text" data-by={by}>{iv.why}</p></Sec>}
+    {iv.who_can_act ? <Sec key="who" label="Who can act"><p className="fc2-iv-text">{iv.who_can_act}</p></Sec> : null}
+    {iv.recommendation === null ? null : <Sec key="rec" label={'Worker\u2019s recommendation'}><p className="fc2-iv-text">
+      {rec === undefined ? null : <strong key="l" data-by={by}>{`${rec.label}. `}</strong>}
+      <span key="w" data-by={by}>{iv.recommendation.why}</span>
+    </p></Sec>}
+    {iv.options.length === 0 ? null : <Sec key="opts" label="Options"><ul className="fc2-iv-opts">{iv.options.map(o => <li key={o.id} className="fc2-iv-opt" data-option={o.id}>
+      <span key="h" className="fc2-iv-opt-h"><span key="l" data-by={by} data-part="option-label">{o.label}</span>{o.recommended ? <span key="r" className="fc2-iv-rec">{'Recommended'}</span> : null}</span>
+      <span key="c" className="fc2-iv-opt-c" data-by={by}>{o.consequence}</span>
+    </li>)}</ul></Sec>}
+  </>
+}
+
+interface ActsProps { ctx: PluginContext; actions: readonly ActionV2[]; fill: boolean; onDone: (result: unknown) => void }
+
+/** The served actions (`Check again`, a gate's action); with `fill` the first is the card's one filled button. */
+function ServedActions({ ctx, actions, fill, onDone }: ActsProps) {
+  if (actions.length === 0) return null
+  return <div className="fc2-item-act" data-part="actions" data-emphasis={fill ? 'primary' : undefined}>
+    {actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} onDone={onDone} explain />)}
+  </div>
+}
+
+const isThrottled = (result: unknown) => typeof result === 'object' && result !== null && (result as { throttled?: unknown }).throttled === true
+
+interface CardProps {
+  ctx: PluginContext
+  item: InboxItemV2
+  /** `page`: the Work tab's detail column; `insp`: the Inspector's owner action block. */
+  variant?: 'page' | 'insp'
+  /** The actions to offer (default: the item's served `actions[]`). */
+  actions?: readonly ActionV2[]
+}
+
+/** The header: the headline in full (else the title), type · title · repository · age, then the lead. */
+function Head({ item, variant, taxonomy, lead }: { item: InboxItemV2; variant: 'page' | 'insp'; taxonomy: TaxonomyResponse | undefined; lead: ReactNode }) {
+  const iv = ivOf(item)
+  const headline = iv?.headline ?? item.title
+  const by = iv?.provenance === 'structured' && iv.condition === null ? 'worker' : undefined
+  const meta = [typeLabel(item, taxonomy), headline === item.title ? null : item.title, item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' \u00b7 ')
+  const H = variant === 'insp' ? 'h3' : 'h2'
+  return <header className="fc2-iv-head">
+    <H key="h" className="fc2-iv-headline" data-by={by}>{headline}</H>
+    <p key="m" className="fc2-iv-meta">{meta}</p>
+    {lead}
+  </header>
+}
+
+/** `N comments since this was raised` (a link that opens Comments once they are loaded) and `Parked after N blocks`. */
+function Lead({ iv, detail, openComments }: { iv: InterventionV2 | null; detail: DetailState; openComments: () => void }) {
+  if (iv === null || (iv.replies_since <= 0 && iv.parked === null)) return null
+  const since = `${plural(iv.replies_since, 'comment', 'comments')} since this was raised`
+  const loaded = detail.state === 'ready' && detail.data.comments.length > 0
+  return <p className="fc2-iv-lead">
+    {iv.replies_since > 0 && loaded ? <button key="c" type="button" className="fc2-link" data-action="show-comments" onClick={openComments}>{since}</button> : null}
+    {iv.replies_since > 0 && !loaded ? <span key="c" data-part="comments-since">{since}</span> : null}
+    {iv.parked === null ? null : <span key="p" data-part="parked">{`Parked after ${plural(iv.parked.recurrences, 'block', 'blocks')}`}</span>}
+  </p>
+}
+
+/** A quiet lane's reason (Maintenance: its served `lane_reason`; Being handled: its sentence). */
+function QuietReason({ item }: { item: InboxItemV2 }) {
+  const lane = laneOf(item)
+  if (lane === 'needs_you') return null
+  return <p className="fc2-lane-reason">
+    {lane === 'maintenance' ? <Tone key="g" tone="muted" kind="dash" label="Maintenance" /> : <Tone key="g" tone="muted" kind="ring" label="Being handled" />}
+    <span key="t">{item.lane_reason || item.sentence}</span>
+  </p>
+}
+
+/** Before the detail arrives (or without it): the served start of a message-only card's worker message. */
+function MessageStart({ item, detail }: { item: InboxItemV2; detail: DetailState }) {
+  const messageOnly = ivOf(item) === null ? item.kind === 'reply_blocked' : noticeOf(item) !== null
+  if (!messageOnly || item.context === null) return null
+  if (detail.state === 'ready' && detail.data.message !== null) return null
+  return <Sec label="Worker message">
+    <p key="t" className="fc2-iv-text fc2-iv-pre" data-by="worker">{item.context}</p>
+    {ivOf(item)?.message_clipped === true ? <p key="c" className="fc2-help">{'This is the start of the message.'}</p> : null}
+  </Sec>
+}
+
+type Open = Readonly<Record<string, boolean>>
+
+interface MoreProps { item: InboxItemV2; detail: DetailState; open: Open; toggle: (k: string, dflt: boolean) => void; label: (t: string) => string }
+
+/** The supporting disclosures from the detail (each only when it has content), then `Technical details`. */
+function More({ item, detail, open, toggle, label }: MoreProps) {
+  const id = (k: string) => `fc2-iv-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${k}`
+  const disc = (k: string, name: string, dflt: boolean, body: () => ReactNode) =>
+    <Disc key={k} id={id(k)} name={name} open={open[k] ?? dflt} onToggle={() => toggle(k, dflt)}>{body}</Disc>
+  return <div className="fc2-iv-more">
+    <DetailStatus key="st" detail={detail} messageMissing={ivOf(item) !== null && item.kind === 'reply_blocked'} />
+    {detail.state === 'ready' ? <Loaded key="loaded" item={item} detail={detail} disc={disc} label={label} /> : null}
+    {disc('technical', 'Technical details', false, () => <Technical item={item} d={detail.state === 'ready' ? detail.data : null} />)}
+  </div>
+}
+
+type Ready = Extract<DetailState, { state: 'ready' }>
+type DiscFn = (k: string, name: string, dflt: boolean, body: () => ReactNode) => ReactNode
+
+/** The loaded detail's disclosures: worker message (open without structured context), comments, what the worker
+ * tried, and earlier blocks (open on a blocker). */
+function Loaded({ item, detail, disc, label }: { item: InboxItemV2; detail: Ready; disc: DiscFn; label: (t: string) => string }) {
+  const d = detail.data
+  const message = d.message
+  return <>
+    {message === null ? null : disc('message', 'Worker message', noticeOf(item) !== null, () => <MessageBlock m={message} />)}
+    {d.comments.length > 0 ? disc('comments', 'Comments', false, () => <Comments d={d} />) : null}
+    {d.attempts.length + d.evidence.length > 0 ? disc('tried', 'What the worker tried', false, () => <Tried d={d} />) : null}
+    {d.prior.length > 0 ? disc('prior', 'Earlier on this card', ivOf(item)?.type === 'blocker', () => <Prior d={d} cursor={detail.cursor} page={detail.page} typeLabel={label} />) : null}
+  </>
+}
+
+/** Which of actions and drafts is filled: a cleared blocker's resume draft, else the first served action, else a draft. */
+function emphasis(item: InboxItemV2, actions: readonly ActionV2[]) {
+  const needs = laneOf(item) === 'needs_you'
+  const cleared = ivOf(item)?.condition?.check === 'cleared'
+  return { cleared, acts: needs && !cleared, drafts: needs && (cleared || actions.length === 0) }
+}
+
+/** What the card says before the decision: the missing-context notice, a quiet lane's reason, the served sentence (a
+ * gate, an older backend) and a gate's served context. */
+function Says({ item }: { item: InboxItemV2 }) {
+  const iv = ivOf(item)
+  const notice = noticeOf(item)
+  const plain = iv === null || (iv.why === null && notice === null && iv.condition === null)
+  const gateContext = iv === null ? item.kind !== 'reply_blocked' : iv.type === 'gate'
+  return <>
+    {notice === null ? null : <p key="n" className="fc2-note" data-tone="muted" role="status" data-part="notice">{notice}</p>}
+    <QuietReason key="q" item={item} />
+    {plain && laneOf(item) === 'needs_you' ? <p key="s" className="fc2-iv-text" data-part="sentence">{item.sentence}</p> : null}
+    {gateContext && item.context !== null ? <p key="ctx" className="fc2-item-context">{item.context}</p> : null}
+  </>
+}
+
+interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; throttled: boolean; onDone: (r: unknown) => void }
+
+/** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */
+function Body({ ctx, item, actions, detail, throttled, onDone }: BodyProps) {
+  const iv = ivOf(item)
+  const fill = emphasis(item, actions)
+  const handled = laneOf(item) === 'handled'
+  const acts = <ServedActions key="acts" ctx={ctx} actions={handled ? [] : actions} fill={fill.acts} onDone={onDone} />
+  const drafts = handled ? null : <DraftResponses key="drafts" ctx={ctx} item={item} fill={fill.drafts} />
+  return <>
+    <Says key="says" item={item} />
+    {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} throttled={throttled} />}
+    {iv === null ? null : <Decision key="dec" iv={iv} />}
+    {fill.cleared ? [drafts, acts] : [acts, drafts]}
+    <MessageStart key="start" item={item} detail={detail} />
+  </>
+}
+
+/**
+ * The shared intervention card of one inbox item (the Work tab's selected gate, the Inspector's owner action block).
+ * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it.
+ */
+export function InterventionCard({ ctx, item, variant = 'page', actions = item.actions }: CardProps) {
+  const taxonomy = useTaxonomy(ctx)
+  const detail = useInterventionDetail(ctx, item)
+  const [open, setOpen] = useState<Open>({})
+  const [throttled, setThrottled] = useState(false)
+  const toggle = (k: string, dflt: boolean) => setOpen(o => ({ ...o, [k]: !(o[k] ?? dflt) }))
+  const iv = ivOf(item)
+  const closed = detail.state === 'closed'
+  const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, comments: true }))} />
+  const label = (t: string) => (TYPES.has(t) ? taxonomyLabel(taxonomy, 'intervention_types', t) : 'Message')
+  return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant}>
+    <Head key="head" item={item} variant={variant} taxonomy={taxonomy} lead={lead} />
+    {closed
+      ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
+      : [<Body key="body" ctx={ctx} item={item} actions={actions} detail={detail} throttled={throttled} onDone={r => setThrottled(isThrottled(r))} />,
+        <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
+  </div>
+}

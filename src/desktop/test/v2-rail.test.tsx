@@ -610,7 +610,7 @@ describe('sidebar cockpit', () => {
     tree = m.render()
     const reply = stackItem(tree, 'reply:1')
     expect(get(reply, byAttr('data-action', 'toggle-item')).props['aria-expanded']).toBe('true')
-    expect(normText(get(reply, hasCls('fc2-item-body')))).toMatch(/^s Which store holds the keys\? reply_blocked acme \d+d ago Show unit Open in Work ↗$/)
+    expect(normText(get(reply, hasCls('fc2-item-body')))).toMatch(/^s Which store holds the keys\? Draft a reply Puts this draft in the chat composer\. Nothing is sent or changed until you send it\. reply_blocked acme \d+d ago Show unit Open in Work ↗$/)
     expect(get(reply, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&item=reply%3A1')
     expect(env.navigations).toEqual([])
     fire(find(reply, n => n.type === 'a'))
@@ -663,18 +663,21 @@ describe('sidebar cockpit', () => {
     expect(env.navigations).toEqual([])
   })
 
-  test('Reply in chat prefills and focuses the composer beside the sidebar; the chat never moves', async () => {
+  test('a blocked card\'s draft sits in the opened item (never the closed row): it prefills and focuses the composer; nothing is sent, the chat never moves', async () => {
     const drafts: unknown[] = []
     const focused: unknown[] = []
     const restore = patchHost({ composer: { insertText: (_s: unknown, text: string) => { drafts.push(text); return true }, focus: (s: unknown) => { focused.push(s) } } })
     try {
       const m = mountRail({ width: 320, answers: cockpit() })
-      const btn = get(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'reply-in-chat'))
-      expect([normText(btn), btn.props['aria-label'], btn.props['className']]).toEqual(['Reply in chat', 'Reply in chat: Pick a key store', 'fc2-btn fc2-btn--sm'])
-      fire(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'reply-in-chat')))
+      expect(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'draft-response'))).toBeNull()
+      fire(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'toggle-item')))
+      const btn = get(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'draft-response'))
+      expect([normText(btn), btn.props['aria-label'], btn.props['className']]).toEqual(['Draft a reply', 'Draft a reply: Pick a key store', 'fc2-btn fc2-btn--sm'])
+      expect(normText(stackItem(m.render(), 'reply:1'))).not.toContain('Reply in chat')
+      fire(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'draft-response')))
       await settle()
-      expect([drafts, focused, env.navigations]).toEqual([['Re: Factonio card t_77 (Pick a key store)\n> Which store holds the keys?\n\nMy answer: '], [null], []])
-      expect(normText(get(stackItem(m.render(), 'reply:1'), byAttr('role', 'status')))).toBe('Reply started in the chat composer. Finish it there and send it.')
+      expect([drafts, focused, env.navigations, m.posts()]).toEqual([['Re: Factonio card t_77 (Pick a key store)\n\nMy reply: '], [null], [], []])
+      expect(normText(get(stackItem(m.render(), 'reply:1'), n => n.props['data-placed'] !== undefined))).toBe('In the chat composer. Not sent.')
     } finally { restore() }
   })
 

@@ -23,7 +23,7 @@ const typedPrefix = (typed: string) => typed.trim().toLowerCase().slice(0, SHA_P
 
 const domId = (action: ActionV2, part: string) => `fc2-act-${actionId(action).replace(/[^A-Za-z0-9_-]+/g, '-')}-${part}`
 
-function useActionRun(ctx: PluginContext, action: ActionV2) {
+function useActionRun(ctx: PluginContext, action: ActionV2, onDone?: (result: unknown) => void) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<V2ClientError | null>(null)
@@ -38,6 +38,7 @@ function useActionRun(ctx: PluginContext, action: ActionV2) {
     setBusy(false)
     if (out.ok) {
       setFields({})
+      onDone?.(out.result)
       return true
     }
     if (!('skipped' in out)) {
@@ -63,6 +64,10 @@ interface Shared {
   name: string | undefined
   /** Truthy (and changed): the control now in front takes focus: the main button, or an open form's first field. */
   focus: unknown
+  /** Called with the served result of a successful post. */
+  onDone?: ((result: unknown) => void) | undefined
+  /** A `none` action also shows its consequence under the button (not only as its title). */
+  explain?: boolean | undefined
 }
 
 /** One ref fits whichever control takes focus: an opener, a Confirm button, or a form's first field. */
@@ -97,23 +102,24 @@ function DisabledAction({ action, compact, name, focus }: Omit<Shared, 'ctx'>) {
   </div>
 }
 
-function PlainAction({ ctx, action, compact, name, focus }: Shared) {
-  const r = useActionRun(ctx, action)
+function PlainAction({ ctx, action, compact, name, focus, onDone, explain }: Shared) {
+  const r = useActionRun(ctx, action, onDone)
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   return <div className="fc2-act" data-kind={action.kind} data-confirmation="none" data-density={density(compact)}>
     <button key="b" ref={ref} type="button" className={btn(compact)} data-action="run" title={action.consequence_label} aria-label={name} disabled={r.busy} aria-busy={r.busy ? 'true' : 'false'} onClick={() => { void r.run({}) }}>
       {action.label}
     </button>
+    {explain === true ? <p key="c" className="fc2-help" data-part="consequence">{action.consequence_label}</p> : null}
     <ErrorLine key="e" error={r.error} />
   </div>
 }
 
-function ConfirmAction({ ctx, action, compact, name, focus }: Shared) {
+function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   const [open, setOpen] = useState(false)
   const [values, setValues] = useState<Readonly<Record<string, string>>>({})
   // Bumped when the form opens or a Confirm is refused by validation: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
-  const r = useActionRun(ctx, action)
+  const r = useActionRun(ctx, action, onDone)
   // Closed: the opener. Open: the first field, else Confirm, so a reveal reaches the open form and keeps its values.
   const ref = useFocusWhen<Focusable>(focus, fieldFocus)
   const first = action.inputs.length > 0
@@ -205,8 +211,8 @@ function TypeInstead({ what, onOpen }: { what: string; onOpen: () => void }) {
 /** What a typed prefix must match: the head SHA when pinned, else the digest. */
 const pinWhat = (pins: ActionV2['pins']) => (typeof pins['expected_head_sha'] === 'string' ? 'head SHA' : 'digest')
 
-function HoldAction({ ctx, action, compact, name, focus }: Shared) {
-  const r = useActionRun(ctx, action)
+function HoldAction({ ctx, action, compact, name, focus, onDone }: Shared) {
+  const r = useActionRun(ctx, action, onDone)
   const hold = useHold(() => { void r.run({}) }, r.busy)
   // The typed alternative sits behind "Type SHA instead" at every density, so the row stays one button high; the
   // opened field takes focus (and keeps it on a reveal, its typed text kept), otherwise the hold button does.
@@ -234,10 +240,12 @@ function HoldAction({ ctx, action, compact, name, focus }: Shared) {
  * prefix (the typed field behind a `Type SHA instead` toggle; `density="compact"`: small buttons). A disabled
  * action shows its server `disabled_reason`; any unknown confirmation confirms. `target` names what the action
  * acts on in the main button's accessible name; a changed truthy `focus` focuses that button (an open form: its
- * first field, else Confirm).
+ * first field, else Confirm). `onDone` receives a successful post's served result; `explain` shows a `none`
+ * action's consequence under its button.
  */
-export function ActionControl({ ctx, action, density: d = 'regular', target, focus }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; focus?: unknown }) {
-  const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus }
+export function ActionControl({ ctx, action, density: d = 'regular', target, focus, onDone, explain }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; focus?: unknown
+  onDone?: (result: unknown) => void; explain?: boolean }) {
+  const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain }
   if (!action.enabled) return <DisabledAction {...shared} />
   if (action.confirmation === 'none') return <PlainAction {...shared} />
   if (action.confirmation === 'hold_or_sha') return <HoldAction {...shared} />

@@ -1,11 +1,12 @@
 // The Work tab's gates (page-work-tab): landing tab with the global need-you badge, "Needs you · N" then the
 // collapsible "Being handled · N" as rows that select a gate, the master-detail selection (default, `?item=`, the
-// `inbox` / `workstreams` aliases, Back to Work, a closed gate), the gate detail (served text, facts, actions and links,
-// "Reply in chat", "Archive workstream…"), the empty state and the loading / error / unsupported states.
+// `inbox` / `workstreams` aliases, Back to Work, a closed gate), the gate detail (the shared intervention card: served
+// text, actions, draft buttons, lazy detail, technical details last; its links and "Archive workstream…"), the empty
+// state and the loading / error / unsupported states.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, patchHost, tick } from './harness'
+import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, patchHost, text, tick } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -17,7 +18,8 @@ const CAPS = ['v2_inbox', 'v2_meta_taxonomy', 'v2_workstreams']
 const statusOf = (caps: string[] = CAPS) => ({ ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: caps, attention: null })
 const TAXONOMY = {
   version: '1', decision_types: [], results: [], categories: [], stages: [], workstream_statuses: [], phases: [],
-  inbox_kinds: [{ code: 'land_change', label: 'Land change' }, { code: 'reply_blocked', label: 'Reply to blocked card' }],
+  inbox_kinds: [{ code: 'land_change', label: 'Land change' }, { code: 'reply_blocked', label: 'Blocked card' }],
+  intervention_types: [{ code: 'decision', label: 'Decision' }, { code: 'blocker', label: 'Blocker' }, { code: 'gate', label: 'Gate' }, { code: 'message', label: 'Message' }],
 }
 
 const action = (over: Rec = {}) => ({
@@ -95,12 +97,14 @@ describe('Work tab: gates', () => {
     expect(panel(tree).props['data-tab']).toBe('work')
     const tab = get(tree, byAttr('id', 'fc2-tab-work'))
     expect([normText(tab), get(tab, byAttr('data-badge', 'need-you')).props['aria-label']]).toEqual(['Work 2', '2 need you'])
-    const q = seen.filter(o => o.queryKey[2] === 'inbox')
+    const q = seen.filter(o => o.queryKey[2] === 'inbox' && o.queryKey[3] !== 'item')
     expect(q.length).toBeGreaterThan(1)
     expect(new Set(q.map(o => JSON.stringify(o.queryKey)))).toEqual(new Set([JSON.stringify(['factonio', 'v2', 'inbox', 'global'])]))
     m.rests.length = 0
     await q[0]?.queryFn({} as never)
     expect(m.rests.map(r => r.path)).toEqual(['/v2/inbox?scope=global'])
+    // Without `v2_interventions` the selected gate's detail is never read.
+    expect(seen.filter(o => o.queryKey[3] === 'item').every(o => o.enabled === false)).toBe(true)
     // Zero (or not loaded) shows no badge.
     v2Env(ok(inboxOf([HANDLED])))
     expect(find(at(mountArea('page'), '#/factonio'), byAttr('data-badge', 'need-you'))).toBeNull()
@@ -167,53 +171,65 @@ describe('Work tab: gates', () => {
     expect(env.navigations.at(-1)).toBe('/factonio?tab=work')
   })
 
-  test('the gate detail: title, sentence, context, facts, actions only when it needs you, and its ways out', () => {
+  test('the gate detail is its intervention card: title, kind, sentence, context, actions only when it needs you, ids last, ways out', () => {
     v2Env(ok(inboxOf([LAND, HARNESS, AUDIT, AUDIT_LOOSE, HANDLED])))
     const open = (id: string) => gate(at(mountArea('page'), `#/factonio?tab=work&item=${id}`))
     const land = open(LAND.id)
-    expect([normText(get(land, hasCls('fc2-view-title'))), normText(get(land, hasCls('fc2-sub'))), normText(get(land, hasCls('fc2-item-context')))])
-      .toEqual(['PR #42 is ready to land', LAND.sentence, 'Acme API retries'])
-    expect(normText(land)).toContain('Workstream acme-api-i42 Unit pr:42 Repository acme-api Card t_aaaa1111')
+    expect([normText(get(land, hasCls('fc2-iv-headline'))), normText(get(land, hasCls('fc2-iv-meta'))), normText(get(land, byAttr('data-part', 'sentence'))), normText(get(land, hasCls('fc2-item-context')))])
+      .toEqual(['PR #42 is ready to land', 'Land change · acme-api · 5m ago', LAND.sentence, 'Acme API retries'])
+    // An older backend (no `intervention`) says what is missing; the ids sit in the closed Technical details.
+    expect(normText(get(land, byAttr('data-part', 'notice')))).toContain('does not serve decision details')
+    expect(normText(land)).not.toContain('t_aaaa1111')
+    const tech = get(land, byAttr('data-disc', 'Technical details'))
+    expect(get(tech, hasCls('fc2-disc-btn')).props['aria-expanded']).toBe('false')
     expect(findAll(land, hasCls('fc2-act')).map(h => [h.node.props['data-kind'], normText(get(h.node, n => n.type === 'button'))])).toEqual([['land_change', 'Land change']])
     expect(links(land)).toEqual([['Open in the Inspector', `/factonio?tab=work&ws=${WS}&unit=pr%3A42`]])
     fire(find(land, byAttr('data-action', 'open-link')))
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&unit=pr%3A42`)
+    const m = mountArea('page')
+    fire(find(gate(at(m, `#/factonio?tab=work&item=${LAND.id}`)), n => hasCls('fc2-disc-btn')(n) && normText(n) === 'Technical details'))
+    expect(normText(get(gate(at(m, `#/factonio?tab=work&item=${LAND.id}`)), byAttr('data-disc', 'Technical details')))).toContain('Card t_aaaa1111 Workstream acme-api-i42 Unit pr:42 Repository acme-api')
     // A being-handled gate shows its served sentence and no control.
     const handled = open(HANDLED.id)
-    expect([handled.props['data-needs'], findAll(handled, hasCls('fc2-act')), normText(get(handled, hasCls('fc2-sub')))]).toEqual(['false', [], HANDLED.sentence])
+    expect([handled.props['data-needs'], findAll(handled, hasCls('fc2-act')), normText(get(handled, hasCls('fc2-lane-reason')))]).toEqual(['false', [], HANDLED.sentence])
     // Deep links: harness → Open harness, audit → View in the Ledger (plus the Inspector when it names a workstream).
     expect(links(open(HARNESS.id))).toEqual([['Open harness', '/factonio?tab=settings&repo=acme-api&harness=1']])
     expect(links(open(AUDIT.id))).toEqual([['Open in the Inspector', `/factonio?tab=work&ws=${WS}`], ['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
     expect(links(open(AUDIT_LOOSE.id))).toEqual([['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
   })
 
-  test('reply_blocked offers Reply in chat: composer prefill (never sent), else clipboard, with feedback', async () => {
+  test('an older backend\'s blocked card: the missing-context notice, its served message start and one generic draft naming the card', async () => {
     v2Env(ok(inboxOf([REPLY, REPLY_2, LAND])))
     const hash = `#/factonio?tab=work&item=${REPLY.id}`
-    const prompt = 'Re: Factonio card t_bbbb2222 (Which retry budget applies?)\n> Blocked: 3 or 5 retries?\n\nMy answer: '
-    expect(find(at(mountArea('page'), `#/factonio?tab=work&item=${LAND.id}`), byAttr('data-action', 'reply-in-chat'))).toBeNull()
+    const draft = 'Re: Factonio card t_bbbb2222 (Which retry budget applies?)\n\nMy reply: '
+    expect(find(at(mountArea('page'), `#/factonio?tab=work&item=${LAND.id}`), byAttr('data-action', 'draft-response'))).toBeNull()
     const drafts: unknown[][] = []
     const restore = patchHost({ composer: { insertText: async (...a: unknown[]) => { drafts.push(a); return true }, focus: () => undefined, submit: () => { throw new Error('never submit') } } })
     try {
       const m = mountArea('page')
-      fire(find(at(m, hash), byAttr('data-action', 'reply-in-chat')))
+      const card = gate(at(m, hash))
+      expect([normText(get(card, byAttr('data-part', 'notice'))), normText(get(card, byAttr('data-sec', 'Worker message')))])
+        .toEqual(['This Factonio backend does not serve decision details. Update Factonio, then reload Hermes. Below is what it did serve.', 'Worker message Blocked: 3 or 5 retries?'])
+      const btn = get(card, byAttr('data-action', 'draft-response'))
+      expect([normText(btn), btn.props['className'], normText(get(card, byAttr('data-part', 'effect')))])
+        .toEqual(['Draft a reply', 'fc2-btn fc2-btn--pri', 'Puts this draft in the chat composer. Nothing is sent or changed until you send it.'])
+      expect(normText(card)).not.toContain('Reply in chat')
+      fire(find(card, byAttr('data-action', 'draft-response')))
       await tick()
-      const fb = get(get(at(m, hash), hasCls('fc2-reply')), byAttr('role', 'status'))
-      expect([drafts, fb.props['data-placed'], normText(fb)]).toEqual([[[null, prompt, { mode: 'block' }]], 'composer', 'Reply started in the chat composer. Finish it there and send it.'])
-      // Another reply_blocked gate in the same detail starts without the previous gate's feedback.
-      const other = get(at(m, `#/factonio?tab=work&item=${REPLY_2.id}`), hasCls('fc2-reply'))
-      const fresh = get(other, byAttr('role', 'status'))
-      expect([fresh.props['data-placed'], normText(fresh)]).toEqual([undefined, ''])
+      const fb = get(gate(at(m, hash)), n => n.props['data-placed'] !== undefined)
+      expect([drafts, fb.props['data-placed'], normText(fb), m.posts()]).toEqual([[[null, draft, { mode: 'block' }]], 'composer', 'In the chat composer. Not sent.', []])
+      // Another blocked gate in the same detail starts without the previous gate's status.
+      const fresh = find(gate(at(m, `#/factonio?tab=work&item=${REPLY_2.id}`)), n => n.props['data-placed'] !== undefined)
+      expect(fresh).toBeNull()
     } finally { restore() }
     const clip: string[] = []
     const noComposer = patchHost({ composer: {} })
     try {
       const m = mountArea('page', { ctx: { os: { writeClipboard: async (t: string) => { clip.push(t); return true } } } })
-      fire(find(at(m, hash), byAttr('data-action', 'reply-in-chat')))
+      fire(find(gate(at(m, hash)), byAttr('data-action', 'draft-response')))
       await tick()
-      const fb = get(get(at(m, hash), hasCls('fc2-reply')), byAttr('role', 'status'))
-      expect([clip, fb.props['data-placed']]).toEqual([[prompt], 'clipboard'])
-      expect(normText(fb)).toContain('the reply prompt is on your clipboard')
+      const fb = get(gate(at(m, hash)), n => n.props['data-placed'] !== undefined)
+      expect([clip, fb.props['data-placed'], normText(fb)]).toEqual([[draft], 'clipboard', 'Copied. No chat composer is open.'])
     } finally { noComposer() }
   })
 
@@ -333,3 +349,248 @@ describe('Work tab: served lanes', () => {
     expect([gate(at(m, `#/factonio?tab=work&item=${HANDLED.id}`)).props['data-lane'], find(gate(at(m, `#/factonio?tab=work&item=${HANDLED.id}`)), hasCls('fc2-item-act'))]).toEqual(['handled', null])
   })
 })
+
+// --- the shared intervention card (served `intervention`, lazy `GET /v2/inbox/{item_id}`) -------------------------
+
+const EFFECT = 'Puts this draft in the chat composer. Nothing is sent or changed until you send it.'
+const LONG = 'Three contracts and about 70 seconds per run. Covers a loaded host and the first open after an update, '.repeat(4).trim()
+const OPTIONS = [
+  { id: 'one', label: 'Restart at 1x only', consequence: 'One contract and about 20 seconds of probe time per run.', recommended: false },
+  { id: 'two', label: 'Restart at 1x and 2x, rebuild at 1x', consequence: LONG, recommended: true },
+  { id: 'all', label: 'Restart and rebuild at 1x and 2x', consequence: 'Four contracts; the gate fails until rebuild at 2x is faster.', recommended: false },
+]
+const iv = (over: Rec = {}) => ({
+  type: 'decision', provenance: 'structured', unavailable_reason: null, headline: null, why: null, who_can_act: 'The Repository owner.', options: [],
+  recommendation: null, condition: null, parked: null, replies_since: 0, message_clipped: false, responses: [], ...over,
+})
+const draftOf = (o: { id: string; label: string }) => ({ id: o.id, label: `Draft answer: ${o.label}`, effect: EFFECT, draft: `Re: Factonio card t_dddd4444 (Define: cold-start budget)\nDecision: ${o.label}\n\nNotes: ` })
+const DECISION = item({
+  id: 'reply_blocked-00000000000000d1', kind: 'reply_blocked', title: 'Define: cold-start budget', sentence: 'A worker needs your decision to continue.', context: 'Which cold cases?',
+  card_id: 't_dddd4444', actions: [],
+  intervention: iv({ headline: 'Which cold cases must stay under 2 seconds?', why: 'The journey contract can only gate the cases it names.', options: OPTIONS,
+    recommendation: { option_id: 'two', why: 'It covers the two cases people meet most and passes today.' }, replies_since: 1, responses: OPTIONS.map(draftOf) }),
+})
+const B_ID = 'reply_blocked-00000000000000b1'
+const RECHECK = action({ kind: 'recheck_blocker', label: 'Check again', consequence_label: 'Reads git status in the reported checkout. Changes nothing.', endpoint: `/v2/inbox/${B_ID}/recheck`, pins: {} })
+const RESUME = { id: 'resume', label: 'Draft resume request', effect: EFFECT, draft: 'Re: Factonio card t_bbbb1111 (Define: cold-start budget)\nPlease resume.' }
+const blocker = (cond: Rec = {}, over: Rec = {}) => item({
+  id: B_ID, kind: 'reply_blocked', title: 'Define: cold-start budget', sentence: 'A guard stopped this card. No one is waiting for an answer.', context: 'Refused: role drift.',
+  card_id: 't_bbbb1111', actions: [RECHECK],
+  intervention: iv({ type: 'blocker', headline: 'A guard stopped this card after it reported modified tracked files in its checkout', why: 'A Define card may not edit the Repository.',
+    who_can_act: 'The Repository owner, or whoever changed files in that checkout.', parked: { code: 'block_loop', recurrences: 2, limit: null },
+    condition: { code: 'role_drift', reported_ms: Date.now() - 42 * 60000, check: 'not_checked', checked_ms: null, repo: 'omnim-ai-factonio', facts: ['AGENTS.md', 'README.md'], facts_withheld: 0, ...cond },
+    responses: cond['check'] === 'cleared' ? [RESUME] : [] }),
+  ...over,
+})
+const legacy = (over: Rec = {}) => item({
+  id: 'reply_blocked-00000000000000e1', kind: 'reply_blocked', title: 'Build: column order', sentence: 'A worker is blocked and left a message.', context: 'Should the export keep the old column order',
+  card_id: 't_eeee5555', actions: [],
+  intervention: iv({ type: 'message', provenance: 'legacy', message_clipped: true, responses: [{ id: 'reply', label: 'Draft a reply', effect: EFFECT, draft: 'Re: Factonio card t_eeee5555 (Build: column order)\n\nMy reply: ' }] }),
+  ...over,
+})
+const detailOf = (it: Rec, over: Rec = {}) => ({
+  item: it, message: { text: 'Should the export keep the old column order,\nor follow the new schema?', truncated: false, withheld_lines: 0, author: 'factonio', created_ms: Date.now() - 33 * 60000 },
+  attempts: [{ what: 'Read the finance scripts', result: 'They read columns by position.' }], evidence: [], runs: [{ index: 1, outcome: 'blocked', started_ms: Date.now() - 40 * 60000, ended_ms: null, summary: 'asked' }],
+  meta: { card_id: it['card_id'], run_id: 7, request_id: 'd_req1', workstream: WS, unit_key: 'pr:42', repo: 'acme-api' }, version: 'd1',
+  comments: [{ author: 'tozes', created_ms: Date.now() - 60000, text: 'Restart at 1x and 2x.', truncated: false, by_worker: false }], comments_total: 1,
+  prior: [], prior_total: 0, prior_next: null, ...over,
+})
+const IV_CAPS = [...CAPS, 'v2_interventions']
+
+/** `/status` (with `v2_interventions`), taxonomy and inbox; `detail` answers every `inbox/item` query. */
+function cardEnv(items: unknown[], detail: QueryResult | ((o: Opts) => QueryResult) = LOADING, caps: string[] = IV_CAPS): void {
+  seen = []
+  const answers: Record<string, QueryResult> = { status: ok(statusOf(caps)), taxonomy: ok(TAXONOMY), inbox: ok(inboxOf(items)) }
+  env.queryData = { v2: (o: Opts) => {
+    seen.push(o)
+    if (o.queryKey[3] === 'item') return typeof detail === 'function' ? detail(o) : detail
+    return answers[String(o.queryKey[2])] ?? LOADING
+  } }
+}
+const card = (tree: unknown): HostNode => get(detail(tree), hasCls('fc2-iv'), 'intervention card')
+const filled = (n: HostNode) => findAll(n, hasCls('fc2-btn--pri')).map(h => normText(h.node))
+const primaryAction = (n: HostNode) => findAll(n, byAttr('data-emphasis', 'primary')).map(h => normText(get(h.node, n2 => n2.type === 'button')))
+const order = (n: HostNode) => findAll(n, n2 => typeof n2.props['data-sec'] === 'string' || n2.props['data-part'] === 'responses' || n2.props['data-part'] === 'actions' || hasCls('fc2-iv-more')(n2))
+  .map(h => String(h.node.props['data-sec'] ?? h.node.props['data-part'] ?? 'more'))
+const itemQueries = () => seen.filter(o => o.queryKey[3] === 'item')
+const discs = (n: HostNode) => findAll(n, n2 => typeof n2.props['data-disc'] === 'string').map(h => [h.node.props['data-disc'], h.node.props['data-open']])
+const openDisc = (n: HostNode, name: string) => fire(find(n, n2 => hasCls('fc2-disc-btn')(n2) && normText(n2) === name))
+
+describe('Work tab: the intervention card', () => {
+  test('a decision: headline, why, who can act, recommendation, options with consequences, drafts; served text in full, one filled button', async () => {
+    cardEnv([DECISION, LAND])
+    const m = mountArea('page')
+    const c = card(at(m, `#/factonio?tab=work&item=${DECISION.id}`))
+    expect([normText(get(c, hasCls('fc2-iv-headline'))), normText(get(c, hasCls('fc2-iv-meta'))), normText(get(c, hasCls('fc2-iv-lead')))])
+      .toEqual(['Which cold cases must stay under 2 seconds?', 'Decision · Define: cold-start budget · acme-api · 5m ago', '1 comment since this was raised'])
+    expect(order(c)).toEqual(['Why it matters', 'Who can act', 'Worker\u2019s recommendation', 'Options', 'responses', 'more'])
+    expect(findAll(c, byAttr('data-part', 'option-label')).map(h => normText(h.node))).toEqual(OPTIONS.map(o => o.label))
+    expect(normText(c)).toContain(LONG)
+    expect(normText(get(c, byAttr('data-sec', 'Worker\u2019s recommendation')))).toBe('Worker\u2019s recommendation Restart at 1x and 2x, rebuild at 1x. It covers the two cases people meet most and passes today.')
+    expect(normText(get(c, byAttr('data-option', 'two')))).toBe(`Restart at 1x and 2x, rebuild at 1x Recommended ${LONG}`)
+    // Each served label on its button, the served effect visible before any press; the recommended draft is the one filled button.
+    expect(findAll(c, byAttr('data-action', 'draft-response')).map(h => normText(h.node))).toEqual(OPTIONS.map(o => `Draft answer: ${o.label}`))
+    expect([findAll(c, byAttr('data-part', 'effect')).map(h => normText(h.node)), filled(c), primaryAction(c)]).toEqual([[EFFECT], ['Draft answer: Restart at 1x and 2x, rebuild at 1x'], []])
+    expect([normText(c).includes('Reply in chat'), findAll(c, n => typeof n.props['data-sec'] === 'string').some(h => normText(h.node).includes('\u2026'))]).toEqual([false, false])
+    const drafts: string[] = []
+    const restore = patchHost({ composer: { insertText: async (_s: unknown, t: string) => { drafts.push(t); return true }, focus: () => undefined } })
+    try {
+      fire(find(c, n => n.props['data-response'] === 'all'))
+      await tick()
+    } finally { restore() }
+    expect([drafts, m.posts(), normText(get(card(again(m)), n => n.props['data-placed'] !== undefined))]).toEqual([[draftOf(OPTIONS[2] as never).draft], [], 'In the chat composer. Not sent.'])
+  })
+
+  test('lazy detail: only the selected item is read; its message, comments, attempts and ids open in place; the lead opens Comments', async () => {
+    cardEnv([LAND, DECISION], ok(detailOf(DECISION)))
+    const m = mountArea('page')
+    let c = card(at(m, `#/factonio?tab=work&item=${DECISION.id}`))
+    expect(new Set(itemQueries().map(o => JSON.stringify([o.queryKey.slice(0, 5), o.enabled])))).toEqual(new Set([JSON.stringify([['factonio', 'v2', 'inbox', 'item', DECISION.id], true])]))
+    m.rests.length = 0
+    await itemQueries()[0]?.queryFn({} as never)
+    expect(m.rests.map(r => r.path)).toEqual([`/v2/inbox/${DECISION.id}`])
+    expect(discs(c)).toEqual([['Worker message', 'false'], ['Comments', 'false'], ['What the worker tried', 'false'], ['Technical details', 'false']])
+    fire(find(c, byAttr('data-action', 'show-comments')))
+    c = card(again(m))
+    expect(normText(get(c, byAttr('data-disc', 'Comments')))).toMatch(/^Comments tozes · (1m ago|just now) Restart at 1x and 2x\.$/)
+    openDisc(c, 'Worker message')
+    openDisc(card(again(m)), 'Technical details')
+    c = card(again(m))
+    expect(get(get(c, byAttr('data-disc', 'Worker message')), n => n.type === 'pre').props['children']).toBe('Should the export keep the old column order,\nor follow the new schema?')
+    expect(normText(get(c, byAttr('data-disc', 'Technical details')))).toMatch(/^Technical details Card t_dddd4444 Run 7 Request d_req1 Workstream acme-api-i42 Unit pr:42 Repository acme-api Since .+ Item reply_blocked-00000000000000d1 Run · 1 · blocked · 40m ago · asked$/)
+    // The Work tab with nothing selected reads no detail.
+    cardEnv([DECISION], ok(detailOf(DECISION)))
+    at(mountArea('page'), `#/factonio?tab=work&item=${LAND.id}`)
+    expect(itemQueries().every(o => o.queryKey[4] !== DECISION.id)).toBe(true)
+  })
+
+  test('detail states in place: loading, error with Try again, cached content kept on a failed refresh, closed (404), capability missing', () => {
+    const hash = `#/factonio?tab=work&item=${DECISION.id}`
+    cardEnv([DECISION])
+    expect(normText(get(card(at(mountArea('page'), hash)), byAttr('data-state', 'loading')))).toBe('Loading the rest\u2026')
+    let refetched = 0
+    const err = (status: number, data?: unknown): QueryResult => ({ data, isLoading: false, isError: true, refetch: () => { refetched++; return Promise.resolve() },
+      error: { status, body: { detail: { code: 'x', message: status === 404 ? 'No open inbox item has that id.' : 'kanban.db is unreadable.' } } } })
+    cardEnv([DECISION], err(503))
+    const m = mountArea('page')
+    const failed = get(card(at(m, hash)), byAttr('data-state', 'error'))
+    expect([failed.props['role'], normText(failed)]).toEqual(['alert', 'The rest could not be loaded: kanban.db is unreadable. Try again'])
+    fire(find(failed, byAttr('data-action', 'retry-detail')))
+    cardEnv([DECISION], err(503, detailOf(DECISION)))
+    const stale = card(at(mountArea('page'), hash))
+    expect([normText(get(stale, hasCls('fc2-iv-more'))).startsWith('Live updates paused · retrying Worker message'), find(stale, byAttr('data-state', 'error'))]).toEqual([true, null])
+    cardEnv([DECISION], err(404))
+    const closed = card(at(mountArea('page'), hash))
+    expect([normText(get(closed, byAttr('data-state', 'closed'))), findAll(closed, byAttr('data-action', 'draft-response')).length, find(closed, hasCls('fc2-iv-lead'))])
+      .toEqual(['Closed. This was handled since the list was read.', 0, null])
+    cardEnv([DECISION], ok(detailOf(DECISION)), CAPS)
+    const old = card(at(mountArea('page'), hash))
+    expect([normText(get(old, byAttr('data-state', 'unsupported'))).startsWith('This Factonio backend does not serve the worker message'), itemQueries().every(o => o.enabled === false), discs(old)])
+      .toEqual([true, true, [['Technical details', 'false']]])
+    return Promise.resolve().then(() => tick()).then(() => { expect(refetched).toBe(1) })
+  })
+
+  test('earlier blocks page newest first through prior_next / decisions_next; a 422 on a later page restarts from the first', async () => {
+    const decision = (i: number) => ({ id: `d_${i}`, label: 'Note', why: `Decision ${i}`, result: 'Recorded', ts_ms: Date.now() - i * 60000 })
+    const prior = { asked_ms: Date.now() - 190 * 60000, type: 'decision', headline: 'Which cold cases must stay under 2 seconds?', message: null, closed: { at_ms: Date.now() - 71 * 60000, how: 'Answered, then unblocked by the orchestrator' },
+      replies: [{ author: 'tozes', created_ms: Date.now() - 74 * 60000, text: 'Restart at 1x and 2x.', truncated: false, by_worker: false }], replies_total: 1, decisions: [decision(1)], decisions_total: 21, decisions_next: 'dc:1' }
+    let answer: (o: Opts) => QueryResult = () => ok(detailOf(blocker(), { prior: [prior], prior_total: 21, prior_next: 'pc:20' }))
+    cardEnv([blocker()], o => answer(o))
+    const m = mountArea('page')
+    const hash = `#/factonio?tab=work&item=${B_ID}`
+    let c = card(at(m, hash))
+    // A blocker opens `Earlier on this card`: how the answered question closed, its reply and the decision recorded after it.
+    expect(discs(c).find(d => d[0] === 'Earlier on this card')).toEqual(['Earlier on this card', 'true'])
+    expect(normText(get(c, hasCls('fc2-iv-prior')))).toBe('Answered, then unblocked by the orchestrator 1h 11m ago Which cold cases must stay under 2 seconds? Decision · raised 3h 10m ago tozes · 1h 14m ago Restart at 1x and 2x. Ledger · Recorded · 1m ago Decision 1 Older decisions (21 in all)')
+    expect(normText(get(c, byAttr('data-disc', 'Earlier on this card')))).toContain('Showing 1 of 21. Older blocks')
+    fire(find(c, byAttr('data-action', 'older-decisions')))
+    again(m)
+    const last = () => itemQueries().at(-1)
+    expect(last()?.queryKey.slice(3)).toEqual(['item', B_ID, '', 'dc:1'])
+    m.rests.length = 0
+    await last()?.queryFn({} as never)
+    fire(find(card(again(m)), byAttr('data-action', 'older-prior')))
+    again(m)
+    expect(last()?.queryKey.slice(3)).toEqual(['item', B_ID, 'pc:20', ''])
+    await last()?.queryFn({} as never)
+    expect(m.rests.map(r => r.path)).toEqual([`/v2/inbox/${B_ID}?decisions_before=dc%3A1`, `/v2/inbox/${B_ID}?prior_before=pc%3A20`])
+    // The history moved: the server refuses the cursor and the card reads the first page again.
+    answer = o => (o.queryKey[5] === 'pc:20' ? { data: undefined, isLoading: false, isError: true, error: { status: 422, body: { detail: { code: 'invalid_request', message: 'stale' } } } } : ok(detailOf(blocker())))
+    again(m)
+    c = card(again(m))
+    expect([last()?.queryKey.slice(5), find(c, byAttr('data-state', 'error'))]).toEqual([['', ''], null])
+  })
+
+  test('a blocker: reported with its age and files, Check again filled (its consequence shown), no reply wording; parked', async () => {
+    cardEnv([blocker()])
+    const m = mountArea('page', { rest: () => Promise.resolve({ ok: true, check: 'present', checked_ms: Date.now(), throttled: true }) })
+    const hash = `#/factonio?tab=work&item=${B_ID}`
+    let c = card(at(m, hash))
+    const cond = get(c, n => n.props['data-check'] !== undefined)
+    expect([cond.props['data-check'], normText(cond), normText(get(c, hasCls('fc2-iv-lead')))])
+      .toEqual(['not_checked', 'Reported 42m ago. Not checked since. Reported as modified in omnim-ai-factonio: AGENTS.md README.md', 'Parked after 2 blocks'])
+    expect([order(c), primaryAction(c), filled(c), findAll(c, byAttr('data-action', 'draft-response')).length]).toEqual([['Why it matters', 'Who can act', 'actions', 'more'], ['Check again'], [], 0])
+    expect(normText(get(c, byAttr('data-part', 'consequence')))).toBe('Reads git status in the reported checkout. Changes nothing.')
+    expect(normText(c)).not.toMatch(/repl(y|ies)/i)
+    fire(find(c, byAttr('data-action', 'run')))
+    await tick()
+    c = card(again(m))
+    expect([m.posts(), normText(get(c, byAttr('data-part', 'throttled')))]).toEqual([[{ path: `/v2/inbox/${B_ID}/recheck`, opts: { method: 'POST', body: { confirmed: true } } }], 'Already checked in the last 10 seconds. This is that check.'])
+  })
+
+  test('re-check results: still present (files now, withheld count), cleared (out of date, resume draft filled first), unreadable, no registered repository', () => {
+    const shown = (cond: Rec) => {
+      cardEnv([blocker(cond)])
+      return card(at(mountArea('page'), `#/factonio?tab=work&item=${B_ID}`))
+    }
+    const checked = Date.now() - 60000
+    const present = shown({ check: 'present', checked_ms: checked, facts: ['AGENTS.md'], facts_withheld: 2 })
+    expect(normText(get(present, byAttr('data-check', 'present')))).toBe('Still present. Checked 1m ago. Modified now in omnim-ai-factonio: AGENTS.md 2 more file names are withheld by the information barrier.')
+    const cleared = shown({ check: 'cleared', checked_ms: checked, facts_withheld: 3 })
+    expect([normText(get(cleared, byAttr('data-check', 'cleared'))), order(cleared), filled(cleared), primaryAction(cleared)])
+      .toEqual(['Cleared. Checked 1m ago. This report is out of date. No tracked file is modified in omnim-ai-factonio now.', ['Why it matters', 'Who can act', 'responses', 'actions', 'more'], ['Draft resume request'], []])
+    expect(normText(get(shown({ check: 'present', checked_ms: checked, facts: [], facts_withheld: 1 }), byAttr('data-check', 'present')))).toBe('Still present. Checked 1m ago. 1 file name is withheld by the information barrier.')
+    expect(normText(get(shown({ check: 'unavailable', checked_ms: checked }), byAttr('data-check', 'unavailable')))).toBe('The checkout could not be read. Checked 1m ago. Last reported as modified in omnim-ai-factonio: AGENTS.md README.md')
+    // An unknown check, or a report naming no registered Repository, reads as reported.
+    expect(get(shown({ check: 'later' }), n => n.props['data-check'] !== undefined).props['data-check']).toBe('not_checked')
+    const none = get(shown({ check: 'present', repo: null }), n => n.props['data-check'] !== undefined)
+    expect([none.props['data-repo'], normText(none)]).toEqual(['none', 'Reported 42m ago. Not checked since. Reported as modified: AGENTS.md README.md'])
+  })
+
+  test('file names render verbatim as text: spaces kept, every bidi or invisible format character a visible marker', () => {
+    const names = ['  two  spaces.md', 'evil\u202Egnp.js', 'a\u2066b\u2069\u200e\u200f.md', 'x\\x0ay.md', '<b>tag</b>.md']
+    cardEnv([blocker({ facts: names })])
+    const files = findAll(card(at(mountArea('page'), `#/factonio?tab=work&item=${B_ID}`)), byAttr('data-part', 'file')).map(h => h.node)
+    expect(files.map(f => [f.type, f.props['className']])).toEqual(names.map(() => ['code', 'fc2-mono fc2-iv-file']))
+    const runs = (f: HostNode) => (f.props['children'] as unknown[]).filter(p => p !== '').map(p => (typeof p === 'string' ? p : `[${String((p as HostNode).props['data-mark'])}]`))
+    expect(files.map(runs)).toEqual([['  two  spaces.md'], ['evil', '[U+202E]', 'gnp.js'], ['a', '[U+2066]', 'b', '[U+2069]', '[U+200E]', '[U+200F]', '.md'], ['x\\x0ay.md'], ['<b>tag</b>.md']])
+    expect(files.some(f => /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(text(f).replace(/U\+[0-9A-F]{4}/g, '')))).toBe(false)
+  })
+
+  test('missing context: legacy and each unavailable reason say what is missing, show the served message and only the generic draft', () => {
+    const notice = (it: Rec, d: QueryResult = LOADING) => {
+      cardEnv([it], d)
+      return card(at(mountArea('page'), `#/factonio?tab=work&item=${String(it['id'])}`))
+    }
+    const leg = notice(legacy())
+    expect([normText(get(leg, byAttr('data-part', 'notice'))), normText(get(leg, byAttr('data-sec', 'Worker message'))), filled(leg), normText(get(leg, hasCls('fc2-iv-meta')))])
+      .toEqual(['The worker left a message, not a structured request. No options or recommendation were recorded.', 'Worker message Should the export keep the old column order This is the start of the message.', ['Draft a reply'], 'Message · acme-api · 5m ago'])
+    // With the detail, the full multi-line message replaces the served start and is open.
+    const full = notice(legacy(), ok(detailOf(legacy())))
+    expect([find(full, byAttr('data-sec', 'Worker message')), discs(full)[0], get(full, n => n.type === 'pre').props['children']]).toEqual([null, ['Worker message', 'true'], 'Should the export keep the old column order,\nor follow the new schema?'])
+    const reasons: [string | null, string][] = [
+      ['invalid_request', 'The worker\u2019s request could not be read, so its options are not shown. Its message is below.'],
+      ['unsupported_schema', 'The worker\u2019s request uses a newer format than this Factonio reads. Update Factonio to see its options. Its message is below.'],
+      ['withheld', 'Part of the worker\u2019s request is withheld by the information barrier, so the request is not shown. What can be shown of its message is below.'],
+      ['something_new', 'The worker\u2019s request could not be read, so its options are not shown. Its message is below.'],
+    ]
+    for (const [reason, words] of reasons) {
+      const c = notice(legacy({ intervention: { ...(legacy() as Rec)['intervention'] as Rec, provenance: 'unavailable', unavailable_reason: reason } }))
+      expect([normText(get(c, byAttr('data-part', 'notice'))), findAll(c, byAttr('data-action', 'draft-response')).map(h => normText(h.node))]).toEqual([words, ['Draft a reply']])
+    }
+    // An unknown type or provenance reads as a message without structured context.
+    const odd = notice(legacy({ intervention: { ...(legacy() as Rec)['intervention'] as Rec, type: 'poll', provenance: 'future' } }))
+    expect([normText(get(odd, byAttr('data-part', 'notice'))).startsWith('The worker left a message'), normText(get(odd, hasCls('fc2-iv-meta'))).split(' · ')[0]]).toEqual([true, 'Message'])
+  })
+})
+

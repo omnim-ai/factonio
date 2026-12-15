@@ -10,7 +10,8 @@ import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import type { InboxItemV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
-import { ItemActions, ItemDetail, LaneGlyph } from '../inbox/InboxItem'
+import { ItemLinks } from '../inbox/InboxItem'
+import { InterventionCard } from '../inbox/InterventionCard'
 import { GateList } from '../inbox/InboxView'
 import { Inspector } from '../workstreams/Inspector'
 import { useWorkstreamsRoute } from '../workstreams/route'
@@ -22,22 +23,11 @@ type Selection = { readonly item: string } | { readonly ws: string; readonly uni
 const BackToWork = ({ onBack }: { onBack: () => void }) =>
   <button type="button" className="fc2-link fc2-work-back" data-action="back-to-work" onClick={onBack}>{'Back to Work'}</button>
 
-/**
- * A gate: title, served sentence, context, facts, its actions and the ways out. A blocker's first action is the
- * page's one filled button; a maintenance item says why nothing waits on it (served `lane_reason`) and keeps its
- * served actions as ordinary buttons; a being-handled item has none.
- */
+/** A gate: its intervention card (the card's actions, drafts and supporting material), then its ways out. */
 function GateDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
-  const lane = laneOf(item)
-  return <article className="fc2-work-item" data-needs={item.needs_you ? 'true' : 'false'} data-lane={lane} data-id={item.id} data-kind={item.kind}>
-    <header key="h">
-      <h2 key="t" className="fc2-view-title">{item.title}</h2>
-      <p key="s" className="fc2-sub">{item.sentence}</p>
-      {lane === 'maintenance' && item.lane_reason ? <p key="r" className="fc2-lane-reason"><LaneGlyph key="g" item={item} /><span key="t">{item.lane_reason}</span></p> : null}
-    </header>
-    <ItemDetail key="d" ctx={ctx} item={item}>
-      {lane === 'handled' ? null : <ItemActions ctx={ctx} item={item} rail={false} focus={undefined} emphasis={lane === 'needs_you'} />}
-    </ItemDetail>
+  return <article className="fc2-work-item" data-needs={item.needs_you ? 'true' : 'false'} data-lane={laneOf(item)} data-id={item.id} data-kind={item.kind}>
+    <InterventionCard key="card" ctx={ctx} item={item} />
+    <ItemLinks key="links" ctx={ctx} item={item} />
   </article>
 }
 
@@ -60,7 +50,7 @@ function SelectedGate({ ctx, id, onBack }: { ctx: PluginContext; id: string; onB
       {() => <ScreenState query={inbox} paused={paused}>
         {data => {
           const item = data.items.find(i => i.id === id)
-          // Keyed by gate: switching gates resets gate-local state (e.g. the `Reply in chat` notice).
+          // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
           return item === undefined
             ? <Calm title="That gate is closed" help="It was handled since this link was made." />
             : <GateDetail key={item.id} ctx={ctx} item={item} />
