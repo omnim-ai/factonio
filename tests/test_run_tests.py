@@ -280,7 +280,7 @@ class TestClassLevelExpansion(unittest.TestCase):
             self.assertEqual(rt.load_durations(path), {"tests.test_a": 2.0, "tests.test_a.B": 0.5})
             for bad in ("", "[]", "{}", '{"seconds": []}', '{"seconds": {"tests/a": 1}}', '{"seconds": {"a": -1}}',
                         '{"seconds": {"a": true}}', '{"seconds": {"a": "1"}}', '{"seconds": {"a": NaN}}',
-                        '{"seconds": {"a": Infinity}}', '{"seconds": {"a": null}}'):
+                        '{"seconds": {"a": Infinity}}', '{"seconds": {"a": null}}', '{"seconds": {"a": 1%s}}' % ("0" * 400)):
                 path.write_text(bad, encoding="utf-8")
                 with self.assertRaises(ValueError, msg=bad):
                     rt.load_durations(path)

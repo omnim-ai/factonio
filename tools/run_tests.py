@@ -215,11 +215,16 @@ def load_durations(path: Path = DURATIONS_FILE) -> dict[str, float]:
     table = raw.get("seconds") if isinstance(raw, dict) else None
     if not isinstance(table, dict):
         raise ValueError(f"Test duration table {path} needs a 'seconds' object")
+    seconds: dict[str, float] = {}
     for name, secs in table.items():
-        ok_value = type(secs) in (int, float) and math.isfinite(secs) and secs >= 0
-        if not (_MODULE_RE.fullmatch(name) and ok_value):
+        try:
+            value = float(secs) if type(secs) in (int, float) else math.nan
+        except OverflowError:
+            value = math.nan
+        if not (_MODULE_RE.fullmatch(name) and math.isfinite(value) and value >= 0):
             raise ValueError(f"Invalid test duration entry in {path}: {name!r}")
-    return {name: float(secs) for name, secs in table.items()}
+        seconds[name] = value
+    return seconds
 
 
 def estimate_seconds(
