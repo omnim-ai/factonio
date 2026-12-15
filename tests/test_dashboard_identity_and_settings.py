@@ -1174,7 +1174,9 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
                     self.assertEqual(failing.call_count, 2, "a failed count is recomputed, never served from the memo")
             self.assertEqual(client.get("/api/plugins/factonio/status").json()["counts"]["total"], 1)
             unavailable = api._projection_watermark.StoreUnavailableError("x")
+            # Every watermark read fails: the attention read's (its counts key) and the counts' own fallback read.
             with mock.patch.object(api._projection_watermark, "read_watermark", side_effect=unavailable), \
+                    mock.patch.object(api._projection_workstreams, "watermark_on", side_effect=unavailable), \
                     mock.patch.object(api._metrics, "status_counts", wraps=api._metrics.status_counts) as plain, \
                     mock.patch.object(api._metrics, "status_counts_or_raise") as memoized:
                 self.assertEqual(client.get("/api/plugins/factonio/status").json()["counts"]["total"], 1)
@@ -1296,6 +1298,17 @@ class TestRepoViewsConfigReads(unittest.TestCase):
         self.assertEqual((one[0], five[0]), (1, 5))
         self.assertEqual(five[1], one[1])  # O(1) per call, never O(repos x phases)
         self.assertLessEqual(five[1], 6)
+
+    def test_cached_yaml_parses_are_returned_as_independent_deep_copies(self):
+        from factonio.config.config import settings
+
+        path, text = Path("/nonexistent/config.yaml"), "a: &x {l: [1, {d: 2}]}\nb: *x\nc: !!set {k: null}\n"
+        first = settings.load_yaml_text(path, text)
+        first["a"]["l"][1]["d"] = 9  # nested, aliased and non-plain nodes of a caller's copy
+        first["b"]["l"].append(3)
+        first["c"].add("z")
+        self.assertEqual(settings.load_yaml_text(path, text), {"a": {"l": [1, {"d": 2}]}, "b": {"l": [1, {"d": 2}]},
+                                                                "c": {"k"}})
 
     def test_config_yaml_is_parsed_once_per_exact_text_never_stale_or_shared_mutably(self):
         import hermes_yaml
