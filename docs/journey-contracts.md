@@ -133,13 +133,13 @@ Factonio dogfoods journey contracts. The required, exclusive `journeys-cold-side
 ```json
 {"name": "journeys-cold-sidebar", "kind": "custom", "optional": false,
  "command": "python3 tools/journeys/cold_sidebar_probe.py --scale proposal --out build/factonio/journeys/cold-sidebar.json",
- "description": "Active, merge-blocking Factonio cold sidebar journeys: a synthetic proxy of the dashboard API reads the Desktop sidebar cold open mounts with (177 x 6 cards, 2,000 trail rows), neither a real-history nor an Electron render guarantee, every sample strictly under 2 s max per decisions d_27e321e9ff39 and d_0947798e1a78.",
+ "description": "Active, merge-blocking Factonio cold sidebar journeys: a synthetic proxy of the dashboard API reads the Desktop sidebar cold open mounts with (177 x 6 cards, 2,000 trail rows), neither a real-history nor an Electron render guarantee, every sample strictly under 3 s max per decisions d_27e321e9ff39, d_0947798e1a78 and d_56cf059879c3.",
  "report": {"parser": "journey_perf", "path": "build/factonio/journeys/cold-sidebar.json", "journeys": [
   {"id": "factonio.sidebar.cold.first-useful", "phase": "first_useful_result", "concurrency": 1,
    "trigger": "the owner opens the Factonio Desktop sidebar on a freshly started dashboard API",
    "end_boundary": {"description": "GET /status and the first GET /v2/workstreams page both 200 with at least one workstream row", "signal": "sidebar.workstreams"},
    "scope": "proxy", "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)", "provider": "none",
-   "cache": "cold", "metric": "latency", "statistic": "max", "unit": "ms", "target": 2000, "target_comparison": "lt",
+   "cache": "cold", "metric": "latency", "statistic": "max", "unit": "ms", "target": 3000, "target_comparison": "lt",
    "workload": {"description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows", "scale": {"workstreams": 177, "cards-per-workstream": 6, "trail-rows": 2000}},
    "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
    "samples": {"min": 10, "warmup": 1, "max_failures": 0, "timeout_ms": 30000},
@@ -148,7 +148,7 @@ Factonio dogfoods journey contracts. The required, exclusive `journeys-cold-side
    "trigger": "the owner opens the Factonio Desktop sidebar on a freshly started dashboard API",
    "end_boundary": {"description": "GET /status, every GET /v2/workstreams page listing every seeded workstream and GET /v2/inbox holding every seeded needs-you item, all 200", "signal": "sidebar.inbox"},
    "scope": "proxy", "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)", "provider": "none",
-   "cache": "cold", "metric": "latency", "statistic": "max", "unit": "ms", "target": 2000, "target_comparison": "lt",
+   "cache": "cold", "metric": "latency", "statistic": "max", "unit": "ms", "target": 3000, "target_comparison": "lt",
    "workload": {"description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows", "scale": {"workstreams": 177, "cards-per-workstream": 6, "trail-rows": 2000}},
    "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
    "samples": {"min": 10, "warmup": 1, "max_failures": 0, "timeout_ms": 30000},
@@ -157,7 +157,7 @@ Factonio dogfoods journey contracts. The required, exclusive `journeys-cold-side
    "trigger": "8 sidebar clients open at once on a freshly started dashboard API",
    "end_boundary": {"description": "whole batch: every client's complete sidebar read set parsed, from the first request start to the last response; any failed response fails the batch", "signal": "sidebar.batch"},
    "scope": "proxy", "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)", "provider": "none",
-   "cache": "cold", "metric": "latency", "statistic": "max", "unit": "ms", "target": 2000, "target_comparison": "lt",
+   "cache": "cold", "metric": "latency", "statistic": "max", "unit": "ms", "target": 3000, "target_comparison": "lt",
    "workload": {"description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows", "scale": {"workstreams": 177, "cards-per-workstream": 6, "trail-rows": 2000}},
    "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
    "samples": {"min": 10, "warmup": 1, "max_failures": 0, "timeout_ms": 30000},
@@ -166,7 +166,7 @@ Factonio dogfoods journey contracts. The required, exclusive `journeys-cold-side
 
 What the bound means:
 
-- **Strictly under 2,000 ms, every sample.** `statistic: max` with `target_comparison: lt` fails a journey when any one of its 10 measured samples reaches 2,000 ms. It is never an average, a percentile or a first-result-only figure.
+- **Strictly under 3,000 ms, every sample.** `statistic: max` with `target_comparison: lt` fails a journey when any one of its 10 measured samples reaches 3,000 ms. It is never an average, a percentile or a first-result-only figure.
 - **The whole batch counts.** One `concurrent-batch` sample is the wall time of 8 clients released together, from the first request start to the last parsed response. Any failed response fails that sample, and no failure is allowed.
 - **The owner's choice for this sidebar.** The bound comes from the Factonio sidebar owner's decision `d_27e321e9ff39`, with activation in `d_0947798e1a78`. It is not a factory-wide default, and other Repositories inherit nothing from it.
 - **A synthetic proxy.** The probe times the dashboard API reads on a seeded home of 177 Workstreams, 6 cards each and 2,000 Decision Trail rows. It is a regression tripwire, neither a guarantee on a real board's history nor on Desktop rendering.

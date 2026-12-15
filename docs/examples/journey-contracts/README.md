@@ -4,7 +4,8 @@
 `journeys-cold-sidebar` hook in the live `.factonio/harness.json`. The live hook is this object verbatim plus two
 scheduling keys: `exclusive: true` (it runs alone before the other hooks, so they do not distort its timings) and
 `timeout: 600`. `tests/test_journey_dogfood.py` pins live == example field for field. The contract is **active and
-merge-blocking** (owner decisions `d_27e321e9ff39` and `d_0947798e1a78`).
+merge-blocking** (owner decisions `d_27e321e9ff39` and `d_0947798e1a78`); `d_56cf059879c3` raised its target from
+2000 to 3000 ms.
 
 It is a **synthetic proxy of the dashboard API reads** the Desktop sidebar mounts with, on a fixed synthetic workload:
 a regression tripwire. It is **neither a real-history guarantee** (the workload is about 4x lighter than the live
@@ -13,11 +14,11 @@ rendering is excluded).
 
 ## The bound
 
-Every journey uses `statistic: max`, `target: 2000`, `target_comparison: lt`: every measured sample, including every
-whole 8-client batch, must finish strictly under 2.000 s; never an average, a percentile or a first-result-only figure.
+Every journey uses `statistic: max`, `target: 3000`, `target_comparison: lt`: every measured sample, including every
+whole 8-client batch, must finish strictly under 3.000 s; never an average, a percentile or a first-result-only figure.
 10 samples are measured after 1 warmup, no failure is allowed and each sample has a 30 s timeout. There is no
-`ceiling` and no retry. This is the Factonio sidebar owner's choice (`d_27e321e9ff39`), not a factory-wide default:
-Factonio has no global latency target.
+`ceiling` and no retry. This is the Factonio sidebar owner's choice (`d_27e321e9ff39`, `d_56cf059879c3`), not a
+factory-wide default: Factonio has no global latency target.
 
 ## Journeys
 
@@ -68,7 +69,7 @@ python3 tools/journeys/cold_sidebar_probe.py --scale proposal --out "$TMPDIR/col
 hermes factonio harness journeys . --evidence "$TMPDIR/cold-sidebar.json" --json
 ```
 
-Exit 0 means every journey is `verdict: met` with 10 successes, 0 failures and `value_ms < 2000`. Evidence from another
+Exit 0 means every journey is `verdict: met` with 10 successes, 0 failures and `value_ms < 3000`. Evidence from another
 commit fails `stale_evidence`. `--scale smoke` (3 workstreams, 1 sample per journey) only proves the probe runs; its
 evidence fails `evidence_mismatch` and `insufficient_samples`. The probe writes nothing outside `--out` and its
 temporary directory. `hermes factonio harness journeys . --json` lists the live contracts.
