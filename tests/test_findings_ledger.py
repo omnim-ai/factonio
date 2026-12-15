@@ -283,6 +283,8 @@ class TestLedgerRules(unittest.TestCase):
         self.assertEqual({e["status"] for e in entries.values()}, {"fixed"})
         self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, rows[:3], unit="u1"))["d_1#1"]["status"], "open")
         self.assertIn("round unknown", fl.render_entry(entries["d_3#1"]))
+        earlier_pass = [receipt("d_0", "pass", []), receipt("d_9", "fail", ["e"])]
+        self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, earlier_pass, unit="u1"))["d_9#1"]["status"], "open")
 
     def test_implicit_unit_gathers_only_unstamped_cards_and_receipts(self):
         tasks = [card("t_b1", "build", 0, unit=None), card("t_c1", "code", 1, unit=None), card("t_c9", "code", 2)]
