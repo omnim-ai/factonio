@@ -4,7 +4,8 @@
 A Behavior Check records each acceptance criterion that needs a published Change as ``{"kind", "criterion"}`` in
 ``deferred_criteria`` instead of judging it. Local verification may then let a later passing round supersede an
 earlier deferral-only ``inconclusive`` card (`superseded_card_ids`), and every land path turns the deferral into a
-Merge Gate requirement (`deferral_ci_status`).
+Merge Gate requirement (`deferral_ci_status`), which only a raw forge SUCCESS satisfies (`raw_success`). Every land
+path also applies the owner's store-loss rule (`store_loss_refusal`) before any forge merge call.
 """
 
 from __future__ import annotations
@@ -20,6 +21,13 @@ INCONCLUSIVE_CAUSE_DEFERRED = "deferred_criteria"
 EVIDENCE_FORGES = ("github", "gitlab")
 # Merge Gate blocker categories the forge's review rules fill (threads, review decision, draft, approval gates).
 REVIEW_CATEGORIES = ("review_threads", "human_approval")
+# The one raw conclusion / state per forge that evidences a deferred `forge_checks` (an allowlist: NEUTRAL, SKIPPED,
+# STALE, CANCELLED, ... and any unknown or future value never do, although the Merge Gate passes some of them).
+RAW_SUCCESS = {"github": "SUCCESS", "gitlab": "success"}
+# Internal (never public) Merge Gate key: ``[{name, raw}]``, each check's verbatim forge conclusion / state.
+CHECK_CONCLUSIONS = "_check_conclusions"
+# The Factonio stores whose loss refuses every landing (`store_loss_refusal`).
+LAND_STORES = ("kanban.db", "trail.db")
 
 
 def _criterion_ok(entry: Any) -> bool:
@@ -95,16 +103,15 @@ def _names(checks: Mapping[str, Any], key: str) -> Optional[list[Any]]:
     return value if isinstance(value, list) else None
 
 
-def _succeeded(details: list[Any]) -> bool:
-    """Whether a ``check_details`` row reports a genuinely successful check (``status: pass``); the Merge Gate's
-    ``checks.passed`` bucket also holds skipped checks, which never evidence ``forge_checks``."""
-    return any(isinstance(d, Mapping) and d.get("status") == "pass" for d in details)
+def raw_success(forge: Any, raw: Any) -> bool:
+    """Whether ``raw`` (a check's verbatim forge conclusion / state) is exactly ``forge``'s `RAW_SUCCESS`."""
+    return isinstance(forge, str) and isinstance(raw, str) and RAW_SUCCESS.get(forge) == raw
 
 
-def _checks_unmet(checks: Any, details: Any) -> Optional[tuple[str, str]]:
-    """``(ci_status, why)`` while ``forge_checks`` is unmet: at least one successful (`_succeeded`) and no failed or
-    pending check."""
-    if not isinstance(checks, Mapping) or not isinstance(details, list):
+def _checks_unmet(checks: Any, conclusions: Any, forge: str) -> Optional[tuple[str, str]]:
+    """``(ci_status, why)`` while ``forge_checks`` is unmet: no failed or pending check, and at least one of the
+    ``{name, raw}`` ``conclusions`` is a raw SUCCESS (`raw_success`)."""
+    if not isinstance(checks, Mapping) or not isinstance(conclusions, list):
         return "failing", "the Merge Gate reports no readable checks"
     passed, failed, pending = (_names(checks, k) for k in ("passed", "failed", "pending"))
     if passed is None or failed is None or pending is None:
@@ -115,8 +122,8 @@ def _checks_unmet(checks: Any, details: Any) -> Optional[tuple[str, str]]:
         return "pending", f"{len(pending)} check(s) still pending at the exact head"
     if not passed:
         return "pending", "no checks reported yet at the exact head; wait for CI"
-    if not _succeeded(details):
-        return "failing", "no check succeeded at the exact head (only skipped checks are reported)"
+    if not any(isinstance(c, Mapping) and raw_success(forge, c.get("raw")) for c in conclusions):
+        return "failing", "no check concluded SUCCESS at the exact head (neutral or skipped checks are no evidence)"
     return None
 
 
@@ -128,15 +135,14 @@ def _review_unmet(categories: Any) -> Optional[str]:
 
 
 def deferral_ci_status(
-    ci_status: Any, kinds: Optional[frozenset[str]], *, forge: Any, checks: Any, check_details: Any,
+    ci_status: Any, kinds: Optional[frozenset[str]], *, forge: Any, checks: Any, check_conclusions: Any,
     blocker_categories: Any,
 ) -> tuple[Any, Optional[str]]:
     """``(ci_status fact, why the deferral is unmet or None)`` for landing a Change whose bound Behavior Checks defer
     ``kinds`` (`deferred_kinds` union; ``None``: one is malformed). No deferral keeps ``ci_status`` unchanged. A
     malformed deferral, a forge outside `EVIDENCE_FORGES` or an unmet kind is never ``green``: ``forge_checks`` needs
-    no failed or pending check in the Merge Gate's ``checks`` and at least one successful one in its ``check_details``
-    (status ``pass``; a skipped check is never evidence); ``forge_review`` needs empty `REVIEW_CATEGORIES` in its
-    ``blocker_categories``. A ``ci_status`` that already refuses is kept."""
+    no failed or pending check in the Merge Gate's ``checks`` and at least one of its ``check_conclusions``
+    (``{name, raw}``) whose raw forge conclusion is that forge's `RAW_SUCCESS`; ``forge_review`` needs empty `REVIEW_CATEGORIES` in its ``blocker_categories``. A ``ci_status`` that already refuses is kept."""
     if kinds is not None and not kinds:
         return ci_status, None
     if kinds is None:
@@ -146,7 +152,7 @@ def deferral_ci_status(
                                   "publish the Change to a forge")
     else:
         unmet: list[tuple[str, str]] = []
-        if "forge_checks" in kinds and (checks_unmet := _checks_unmet(checks, check_details)) is not None:
+        if "forge_checks" in kinds and (checks_unmet := _checks_unmet(checks, check_conclusions, forge)) is not None:
             unmet.append((checks_unmet[0], f"forge_checks: {checks_unmet[1]}"))
         if "forge_review" in kinds and (review_unmet := _review_unmet(blocker_categories)) is not None:
             unmet.append(("failing", f"forge_review: {review_unmet}"))
@@ -155,3 +161,25 @@ def deferral_ci_status(
         status = "pending" if all(s == "pending" for s, _ in unmet) else "failing"
         why = "deferred criteria unmet: " + "; ".join(w for _, w in unmet)
     return (status if ci_status == "green" else ci_status), why
+
+
+def store_loss_refusal(health: Mapping[str, Any], *, tracked: bool = False, named: frozenset[str] = frozenset(),
+                       on_board: frozenset[str] = frozenset(), bound_on_board: bool = False) -> Optional[str]:
+    """Why landing a Change is refused for lost Factonio state (``None``: it is not), the owner's single fail-closed
+    rule. ``health`` maps each `LAND_STORES` name to ``None`` (readable) or why it is not (``missing``, ...); an absent
+    key is unreadable. Any lost store refuses every Change. A ``tracked`` Change (`trail.db` holds a ``spawn_verify``
+    or ``mechanical_verify`` row bound to it) also refuses when a Verification card its rounds name (``named``) is not
+    ``on_board``, or, with no named card, when no Verification card on the board is bound to it (``bound_on_board``).
+    """
+    for store in LAND_STORES:
+        state = health.get(store, "unreadable")
+        if state is not None:
+            return f"{store} is {state}; refusing to land any Change until Factonio's {store} is restored"
+    if not tracked:
+        return None
+    lost = sorted(named - on_board)
+    if lost or not (named or bound_on_board):
+        cards = f"its Verification card(s) {', '.join(lost)} are" if lost else "none of its Verification cards is"
+        return (f"trail.db records Verification of this Change, but {cards} on kanban.db (a lost or recreated "
+                "board); refusing to land")
+    return None

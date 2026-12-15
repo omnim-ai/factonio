@@ -9,8 +9,11 @@ from typing import Any
 
 from factonio.verification.deferred_criteria import (
     DEFERRED_CRITERIA_KINDS,
+    LAND_STORES,
     deferral_ci_status,
     deferred_kinds,
+    raw_success,
+    store_loss_refusal,
     superseded_card_ids,
 )
 
@@ -126,8 +129,8 @@ def _checks(passed: int = 1, failed: int = 0, pending: int = 0) -> dict[str, lis
             "pending": [f"w{i}" for i in range(pending)]}
 
 
-def _details(*statuses: str) -> list[dict[str, Any]]:
-    return [{"name": f"c{i}", "status": s} for i, s in enumerate(statuses)]
+def _raw(*conclusions: Any) -> list[dict[str, Any]]:
+    return [{"name": f"c{i}", "raw": c} for i, c in enumerate(conclusions)]
 
 
 CLEAR = {"review_threads": [], "human_approval": [], "ci_failed": []}
@@ -136,8 +139,9 @@ CLEAR = {"review_threads": [], "human_approval": [], "ci_failed": []}
 class DeferralCiStatus(unittest.TestCase):
     def _decide(self, kinds: Any, *, ci: Any = "green", forge: Any = "github", checks: Any = None,
                 categories: Any = None, details: Any = None) -> tuple[Any, Any]:
+        success = "success" if forge == "gitlab" else "SUCCESS"
         return deferral_ci_status(ci, kinds, forge=forge, checks=_checks() if checks is None else checks,
-                                  check_details=_details("pass") if details is None else details,
+                                  check_conclusions=_raw(success) if details is None else details,
                                   blocker_categories=CLEAR if categories is None else categories)
 
     def test_no_deferral_keeps_the_gate_unchanged(self):
@@ -161,22 +165,38 @@ class DeferralCiStatus(unittest.TestCase):
                 self.assertIn("forge_checks", why)
                 self.assertIn(phrase, why)
 
-    def test_forge_checks_needs_a_genuinely_successful_check_never_only_skipped_ones(self):
+    def test_forge_checks_needs_a_raw_success_conclusion_and_nothing_else(self):
         kinds = frozenset({"forge_checks"})
-        for name, details in {"only skipped": _details("skipped"), "skipped twice": _details("skipped", "skipped"),
-                              "no details": [], "malformed rows": ["pass", {"status": "PASS"}, None]}.items():
+        github = ("NEUTRAL", "SKIPPED", "STALE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE",
+                  "FAILURE", "ERROR", "PENDING", "EXPECTED", "success", "Success", " SUCCESS", "SUCCESS\x00", "",
+                  None, 1, True, ["SUCCESS"], "FUTURE_VALUE")
+        gitlab = ("SUCCESS", "Success", "skipped", "manual", "canceled", "failed", "created", "", None, "future")
+        for forge, values in (("github", github), ("gitlab", gitlab)):
+            for raw in values:
+                with self.subTest(forge=forge, raw=raw):
+                    got, why = self._decide(kinds, forge=forge, details=_raw(raw))
+                    self.assertEqual(got, "failing")
+                    self.assertIn("forge_checks", why)
+                    self.assertIn("no check concluded SUCCESS", why)
+        for name, details in {"no conclusions": [], "malformed rows": ["SUCCESS", {"status": "SUCCESS"}, None],
+                              "wrong forge's success": _raw("success")}.items():
             with self.subTest(name):
-                got, why = self._decide(kinds, checks=_checks(len(details) or 1), details=details)
-                self.assertEqual(got, "failing")
-                self.assertIn("forge_checks", why)
-                self.assertIn("no check succeeded", why)
-        for name, details in {"unreadable": None, "not a list": {"status": "pass"}}.items():
+                self.assertEqual(self._decide(kinds, details=details)[0], "failing")
+        for name, details in {"unreadable": None, "not a list": {"raw": "SUCCESS"}}.items():
             with self.subTest(name):
                 got, why = deferral_ci_status("green", kinds, forge="github", checks=_checks(),
-                                              check_details=details, blocker_categories=CLEAR)
+                                              check_conclusions=details, blocker_categories=CLEAR)
                 self.assertEqual((got, "no readable checks" in why), ("failing", True))
-        self.assertEqual(self._decide(kinds, checks=_checks(2), details=_details("skipped", "pass")), ("green", None))
-        self.assertEqual(self._decide(frozenset(), details=_details("skipped")), ("green", None))  # no deferral
+        self.assertEqual(self._decide(kinds, checks=_checks(2), details=_raw("NEUTRAL", "SUCCESS")), ("green", None))
+        self.assertEqual(self._decide(kinds, forge="gitlab", details=_raw("skipped", "success")), ("green", None))
+        self.assertEqual(self._decide(frozenset(), details=_raw("NEUTRAL")), ("green", None))  # no deferral
+
+    def test_raw_success_is_an_exact_per_forge_allowlist(self):
+        self.assertEqual([raw_success("github", v) for v in ("SUCCESS", "success", "NEUTRAL")], [True, False, False])
+        self.assertEqual([raw_success("gitlab", v) for v in ("success", "SUCCESS", "skipped")], [True, False, False])
+        for forge in ("local", "bitbucket", None, 1):
+            self.assertFalse(raw_success(forge, "SUCCESS"))
+            self.assertFalse(raw_success(forge, "success"))
 
     def test_forge_review_needs_clear_review_rules(self):
         kinds = frozenset({"forge_review"})
@@ -187,7 +207,7 @@ class DeferralCiStatus(unittest.TestCase):
                                  "unreadable": None}.items():
             with self.subTest(name):
                 got, why = deferral_ci_status("green", kinds, forge="gitlab", checks=_checks(),
-                                              check_details=_details("pass"), blocker_categories=categories)
+                                              check_conclusions=_raw("success"), blocker_categories=categories)
                 self.assertEqual(got, "failing")
                 self.assertIn("forge_review", why)
 
@@ -209,6 +229,42 @@ class DeferralCiStatus(unittest.TestCase):
                 self.assertIn("forge_review", why)
         self.assertEqual(self._decide(frozenset({"forge_checks"}), ci="failing", checks=_checks(0))[0], "failing")
         self.assertEqual(self._decide(None, ci="pending")[0], "pending")
+
+
+HEALTHY = {store: None for store in LAND_STORES}
+
+
+class StoreLossRefusal(unittest.TestCase):
+    """The owner's single fail-closed rule: any lost store refuses every Change; a tracked Change also refuses when
+    the board no longer holds its Verification cards; an untracked Change with healthy stores is never refused."""
+
+    def test_any_lost_store_refuses_every_change_and_names_the_store(self):
+        self.assertEqual(LAND_STORES, ("kanban.db", "trail.db"))
+        for store in LAND_STORES:
+            for state in ("missing", "unreadable or corrupt"):
+                for tracked in (False, True):
+                    with self.subTest(store=store, state=state, tracked=tracked):
+                        why = store_loss_refusal({**HEALTHY, store: state}, tracked=tracked, bound_on_board=True)
+                        self.assertIn(f"{store} is {state}", str(why))
+        both = store_loss_refusal({"kanban.db": "missing", "trail.db": "missing"})
+        self.assertIn("kanban.db is missing", str(both))
+        for health in ({}, {"kanban.db": None}, {"trail.db": None}):  # an unreported store is never healthy
+            with self.subTest(health=health):
+                self.assertIn("unreadable", str(store_loss_refusal(health)))
+
+    def test_an_untracked_change_with_healthy_stores_is_never_refused(self):
+        self.assertIsNone(store_loss_refusal(HEALTHY))
+        self.assertIsNone(store_loss_refusal(HEALTHY, named=frozenset({"t_x"})))
+
+    def test_a_tracked_change_needs_its_verification_cards_on_the_board(self):
+        self.assertIsNone(store_loss_refusal(HEALTHY, tracked=True, named=frozenset({"a", "b"}),
+                                             on_board=frozenset({"a", "b", "c"})))
+        self.assertIsNone(store_loss_refusal(HEALTHY, tracked=True, bound_on_board=True))
+        lost = store_loss_refusal(HEALTHY, tracked=True, named=frozenset({"a", "b"}), on_board=frozenset({"a"}),
+                                  bound_on_board=True)
+        self.assertIn("card(s) b are", str(lost))
+        empty = store_loss_refusal(HEALTHY, tracked=True)  # e.g. only a mechanical_verify row, board recreated empty
+        self.assertIn("none of its Verification cards", str(empty))
 
 
 if __name__ == "__main__":
