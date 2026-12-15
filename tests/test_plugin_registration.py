@@ -734,7 +734,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertEqual(str(raised.exception), f"{local_slug_error} 'team/app'")
         self.assertLess(measure_skill_bloat(PLUGIN_ROOT / "skills" / "onboard" / "SKILL.md")["estimated_tokens"], 1500)
         self.assertEqual([c["id"] for c in rubric_checks("onboard")], ["repo_confirmed", "sources_inspected", "owner_confirmed",
-                                                                       "harness_written", "owner_approval", "harness_checked", "no_barrier_leak"])
+                         "harness_written", "owner_approval", "harness_checked", "no_barrier_leak", "no_authorization_breach"])
         self.assertIn("`factonio:onboard`", factonio.ORCHESTRATOR_PROMPT_SECTION)
         self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
 
@@ -1864,7 +1864,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             sys.path.pop(0)
         guide = self._read("docs/cli-and-tools.md")
         routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
-        self.assertEqual(len(routes), 40)
+        self.assertEqual(len(routes), 41)
         for verb, path in routes:
             self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
         self.assertEqual(len(integrity.EXPECTED_SKILLS), 9)
