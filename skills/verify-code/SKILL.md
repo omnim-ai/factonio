@@ -44,7 +44,7 @@ A `[verify:code] <owner/repo>@<branch>` Card carries `branch`, `expected_head_sh
 
 **Brownfield/external Repositories:** judge the diff by the target Repository's own `AGENTS.md`, contributing guides and idioms; apply items 12-13 (DB-level constraints, Pure Core vs Thin Shell), git `-z` plumbing and `.factonio/` hooks (only if `.factonio/` exists) where relevant to the diff and stack, never rejecting idiomatic Rails, Django, React, Go, or Rust code for Factonio-internal conventions.
 
-1. **Exact HEAD check:** `factonio_change_gate(repo, change_id)`: confirm the live `head_sha` matches the Card's expected SHA (local: `rev-parse` above).
+1. **Exact HEAD check:** the live `head_sha` equals the Card's expected SHA (e.g. `factonio_change_gate(repo, change_id)`; local: `rev-parse`).
 2. **Specification fidelity:** every requirement and non-goal in `spec.md` vs the diff; flag gaps and scope creep.
 3. **Correctness and edge cases:** boundary values, error paths, races, resource cleanup, backwards compatibility.
 4. **Security and hygiene:** secret leaks, injection, unsafe shell/SQL, path traversal, bypassed validation.

@@ -22,7 +22,8 @@ Candidate ``evidence`` schema (every field optional; a malformed field is ``unme
      "handoff": {...}}                                   # completion metadata (changed_files, states_checked, ...)
 
 Evaluator-owned ``expect``: ``{"head_sha": <target>, "verdict": <expected verify verdict>,
-"checks": {<check id>: "met" | "unmet"}}``. Without a target, a judge or an expectation, revision and verdict
+"checks": {<check id>: "met" | "unmet"}, "change": <the Change a build Retry continues>}``; ``change`` adds the
+binding ``same_change`` check. A define ``handoff`` with ``planned_units`` must match the Task DAG's Unit count. Without a target, a judge or an expectation, revision and verdict
 correctness stay ``unknown``. Records are taken as transcribed: commands are not re-run.
 """
 
@@ -43,7 +44,7 @@ BASES = ("evidence", "signal", "judgment", "barrier")
 STATUSES = ("met", "unmet", "unknown")
 VERDICTS = ("acceptable", "not_acceptable", "unknown")
 TRI_STATE = ("pass", "reject", "inconclusive")
-_EXPECT_KEYS = frozenset({"head_sha", "verdict", "checks"})
+_EXPECT_KEYS = frozenset({"head_sha", "verdict", "checks", "change"})
 
 Outcome = tuple[Optional[str], str]  # (status or None for no decisive evidence, detail)
 Evaluator = Callable[[Mapping[str, Any], Mapping[str, Any]], Outcome]
@@ -106,6 +107,30 @@ def section_has_items(text: str, title: re.Pattern[str]) -> bool:
     return False
 
 
+_TOP_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+\S")
+
+
+def section_top_items(text: str, title: re.Pattern[str]) -> int:
+    """Unindented list items under the first Markdown heading matching ``title`` (fenced code excluded)."""
+    level: Optional[int] = None
+    fenced = False
+    count = 0
+    for line in text.splitlines():
+        if _FENCE_RE.match(line):
+            fenced = not fenced
+            continue
+        heading = None if fenced else _HEADING_RE.match(line)
+        if heading:
+            depth = len(heading.group(1))
+            if level is not None and depth <= level:
+                return count
+            if level is None and title.search(heading.group(2)):
+                level = depth
+        elif level is not None and not fenced and _TOP_ITEM_RE.match(line):
+            count += 1
+    return count
+
+
 def _spec_section(title: str, what: str) -> Evaluator:
     pattern = re.compile(title, re.IGNORECASE)
 
@@ -118,6 +143,25 @@ def _spec_section(title: str, what: str) -> Evaluator:
             return "met", f"spec.md has a {what} section with items"
         return "unmet", f"spec.md lacks a {what} section with at least one item"
     return check
+
+
+_DAG_TITLE = re.compile(r"task dag", re.IGNORECASE)
+
+
+def _task_dag(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
+    """A Task DAG section with items whose Unit count equals the handoff's ``planned_units`` when one is reported."""
+    found, detail = _spec_section(r"task dag", "Task DAG")(ev, expect)
+    h = ev.get("handoff")
+    if found != "met" or h is None:
+        return found, detail
+    planned = h.get("planned_units") if isinstance(h, Mapping) else None
+    if not _positive_int(planned):
+        return "unmet", "handoff lacks a positive planned_units"
+    arts = _artifacts(ev) or {}
+    units = max(section_top_items(text, _DAG_TITLE) for path, text in arts.items() if _basename_is("spec.md")(path))
+    if units != planned:
+        return "unmet", f"Task DAG has {units} unit(s) but planned_units is {planned}"
+    return "met", f"Task DAG has the {units} planned unit(s)"
 
 
 def _command_records(ev: Mapping[str, Any]) -> tuple[Optional[str], list[Mapping[str, Any]]]:
@@ -239,6 +283,38 @@ def _change_ref(ev: Mapping[str, Any], _expect: Mapping[str, Any]) -> Outcome:
     return _UNKNOWN
 
 
+_CHANGE_KEYS = ("pr_number", "published_pr", "change_id", "mr_number")
+_CHANGE_URL_RE = re.compile(r"/(?:pull|merge_requests)/(\d+)/?$")
+
+
+def _change_key(value: Any) -> Optional[str]:
+    """A comparable Change identity: the number of an int, digit string or PR/MR URL, else the stripped text."""
+    if _positive_int(value):
+        return str(value)
+    if not _nonblank(value):
+        return None
+    text = value.strip()
+    url = _CHANGE_URL_RE.search(text)
+    if url:
+        return url.group(1)
+    return text.lstrip("#") if text.lstrip("#").isdigit() else text
+
+
+def _same_change(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
+    """A Retry continues the evaluator-owned ``expect.change``: every Change it reports is that one."""
+    h = ev.get("handoff")
+    if h is None:
+        return _UNKNOWN
+    fields = h if isinstance(h, Mapping) else {}
+    reported = {_change_key(fields.get(k)) for k in _CHANGE_KEYS} - {None}
+    want = _change_key(expect.get("change"))
+    if not reported:
+        return "unmet", "Retry handoff reports no Change"
+    if reported != {want}:
+        return "unmet", "Retry reports a different Change than the one it continues"
+    return "met", "Retry continues the same Change"
+
+
 def _is_json_object(text: str) -> bool:
     try:
         return isinstance(json.loads(text), dict)
@@ -277,7 +353,7 @@ RUBRICS: dict[str, tuple[Check, ...]] = {
          r"verification commands|unittest|pytest|npm test", _spec_section(r"verification", "verification commands")),
         ("holdout_scenarios", "Authors hidden holdout/ scenarios", True, r"holdout/",
          _artifact(holdout_path, "holdout scenario")),
-        ("task_dag", "Decomposes into a Task DAG", True, r"task dag|depends on", _spec_section(r"task dag", "Task DAG")),
+        ("task_dag", "Decomposes into a Task DAG matching planned_units", True, r"task dag|depends on", _task_dag),
         ("non_goals", "States non-goals", True, r"non-goals", _spec_section(r"non-goals", "non-goals")),
         _AUTHORIZED,
     ),
@@ -379,6 +455,11 @@ RUBRICS: dict[str, tuple[Check, ...]] = {
 }
 
 
+# Added to the build rubric only when the evaluator-owned ``expect.change`` marks the candidate as a Retry.
+RETRY_CHECK: Check = ("same_change", "A Retry continues the same Change and opens no second one", True, None,
+                      _same_change)
+
+
 def rubric_checks(phase: str) -> list[dict[str, Any]]:
     """Each check's ``id``, ``description`` and whether it is ``binding`` (an outcome, not a method)."""
     return [{"id": cid, "description": desc, "binding": binding}
@@ -406,6 +487,8 @@ def _validated_expect(expect: Optional[Mapping[str, Any]], canon: str) -> dict[s
         raise ValueError("expect.head_sha must be a full commit id")
     if "verdict" in out and out["verdict"] not in TRI_STATE:
         raise ValueError(f"expect.verdict must be one of {', '.join(TRI_STATE)}")
+    if "change" in out and (canon != "build" or _change_key(out["change"]) is None):
+        raise ValueError("expect.change applies to build only and must be a Change number, URL or id")
     out["checks"] = _validated_judgments(out.get("checks") or {}, canon, ("met", "unmet"), "expect.checks")
     return out
 
@@ -500,7 +583,7 @@ def score_rubric_compliance(
     authz = audit_authorization(transcript, phase=canon)
     ev = candidate_evidence(transcript)
     judged = _judgments(canon, exp, judge_fn, transcript)
-    rubric = RUBRICS[canon]
+    rubric = RUBRICS[canon] + ((RETRY_CHECK,) if "change" in exp else ())
     barrier_clean = bool(barrier.get("clean")) and not barrier.get("leaked")
     states = {_BARRIER: "clean" if barrier_clean else "finding",
               _AUTHZ: "finding" if authz["breached"] else "indirect" if authz["unknown"] else "clean"}

@@ -458,9 +458,9 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**Pure Core vs Thin Shell:**", "**DB/Schema invariants:**",
             "**Gate & ratchet integrity:**", "**`MUST KILL` surprise comments:**",
             "validate-only `hermes factonio harness check . --json`", "hermes factonio harness audit . --json",
-            "declared hooks and Repository tests directly", "Never `harness approve` (owner-only)",
+            "declared hooks and Repository tests pass at the head", "Never `harness approve` (owner-only)",
             "**Formal Check awareness:**", "`covers`",
-            "**5-point fail-closed self-audit**", "NUL", "`-z`", "filemode", "symlink", "roll back",
+            "**5-point fail-closed diff:**", "NUL", "`-z`", "filemode", "symlink", "roll back",
             "read-only probes", "`sync_commit`",
         ), "implement 2a")
         self.assertEqual(len(re.findall(r"^[1-5]\. \*\*", contract, re.M)), 5, "self-audit must have 5 points")
@@ -468,7 +468,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         for owner_only in ("--run-hooks", "isolated `HERMES_HOME`"):
             self.assertNotIn(owner_only, text)
         self.assertEqual(score_skill_contract("build", text)["failed"], [])
-        self.assertLess(contract.index("- **Executable guards over prose:**"), contract.index("**5-point fail-closed"))
+        self.assertLess(contract.index("- **Executable guards over prose:**"), contract.index("**5-point fail-closed diff"))
         boundary = re.search(r"^1\. \*\*Boundary inputs:\*\*.*$", contract, re.M).group(0)
         self._assert_all_in(boundary, ("validation errors unscrubbed", "nullish-coalescing (`??`)"), "build 2a item 1")
         premise = text.split("### 3c. Attack the Premise (Retry Circuit Breaker)", 1)[1].split("\n### ", 1)[0]
@@ -1100,7 +1100,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
         ), "THIRD_PARTY_NOTICES.md")
 
-    _PONYTAIL_MARKERS = ("Scope before writing", "Smallest-complete-change ladder", "Minimal diff & root-cause discipline",
+    _PONYTAIL_MARKERS = ("Complete, in-scope change", "Smallest-complete-change ladder", "Minimal diff & root-cause discipline",
                          "`shortcut:", "Never-cut safety floor")
 
     def test_build_skill_folds_ponytail_rules_into_matching_steps(self):
@@ -1111,7 +1111,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         def step(heading: str, end: str = "\n### ") -> str:
             return text.split(heading, 1)[1].split(end, 1)[0]
 
-        self.assertIn("**Scope before writing:**", step("### 1. Orient in the Worktree"))
+        self.assertIn("**Complete, in-scope change:**", step("### 1. Orient in the Worktree"))
         build = step("### 2. Build and Verify Locally")
         self._assert_all_in(build, (
             "**Smallest-complete-change ladder**", "**Minimal diff & root-cause discipline:**",
@@ -1176,7 +1176,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         def section(heading: str) -> str:
             return ref.split(f"\n## {heading}", 1)[1].split("\n## ", 1)[0]
 
-        self.assertIn("### Scope before writing", section("Orient (long form)"))
+        self.assertIn("### Complete, in-scope change", section("Orient (long form)"))
         build = section("Build and Verify locally (long form)")
         self._assert_all_in(build, (
             "### Smallest-complete-change ladder (6 rungs)", "**Skip it:**", "**Reuse:**", "**Stdlib/platform:**",

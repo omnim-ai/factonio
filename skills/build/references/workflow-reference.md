@@ -4,11 +4,9 @@ Supporting detail for `skills/build/SKILL.md`. The skill is the operational cont
 
 ## Orient (long form)
 
-1. Confirm `git status` and `git branch --show-current` inside the Worktree.
-2. Read the Card's Unit section, `spec.md` (if present), and the Repository's `AGENTS.md` or contributing guidelines.
-3. Inspect existing code and tests before editing; match Repository conventions and reuse existing utilities.
-4. When an Approved Design directory is linked, treat `DESIGN.md` and its previews/tokens as binding UI acceptance criteria alongside `spec.md`.
-5. On brownfield and external Repositories, the target Repository's own `AGENTS.md`, contributing guides, and established architectural idioms govern (see below).
+- The Card's Unit section, `spec.md` (if present), and the Repository's `AGENTS.md` or contributing guidelines define the bar; the change matches Repository conventions and reuses existing utilities.
+- When an Approved Design directory is linked, `DESIGN.md` and its previews/tokens are binding UI acceptance criteria alongside `spec.md`.
+- On brownfield and external Repositories, the target Repository's own `AGENTS.md`, contributing guides, and established architectural idioms govern (see below).
 
 ### Brownfield and external Repositories
 
@@ -38,20 +36,20 @@ Several Build Cards can run in parallel Worktrees of the same Repository on one 
 - **Clean-Worktree setup in `AGENTS.md`:** a fresh Worktree lacks gitignored files (`.env`, `node_modules/`, virtualenvs, build output, local databases). When setup was not obvious, document it in the Repository's `AGENTS.md` (bootstrap and dependency-install commands, env/fixture setup, port variables, and the exact test commands) so the next Worktree and every Verify worker can start from a clean checkout. Keep that edit in scope: only when the Unit touches setup or the missing step blocked you.
 - **Owner-approved Worktree setup:** when the Card's `## Repo Verification Contract` has a `Setup:` line (the approved manifest declares `setup_steps`), run `hermes factonio harness setup .` from the Worktree root: it runs the owner-approved setup steps once under the registered Repository's approval, with its shared persistent caches and active runtime, and fails closed (nothing runs) when your Worktree's setup, `cache_env` or `runtime` drifted from the approved digest; report that drift, never approve it yourself (`harness approve` is owner-only). Before an ad hoc install, `eval "$(hermes factonio harness env .)"` exports the same approved shared cache directories (slotted and opted-out names are not exported, so existing shell values stay unchanged).
 
-### Scope before writing
+### Complete, in-scope change
 
-Before the first edit, list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break for users; skip unrequested features, options, and abstractions. Check each of:
+The finished change reaches every place it affects and nothing the Unit did not ask for. How you find those places is yours; the Change is incomplete if it misses:
 
-- callers and call sites (grep the symbol, including string-based dispatch, CLI wiring, and docs that quote it);
+- callers and call sites, including string-based dispatch, CLI wiring, and docs that quote the symbol;
 - tests and fixtures that pin the current behavior;
 - config, schemas, exports, and public entry points that expose it;
-- what a user of the current behavior would notice or lose.
+- what a user of the current behavior would notice or lose (stated under `## Blast Radius`).
 
-Skip anything the Unit did not ask for: no extra features, options, flags, or abstractions "while you are there". If the list reveals that the Unit cannot be done without a wider change, say so in a Card comment instead of silently widening scope.
+No extra features, options, flags, or abstractions "while you are there". If the Unit cannot be done without a wider change, say so in a Card comment instead of silently widening scope.
 
 ## Crash pickup (long form)
 
-A Card may be a Retry of a crashed or reclaimed run. Before writing code, inspect what already exists:
+A Card may be a Retry of a crashed or reclaimed run. Nothing is duplicated or lost, so know what already exists before changing it:
 
 - prior Retries and comments in `kanban_show`;
 - `git status` and `git log origin/<base>..HEAD`;
@@ -70,13 +68,13 @@ Working rules:
 
 ## Build and Verify locally (long form)
 
-1. Write failing tests (or a reproducing test for bugs) first when the Repository has a test suite.
-2. Make minimal, surgical code changes traced directly to the Unit. Avoid unrelated refactors.
-3. Run the Repository's build, lint/typecheck, and test commands until every check passes cleanly.
+- New or changed behavior (or the bug) has a test that fails without the change, when the Repository has a test suite.
+- Code changes are minimal and traced directly to the Unit, with no unrelated refactors.
+- The Repository's build, lint/typecheck, and test commands all pass at the head.
 
 ### Smallest-complete-change ladder (6 rungs)
 
-Walk the rungs in order and stop at the first one that fully meets the Unit, including its edge cases and tests:
+Prefer the lowest rung that fully meets the Unit, including its edge cases and tests:
 
 1. **Skip it:** skip if unnecessary (the behavior already exists, or the Unit is satisfied without code).
 2. **Reuse:** reuse existing Repository helper/component/pattern when one already does it; call or extend that.
@@ -92,7 +90,7 @@ Walk the rungs in order and stop at the first one that fully meets the Unit, inc
 - No unrequested abstractions, wrappers, options, config, or speculative boilerplate; a single caller does not need an interface.
 - Deletion beats addition: when removing dead code or a redundant branch fixes the problem, prefer that.
 - Keep Repository layers and conventions; do not introduce a new pattern beside an established one.
-- Bug fixes: grep callers before editing (every caller of the faulty code), then fix the root cause once in shared code instead of patching each caller.
+- Bug fixes: fix the root cause once in shared code so every caller of the faulty code is covered, instead of patching each caller.
 - Moved/merged code keeps error handling and validation (including input validation); a refactor that drops a check is a regression.
 - Between equal-size options pick the one correct on edge cases (empty input, missing files, concurrency, Unicode).
 
@@ -111,8 +109,8 @@ Never cut trust-boundary validation, data-loss error handling, security, accessi
 
 A `bug` Workstream's Define Card authors one failing regression test under `runs/<workstream>/repro/` and records it in `spec.md` under `## Failing Regression Test` (artifact path, Repository destination, command, base exit code and error signature). The Build Card links it in a `## Failing Bug Regression Test (from define)` section and allows reading that path in `## Information Barrier`.
 
-1. Copy the linked test verbatim to the Repository destination named in `spec.md` and commit it on its own, before the fix. Only trivial import/path boilerplate may change; list each such edit in the PR body.
-2. Confirm it fails on the base and passes on your branch (after the fix):
+1. The linked test lands verbatim at the Repository destination named in `spec.md` (a separate commit keeps it easy to review). Only trivial import/path boilerplate may change; list each such edit in the PR body.
+2. It fails on the base and passes on your branch (after the fix), e.g.:
 
    ```sh
    hermes factonio harness prove-red . --base <base ref> --cmd "<repro command>" --test-file <repo destination> --json
@@ -133,10 +131,10 @@ Code Check enforces these non-secret rules, applied where relevant to the diff a
 - Gate & ratchet integrity: never loosen baselines, thresholds, budgets, ratchets, lint rules, or `.factonio/` hooks to turn a check green. Fix the code, or get explicit Specification authorization.
 - Journey contracts: the Card's journey lines are the owner's yardstick. Never edit a contract, its `probe` or `fixtures`, never add or extend a ceiling, and never move a journey to another hook; Specification text never authorizes it. A journey that misses its target, or work that seems to need a contract change, is `kanban_block(kind="needs_input", ...)` with the measured evidence (`hermes factonio harness journeys . --evidence <file> --json`). When the Card withholds a journey contract or marks one invalid, never look it up or evaluate evidence: `harness journeys` (with or without `--evidence`) and `.factonio/harness.json` show it unfiltered; block `needs_input` instead.
 - `MUST KILL` surprise comments: replace `IMPORTANT` / `do not remove` comments guarding a hidden invariant with a structural guard (type, assertion, or test) and delete the comment.
-- Local `.factonio/` pre-flight (mandatory when present): from the Worktree run the validate-only `hermes factonio harness check . --json` and `hermes factonio harness audit . --json` (neither needs owner approval), then run each declared hook's command and the Repository's own build / test / lint commands directly in the Worktree; fix every failure and `gate_loosening` finding before pushing. Never run `hermes factonio harness approve`: it is owner-only (refused in any Kanban worker run, including its child processes), and Mechanical Verification runs the approved hooks after push.
+- Local `.factonio/` pre-flight (when present): before pushing, the validate-only `hermes factonio harness check . --json` and `hermes factonio harness audit . --json` (neither needs owner approval) are clean, and each declared hook's command and the Repository's own build / test / lint commands pass when run directly in the Worktree; fix every failure and `gate_loosening` finding. Never run `hermes factonio harness approve`: it is owner-only (refused in any Kanban worker run, including its child processes), and Mechanical Verification runs the approved hooks after push.
 - Formal Check awareness: when you edit files matched by a `formal_spec` hook's `covers` globs, rerun that hook; if the modeled behavior changed, update the model or flag it in the PR so `sync_commit` is re-advanced, never silently leave it stale.
 
-Self-audit points (reread the diff once per point):
+The diff holds each fail-closed point:
 
 | Point | Check |
 | --- | --- |
@@ -148,13 +146,13 @@ Self-audit points (reread the diff once per point):
 
 ## Code and comment hygiene (long form)
 
-Before committing, reread your own diff (`git diff origin/<default_branch>...HEAD`) and clean it:
+Your diff against the base (`origin/<default_branch>...HEAD`) is clean:
 
 - Strip comment bloat: delete comments that narrate what the next line does, describe your debugging journey, or explain a workaround that no longer exists. Keep comments that state a non-obvious *why* (invariant, external constraint, linked issue).
 - Explicit `shortcut:` comments: every deliberate shortcut with a known limit carries one comment in the form `shortcut: <the limit>, <when to upgrade>`, so the next reader sees the ceiling and the trigger to revisit it. Example: `# shortcut: linear scan over at most ~200 Cards, switch to an index if boards grow past 1k`. Unmarked shortcuts read as oversights; marked ones are decisions. Also list them under the PR briefing's Tradeoffs heading.
 - No unjustified suppressions: remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests, and widened `except`/`catch` blocks unless each carries a one-line justification tied to a real constraint.
 - Behavioral tests: tests assert observable behavior (return values, state transitions, CLI exit codes, API responses), not that an internal helper was merely called.
-- Small verifiable commits: each commit builds and passes tests on its own and does one thing; separate mechanical moves/renames from behavior changes.
+- Small verifiable commits: prefer commits that each build, pass tests and do one thing, with mechanical moves/renames apart from behavior changes.
 - Test placement & minimalism:
   - Extend the owning domain suite: add cases to the existing test file that already covers the subsystem (the file `spec.md` names per Unit) instead of creating a per-PR test file such as `tests/test_<issue>_fix.py`.
   - Reuse shared fixtures and helpers (e.g. the Repository's `tests/_*.py` modules or `conftest.py`) rather than copying setup code into a new file.
