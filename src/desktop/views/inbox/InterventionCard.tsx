@@ -17,6 +17,7 @@ import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
 import type { DetailState } from './InterventionMore'
 import { itemSig, useSnapshot } from './snapshot'
+import type { CardSnapshot } from './snapshot'
 import { FileName, Tone, createdAgo } from './text'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
@@ -358,15 +359,21 @@ function Body({ ctx, item, actions, detail, settled, compact, onDone }: BodyProp
 
 const servedActions = (item: InboxItemV2) => item.actions
 
+/** The list and the detail still describe different requests after every read: say so (drafts stay withheld). */
+const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
+  snap.stillUpdating && snap.detail.state !== 'closed' ? <p className="fc2-note" data-part="still-updating" role="status">{'Still updating. Drafts return once the list and the details agree.'}</p> : null
+
 /**
  * The shared intervention card of one inbox item (the Work tab's selected gate, the Inspector's owner action block, an
  * opened sidebar item).
  * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
- * part renders from one snapshot (`useSnapshot`): the list's item, or a newer detail's own item.
+ * part renders from one snapshot (`useSnapshot`): the newer of the list's item and the detail's own item, read again
+ * only a bounded number of times while they describe different requests.
  */
 export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
-  const snap = useSnapshot(listed, useInterventionDetail(ctx, listed))
+  const read = useInterventionDetail(ctx, listed)
+  const snap = useSnapshot(listed, read.detail, read.busy)
   const [open, setOpen] = useState<Open>({})
   const [checked, setChecked] = useState<Checked | null>(null)
   const toggle = (k: string, dflt: boolean) => setOpen(o => ({ ...o, [k]: !(o[k] ?? dflt) }))
@@ -377,11 +384,13 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
   const closed = detail.state === 'closed'
   const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, comments: true }))} />
   const label = (t: string) => (TYPES.has(t) ? taxonomyLabel(taxonomy, 'intervention_types', t) : 'Message')
-  return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant} data-settled={settled ? 'true' : 'false'}>
+  const onDone = (r: unknown) => { snap.onPosted(); setChecked(checkedOf(sig, r)) }
+  return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant} data-settled={settled ? 'true' : 'false'} data-read={snap.state}>
     <Head key="head" item={item} variant={variant} taxonomy={taxonomy} lead={lead} />
+    <StillUpdating key="upd" snap={snap} />
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
-      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} settled={settled} compact={variant === 'rail'} onDone={r => setChecked(checkedOf(sig, r))} />,
+      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} settled={settled} compact={variant === 'rail'} onDone={onDone} />,
         <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
   </div>
 }

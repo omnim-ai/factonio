@@ -712,6 +712,8 @@ describe('Work tab: one coherent snapshot per opened card', () => {
     old: normText(c).includes('Restart at 1x'),
     message: find(c, byAttr('data-disc', 'Worker message')) !== null,
   })
+  // A list read again: its global and session reads, never an item's detail.
+  const LIST_READ = ['factonio/v2/inbox/global', 'factonio/v2/inbox/session']
   const BLOCKER_VIEW = { headline: 'A guard stopped this card after it reported modified tracked files in its checkout', check: 'not_checked', options: 0, drafts: [], old: false }
 
   test('a list decision followed by a newer current-run blocker detail shows only the blocker: no old options or drafts; the list is read again', () => {
@@ -720,11 +722,11 @@ describe('Work tab: one coherent snapshot per opened card', () => {
     let c = card(at(m, hash))
     expect([view(c), c.props['data-type'], primaryAction(c), normText(get(c, hasCls('fc2-iv-meta'))).split(' · ')[0]])
       .toEqual([{ ...BLOCKER_VIEW, message: true }, 'blocker', ['Check again'], 'Blocker'])
-    expect(m.client.invalidated).toEqual(['factonio/v2/inbox'])
+    expect(m.client.invalidated).toEqual(LIST_READ)
     // The list catches up: one snapshot again, nothing more is read.
     cardEnv([NEXT], read(detailOf(NEXT), Date.now() - 1000))
     c = card(again(m))
-    expect([view(c), c.props['data-settled'], m.client.invalidated]).toEqual([{ ...BLOCKER_VIEW, message: true }, 'true', ['factonio/v2/inbox']])
+    expect([view(c), c.props['data-settled'], m.client.invalidated]).toEqual([{ ...BLOCKER_VIEW, message: true }, 'true', LIST_READ])
   })
 
   test('a newer decision detail shows its options but no option draft until the list agrees', () => {
@@ -750,7 +752,7 @@ describe('Work tab: one coherent snapshot per opened card', () => {
     cardEnv([{ ...DECISION, ...QUIET }], read(detailOf(NEWER), Date.now() + 60000))
     c = card(again(m))
     expect([view(c).headline, view(c).drafts, ...placed(c), m.client.invalidated])
-      .toEqual(['Which warm cases must stay under 1 second?', [], 'No workstream is waiting on this.', 'false', ['factonio/v2/inbox']])
+      .toEqual(['Which warm cases must stay under 1 second?', [], 'No workstream is waiting on this.', 'false', LIST_READ])
   })
 
   test('a newer list item after an older cached detail discards the detail and reads it again', () => {

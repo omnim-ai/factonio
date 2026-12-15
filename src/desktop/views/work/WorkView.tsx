@@ -6,6 +6,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import { useFocusWhen } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
+import { parseV2Error } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import type { InboxItemV2 } from '../../types/api.generated'
@@ -51,9 +52,9 @@ function SelectedGate({ ctx, id, onBack }: { ctx: PluginContext; id: string; onB
         {data => {
           const item = data.items.find(i => i.id === id)
           // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
-          return item === undefined
-            ? <Calm title="That gate is closed" help="It was handled since this link was made." />
-            : <GateDetail key={item.id} ctx={ctx} item={item} />
+          if (item === undefined) return <Calm title="That gate is closed" help="It was handled since this link was made." />
+          return [inbox.isError ? <p key="err" className="fc2-err" role="alert" data-part="list-error">{`Could not refresh the list: ${parseV2Error(inbox.error).message}`}</p> : null,
+            <GateDetail key={item.id} ctx={ctx} item={item} />]
         }}
       </ScreenState>}
     </CapabilityGate>,

@@ -33,8 +33,9 @@ interface Good { readonly key: string; readonly data: InterventionDetailResponse
  * backend: `off`, never a request). A `404` means the item closed since the list was read (a `405`: no detail route,
  * `off`); a `422` on a later page means the history moved, so the reader restarts from the first page. The last good
  * read of the shown page stays readable while a refresh loads or fails, even when the host dropped its cached data.
+ * `busy`: a read is in flight.
  */
-export function useInterventionDetail(ctx: PluginContext, item: InboxItemV2): DetailState {
+export function useInterventionDetail(ctx: PluginContext, item: InboxItemV2): { detail: DetailState; busy: boolean } {
   const { status } = useStatusQuery(ctx)
   const [cursor, setCursor] = useState<Cursor>(FIRST)
   const enabled = hasCapability(status.data, 'v2_interventions') && item.intervention != null
@@ -48,8 +49,8 @@ export function useInterventionDetail(ctx: PluginContext, item: InboxItemV2): De
   const failed = enabled && query.isError ? parseV2Error(query.error) : null
   const restart = failed?.status === 422 && cursor !== FIRST
   useEffect(() => { if (restart) setCursor(FIRST) }, [restart])
-  if (!enabled) return { state: 'off' }
-  return detailState(query, failed, { kept, cursor, page: setCursor, paused })
+  if (!enabled) return { detail: { state: 'off' }, busy: false }
+  return { detail: detailState(query, failed, { kept, cursor, page: setCursor, paused }), busy: query.isFetching === true || query.isLoading === true }
 }
 
 /** The query's data with when it was read, else the last good read under the same `key` (a host that drops cached

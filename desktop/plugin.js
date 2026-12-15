@@ -1557,7 +1557,7 @@ var pollInterval = (health) => health.state === "live" ? false : FALLBACK_REFETC
 function useStatusQuery(ctx) {
   const client = useQueryClient();
   const [health, setHealth] = useState(OFF);
-  const status = useQuery({ queryKey: STATUS_KEY, queryFn: () => getStatus(ctx), refetchInterval: pollInterval(health) });
+  const status = useKept(useQuery({ queryKey: STATUS_KEY, queryFn: () => getStatus(ctx), refetchInterval: pollInterval(health) }));
   const enabled = hasCapability(status.data, "v2_events");
   const feed = enabled ? liveFeedFor(ctx, client) : null;
   useEffect(() => {
@@ -1575,6 +1575,15 @@ function useV2Query(ctx, opts) {
   const { health } = useStatusQuery(ctx);
   const query = useQuery({ ...opts, refetchInterval: pollInterval(health) });
   return { query, paused: health.state === "paused" };
+}
+function useKept(query) {
+  const [last, setLast] = useState(null);
+  const { data, dataUpdatedAt: at } = query;
+  useEffect(() => {
+    if (data !== undefined)
+      setLast({ data, at });
+  }, [data, at]);
+  return data !== undefined || last === null ? query : { ...query, data: last.data, dataUpdatedAt: last.at };
 }
 
 // src/desktop/components/Glyph.tsx
@@ -3144,7 +3153,7 @@ function useGlobalInbox(ctx) {
   const { status } = useStatusQuery(ctx);
   const enabled = hasCapability(status.data, "v2_inbox");
   const { query, paused } = useV2Query(ctx, { queryKey: INBOX_KEY, queryFn: () => getInbox(ctx, { scope: "global" }), enabled });
-  return { status, inbox: query, paused, enabled };
+  return { status, inbox: useKept(query), paused, enabled };
 }
 
 // src/desktop/views/ledger/draft.ts
@@ -7225,8 +7234,8 @@ function useInterventionDetail(ctx, item) {
       setCursor(FIRST);
   }, [restart]);
   if (!enabled)
-    return { state: "off" };
-  return detailState(query, failed, { kept, cursor, page: setCursor, paused });
+    return { detail: { state: "off" }, busy: false };
+  return { detail: detailState(query, failed, { kept, cursor, page: setCursor, paused }), busy: query.isFetching === true || query.isLoading === true };
 }
 function useLastGood(key, query) {
   const [last, setLast] = useState(null);
@@ -7550,35 +7559,75 @@ function DetailStatus({ detail, messageMissing }) {
 // src/desktop/views/inbox/snapshot.ts
 var placement = ({ needs_you, lane, lane_reason, in_session }) => ({ needs_you, lane, lane_reason, in_session });
 var itemSig = (item) => JSON.stringify({ ...item, needs_you: null, lane: null, lane_reason: null, in_session: null });
+function identityOf(item) {
+  const iv = item.intervention ?? null;
+  const request = iv === null ? null : [iv.type, iv.provenance, iv.headline, iv.options.map((o) => o.id), iv.responses.map((r) => r.id)];
+  return JSON.stringify([item.id, item.kind, item.card_id, request]);
+}
 var LOADING = { state: "loading" };
+var stateOf = (detail) => {
+  if (detail.state === "ready")
+    return detail.error === null ? "settled" : "error";
+  return detail.state === "off" || detail.state === "closed" ? "idle" : detail.state;
+};
 function reconcile(item, listAt, detail) {
   if (detail.state !== "ready")
-    return { item, detail, settled: true, refresh: null };
+    return { item, detail, state: stateOf(detail), settled: true, refresh: null };
   const served = detail.data.item;
   const same = served !== undefined && served !== null && served.id === item.id;
-  if (same && itemSig(served) === itemSig(item))
-    return { item, detail, settled: true, refresh: null };
-  if (same && detail.at >= listAt)
-    return { item: { ...served, ...placement(item) }, detail, settled: false, refresh: "list" };
-  return { item, detail: detail.error === null ? LOADING : { state: "error", ...detail.error }, settled: false, refresh: "detail" };
+  const newer = same && detail.at >= listAt;
+  const shown = newer ? { ...served, ...placement(item) } : item;
+  if (same && identityOf(served) === identityOf(item))
+    return { item: shown, detail, state: stateOf(detail), settled: true, refresh: null };
+  if (newer)
+    return { item: shown, detail, state: "mismatch", settled: false, refresh: "list" };
+  return { item, detail: detail.error === null ? LOADING : { state: "error", ...detail.error }, state: "mismatch", settled: false, refresh: "detail" };
 }
-function useSnapshot(item, detail) {
+var BACKOFF_MS = [1000, 2000, 4000];
+var retryDelay = (attempt) => attempt === 0 ? 0 : BACKOFF_MS[attempt - 1] ?? null;
+var LIST_KEYS = [v2Key("inbox", "global"), v2Key("inbox", "session")];
+var NONE_POSTED = { list: false, detail: false };
+var ALL_POSTED = { list: true, detail: true };
+function useSnapshot(item, detail, detailBusy) {
   const client = useQueryClient();
-  const sig = itemSig(item);
-  const [seen, setSeen] = useState(() => ({ sig, at: Date.now() }));
+  const id = identityOf(item);
+  const [seen, setSeen] = useState(() => ({ id, at: Date.now() }));
   useEffect(() => {
-    setSeen((s) => s.sig === sig ? s : { sig, at: Date.now() });
-  }, [sig]);
-  const snap = reconcile(item, seen.sig === sig ? seen.at : Number.POSITIVE_INFINITY, detail);
-  const version = detail.state === "ready" ? detail.data.version : "";
-  const want = snap.refresh === null ? "" : JSON.stringify([snap.refresh, item.id, version, sig]);
+    setSeen((s) => s.id === id ? s : { id, at: Date.now() });
+  }, [id]);
+  const snap = reconcile(item, seen.id === id ? seen.at : Number.POSITIVE_INFINITY, detail);
+  const [attempt, setAttempt] = useState(0);
+  const [posted, setPosted] = useState(NONE_POSTED);
+  const side = snap.refresh;
   useEffect(() => {
-    if (want === "")
+    if (side === null) {
+      setAttempt((a) => a === 0 ? a : 0);
       return;
-    const [side, id] = JSON.parse(want);
-    client.invalidateQueries({ queryKey: side === "list" ? v2Key("inbox") : v2Key("inbox", "item", id) });
-  }, [client, want]);
-  return snap;
+    }
+    const delay = retryDelay(attempt);
+    if (delay === null)
+      return;
+    const read = () => {
+      if (!posted[side] && !(side === "detail" && detailBusy)) {
+        for (const queryKey of side === "list" ? LIST_KEYS : [v2Key("inbox", "item", item.id)])
+          client.invalidateQueries({ queryKey });
+      }
+      setPosted((p) => p[side] ? { ...p, [side]: false } : p);
+      setAttempt((a) => a + 1);
+    };
+    if (delay === 0) {
+      read();
+      return;
+    }
+    const timer = setTimeout(read, delay);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [client, side, attempt, posted, detailBusy, item.id]);
+  const onPosted = () => {
+    setPosted(ALL_POSTED);
+  };
+  return { ...snap, stillUpdating: side !== null && retryDelay(attempt) === null, onPosted };
 }
 
 // src/desktop/views/inbox/InterventionCard.tsx
@@ -8090,9 +8139,16 @@ function Body({ ctx, item, actions, detail, settled, compact, onDone }) {
   });
 }
 var servedActions = (item) => item.actions;
+var StillUpdating = ({ snap }) => snap.stillUpdating && snap.detail.state !== "closed" ? /* @__PURE__ */ jsx32("p", {
+  className: "fc2-note",
+  "data-part": "still-updating",
+  role: "status",
+  children: "Still updating. Drafts return once the list and the details agree."
+}) : null;
 function InterventionCard({ ctx, item: listed, variant = "page", actions: actionsOf = servedActions }) {
   const taxonomy = useTaxonomy2(ctx);
-  const snap = useSnapshot(listed, useInterventionDetail(ctx, listed));
+  const read = useInterventionDetail(ctx, listed);
+  const snap = useSnapshot(listed, read.detail, read.busy);
   const [open, setOpen] = useState({});
   const [checked, setChecked] = useState(null);
   const toggle = (k, dflt) => setOpen((o) => ({ ...o, [k]: !(o[k] ?? dflt) }));
@@ -8107,12 +8163,17 @@ function InterventionCard({ ctx, item: listed, variant = "page", actions: action
     openComments: () => setOpen((o) => ({ ...o, comments: true }))
   }, "lead");
   const label = (t) => TYPES.has(t) ? taxonomyLabel(taxonomy, "intervention_types", t) : "Message";
+  const onDone = (r) => {
+    snap.onPosted();
+    setChecked(checkedOf(sig, r));
+  };
   return /* @__PURE__ */ jsxs27("div", {
     className: "fc2-iv",
     "data-type": iv?.type ?? "none",
     "data-provenance": iv?.provenance ?? "none",
     "data-variant": variant,
     "data-settled": settled ? "true" : "false",
+    "data-read": snap.state,
     children: [
       /* @__PURE__ */ jsx32(Head, {
         item,
@@ -8120,6 +8181,9 @@ function InterventionCard({ ctx, item: listed, variant = "page", actions: action
         taxonomy,
         lead
       }, "head"),
+      /* @__PURE__ */ jsx32(StillUpdating, {
+        snap
+      }, "upd"),
       closed ? /* @__PURE__ */ jsx32("p", {
         className: "fc2-note",
         "data-state": "closed",
@@ -8133,7 +8197,7 @@ function InterventionCard({ ctx, item: listed, variant = "page", actions: action
           detail,
           settled,
           compact: variant === "rail",
-          onDone: (r) => setChecked(checkedOf(sig, r))
+          onDone
         }, "body"),
         /* @__PURE__ */ jsx32(More, {
           item,
@@ -11332,13 +11396,23 @@ function SelectedGate({ ctx, id, onBack }) {
         paused,
         children: (data) => {
           const item = data.items.find((i) => i.id === id);
-          return item === undefined ? /* @__PURE__ */ jsx45(Calm, {
-            title: "That gate is closed",
-            help: "It was handled since this link was made."
-          }) : /* @__PURE__ */ jsx45(GateDetail2, {
-            ctx,
-            item
-          }, item.id);
+          if (item === undefined)
+            return /* @__PURE__ */ jsx45(Calm, {
+              title: "That gate is closed",
+              help: "It was handled since this link was made."
+            });
+          return [
+            inbox.isError ? /* @__PURE__ */ jsx45("p", {
+              className: "fc2-err",
+              role: "alert",
+              "data-part": "list-error",
+              children: `Could not refresh the list: ${parseV2Error(inbox.error).message}`
+            }, "err") : null,
+            /* @__PURE__ */ jsx45(GateDetail2, {
+              ctx,
+              item
+            }, item.id)
+          ];
         }
       })
     }, "gate")
