@@ -24,6 +24,7 @@ from .vocabulary import (
     PAUSE_HOLD_KEY_PREFIX,
     REASONING_EFFORT_LEVELS,
     WORKER_PROFILE,
+    StateUnknown,
     canonical_or_legacy,
     contains_holdout_reference,
 )
@@ -226,15 +227,9 @@ class CardCreationRefused(ValueError):
     Workstream is paused, or its state is unknown (`CardStateUnknown`)."""
 
 
-class CardStateUnknown(CardCreationRefused):
-    """``state_unknown``: the board, the Decision Trail or the Workstream's history cannot be established. Nothing was
-    created or decided; surfaces report ``blocked_by: "state_unknown"`` and the ``workstream``."""
-
-    blocked_by = "state_unknown"
-
-    def __init__(self, message: str, workstream: Optional[str] = None) -> None:
-        super().__init__(message if message.startswith("state_unknown") else f"state_unknown: {message}")
-        self.workstream = workstream
+class CardStateUnknown(StateUnknown, CardCreationRefused):
+    """``state_unknown`` refusing a Card: the board, the Decision Trail or the Workstream's history cannot be
+    established. Nothing was created or decided."""
 
 
 class BoardUnavailable(CardStateUnknown):
@@ -360,6 +355,8 @@ def gate_state(conn: Any, workstream: str, resume_of: Optional[str] = None) -> O
         return _CARD_GATE[0](conn, workstream, resume_of)
     except CardStateUnknown:
         raise
+    except StateUnknown as exc:  # a store's own failure (the Trail's `TrailUnavailable`) refuses the Card as is
+        raise CardStateUnknown(str(exc), workstream) from exc
     except Exception as exc:
         raise CardStateUnknown(f"the pause state of workstream {workstream!r} cannot be read ({exc})",
                                workstream) from None

@@ -633,14 +633,16 @@ class TestOneCardCreationPoint(unittest.TestCase):
     def test_only_start_creates_a_missing_trail_and_only_with_its_entry_before_its_first_card(self):
         """UC19 and its counterpart: a fresh install creates the Trail; Cards without a Trail are lost state."""
         from factonio import trail
+        from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A, spawn_build_card, start_workstream
 
         with isolated_hermes_home(stores=True) as home:
             entry = _register_repo(home)[1]
             path = trail.trail_db_path()
             path.unlink()  # a fresh install: an initialized board, no Factonio Card, no trail.db
-            for refused in (lambda: A.pause_workstream(WS), lambda: A.resume_workstream(WS)):
-                self.assertEqual(refused()["blocked_by"], "state_unknown")
+            for refused in (A.pause_workstream, A.resume_workstream):
+                with self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is missing"):
+                    refused(WS)
             with self.assertRaisesRegex(ValueError, "state_unknown"):
                 spawn_build_card(entry["slug"], WS, "u", "body")
             self.assertEqual((_count(), path.exists()), (0, False))
@@ -654,7 +656,9 @@ class TestOneCardCreationPoint(unittest.TestCase):
                 spawn_build_card(entry["slug"], ws, "u", "body")
             with self.assertRaisesRegex(ValueError, "state_unknown"):
                 start_workstream(entry["slug"], "Again", mode="quick")
-            self.assertEqual((A.pause_workstream(ws)["blocked_by"], _count(), path.exists()), ("state_unknown", 1, False))
+            with self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is missing"):
+                A.pause_workstream(ws)
+            self.assertEqual((_count(), path.exists()), (1, False))
 
     def test_a_missing_or_unreadable_trail_refuses_every_card_including_a_workstreams_first(self):
         """Regression (Behavior Check reject t_920c004a): no first-Card exception."""
@@ -1042,9 +1046,9 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                 kb.complete_task(conn, build, result="ok", summary="no head", force=True,
                                  metadata={"branch": "feat/n", "repo": entry["repo"]})
             before = _rows("pause_workstream") + _rows("resume_workstream")
-            res = A.resume_workstream(WS)
-            self.assertEqual((res["ok"], res["blocked_by"]), (False, "state_unknown"))
-            self.assertIn(f"build {build} recorded no head", res["error"])
+            with self.assertRaisesRegex(ValueError, f"state_unknown: .*build {build} recorded no head") as refused:
+                A.resume_workstream(WS)
+            self.assertEqual((refused.exception.blocked_by, refused.exception.workstream), ("state_unknown", WS))
             self.assertEqual((_rows("pause_workstream") + _rows("resume_workstream"), _status(held), len(_open_holds())),
                              (before, "todo", 1))
             head = _branch(repo, "feat/n")

@@ -112,6 +112,41 @@ class TestTrailWritable(unittest.TestCase):
                 self.assertFalse(trail.trail_writable())
 
 
+class TestStoreErrorsAreStateUnknown(unittest.TestCase):
+    def test_a_store_failure_is_state_unknown_and_a_request_error_is_not(self):
+        from factonio import trail
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.trail.store import TrailUnavailable
+
+        with isolated_hermes_home():
+            trail.log_decision("note", why="seed", idempotency_key="k-1")
+            with self.assertRaises(trail.IdempotencyConflictError):
+                trail.log_decision("note", why="other", idempotency_key="k-1")
+            db = trail.trail_db_path()
+            damages = ["corrupt"] + ([] if os.geteuid() == 0 else ["read-only"])  # root ignores file modes
+            for damage in damages:
+                with self.subTest(damage=damage):
+                    raw = db.read_bytes()
+                    if damage == "corrupt":
+                        db.write_bytes(b"not a database" * 100)
+                    else:
+                        db.chmod(0o444)
+                    try:
+                        with self.assertRaises(TrailUnavailable) as caught:
+                            trail.log_decision("note", workstream="ws-a", why="x")
+                        self.assertIsNone(trail.record_transition("note", why="best effort"))
+                    finally:
+                        db.chmod(0o644)
+                        db.write_bytes(raw)
+                    exc = caught.exception
+                    self.assertIsInstance(exc, StateUnknown)
+                    self.assertIsInstance(exc, sqlite3.OperationalError)  # Trail-tolerant callers still catch it
+                    self.assertNotIsInstance(exc, ValueError)  # routes map ValueError to 422, a Trail failure to 503
+                    self.assertEqual((exc.blocked_by, exc.workstream), ("state_unknown", "ws-a"))
+                    problem = "corrupt" if damage == "corrupt" else "unreadable"
+                    self.assertIn(f"state_unknown: the Decision Trail trail.db is {problem}", str(exc))
+
+
 class TestSeamsResolveThroughFacade(unittest.TestCase):
     def test_patched_trail_db_path_reaches_every_reader_and_writer(self):
         from factonio import trail
@@ -132,6 +167,7 @@ class TestSeamsResolveThroughFacade(unittest.TestCase):
 
     def test_patched_connect_open_and_tunables_are_used(self):
         from factonio import trail
+        from factonio.trail.store import TrailUnavailable
 
         with isolated_hermes_home() as home:
             db = home / "trail.db"
@@ -146,8 +182,9 @@ class TestSeamsResolveThroughFacade(unittest.TestCase):
                 trail.log_decision("via_open", db_path=db)
             self.assertEqual(opened, [db])
             with mock.patch("factonio.trail._connect", side_effect=PermissionError("ro fs")):
-                with self.assertRaises(PermissionError):
+                with self.assertRaises(TrailUnavailable) as unavailable:
                     trail.record_metric_snapshot({}, db_path=db)
+            self.assertIsInstance(unavailable.exception.__cause__, PermissionError)
             locked = sqlite3.OperationalError("database is locked")
             with mock.patch.object(trail, "_RETRY_ATTEMPTS", 1), \
                     mock.patch("factonio.trail._open", side_effect=locked) as failing:

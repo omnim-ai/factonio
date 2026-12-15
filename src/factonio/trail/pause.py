@@ -4,8 +4,8 @@
 ``resume_workstream`` row; `verification.pause.pause_state` decides what it means. `latest_on` reads the same on a
 caller's connection (the owner writers check it inside their append transaction). `pause_row` adds whether the
 Workstream has any Trail row at all. `require_writable` proves the store takes a write now, appending nothing. None
-ever creates `trail.db`: an absent one raises `TrailMissing` and an
-unreadable or corrupt one raises ``sqlite3.Error`` / ``OSError``, so every caller fails closed (``state_unknown``).
+ever creates `trail.db`: a missing, unreadable, read-only, locked or corrupt one raises `TrailUnavailable`
+(``state_unknown``), so every caller fails closed.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from .store import (
     read_trail_snapshot,
     resolve_db_path,
     row_to_dict,
+    store_errors,
     trail_db_exists,
     workstream_column,
 )
@@ -30,13 +31,9 @@ _LATEST_SQL = "SELECT * FROM decisions WHERE decision IN ({decisions}) AND {ws} 
 _CHUNK = 400  # well under SQLite's bound-variable limit
 
 
-class TrailMissing(FileNotFoundError):
-    """``state_unknown``: `trail.db` is absent, so no pause or resume decision can be read."""
-
-
 def _require_store(path: Path) -> None:
     if not trail_db_exists(path):
-        raise TrailMissing(f"the Decision Trail {path.name} is missing")
+        raise FileNotFoundError(f"no such file: {path.name}")
 
 
 def _decision_params() -> tuple[str, list[str]]:
@@ -64,31 +61,33 @@ def latest_pause_rows(workstreams: Iterable[Any], *, db_path: Optional[Path] = N
     if not names:
         return {}
     path = resolve_db_path(db_path)
-    _require_store(path)
-    with closing(query_trail_ro(path)) as own, read_trail_snapshot(own):
-        return latest_on(own, names)
+    with store_errors():
+        _require_store(path)
+        with closing(query_trail_ro(path)) as own, read_trail_snapshot(own):
+            return latest_on(own, names)
 
 
 def pause_row(workstream: str, *, db_path: Optional[Path] = None) -> tuple[Optional[dict[str, Any]], bool]:
     """``(newest pause / resume row or None, whether the Trail has any row of workstream)`` from one snapshot."""
     path = resolve_db_path(db_path)
-    _require_store(path)
-    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-        col = workstream_column(conn, "decisions")
-        known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
-        return latest_on(conn, [workstream]).get(workstream), known is not None
+    with store_errors(workstream):
+        _require_store(path)
+        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+            col = workstream_column(conn, "decisions")
+            known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
+            return latest_on(conn, [workstream]).get(workstream), known is not None
 
 
-
-def require_writable(*, db_path: Optional[Path] = None) -> None:
-    """Raise unless `trail.db` exists and takes a write within the busy timeout: a no-op ``DELETE`` in a write
-    transaction that is rolled back. Opens ``mode=rw``, so it never creates the store."""
+def require_writable(workstream: Optional[str] = None, *, db_path: Optional[Path] = None) -> None:
+    """`TrailUnavailable` unless `trail.db` exists and takes a write within the busy timeout: a no-op ``DELETE`` in a
+    write transaction that is rolled back. Opens ``mode=rw``, so it never creates the store."""
     path = resolve_db_path(db_path)
-    _require_store(path)
-    uri = f"{path.resolve().as_uri()}?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms() / 1000)) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute("DELETE FROM decisions WHERE 0")
-        finally:
-            conn.rollback()
+    with store_errors(workstream):
+        _require_store(path)
+        uri = f"{path.resolve().as_uri()}?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms() / 1000)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM decisions WHERE 0")
+            finally:
+                conn.rollback()

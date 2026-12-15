@@ -43,7 +43,7 @@ from ..repos import (
 from ..runtime.otlp_sinks import save_telemetry, send_lines, telemetry_status, telemetry_updates
 from ..trail import render_trail_markdown, trail_payload
 from ..foundation.validators import validate_full_sha
-from ..foundation.vocabulary import REPO_OPT_IN_FIELDS
+from ..foundation.vocabulary import REPO_OPT_IN_FIELDS, StateUnknown
 from .commands_admin import (
     build_arena_parser,
     build_cache_parser,
@@ -825,7 +825,11 @@ def handle_cli(args: Any, plugin_dir: Path) -> None:
     if spec is None:
         print(_USAGE)
         return
-    spec.handler(args, bool(getattr(args, "json", False)), plugin_dir)
+    as_json = bool(getattr(args, "json", False))
+    try:
+        spec.handler(args, as_json, plugin_dir)
+    except StateUnknown as exc:  # every command's state_unknown refusal: ok false, blocked_by, exit 1
+        emit_error_and_exit(exc, as_json)
 
 
 def register_cli(ctx: Any, plugin_dir: Path) -> None:

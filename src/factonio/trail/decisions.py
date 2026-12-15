@@ -292,7 +292,7 @@ def _append_decision(
                 raise
             return row, status
 
-    row, status = with_retry(_append)
+    row, status = with_retry(_append, workstream=workstream or None)
     if status == "written":
         _notify_written(row)
     return row, status

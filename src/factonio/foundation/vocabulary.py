@@ -704,3 +704,16 @@ def scrub_loosening_hints(why: str, fallback: str) -> str:
     clauses = re.split(r"\s*;\s*|,\s+or\s+", why)
     kept = [c for c in clauses if c and not any(t in norm_token_text(c) for t in tokens)]
     return "; ".join(kept) or fallback
+
+
+class StateUnknown(Exception):
+    """``state_unknown``: a store (the board or the Decision Trail) or a Workstream's history cannot be established, so
+    nothing was created or decided. Every surface renders it as ``{ok: false, workstream, blocked_by: "state_unknown",
+    error}``; the stores raise it themselves, as their own failure type (`store_kanban.CardStateUnknown`, a refused
+    Card, and `trail.store.TrailUnavailable`, a ``sqlite3.OperationalError``)."""
+
+    blocked_by = "state_unknown"
+
+    def __init__(self, message: str, workstream: Optional[str] = None) -> None:
+        super().__init__(message if message.startswith("state_unknown") else f"state_unknown: {message}")
+        self.workstream = workstream

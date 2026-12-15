@@ -123,12 +123,15 @@ class TestPauseStateUnknown(unittest.TestCase):
 
     def _assert_unknown_everywhere(self, entry: dict[str, Any], ws: str, store: Path, *, start: bool = True) -> None:
         from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A, spawn_verification_pair, start_workstream
         from factonio.orchestrator.panel import workstream_status
 
         before = (_snapshot(store), _board_state(), _count())
-        for res in (A.pause_workstream(ws), A.resume_workstream(ws)):
-            self.assertEqual((res["ok"], res["blocked_by"], res["workstream"]), (False, "state_unknown", ws), res)
+        for action in (A.pause_workstream, A.resume_workstream):
+            with self.assertRaisesRegex(StateUnknown, "state_unknown") as refused:
+                action(ws)
+            self.assertEqual((refused.exception.blocked_by, refused.exception.workstream), ("state_unknown", ws))
         with mock.patch("factonio.orchestrator.run_mechanical_verify") as gate, \
                 self.assertRaisesRegex(CardStateUnknown, "state_unknown") as caught:
             spawn_verification_pair(entry["slug"], ws, branch="feat", head_sha="a" * 40)
@@ -202,9 +205,9 @@ class TestPauseStateUnknown(unittest.TestCase):
                 if damage == "garbage":
                     board.write_bytes(b"not a database" * 100)
                 before, rows = _snapshot(board), _rows("pause_workstream") + _rows("resume_workstream")
-                for res in (A.resume_workstream(WS), A.pause_workstream(WS)):
-                    self.assertEqual((res["ok"], res["blocked_by"]), (False, "state_unknown"), res)
-                    self.assertIn("kanban.db is", res["error"])
+                for action in (A.resume_workstream, A.pause_workstream):
+                    with self.assertRaisesRegex(CardStateUnknown, "state_unknown: the board kanban.db is"):
+                        action(WS)
                 with self.assertRaisesRegex(CardStateUnknown, "kanban.db is"):
                     spawn_verification_pair(entry["slug"], WS, branch="feat", head_sha="a" * 40)
                 self.assertIsNone(workstream_status(workstream=WS)["paused"])
@@ -240,6 +243,7 @@ class TestPauseStateUnknown(unittest.TestCase):
         """Regression (Code Check reject t_dfbc4565): a readable `trail.db` that takes no write (mode 0444, or a
         write lock that does not clear) is ``state_unknown`` for pause and resume; neither touches the board."""
         from factonio import trail
+        from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A
 
         if os.geteuid() == 0:
@@ -252,11 +256,11 @@ class TestPauseStateUnknown(unittest.TestCase):
                 for damage in ("mode0444", "locked"):
                     with self.subTest(action=action.__name__, damage=damage):
                         before = (_board_state(), _open_holds(), len(trail.query_decisions(limit=500)))
-                        with _unwritable_trail(path, damage):
-                            res = action(ws)
-                        self.assertEqual((res["ok"], res["blocked_by"], res["workstream"]),
-                                         (False, "state_unknown", ws), res)
-                        self.assertIn("state_unknown: the Decision Trail trail.db is unreadable", res["error"])
+                        with _unwritable_trail(path, damage), self.assertRaisesRegex(
+                                StateUnknown, "state_unknown: the Decision Trail trail.db is unreadable") as refused:
+                            action(ws)
+                        self.assertEqual((refused.exception.blocked_by, refused.exception.workstream),
+                                         ("state_unknown", ws))
                         self.assertEqual((_board_state(), _open_holds(), len(trail.query_decisions(limit=500))),
                                          before)
             self.assertEqual((_status(ctx["queued"]), _verify_cards(), _rows("resume_workstream")), ("todo", [], []))
@@ -310,6 +314,86 @@ class TestPauseStateUnknown(unittest.TestCase):
         code, status = h.run("status", "--workstream", "acme-ws")
         self.assertEqual((code, status["paused"]), (0, None), status)
         self.assertIn(problem, status["pause_error"])
+
+
+@contextlib.contextmanager
+def _damaged_trail(path: Path, damage: str) -> Iterator[None]:
+    """`_unwritable_trail`, or ``corrupt``: non-SQLite bytes in place of `trail.db`, restored afterwards."""
+    if damage != "corrupt":
+        with _unwritable_trail(path, damage):
+            yield
+        return
+    raw = path.read_bytes()
+    path.write_bytes(b"not a database" * 100)
+    try:
+        yield
+    finally:
+        path.write_bytes(raw)
+
+
+class TestTrailFaultsRefuseEveryCardCreatingCommand(unittest.TestCase):
+    """Regression (Code Check reject t_65922269): a read-only, locked or corrupt `trail.db` refuses every
+    Card-creating command through its real entry point (CLI dispatch, or the agent tool wrapper) with the structured
+    ``state_unknown`` refusal naming the Trail, exit 1, no escaped exception and no Card."""
+
+    def test_every_card_creating_command_refuses_on_a_damaged_trail(self):
+        import argparse
+
+        from factonio import trail
+        from factonio.entrypoints.agent_tools import TOOL_SPECS, _json_tool_handler
+        from factonio.entrypoints.commands import handle_cli, setup_parser
+        from factonio.orchestrator import pause_actions as A
+
+        if os.geteuid() == 0:
+            self.skipTest("root writes a mode-0444 file")
+        parser = argparse.ArgumentParser(prog="hermes factonio")
+        setup_parser(parser)
+        tools = {spec.name: _json_tool_handler(spec) for spec in TOOL_SPECS}
+        with _paused_finished_feature() as ctx, mock.patch.object(A, "in_worker_context", return_value=False):
+            slug = ctx["entry"]["slug"]
+            with _board() as conn:
+                _create(conn, "[build] other queued", ws=OTHER)
+            cli = {
+                "start": ("start", slug, "A new request", "--mode", "quick"),
+                "verify": ("verify", slug, "--workstream", OTHER, "--branch", "feat", "--head-sha", ctx["head"]),
+                "arena": ("arena", "spawn", slug, "--request", "r", "--workstream", OTHER,
+                          *(a for m in PANEL for a in ("--candidate", m))),
+                "pause": ("pause", OTHER),
+                "resume": ("resume", WS),
+            }
+            tool_args = {"build": ("factonio_spawn_build", {"repo": slug, "workstream": OTHER, "title": "u",
+                                                             "body": "b"}),
+                         "design": ("factonio_spawn_design", {"repo": slug, "workstream": OTHER})}
+            path = trail.trail_db_path()
+            for damage in ("mode0444", "locked", "corrupt"):
+                before = _count()
+                with _damaged_trail(path, damage):
+                    for name, argv in cli.items():
+                        for fmt in (("--json",), ()):
+                            with self.subTest(damage=damage, command=name, json=bool(fmt)):
+                                self._assert_cli_refusal(handle_cli, parser, [*argv, *fmt], bool(fmt))
+                    for name, (tool, args) in tool_args.items():
+                        with self.subTest(damage=damage, command=name):
+                            res = json.loads(tools[tool](args))
+                            self.assertEqual((res["ok"], res.get("blocked_by")), (False, "state_unknown"), res)
+                            self.assertIn("trail.db", res["error"])
+                    self.assertEqual(_count(), before, damage)
+
+    def _assert_cli_refusal(self, handle_cli: Any, parser: Any, argv: list[str], as_json: bool) -> None:
+        import io
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit) as caught:
+            handle_cli(parser.parse_args(argv), PLUGIN_ROOT)
+        self.assertEqual(caught.exception.code, 1, (out.getvalue(), err.getvalue()))
+        self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
+        text = (out if as_json else err).getvalue()
+        self.assertIn("state_unknown", text)
+        self.assertIn("trail.db", text)
+        if as_json:
+            res = json.loads(out.getvalue())
+            self.assertEqual((res["ok"], res.get("blocked_by")), (False, "state_unknown"), res)
 
 
 class TestResumeIncomplete(unittest.TestCase):

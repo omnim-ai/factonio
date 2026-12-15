@@ -1,7 +1,7 @@
 """Workstream pause on the board: the one state read, the Card creation gate, the hold Card and the status snapshot.
 
 The Decision Trail decides whether a Workstream is paused (`verification.pause.pause_state`). `read_state` is the
-single state read: it fails closed (`CardStateUnknown`) when the Trail or the board is missing, unreadable or corrupt,
+single state read: it fails closed (`StateUnknown`) when the Trail or the board is missing, unreadable or corrupt,
 when the Workstream has Cards but no Trail row, or when an open hold Card has no pause behind it. `card_refusal` is the
 pause check of the single Card creation point (`store_kanban.create_workstream_task`, under `kanban_spawn_lock`).
 One unassigned, ``blocked`` hold Card per pause (``[pause] <workstream>``), on the board the pause entry records,
@@ -31,9 +31,9 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
-from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
-from ..trail.pause import TrailMissing, pause_row, require_writable
-from ..trail.store import parse_iso, resolve_db_path, trail_db_exists, trail_writable
+from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, StateUnknown
+from ..trail.pause import pause_row, require_writable
+from ..trail.store import parse_iso, resolve_db_path, store_errors, store_problem, trail_db_exists, trail_writable
 from ..verification.panel import classify_phase
 from ..verification.pause import TERMINAL_STATUSES, VERIFY_CARD_PHASES, pause_refusal, pause_state
 
@@ -119,47 +119,28 @@ def block_reason(conn: sqlite3.Connection, task_id: str) -> str:
 # --- the one state read and the creation gate -----------------------------------------------------------------------
 
 
-def _problem(exc: BaseException) -> str:
-    if isinstance(exc, TrailMissing):
-        return "missing"
-    text = str(exc).lower()
-    return "corrupt" if "not a database" in text or "malformed" in text else "unreadable"
-
-
-def trail_unknown(exc: BaseException, workstream: str) -> CardStateUnknown:
-    """A Decision Trail store error as ``state_unknown``, naming the store and what is wrong with it."""
-    name = resolve_db_path(None).name
-    return CardStateUnknown(f"the Decision Trail {name} is {_problem(exc)} ({exc})", workstream)
-
-
-def _read_trail(workstream: str) -> tuple[Optional[dict[str, Any]], bool]:
+@contextmanager
+def board_errors(workstream: str) -> Iterator[None]:
+    """A board (`kanban.db`) failure inside as ``state_unknown``; the Trail store raises its own (`TrailUnavailable`)."""
     try:
-        return pause_row(workstream)
+        yield
+    except StateUnknown:
+        raise
     except (sqlite3.Error, OSError) as exc:
-        raise trail_unknown(exc, workstream) from None
-
-
-def require_trail_writable(workstream: str) -> None:
-    """`CardStateUnknown` unless the Decision Trail takes a write now (read-only, locked or gone is unknown)."""
-    try:
-        require_writable()
-    except (sqlite3.Error, OSError) as exc:
-        raise trail_unknown(exc, workstream) from None
+        raise CardStateUnknown(f"the board kanban.db is {store_problem(exc)} ({exc})", workstream) from None
 
 
 def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any]]:
-    try:
+    with board_errors(workstream):
         return workstream_tasks(conn, workstream)
-    except sqlite3.Error as exc:
-        raise CardStateUnknown(f"the board kanban.db is {_problem(exc)} ({exc})", workstream) from None
 
 
 def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
     """``{paused, decision}`` of ``workstream`` from its newest pause / resume row, checked against board ``conn``;
-    `CardStateUnknown` when it cannot be established. Cards this very spawn created under its lock hold are not the
+    `StateUnknown` when it cannot be established. Cards this very spawn created under its lock hold are not the
     Workstream's history."""
     tasks = _read_board(conn, workstream)
-    row, known = _read_trail(workstream)
+    row, known = pause_row(workstream)
     if not known and {str(t["id"]) for t in tasks} - created_in_this_hold():
         raise CardStateUnknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
     state = pause_state([row] if row is not None else [])
@@ -172,8 +153,9 @@ def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
 def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str]) -> Optional[str]:
     """The pause gate of the single Card creation point, run under `kanban_spawn_lock` on every board: refuses while
     the Workstream is paused, except a Card of the owner's resume of that very pause (``resume_of``); raises
-    `CardStateUnknown` when the state cannot be established."""
+    `StateUnknown` when the state cannot be established or the Trail takes no write."""
     state = read_state(conn, workstream)
+    require_writable(workstream)  # the Card's Trail rows must be recordable: a read-only or locked Trail is unknown
     row = state["decision"]
     if not state["paused"]:
         return None if resume_of is None else (f"the resume {resume_of} of workstream {workstream!r} is no longer "
@@ -187,10 +169,8 @@ def require_start_state(conn: sqlite3.Connection, workstream: str) -> None:
     """Raise `CardCreationRefused` unless Workstream start may record its Trail entry and then create its first Card
     on ``conn``. With no `trail.db` and no Factonio Card on the board in any status (a fresh install), start first
     creates the empty store; a missing Trail beside Factonio Cards is lost state (``state_unknown``)."""
-    try:
+    with store_errors(workstream):
         present = trail_db_exists(resolve_db_path(None))
-    except OSError as exc:
-        raise CardStateUnknown(f"the Decision Trail is unreadable ({exc})", workstream) from None
     if not present:
         if conn.execute("SELECT 1 FROM tasks WHERE created_by = ? OR assignee = ? LIMIT 1",
                         (PLUGIN_ID, WORKER_PROFILE)).fetchone():
@@ -293,7 +273,7 @@ def _pause_board(conn: sqlite3.Connection, row: Mapping[str, Any]) -> Iterator[s
 def pause_snapshot(workstream: str, *, board: Optional[str] = None) -> Optional[dict[str, Any]]:
     """The live pause summary of a paused Workstream, ``None`` when it is not paused: ``decision_id``,
     ``paused_at_ms``, ``actor``, ``why``, ``running``, ``held``, ``forge_operations``, ``review_href`` (no
-    ``pending_decisions``). Reads only; `CardStateUnknown` when the state cannot be established."""
+    ``pending_decisions``). Reads only; `StateUnknown` when the state cannot be established."""
     with open_board_ro(board) as conn:
         state = read_state(conn, workstream)
         row = state["decision"]

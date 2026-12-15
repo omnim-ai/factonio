@@ -29,7 +29,7 @@ except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
     fcntl = None  # type: ignore[assignment]
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.vocabulary import contains_holdout_reference, trail_phase_filter_values
+from ..foundation.vocabulary import StateUnknown, contains_holdout_reference, trail_phase_filter_values
 
 SCHEMA_VERSION = "5"
 DEFAULT_LIMIT = 100
@@ -319,6 +319,40 @@ def _is_transient(exc: BaseException) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+class TrailUnavailable(StateUnknown, sqlite3.OperationalError):
+    """``state_unknown`` from the Trail store itself: `trail.db` is missing, unreadable (read-only, or a lock that did
+    not clear) or corrupt. Still a ``sqlite3.OperationalError`` (never a ``ValueError``), so callers that map a Trail
+    failure (``503``, best effort) keep doing so."""
+
+
+def _store_failure(exc: BaseException) -> bool:
+    """A failure of the store, not of the request: I/O, locks, read-only, or a file that is not a database."""
+    return isinstance(exc, (OSError, sqlite3.OperationalError)) or type(exc) is sqlite3.DatabaseError
+
+
+def store_problem(exc: BaseException) -> str:
+    """``missing``, ``corrupt`` or ``unreadable``: what a store failure says about the SQLite file."""
+    if isinstance(exc, FileNotFoundError):
+        return "missing"
+    text = str(exc).lower()
+    return "corrupt" if "not a database" in text or "malformed" in text else "unreadable"
+
+
+@contextmanager
+def store_errors(workstream: Optional[str] = None) -> Iterator[None]:
+    """Turn a store failure inside into `TrailUnavailable` naming `trail.db` and what is wrong with it: the one place
+    Trail store errors become ``state_unknown``. Request errors (``ValueError``, constraint violations) pass."""
+    try:
+        yield
+    except StateUnknown:
+        raise
+    except Exception as exc:
+        if not _store_failure(exc):
+            raise
+        name = resolve_db_path(None).name
+        raise TrailUnavailable(f"the Decision Trail {name} is {store_problem(exc)} ({exc})", workstream) from exc
+
+
 def _locked(what: str) -> sqlite3.OperationalError:
     # Phrased like SQLITE_BUSY so callers and `_is_transient` treat it as lock contention.
     return sqlite3.OperationalError(f"database is locked ({what})")
@@ -383,16 +417,17 @@ def busy_timeout_ms() -> int:
     return max(1, min(budget.busy_timeout_ms, remaining_ms))
 
 
-def with_retry(op: Callable[[], _T]) -> _T:
+def with_retry(op: Callable[[], _T], *, workstream: Optional[str] = None) -> _T:
     """Run ``op``, retrying transient lock contention with jittered exponential backoff.
 
     The single retry loop for an operation: ``op`` itself must not retry. Attempts are capped by
     `_RETRY_ATTEMPTS` and by a wall-clock deadline (the active budget, else `_DURABLE_DEADLINE_S`)
-    that also bounds every lock and busy wait inside ``op``.
+    that also bounds every lock and busy wait inside ``op``. A store failure left after the retries is
+    `TrailUnavailable` (``state_unknown`` for ``workstream``).
     """
     seams = facade()
     attempts = seams._RETRY_ATTEMPTS
-    with _deadline_scope(seams._DURABLE_DEADLINE_S, seams._BUSY_TIMEOUT_MS):
+    with store_errors(workstream), _deadline_scope(seams._DURABLE_DEADLINE_S, seams._BUSY_TIMEOUT_MS):
         delay = RETRY_BASE_DELAY
         for attempt in range(attempts):
             try:
