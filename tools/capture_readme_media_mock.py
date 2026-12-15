@@ -53,8 +53,10 @@ export const V2_TAXONOMY = {
   stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
   workstream_statuses: [{ code: 'needs_you', label: 'Needs you' }, { code: 'attention', label: 'Attention' }, { code: 'in_progress', label: 'In progress' }, { code: 'waiting', label: 'Waiting' }, { code: 'done', label: 'Done' }],
   inbox_kinds: [['land_change', 'Land change'], ['approve_design', 'Approve design'], ['approve_harness', 'Approve harness'], ['reply_blocked', 'Blocked card'],
-    ['review_rejection', 'Review rejection'], ['publish_change', 'Publish change'], ['audit_finding', 'Audit finding']].map(([code, label]) => ({ code, label })),
+    ['review_rejection', 'Rejected'], ['publish_change', 'Publish change'], ['audit_finding', 'Audit finding']].map(([code, label]) => ({ code, label })),
   inbox_lanes: [['needs_you', 'Needs you'], ['handled', 'Being handled'], ['maintenance', 'Maintenance']].map(([code, label]) => ({ code, label })),
+  merge_states: [['not_started', 'Not started'], ['checking', 'Checking'], ['held', 'Held'], ['ready', 'Ready to merge'], ['merged', 'Merged']]
+    .map(([code, label]) => ({ code, label })),
   intervention_types: [['decision', 'Decision'], ['blocker', 'Blocker'], ['gate', 'Gate'], ['message', 'Message']].map(([code, label]) => ({ code, label })),
   phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }, { code: 'verify', label: 'Verify' }],
   card_phases: [['define', 'Define'], ['design', 'Design'], ['build', 'Build'], ['verify-code', 'Code Check'], ['verify-behavior', 'Behavior Check'],
@@ -606,7 +608,7 @@ export const LANE_SCENE_PATHS = [['/status', 'StatusResponse'], ['/v2/inbox?scop
 /** `[<scene>/<surface> <path>, [model, payload]]` for every lane scene path (validated like `V2_SCHEMAS`). */
 export const laneSceneFixtures = () => ['calm', 'blocking'].flatMap(scene => ['sidebar', 'dashboard'].flatMap(surface => {
   const answer = laneScene(scene, surface);
-  return LANE_SCENE_PATHS.map(([path, model]) => [`${scene}/${surface} ${path}`, [model, answer(...path.split('?')) ?? v2Fixture(path)]]);
+  return LANE_SCENE_PATHS.map(([path, model]) => [`${scene}/${surface} ${path}`, [model, servedPayload(answer(...path.split('?')) ?? v2Fixture(path))]]);
 }));
 /** The `__fcV2Scene` answer of `?scene=calm|blocking` on the sidebar or the dashboard; undefined for any other scene. */
 export function laneScene(scene, surface) {
@@ -629,6 +631,44 @@ export function laneScene(scene, surface) {
   };
 }
 
+// ===== v2 served unit truth (fixtures only) =====
+// The served `merge_state`, `activity`, closed `badge` vocabulary, `change.merged_ms` and inbox `reason` a fixture
+// omits, derived from its state and spine the way `projections/workstream_units.py` serves them: the fourth dot and
+// the Merge Gate read `pass` only once merged. A fixture that sets `merge_state` is served as written.
+const SERVED_BADGES = new Set(['Queued', 'Building', 'Verifying', 'Rejected', 'Inconclusive', 'Blocked', 'Needs reply', 'Ready to publish',
+  'Checking', 'Held', 'Ready to merge']);
+const STATE_BADGE = { attention: 'Rejected', needs_input: 'Needs reply', human: 'Ready to publish', queued: 'Queued', gate_wait: 'Checking' };
+const STATE_ACTIVITY = { attention: 'attention', running: 'running', gate_wait: 'running', queued: 'queued' };
+const KIND_REASON = { land_change: 'Merge Gate ready: land #352', approve_design: 'Design waits for your approval',
+  approve_harness: 'Harness waits for your approval', publish_change: 'Verified branch ready to publish', review_rejection: 'AI review rejected' };
+const fixtureMergeState = (u, merged, change) => merged ? 'merged' : !change ? 'not_started' : u.spine[2] !== 'pass' ? 'held'
+  : u.spine[3] === 'running' ? 'checking' : u.need?.kind === 'land_change' ? 'ready' : 'held';
+const servedUnit = (u) => {
+  if ('merge_state' in u) return u;
+  const merged = u.state === 'merged' || u.change?.state === 'merged';
+  const base = u.change ?? (merged ? { forge: 'github', change_id: Number(String(u.key).split(':')[1]) || 1, url: null, head_sha: null } : null);
+  const change = base && { merged_ms: null, ...base, ...(merged ? { state: 'merged' } : {}) };
+  const merge_state = fixtureMergeState(u, merged, change);
+  const last = merged ? 'pass' : u.spine[3] === 'pass' ? 'pending' : u.spine[3];
+  const badge = merged ? 'Merged' : change?.state === 'closed' ? 'Closed' : SERVED_BADGES.has(u.badge) ? u.badge
+    : ({ ready: 'Ready to merge', checking: 'Checking' })[merge_state] ?? STATE_BADGE[u.state]
+      ?? (u.state === 'running' && u.spine[0] === 'running' ? 'Building' : 'Verifying');
+  const activity = merged ? 'merged' : u.need || ['human', 'needs_input'].includes(u.state) ? 'needs_you'
+    : change?.state === 'closed' ? 'closed' : STATE_ACTIVITY[u.state] ?? 'waiting';
+  return { ...u, spine: [...u.spine.slice(0, 3), last], badge, tone: merged ? 'ok' : u.tone === 'ok' ? 'info' : u.tone, change, merge_state, activity,
+    ...(u.stage_flow ? { stage_flow: u.stage_flow.map((s, i) => (i === 3 ? { ...s, status: last } : s)) } : {}),
+    ...(u.merge_gate ? { merge_gate: { ...u.merge_gate, state: merged ? 'pass' : u.merge_gate.state === 'pass' ? 'pending' : u.merge_gate.state } } : {}) };
+};
+const servedItem = (i) => ('reason' in i ? i : { ...i, reason: i.needs_you ? KIND_REASON[i.kind] ?? null : null });
+/** A `/v2` fixture payload with the served unit truth and inbox reasons filled in (anything else as is). */
+export const servedPayload = (p) => {
+  if (!p || typeof p !== 'object' || typeof p.then === 'function') return p;
+  if (Array.isArray(p.workstreams)) return { ...p, workstreams: p.workstreams.map(servedPayload) };
+  if (Array.isArray(p.units)) return { ...p, units: p.units.map(servedUnit) };
+  if (Array.isArray(p.items) && p.summary) return { ...p, items: p.items.map(servedItem) };
+  return p;
+};
+
 // ===== v2 router =====
 // Fixture path -> dashboard/schemas.py model (tests/test_desktop_plugin.py validates every fixture).
 export const V2_SCHEMAS = {
@@ -649,11 +689,11 @@ export function v2Fixture(path) {
   const [route, query = ''] = String(path).split('?');
   if (route === '/v2/events') return query.includes('since=') ? new Promise(() => {}) : V2_EVENTS_FIRST;
   const draft = new URLSearchParams(query).get('draft');
-  if (V2_DRAFT_STATES.includes(draft) && V2_DRAFT_ROUTES[route]) return v2DraftScene(draft)(route);
+  if (V2_DRAFT_STATES.includes(draft) && V2_DRAFT_ROUTES[route]) return servedPayload(v2DraftScene(draft)(route));
   const rail = v2RailFixture(route, query);
-  if (rail !== undefined) return rail;
+  if (rail !== undefined) return servedPayload(rail);
   const answer = V2_ROUTES[route];
-  return answer ? answer() : undefined;
+  return answer ? servedPayload(answer()) : undefined;
 }
 
 /** Boots the bundle; `stored` seeds `ctx.storage` (for example the rail's open units). */

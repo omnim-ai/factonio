@@ -27,6 +27,7 @@ from .core import (
     chrono_key,
     clip_line,
     compute_panels,
+    dissent_lead as dissent_lead,
     key_is_merged,
     local_target_landed as local_target_landed,
     needs_input as needs_input,

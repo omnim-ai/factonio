@@ -366,7 +366,7 @@ def _combined_consensus(live: str, recorded: Optional[str], stale: bool) -> str:
     return recorded if recorded and PANEL_SEVERITY[recorded] > PANEL_SEVERITY[consensus] else consensus
 
 
-def _dissent_lead(buckets: Mapping[str, list[Card]]) -> Optional[str]:
+def dissent_lead(buckets: Mapping[str, list[Card]]) -> Optional[str]:
     worst = "reject" if buckets["reject"] else "inconclusive"
     others = [b for b in ("pass", "reject", "inconclusive") if b != worst and buckets[b]]
     if not buckets[worst] or not others:
@@ -399,7 +399,7 @@ def _build_panel(panel_id: str, lanes: list[Card], consensus_rows: Sequence[Mapp
     decided = [b for b in ("pass", "reject", "inconclusive") if buckets[b]]
     disagree = len(decided) > 1 or bool(row is not None and row["evidence"].get("has_disagreement"))
     summary = row["evidence"].get("disagreement_summary") if row is not None else None
-    lead = (str(summary) if summary else _dissent_lead(buckets)) if disagree else None
+    lead = (str(summary) if summary else dissent_lead(buckets)) if disagree else None
     return {"id": panel_id, "consensus": "inconclusive" if short and consensus != "reject" else consensus,
             "has_disagreement": disagree, "dissent_lead": lead, "expected_lanes": max(count, len(lanes)),
             "decided_lanes": len(lanes) - len(buckets["pending"]),

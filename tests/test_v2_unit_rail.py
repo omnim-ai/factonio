@@ -284,12 +284,13 @@ class TestRailServedFields(unittest.TestCase):
         meta = {"change_gates": [_gate()], "mechanical_verifications": [_receipt("acme-api", "ruff")],
                 "governing_trail": [consensus]}
         before = ws.project_workstream(_facts(cards, meta=meta))["units"][0]
-        self.assertEqual((before["spine"], before["merge_gate"]["state"], before["merge_gate"]["ready_to_land"]),
-                         (["pass", "pass", "pending", "pass"], "pass", False))
+        self.assertEqual((before["spine"], before["merge_gate"]["state"], before["merge_gate"]["ready_to_land"],
+                          before["merge_state"]), (["pass", "pass", "pending", "pending"], "pending", False, "held"))
         self.assertEqual((before["panel"]["consensus"], before["panel"]["decided_lanes"], before["panel"]["expected_lanes"]),
                          ("pending", 2, 4))
         verified = ws.project_workstream(_facts(self._lanes("pass", "pass", "pass", "pass"), meta=meta))["units"][0]
-        self.assertEqual((verified["state"], verified["merge_gate"]["ready_to_land"]), ("done", True))
+        self.assertEqual((verified["state"], verified["merge_gate"]["ready_to_land"], verified["merge_state"]),
+                         ("done", True, "ready"))
         auto = ws.project_workstream(_facts(self._lanes("pass", "pass", "pass", "pass"), meta=meta,
                                             merge_policy="auto"))["units"][0]
         self.assertTrue(auto["merge_gate"]["ready_to_land"])  # readiness, not who lands it

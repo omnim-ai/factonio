@@ -129,6 +129,6 @@ export const verifySceneFixtures = () => Object.keys(VERIFY).flatMap(name => {
   const { answer } = verifyScene(`verify-${name}`);
   return [['/v2/workstreams', 'scope=session', 'WorkstreamListResponse'], [`/v2/workstreams/${VW}`, '', 'WorkstreamDetailResponse'],
     ['/v2/inbox', 'scope=session', 'InboxResponse'], ['/v2/meta/taxonomy', '', 'TaxonomyResponse']]
-    .map(([route, query, model]) => [`verify-${name} ${route}${query ? `?${query}` : ''}`, [model, answer(route, query)]]);
+    .map(([route, query, model]) => [`verify-${name} ${route}${query ? `?${query}` : ''}`, [model, servedPayload(answer(route, query))]]);
 });
 """
