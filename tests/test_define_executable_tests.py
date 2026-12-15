@@ -622,7 +622,7 @@ class TestSkillContracts(unittest.TestCase):
 
         self.assertEqual([c["id"] for c in rubric_checks("define")], [
             "spec_written", "acceptance_criteria", "verification_commands", "holdout_scenarios", "task_dag",
-            "non_goals"])
+            "non_goals", "no_authorization_breach"])
         # A complete handoff that names no investigation method passes every check.
         handoff = ("Wrote spec.md: ## Goals and acceptance criteria\n- [ ] empty body returns 400\n## Non-goals\n"
                    "- no retries\n## Verification commands\n- python3 -m unittest tests.test_api\n## Task DAG\n"

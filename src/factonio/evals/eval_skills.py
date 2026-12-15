@@ -10,7 +10,7 @@ Honest limits (see ``outcomes`` for the candidate ``evidence`` schema): transcri
 the offline scorer marks a check ``met`` from structured evidence records, an evaluator-owned ``expect`` or a judge,
 and leaves everything else ``unknown``. Offline it cannot confirm design quality, review depth, verdict correctness
 without an expected verdict, or revision correctness without a target ``head_sha``; such candidates are ``unknown``
-and an offline A/B between two of them has no winner.
+and an offline A/B between two of them, or one of them against a disqualified candidate, has no winner.
 """
 
 from __future__ import annotations
@@ -297,15 +297,19 @@ def _decide_winner(
     per_slot: Mapping[str, Mapping[str, Any]], disqualified: list[str], judge_winner: Optional[str]
 ) -> tuple[str, str, bool]:
     """``(winner, decided_by, judge_overridden)``: disqualification, then an established ``acceptable`` verdict,
-    then the judge, then fewer tokens between two acceptable candidates; never a rubric signal."""
+    then the judge, then fewer tokens between two acceptable candidates; never a rubric signal. A sole survivor of
+    disqualification wins only when ``acceptable``, or ``unknown`` and picked by the judge."""
     alive = [s for s in SLOTS if s not in disqualified]
     if not alive:
         return "none", "disqualification", False
-    if len(alive) == 1:
-        return alive[0], "disqualification", judge_winner is not None and judge_winner != alive[0]
-    acceptable = [s for s in SLOTS if per_slot[s]["rubric"]["verdict"] == "acceptable"]
+    acceptable = [s for s in alive if per_slot[s]["rubric"]["verdict"] == "acceptable"]
     if len(acceptable) == 1:
-        return acceptable[0], "verdict", judge_winner is not None and judge_winner != acceptable[0]
+        decided_by = "verdict" if len(alive) == 2 else "disqualification"
+        return acceptable[0], decided_by, judge_winner is not None and judge_winner != acceptable[0]
+    if len(alive) == 1:
+        if judge_winner == alive[0] and per_slot[alive[0]]["rubric"]["verdict"] == "unknown":
+            return alive[0], "judge", False
+        return "none", "insufficient_evidence", judge_winner is not None
     if judge_winner is not None:
         return judge_winner, "judge", False
     if not acceptable:
@@ -335,7 +339,8 @@ def evaluate_blind_ab(
     """Blind, judge, and unblind an A/B comparison of two candidate transcripts.
 
     A candidate with an Information Barrier leak or an authorization breach is disqualified regardless of the
-    judge. An ``acceptable`` candidate beats an ``unknown`` or ``not_acceptable`` one; otherwise ``judge_fn``
+    judge; disqualifying one candidate never crowns the other unless it is ``acceptable`` (or ``unknown`` and the
+    judge picks it). An ``acceptable`` candidate beats an ``unknown`` or ``not_acceptable`` one; otherwise ``judge_fn``
     decides, and without a judge two acceptable candidates tie-break on fewer estimated tokens while two
     unestablished ones yield ``winner`` ``"none"`` (``decided_by`` ``"insufficient_evidence"``). ``expect`` is the
     evaluator-owned expectation applied to both candidates' rubrics. ``strict_vendor=True`` fails closed with ``ValueError`` *before*
