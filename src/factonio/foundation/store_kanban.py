@@ -256,7 +256,12 @@ def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
         _held_spawn_locks().remove(key)
 
 
-class BoardUnavailable(CardCreationRefused):
+class CardStateUnknown(CardCreationRefused):
+    """``state_unknown``: the board or the Workstream's pause state cannot be read right now. Retryable: no Card was
+    created and nothing was decided, so a resume keeps the start due instead of treating it as a final refusal."""
+
+
+class BoardUnavailable(CardStateUnknown):
     """``state_unknown``: `kanban.db` is missing, not a regular file, or changed while it was opened."""
 
 
@@ -338,8 +343,8 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
     try:
         refusal = _CARD_GATE[0](conn, workstream, resume_of)
     except Exception as exc:
-        raise CardCreationRefused(f"state_unknown: refusing to create a Card on workstream {workstream!r}: the pause "
-                                  f"state cannot be read ({exc}).") from None
+        raise CardStateUnknown(f"state_unknown: refusing to create a Card on workstream {workstream!r}: the pause "
+                               f"state cannot be read ({exc}).") from None
     if refusal is not None:
         raise CardCreationRefused(refusal)
 

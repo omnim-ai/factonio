@@ -17,7 +17,7 @@ import sqlite3
 from typing import Any, Mapping, Optional
 
 from ..config.config import kanban_spawn_lock
-from ..foundation.store_kanban import BoardUnavailable, open_board, resolve_kanban_db_path
+from ..foundation.store_kanban import BoardUnavailable, CardCreationRefused, open_board, resolve_kanban_db_path
 from ..trail import query_decisions_by_name, workstream_repos_from_trail
 from ..trail.pause import all_latest_pause_rows
 from ..trail.store import parse_iso
@@ -31,7 +31,6 @@ from .pause import (
     hold_cards,
     holding_decision,
     hook_board,
-    latest_state,
     open_hold_workstreams,
     relink_open_hold,
     run_hook,
@@ -105,12 +104,6 @@ def resume_lock(board: Optional[str], workstream: str) -> Any:
     db = resolve_kanban_db_path(board)
     return kanban_spawn_lock(db.with_name(f"{db.name}.resume-{workstream}"))
 
-def _paused_or_unknown(workstream: str) -> bool:
-    try:
-        return bool(latest_state(workstream)["paused"])
-    except Exception:  # an unreadable Trail is no proof of a final refusal
-        return True
-
 def _spawn(workstream: str, row_id: Any, item: Mapping[str, Any], board: Optional[str]
            ) -> tuple[str, Mapping[str, Any]]:
     """``(start_outcome, result)`` of one start of resume ``row_id``; every gate stays in `spawn_verification_pair`."""
@@ -120,8 +113,10 @@ def _spawn(workstream: str, row_id: Any, item: Mapping[str, Any], board: Optiona
     try:
         res = facade().spawn_verification_pair(str(item.get("repo") or ""), workstream, impl_card_id=item["card_id"],
                                                unit=item.get("unit"), board=board, resume_of=str(row_id), **target)
-    except ValueError as exc:  # a validation refusal is final, unless a pause (or unreadable Trail) raced in
-        return ("retry" if _paused_or_unknown(workstream) else "refused"), {"error": str(exc)}
+    except CardCreationRefused as exc:  # state_unknown or a pause raced in at the creation point: never final
+        return "retry", {"error": str(exc)}
+    except ValueError as exc:  # a validation refusal is final
+        return "refused", {"error": str(exc)}
     except Exception as exc:  # any other failure (I/O, forge, a crash mid-round) stays due for the next resume
         return "retry", {"error": str(exc)}
     return start_outcome(res), res
