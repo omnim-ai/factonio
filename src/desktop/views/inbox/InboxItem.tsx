@@ -102,7 +102,7 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }: HeadPr
 /** Opens an item's unit in the sidebar (its Signal Spine, scrolled into view); never navigates. */
 export type ShowUnit = (workstream: string, unitKey: string) => void
 
-/** A rail item's served actions sit on its row (`ItemActions`), so its opened card offers none. */
+/** An item's served actions have one owner, its row (`ItemActions`, as on the closed row), so its opened card offers none. */
 const onRow = (): readonly ActionV2[] => []
 
 /** The rail item's expanded body: a needs-you item's intervention card (its full brief before any draft; opening it
@@ -173,6 +173,6 @@ export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page
       </div>
       {showsActions(item, rail) ? <ItemActions key="act" ctx={ctx} item={item} rail={rail} focus={focus} /> : null}
     </div>
-    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} taxonomy={taxonomy} onShowUnit={onShowUnit} /> : <><InterventionCard key="card" ctx={ctx} item={item} /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
+    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} taxonomy={taxonomy} onShowUnit={onShowUnit} /> : <><InterventionCard key="card" ctx={ctx} item={item} actions={onRow} /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
   </li>
 }

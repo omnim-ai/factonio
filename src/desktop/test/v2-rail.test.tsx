@@ -3,14 +3,15 @@
 // cockpit. The Beacon and `::your-turn` live in v2-ambient.test.tsx. No JSX: views load after ./harness mocks the
 // jsx-runtime.
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
+import type { PluginContext, QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, patchHost, setLocation, tick } from './harness'
+import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, setLocation, tick } from './harness'
 
 const { liveSeconds } = await import('../views/rail/railData')
 const { readRailFocus, revealItem } = await import('../api/host')
 const { focusInside } = await import('../views/rail/NeedsStack')
+const { InboxItem } = await import('../views/inbox/InboxItem')
 const { STYLES } = await import('../styles/styles')
 const { WATERMARK_MASK } = await import('../styles/watermark.generated')
 
@@ -281,6 +282,18 @@ describe('session watch rail', () => {
     expect(rule('.fc2-pop-row .fc2-nav-title')).toContain('-webkit-line-clamp: 2;')
     const primary = STYLES.split('\n').filter(l => l.startsWith(':is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"]'))
     expect([primary.length, primary[0]]).toEqual([3, expect.stringContaining('background: var(--fc2-fg-0); border-color: var(--fc2-fg-0);')])
+  })
+
+  test('styles: the worker message prose rule wins over the report rule wherever both match', () => {
+    // Each declaration on a `.fc2-report fc2-report--prose` element: the highest specificity (class count), then the later rule.
+    const rules = [...STYLES.matchAll(/^((?:\.fc2-report(?:--prose)?)+) \{([^}]*)\}/gm)].map((r, order) => ({ classes: (r[1] ?? '').split('.').length - 1, order, body: r[2] ?? '' }))
+    const won = new Map<string, { classes: number; order: number; value: string }>()
+    for (const r of rules) for (const d of r.body.split(';')) {
+      const [prop = '', ...v] = d.split(':')
+      const cur = won.get(prop.trim())
+      if (prop.trim() && (!cur || r.classes > cur.classes || (r.classes === cur.classes && r.order > cur.order))) won.set(prop.trim(), { classes: r.classes, order: r.order, value: v.join(':').trim() })
+    }
+    expect(['max-height', 'font-family', 'font-size', 'line-height'].map(p => won.get(p)?.value)).toEqual(['70vh', 'inherit', 'var(--fc2-t13)', '20px'])
   })
 
   test('styles: workstream Decisions sit flush with the unit rows (chevron ±2px, rows at most 24px in); no merged fold', () => {
@@ -705,6 +718,35 @@ describe('sidebar cockpit', () => {
       expect(m.rests.map(r => r.path)).toEqual(['/v2/inbox/dec%3A1'])
       m.unmount()
     }
+  })
+
+  test('each served action renders exactly once, on its row, whether the item is closed or opened (rail and page items)', () => {
+    const RECHECK = { ...LAND, kind: 'recheck_blocker', label: 'Check again', consequence_label: 'Reads git status. Changes nothing.', endpoint: '/v2/recheck', pins: {}, confirmation: 'none', accepts_idempotency_key: false }
+    const intervention = { type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Pick one', why: 'w', who_can_act: 'The owner.', options: [], recommendation: null,
+      condition: null, parked: null, replies_since: 0, message_clipped: false, responses: [] }
+    const dec = item('dec:2', 'reply_blocked', true, { title: 'Decide', card_id: 't_89', intervention, actions: [RECHECK, APPROVE] })
+    const inbox = { ...COCKPIT_INBOX, items: [dec, ...COCKPIT_INBOX.items.filter(i => i.needs_you).slice(0, 2)] }
+    const answers = cockpit({ status: status(ATT(3), [...CAPS, 'v2_interventions']), [`inbox/session/${S}`]: inbox })
+    const counts = (n: unknown, it: { actions: readonly Rec[] }) => it.actions.map(a => findAll(n, n2 => hasCls('fc2-act')(n2) && n2.props['data-kind'] === a['kind']).length)
+    const m = mountRail({ width: 320, answers })
+    for (const it of inbox.items) {
+      expect([it.id, counts(stackItem(m.render(), it.id), it)]).toEqual([it.id, it.actions.map(() => 1)])
+      fire(find(stackItem(m.render(), it.id), byAttr('data-action', 'toggle-item')))
+      const open = stackItem(m.render(), it.id)
+      expect([it.id, open.props['data-open'], counts(open, it)]).toEqual([it.id, 'true', it.actions.map(() => 1)])
+    }
+    m.unmount()
+    // The page item applies the same rule: its opened card offers none of the row's served actions.
+    serve(answers)
+    const hooks = new Hooks()
+    env.hooks = hooks
+    env.client = makeClient()
+    const ctx = { rest: () => Promise.resolve({}), onDispose: () => undefined, storage: makeStorage() } as unknown as PluginContext
+    for (const open of [false, true]) {
+      const tree = expand({ type: InboxItem, props: { ctx, item: dec, open, onToggle: () => undefined, taxonomy: TAXONOMY }, key: null })
+      expect([open, counts(tree, dec), find(tree, hasCls('fc2-item-body')) !== null]).toEqual([open, [1, 1], open])
+    }
+    hooks.unmount()
   })
 
   test('Being handled · N is a closed disclosure under the stack: served sentence per item, no action control', () => {

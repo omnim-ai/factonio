@@ -226,7 +226,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-iv .fc2-state { padding: 4px 0; text-align: left; font-size: var(--fc2-t12); }
 .fc2-iv .fc2-note { margin: 0; text-wrap: pretty; overflow-wrap: anywhere; }
 /* The worker's own words: the report block with the UI font; in full up to 70% of the window height, then it scrolls. */
-.fc2-report--prose { max-height: 70vh; font-family: inherit; font-size: var(--fc2-t13); line-height: 20px; }
+.fc2-report.fc2-report--prose { max-height: 70vh; font-family: inherit; font-size: var(--fc2-t13); line-height: 20px; }
 .fc2-iv-rows { display: flex; flex-direction: column; gap: 8px; }
 .fc2-iv-row { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .fc2-iv-row > .fc2-help { margin: 0; }
