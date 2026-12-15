@@ -1279,7 +1279,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding"),
     **_domain("orchestrator", "define_executable_tests", "journey_receipts", "mechanical_verify_gate", "orchestrator_and_repos",
-              "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes",
+              "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes", "workstream_done",
               "findings_ledger"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood"),

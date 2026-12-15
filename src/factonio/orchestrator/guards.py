@@ -8,15 +8,15 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
-from ..metrics import load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
+from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.store_kanban import open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
-from ..trail import contains_holdout_reference, query_decisions_by_name_safe
+from ..trail import contains_holdout_reference, query_decisions_by_name_safe, workstream_closure_marks_from_trail
 from ..foundation.validators import safe_workstream_dirname
+from ..metrics.workstream_closure import workstream_closure
 from ..verification.panel import (
     card_targets,
     check_unit_retry_budget,
-    evaluate_workstream_closure,
     parse_workstream_mode,
     summarize_unit_retries,
 )
@@ -30,7 +30,7 @@ from .common import facade
 
 
 def closure_cards(tasks: list[dict[str, Any]], runs_by_task: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Raw workstream cards plus the ``pr`` target `evaluate_workstream_closure` matches against merged PRs."""
+    """Raw workstream cards plus the ``pr`` target `workstream_closure` matches against merged PRs."""
     return [{**task, "pr": card_targets(task, list(runs_by_task.get(task["id"]) or []))[0]} for task in tasks]
 
 
@@ -95,7 +95,9 @@ def closure_snapshot(workstream: str, board: Optional[str], trail_db: Optional[P
         db_path=trail_db,
     ).get(workstream, [])
     report_exists = mode == "investigate" and report_file_exists(workstream, report_path)
-    closure = evaluate_workstream_closure(mode, cards, merged, report_exists=report_exists)
+    closure = workstream_closure(mode, cards, merged, planned_units=define_planned_units((tasks, runs), mode),
+                                 marks=workstream_closure_marks_from_trail([workstream], db_path=trail_db).get(workstream),
+                                 report_exists=report_exists)
     return {"ok": True, "workstream": workstream, "mode": mode, **closure, "closed_reason": closure["reason"],
             "merged_prs": merged, "report_exists": report_exists}, tasks, runs
 
@@ -110,7 +112,7 @@ def workstream_closure_status(
     merged_units, active_cards, merged_prs, report_exists}``.
 
     Projects `query_workstream_cards` + `workstream_modes_from_trail` + `merged_prs_from_trail` through
-    `evaluate_workstream_closure`; never creates `kanban.db`, `trail.db` or run directories. An unreadable
+    `workstream_closure` (the rule `/v2` status uses); never creates `kanban.db`, `trail.db` or run directories. An unreadable
     `kanban.db` fails closed (``ok: False``, ``closed: False``, ``error``).
     """
     return facade()._closure_snapshot(workstream, board, trail_db)[0]
