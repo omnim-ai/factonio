@@ -1,0 +1,332 @@
+"""`/v2` specialist reviews (#471 Unit 6, `projections/specialists.py`): a Unit's ``specialist_review`` on
+`GET /v2/workstreams/{workstream}`, the ``specialist_rejection`` inbox item, the policy on `GET /v2/repos` /
+`GET /v2/repos/{slug}` and the `GET /status` capability.
+
+Reviews are decided by `repos.specialist_gate` (the one evidence reader the gates use) over the request's read
+snapshots; these tests pin that the served view equals that decision, carries the server's labels, tones and action
+pins, fails closed and reads nothing for a Repository without a policy or roster."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sys
+import unittest
+from typing import Any, Iterator
+from unittest import mock
+
+from tests import test_land_gate_wiring as lg
+from tests import test_v2_workstreams as fx
+from tests._env import PLUGIN_ROOT
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import actions, memo  # noqa: E402
+from factonio.projections import specialists as sp  # noqa: E402
+
+API = fx.API
+SHA, OTHER = lg.SHA, lg.OTHER
+POLICY = lg.POLICY
+WS = "t-sp"
+
+
+def _build(pr: int = 21, head: str = SHA) -> dict[str, Any]:
+    return {"id": f"t_b{pr}", "title": "[build] Unit", "status": "done", "skill": "factonio:build", "offset": 1,
+            "meta": {"repo": lg.REPO, "pr_number": pr, "head_sha": head}}
+
+
+def _snapshot(head: str = SHA, base: str = "main", pr: int = 21) -> None:
+    from factonio.repos.pr_gate import capture_change_gate_snapshot
+    from tests.test_mechanical_verify_dashboard import _gate_result
+
+    capture_change_gate_snapshot(lg.REPO, pr, _gate_result(head_sha=head, base_branch=base, repo=lg.REPO),
+                                 source="change_gate")
+
+
+class _Home(unittest.TestCase):
+    """A registered ``acme/sample`` (owner context) with the two-reviewer policy, a Build of Change #21 at `SHA`
+    and its open Merge Gate snapshot."""
+
+    def setUp(self) -> None:
+        lg.TestSpecialistReviewEvidence.setUp(self)  # type: ignore[arg-type]  # shared fixture setUp
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build()])
+        _snapshot()
+
+    def _client(self) -> Any:
+        memo.clear()
+        return fx._client()[1]
+
+    def _unit(self) -> dict[str, Any]:
+        res = self._client().get(f"{API}/v2/workstreams/{WS}")
+        self.assertEqual(res.status_code, 200, res.text)
+        [unit] = res.json()["units"]
+        return unit
+
+    def _inbox(self) -> list[dict[str, Any]]:
+        return [i for i in self._client().get(f"{API}/v2/inbox").json()["items"] if i["kind"] == "specialist_rejection"]
+
+
+class TestUnitReview(_Home):
+    def test_served_review_is_the_gate_decision_with_labels_tones_and_pins(self):
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk", findings=["removed <b>Client.close</b>"])
+        review = self._unit()["specialist_review"]
+        gate = lg._review({"pr_number": 21})
+        self.assertEqual({k: review[k] for k in ("state", "reason", "policy_revision", "countersignable",
+                                                 "failing_reviewer_ids", "countersign_id")},
+                         {k: gate[k] for k in ("state", "reason", "policy_revision", "countersignable",
+                                               "failing_reviewer_ids", "countersign_id")})
+        self.assertEqual((review["label"], review["tone"], review["head_sha"], review["base_branch"]),
+                         ("Blocked", "bad", SHA, "main"))
+        self.assertEqual((review["round"]["id"], review["round"]["index"]), (gate["round"]["id"], 1))
+        rows = {r["id"]: r for r in review["reviewers"]}
+        self.assertEqual((rows["sdk"]["label"], rows["sdk"]["tone"], rows["sdk"]["verdict"], rows["sdk"]["findings"]),
+                         ("Rejected", "bad", "reject", ["removed <b>Client.close</b>"]))  # markup served as text
+        self.assertEqual((rows["maint"]["label"], rows["maint"]["action"]), ("Running", None))
+        self.assertEqual(rows["sdk"]["action"], "Address its findings and re-verify")
+        [act] = review["actions"]
+        self.assertEqual((act["kind"], act["endpoint"], act["enabled"]), ("countersign_specialists", "/countersign", True))
+        self.assertEqual(act["pins"], {"repo": "acme-sample", "change_id": 21, "expected_head_sha": SHA,
+                                       "specialist_reviewer_ids": ["sdk"], "policy_revision": lg._revision(POLICY),
+                                       "base_branch": "main"})
+        self.assertEqual([i["name"] for i in act["inputs"]], ["why"])
+
+    def test_pending_and_unfinished_reviews_serve_no_countersign_and_no_inbox_item(self):
+        lg._round(POLICY)  # both reviewers still running
+        review = self._unit()["specialist_review"]
+        self.assertEqual((review["state"], review["countersignable"], review["actions"]), ("blocked", False, []))
+        self.assertEqual({r["state"] for r in review["reviewers"]}, {"pending"})
+        self.assertEqual(self._inbox(), [])
+
+    def test_a_failing_set_with_a_required_reviewer_still_running_is_not_countersignable(self):
+        from tests._repo_fixtures import _set_repo_field
+
+        policy = [*POLICY, {**POLICY[0], "id": "api", "name": "API surface"}]
+        _set_repo_field("acme-sample", specialist_reviewers=policy)
+        cards = lg._round(policy)
+        lg._finish(cards["sdk"], "reject", "sdk")
+        review = self._unit()["specialist_review"]
+        self.assertEqual((review["failing_reviewer_ids"], review["countersignable"], review["actions"]),
+                         (["sdk"], False, []))
+        self.assertEqual(self._inbox(), [])
+
+    def test_advisory_reject_alone_is_shown_and_never_gates(self):
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "pass", "sdk")
+        lg._finish(cards["maint"], "reject", "maint", findings=["duplicated parser"])
+        review = self._unit()["specialist_review"]
+        self.assertEqual((review["state"], review["label"], review["actions"]), ("pass", "Passed", []))
+        self.assertEqual(review["reviewers"][1]["findings"], ["duplicated parser"])
+        self.assertEqual(self._inbox(), [])
+
+    def test_no_policy_and_no_roster_reads_nothing_and_serves_null(self):
+        from factonio.repos import specialist_gate
+        from tests._repo_fixtures import _set_repo_field
+
+        _set_repo_field("acme-sample", specialist_reviewers=[])
+        with mock.patch.object(specialist_gate, "_trail_rows", wraps=specialist_gate._trail_rows) as rows:
+            unit = self._unit()
+        self.assertIsNone(unit["specialist_review"])
+        rows.assert_not_called()
+
+    def test_a_roster_without_a_current_policy_stays_visible_and_blocks_as_stale(self):
+        from tests._repo_fixtures import _set_repo_field
+
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "pass", "sdk")
+        _set_repo_field("acme-sample", specialist_reviewers=[])  # the last required reviewer removed
+        review = self._unit()["specialist_review"]
+        self.assertEqual((review["state"], review["policy_revision"], review["reviewers"]), ("blocked", None, []))
+        self.assertIn("required policy revision changed", review["reason"])
+        self.assertEqual([r["state"] for r in review["history"][0]["reviewers"]], ["pass", "pending"])
+
+    def test_late_advisory_result_stays_under_the_round_and_head_it_reviewed(self):
+        older = lg._round(POLICY)
+        lg._finish(older["sdk"], "pass", "sdk")
+        _snapshot(head=OTHER)
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b2",
+                                                                         "offset": 3}])
+        lg._round(POLICY, head=OTHER)
+        lg._finish(older["maint"], "reject", "maint", findings=["late duplication note"])
+        review = self._unit()["specialist_review"]
+        self.assertEqual((review["head_sha"], review["round"]["index"]), (OTHER, 2))
+        self.assertEqual({r["state"] for r in review["reviewers"]}, {"pending"})
+        [earlier] = review["history"]
+        self.assertEqual((earlier["index"], earlier["head_sha"]), (1, SHA))
+        self.assertEqual({r["id"]: r["findings"] for r in earlier["reviewers"]},
+                         {"sdk": [], "maint": ["late duplication note"]})
+
+    def test_reviews_read_the_lent_snapshots_once_per_repository_and_workstream(self):
+        from factonio.repos import specialist_gate as sg
+
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk")
+        _snapshot(pr=22)
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build(pr=22)])
+        lg._round(POLICY, pr=22)
+        refuse = mock.Mock(side_effect=AssertionError("the reader opened its own connection"))
+        with mock.patch.object(sg, "_trail_rows", wraps=sg._trail_rows) as rows, \
+                mock.patch.object(sg, "_card_rows", wraps=sg._card_rows) as card_rows, \
+                mock.patch.object(sg, "query_trail_ro", refuse), mock.patch.object(sg, "open_kanban_ro", refuse):
+            units = self._client().get(f"{API}/v2/workstreams/{WS}").json()["units"]
+        self.assertEqual((rows.call_count, card_rows.call_count), (1, 1))
+        self.assertEqual(sorted(u["specialist_review"]["round"]["pr_number"] for u in units), [21, 22])
+
+    def test_unreadable_store_or_invalid_policy_fails_closed(self):
+        from factonio.repos import specialist_gate
+        from tests._repo_fixtures import _set_repo_field
+
+        lg._round(POLICY)
+        with mock.patch.object(specialist_gate, "load_runs_by_task", side_effect=OSError("disk")):
+            review = self._unit()["specialist_review"]
+        self.assertEqual((review["state"], review["actions"]), ("blocked", []))
+        self.assertIn("kanban.db could not be read", review["reason"])
+        _set_repo_field("acme-sample", specialist_reviewers=[{"id": "BAD"}])
+        review = self._unit()["specialist_review"]
+        self.assertEqual((review["state"], review["label"]), ("blocked", "Blocked"))
+        self.assertIn("policy is invalid", review["reason"])
+
+    def test_countersigned_review_serves_only_the_revoke_pinned_to_its_record(self):
+        from factonio.repos import countersign as cs
+        from tests.test_countersign import _FakeForge
+
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "inconclusive", "sdk", reason="no SDK baseline is checked in")
+        act = self._unit()["specialist_review"]["actions"][0]
+        with mock.patch.object(cs, "repo_forge", _FakeForge()):
+            row = cs.countersign_specialists(lg.REPO, act["pins"]["change_id"], expected_head_sha=SHA,
+                                             specialist_reviewer_ids=act["pins"]["specialist_reviewer_ids"],
+                                             policy_revision=act["pins"]["policy_revision"], why="accepted",
+                                             actor="cli")["countersign"]
+        review = self._unit()["specialist_review"]
+        self.assertEqual((review["state"], review["label"], review["countersign_id"]),
+                         ("countersigned", "Countersigned", row["id"]))
+        self.assertEqual([(a["kind"], a["pins"]) for a in review["actions"]],
+                         [("revoke_countersign", {"repo": "acme-sample", "change_id": 21, "revoke": row["id"]})])
+        self.assertEqual(self._inbox(), [])
+
+
+class TestInbox(_Home):
+    def test_required_reject_on_an_open_change_is_a_needs_you_item_with_the_same_action(self):
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk")
+        client = self._client()
+        [item] = [i for i in client.get(f"{API}/v2/inbox").json()["items"] if i["kind"] == "specialist_rejection"]
+        unit = client.get(f"{API}/v2/workstreams/{WS}").json()
+        self.assertEqual((item["lane"], item["needs_you"], item["unit_key"]), ("needs_you", True, "pr:acme/sample#21"))
+        self.assertEqual(item["actions"], unit["units"][0]["specialist_review"]["actions"])
+        self.assertEqual(unit["units"][0]["need"], {"item_id": item["id"], "kind": "specialist_rejection"})
+        self.assertEqual(unit["needs_you_count"], 1)
+        self.assertEqual(client.get(f"{API}/status").json()["attention"]["need_you_count"], 1)
+        self.assertIn("countersign", item["sentence"])
+
+    def test_a_running_build_retry_keeps_the_item_handled_and_disables_the_countersign(self):
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk")
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(), "id": "t_retry",
+                                                                         "status": "running", "offset": 9}])
+        [item] = self._inbox()
+        self.assertEqual((item["lane"], item["actions"][0]["enabled"]), ("handled", False))
+
+
+class TestPureViews(unittest.TestCase):
+    def test_unknown_states_fail_closed_and_action_needs_a_full_head_and_slug(self):
+        review = {"state": "mystery", "reason": "x", "reviewers": [{"id": "a", "state": "weird", "role": "required"}],
+                  "round": None, "history": [], "countersignable": True, "failing_reviewer_ids": ["a"],
+                  "policy_revision": "e" * 64, "countersign_id": None}
+        view = sp.review_view({"review": review, "live_head": SHA, "change_id": 7, "target_base": "main"}, slug="s")
+        self.assertEqual((view["label"], view["tone"], view["reviewers"][0]["label"], view["actions"]),
+                         ("Blocked", "bad", "Unreadable", []))
+        blocked = {**review, "state": "blocked"}
+        for head, slug in ((None, "s"), ("abc", "s"), (SHA, None)):
+            self.assertEqual(sp.review_actions(blocked, {"live_head": head, "change_id": 7}, slug=slug), [])
+        self.assertIsNone(sp.review_view(None, slug="s"))
+
+    def test_served_text_withholds_host_paths_as_the_redaction_marker(self):
+        row = {"id": "a", "name": "A", "role": "required", "state": "reject", "findings": ["see /home/alice/x"],
+               "reason": "fine"}
+        self.assertEqual(sp._reviewer(row, ())["findings"], ["[redacted]"])
+
+    def test_unit_request_binds_the_snapshot_head_and_base_or_fails_closed(self):
+        unit = {"key": "pr:acme/api#7", "kind": "pr", "number": 7, "repo": "acme/api", "merged": False,
+                "cards": [fx._card("t_b", "build", "done", fx.T0, pr=fx._pr())]}
+        req = sp.unit_request(unit, [{**fx._gate(), "base_branch": "main"}])
+        self.assertEqual((req["target"], req["live_head"], req["target_base"]), ({"pr_number": 7}, SHA, "main"))
+        req = sp.unit_request(unit, [])
+        self.assertEqual((req["live_head"], req["target_base"]), (SHA, None))
+        self.assertIsNone(sp.unit_request({**unit, "merged": True}, []))
+        local = {"key": "local:feat/x", "kind": "local", "number": None, "repo": "", "merged": False, "cards": [
+            fx._card("t_l", "build", "done", fx.T0, local_target={"repo": "acme/api", "branch": "feat/x",
+                                                                  "head_sha": SHA, "base_branch": "dev"})]}
+        req = sp.unit_request(local, [])
+        self.assertEqual((req["target"], req["live_head"], req["target_base"]), ({"branch": "feat/x"}, SHA, "dev"))
+
+    def test_countersign_action_label_names_the_set_and_the_target(self):
+        one = actions.countersign_specialists_action(repo="r", change_id="feat/x", expected_head_sha=SHA,
+                                                     specialist_reviewer_ids=["a", "b"], policy_revision="e" * 64)
+        self.assertEqual(one["label"], "Countersign 2 specialist reviews")
+        self.assertIn("branch feat/x", one["consequence_label"])
+        self.assertIn("not publish approval", one["consequence_label"])
+        self.assertNotIn("base_branch", one["pins"])
+
+
+@contextlib.contextmanager
+def _worker() -> Iterator[None]:
+    with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+        yield
+
+
+class TestReposAndStatus(_Home):
+    def test_list_serves_counts_and_detail_serves_the_full_policy(self):
+        client = self._client()
+        [item] = client.get(f"{API}/v2/repos").json()["repos"]
+        self.assertEqual(item["specialist_policy_summary"], {"required_count": 1, "advisory_count": 1,
+                                                             "required_policy_revision": lg._revision(POLICY),
+                                                             "valid": True})
+        self.assertNotIn("specialist_policy", item)
+        policy = client.get(f"{API}/v2/repos/acme-sample").json()["specialist_policy"]
+        self.assertEqual((policy["valid"], policy["editable"], policy["edit_disabled_reason"]), (True, True, None))
+        self.assertEqual([(r["id"], r["role"], r["brief"], r["model"]["selection"]) for r in policy["reviewers"]],
+                         [("sdk", "required", "Flag removed methods.", "inherit"),
+                          ("maint", "advisory", "Flag duplication.", "inherit")])
+        with _worker():
+            policy = self._client().get(f"{API}/v2/repos/acme-sample").json()["specialist_policy"]
+        self.assertEqual(policy["editable"], False)
+        self.assertIn("owner-only", policy["edit_disabled_reason"])
+
+    def test_invalid_and_empty_policies_are_distinct(self):
+        from tests._repo_fixtures import _set_repo_field
+
+        _set_repo_field("acme-sample", specialist_reviewers=[{"id": "BAD"}])
+        client = self._client()
+        self.assertEqual(client.get(f"{API}/v2/repos").json()["repos"][0]["specialist_policy_summary"],
+                         {"required_count": 0, "advisory_count": 0, "required_policy_revision": None, "valid": False})
+        policy = client.get(f"{API}/v2/repos/acme-sample").json()["specialist_policy"]
+        self.assertEqual((policy["valid"], policy["reviewers"]), (False, []))
+        self.assertTrue(policy["error"])
+        _set_repo_field("acme-sample", specialist_reviewers=[])
+        policy = self._client().get(f"{API}/v2/repos/acme-sample").json()["specialist_policy"]
+        self.assertEqual((policy["valid"], policy["reviewers"], policy["required_policy_revision"]), (True, [], None))
+
+    def test_status_advertises_the_capability_on_the_policy_write_route(self):
+        from dashboard import plugin_api
+
+        caps = self._client().get(f"{API}/status").json()["capabilities"]
+        self.assertIn("specialist_reviewers", caps)
+        self.assertEqual(plugin_api._CAPABILITY_ROUTES["specialist_reviewers"], ("PATCH", "/repos/{slug}"))
+
+    def test_gets_write_nothing(self):
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk")
+        before = fx.enrichment_snapshot(self.home)
+        client = self._client()
+        for path in (f"/v2/workstreams/{WS}", "/v2/inbox", "/v2/repos", "/v2/repos/acme-sample", "/status"):
+            self.assertEqual(client.get(f"{API}{path}").status_code, 200, path)
+        self.assertEqual(fx._changed(before, fx.enrichment_snapshot(self.home)), set())
+        self.assertNotIn(str(self.home), json.dumps(client.get(f"{API}/v2/workstreams/{WS}").json()))
+
+
+if __name__ == "__main__":
+    unittest.main()

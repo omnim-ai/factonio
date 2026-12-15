@@ -11,14 +11,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 __all__ = [
     "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "ActionV2", "V2ErrorDetail", "V2Error",
     "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyPhase", "TaxonomyResponse", "ChangeEvent",
-    "EventsResponse", "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse",
+    "EventsResponse", "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "SpecialistPolicySummaryV2", "SpecialistModelV2",
+    "SpecialistResolvedModelV2", "SpecialistPolicyReviewerV2", "SpecialistPolicyV2", "RepoV2", "RepoDetailV2", "ReposResponse",
     "VerifyPanelMemberV2", "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2",
     "DoctorSummaryV2", "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
     "InsightsPhaseDuration", "InsightsResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
-    "CountersignV2", "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2",
+    "CountersignV2", "SpecialistReviewerV2", "SpecialistRoundV2", "SpecialistHistoryV2", "SpecialistReviewV2", "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2",
     "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse", "EvidenceDraftFlagV2",
     "EvidenceDraftRequest", "EvidenceDraftRowV2", "UnverifiedClaimV2", "DraftSourceV2", "EvidenceDraftV2",
     "DraftModelV2", "EvidenceDraftResponse", "InterventionOptionV2", "InterventionRecommendationV2",
@@ -71,7 +72,7 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
 
 
 InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
-                      "publish_change", "audit_finding"]
+                      "publish_change", "audit_finding", "specialist_rejection"]
 InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
@@ -195,16 +196,9 @@ class TaxonomyDecisionType(_Wire):
     aliases: list[str]
 
 
-class TaxonomyResult(_Wire):
-    code: str; label: str; tone: Literal["ok", "bad", "warn", "info", "muted"]
-
-
-class TaxonomyEntry(_Wire):
-    code: str; label: str
-
-
-class TaxonomyPhase(_Wire):
-    code: str; label: str
+class TaxonomyResult(_Wire): code: str; label: str; tone: Literal["ok", "bad", "warn", "info", "muted"]
+class TaxonomyEntry(_Wire): code: str; label: str
+class TaxonomyPhase(_Wire): code: str; label: str
 
 
 class TaxonomyResponse(_Wire):
@@ -338,8 +332,18 @@ class RepoHarnessV2(_Wire):
         return self
 
 
+# Specialist reviewer policy (#471): counts on every `GET /v2/repos` item, the full policy on `GET /v2/repos/{slug}`.
+class SpecialistPolicySummaryV2(_Wire): required_count: int = Field(ge=0); advisory_count: int = Field(ge=0); required_policy_revision: Optional[str]; valid: bool
+class SpecialistModelV2(_Wire): selection: Literal["inherit", "chosen"]; provider: Optional[str] = None; model: Optional[str] = None; reasoning_effort: Optional[str] = None
+class SpecialistResolvedModelV2(_Wire): provider: Optional[str]; model: Optional[str]; reasoning_effort: Optional[str]; source: Optional[str]
+class SpecialistPolicyReviewerV2(_Wire): id: str; name: str; role: Literal["required", "advisory"]; brief: str; brief_sha256: str; model: SpecialistModelV2; resolved_model: SpecialistResolvedModelV2
+class SpecialistPolicyV2(_Wire):  # an invalid stored policy is ``valid: false`` with its ``error`` and no reviewers, never empty
+    valid: bool; error: Optional[str]; policy_digest: Optional[str]; required_policy_revision: Optional[str]; editable: bool
+    edit_disabled_reason: Optional[str]; reviewers: list[SpecialistPolicyReviewerV2]
+
+
 class RepoV2(_PolicyFieldsV2):
-    """`GET /v2/repos/{slug}`: one registered repository (never its checkout path), its settings first."""
+    """`GET /v2/repos` item: one registered repository (never its checkout path), its settings first."""
 
     slug: str
     repo: Optional[str]
@@ -350,6 +354,13 @@ class RepoV2(_PolicyFieldsV2):
     has_required_checks: bool
     models: dict[str, ModelFieldV2]
     harness: RepoHarnessV2
+    specialist_policy_summary: Optional[SpecialistPolicySummaryV2] = None  # absent from an older backend
+
+
+class RepoDetailV2(RepoV2):
+    """`GET /v2/repos/{slug}`: the `GET /v2/repos` item plus the full specialist reviewer policy."""
+
+    specialist_policy: Optional[SpecialistPolicyV2] = None  # absent from an older backend
 
 
 class ReposResponse(_Wire):
@@ -359,26 +370,11 @@ class ReposResponse(_Wire):
     defaults: PolicyDefaultsV2
 
 
-class VerifyPanelMemberV2(_Wire):
-    label: str; vendor: Optional[str]; model_short: Optional[str]; reasoning_effort: Optional[str]
-
-
-class VerifyPanelV2(_Wire):
-    source: PolicySource; valid: bool; warning: Optional[str]; advisories: list[str]; members: list[VerifyPanelMemberV2]
-
-
-class WatchdogPolicyV2(_Wire):
-    interval_minutes: int; stale_heartbeat_minutes: int; initial_progress_minutes: int
-
-
-class DoctorCheckV2(_Wire):
-    name: str; ok: bool
-
-
-class DoctorSummaryV2(_Wire):
-    """Path-free Doctor summary: no ``detail`` text."""
-
-    ok: bool; failing: list[str]; warnings_count: int; checks: list[DoctorCheckV2]
+class VerifyPanelMemberV2(_Wire): label: str; vendor: Optional[str]; model_short: Optional[str]; reasoning_effort: Optional[str]
+class VerifyPanelV2(_Wire): source: PolicySource; valid: bool; warning: Optional[str]; advisories: list[str]; members: list[VerifyPanelMemberV2]
+class WatchdogPolicyV2(_Wire): interval_minutes: int; stale_heartbeat_minutes: int; initial_progress_minutes: int
+class DoctorCheckV2(_Wire): name: str; ok: bool
+class DoctorSummaryV2(_Wire): ok: bool; failing: list[str]; warnings_count: int; checks: list[DoctorCheckV2]  # path-free: no ``detail``
 
 
 class OtlpEndpointV2(_Wire):
@@ -509,12 +505,8 @@ class InsightsPassTally(_Wire):
     __annotations__ = {"pass": int, "total": int}
 
 
-class InsightsEscapes(_Wire):
-    escaped: int; verified: int
-
-
-class InsightsRetries(_Wire):
-    retries: int; units: int
+class InsightsEscapes(_Wire): escaped: int; verified: int
+class InsightsRetries(_Wire): retries: int; units: int
 
 
 class InsightsBucket(_Wire):
@@ -820,17 +812,23 @@ class RoundV2(_Wire):
     verdicts: dict[str, str]; cards: list[CardV2]
 
 
-class PanelLaneV2(_Wire):
-    card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]
-    model_short: Optional[str]
+class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]
+class PanelV2(_Wire): id: str; consensus: str; has_disagreement: bool; dissent_lead: Optional[str]; lanes: list[PanelLaneV2]
+class CountersignV2(_Wire): id: str; panel_id: Optional[str]
 
 
-class PanelV2(_Wire):
-    id: str; consensus: str; has_disagreement: bool; dissent_lead: Optional[str]; lanes: list[PanelLaneV2]
-
-
-class CountersignV2(_Wire):
-    id: str; panel_id: Optional[str]
+# A Unit's specialist review (#471): server-decided states, labels, tones and `ActionV2` pins; open enums for clients.
+class SpecialistReviewerV2(_Wire):
+    id: str; name: str; role: str; state: str; label: str; tone: ToneV2; verdict: Optional[str]; reason: Optional[str]; findings: list[str]
+    model: Optional[SpecialistResolvedModelV2]; card_id: Optional[str]; head_sha: Optional[str]; brief_sha256: Optional[str]; action: Optional[str]
+class SpecialistRoundV2(_Wire):
+    id: str; index: Optional[int]; ts: Optional[str]; head_sha: Optional[str]; base_branch: Optional[str]; policy_revision: Optional[str]
+    pr_number: Optional[int]; branch: Optional[str]; workstream: Optional[str]; rostered: bool
+class SpecialistHistoryV2(SpecialistRoundV2): reviewers: list[SpecialistReviewerV2]  # the round's results as reviewed
+class SpecialistReviewV2(_Wire):
+    state: str; label: str; tone: ToneV2; reason: str; policy_revision: Optional[str]; head_sha: Optional[str]; base_branch: Optional[str]
+    round: Optional[SpecialistRoundV2]; countersignable: bool; failing_reviewer_ids: list[str]; countersign_id: Optional[str]
+    reviewers: list[SpecialistReviewerV2]; history: list[SpecialistHistoryV2]; actions: list[ActionV2]
 
 
 class RetryV2(_Wire):
@@ -860,6 +858,7 @@ class UnitDetailV2(_UnitFieldsV2):
     live_anchors_ms: list[int]
     status_line: str  # the served phase sentence (non-blank, <= 80 chars), the unit summary's own
     need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
+    specialist_review: Optional[SpecialistReviewV2] = None  # null when nothing applies; absent from an older backend
 
     @model_validator(mode="after")
     def _consistent(self) -> "UnitDetailV2":

@@ -200,6 +200,12 @@ contract: every label, state, eligibility and change notification a `/v2` client
   and Trail rows with a fixed number of card-id-indexed queries, inside one snapshot per store. The read is redone
   unless the watermark is unchanged since the inbox item was read. `interventions.detail` serves the whole worker
   message through `served.served_lines`, the line policy the investigation report viewer also uses.
+- `specialists.py` serves a Unit's `specialist_review`, the `specialist_rejection` inbox item and the Repository
+  policy view. It never decides a review. Its shell calls `repos/specialist_gate.specialist_reviews`, the reader the
+  publication and landing gates use, over the Workstream read's lent `trail.db` / `kanban.db` snapshots. It reads
+  only when a Unit's Repository stores a policy or the Workstream recorded a roster. Its pure core adds served labels,
+  tones and the pinned `countersign_specialists` / `revoke_countersign` actions. `GET /status` advertises
+  `specialist_reviewers`.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`. It computes pure Repository > global > default inheritance

@@ -159,7 +159,7 @@ class TestTaxonomy(unittest.TestCase):
                                                         ("done", "Done")])
         self.assertEqual([c for c, _ in pairs("inbox_kinds")], [
             "land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection", "publish_change",
-            "audit_finding"])
+            "audit_finding", "specialist_rejection"])
         self.assertEqual(pairs("categories"), list(taxonomy.CATEGORIES))
         self.assertEqual(pairs("phases"), [
             ("define", "Define"), ("design", "Design"), ("build", "Build"), ("verify", "Verify"), ("publish", "Publish"),

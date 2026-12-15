@@ -110,6 +110,7 @@ INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve harness"),
     ("reply_blocked", "Blocked card"), ("review_rejection", "Review rejection"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
+    ("specialist_rejection", "Specialist rejection"),
 )
 INBOX_LANES: tuple[tuple[str, str], ...] = (  # `GET /v2/inbox` item ``lane``, in inbox order
     ("needs_you", "Needs you"), ("handled", "Being handled"), ("maintenance", "Maintenance"),

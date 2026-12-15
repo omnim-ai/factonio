@@ -197,6 +197,18 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - `--revoke <decision_id>` supersedes an active specialist countersign with a `revoked` row, as for a built-in one. A countersign already cited by a merged `land_change` or published `publish_change` row cannot be revoked.
 - `publish_change` and `land_change` rows record `specialist_review` and, when a countersign decided it, `specialist_countersign_decision_id`.
 
+### Specialist reviews in the Dashboard API
+
+The `/v2` read models serve the same decision as the gates. They never decide it again and never write.
+
+- `GET /v2/repos` items carry `specialist_policy_summary` (`required_count`, `advisory_count`, `required_policy_revision`, `valid`). An invalid stored policy counts nothing and reads `valid: false`.
+- `GET /v2/repos/{slug}` adds `specialist_policy`: the `specialists list` view (`valid`, `error`, `policy_digest`, `required_policy_revision`, `reviewers[]` with brief, digests, model selection and `resolved_model`) plus `editable` and `edit_disabled_reason` (`false` and the owner-only reason in a worker context).
+- `GET /v2/workstreams/{workstream}` Units carry `specialist_review`, the `specialists status` fields of the Unit's open Change or branch, read in the same snapshot as the rest of the Workstream. A numbered Change is judged at its stored Merge Gate head and base, a branch at its newest stamped head and base. An unknown head or base blocks as `stale`. It is `null` for a merged Unit or when no policy is stored and no round recorded a roster. Then nothing extra is read.
+- The review carries a served `label` and `tone`: `Blocked`, `Passed`, `Countersigned` or `Not required`. Each reviewer row carries one too: `Running`, `Not started`, `No result`, `Stale`, `Crashed`, `Unreadable`, `Passed`, `Rejected` or `Inconclusive`. The `round` and each `history[]` round carry their 1-based `index`, head, base and required revision, and each `history[]` round keeps its reviewers' results as reviewed.
+- `actions[]` holds `countersign_specialists` only when the server judged the review countersignable. It is pinned to `change_id`, `expected_head_sha`, the exact `specialist_reviewer_ids`, `policy_revision` and `base_branch` and posts to `POST /countersign`. It is disabled while a Build retry runs. A countersigned review serves `revoke_countersign` instead.
+- `GET /v2/inbox` lists a `specialist_rejection` item (needs-you on a Change confirmed open, `handled` while a Build retry runs) with that same action. Pending, unfinished and advisory-only reviews are never items.
+- `GET /status` `capabilities` includes `specialist_reviewers`. A client without it shows no editor or panel.
+
 ## Harness (schema v4)
 
 The `.factonio/` checks Factonio runs once you approve them ([Manual](https://factonio.omnim.ai/docs/learn/harness-and-gate-loosening/#what-the-harness-is)).

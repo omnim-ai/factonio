@@ -47,7 +47,7 @@ from ..metrics.workstream_summary import (
     workstream_projection,
 )
 from ..repos.forge import change_url, repo_forge_id
-from . import actions as actions, framing, interventions, ledger, memo, taxonomy
+from . import actions as actions, framing, interventions, ledger, memo, specialists, taxonomy
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .watermark import (
@@ -169,6 +169,9 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
         "land_change": sum(1 for _, a in enabled if a["kind"] == "land_change"),
         "review_rejection": sum(1 for u, a in enabled if a["kind"] == "countersign"
                                 and change_lifecycle(u, snapshots) == "open"),
+        "specialist_rejection": sum(1 for u in units for a in (u.get("specialist_review") or {}).get("actions", ())
+                                    if a["enabled"] and a["kind"] == "countersign_specialists"
+                                    and change_lifecycle(u, snapshots) == "open"),
     }
 
 
@@ -181,7 +184,7 @@ def is_active(cards: Sequence[Card], closed: bool) -> bool:
 
 
 NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_change", "land_change",
-                                    "review_rejection")  # live human gates only; an audit finding is never one
+                                    "review_rejection", "specialist_rejection")  # live human gates only; an audit finding is never one
 
 
 def workstream_status(summary: Mapping[str, Any], units: Sequence[Mapping[str, Any]], needs: Mapping[str, int]) -> str:
@@ -301,6 +304,7 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -
         "countersign": {"id": safe_card_id(unit["countersign_id"]) or "unknown", "panel_id": unit["covered_panel_id"]}
         if unit["countersigned"] else None,
         "actions": unit["actions"], **unit_timers(unit["cards"], facts.timers), "need": None,
+        "specialist_review": unit["specialist_review"],
     }
     return {**detail, "status_line": status_line(detail)}
 
@@ -377,7 +381,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     summary, units, panels = workstream_projection(facts.workstream, facts.cards, facts.meta, rows,
                                                    arenas=facts.arenas)
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels)} for u in units]
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels),
+        "specialist_review": specialists.unit_review(u, facts)} for u in units]
     closed = summary["closed"] is True
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
@@ -714,6 +719,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
                        None if humans is None else humans[ws], policies, mine)
         if facts is not None:
+            facts = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
+                                             repos=sorted(_card_repos(facts.cards)))
             out[ws] = project_view(facts)
     return out
 
