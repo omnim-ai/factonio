@@ -877,48 +877,50 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     try:
         identities, tokens = store_identities(), (_stat_token(Path(paths[0])), _stat_token(Path(paths[1])))
         token = tokens[1]
-        with memo.Batch[str]() as batch, open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), \
-                trail.read_trail_snapshot(tconn):
-            mark = watermark_on(kconn, tconn, identities)
-            head = _store_header(kconn, tconn, identities)
-            restore(head)  # once per process and home: persisted entries enter the memo under their stored versions
-            registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
-            roots = host_roots(registry)
-            grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
-            flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra)
-            # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
-            scope_key = (mark, paths, roots, session_id, only, focus_session)
-            names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
-            fp, lin = mark.fingerprints(), mark.lineage()
-            extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
-            live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
-            bases: dict[str, Hashable] = {
-                n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
-                    json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
-            grained = _grain_versions(bases, grain)
-            shares: dict[str, metrics.StatusShare] = {}
+        with memo.Batch[str]() as batch:
+            with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
+                mark = watermark_on(kconn, tconn, identities)
+                head = _store_header(kconn, tconn, identities)
+                restore(head)  # once per process and home: persisted entries enter the memo under their stored versions
+                registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
+                roots = host_roots(registry)
+                grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
+                flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra)
+                # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
+                scope_key = (mark, paths, roots, session_id, only, focus_session)
+                names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
+                fp, lin = mark.fingerprints(), mark.lineage()
+                extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
+                live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
+                bases: dict[str, Hashable] = {
+                    n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
+                        json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
+                grained = _grain_versions(bases, grain)
+                shares: dict[str, metrics.StatusShare] = {}
 
-            def compute(own: list[str]) -> dict[str, Any]:
-                names_own = [n for n in own if n != _STATUS_SHARES]
-                out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                    o, registry, versions, roots, kconn, tconn, live, audits, reads, shares)) \
-                    if kconn is not None and names_own else {}
-                fresh_views.update(out)
-                if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it
-                    out[_STATUS_SHARES] = MappingProxyType(dict(shares))
-                    fresh_extra.append(Entry(status_shares_key(paths), status_version(mark), None, dict(shares)))
-                return out
+                def compute(own: list[str]) -> dict[str, Any]:
+                    names_own = [n for n in own if n != _STATUS_SHARES]
+                    out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
+                        o, registry, versions, roots, kconn, tconn, live, audits, reads, shares)) \
+                        if kconn is not None and names_own else {}
+                    fresh_views.update(out)
+                    if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it
+                        out[_STATUS_SHARES] = MappingProxyType(dict(shares))
+                        fresh_extra.append(Entry(status_shares_key(paths), status_version(mark), None, dict(shares)))
+                    return out
 
-            batch.claim({**{n: ((VIEW, n), grained[n]) for n in names_all},
-                         _STATUS_SHARES: (status_shares_key(paths), status_version(mark))}, compute)
-            (running, loose), focus_extras = copy.deepcopy(memo.coalesce(("v2_scope_extras", *scope_key), lambda: (
-                _scope_extras(kconn, tconn, session_id, only, roots, registry),
-                _scope_extras(kconn, tconn, focus_session, only, roots, registry) if focused is not None else None)))
+                batch.claim({**{n: ((VIEW, n), grained[n]) for n in names_all},
+                             _STATUS_SHARES: (status_shares_key(paths), status_version(mark))}, compute)
+                (running, loose), focus_extras = copy.deepcopy(memo.coalesce(("v2_scope_extras", *scope_key), lambda: (
+                    _scope_extras(kconn, tconn, session_id, only, roots, registry),
+                    _scope_extras(kconn, tconn, focus_session, only, roots, registry) if focused is not None else None)))
+            # Both snapshots closed unchanged: written before the batch publishes, so its coalesced readers wait
+            # for the write instead of contending with it (the store never raises).
+            persist(head, fresh_views, grained, fresh_extra)
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    persist(head, fresh_views, grained, fresh_extra)  # only a read that published cleanly gets here
     cached = batch.values  # stored only once both snapshots closed unchanged; waited-on names included
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)

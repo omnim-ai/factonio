@@ -824,9 +824,9 @@ def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) 
 
 
 def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) -> tuple[Any, dict[str, Any]]:
-    """``(read, inbox)``: the global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or chat-session inbox
-    from one global `workstreams.load_scope` read (memoized views, running counts, workstream-less replies and every
-    audit finding, all from one `trail.db` snapshot; a session is its focus) and the harness snapshot.
+    """``(read, inbox)``: the global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or
+    chat-session inbox from one global `workstreams.load_scope` read (memoized views, running counts, workstream-less
+    replies and every audit finding, all from one `trail.db` snapshot; a session is its focus) and the harness snapshot.
     `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
     `repos.json` is unreadable or corrupt."""
     read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
