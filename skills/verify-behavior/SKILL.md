@@ -73,7 +73,7 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 | `reject` | Any scenario fails, crashes, or disagrees with expected observable behavior (except `pre-existing-scenario-mismatch`). | Triggers a Build Retry. |
 | `inconclusive` | Required scenarios/surfaces could not run, or only a `pre-existing-scenario-mismatch` failed. | Blocks auto-merge. |
 
-- **Merge Gate criteria** (`forge_checks`, `forge_review`): the land gate enforces them; never run, judge or list one as `verified-unreachable`: record it in `deferred_criteria` (`pass` if all else passes). An undeclared one needing publication: `inconclusive`, `inconclusive_cause: "deferred_criteria"` (reference).
+- **Merge Gate criteria** (`forge_checks`, `forge_review`): the land gate enforces them; never run or judge one: record it in `deferred_criteria` (`pass` if all else passes). Undeclared, needing publication: `inconclusive`, `inconclusive_cause: "deferred_criteria"`. A named check: `verified-unreachable` (reference).
 - A skipped **required** scenario is never `pass`. Describe failures as **inputs, observed and expected behavior**.
 - `inconclusive` must never silently pass: always mention it and any non-empty `disclosed_limits` in `summary`; list **every** skipped or unrunnable surface under `disclosed_limits`.
 - **`verified-unreachable` reporting rule:** a required surface proven unreachable goes in `disclosed_limits` as `verified-unreachable: <scenario or surface> — <command> -> <observed output>` and makes the Verdict `verdict: "inconclusive"`, never `pass`. It is outranked by `reject`. "I did not try" is not `verified-unreachable`.

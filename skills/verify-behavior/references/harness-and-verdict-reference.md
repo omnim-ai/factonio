@@ -174,9 +174,10 @@ Apply when the Acceptance Contract or Holdouts involve APIs or client data flows
 
 A criterion under `### Merge Gate criteria` in the Acceptance Contract needs a published Change (forge CI or review state). Local Verify runs before publication, and the land gate enforces the criterion on the published Change, so judging it here would only ever produce a false `inconclusive`.
 
-- Never execute or judge a declared Merge Gate criterion, and never list it as `verified-unreachable` or under `disclosed_limits`.
+- Never execute or judge a declared Merge Gate criterion, and never list it as `verified-unreachable` or under `disclosed_limits` (except a named-check criterion, below).
 - Record each one in `deferred_criteria` as `{"kind": <kind>, "criterion": <the criterion text>}`. `kind` is the declared `forge_checks` or `forge_review`; the object has exactly these two keys and a non-empty `criterion`. A malformed entry or unknown kind makes every land path refuse.
-- A `forge_checks` deferral covers only the aggregate (at least one SUCCESS, none failed or pending), never a specific named check or workflow; that is the forge's branch protection, so never defer or judge it here.
+- A `forge_checks` deferral covers only the aggregate (at least one SUCCESS, none failed or pending), never a specific named check or workflow.
+- **Named-check criterion** (a specific check or workflow must succeed, e.g. `ci.yml` on the PR head), declared under `### Merge Gate criteria` or not: never defer it as `forge_checks`, never set `inconclusive_cause` for it, and never return `pass` around it. Record `verified-unreachable: <criterion> - named forge check; belongs to branch protection` under `disclosed_limits`; the Verdict is `inconclusive` (outranked by `reject`). It overrides the `pass` and undeclared-criterion rules below.
 - Return `pass` when everything else passes. Any failure is still `reject`, and any other unrunnable required surface is still `inconclusive`.
 - **Undeclared criterion needing publication:** when an acceptance criterion is not under `### Merge Gate criteria` but needs a published Change (a forge CI run or review on the PR head), and every other criterion passed, return `inconclusive` with `inconclusive_cause: "deferred_criteria"` and that criterion in `deferred_criteria` under the matching kind. Never set `inconclusive_cause` when anything else is unrunnable or failed. The Orchestrator then declares it and re-verifies the same SHA, and a later `pass` that defers the same kinds supersedes this card.
 

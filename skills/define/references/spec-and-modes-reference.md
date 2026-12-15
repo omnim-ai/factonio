@@ -160,7 +160,7 @@ Local Verify runs before the Change is published, so it can never observe forge 
 - Use only these kinds, because the gates parse no prose: they read the kind from the Verdict's `deferred_criteria` metadata and refuse any other value.
   - `forge_checks`: at the exact head, the forge reports at least one check whose raw result is SUCCESS, and none failed or pending.
   - `forge_review`: the Merge Gate's review rules pass at the exact head: no unresolved review threads, no `CHANGES_REQUESTED` / `REVIEW_REQUIRED` decision, not a draft, and no approval gate.
-- A `forge_checks` deferral guarantees only that aggregate: the gates never read the criterion text, so word it as the aggregate. A requirement that a specific named check or workflow (for example `ci.yml`) succeeds belongs to the forge's required-check / branch-protection configuration, not to `### Merge Gate criteria`: write it as a Non-goal or an owner note, never as a deferral.
+- A `forge_checks` deferral guarantees only that aggregate: the gates never read the criterion text, so word it as the aggregate. A requirement that a specific named check or workflow (for example `ci.yml`) succeeds belongs to the forge's required-check / branch-protection configuration, not to `### Merge Gate criteria`: write it as a Non-goal or an owner note, never as a criterion or deferral: Behavior Check fails such a criterion closed (`inconclusive`) until the contract is amended.
 - Declare them only for GitHub / GitLab Repositories. A `local` Repository has no forge evidence, so any deferral refuses its landing.
 - Keep every other criterion locally checkable: Build runs it, Code Check reads it, or Behavior Check drives it before publication.
 - With no such criterion, omit the subsection or write `None`.

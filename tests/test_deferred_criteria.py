@@ -329,5 +329,21 @@ class SkillVocabularyParity(unittest.TestCase):
                     self.assertRegex(entry["criterion"], r"SUCCESS.*none failed or pending")
 
 
+    def test_named_check_criterion_fails_closed_never_deferred(self):
+        """A named-check criterion never vanishes from the Verdict: Behavior Check lists it as verified-unreachable
+        (``inconclusive``), and the Orchestrator and Define references say how the contract is amended."""
+        limit = "verified-unreachable: <criterion> - named forge check; belongs to branch protection"
+        for skill, rel in (("verify-behavior", PARITY_SKILLS["verify-behavior"]), ("orchestrator", PARITY_SKILLS["orchestrator"])):
+            with self.subTest(skill=skill):
+                self.assertIn(limit, (PLUGIN_ROOT / "skills" / skill / rel).read_text(encoding="utf-8"))
+        ref = (PLUGIN_ROOT / "skills" / "verify-behavior" / PARITY_SKILLS["verify-behavior"]).read_text(encoding="utf-8")
+        rule = next(line for line in ref.splitlines() if line.startswith("- **Named-check criterion**"))
+        for phrase in ("never defer it as `forge_checks`", f"never set `{INCONCLUSIVE_CAUSE_FIELD}`",
+                       "never return `pass`", "`inconclusive` (outranked by `reject`)"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, rule)
+        define = (PLUGIN_ROOT / "skills" / "define" / PARITY_SKILLS["define"]).read_text(encoding="utf-8")
+        self.assertIn("never as a criterion or deferral: Behavior Check fails such a criterion closed", define)
+
 if __name__ == "__main__":
     unittest.main()
