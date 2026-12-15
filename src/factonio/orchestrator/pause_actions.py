@@ -2,10 +2,11 @@
 
 Both run only when the owner asks; nothing finishes, retries or repairs either in the background. Pause records its
 row first, so the Card creation gate closes at once, then links every queued Card under one hold Card on its board.
-Resume recomputes everything from the live board, Decision Trail and git every time it runs and never reads a stored
-plan: it archives held Cards whose commit is no longer their branch head, creates the Verification still due as
-children of the hold Card, and only when nothing is left completes the hold, unblocks the Cards the pause stopped and
-writes its ``resume_workstream`` row last. A resume that cannot finish writes no row and leaves the Workstream paused.
+Resume recomputes everything from the live board and the Decision Trail every time it runs and never reads a stored
+plan: it archives every unfinished Verify Card created before it, starts one fresh full round per due Unit (from
+recorded Build heads, completed rounds and land records) as children of the hold Card, and only when nothing is left
+completes the hold, unblocks the Cards the pause stopped and writes its ``resume_workstream`` row last. A resume that
+cannot finish writes no row and leaves the Workstream paused.
 Resume approves nothing and refuses (``state_unknown``) while any fact it needs cannot be read.
 """
 
@@ -14,7 +15,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Mapping, Optional
 
-from ..config.config import in_worker_context, kanban_spawn_lock
+from ..config.config import PLUGIN_ID, in_worker_context, kanban_spawn_lock
 from ..foundation.store_kanban import (
     CardStateUnknown,
     board_file,
@@ -33,11 +34,11 @@ from ..projections.workstreams import needs_you_total
 from ..trail import log_decision_once, query_decisions_by_name, workstream_repos_from_trail
 from ..trail.pause import latest_on
 from ..trail.store import iso
-from ..verification.panel import card_targets, classify_phase, parse_unit_slug
+from ..verification.panel import card_targets, classify_phase, parse_json_dict, parse_unit_slug
 from ..verification.pause import (
     FORGE_DECISIONS,
-    HEAD_BOUND_PHASES,
     forge_operations,
+    needs_live_head,
     newest_builds,
     resume_plan,
     round_card_ids,
@@ -50,11 +51,14 @@ from .pause import (
     hold_cards,
     held_ids,
     holdable,
+    is_verify_card,
     on_pause_board,
     read_state,
     release_holds,
     row_board,
     running_cards,
+    started_cards,
+    unfinished_verify_cards,
     work_cards,
     workstream_tasks,
 )
@@ -210,75 +214,76 @@ def _canonical_repo(value: Any, workstream_repo: str) -> Optional[str]:
     return str(entry.get("repo") or entry.get("slug")) if entry is not None else (spec or None)
 
 
-def live_head(target: Any, workstream_repo: str) -> Optional[str]:
-    """The branch head ``target`` points at right now (local branch or forge Change), else ``None``."""
+def live_head(target: Mapping[str, Any], workstream_repo: str) -> Optional[str]:
+    """The head ``target``'s branch or Change points at right now, else ``None``: only the fallback for a Build that
+    recorded no head."""
     from ..repos.forge import entry_checkout, inspect_forge_change
     from ..repos.git_ops import verify_commit
 
-    if not isinstance(target, Mapping) or not target:
-        return None
     entry = facade().get_repo(str(target.get("repo") or workstream_repo))
     try:
         if target.get("branch") and entry is not None:
             checkout = entry_checkout(entry)
             return verify_commit(checkout, f"refs/heads/{target['branch']}") if checkout else None
-        if target.get("number") is not None and entry is not None:
-            return inspect_forge_change(entry, target["number"]).head_sha
+        if target.get("pr_number") is not None and entry is not None:
+            return inspect_forge_change(entry, target["pr_number"]).head_sha
     except Exception:
         return None
     return None
 
 
-class _Heads:
-    """Branch heads resolved at most once per resume pass: one lookup per Repository and branch or Change."""
-
-    def __init__(self, repo: str) -> None:
-        self.repo = repo
-        self.seen: dict[tuple[Any, ...], Optional[str]] = {}
-
-    def __call__(self, target: Any) -> Optional[str]:
-        if not isinstance(target, Mapping) or not target:
-            return None
-        key = (str(target.get("repo") or self.repo), target.get("branch"), target.get("number"))
-        if key not in self.seen:
-            self.seen[key] = live_head(target, self.repo)
-        return self.seen[key]
+def _handoff(runs: list[dict[str, Any]]) -> Mapping[str, Any]:
+    """The newest run handoff of a Build that names a branch or a head."""
+    for run in reversed(runs):
+        meta = parse_json_dict(run.get("metadata"))
+        if meta.get("branch") or meta.get("head_sha"):
+            return meta
+    return {}
 
 
-def _held_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], heads: _Heads) -> dict[str, Any]:
-    from ..metrics import card_expected_head
-
-    phase = classify_phase(dict(task))
-    fact: dict[str, Any] = {"card_id": str(task["id"]), "phase": phase, "target_head": None, "current_head": None}
-    if phase in HEAD_BOUND_PHASES:
-        pr, local = card_targets(dict(task), runs)
-        target = local or pr
-        fact["target_head"] = local.get("head_sha") if local is not None else card_expected_head(task)
-        fact["current_head"] = heads(target)
-    return fact
-
-
-def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], heads: _Heads) -> dict[str, Any]:
+def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: str) -> dict[str, Any]:
+    """One Build's target and the head its handoff recorded (``recorded_head``, ``None`` when it recorded none)."""
     pr, local = card_targets(dict(task), runs)
-    target = local or pr or {}
+    meta = _handoff(runs)
+    branch = meta.get("branch") if isinstance(meta.get("branch"), str) else None
+    target = local or pr or {"branch": branch, "repo": meta.get("repo")}
     return {"card_id": str(task["id"]), "branch": target.get("branch"), "pr_number": target.get("number"),
-            "base_branch": target.get("base_branch"), "repo": _canonical_repo(target.get("repo"), heads.repo),
-            "unit": parse_unit_slug(task.get("body")), "current_head": heads(target)}
+            "base_branch": target.get("base_branch"), "repo": _canonical_repo(target.get("repo"), repo),
+            "unit": parse_unit_slug(task.get("body")), "completed_at": _epoch_iso(task.get("completed_at")) or "",
+            "recorded_head": local["head_sha"] if local is not None else meta.get("head_sha")}
 
 
-def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> list[dict[str, Any]]:
+def _completed(workstream: str, tasks: list[dict[str, Any]], repo: str) -> list[dict[str, Any]]:
     """The identity (repository, target, Unit, head) of every Verification round of ``workstream`` whose required
-    Cards (`round_card_ids`) all exist and are live. A ``spawn_verify`` row is recorded only after the round's Cards
-    exist, so a round interrupted part-way has none and stays due."""
-    live = {str(t["id"]) for t in tasks}
+    Cards (`round_card_ids`) are all ``done``; a partial or unfinished round leaves its Unit due."""
+    done = {str(t["id"]) for t in tasks if t["status"] == "done"}
     out = []
     for row in query_decisions_by_name("spawn_verify", workstream=workstream):
         ev = _evidence(row)
         ids = round_card_ids(ev)
-        if ids is not None and all(i in live for i in ids):
+        if ids is not None and all(i in done for i in ids):
             out.append({"repo": _canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),
                         "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")})
     return out
+
+
+def _change_fact(row: Mapping[str, Any], repo: str, head: Any) -> dict[str, Any]:
+    """A ``land_change`` / ``restack_change`` row as a target fact: ``change_id`` is a branch or a Change number."""
+    change = _evidence(row).get("change_id")
+    target: dict[str, Any] = {"branch": change} if isinstance(change, str) else {"pr_number": change}
+    return {**target, "repo": _canonical_repo(_evidence(row).get("repo") or row.get("repo_slug"), repo),
+            "head_sha": head, "ts": row.get("ts")}
+
+
+def _landed(repo: str) -> list[dict[str, Any]]:
+    """Every ``land_change`` row with result ``merged``, of any Workstream (a landing may record none)."""
+    return [_change_fact(r, repo, None) for r in query_decisions_by_name("land_change") if r.get("result") == "merged"]
+
+
+def _restacks(workstream: str, repo: str) -> list[dict[str, Any]]:
+    rows = [r for r in query_decisions_by_name("restack_change", workstream=workstream)
+            if r.get("result") in FORGE_DECISIONS["restack_change"] and not _evidence(r).get("dry_run")]
+    return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in rows]
 
 
 def _mv_failed(workstream: str) -> list[dict[str, Any]]:
@@ -287,32 +292,49 @@ def _mv_failed(workstream: str) -> list[dict[str, Any]]:
             for r in rows if r.get("result") == "fail"]
 
 
-def _resume_facts(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
-    """Every fact `resume_plan` needs, read now from the board, the Decision Trail and git."""
-    tasks = workstream_tasks(conn, workstream)
-    runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
-    by_id = {str(t["id"]): t for t in tasks}
-    heads = _Heads(repo_slug(workstream))
+def _builds(conn: sqlite3.Connection, tasks: list[dict[str, Any]], repo: str, facts: Mapping[str, Any]
+            ) -> list[dict[str, Any]]:
+    """The newest done Build of each Unit; its live branch is read only when `needs_live_head` allows it."""
     builds = newest_builds([{**t, "unit": parse_unit_slug(t.get("body"))} for t in work_cards(tasks)
                             if classify_phase(dict(t)) == "build"])
-    return {"held": [_held_fact(by_id[i], list(runs.get(i) or []), heads) for i in held_ids(conn, tasks)],
-            "builds": [_build_fact(b, list(runs.get(b["id"]) or []), heads) for b in builds],
-            "verified": _rounds(workstream, tasks, heads.repo), "mv_failed": _mv_failed(workstream),
-            "blocked": [{"card_id": str(t["id"]), "block_reason": block_reason(conn, t["id"])}
-                        for t in work_cards(tasks) if t["status"] == "blocked"],
-            "pending_decisions": _pending_decisions(workstream)}
+    runs = load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
+    out = [_build_fact(b, list(runs.get(b["id"]) or []), repo) for b in builds]
+    for fact in out:
+        if needs_live_head(fact, facts):
+            fact["live_head"] = live_head(fact, repo)
+    return out
 
 
-def _plan(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
-    """`resume_plan` over facts read now; when the state is known, held Cards for a moved head are archived."""
+def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, finishing: bool) -> dict[str, Any]:
+    """Every fact `resume_plan` needs, read now from the board and the Decision Trail (git only for the fallback).
+    When ``finishing``, the Cards keyed to this pause's resume are this run's own (it archived every earlier one)."""
+    tasks = workstream_tasks(conn, workstream)
+    repo = repo_slug(workstream)
+    verify = [str(t["id"]) for t in unfinished_verify_cards(tasks)]
+    facts: dict[str, Any] = {
+        "pause_id": pause_id, "verify_cards": verify, "own": [c["card_id"] for c in started_cards(tasks, pause_id)] if finishing else [],
+        "held": [i for i in held_ids(conn, tasks) if i not in verify],
+        "blocked": [{"card_id": str(t["id"]), "block_reason": block_reason(conn, t["id"])} for t in work_cards(tasks)
+                    if t["status"] == "blocked" and not is_verify_card(t)],
+        "completed": _completed(workstream, tasks, repo), "landed": _landed(repo),
+        "restacks": _restacks(workstream, repo), "mv_failed": _mv_failed(workstream),
+        "pending_decisions": _pending_decisions(workstream)}
+    facts["builds"] = _builds(conn, tasks, repo, facts)
+    return facts
+
+
+def _plan(conn: sqlite3.Connection, workstream: str, pause_id: str, finishing: bool = False) -> dict[str, Any]:
+    """`resume_plan` over facts read now; when the state is known, every Verify Card it lists is archived, its reason
+    recorded on the Card first."""
     from hermes_cli import kanban_db
 
     try:
-        plan = resume_plan(_resume_facts(conn, workstream))
+        plan = resume_plan(_resume_facts(conn, workstream, pause_id, finishing))
     except (sqlite3.Error, OSError, ValueError) as exc:
         return {"state_unknown": True, "unknown": [f"the resume facts cannot be read ({exc})"]}
     if not plan["state_unknown"]:
         for item in plan["invalidated"]:
+            kanban_db.add_comment(conn, item["card_id"], PLUGIN_ID, item["reason"])
             kanban_db.archive_task(conn, item["card_id"])
     return plan
 
@@ -334,36 +356,33 @@ def _missing_reviewers(res: Mapping[str, Any]) -> list[str]:
             if isinstance(r, Mapping) and r.get("role") == "required" and not r.get("card_id")]
 
 
-def _start(workstream: str, pause_id: str, item: Mapping[str, Any], board: Optional[str]
-           ) -> tuple[list[dict[str, Any]], Optional[str]]:
-    """``(started Cards, why it is not finished or None)`` for one due Verification; every gate stays in
-    `spawn_verification_pair`, which creates its Cards under the hold Card (``resume_of``)."""
+def _start(workstream: str, pause_id: str, item: Mapping[str, Any], board: Optional[str]) -> Optional[str]:
+    """Create one fresh full round for a due Unit at its recorded head; returns why it is not complete, else ``None``.
+    Every gate stays in `spawn_verification_pair`, which creates the Cards under the hold Card (``resume_of``)."""
     target: dict[str, Any] = ({"pr_number": item["pr_number"]} if item.get("pr_number") is not None else
-                              {"branch": item["branch"], "head_sha": item["head_sha"],
-                               "base_branch": item.get("base_branch")})
+                              {"branch": item["branch"], "base_branch": item.get("base_branch")})
     try:
         res = facade().spawn_verification_pair(str(item.get("repo") or ""), workstream, impl_card_id=item["card_id"],
-                                               unit=item.get("unit"), board=board, resume_of=pause_id, **target)
-    except Exception as exc:  # nothing is final: the Verification stays due for the owner's next resume
-        return [], f"Verification for build {item['card_id']} was not created: {exc}"
+                                               unit=item.get("unit"), board=board, resume_of=pause_id,
+                                               head_sha=item["head_sha"], **target)
+    except Exception as exc:  # nothing is final: the Unit stays due for the owner's next resume
+        return f"Verification for build {item['card_id']} was not created: {exc}"
     if res.get("ok") is not True:
         why = res.get("error") or res.get("blocked_by") or "no Verification Card was created"
-        return [], f"Verification for build {item['card_id']} is waiting: {why}"
-    started = [{"card_id": c, "phase": p} for c, p in ((res.get("verify_code_task_id"), "verify-code"),
-                                                       (res.get("verify_behavior_task_id"), "verify-behavior")) if c]
+        return f"Verification for build {item['card_id']} at {item['head_sha']} is waiting: {why}"
     missing = _missing_reviewers(res)
-    return started, (f"Verification for build {item['card_id']} is missing required reviewer(s) "
-                     f"{', '.join(missing)}" if missing else None)
+    return (f"Verification for build {item['card_id']} is missing required reviewer(s) {', '.join(missing)}"
+            if missing else None)
 
 
 def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", board: Optional[str] = None
                       ) -> dict[str, Any]:
     """Resume one paused Workstream from the state it is in now (owner-only, exactly once).
 
-    Reads held Cards, branch heads, due Verification and pending decisions afresh; refuses (``blocked_by:
-    "state_unknown"``, still paused) when any cannot be read. Archives held Cards for a commit that is no longer the
-    branch head, creates each due Verification once under the hold Card, then, only when nothing is left, releases the
-    hold, unblocks the Cards the pause stopped and records one ``resume_workstream`` row. Otherwise it returns ``ok:
+    Reads the board and the Decision Trail afresh and refuses (``blocked_by: "state_unknown"``, still paused) when
+    any fact cannot be read. Archives every unfinished Verify Card created before it, starts one fresh full round per
+    due Unit at its recorded head under the hold Card, then, only when every round is complete, releases the hold,
+    unblocks the Cards the pause stopped and records one ``resume_workstream`` row. Otherwise it returns ``ok:
     false``, ``paused: true``, ``resume_incomplete: true`` and ``incomplete`` and records nothing; only the owner's
     next resume continues it. Approves nothing. A repeat returns ``already_resumed: true`` with the same decision."""
     refusal, clean_why = _preflight(workstream, why, "resume")
@@ -381,20 +400,21 @@ def _resume(workstream: str, why: Optional[str], actor: str, board: Optional[str
         done, row, plan = _prepare(conn, workstream)
     if done is not None:
         return done
-    started: list[dict[str, Any]] = []
+    handled: set[tuple[str, str]] = set()
     notes: dict[str, str] = {}
     for item in plan["start"]:  # outside the board lock: Mechanical Verification is slow and takes the lock itself
-        cards, note = _start(workstream, str(row["id"]), item, board)
-        started.extend(cards)
-        if note is not None:
+        note = _start(workstream, str(row["id"]), item, board)
+        if note is None:
+            handled.add((str(item["card_id"]), str(item["head_sha"])))
+        else:
             notes[str(item["card_id"])] = note
     with board_lock(board), open_board(board) as conn:
-        return _finish(conn, workstream, row, plan, started, notes, why, actor)
+        return _finish(conn, workstream, row, plan, handled, notes, why, actor)
 
 
 def _prepare(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[dict[str, Any]], Any, Any]:
     """Under the board lock: ``(final result, None, None)`` when there is nothing to resume here, else ``(None, pause
-    row, plan)`` with stale held Cards archived and the hold Card present for the Verification to create."""
+    row, plan)`` with every earlier unfinished Verify Card archived and the hold Card present for the fresh rounds."""
     state = read_state(conn, workstream)
     row = state["decision"]
     if not state["paused"]:
@@ -403,7 +423,7 @@ def _prepare(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[dict[s
         return _refused(workstream, f"Resume refused; the workstream stays paused: its pause {row['id']} holds board "
                         f"{row_board(row)}; run `hermes factonio resume {workstream}` on that board.",
                         paused=True), None, None
-    plan = _plan(conn, workstream)
+    plan = _plan(conn, workstream, str(row["id"]))
     if plan["state_unknown"]:
         raise CardStateUnknown("; ".join(plan["unknown"]), workstream)
     if plan["start"]:
@@ -411,19 +431,28 @@ def _prepare(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[dict[s
     return None, row, plan
 
 
+def _incomplete(plan: Mapping[str, Any], handled: set[tuple[str, str]], notes: dict[str, str]) -> list[str]:
+    """What keeps this resume from finishing: unknown facts and every due Unit this run did not fully start."""
+    due = [s for s in plan.get("start") or [] if (str(s["card_id"]), str(s["head_sha"])) not in handled]
+    return [*plan["unknown"],
+            *(notes.get(str(s["card_id"])) or f"Verification for build {s['card_id']} is still due" for s in due)]
+
+
 def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], first: Mapping[str, Any],
-            started: list[dict[str, Any]], notes: dict[str, str], why: Optional[str], actor: str) -> dict[str, Any]:
-    """Under the board lock: recompute the plan and release only when nothing is still due."""
+            handled: set[tuple[str, str]], notes: dict[str, str], why: Optional[str], actor: str) -> dict[str, Any]:
+    """Under the board lock: recompute the plan, archive every unfinished Verify Card this run did not create, and
+    release only when every due Unit got its full fresh round from this run."""
     state = read_state(conn, workstream)
     if not state["paused"] or str(state["decision"]["id"]) != str(row["id"]):
         plan: dict[str, Any] = {"start": [], "unknown": ["the pause changed while this resume ran"], "released": [],
-                                "invalidated": [], "next_steps": [], "pending_decisions": first["pending_decisions"]}
+                                "invalidated": [], "unblock": [], "next_steps": [],
+                                "pending_decisions": first["pending_decisions"]}
     else:
-        plan = _plan(conn, workstream)
-    incomplete = [*plan["unknown"], *(notes.get(str(s["card_id"])) or f"Verification for build {s['card_id']} is "
-                                      "still due" for s in plan.get("start") or [])]
+        plan = _plan(conn, workstream, str(row["id"]), finishing=True)
+    incomplete = _incomplete(plan, handled, notes)
     invalidated = list({i["card_id"]: i for i in [*first["invalidated"], *plan.get("invalidated", [])]}.values())
-    result = {"workstream": workstream, "decision_id": row["id"], "invalidated": invalidated, "started": started,
+    result = {"workstream": workstream, "decision_id": row["id"], "invalidated": invalidated,
+              "started": started_cards(workstream_tasks(conn, workstream), str(row["id"])),
               "pending_decisions": plan.get("pending_decisions", first["pending_decisions"]),
               "next_steps": list(plan.get("next_steps") or first["next_steps"])}
     if incomplete:
@@ -432,9 +461,10 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
                 "error": f"Resume incomplete; the workstream stays paused: {'; '.join(incomplete)}. Run "
                          f"`hermes factonio resume {workstream}` again."}
     released = list(plan["released"])
-    unblocked = release_holds(conn, workstream, summary=f"Workstream {workstream} resumed (pause {row['id']})")
+    unblocked = release_holds(conn, workstream, plan["unblock"],
+                              summary=f"Workstream {workstream} resumed (pause {row['id']})")
     evidence = {"pause_decision_id": row["id"], "board": row_board(row) or board_file(conn), "released": released,
-                "invalidated": invalidated, "started": started, "unblocked": unblocked,
+                "invalidated": invalidated, "started": result["started"], "unblocked": unblocked,
                 "pending_decisions": result["pending_decisions"], "next_steps": result["next_steps"]}
     resumed, written = record_pause_once(
         RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor,

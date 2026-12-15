@@ -238,7 +238,7 @@ class CardStateUnknown(CardCreationRefused):
 
 
 class BoardUnavailable(CardStateUnknown):
-    """``state_unknown``: `kanban.db` is missing, not a regular file, or changed while it was opened."""
+    """``state_unknown``: `kanban.db` is missing or not a regular file."""
 
 
 # ``(conn, workstream, resume_of) -> refusal or None``: the pause gate, installed once by the package
@@ -282,7 +282,7 @@ def created_in_this_hold() -> frozenset[str]:
     return frozenset(_thread_list(_CREATED))
 
 
-def _board_identity(path: Path) -> tuple[int, int]:
+def _require_board(path: Path) -> None:
     try:
         st = os.stat(path)
     except FileNotFoundError:
@@ -292,26 +292,23 @@ def _board_identity(path: Path) -> tuple[int, int]:
         raise BoardUnavailable(f"the board {path.name} is unreadable ({exc})") from None
     if not stat.S_ISREG(st.st_mode):
         raise BoardUnavailable(f"the board {path.name} is unreadable: not a regular file")
-    return st.st_dev, st.st_ino
 
 
 @contextmanager
 def open_board(board: Optional[str] = None) -> Iterator[Any]:
-    """Hermes's read-write connection to an existing `kanban.db`; raises `BoardUnavailable` instead of creating a
+    """Hermes's read-write connection to an existing `kanban.db`; raises `BoardUnavailable` instead of opening a
     missing board. `create_workstream_task` accepts only a connection opened here."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     path = resolve_kanban_db_path(board)
-    before = _board_identity(path)
+    # Known limit (issue #532): Hermes's open can create the file, so a board removed after this check and before
+    # the open may be re-created empty. Closing that window needs an open-without-create path in Hermes.
+    _require_board(path)
     with ExitStack() as stack:
         try:
             conn = stack.enter_context(connect_closing(board=board))
         except sqlite3.DatabaseError as exc:
             raise BoardUnavailable(f"the board {path.name} is corrupt ({exc})") from None
-        # shortcut: a board deleted between the stat and the open is re-created by Hermes and refused here; closing
-        # that gap needs a no-create open in Hermes's `connect`.
-        if _board_identity(path) != before:
-            raise BoardUnavailable(f"the board {path.name} was replaced while it was opened")
         _thread_list(_OPEN_BOARDS).append(id(conn))
         try:
             yield conn
@@ -329,7 +326,7 @@ def open_board_ro(board: Optional[str] = None) -> Iterator[sqlite3.Connection]:
     except sqlite3.Error as exc:
         raise BoardUnavailable(f"the board {path.name} is unreadable ({exc})") from None
     if conn is None:
-        _board_identity(path)  # missing: raises
+        _require_board(path)  # missing: raises
         raise BoardUnavailable(f"the board {path.name} is unreadable")
     with closing(conn):
         conn.row_factory = sqlite3.Row

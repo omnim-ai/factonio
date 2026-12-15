@@ -62,8 +62,10 @@ JOURNEY_ACCEPTANCE_SCHEMA_VERSION = 1
 PAUSE_WORKSTREAM_DECISION = "pause_workstream"
 RESUME_WORKSTREAM_DECISION = "resume_workstream"
 WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME_WORKSTREAM_DECISION)
-# Idempotency-key prefix of a pause's unassigned hold Card; one left open under a resume marks it unfinished.
+# Idempotency-key prefix of a pause's unassigned hold Card.
 PAUSE_HOLD_KEY_PREFIX = "factonio-pause:"
+# Idempotency-key prefix of a Verify Card the owner's resume creates: ``<prefix><pause id>:<run nonce>:...``.
+RESUME_CARD_KEY_PREFIX = "factonio-resume:"
 JOURNEY_ACCEPTANCE_ACTOR = "cli"  # only the owner CLI writes one
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 # Global `otlp_export` setting: which live pipeline-trace sinks run (`off` is the default).

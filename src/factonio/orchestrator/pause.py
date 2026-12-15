@@ -31,10 +31,11 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
+from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..trail.pause import TrailMissing, pause_row
 from ..trail.store import parse_iso, resolve_db_path, trail_db_exists, trail_writable
 from ..verification.panel import classify_phase
-from ..verification.pause import PAUSE_BLOCK_PREFIX, TERMINAL_STATUSES, pause_refusal, pause_state
+from ..verification.pause import TERMINAL_STATUSES, VERIFY_CARD_PHASES, pause_refusal, pause_state
 
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
          f"started_at, completed_at, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
@@ -78,6 +79,23 @@ def held_ids(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list[str]
     return [str(t["id"]) for t in holdable(tasks) if str(t["id"]) in linked]
 
 
+def is_verify_card(task: Mapping[str, Any]) -> bool:
+    return classify_phase(dict(task)) in VERIFY_CARD_PHASES
+
+
+def unfinished_verify_cards(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Every Verify Card of the Workstream that is neither ``done`` nor ``archived``, in creation order."""
+    return [t for t in work_cards(tasks) if t["status"] not in TERMINAL_STATUSES and is_verify_card(t)]
+
+
+def started_cards(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[dict[str, Any]]:
+    """``{card_id, phase}`` of the unfinished Verify Cards keyed to a resume of ``pause_id``. Each resume run archives
+    every earlier one before it creates its own, so these are the running resume's Cards."""
+    prefix = f"{RESUME_CARD_KEY_PREFIX}{pause_id}:"
+    return [{"card_id": str(t["id"]), "phase": classify_phase(dict(t))} for t in unfinished_verify_cards(tasks)
+            if str(t.get("idempotency_key") or "").startswith(prefix)]
+
+
 def row_board(row: Optional[Mapping[str, Any]]) -> Optional[str]:
     """The board (real path of its `kanban.db`) a pause row recorded, ``None`` when it names none."""
     evidence = row.get("evidence") if row is not None else None
@@ -96,12 +114,6 @@ def block_reason(conn: sqlite3.Connection, task_id: str) -> str:
 
     blocks = [e for e in kanban_db.list_events(conn, task_id) if e.kind == "blocked"]
     return str((blocks[-1].payload or {}).get("reason") or "") if blocks else ""
-
-
-def pause_blocked(conn: sqlite3.Connection, tasks: Iterable[Mapping[str, Any]]) -> list[str]:
-    """Work Cards whose latest block is the pause's own (``workstream_paused:``): the only blocks resume undoes."""
-    return [str(t["id"]) for t in work_cards(tasks)
-            if t["status"] == "blocked" and block_reason(conn, t["id"]).startswith(PAUSE_BLOCK_PREFIX)]
 
 
 # --- the one state read and the creation gate -----------------------------------------------------------------------
@@ -219,15 +231,14 @@ def hold_cards(conn: sqlite3.Connection, workstream: str, decision_id: str) -> l
     return held_ids(conn, workstream_tasks(conn, workstream))
 
 
-def release_holds(conn: sqlite3.Connection, workstream: str, *, summary: str) -> list[str]:
-    """Complete every open hold Card (Hermes's compare-and-set releases its children), then unblock the Cards that
-    stopped with a ``workstream_paused:`` reason; returns the unblocked Card ids."""
+def release_holds(conn: sqlite3.Connection, workstream: str, unblock: Iterable[str], *, summary: str) -> list[str]:
+    """Complete every open hold Card (Hermes's compare-and-set releases its children), then unblock the ``unblock``
+    Cards (those `resume_plan` found stopped with a ``workstream_paused:`` reason); returns the unblocked Card ids."""
     from hermes_cli import kanban_db
 
     for hold_id in open_holds(workstream_tasks(conn, workstream)):
         kanban_db.complete_task(conn, hold_id, result="resumed", summary=summary)
-    return [card for card in pause_blocked(conn, workstream_tasks(conn, workstream))
-            if kanban_db.unblock_task(conn, card)]
+    return [card for card in unblock if kanban_db.unblock_task(conn, card)]
 
 
 # --- read-only status ------------------------------------------------------------------------------------------------

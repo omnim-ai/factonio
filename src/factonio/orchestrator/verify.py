@@ -19,6 +19,7 @@ from ..foundation.store_kanban import (
 )
 from ..trail import record_transition, scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
+from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
 from .common import (
     facade,
@@ -78,16 +79,15 @@ def mechanical_only_receipt(
     return scrub_mechanical_checks_receipt(fast_path)
 
 
-def _seeded(ctx: Mapping[str, Any], *lane: Any) -> Optional[str]:
-    """For the owner's resume (``resume_of``), a digest of the round's identity (repository, Workstream, Unit, target,
-    head commit) and ``lane`` (title and skill: phase, Panel vendor or reviewer id), never a pause or resume id, a
-    model, a provider or an effort; ``None`` otherwise or without a head. A re-run resume replays the same Cards."""
-    target = ctx["target_info"]
-    if ctx.get("resume_of") is None or not target.get("head_sha"):
+def _resume_key(ctx: Mapping[str, Any], title: str, skill: str) -> Optional[str]:
+    """For the owner's resume (``resume_of``), the Card's idempotency key: the pause, this run's nonce, the Unit, the
+    head and a digest of the lane (title and skill), never a model, provider or effort. The nonce makes it unique to
+    the run, so Hermes never returns a Card created before it (it replays any unarchived Card for a known key)."""
+    if ctx.get("resume_of") is None:
         return None
-    where = f"pr:{ctx['pr']}" if ctx["pr"] is not None else f"branch:{target['branch']}"
-    identity = (ctx["full_repo"], ctx["workstream"], ctx.get("unit") or "", where, target["head_sha"], *lane)
-    return hashlib.sha256("\0".join(map(str, identity)).encode()).hexdigest()
+    lane = hashlib.sha256(f"{title}\0{skill}".encode()).hexdigest()[:12]
+    return (f"{RESUME_CARD_KEY_PREFIX}{ctx['resume_of']}:{ctx['resume_nonce']}:{ctx.get('unit') or '-'}:"
+            f"{ctx['target_info'].get('head_sha') or '-'}:{lane}")
 
 
 def _parents(ctx: Mapping[str, Any], conn: Any) -> list[str]:
@@ -102,9 +102,7 @@ def _parents(ctx: Mapping[str, Any], conn: Any) -> list[str]:
 
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
                        model: dict[str, Any]) -> str:
-    """One Verification Card. In a resume's start each Card is keyed by the round's identity and its lane, so repeating
-    an interrupted round returns the Cards that already exist and creates only the missing ones."""
-    key = _seeded(ctx, title, skill)
+    """One Verification Card; under the owner's resume, a child of the pause hold Card keyed by `_resume_key`."""
     return create_workstream_task(
         conn,
         title=title,
@@ -124,7 +122,7 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
         board=ctx["board"],
         completion_contract="local-only",
         resume_of=ctx.get("resume_of"),
-        idempotency_key=f"factonio-verify:{key[:32]}" if key else None,
+        idempotency_key=_resume_key(ctx, title, skill),
     )
 
 
@@ -350,7 +348,7 @@ def spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], entr
 def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optional[dict[str, Any]],
                        specialists: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """One Code Check + Behavior Check pair per panel member under a shared ``panel_id`` (rigor=high)."""
-    panel_id = f"vp_{(_seeded(ctx, 'panel') or uuid.uuid4().hex)[:10]}"
+    panel_id = f"vp_{uuid.uuid4().hex[:10]}"
     diff_suffix, bb_suffix = mode_sections(mode)
     suffixes = (ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
     bodies = [panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
@@ -466,9 +464,8 @@ def spawn_verification_pair(
     The Workstream's state is read first (`require_known_state`): when it is unknown, ``CardStateUnknown`` is raised
     before any Trail row or Mechanical Verification. Every Card of the round is created in one `kanban_spawn_lock`
     hold, where the Card creation point refuses (`CardCreationRefused`, a ``ValueError``) a paused Workstream, so a
-    pause recorded while the gate ran creates no Card. ``resume_of`` (the owner's resume of that pause) creates the
-    Cards under the pause hold Card and keys each by repository, Workstream, Unit, target, head and lane, so a repeat
-    creates only the Cards an interrupted round is missing.
+    pause recorded while the gate ran creates no Card. ``resume_of`` (the owner's resume of that pause) creates a
+    fresh full round under the pause hold Card, each Card keyed uniquely to this call (`_resume_key`).
     """
     validate_workstream_slug(workstream)
     require_known_state(workstream, board)
@@ -507,10 +504,10 @@ def spawn_verification_pair(
     ctx = verify_context(repo, workstream, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
                          unit=clean_unit)
-    ctx["resume_of"] = resume_of
+    ctx["resume_of"], ctx["resume_nonce"] = resume_of, uuid.uuid4().hex[:12]
     plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
-    receipt = None if panel is not None else mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
     with board_lock(board):
         if panel is not None:
             return mv_spawned(spawn_panel_verify(ctx, panel, mode, plan), gate)
+        receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
         return mv_spawned(spawn_standard_verify(ctx, mode, receipt, plan), gate)
