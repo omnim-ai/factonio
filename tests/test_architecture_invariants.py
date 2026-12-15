@@ -791,6 +791,8 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "metrics.build_progress": frozenset(),
     "verification.land_gate": frozenset(),
     "verification.deferred_criteria": frozenset(),
+    "verification.findings_ledger": frozenset(),
+    "verification.rounds": frozenset(),
 }
 
 
