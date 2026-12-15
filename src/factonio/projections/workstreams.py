@@ -43,6 +43,7 @@ from ..metrics.workstream_summary import (
     settled_gate_snapshot,
     strip_tags,
     unit_gate_snapshot,
+    unit_rounds,
     workstream_projection,
 )
 from ..repos.forge import change_url, repo_forge_id
@@ -295,21 +296,22 @@ def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[s
             "framing_steps": framing.with_needs(detail["framing_steps"], detail["framing_cards"], framing_items)}
 
 
-def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> dict[str, Any]:
+def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
+                 rounds: Optional[Sequence[Sequence[Card]]] = None) -> dict[str, Any]:
     gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
-    flow, roots = stage_flow(unit, gate), facts.host_roots
+    flow, roots = stage_flow(unit, gate, rounds), facts.host_roots
     key = served_text(unit["key"], roots=roots)
     detail = {
         "key": key or "unit", "title": served_text(unit["title"], TITLE_MAX_CHARS, roots) or key or "Unit",
         "state": unit["state"], "spine": [s["status"] for s in flow], "badge": unit["badge"], "tone": unit["tone"],
         "change": change_view(unit, facts), "featured_stage": featured_stage(flow),
         "fast_path": mv_receipt(unit).get("blackbox_mode") == BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
-        "retry": retry_view(unit["cards"], facts.meta.get("max_retries")),
+        "retry": retry_view(unit["cards"], facts.meta.get("max_retries"), rounds),
         "stage_flow": flow, "checks": checks_view(unit, gate, roots),
         "merge_gate": merge_gate_view(
             unit, settled_gate_snapshot(unit, facts.meta.get("change_gates")) if unit["merged"] else gate,
             unit_policy(unit, facts)[1]),
-        "rounds": rounds_view(unit["cards"], facts.timers, roots), "panel": panel_view(unit, panels, roots),
+        "rounds": rounds_view(unit["cards"], facts.timers, roots, rounds), "panel": panel_view(unit, panels, roots),
         "countersign": {"id": safe_card_id(unit["countersign_id"]) or "unknown", "panel_id": unit["covered_panel_id"]}
         if unit["countersigned"] else None,
         "actions": unit["actions"], **unit_timers(unit["cards"], facts.timers), "need": None,
@@ -385,8 +387,10 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     rows = facts.meta.get("governing_trail")
     summary, units, panels = workstream_projection(facts.workstream, facts.cards, facts.meta, rows,
                                                    arenas=facts.arenas)
+    rounds = [unit_rounds(u["cards"]) for u in units]  # each unit's rounds, read by its actions and its detail
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels)} for u in units]
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r)}
+        for u, r in zip(units, rounds, strict=True)]
     closed = summary["closed"] is True
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
@@ -400,7 +404,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "repo": served_text(summary["repo"], roots=facts.host_roots),
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "tone": STATUS_TONES[status], "framing": summary["framing"],
-        "units": [_unit_detail(u, facts, panels) for u in unit_rows],
+        "units": [_unit_detail(u, facts, panels, r) for u, r in zip(unit_rows, rounds, strict=True)],
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),

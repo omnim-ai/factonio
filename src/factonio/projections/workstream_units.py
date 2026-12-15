@@ -210,15 +210,17 @@ def _gate_ended(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], stat
     return epoch_ms(_mapping(gate["snapshot"]).get("checked_at")) if gate is not None and settled else None
 
 
-def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]],
+               rounds: Optional[Sequence[Sequence[Card]]] = None) -> list[dict[str, Any]]:
     """The unit's 4 stages (`taxonomy.STAGES` after Define/Design) with a `STAGE_STATES` status each; Mechanical
-    Verification is timed by its receipt and the Merge Gate from the end of AI Verification to its settled snapshot."""
+    Verification is timed by its receipt and the Merge Gate from the end of AI Verification to its settled snapshot
+    (``rounds``: the unit's `unit_rounds`, when already computed)."""
     cards = sorted(unit["cards"], key=chrono_key)
     checks = unit["checks"]
     mechanical = ("skipped" if unit["merged"] else "pending") if checks is None else \
         _CHECK_STAGE.get(str(checks.get("status")), "pending")
     (build, b_label), (mv, mv_label), (ai, ai_label), (mg, mg_label) = UNIT_STAGES
-    ai_status, ai_started, ai_ended = _ai_stage(unit, unit_rounds(cards))
+    ai_status, ai_started, ai_ended = _ai_stage(unit, unit_rounds(cards) if rounds is None else rounds)
     gate_status = _gate_stage(unit, gate)
     return [
         stage_row(build, b_label, *_build_stage(cards)),
@@ -351,11 +353,11 @@ def round_verdicts(rnd: Sequence[Card], unit_cards: Sequence[Card], roots: Seque
 
 
 def rounds_view(cards: Sequence[Card], timers: Mapping[str, tuple[Optional[int], Optional[int]]],
-                roots: Sequence[str] = ()) -> list[dict[str, Any]]:
+                roots: Sequence[str] = (), rounds: Optional[Sequence[Sequence[Card]]] = None) -> list[dict[str, Any]]:
     """Every round oldest first with its cards, fail-closed verdict per verify phase and integer wall duration; each
     round's verdicts fold only its own cards (a same-round rerun supersedes, a later round never erases them)."""
     out = []
-    for index, rnd in enumerate(unit_rounds(cards), start=1):
+    for index, rnd in enumerate(unit_rounds(cards) if rounds is None else rounds, start=1):
         started = min((m for c in rnd if (m := epoch_ms(c.get("created_at")))), default=None)
         ends = [epoch_ms(c.get("completed_at")) if c.get("status") == "done" else None for c in rnd]
         ended = max(e for e in ends if e is not None) if ends and all(ends) else None
