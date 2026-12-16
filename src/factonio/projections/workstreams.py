@@ -108,6 +108,7 @@ from .workstream_units import (
     rounds_view,
     safe_card_id,
     served_panel_id as served_panel_id,
+    settled_cards,
     stage_flow,
     stage_row,
     unit_activity,
@@ -174,13 +175,6 @@ def awaits_reply(card: Card) -> bool:
     """The `/v2` reply predicate: a ``blocked`` or ``triage`` needs-input card (`needs_input` keeps the v1
     ``blocked``-only rule of the collapsed header)."""
     return card.get("status") in ("blocked", "triage") and card.get("block_kind") == "needs_input"
-
-
-def settled_cards(units: Sequence[Mapping[str, Any]], snapshots: Any) -> set[int]:
-    """``id()`` of every card of a Unit whose Change is settled by its resolved lifecycle (`change_lifecycle`): the
-    Trail fold, or merged on the forge outside Factonio. A Trail-merged Unit that `lifecycle_unit` serves non-merged
-    for lack of a servable Change stays settled here: that downgrade only withholds the merged claim."""
-    return {id(c) for u in units if change_lifecycle(u, snapshots) == "merged" for c in u["cards"]}
 
 
 def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], trail_rows: Any, *,
