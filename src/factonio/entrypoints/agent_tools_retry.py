@@ -13,7 +13,7 @@ from ..config.config import in_worker_context, is_worker_profile
 from ..orchestrator.retry_limit import OWNER_SURFACES, load_assessment_card, record_retry_decision
 from ..verification.retry_assessment import OUTCOMES, assessment_handoff_failures, ledger_open_code_ids
 from .agent_tools_common import UNIT_SCHEMA
-from .agent_tools_policy import decide_policy_gate, escalation_rule_key, registered_entry
+from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
 
 RECORD_RETRY_DECISION = "factonio_record_retry_decision"
 _DECISION_FIELDS = ("workstream", "assessment_card_id", "choice", "why")
@@ -73,9 +73,7 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
     if decision != "approve" or key is None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} {_block_reason(is_worker, decision)}. "
                                               f"The owner runs {OWNER_SURFACES}."}
-    rule_key = escalation_rule_key(key)
-    register(f"plugin_rule:{rule_key}", key)
-    return {"action": "approve", "message": _approval_message(key), "rule_key": rule_key}
+    return approve_directive(key, _approval_message(key), register)
 
 
 def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any, ...]], bool]) -> dict[str, Any]:
@@ -112,6 +110,6 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     if not failures:
         return None
     return {"action": "block", "message": (
-        "BLOCKED: kanban_complete of a Retry-limit assessment Card needs metadata with exactly one outcome and its "
-        f"why and, for complete_fix, the full inventory: {'; '.join(failures)}. Fix the metadata and "
+        "BLOCKED: kanban_complete of a Retry-limit assessment Card needs metadata with exactly one outcome, its why, "
+        f"a recommendation and, for complete_fix, the full inventory: {'; '.join(failures)}. Fix the metadata and "
         "retry kanban_complete.")}

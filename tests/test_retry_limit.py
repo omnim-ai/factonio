@@ -31,9 +31,9 @@ def decision(did: str, choice: str, *, unit: Optional[str] = "u1", card_id: str 
             "evidence": {"schema": 1, "unit": unit, "choice": choice, "assessment_card_id": card_id, **ev}}
 
 
-def build(stamp: Optional[str] = None) -> dict[str, Any]:
+def build(stamp: Optional[str] = None, card_id: str = "b") -> dict[str, Any]:
     header = ra.retry_decision_stamp_line(stamp) if stamp else ""
-    return {"id": "b", "body": f"## Factonio Build Card\n{header}\n## Unit\nwork\n- Retry decision: `{D2}`\n"}
+    return {"id": card_id, "phase": "build", "body": f"## Factonio Build Card\n{header}\n## Unit\nwork\n- Retry decision: `{D2}`\n"}
 
 
 class TestStampsAndDecisions(unittest.TestCase):
@@ -62,9 +62,10 @@ class TestStampsAndDecisions(unittest.TestCase):
 
 class TestRetryAllowance(unittest.TestCase):
     def allowance(self, builds: list[dict[str, Any]], dec: Optional[dict[str, Any]], amended: bool = False,
-                  budget: tuple[bool, str] = (False, "Retry budget exhausted")) -> dict[str, Any]:
+                  budget: tuple[bool, str] = (False, "Retry budget exhausted"),
+                  runs: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         gov = ra.governing_decision([dec], "u1") if dec else None
-        return ra.retry_allowance(builds, 2, gov, amended, budget=budget)
+        return ra.retry_allowance(builds, 2, gov, amended, budget=budget, runs=runs or {})
 
     def test_without_a_decision_the_existing_budget_decides_and_its_refusal_is_the_limit(self):
         self.assertEqual(self.allowance([], None, budget=(True, "")),
@@ -85,14 +86,26 @@ class TestRetryAllowance(unittest.TestCase):
             with self.subTest(choice=choice):
                 waiting = self.allowance([build()], decision(D1, choice))
                 self.assertEqual((waiting["allowed"], waiting["awaiting"]), (False, "amendment"))
-                self.assertTrue(self.allowance([build(D1)] * 2, decision(D1, choice), amended=True)["allowed"])
-                spent = self.allowance([build(D1)] * 3, decision(D1, choice), amended=True)
+                stamped = [build(D1, f"b{n}") for n in range(3)]
+                self.assertTrue(self.allowance(stamped[:2], decision(D1, choice), amended=True)["allowed"])
+                spent = self.allowance(stamped, decision(D1, choice), amended=True)
                 self.assertEqual((spent["allowed"], spent["limit"]), (False, True))
 
     def test_an_amended_approach_without_a_positive_limit_allows_nothing(self):
         gov = ra.governing_decision([decision(D1, "different_approach")], "u1")
-        self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""))["allowed"])
-        self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""))["allowed"])
+        self.assertFalse(ra.retry_allowance([], None, gov, True, budget=(True, ""), runs={})["allowed"])
+        self.assertFalse(ra.retry_allowance([], 0, gov, True, budget=(True, ""), runs={})["allowed"])
+
+    def test_an_amended_budget_counts_dispatcher_reruns_of_stamped_builds_except_interruptions(self):
+        crashed, limited = {"outcome": "crashed"}, {"outcome": "rate_limited"}
+        for choice in ra.AMENDMENT_CHOICES:
+            with self.subTest(choice=choice):
+                rerun = self.allowance([build(D1)], decision(D1, choice), True, runs={"b": [crashed] * 3})
+                self.assertEqual((rerun["allowed"], rerun["limit"], rerun["decision_id"]), (False, True, D1))
+                self.assertIn("Retry budget exhausted: 2 of 2 retries used", rerun["reason"])
+                spared = self.allowance([build(D1)], decision(D1, choice), True, runs={"b": [crashed, limited, limited]})
+                self.assertTrue(spared["allowed"])
+                self.assertTrue(self.allowance([build(D2)], decision(D1, choice), True, runs={"b": [crashed] * 3})["allowed"])
 
     def test_assessment_needs_a_done_newest_build_with_evidence_and_no_unfinished_verify(self):
         done = {"id": "b", "status": " Done "}
@@ -130,12 +143,13 @@ class TestAssessmentOutcome(unittest.TestCase):
 
     def test_exactly_one_outcome_with_a_why_and_a_complete_inventory_for_complete_fix(self):
         ids = ["t_c#1", "d_1#2"]
-        ok = {"outcome": "complete_fix", "why": "w", "inventory": [item("t_c#1"), item("d_1#2")]}
+        ok = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_c#1"), item("d_1#2")]}
         self.assertEqual(ra.assessment_handoff_failures(ok, ids), [])
-        self.assertEqual(ra.assessment_handoff_failures({"outcome": "spec_conflict", "why": "w"}, ids), [])
+        self.assertEqual(ra.assessment_handoff_failures({"outcome": "spec_conflict", "why": "w", "recommendation": "r"},
+                                                        ids), [])
         cases = {
             "metadata.outcome": [None, {}, {"outcome": "complete_fix,spec_conflict", "why": "w"}, {"why": "w"}],
-            "metadata.why": [{"outcome": "spec_conflict", "why": "  "}, {"outcome": "spec_conflict"}],
+            "metadata.why": [{**ok, "why": "  "}, {"outcome": "spec_conflict", "recommendation": "r"}],
             "non-empty inventory": [{"outcome": "complete_fix", "why": "w"}, {**ok, "inventory": []}],
             "miss open-code ledger ids: d_1#2": [{**ok, "inventory": [item("t_c#1")]}],
             "inventory[0] must be an object": [{**ok, "inventory": ["t_c#1", item(*ids)]}],
@@ -147,6 +161,33 @@ class TestAssessmentOutcome(unittest.TestCase):
             for meta in metas:
                 with self.subTest(meta=meta):
                     self.assertIn(needle, " ".join(ra.assessment_handoff_failures(meta, ids)))
+
+    def test_every_outcome_needs_a_non_blank_text_recommendation(self):
+        ids = ["t_c#1"]
+        for outcome in ra.OUTCOMES:
+            meta = {"outcome": outcome, "why": "w", "recommendation": "r", "inventory": [item(*ids)]}
+            self.assertEqual(ra.assessment_handoff_failures(meta, ids), [], outcome)
+            for bad in ({"recommendation": ""}, {"recommendation": " \n"}, {"recommendation": None},
+                        {"recommendation": 3}, {"recommendation": ["r"]}):
+                with self.subTest(outcome=outcome, bad=bad):
+                    failures = ra.assessment_handoff_failures({**meta, **bad}, ids)
+                    self.assertEqual(failures, ["metadata.recommendation must be a non-blank string"])
+            missing = {k: v for k, v in meta.items() if k != "recommendation"}
+            self.assertEqual(ra.assessment_handoff_failures(missing, ids),
+                             ["metadata.recommendation must be a non-blank string"])
+
+    def test_the_owners_complete_fix_needs_the_full_inventory_whatever_the_outcome(self):
+        ids = ["t_c#1", "d_1#2"]
+        for outcome in ra.OUTCOMES[1:]:
+            meta = {"outcome": outcome, "why": "w", "recommendation": "r"}
+            with self.subTest(outcome=outcome):
+                self.assertEqual(ra.retry_choice_failures(meta, ids, outcome), [])
+                self.assertIn("non-empty inventory", " ".join(ra.retry_choice_failures(meta, ids, "complete_fix")))
+                partial = {**meta, "inventory": [item("t_c#1")]}
+                self.assertIn("miss open-code ledger ids: d_1#2",
+                              " ".join(ra.retry_choice_failures(partial, ids, "complete_fix")))
+                self.assertEqual(ra.retry_choice_failures({**meta, "inventory": [item(*ids)]}, ids, "complete_fix"), [])
+        self.assertIn("metadata.outcome", " ".join(ra.retry_choice_failures({}, ids, "verification_problem")))
 
     def test_fix_inventory_and_assessment_card_render_scrubbed(self):
         inv = ra.render_fix_inventory([item("t_c#1", violation=f"see {HIDDEN}", fix="multi\nline")], "because\nso")
@@ -381,27 +422,31 @@ class TestOwnerDecision(unittest.TestCase):
             with self.subTest(choice=choice), isolated_hermes_home() as home:
                 _register(home, max_retries=1)
                 assess_id = self._assessed(tools)
-                _complete(assess_id, {"outcome": "spec_conflict", "why": "w"})
+                _complete(assess_id, {"outcome": "spec_conflict", "why": "w", "recommendation": "r"})
                 self.assertEqual(self._decide(assess_id, choice, "--confirm")[0], 0)
                 before = set(_cards())
                 out = _spawn(tools)
                 self.assertEqual((out["ok"], out["retry_limit"]["awaiting"]), (False, awaiting))
                 self.assertEqual(set(_cards()), before)
 
+    def _amended(self, tools: dict[str, Any]) -> str:
+        """A done ``different_approach`` assessment, the owner's decision on it and its done amendment Card."""
+        assess_id = self._assessed(tools)
+        _complete(assess_id, {"outcome": "different_approach", "why": "w", "recommendation": "r"})
+        decision_id = json.loads(self._decide(assess_id, "different_approach", "--confirm")[1])["decision_id"]
+        amend = card("t_am", "build", 20, status="running")
+        amend.update(title="[define] [amend] x", skills=json.dumps(["factonio:define"]),
+                     body=f"## Factonio Define Card\n- Amendment for decision: `{decision_id}`\n\n## Brief\nx\n")
+        _seed([amend], {})
+        self.assertEqual(_spawn(tools)["retry_limit"]["awaiting"], "amendment")
+        _complete("t_am", {})
+        return decision_id
+
     def test_a_done_amendment_card_unlocks_a_fresh_budget_under_the_decision(self):
         tools = _tools()
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
-            assess_id = self._assessed(tools)
-            _complete(assess_id, {"outcome": "different_approach", "why": "w"})
-            decision_id = json.loads(self._decide(assess_id, "different_approach", "--confirm")[1])["decision_id"]
-            amend = card("t_am", "build", 20, status="running")
-            amend.update(title="[define] [amend] x", skills=json.dumps(["factonio:define"]),
-                         body=f"## Factonio Define Card\n- Amendment for decision: `{decision_id}`\n\n## Brief\nx\n")
-            _seed([amend], {})
-            out = _spawn(tools)
-            self.assertEqual(out["retry_limit"]["awaiting"], "amendment")
-            _complete("t_am", {})
+            decision_id = self._amended(tools)
             first = _spawn(tools)
             self.assertIs(first["ok"], True, first)
             self.assertEqual(ra.parse_retry_decision_stamp(_cards()[first["task_id"]]["body"]), decision_id)
@@ -409,6 +454,43 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertIs(_spawn(tools)["ok"], True)  # max_retries + 1 Builds under the decision
             spent = _spawn(tools)["retry_limit"]
             self.assertEqual((spent["decision_id"], spent["awaiting"]), (decision_id, "verify"))
+
+    def test_a_re_run_stamped_build_spends_the_fresh_budget(self):
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            decision_id = self._amended(tools)
+            first = _spawn(tools)["task_id"]
+            with contextlib.closing(_db()) as conn, conn:
+                for outcome in ("crashed", "crashed"):
+                    conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome) "
+                                 "VALUES (?, 'factonio', 'failed', 1, 2, ?)", (first, outcome))
+            before = set(_cards())
+            spent = _spawn(tools)
+            self.assertIs(spent["ok"], False, spent)
+            self.assertEqual(spent["retry_limit"]["decision_id"], decision_id)
+            self.assertIn("Retry budget exhausted", spent["error"])
+            self.assertEqual(set(_cards()), before)
+
+    def test_complete_fix_is_refused_on_an_assessment_without_a_full_inventory(self):
+        from factonio.orchestrator.retry_limit import record_retry_decision
+
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            assess_id = self._assessed(tools)
+            meta = {"outcome": "different_approach", "why": "w", "recommendation": "r"}
+            for inventory, needle in (([], "non-empty inventory"), ([item("t_c1#1")], "t_c1#2, t_c2#1")):
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("DELETE FROM task_runs WHERE task_id = ?", (assess_id,))
+                _complete(assess_id, {**meta, "inventory": inventory})
+                with self.subTest(inventory=inventory), \
+                        self.assertRaisesRegex(ValueError, f"no valid outcome for complete_fix.*{needle}"):
+                    record_retry_decision(REPO, WS, "u1", assess_id, "complete_fix", "w", actor="cli")
+            code, out = self._decide(assess_id, "complete_fix", "--confirm")
+            self.assertEqual(code, 1, out)
+            self.assertEqual(_rows("retry_limit_decision"), [])
+            self.assertEqual(self._decide(assess_id, "different_approach", "--confirm")[0], 0)
 
     def test_cli_is_refused_inside_a_kanban_worker_run(self):
         tools = _tools()
@@ -517,6 +599,12 @@ class TestAssessmentCompletionGate(unittest.TestCase):
                         self.assertIn("assessment Card", out["message"])
                 self.assertIsNone(hook(tool_name="kanban_complete", args={"summary": "s", "metadata": good}))
                 self.assertIsNone(hook(tool_name="kanban_complete", args={"metadata": json.dumps(good)}))
+                for outcome, bad in ((o, b) for o in ra.OUTCOMES for b in (None, "", "  ", 7)):
+                    meta = {**good, "outcome": outcome, "recommendation": bad}
+                    for sent in (meta, {k: v for k, v in meta.items() if k != "recommendation"}):
+                        with self.subTest(outcome=outcome, sent=sent):
+                            out = hook(tool_name="kanban_complete", args={"summary": "s", "metadata": sent})
+                            self.assertIn("metadata.recommendation", (out or {}).get("message", ""))
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_b2"}):
                 self.assertIsNone(hook(tool_name="kanban_complete", args={"summary": "s", "metadata": {}}))
 

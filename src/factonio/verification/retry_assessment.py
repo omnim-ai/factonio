@@ -4,10 +4,14 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Allowance** (`retry_allowance`): with no governing decision the existing budget (`check_unit_retry_budget`)
   decides. The governing decision is the Unit's newest valid ``retry_limit_decision`` row (`governing_decision`):
   ``complete_fix`` allows exactly one Build stamped with it, ``verification_problem`` none, ``different_approach`` /
-  ``spec_conflict`` none until a Card stamped ``- Amendment for decision:`` with it is ``done``, then ``max_retries``
-  Retries after the first. A refusal that is not the owner's choice is the **limit**: the shell then assesses.
-- **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why``; ``complete_fix`` also
-  needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger (`ledger_open_code_ids`).
+  ``spec_conflict`` none until a Card stamped ``- Amendment for decision:`` with it is ``done``, then the existing
+  budget (`summarize_unit_retries` / `check_unit_retry_budget`) over only the Builds stamped with it: a fresh
+  ``max_retries`` Retries after the first. A refusal that is not the owner's choice is the **limit**: the shell then
+  assesses.
+- **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
+  ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
+  (`ledger_open_code_ids`). The owner's ``complete_fix`` needs that inventory whatever the outcome
+  (`retry_choice_failures`).
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one.
 """
 
@@ -19,7 +23,9 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import ASSESS_PHASE, contains_holdout_reference
 from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
-from .panel import classify_phase_from_card, parse_json_dict, parse_unit_slug
+from .panel import (
+    check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
+)
 from .panel_parts.stamps import card_header_block
 from .rounds import board_order
 
@@ -133,36 +139,51 @@ def _stamped(builds: Sequence[Mapping[str, Any]], decision_id: str) -> int:
     return sum(1 for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id)
 
 
-def _decision_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[int],
+def _fresh_budget(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
+                  decision_id: str) -> tuple[bool, str]:
+    """The existing Retry accounting over only the Builds stamped with ``decision_id``: dispatcher re-runs spend it,
+    proven interruptions do not."""
+    if type(max_retries) is not int or max_retries <= 0:
+        return False, f"max_retries {max_retries!r} is not a positive integer"
+    stamped = [b for b in builds if parse_retry_decision_stamp(b.get("body")) == decision_id]
+    entries = summarize_unit_retries(stamped, runs, max_retries=max_retries, implicit_unit=True)["by_unit"]
+    return check_unit_retry_budget(next(iter(entries.values()), None), max_retries)
+
+
+def _decision_allowance(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], max_retries: Optional[int],
                         decision: Mapping[str, Any], amendment_done: bool) -> dict[str, Any]:
-    choice, stamped = decision["choice"], _stamped(builds, decision["id"])
+    choice = decision["choice"]
     if choice == "verification_problem":
         return _verdict(False, "the owner chose verification_problem: the fix is in verification, not a Build",
                         awaiting="none", decision=decision)
     if choice in AMENDMENT_CHOICES and not amendment_done:
         return _verdict(False, f"the owner chose {choice}: a Build waits for the done amendment Card stamped with "
                                f"decision {decision['id']}", awaiting="amendment", decision=decision)
-    allowance = 1 if choice == "complete_fix" else (max_retries + 1 if type(max_retries) is int and max_retries > 0
-                                                    else 0)
-    if stamped < allowance:
+    if choice == "complete_fix":
+        stamped = _stamped(builds, decision["id"])
+        allowed, why = stamped < 1, f"{stamped} of 1"
+    else:
+        allowed, why = _fresh_budget(builds, runs, max_retries, decision["id"])
+    if allowed:
         return _verdict(True, "", decision=decision)
-    return _verdict(False, f"the Builds the owner's {choice} decision {decision['id']} allows are spent "
-                           f"({stamped} of {allowance})", limit=True, decision=decision)
+    return _verdict(False, f"the Builds the owner's {choice} decision {decision['id']} allows are spent ({why})",
+                    limit=True, decision=decision)
 
 
 def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[int],
                     decision: Optional[Mapping[str, Any]], amendment_done: bool, *,
-                    budget: tuple[bool, str]) -> dict[str, Any]:
+                    budget: tuple[bool, str], runs: Mapping[str, Any]) -> dict[str, Any]:
     """May another Build Card of the Unit be spawned? ``{allowed, reason, awaiting, limit, decision_id}``.
 
-    ``builds`` are the Unit's Build Cards, ``decision`` its `governing_decision`, ``amendment_done`` whether a
-    ``done`` Card carries that decision's amendment stamp and ``budget`` the `check_unit_retry_budget` result.
+    ``builds`` are the Unit's Build Cards, ``runs`` the ``task_runs`` by Card id, ``decision`` its
+    `governing_decision`, ``amendment_done`` whether a ``done`` Card carries that decision's amendment stamp and
+    ``budget`` the `check_unit_retry_budget` result.
     ``limit`` marks a refusal the assessment flow answers; ``awaiting`` names the owner's choice that refuses.
     """
     if decision is None:
         allowed, reason = budget
         return _verdict(allowed, reason, limit=not allowed)
-    return _decision_allowance(builds, max_retries, decision, amendment_done)
+    return _decision_allowance(builds, runs, max_retries, decision, amendment_done)
 
 
 def can_assess(newest_build: Optional[Mapping[str, Any]], *, has_evidence: bool, unfinished: Sequence[str]) -> bool:
@@ -214,8 +235,18 @@ def assessment_handoff_failures(metadata: Any, open_code_ids: Sequence[str]) -> 
     outcome = meta.get("outcome")
     if outcome not in OUTCOMES:
         return [f"metadata.outcome must be exactly one of {', '.join(OUTCOMES)}"]
-    out = ["metadata.why must be a non-blank string"] if _blank(meta.get("why")) else []
+    out = [f"metadata.{key} must be a non-blank string" for key in ("why", "recommendation") if _blank(meta.get(key))]
     if outcome == "complete_fix":
+        out += _inventory_failures(meta.get("inventory"), open_code_ids)
+    return out
+
+
+def retry_choice_failures(metadata: Any, open_code_ids: Sequence[str], choice: str) -> list[str]:
+    """Why the owner cannot record ``choice`` on an assessment with this completion ``metadata`` (``[]``: can):
+    a valid outcome, and for ``complete_fix`` the complete inventory whatever outcome the assessment recommended."""
+    out = assessment_handoff_failures(metadata, open_code_ids)
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    if choice == "complete_fix" and meta.get("outcome") != "complete_fix":
         out += _inventory_failures(meta.get("inventory"), open_code_ids)
     return out
 

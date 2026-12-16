@@ -23,10 +23,10 @@ from ..verification.panel import (
     card_targets, check_unit_retry_budget, classify_phase_from_card, summarize_unit_retries,
 )
 from ..verification.retry_assessment import (
-    ASSESS_SKILL, OUTCOMES, RETRY_LIMIT_DECISION, assessment_awaiting, assessment_handoff_failures,
-    assessment_idempotency_key, assessment_metadata, can_assess, change_diff_command, governing_decision,
-    ledger_open_code_ids, newest_assessment, parse_amendment_stamp, render_assessment_card, render_fix_inventory,
-    retry_allowance,
+    ASSESS_SKILL, OUTCOMES, RETRY_LIMIT_DECISION, assessment_awaiting, assessment_idempotency_key,
+    assessment_metadata, can_assess, change_diff_command, governing_decision, ledger_open_code_ids,
+    newest_assessment, parse_amendment_stamp, render_assessment_card, render_fix_inventory, retry_allowance,
+    retry_choice_failures,
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import linked_cards, mechanical_receipts, restricted_scenario_names, unit_label
@@ -77,7 +77,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     builds = unit_builds(tasks, unit)
     decision = governing_decision(retry_decision_rows(workstream), unit) if builds else None
     verdict = retry_allowance(builds, limit, decision, _amendment_done(tasks, decision),
-                              budget=check_unit_retry_budget(entry, limit))
+                              budget=check_unit_retry_budget(entry, limit), runs=runs)
     if verdict["allowed"]:
         return {"entry": entry, "decision_id": verdict["decision_id"],
                 "fix_inventory": _fix_inventory(decision, runs) if decision else ""}
@@ -188,17 +188,20 @@ def _decision_inputs(workstream: Any, unit: Any, assessment_card_id: Any, choice
     return clean_unit, assessment_card_id.strip(), why.strip()
 
 
-def _require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], unit: Optional[str], card_id: str) -> None:
-    """``ValueError`` unless ``card_id`` is the Unit's newest assessment Card, ``done``, with a valid outcome."""
+def _require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], unit: Optional[str], card_id: str,
+                       choice: str) -> None:
+    """``ValueError`` unless ``card_id`` is the Unit's newest assessment Card, ``done``, with a valid outcome that
+    backs ``choice`` (`retry_choice_failures`)."""
     card = newest_assessment(tasks, unit)
     if card is None or str(card["id"]) != card_id:
         newest = card["id"] if card else "none"
         raise ValueError(f"{card_id} is not the newest assessment Card of {unit_label(unit)} (newest: {newest})")
     if str(card.get("status") or "").strip().lower() != "done":
         raise ValueError(f"assessment Card {card_id} is not done (status {card.get('status')!r})")
-    failures = assessment_handoff_failures(assessment_metadata(runs.get(card["id"])), ledger_open_code_ids(card.get("body")))
+    failures = retry_choice_failures(assessment_metadata(runs.get(card["id"])), ledger_open_code_ids(card.get("body")),
+                                     choice)
     if failures:
-        raise ValueError(f"assessment Card {card_id} holds no valid outcome: {'; '.join(failures)}")
+        raise ValueError(f"assessment Card {card_id} holds no valid outcome for {choice}: {'; '.join(failures)}")
 
 
 def _not_yet_decided(card_id: str) -> Any:
@@ -227,7 +230,7 @@ def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment
     status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
     if status != "ok":
         raise ValueError(f"kanban.db is {status}; the assessment Card cannot be read.")
-    _require_decidable(tasks, runs, clean_unit, card_id)
+    _require_decidable(tasks, runs, clean_unit, card_id, choice)
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(clean_unit)
     evidence = {"schema": 1, "workstream": workstream, "unit": clean_unit, "assessment_card_id": card_id,
