@@ -161,11 +161,13 @@ def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]])
 
 def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
                    outcome_of: Callable[[str, Sequence[Mapping[str, Any]]], str] = _outcome) -> str:
-    """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel; a
-    ``fixed`` outcome from a Card on an older Build is skipped for the next older decider. With none: ``open``."""
+    """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel
+    (even one created before ``source``'s Card); a ``fixed`` outcome from a Card on an older Build is skipped for the
+    next older decider. With none: ``open``."""
     later = [v for v in verdicts if v["completed"] and _decides_after(v, source)]
     for decider in sorted(later, key=lambda v: v["index"], reverse=True):
-        deciding = [v for v in later if v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
+        deciding = [v for v in verdicts if v["completed"] and v["lane"] == decider["lane"]
+                    and v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
         outcome = outcome_of(finding_id, deciding)
         if outcome == "open" or all(v["round"] >= source["round"] for v in deciding):
             return outcome

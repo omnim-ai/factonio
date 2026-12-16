@@ -168,6 +168,18 @@ class TestLedgerRules(unittest.TestCase):
         runs["t_p1"] = [run("pass", [], prior_findings=[{"id": "t_c1#1", "status": "open"}])]
         self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status"], "open")
 
+    def test_a_deciding_panel_counts_its_lanes_created_before_the_findings_card(self):
+        tasks = [card("t_b1", "build", 0), panel_lane("t_p1", 1, "openai"), card("t_c1", "code", 2),
+                 panel_lane("t_p2", 3, "anthropic")]
+        runs = {"t_c1": [run("reject", ["x"])], "t_p1": [run("pass", [])], "t_p2": [run("pass", [])]}
+        self.assertEqual(status_of(tasks, runs, "t_c1#1"), "fixed")
+        runs["t_p1"] = [run("pass", [], prior_findings=[{"id": "t_c1#1", "status": "open"}])]
+        self.assertEqual(status_of(tasks, runs, "t_c1#1"), "open")
+        runs["t_p1"] = [run("reject", [])]
+        self.assertEqual(status_of(tasks, runs, "t_c1#1"), "open")
+        tasks[1] = {**tasks[1], "status": "cancelled"}
+        self.assertEqual(status_of(tasks, runs, "t_c1#1"), "fixed")
+
     def test_a_same_panel_sibling_never_decides_in_either_creation_order(self):
         for first, second in (("t_a", "t_o"), ("t_o", "t_a")):
             tasks = [card("t_b1", "build", 0), panel_lane(first, 1, "anthropic"), panel_lane(second, 2, "openai")]
@@ -478,6 +490,39 @@ class TestRetryBuildCards(unittest.TestCase):
             body = _bodies()[task_id]
             self.assertIn("`t_late#1` (lane `code`, round 1", body)
             self.assertIn("`t_new#1` (lane `code`, round 2", body)
+
+    def test_retry_is_refused_when_the_parent_link_read_fails(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            _seed([card("t_b1", "build", 0), card("t_b2", "build", 1), card("t_new", "code", 2),
+                   {**card("t_late", "code", 3), "parents": ["t_b1"]}],
+                  {"t_new": [run("reject", ["broken"])], "t_late": [run("reject", ["stale"])]})
+            with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+                conn.execute("ALTER TABLE task_links RENAME COLUMN child_id TO kid")
+            before = set(_bodies())
+            with self.assertRaisesRegex(ValueError, r"kanban\.db is unreadable .*no such column"):
+                spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
+            self.assertEqual(set(_bodies()), before)
+            self.assertEqual(_spawn_rows(), [])
+
+    def test_strict_parent_reads_skip_only_a_missing_link_table(self):
+        from factonio.metrics import load_card_parents
+
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.row_factory = sqlite3.Row
+            self.assertEqual(load_card_parents(conn, ["t_c"]), {})
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: task_links or task_deps"):
+                load_card_parents(conn, ["t_c"], strict=True)
+            conn.execute("CREATE TABLE task_deps (parent_id TEXT, child_id TEXT)")
+            self.assertEqual(load_card_parents(conn, ["t_c"], strict=True), {})
+            conn.execute("INSERT INTO task_deps VALUES ('t_b', 't_c')")
+            self.assertEqual(load_card_parents(conn, ["t_c"], strict=True), {"t_c": ["t_b"]})
+            conn.execute("CREATE TABLE task_links (parent_id TEXT, kid TEXT)")
+            self.assertEqual(load_card_parents(conn, ["t_c"]), {"t_c": ["t_b"]})
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such column: child_id"):
+                load_card_parents(conn, ["t_c"], strict=True)
 
     def test_unstamped_builds_share_the_implicit_units_retry_budget(self):
         from factonio.orchestrator import spawn_build_card

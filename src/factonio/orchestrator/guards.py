@@ -174,10 +174,10 @@ def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict
     """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to."""
     try:
         conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
-        parents: dict[str, list[str]] = {}
-        if conn is not None:
-            with closing(conn):
-                parents = load_card_parents(conn, [t["id"] for t in tasks])
+        if conn is None:
+            raise sqlite3.OperationalError("the database is missing")
+        with closing(conn):
+            parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
     except sqlite3.Error as exc:
         raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
     return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]

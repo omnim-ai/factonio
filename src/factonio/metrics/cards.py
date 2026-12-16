@@ -756,10 +756,14 @@ def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], 
     return cards
 
 
-def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
-    """Parent ids of each of ``task_ids`` from ``task_links`` (legacy ``task_deps``); ``{}`` when neither exists."""
-    parents_by_child: dict[str, list[str]] = {}
+def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: bool = False
+                      ) -> dict[str, list[str]]:
+    """Parent ids of each of ``task_ids`` from ``task_links`` (legacy ``task_deps``); ``{}`` when neither is readable.
+
+    ``strict``: only a missing table falls through to the next; any other ``sqlite3.Error``, or neither table
+    existing, raises, so an empty result means the read succeeded."""
     for link_table in ("task_links", "task_deps"):
+        parents_by_child: dict[str, list[str]] = {}
         try:
             for edge in chunked_in_query(
                 conn,
@@ -767,10 +771,13 @@ def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str
                 task_ids,
             ):
                 parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
-            break
-        except sqlite3.Error:
-            continue
-    return parents_by_child
+            return parents_by_child
+        except sqlite3.Error as exc:
+            if strict and str(exc) != f"no such table: {link_table}":
+                raise
+    if strict:
+        raise sqlite3.OperationalError("no such table: task_links or task_deps")
+    return {}
 
 
 def _stamp_card_modes(
