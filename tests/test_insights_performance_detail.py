@@ -120,6 +120,12 @@ class TestPerformanceDetailCore(unittest.TestCase):
         for state in ("partial", "expired", "unavailable", "empty"):
             self.assertEqual(pf.call_distributions(state, calls), [])
 
+    def test_performance_detail_throughput_and_distributions_are_gaps_when_they_overflow(self):
+        self.assertIsNone(pf.tokens_per_second(_summary(1, output=10_000_000, seconds=1e-320)))
+        self.assertEqual(pf.tokens_per_second(_summary(1, output=100, seconds=2.0)), 50.0)
+        self.assertEqual(pf._group("hook", "f", [1e308, 1e308])["median"], 1e308)
+        self.assertEqual(pf.call_distributions("ok", _calls((1e308, 1), (1e308, 1)))[0]["median"], 1e308)
+
     def test_performance_detail_overlapping_formal_hooks_stay_named_and_apart(self):
         receipt = pf.receipt_fact("decision:d", 5, "pass", _formal_receipt())._replace(link=("ws", "t1"))
         self.assertEqual([(h.name, h.kind, h.optional, h.seconds) for h in receipt.hooks],
@@ -459,6 +465,30 @@ class TestPerformanceDetailRoute(unittest.TestCase):
             res = self._get(**params)
         self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
         self.assertEqual(spy.call_count, insights.PAIRED_READ_ATTEMPTS)
+
+    def test_performance_detail_overflowing_formal_receipt_gaps_only_itself(self):
+        huge = _formal_receipt(formal=((1e308, True), (1e308, True)), total=1e308)  # finite, the Formal sum overflows
+        for _ in range(2):  # two samples per hook: a naive median of the pair overflows
+            _log(huge)
+            _log({**huge, "repo": "acme/web"}, repo_slug="acme-web", ws="ws-web")
+        for scope in ({"range": "24h", "repo": "acme-web"}, {"range": "24h"}, {"range": "all", "repo": "acme-api"}):
+            for metric in ("mechanical_seconds", "formal_seconds"):
+                with self.subTest(scope=scope, metric=metric):
+                    start = None if scope["range"] == "24h" else next(
+                        p["start_ms"] for p in _series(self._summary(urlencode(scope))["performance"], metric)["points"]
+                        if p["count"]) / 1000
+                    self._detail(metric, scope, start)
+        formal = self._detail("formal_seconds")
+        self.assertEqual([c["value"] for c in formal["contributors"]], [28.0, 11.0])  # the Formal gap is no sample
+        wall = self._detail("mechanical_seconds")
+        self.assertEqual([c["value"] for c in wall["contributors"]], [30.0, 20.0, 20.0, 20.0])  # wall time kept
+        self.assertEqual({g["label"]: g["median"] for g in wall["groups"]}, {"f1": 5e307, "f2": 5e307})  # ½·11 + ½·1e308
+        for row in wall["contributors"]:
+            one = self._detail("mechanical_seconds", key=row["key"])
+            self.assertEqual(one["statistics"]["mechanical_seconds"], row["value"])
+            self.assertIn(one["statistics"]["formal_seconds"], (None, 28.0, 11.0))
+            self.assertTrue(all(h["seconds"] in (None, 5.0, 6.0, 11.0, 17.0, 1e308) for h in one["hooks"]))
+
 
 if __name__ == "__main__":
     unittest.main()

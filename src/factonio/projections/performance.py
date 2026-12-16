@@ -18,7 +18,6 @@ import hashlib
 import json
 import math
 import re
-import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional, Union
 
@@ -180,9 +179,9 @@ def worker_runs(tasks: Iterable[Mapping[str, Any]], runs_by_task: Mapping[str, S
     return out
 
 
-def _per_call(total: float, calls: int) -> Optional[float]:
+def _ratio(total: float, count: float) -> Optional[float]:
     try:
-        return finite_number(total / calls)
+        return finite_number(total / count)
     except OverflowError:  # an integer total too large for a float
         return None
 
@@ -195,9 +194,9 @@ def call_values(wall_s: float, summary: Optional[RunSummary]) -> dict[str, Optio
         return dict.fromkeys(_CALL_IDS)
     calls = summary.calls
     return {
-        "step_seconds": _per_call(wall_s, calls),
-        "output_tokens_per_call": _per_call(summary.output_sum, calls) if summary.output_calls == calls else None,
-        "call_seconds": _per_call(summary.duration_sum, calls) if summary.duration_calls == calls else None,
+        "step_seconds": _ratio(wall_s, calls),
+        "output_tokens_per_call": _ratio(summary.output_sum, calls) if summary.output_calls == calls else None,
+        "call_seconds": _ratio(summary.duration_sum, calls) if summary.duration_calls == calls else None,
         "calls_per_run": finite_number(calls),
     }
 
@@ -712,7 +711,7 @@ def tokens_per_second(summary: Optional[RunSummary]) -> Optional[float]:
     paired = summary.output_calls == summary.duration_calls == summary.calls
     if not paired or summary.duration_sum <= 0:
         return None
-    return round(summary.output_sum / summary.duration_sum, 3)
+    return _stat(_ratio(summary.output_sum, summary.duration_sum))
 
 
 def worker_statistics(source: WorkerSource) -> dict[str, Optional[float]]:
