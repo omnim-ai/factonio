@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 
 from tests._env import isolated_hermes_home
 from tests.test_insights_performance_summary import _formal_receipt, _observe, _seed_card, _series, _summary
-from tests.test_watchdog_metrics_api import _api, _write_registry
+from tests.test_watchdog_metrics_api import _api, _kanban_conn, _write_registry
 
 from factonio.metrics import observation as obs  # noqa: E402
 from factonio.metrics import observation_store as store  # noqa: E402
@@ -416,6 +416,49 @@ class TestPerformanceDetailRoute(unittest.TestCase):
                         start_ms=start, key=wall["contributors"][0]["key"]).json()
         self.assertEqual((one["call_state"], one["statistics"]["calls_per_run"]), ("unavailable", None))
 
+
+    def test_performance_detail_shares_the_summary_strict_repository_scope(self):
+        _seed_card(self.db, "prefix", "acme-api-prefix-only", "acme/api", "factonio:build",
+                   [(30, self.base + 100, self.base + 200, False)])
+        with _kanban_conn(self.db) as conn:
+            conn.execute("UPDATE tasks SET body = '' WHERE id = 'prefix'")  # only the Workstream name names the repo
+        point = next(p for p in _series(self._summary()["performance"], "run_seconds")["points"]
+                     if p["start_ms"] == int(self.base * 1000))
+        data = self._detail("run_seconds")
+        self.assertEqual((data["count"], point["count"]), (2, 2))
+        self.assertEqual({c["card_id"] for c in data["contributors"]}, {"t1", "t2"})
+
+    def _race(self) -> None:
+        with _kanban_conn(self.db) as conn:  # another repository's Card: moves the watermark, not the selection
+            conn.execute("INSERT INTO task_events (task_id, run_id, kind, created_at) VALUES ('w1', 4, 'completed', ?)",
+                         (int(self.now),))
+
+    def test_performance_detail_a_moving_store_retries_then_is_503(self):
+        snap = self._summary()["performance"]["snapshot"]
+        params = {"range": "24h", "repo": "acme-api", "snapshot": snap, "metric": "run_seconds",
+                  "start_ms": int(self.base * 1000)}
+        real, raced = insights._read_trail, []
+
+        def once(*args: Any) -> Any:
+            if not raced:
+                raced.append(1)
+                self._race()
+            return real(*args)
+
+        memo.clear()
+        with mock.patch.object(insights, "_read_trail", side_effect=once) as spy:
+            res = self._get(**params)
+        self.assertEqual((res.status_code, spy.call_count), (200, 2), res.text)
+
+        def churn(*args: Any) -> Any:
+            self._race()
+            return real(*args)
+
+        memo.clear()
+        with mock.patch.object(insights, "_read_trail", side_effect=churn) as spy:
+            res = self._get(**params)
+        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+        self.assertEqual(spy.call_count, insights.PAIRED_READ_ATTEMPTS)
 
 if __name__ == "__main__":
     unittest.main()
