@@ -343,7 +343,7 @@ class TestObservationBoundedFailure(unittest.TestCase):
             fire(_call(f"c{i}", session=CHILD, turn="child-turn", ago=400, now=self.now))
         self.assertLess(time.monotonic() - started, 2.0)
         with observer.lock:
-            self.assertGreater(sum(map(len, observer.pending.values())), 0)
+            self.assertGreater(sum(sum(p.counts.values()) for p in observer.pending.values()), 0)
         gate.set()
         observer.flush(10.0)
         run = next(iter(_by_run(self.home).values()))
@@ -397,7 +397,7 @@ class TestObservationBoundedFailure(unittest.TestCase):
                         (self.binding, _fact("a", self.now)), (self.binding, _fact("b", self.now)),
                         (self.binding, _fact("child", self.now, session=CHILD, turn="ct"))])
         self.assertEqual(_all_keys(self.home), [])  # never attributed: nothing claims coverage
-        self.assertEqual(len(observer.pending[self.binding]), 3)
+        self.assertEqual(sum(observer.pending[self.binding].counts.values()), 3)
         down = False
         observer.drain([(self.binding, _fact("c", self.now))])
         run = _by_run(self.home)[1]
@@ -432,36 +432,114 @@ class TestObservationBoundedFailure(unittest.TestCase):
         self.assertIsNone(down.thread)
 
     def test_observation_pending_restore_after_a_failed_lookup_stays_within_pending_max(self):
-        marker = obs.LostEvent(MAIN, None, marker=True)  # a lost primary marker: loss once the run is proven
+        # Lost primary markers (loss once the run is proven) and child markers (never), each from distinct sessions
+        # so that merging cannot keep them all: the excess is unclassifiable, hence carried as loss.
+        primary = [(obs.LostEvent(MAIN, f"t{i}", marker=True), 1) for i in range(wo.PENDING_MAX)]
+        children = [(obs.LostEvent(f"child-{i}", None, marker=True), 1) for i in range(wo.PENDING_MAX)]
         down = True
 
         def board(binding: obs.WorkerBinding) -> Any:
             if down:  # hooks defer a full bound of new evidence while the writer's lookup is in flight
                 with observer.lock:
-                    observer._defer_locked(binding, [marker] * wo.PENDING_MAX)
+                    observer._defer_locked(binding, primary)
                 raise sqlite3.OperationalError("database is locked")
             return wo._board_attribution(binding)
 
         observer = wo.Observer(attribution=board, write=self._writer())
         with observer.lock:
-            observer._defer_locked(self.binding, [marker] * wo.PENDING_MAX)
+            observer._defer_locked(self.binding, children)
         for _ in range(3):
             observer._settle_pending()
-            self.assertEqual(len(observer.pending[self.binding]), wo.PENDING_MAX)
+            self.assertLessEqual(len(observer.pending[self.binding].counts), wo.PENDING_MAX)
+        pending = observer.pending[self.binding].counts
+        self.assertEqual(sum(pending.values()) + observer.carried[self.binding], 4 * wo.PENDING_MAX)
+        # Older entries keep their place: primary evidence past PENDING_MAX distinct child sessions is unclassifiable.
         self.assertEqual(observer.carried[self.binding], 3 * wo.PENDING_MAX)
         down = False
         observer._settle_pending()
-        self.assertEqual(_by_run(self.home)[1].lost, 4 * wo.PENDING_MAX)  # every deferred event counted once
+        self.assertEqual(_by_run(self.home)[1].lost, 3 * wo.PENDING_MAX)  # each primary event counted once
+
+    def _saturated(self, flood: list[Any]) -> obs.RunSummary:
+        """Hold the real writer in its store write on a second primary call, offer ``flood`` past the queue and the
+        pending bound, release it and flush (Code Check saturation fixture)."""
+        observer = wo.Observer(attribution=_boards({BOARD: self.home / "kanban.db"}), write=self._writer())
+        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("main", self.now))])
+        entered, release, write = threading.Event(), threading.Event(), observer.write
+
+        def held(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            release.wait(5)
+            return write(*args, **kwargs)
+
+        observer.write = held
+        observer.offer((self.binding, _fact("main2", self.now)))
+        self.assertTrue(entered.wait(5))
+        try:
+            for payload in flood:
+                observer.offer((self.binding, payload))
+        finally:
+            release.set()
+        observer.flush(5.0)
+        return _by_run(self.home)[1]
+
+    def test_observation_unrelated_overload_never_counts_as_primary_loss(self):
+        n = wo.QUEUE_MAX + wo.PENDING_MAX + 300
+        floods = {
+            "child": [obs.TurnMarker(CHILD, "ct")] + [_fact(f"c{i}", self.now, session=CHILD, turn="ct",
+                                                            ago=300 - i * 0.01) for i in range(n)],
+            "fork": [_fact(f"f{i}", self.now, turn="fork-turn", ago=300 - i * 0.01) for i in range(n)],
+            "many children": [p for i in range(n) for p in (
+                obs.TurnMarker(f"child-{i % 40}", f"ct-{i}"),
+                _fact(f"m{i}", self.now, session=f"child-{i % 40}", turn=f"ct-{i}", ago=300 - i * 0.01))],
+        }
+        for name, flood in floods.items():
+            with self.subTest(name):
+                run = self._saturated(flood)  # replays of "main"/"main2" count once across subtests
+                self.assertEqual((run.calls, run.lost, run.complete), (2, 0, True))
+
+    def test_observation_primary_loss_under_pressure_is_counted_beside_unrelated_overload(self):
+        flood: list[Any] = [obs.TurnMarker(CHILD, "ct")]
+        primary = 0
+        for i in range(wo.QUEUE_MAX + wo.PENDING_MAX + 300):
+            flood.append(_fact(f"c{i}", self.now, session=CHILD, turn="ct", ago=300 - i * 0.01))
+            if i % 4 == 0:
+                flood.append(_fact(f"p{i}", self.now, ago=300 - i * 0.01))
+                primary += 1
+        run = self._saturated(flood)
+        self.assertGreater(run.lost, 0)
+        self.assertEqual(run.calls + run.lost, 2 + primary)  # every primary call stored or lost, no child counted
+        self.assertFalse(run.complete)
+
+    def test_observation_unreadable_board_overflow_recovers_with_only_primary_loss(self):
+        down = True
+
+        def board(binding: obs.WorkerBinding) -> Any:
+            if down:
+                raise sqlite3.OperationalError("database is locked")
+            return wo._board_attribution(binding)
+
+        observer = wo.Observer(attribution=board, write=self._writer())
+        batch: list[Any] = [obs.TurnMarker(MAIN, TURN), obs.TurnMarker(CHILD, "ct")]
+        batch += [_fact(f"c{i}", self.now, session=CHILD, turn="ct", ago=300 - i * 0.01) for i in range(600)]
+        batch += [_fact(f"f{i}", self.now, turn="fork-turn", ago=200 - i * 0.01) for i in range(300)]
+        batch += [_fact(f"p{i}", self.now, ago=100 - i * 0.01) for i in range(20)]
+        observer.drain([(self.binding, p) for p in batch])
+        self.assertEqual((observer.carried.get(self.binding, 0), _all_keys(self.home)), (0, []))
+        self.assertLessEqual(len(observer.pending[self.binding].counts), wo.PENDING_MAX)
+        down = False
+        observer.drain([(self.binding, _fact("after", self.now))])
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.complete), (1, 20, False))
 
     def test_observation_lost_markers_mark_only_their_own_lineage_incomplete(self):
         observer = wo.Observer(write=self._writer())
         with observer.lock:
-            observer._defer_locked(self.binding, [obs.as_lost(obs.TurnMarker(CHILD, "ct")),
-                                                  obs.as_lost(obs.Rotation(CHILD, "x"))])
+            observer._defer_locked(self.binding, [(obs.as_lost(obs.TurnMarker(CHILD, "ct")), 1),
+                                                  (obs.as_lost(obs.Rotation(CHILD, "x")), 1)])
         observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
         self.assertTrue(_by_run(self.home)[1].complete)
         with observer.lock:
-            observer._defer_locked(self.binding, [obs.as_lost(obs.Rotation(MAIN, ROTATED))])
+            observer._defer_locked(self.binding, [(obs.as_lost(obs.Rotation(MAIN, ROTATED)), 1)])
         observer.drain([(self.binding, _fact("b", self.now))])
         run = _by_run(self.home)[1]
         self.assertEqual((run.calls, run.lost), (2, 1))
@@ -795,7 +873,13 @@ class TestObservationPureRules(unittest.TestCase):
             lineage.note(obs.TurnMarker(MAIN, "t5"))
             lineage.note(obs.TurnMarker(MAIN, TURN))  # already known: not an overflow
             lineage.note(obs.Rotation(ROTATED, "s3"))
+            lineage.note(obs.TurnMarker(CHILD, "ct2"))  # outside the known lineage: unrelated, not loss
+            lineage.note(obs.Rotation(CHILD, "c3"))
         self.assertEqual((lineage.take_overflow(), lineage.take_overflow()), (2, 0))
+        early = obs.MainLineage()
+        with mock.patch.object(obs, "MAX_TURNS", 0):
+            early.note(obs.TurnMarker(CHILD, "ct"))  # no root yet: possibly primary, so loss
+        self.assertEqual(early.take_overflow(), 1)
         self.assertFalse(lineage.is_main(MAIN, "t5"))
 
     def test_observation_loss_applies_only_to_the_runs_own_evidence(self):
@@ -808,6 +892,31 @@ class TestObservationPureRules(unittest.TestCase):
                                (obs.LostEvent(MAIN, None, marker=True), True),
                                (obs.LostEvent(CHILD, "ct", marker=True), False)):
             self.assertEqual(obs.loss_applies(lineage, ctx, event), applies, event)
+
+    def test_observation_pending_loss_merges_identity_before_discarding_it(self):
+        lineage, ctx = obs.MainLineage(), obs.RunContext("k", BOARD, TASK, 1, WS, "build", 1.8e9, 1.8e9 + 100)
+        lineage.note(obs.TurnMarker(MAIN, TURN))
+        lineage.admit(MAIN)
+        pending = obs.PendingLoss(3)
+        for i in range(4):  # distinct timings of one primary turn merge into one entry
+            self.assertEqual(pending.add(obs.LostEvent(MAIN, TURN, 1.8e9 + i, 1.8e9 + i + 1)), 0)
+        self.assertEqual((pending.level, pending.counts), (1, {obs.LostEvent(MAIN, TURN): 4}))
+        for turn in ("fork", "c1", "c2"):  # a fork turn of the primary session, then a child's turns
+            self.assertEqual(pending.add(obs.LostEvent(MAIN if turn == "fork" else CHILD, turn), 2), 0)
+        self.assertEqual(pending.level, 2)
+        self.assertEqual(pending.counts, {obs.LostEvent(MAIN, None, marker=True): 6,
+                                          obs.LostEvent(CHILD, None, marker=True): 4})
+        self.assertEqual(pending.add(obs.LostEvent("other", "x")), 0)
+        self.assertEqual(pending.add(obs.LostEvent("fourth", "y"), 5), 5)  # beyond 3 sessions: unclassifiable
+        self.assertEqual(pending.lost(lineage, ctx), 6)  # the merged fork is overcounted, never a child
+        late = obs.LostEvent(MAIN, TURN, 1.8e9 + 200, 1.8e9 + 202)
+        for event in (late, obs.LostEvent(MAIN, TURN), obs.LostEvent(MAIN, "fork"), obs.LostEvent(CHILD, TURN),
+                      obs.LostEvent(CHILD, "c", marker=True), obs.LostEvent(MAIN, None, marker=True)):
+            for level in (0, 1, 2):
+                coarse = obs.coarsen(event, level)
+                self.assertLessEqual(obs.loss_applies(lineage, ctx, event), obs.loss_applies(lineage, ctx, coarse))
+                if event.session_id == CHILD:
+                    self.assertFalse(obs.loss_applies(lineage, ctx, coarse))
 
     def test_observation_phase_comes_from_skills_only(self):
         self.assertEqual(obs.observed_phase('["factonio:implement"]'), "build")

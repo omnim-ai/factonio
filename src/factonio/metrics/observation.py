@@ -389,7 +389,8 @@ class MainLineage:
 
     The root is the run's admitted session; committed compaction rotations extend it; a turn is primary when its
     ``pre_llm_call`` fired in a lineage session. Markers may arrive before the root is known. Bounded: a marker past
-    `MAX_TURNS` / `MAX_ROTATIONS` is not kept and counts once as loss (`take_overflow`).
+    `MAX_TURNS` / `MAX_ROTATIONS` is not kept and counts once as loss (`take_overflow`), unless the known lineage
+    already excludes its session (a child's marker: a session joins the lineage only by a later rotation into it).
     """
 
     def __init__(self) -> None:
@@ -402,14 +403,18 @@ class MainLineage:
     def note(self, marker: Marker) -> None:
         if isinstance(marker, TurnMarker):
             if marker.turn_id not in self.turns and len(self.turns) >= MAX_TURNS:
-                self.overflow += 1
+                self._overflow(marker.session_id)
             else:
                 self.turns.setdefault(marker.turn_id, marker.session_id)
         elif self.rotation_count >= MAX_ROTATIONS:
-            self.overflow += 1
+            self._overflow(marker.old_session_id)
         else:
             self.rotations.setdefault(marker.old_session_id, set()).add(marker.session_id)
             self.rotation_count += 1
+
+    def _overflow(self, session_id: str) -> None:
+        if self.root is None or session_id in self.sessions():
+            self.overflow += 1
 
     def admit(self, session_id: str) -> None:
         self.root = session_id
@@ -444,6 +449,42 @@ def loss_applies(lineage: MainLineage, ctx: RunContext, event: LostEvent) -> boo
     if event.started_at is None or event.ended_at is None:
         return True
     return _in_run(ctx, event.started_at, event.ended_at)
+
+
+def coarsen(event: LostEvent, level: int) -> LostEvent:
+    """``event`` with less identity, never less loss: `loss_applies` to the result whenever it applies to ``event``.
+    Level 1 drops a call's timing (counted whatever its window); level 2 also drops the turn (counted as any lost
+    evidence of a lineage session, like a lost marker)."""
+    if level >= 2:
+        return LostEvent(event.session_id, None, marker=True)
+    return LostEvent(event.session_id, event.turn_id, marker=event.marker) if level == 1 else event
+
+
+class PendingLoss:
+    """Lost evidence awaiting classification: at most ``limit`` distinct entries, each with a count. When full, every
+    entry is coarsened one level (`coarsen`), so identities merge instead of being discarded and unrelated traffic
+    stays unrelated. `add` returns the count that still does not fit (beyond ``limit`` distinct sessions): the caller
+    counts it as loss, since unclassifiable evidence must not read as complete coverage."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit, self.level = limit, 0
+        self.counts: dict[LostEvent, int] = {}
+
+    def add(self, event: LostEvent, count: int = 1) -> int:
+        key = coarsen(event, self.level)
+        while key not in self.counts and len(self.counts) >= self.limit and self.level < 2:
+            self.level += 1
+            merged: dict[LostEvent, int] = {}
+            for old, n in self.counts.items():
+                merged[coarsen(old, self.level)] = merged.get(coarsen(old, self.level), 0) + n
+            self.counts, key = merged, coarsen(key, self.level)
+        if key not in self.counts and len(self.counts) >= self.limit:
+            return count
+        self.counts[key] = self.counts.get(key, 0) + count
+        return 0
+
+    def lost(self, lineage: MainLineage, ctx: RunContext) -> int:
+        return sum(n for event, n in self.counts.items() if loss_applies(lineage, ctx, event))
 
 
 def call_expired(ended_at: float, now: float) -> bool:

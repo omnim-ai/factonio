@@ -18,7 +18,9 @@ as the run's own:
   the run (pending entries are classified only once the queue has drained past them, so their markers are applied);
 - a failed store write: the run's own calls, carried to the next successful write (retried on idle polls and before
   the writer exits, so a final batch needs no later traffic);
-- pending entries past `PENDING_MAX`: counted as loss once the run is proven (conservative, never complete).
+- pending entries past `PENDING_MAX`: merged by session and turn, then by session (`observation.PendingLoss`), so
+  child and fork traffic stays excluded; only evidence of more than `PENDING_MAX` distinct sessions is unclassifiable
+  and counted as loss once the run is proven (conservative, never complete).
 
 An ``atexit`` flush bounded by `FLUSH_TIMEOUT_S` keeps a short-lived worker's final calls.
 """
@@ -40,6 +42,7 @@ from .observation import (
     LostEvent,
     MainLineage,
     Marker,
+    PendingLoss,
     Rotation,
     RunContext,
     TurnMarker,
@@ -79,7 +82,7 @@ class Observer:
         self.queue: queue.Queue[Item] = queue.Queue(QUEUE_MAX)
         self.lock = threading.Lock()
         # Guarded by ``lock`` (the hook side adds to them on a full queue).
-        self.pending: dict[WorkerBinding, list[LostEvent]] = {}
+        self.pending: dict[WorkerBinding, PendingLoss] = {}
         self.carried: dict[WorkerBinding, int] = {}
         # Writer thread only.
         self.lineages: dict[WorkerBinding, MainLineage] = {}
@@ -97,15 +100,14 @@ class Observer:
             try:
                 self.queue.put_nowait(item)
             except queue.Full:
-                self._defer_locked(item[0], [as_lost(item[1])])
+                self._defer_locked(item[0], [(as_lost(item[1]), 1)])
             self._ensure_writer()
 
-    def _defer_locked(self, binding: WorkerBinding, events: list[LostEvent]) -> None:
-        pending = self.pending.setdefault(binding, [])
-        room = max(0, PENDING_MAX - len(pending))
-        pending.extend(events[:room])
-        if len(events) > room:
-            self.carried[binding] = self.carried.get(binding, 0) + len(events) - room
+    def _defer_locked(self, binding: WorkerBinding, events: list[tuple[LostEvent, int]]) -> None:
+        pending = self.pending.setdefault(binding, PendingLoss(PENDING_MAX))
+        unclassified = sum(pending.add(event, count) for event, count in events)
+        if unclassified:
+            self.carried[binding] = self.carried.get(binding, 0) + unclassified
 
     def _ensure_writer(self) -> None:
         if self.stopping or (self.thread is not None and self.thread.is_alive()):
@@ -210,7 +212,7 @@ class Observer:
         ctx = self.contexts.get(binding)
         if ctx is None:
             with self.lock:
-                self._defer_locked(binding, events)
+                self._defer_locked(binding, [(e, 1) for e in events])
             return
         lineage = self._lineage(binding)
         lost = sum(loss_applies(lineage, ctx, e) for e in events) + lineage.take_overflow()
@@ -230,10 +232,10 @@ class Observer:
         with self.lock:
             if not self.queue.empty():
                 return
-            due = {b: (self.pending.pop(b, []), self.carried.pop(b, 0))
+            due = {b: (self.pending.pop(b, None), self.carried.pop(b, 0))
                    for b in set(self.pending) | set(self.carried)}
         for binding, (events, carried) in due.items():
-            if not events and not carried:
+            if events is None and not carried:
                 continue
             ctx = self._context(binding)
             if ctx is _TRANSIENT:
@@ -241,12 +243,13 @@ class Observer:
             if ctx is _TRANSIENT:
                 with self.lock:  # restore ahead of entries deferred meanwhile, still within PENDING_MAX
                     self.carried[binding] = self.carried.get(binding, 0) + carried
-                    self._defer_locked(binding, events + self.pending.pop(binding, []))
+                    newer = self.pending.pop(binding, None)
+                    self._defer_locked(binding, [*_entries(events), *_entries(newer)])
                 continue
             if ctx is None:  # the board does not prove this run: nothing is attributable to it
                 continue
             lineage = self._lineage(binding)
-            lost = carried + sum(loss_applies(lineage, ctx, e) for e in events) + lineage.take_overflow()
+            lost = carried + (0 if events is None else events.lost(lineage, ctx)) + lineage.take_overflow()
             if lost:
                 self._record(binding, ctx, [], lost)
 
@@ -257,6 +260,10 @@ class Observer:
             thread = self.thread
         if thread is not None:
             thread.join(timeout)
+
+
+def _entries(pending: Optional[PendingLoss]) -> list[tuple[LostEvent, int]]:
+    return [] if pending is None else list(pending.counts.items())
 
 
 def _board_attribution(binding: WorkerBinding) -> Any:
