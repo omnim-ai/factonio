@@ -672,6 +672,23 @@ class TestLandedReview(_Home):
             review = fx._grain_read()[1][WS]["units"][0]["specialist_review"]
         self.assertEqual((review["state"], review["round"], review["history"]), ("not_recorded", None, []))
 
+    def test_a_change_merged_on_the_forge_without_a_landing_serves_not_recorded_with_no_actions(self):
+        from tests.test_mechanical_verify_dashboard import _gate_result
+        from factonio.repos.pr_gate import capture_change_gate_snapshot
+
+        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk", findings=["removed Client.close"])
+        open_ = self._unit()
+        self.assertEqual((open_["change"]["state"], open_["specialist_review"]["state"]), ("open", "blocked"))
+        self.assertEqual([a["kind"] for a in open_["specialist_review"]["actions"]], ["countersign_specialists"])
+        capture_change_gate_snapshot(lg.REPO, 21, _gate_result(head_sha=SHA, state="MERGED", repo=lg.REPO),
+                                     source="change_gate")  # merged outside Factonio: no land_change recorded
+        unit = self._unit()
+        review = unit["specialist_review"]
+        self.assertEqual((unit["change"]["state"], unit["merge_state"]), ("merged", "merged"))
+        self.assertEqual((review["state"], review["round"], review["head_sha"], review["reviewers"],
+                          review["countersignable"], review["actions"]), ("not_recorded", None, None, [], False, []))
+        self.assertEqual(self._inbox(), [])
+
     def test_a_merged_unit_without_policy_or_roster_reads_nothing_and_serves_null(self):
         from factonio import trail
         from factonio.repos import specialist_gate
@@ -725,6 +742,29 @@ class TestPureViews(unittest.TestCase):
         row = {"id": "a", "name": "A", "role": "required", "state": "reject", "findings": ["see /home/alice/x"],
                "reason": "fine"}
         self.assertEqual(sp._reviewer(row, ())["findings"], ["[redacted]"])
+
+    def test_lifecycle_resolves_forge_merges_and_never_merges_a_unit_without_a_change(self):
+        from types import SimpleNamespace
+
+        from factonio.projections.workstream_units import lifecycle_unit
+
+        unit = {"key": "pr:acme/api#7", "kind": "pr", "number": 7, "repo": "acme/api", "merged": False,
+                "cards": [fx._card("t_b", "build", "done", fx.T0, pr=fx._pr())]}
+        facts: Any = SimpleNamespace(meta={"change_gates": [{**fx._gate(), "state": "merged"}]})
+        open_: Any = SimpleNamespace(meta={"change_gates": [fx._gate()]})
+        self.assertTrue(lifecycle_unit(unit, facts)["merged"])
+        self.assertFalse(lifecycle_unit(unit, open_)["merged"])
+        for orphan in ({**unit, "number": None, "merged": True}, {**unit, "kind": "local", "key": "local: ",
+                                                                   "merged": True}):
+            self.assertFalse(lifecycle_unit(orphan, facts)["merged"], orphan)
+        local = {**unit, "kind": "local", "key": "local:feat/x", "number": None, "merged": True}
+        self.assertTrue(lifecycle_unit(local, facts)["merged"])
+
+    def test_reviewer_card_id_is_served_only_when_it_is_a_valid_card_id(self):
+        row = {"id": "a", "name": "A", "role": "required", "state": "pass"}
+        for stored, served in (("t_ab12cd34", "t_ab12cd34"), ("/home/alice/.hermes/kanban.db", None),
+                               ("t_1 ", None), ("", None), (7, None)):
+            self.assertEqual(sp._reviewer({**row, "card_id": stored}, ())["card_id"], served, stored)
 
     def test_unit_request_binds_the_snapshot_head_and_base_or_fails_closed(self):
         unit = {"key": "pr:acme/api#7", "kind": "pr", "number": 7, "repo": "acme/api", "merged": False,

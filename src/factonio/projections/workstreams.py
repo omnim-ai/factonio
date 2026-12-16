@@ -98,6 +98,7 @@ from .workstream_units import (
     featured_stage,
     gate_cells,
     gate_green as gate_green,
+    lifecycle_unit,
     merge_gate_view,
     merge_state,
     mv_receipt,
@@ -330,8 +331,7 @@ def _merge_gate(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], fact
 
 def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
                  rounds: Optional[Sequence[Sequence[Card]]] = None) -> dict[str, Any]:
-    if not unit["merged"] and change_lifecycle(unit, facts.meta.get("change_gates")) == "merged":
-        unit = {**unit, "merged": True}  # merged on the forge outside Factonio: its Change is merged all the same
+    """The served detail of one Unit row whose ``merged`` is already its `lifecycle_unit` resolution."""
     if (change := change_view(unit, facts)) is None and unit["merged"]:
         unit = {**unit, "merged": False}  # no servable Change to rest it on: never claim merged (fail closed)
     gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
@@ -443,7 +443,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status], "framing": summary["framing"],
-        "units": [_unit_detail(u, facts, panels, r) for u, r in zip(unit_rows, rounds, strict=True)],
+        "units": [_unit_detail(lifecycle_unit(u, facts), facts, panels, r) for u, r in zip(unit_rows, rounds, strict=True)],
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),

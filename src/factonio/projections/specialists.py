@@ -35,6 +35,7 @@ from ..repos.specialist_gate import (
 from . import actions
 from .served import served_text
 from .workstream_actions import WorkstreamFacts, retry_reason, retry_round, unit_policy
+from .workstream_units import lifecycle_unit, safe_card_id
 
 TEXT_MAX = 2000
 # Served ``(label, tone)`` of each review / reviewer state; an unknown state reads as blocking (fail closed).
@@ -111,7 +112,7 @@ def _reviewer(row: Mapping[str, Any], roots: Sequence[str]) -> dict[str, Any]:
             "reason": _text(row.get("reason"), roots),
             "findings": [_text(f, roots) or HOLDOUT_REDACTED for f in row.get("findings") or ()],
             "model": _model(row.get("model"), roots),
-            "card_id": row.get("card_id") if isinstance(row.get("card_id"), str) else None,
+            "card_id": safe_card_id(row.get("card_id")),
             "head_sha": _full_sha(row.get("head_sha")), "brief_sha256": row.get("brief_sha256"),
             "action": act[:1].upper() + act[1:] if isinstance(act, str) and act else None}
 
@@ -266,7 +267,7 @@ def with_reviews(facts: WorkstreamFacts, registry: Mapping[str, Any], *, trail_c
     requests: dict[str, dict[str, Any]] = {}
     skipped: set[tuple[str, str]] = set()
     for unit in units:
-        if (req := unit_request(unit, facts.meta.get("change_gates"))) is None:
+        if (req := unit_request(lifecycle_unit(unit, facts), facts.meta.get("change_gates"))) is None:
             continue
         if _applies(registry, index, req["repo"], req["target"]):
             requests[str(unit["key"])] = req
