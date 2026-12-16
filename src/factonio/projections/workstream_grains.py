@@ -4,7 +4,9 @@ their persistence (`store`): a restarted process seeds both under the exact vers
 
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
 import threading
 from pathlib import Path
 from types import MappingProxyType
@@ -107,6 +109,43 @@ def project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Map
             del GRAINS[next(iter(GRAINS))]
         _RACES[0] += not steady
     return views
+
+
+SPEC_MAX_BYTES = 1 << 20  # a larger `spec.md` is no plan input (the plan is never read from a clipped prefix)
+_SPEC_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_SPEC_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def spec_input(name: str) -> tuple[Optional[str], str]:
+    """``(text, token)`` of the workstream's own `runs/<workstream>/spec.md`: one regular file opened without
+    following a symlink (the run directory included) and read whole; ``text`` is ``None`` (no plan input) when it is
+    missing, not regular, over `SPEC_MAX_BYTES`, not UTF-8 or holds a NUL. ``token`` (the bytes' SHA-256, else
+    ``absent``) joins the workstream's memo base, so a spec-only change or removal re-projects that view alone, on
+    the next read and after a restart."""
+    try:
+        if safe_workstream(name) != name:
+            return None, "absent"
+        folder = os.open(runs_root() / name, _SPEC_DIR_FLAGS)
+        try:
+            fd = os.open("spec.md", _SPEC_FLAGS, dir_fd=folder)
+        finally:
+            os.close(folder)
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(SPEC_MAX_BYTES + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else None
+    except (OSError, ValueError):
+        return None, "absent"
+    if raw is None:
+        return None, "absent"
+    try:
+        text: Optional[str] = raw.decode("utf-8") if len(raw) <= SPEC_MAX_BYTES and b"\0" not in raw else None
+    except UnicodeDecodeError:
+        text = None
+    return text, hashlib.sha256(raw).hexdigest()
+
+
+def spec_inputs(names: Sequence[str]) -> dict[str, tuple[Optional[str], str]]:
+    """`spec_input` of each workstream of one read."""
+    return {name: spec_input(name) for name in names}
 
 
 # --- persisted views (`store`) ------------------------------------------------------------------------------------

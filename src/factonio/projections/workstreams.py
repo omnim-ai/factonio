@@ -18,7 +18,7 @@ import json
 import os
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from collections.abc import Mapping
@@ -47,7 +47,7 @@ from ..metrics.workstream_summary import (
     workstream_projection,
 )
 from ..repos.forge import change_url, repo_forge_id
-from . import actions as actions, framing, interventions, ledger, memo, specialists, store, taxonomy
+from . import actions as actions, dependencies, framing, interventions, ledger, memo, specialists, store, taxonomy
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .watermark import (
@@ -80,6 +80,7 @@ from .workstream_grains import (
     persist,
     project_grained as _project_grained,
     restore,
+    spec_inputs,
     stat_token as _stat_token,
 )
 from .workstream_units import (
@@ -436,7 +437,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     planned = summary.get("planned_units")
     framing_raw = _framing_raw(facts, unit_rows)
     detail_arenas = [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None]
-    detail = {
+    detail = dependencies.attach({
         "workstream": facts.workstream,
         "title": workstream_title(facts.workstream, facts.meta.get("display_name"), facts.start_why, facts.cards,
                                   facts.host_roots),
@@ -457,7 +458,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "actions": design_actions(facts, rows), "human_decision_count": facts.human_decisions,
         "framing_steps": framing.framing_steps(summary["framing"], framing_raw, detail_arenas, facts.attempts,
                                                has_units=bool(units), roots=facts.host_roots),
-    }
+    }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed}
 
 
@@ -477,13 +478,13 @@ def _framing_raw(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]])
 SUMMARY_KEYS: tuple[str, ...] = (
     "workstream", "title", "repo", "mode", "status", "status_label", "status_reason", "tone", "framing", "planned_units", "done_units",
     "running_count", "needs_you_count", "active", "audit_count", "latest_activity_ms", "created_ms", "version",
-    "human_decision_count", "framing_steps",
+    "human_decision_count", "framing_steps", "dependency_plan",
 )
 
 
 UNIT_SUMMARY_KEYS: tuple[str, ...] = ("key", "title", "state", "spine", "badge", "tone", "change", "featured_stage",
                                       "merge_state", "activity", "status_line", "active_seconds", "live_anchors_ms",
-                                      "need")
+                                      "need", "queue_reason")
 
 
 def framing_active(cards: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -732,13 +733,13 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
                    index: specialists.RosterIndex, reads: Optional[dict[str, ReadSet]] = None,
-                   shares: Optional[dict[str, metrics.StatusShare]] = None,
+                   shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
                    reviewed: Optional[dict[str, specialists.Reviewed]] = None) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
-    (`metrics.thread_cards` ``status_shares``), ``reviewed`` what each name's `specialists.with_reviews` decided over
-    ``index`` (`specialists.rosters`)."""
+    (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
+    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`)."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys: dict[str, Any] = {}
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
@@ -763,7 +764,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                                                    index=index)
             if reviewed is not None:
                 reviewed[ws] = done
-            out[ws] = project_view(facts)
+            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0]))
     return out
 
 
@@ -951,10 +952,10 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
                 fp, lin = mark.fingerprints(), mark.lineage()
                 extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
-                live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
+                live, audits, specs = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged), spec_inputs(names_all)
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
-                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]")
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1])
                     for n in names_all}
                 grained = _grain_versions(bases, grain)
                 index = specialists.rosters(tconn, identity=lin["ti"], upto=mark.t,
@@ -967,7 +968,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 def compute(own: list[str]) -> dict[str, Any]:
                     names_own = [n for n in own if n != _STATUS_SHARES]
                     out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, reviewed)) \
+                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed)) \
                         if kconn is not None and names_own else {}
                     fresh_views.update(out)
                     if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it

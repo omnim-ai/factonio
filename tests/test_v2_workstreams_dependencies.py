@@ -1,0 +1,403 @@
+"""`/v2` Unit dependency plans and Queued reasons (`projections/dependencies.py` pure core, the per-workstream
+`spec.md` input of `workstream_grains.spec_input` and both `GET /v2/workstreams` reads): the Task DAG contract, the
+Build-slug-only matching, fail-closed plans, first-proven reasons, schema invariants, list/detail parity, warm
+freshness and read-only reads."""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from tests._env import PLUGIN_ROOT
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import dependencies as deps  # noqa: E402
+from factonio.projections import workstreams as ws  # noqa: E402
+from tests.test_v2_workstreams import (  # noqa: E402
+    API, T0, _card, _changed, _client, _facts, _fixtures, _home, _pr, _schemas, enrichment_snapshot,
+)
+
+DAG = ("# T\n## Goals\n- [ ] x\n## Task DAG\n1. `core`: the core (depends on: none)\n"
+       "2. `cli`: the CLI; rigor: high recommended (depends on: 1)\n   - a subordinate note\n\n"
+       "3. `docs`: the docs (depends on: `core`)\n4. `later`: never spawned (depends on: 2, docs)\n## After\nprose\n")
+ONE, MANY = "Waiting for this Unit to finish its Build:", "Waiting for these Units to finish their Build:"
+VERIFY, UNKNOWN = "Its Build passed. Verify hasn't started yet.", "We don't know why this Unit is queued."
+
+
+def _dag(*items: str, head: str = "## Task DAG\n") -> str:
+    return head + "".join(f"{item}\n" for item in items)
+
+
+def _detail(cards: list[dict[str, Any]], spec: Optional[str] = DAG) -> dict[str, Any]:
+    return ws.project_workstream(_facts(cards, spec_text=spec))
+
+
+def _units(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {u["title"]: u for u in detail["units"]}
+
+
+def _reasons(detail: dict[str, Any]) -> dict[str, Any]:
+    return {u["title"]: u["queue_reason"] for u in detail["units"]}
+
+
+def _four() -> list[dict[str, Any]]:
+    """``core`` building, ``cli`` a todo Build waiting on it, ``docs`` a finished Build no Verify picked up and a
+    follow-up outside the plan titled like the planned ``cli`` Unit."""
+    return [_card("t_core", "build", "running", T0, unit="core", pr=_pr(1), title="Core"),
+            _card("t_cli", "build", "todo", T0 + 1, unit="cli", parents=["t_core"], title="Cli"),
+            _card("t_docs", "build", "done", T0 + 2, unit="docs", pr=_pr(3), title="Docs"),
+            _card("t_more", "build", "ready", T0 + 3, unit="follow-up", parents=["t_core"], title="Cli")]
+
+
+class TestTaskDag(unittest.TestCase):
+    def test_numbered_bullets_refs_notes_and_fences(self):
+        self.assertEqual(deps.parse_task_dag(DAG), [(1, "core", []), (2, "cli", [1]), (3, "docs", [1]),
+                                                    (4, "later", [2, 3])])
+        bullets = _dag("- `a`: x (depends on: none)", "  * not a sibling: a subordinate note",
+                       "```", "1. `fenced`: not the plan (depends on: none)", "```",
+                       "- `b`: y (Depends on: `a`, 1, a)", "  ### an indented note")
+        self.assertEqual(deps.parse_task_dag(bullets), [(1, "a", []), (2, "b", [1])])
+        stars = _dag("* `a`: x (depends on: none)", "* `b`: y (depends on: none)", head="  ## Task DAG (v2)\n")
+        self.assertEqual(deps.parse_task_dag(stars), [(1, "a", []), (2, "b", [])])
+        explicit = _dag("  3. `a`: x (depends on: none)", "  7. `b`: y (depends on: 3)")
+        self.assertEqual(deps.parse_task_dag(explicit), [(3, "a", []), (7, "b", [3])])
+        fenced_heading = "```\n## Task DAG\n- `z`: q (depends on: none)\n```\n" + _dag("- `a`: x (depends on: none)")
+        self.assertEqual(deps.parse_task_dag(fenced_heading), [(1, "a", [])])
+        self.assertEqual(deps.parse_task_dag(DAG.replace("\n", "\r\n")), deps.parse_task_dag(DAG))
+
+    def test_any_doubt_rejects_the_whole_plan(self):
+        ok = "1. `a`: x (depends on: none)"
+        bad = {
+            "no section": "# T\n- `a`: x (depends on: none)\n",
+            "level-three heading": _dag(ok, head="### Task DAG\n"),
+            "two sections": _dag(ok) + _dag(ok),
+            "empty section": _dag("", "") + "## Next\n",
+            "prose": _dag("The Units:", ok),
+            "missing clause": _dag(ok, "2. `b`: y"),
+            "no deliverable": _dag(ok, "2. `b`: (depends on: 1)"),
+            "two clauses": _dag(ok, "2. `b`: y (depends on: 1) (depends on: 1)"),
+            "upper-case slug": _dag(ok, "2. `B`: y (depends on: 1)"),
+            "holdout slug": _dag(ok, "2. `holdout`: y (depends on: 1)"),
+            "unquoted slug": _dag(ok, "2. b: y (depends on: 1)"),
+            "mixed markers": _dag(ok, "- `b`: y (depends on: 1)"),
+            "dedented item": _dag("  " + ok, "2. `b`: y (depends on: 1)"),
+            "duplicate number": _dag(ok, "1. `b`: y (depends on: none)"),
+            "leading zero": _dag(ok, "02. `b`: y (depends on: 1)"),
+            "duplicate slug": _dag(ok, "2. `a`: y (depends on: none)"),
+            "dangling number": _dag(ok, "2. `b`: y (depends on: 3)"),
+            "dangling slug": _dag(ok, "2. `b`: y (depends on: c)"),
+            "empty reference": _dag(ok, "2. `b`: y (depends on: 1,)"),
+            "bad reference": _dag(ok, "2. `b`: y (depends on: #1)"),
+            "self loop": _dag(ok, "2. `b`: y (depends on: 2)"),
+            "cycle": _dag("1. `a`: x (depends on: c)", "2. `b`: y (depends on: 1)", "3. `c`: z (depends on: b)"),
+            "ambiguous number": _dag("1. `2`: x (depends on: none)", "2. `b`: y (depends on: none)",
+                                     "3. `c`: z (depends on: 2)"),
+            "unclosed fence": _dag(ok, "```", "2. `b`: y (depends on: 1)"),
+            "NUL": _dag(ok + "\0"),
+            "too many": _dag(*(f"{i}. `n{i}`: x (depends on: none)" for i in range(1, deps.MAX_NODES + 2))),
+        }
+        for name, text in bad.items():
+            with self.subTest(name):
+                self.assertIsNone(deps.parse_task_dag(text))
+        self.assertIsNone(deps.parse_task_dag(None))
+        self.assertEqual(deps.parse_task_dag(_dag(ok, "2. `2`: y (depends on: 1)")), [(1, "a", []), (2, "2", [1])])
+
+
+class TestDependencyPlan(unittest.TestCase):
+    def test_plan_matches_build_slugs_and_keeps_every_unit_once(self):
+        detail = _detail(_four())
+        units = _units(detail)
+        self.assertNotEqual([u["title"] for u in detail["units"]], ["Core", "Cli", "Docs"])  # served order differs
+        plan = detail["dependency_plan"]
+        self.assertEqual(plan["nodes"], [
+            {"number": 1, "title": "Core", "unit_key": units["Core"]["key"], "depends_on": []},
+            {"number": 2, "title": "Cli", "unit_key": "card:t_cli", "depends_on": [1]},
+            {"number": 3, "title": "Docs", "unit_key": units["Docs"]["key"], "depends_on": [1]},
+            {"number": 4, "title": "Later", "unit_key": None, "depends_on": [2, 3]}])
+        self.assertEqual(plan["outside_unit_keys"], ["card:t_more"])  # same title as a planned Unit, still outside
+        schemas = _schemas()
+        schemas.WorkstreamDetailResponse.model_validate(detail)
+        summary = ws.summary_of(detail, [])
+        schemas.WorkstreamSummaryV2.model_validate(summary)
+        self.assertEqual((summary["dependency_plan"], [u["queue_reason"] for u in summary["units"]]),
+                         (plan, [u["queue_reason"] for u in detail["units"]]))
+
+    def test_a_retried_unit_matches_once_and_unspawned_nodes_are_planned(self):
+        cards = [_card("t_b1", "build", "done", T0, unit="core", pr=_pr(1)),
+                 _card("t_v1", "verify-code", "done", T0 + 5, pr=_pr(1), parents=["t_b1"], verdict="reject"),
+                 _card("t_b2", "build", "done", T0 + 10, unit="core", pr=_pr(1), parents=["t_v1"])]
+        plan = _detail(cards)["dependency_plan"]
+        self.assertEqual([n["unit_key"] for n in plan["nodes"]], ["pr:acme/api#1", None, None, None])
+        self.assertEqual([n["title"] for n in plan["nodes"]][1:], ["Cli", "Docs", "Later"])
+        self.assertEqual(plan["outside_unit_keys"], [])
+        before_any_card = _detail([_card("t_d", "define", "done", T0)])
+        self.assertEqual([n["unit_key"] for n in before_any_card["dependency_plan"]["nodes"]], [None] * 4)
+
+    def test_ambiguous_identity_serves_no_plan(self):
+        base = _four()
+        cases = {
+            "two Units share a slug": base + [_card("t_x", "build", "running", T0 + 4, unit="core", pr=_pr(9))],
+            "one Unit's Builds disagree": [*base[:2], _card("t_d2", "build", "done", T0 + 4, unit="later",
+                                                            pr=_pr(3), parents=["t_docs"]), *base[2:]],
+            "an unstamped Build while a node is unmatched": base + [_card("t_x", "build", "running", T0 + 4)],
+        }
+        for name, cards in cases.items():
+            with self.subTest(name):
+                detail = _detail(cards)
+                self.assertIsNone(detail["dependency_plan"])
+                self.assertEqual(_reasons(detail)["Cli"]["kind"], "upstream_unit")  # reasons never need a plan
+
+    def test_only_build_stamps_match_and_an_unstamped_build_stays_outside_a_full_match(self):
+        spec = _dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: 1)")
+        cards = [_card("t_core", "build", "done", T0, unit="core", pr=_pr(1)),
+                 _card("t_cli", "build", "running", T0 + 1, unit="cli", pr=_pr(2)),
+                 _card("t_vc", "verify-code", "running", T0 + 2, pr=_pr(5), unit="core"),
+                 _card("t_x", "build", "running", T0 + 3, pr=_pr(4), title="Cli")]
+        plan = _detail(cards, spec)["dependency_plan"]
+        self.assertEqual([n["unit_key"] for n in plan["nodes"]], ["pr:acme/api#1", "pr:acme/api#2"])
+        self.assertEqual(sorted(plan["outside_unit_keys"]), ["pr:acme/api#4", "pr:acme/api#5"])
+        verify_only = [_card("t_core", "build", "done", T0, unit="core", pr=_pr(1)),
+                       _card("t_vc", "verify-code", "running", T0 + 2, pr=_pr(5), unit="cli")]
+        self.assertEqual([n["unit_key"] for n in _detail(verify_only, spec)["dependency_plan"]["nodes"]],
+                         ["pr:acme/api#1", None])
+
+    def test_no_or_broken_spec_serves_null_plans_and_the_same_reasons(self):
+        reasons = _reasons(_detail(_four()))
+        for spec in (None, "", "# T\nno dag\n", DAG.replace("(depends on: 1)", "(depends on: 9)")):
+            with self.subTest(spec=spec):
+                detail = _detail(_four(), spec)
+                self.assertIsNone(detail["dependency_plan"])
+                self.assertEqual(_reasons(detail), reasons)
+
+    def test_card_order_never_changes_identity(self):
+        cards = _four()
+        first = _detail(cards)
+        for order in itertools.permutations(cards):
+            detail = _detail([dict(c) for c in order])
+            self.assertEqual((detail["dependency_plan"], detail["units"]), (first["dependency_plan"], first["units"]))
+
+
+class TestQueueReasons(unittest.TestCase):
+    def test_first_proven_case_wins(self):
+        detail = _detail(_four())
+        core = _units(detail)["Core"]
+        self.assertEqual((core["badge"], core["queue_reason"]), ("Building", None))
+        self.assertEqual({u["key"]: u["queue_reason"] for u in detail["units"] if u["badge"] == "Queued"}, {
+            "card:t_cli": {"kind": "upstream_unit", "sentence": ONE, "on": [core["key"]]},
+            _units(detail)["Docs"]["key"]: {"kind": "verify_not_started", "sentence": VERIFY, "on": []},
+            "card:t_more": {"kind": "unknown", "sentence": UNKNOWN, "on": []},  # ready, planned edge or not: no wait
+        })
+
+    def test_two_parents_in_one_unit_are_one_key_and_two_units_are_plural_in_served_order(self):
+        cards = [_card("t_a", "build", "blocked", T0, unit="core", pr=_pr(1)),
+                 _card("t_a2", "build", "running", T0 + 1, unit="core", pr=_pr(1), parents=["t_a"]),
+                 _card("t_b", "build", "running", T0 + 2, unit="docs", pr=_pr(3)),
+                 _card("t_w", "build", "todo", T0 + 3, unit="cli", parents=["t_a", "t_a2"])]
+        detail = _detail(cards, "## Task DAG\n- broken\n")
+        self.assertIsNone(detail["dependency_plan"])
+        self.assertEqual(_reasons(detail)["t_w"], {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#1"]})
+        cards[-1]["parents"] = ["t_b", "t_a2", "t_a"]
+        detail = _detail(cards)
+        order = [u["key"] for u in detail["units"]]
+        reason = _reasons(detail)["t_w"]
+        self.assertEqual((reason["sentence"], reason["on"]),
+                         (MANY, sorted(["pr:acme/api#1", "pr:acme/api#3"], key=order.index)))
+
+    def test_done_missing_same_unit_and_framing_parents_prove_nothing(self):
+        cards = [_card("t_d", "define", "running", T0),
+                 _card("t_a", "build", "done", T0 + 1, unit="core", pr=_pr(1)),
+                 _card("t_w1", "build", "blocked", T0 + 2, unit="cli"),
+                 _card("t_w", "build", "todo", T0 + 3, unit="cli", parents=["t_d", "t_a", "t_w1", "t_gone"])]
+        unit = _units(_detail(cards))["t_w1"]
+        self.assertEqual((unit["badge"], unit["queue_reason"]), ("Queued", {"kind": "unknown", "sentence": UNKNOWN,
+                                                                            "on": []}))
+
+    def test_a_retry_whose_build_passed_without_a_verify_in_its_round(self):
+        cards = [_card("t_b1", "build", "done", T0, unit="core", pr=_pr(1)),
+                 _card("t_v1", "verify-code", "done", T0 + 5, pr=_pr(1), parents=["t_b1"], verdict="reject"),
+                 _card("t_v2", "verify-behavior", "done", T0 + 6, pr=_pr(1), parents=["t_b1"], verdict="pass"),
+                 _card("t_b2", "build", "done", T0 + 10, unit="core", pr=_pr(1), parents=["t_v1"]),
+                 _card("t_late", "verify-code", "done", T0 + 11, pr=_pr(1), parents=["t_b1"], verdict="reject"),
+                 _card("t_o", "build", "running", T0 + 12, unit="cli", pr=_pr(2))]
+        unit = _units(_detail(cards))["t_b1"]
+        self.assertEqual((unit["badge"], unit["queue_reason"]),
+                         ("Queued", {"kind": "verify_not_started", "sentence": VERIFY, "on": []}))
+        cards.append(_card("t_v3", "verify-code", "todo", T0 + 13, pr=_pr(1), parents=["t_b2"]))
+        self.assertEqual(_units(_detail(cards))["t_b1"]["queue_reason"],  # any Verify Card counts, not yet running
+                         {"kind": "unknown", "sentence": UNKNOWN, "on": []})
+
+    def test_sentences_are_literal(self):
+        for reason in (r for r in _reasons(_detail(_four())).values() if r is not None):
+            self.assertIn(reason["sentence"], (ONE, MANY, VERIFY, UNKNOWN))
+            self.assertNotRegex(reason["sentence"], r"#|Core|Docs|Cli|[0-9]")
+
+
+class TestSchemas(unittest.TestCase):
+    def test_invariants_and_legacy_payloads(self):
+        schemas = _schemas()
+        detail = _detail(_four())
+        cli = next(i for i, u in enumerate(detail["units"]) if u["key"] == "card:t_cli")
+        plan = detail["dependency_plan"]
+
+        def unit(**over: Any) -> dict[str, Any]:
+            return {**detail, "units": [{**u, **over} if i == cli else u for i, u in enumerate(detail["units"])]}
+
+        broken = {
+            "wrong sentence": unit(queue_reason={"kind": "unknown", "sentence": "Queued.", "on": []}),
+            "plural for one": unit(queue_reason={"kind": "upstream_unit", "sentence": MANY, "on": ["card:t_more"]}),
+            "upstream without on": unit(queue_reason={"kind": "upstream_unit", "sentence": ONE, "on": []}),
+            "unknown with on": unit(queue_reason={"kind": "unknown", "sentence": UNKNOWN, "on": ["card:t_more"]}),
+            "itself": unit(queue_reason={"kind": "upstream_unit", "sentence": ONE, "on": ["card:t_cli"]}),
+            "a stranger": unit(queue_reason={"kind": "upstream_unit", "sentence": ONE, "on": ["card:t_zz"]}),
+            "unknown kind": unit(queue_reason={"kind": "stack_hold", "sentence": UNKNOWN, "on": []}),
+            "a Unit missing": {**detail, "dependency_plan": {**plan, "outside_unit_keys": []}},
+            "a Unit twice": {**detail, "dependency_plan": {**plan, "outside_unit_keys": ["card:t_more", "card:t_cli"]}},
+            "dangling edge": {**detail, "dependency_plan": {**plan, "nodes": [*plan["nodes"][:3], {
+                **plan["nodes"][3], "depends_on": [9]}]}},
+            "duplicate number": {**detail, "dependency_plan": {**plan, "nodes": [*plan["nodes"][:3], {
+                **plan["nodes"][3], "number": 1}]}},
+            "no nodes": {**detail, "dependency_plan": {"nodes": [], "outside_unit_keys": []}},
+        }
+        building = next(i for i, u in enumerate(detail["units"]) if u["badge"] == "Building")
+        broken["reason off Queued"] = {**detail, "units": [
+            {**u, "queue_reason": {"kind": "unknown", "sentence": UNKNOWN, "on": []}} if i == building else u
+            for i, u in enumerate(detail["units"])]}
+        for name, body in broken.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    schemas.WorkstreamDetailResponse.model_validate(body)
+        legacy = {k: v for k, v in detail.items() if k != "dependency_plan"}
+        legacy["units"] = [{k: v for k, v in u.items() if k != "queue_reason"} for u in detail["units"]]
+        parsed = schemas.WorkstreamDetailResponse.model_validate(legacy)
+        self.assertEqual((parsed.dependency_plan, {u.queue_reason for u in parsed.units}), (None, {None}))
+
+
+def _build(cid: str, unit: Optional[str], status: str, offset: int, **meta: Any) -> dict[str, Any]:
+    stamp = f"- Unit: `{unit}`\n" if unit else ""
+    return {"id": cid, "title": f"[build] {cid}", "status": status, "skill": "factonio:build", "offset": offset,
+            "body": f"## Factonio Build Card\n- Repository: `acme/api`\n{stamp}\n## Unit\n- Unit: `forged`\n",
+            "meta": meta or None}
+
+
+def _spec_path(home: Path, workstream: str) -> Path:
+    return home / "plugin-data" / "factonio" / "runs" / workstream / "spec.md"
+
+
+@contextlib.contextmanager
+def _seeded() -> Iterator[tuple[Path, Any]]:
+    with _home() as home:
+        insert = _fixtures()[1]._insert_cards
+        insert(home / "kanban.db", "ws-dag", [
+            {"id": "t_def", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": -9},
+            _build("t_core", "core", "running", 0, repo="acme/api", pr_number=1),
+            _build("t_cli", "cli", "todo", 1),
+            _build("t_docs", "docs", "done", 2, repo="acme/api", pr_number=3)],
+            links=[("t_def", "t_core"), ("t_core", "t_cli"), ("t_def", "t_cli")])
+        insert(home / "kanban.db", "ws-other", [_build("t_o", "core", "todo", 3)])
+        path = _spec_path(home, "ws-dag")
+        path.parent.mkdir(parents=True)
+        path.write_text(DAG, encoding="utf-8")
+        yield home, _client()[1]
+
+
+def _both(client: Any, workstream: str = "ws-dag") -> tuple[dict[str, Any], dict[str, Any]]:
+    listing = client.get(f"{API}/v2/workstreams", params={"scope": "global"})
+    detail = client.get(f"{API}/v2/workstreams/{workstream}")
+    assert listing.status_code == detail.status_code == 200, (listing.text, detail.text)
+    schemas = _schemas()
+    schemas.WorkstreamListResponse.model_validate(listing.json())
+    schemas.WorkstreamDetailResponse.model_validate(detail.json())
+    return next(w for w in listing.json()["workstreams"] if w["workstream"] == workstream), detail.json()
+
+
+def _agree(test: unittest.TestCase, summary: dict[str, Any], detail: dict[str, Any]) -> None:
+    test.assertEqual(summary["dependency_plan"], detail["dependency_plan"])
+    test.assertEqual([(u["key"], u["queue_reason"]) for u in summary["units"]],
+                     [(u["key"], u["queue_reason"]) for u in detail["units"]])
+
+
+class TestRoutes(unittest.TestCase):
+    def test_list_and_detail_agree_and_only_the_own_spec_counts(self):
+        with _seeded() as (home, client):
+            summary, detail = _both(client)
+            _agree(self, summary, detail)
+            plan = detail["dependency_plan"]
+            self.assertEqual([(n["number"], n["unit_key"] is None, n["depends_on"]) for n in plan["nodes"]],
+                             [(1, False, []), (2, False, [1]), (3, False, [1]), (4, True, [2, 3])])
+            self.assertEqual(plan["outside_unit_keys"], [])
+            reasons = {u["key"]: u["queue_reason"] for u in detail["units"]}
+            self.assertEqual(reasons[plan["nodes"][1]["unit_key"]],
+                             {"kind": "upstream_unit", "sentence": ONE, "on": [plan["nodes"][0]["unit_key"]]})
+            self.assertEqual(reasons[plan["nodes"][2]["unit_key"]]["kind"], "verify_not_started")
+            other_summary, other = _both(client, "ws-other")
+            _agree(self, other_summary, other)
+            self.assertIsNone(other["dependency_plan"])
+            self.assertEqual(other["units"][0]["queue_reason"]["kind"], "unknown")
+            text = json.dumps([summary, detail])
+            for leak in (str(home), "spec.md", "the CLI", "rigor", "subordinate", "forged"):
+                self.assertNotIn(leak, text)
+            missing = client.get(f"{API}/v2/workstreams/ws-none")
+            self.assertEqual((missing.status_code, missing.json()["detail"]["code"]), (404, "not_found"))
+
+    def test_a_spec_only_change_or_removal_shows_on_the_next_warm_read(self):
+        with _seeded() as (home, client):
+            path = _spec_path(home, "ws-dag")
+            self.assertEqual(len(_both(client)[1]["dependency_plan"]["nodes"]), 4)
+            other = _both(client, "ws-other")[1]
+            path.write_text(_dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: none)",
+                                 "3. `docs`: c (depends on: cli)"), encoding="utf-8")
+            summary, detail = _both(client)
+            _agree(self, summary, detail)
+            self.assertEqual([n["depends_on"] for n in detail["dependency_plan"]["nodes"]], [[], [], [2]])
+            self.assertEqual(_both(client, "ws-other")[1]["version"], other["version"])
+            path.write_text(DAG.replace("(depends on: 1)", "(depends on: 2)"), encoding="utf-8")
+            self.assertIsNone(_both(client)[0]["dependency_plan"])
+            path.unlink()
+            summary, detail = _both(client)
+            self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
+            path.write_text(DAG, encoding="utf-8")
+            self.assertEqual(len(_both(client)[0]["dependency_plan"]["nodes"]), 4)
+
+    def test_unsafe_inputs_are_absent(self):
+        with _seeded() as (home, client):
+            path = _spec_path(home, "ws-dag")
+            real = home / "elsewhere.md"
+            real.write_text(DAG, encoding="utf-8")
+            path.unlink()
+            os.symlink(real, path)
+            self.assertIsNone(_both(client)[1]["dependency_plan"])
+            path.unlink()
+            path.write_bytes(DAG.encode("utf-8").replace(b"none", b"\xff\xfe"))
+            self.assertIsNone(_both(client)[1]["dependency_plan"])
+            path.unlink()
+            path.mkdir()
+            self.assertIsNone(_both(client)[1]["dependency_plan"])
+            path.rmdir()
+            folder = path.parent
+            folder.rmdir()
+            elsewhere = home / "run-elsewhere"
+            elsewhere.mkdir()
+            (elsewhere / "spec.md").write_text(DAG, encoding="utf-8")
+            os.symlink(elsewhere, folder)
+            self.assertIsNone(_both(client)[1]["dependency_plan"])
+
+    def test_repeated_reads_write_nothing(self):
+        with _seeded() as (home, client):
+            _both(client)
+            before = enrichment_snapshot(home)
+            for _ in range(3):
+                _both(client)
+                _both(client, "ws-other")
+            self.assertEqual(_changed(before, enrichment_snapshot(home)), set())
+
+
+if __name__ == "__main__":
+    unittest.main()

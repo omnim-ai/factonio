@@ -1,0 +1,239 @@
+"""A `/v2` workstream's Unit dependency plan and its Queued Units' reasons (Pure Core, zero I/O).
+
+The plan is the intent the Workstream `spec.md` ``## Task DAG`` declares, matched to served Units only through the
+trusted Build header ``- Unit:`` slug (`metrics.cards` ``unit``): any doubt serves no plan (``None``), never a partial
+one. A Queued Unit's reason is the first wait one snapshot proves, independent of the plan: a plan edge is never the
+cause of a wait.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple, Optional
+
+from ..foundation.validators import UNIT_SLUG_RE
+from ..foundation.vocabulary import contains_holdout_reference
+from ..metrics.workstream_summary import chrono_key, norm_phase
+
+Card = Mapping[str, Any]
+
+UPSTREAM_ONE = "Waiting for this Unit to finish its Build:"
+UPSTREAM_MANY = "Waiting for these Units to finish their Build:"
+VERIFY_NOT_STARTED = "Its Build passed. Verify hasn't started yet."
+UNKNOWN = "We don't know why this Unit is queued."
+MAX_NODES = 200  # a larger Task DAG serves no plan (never a clipped prefix)
+
+_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
+_DAG_HEADING_RE = re.compile(r" {0,3}##[ \t]+Task DAG\b")
+_ITEM_RE = re.compile(r"([ \t]*)(?:([1-9][0-9]{0,5})\.|[-*])[ \t]+`([^`]*)`:(.*)")
+_CLAUSE_RE = re.compile(r"(.*?)\(depends on:([^()]*)\)[ \t]*", re.IGNORECASE)
+_NUMBER_RE = re.compile(r"[1-9][0-9]{0,5}")
+_VERIFY_PHASES = frozenset({"verify-code", "verify-behavior"})
+
+
+class _Item(NamedTuple):
+    number: Optional[int]  # the explicit ``N.`` number; ``None`` for a bullet (its one-based position)
+    slug: str
+    refs: tuple[tuple[bool, str], ...]  # ``(backticked, token)`` of each ``depends on`` reference
+
+
+def _section(text: str) -> Optional[list[str]]:
+    """The lines of the one level-two ``Task DAG`` section (to the next level-one / two heading or EOF), fenced
+    code dropped; ``None`` without exactly one such section or when it ends inside an unclosed fence."""
+    sections: list[list[str]] = []
+    current: Optional[list[str]] = None
+    fence: Optional[str] = None
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if fence is not None:
+            if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*", line):
+                fence = None
+        elif (opener := _FENCE_RE.match(line)) is not None:
+            fence = opener.group(1)
+        elif (heading := _HEADING_RE.match(line)) is not None and len(heading.group(1)) <= 2:
+            current = [] if _DAG_HEADING_RE.match(line) else None
+            sections += [current] if current is not None else []
+        elif current is not None:
+            current.append(line)
+    return sections[0] if len(sections) == 1 and (fence is None or current is None) else None
+
+
+def _slug(raw: str) -> Optional[str]:
+    return raw if UNIT_SLUG_RE.fullmatch(raw) and not contains_holdout_reference(raw) else None
+
+
+def _refs(raw: str) -> Optional[tuple[tuple[bool, str], ...]]:
+    """``(backticked, token)`` per comma-separated reference (a plan number or a slug); ``()`` for ``none``."""
+    if raw.strip().lower() == "none":
+        return ()
+    out = []
+    for token in (t.strip() for t in raw.split(",")):
+        quoted = len(token) > 2 and token[0] == token[-1] == "`"
+        name = token[1:-1] if quoted else token
+        if _slug(name) is None and (quoted or not _NUMBER_RE.fullmatch(name)):
+            return None
+        out.append((quoted, name))
+    return tuple(out)
+
+
+def _item(match: re.Match[str]) -> Optional[_Item]:
+    slug, rest = _slug(match.group(3)), match.group(4)
+    clause = _CLAUSE_RE.fullmatch(rest) if rest.lower().count("(depends on:") == 1 else None
+    refs = _refs(clause.group(2)) if clause is not None and clause.group(1).strip() else None
+    if slug is None or refs is None:
+        return None
+    return _Item(int(match.group(2)) if match.group(2) else None, slug, refs)
+
+
+def _items(lines: Sequence[str]) -> Optional[list[_Item]]:
+    """The section's top-level list items: blank lines and lines indented past the list (subordinate notes) are
+    skipped; any other line (prose, a broken or mis-indented item) rejects the whole list."""
+    indent: Optional[int] = None
+    items: list[_Item] = []
+    for line in lines:
+        width = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip(" "))
+        if not line.strip() or (indent is not None and width > indent):
+            continue
+        match = _ITEM_RE.fullmatch(line)
+        item = _item(match) if match is not None and indent in (None, width) else None
+        if item is None:
+            return None
+        indent = width
+        items.append(item)
+    return items
+
+
+def _parents(items: Sequence[_Item], numbers: Sequence[int]) -> Optional[list[list[int]]]:
+    """Each item's direct parents (item indices, declaration order, once each); ``None`` on a dangling, ambiguous or
+    self reference."""
+    by_number = {n: i for i, n in enumerate(numbers)}
+    by_slug = {item.slug: i for i, item in enumerate(items)}
+    out: list[list[int]] = []
+    for i, item in enumerate(items):
+        mine: list[int] = []
+        for quoted, token in item.refs:
+            hits = {by_slug.get(token)} if quoted else {by_slug.get(token), by_number.get(int(token))
+                                                        if _NUMBER_RE.fullmatch(token) else None}
+            hits.discard(None)
+            if len(hits) != 1 or i in hits:
+                return None
+            mine += [j for j in hits if j is not None and j not in mine]
+        out.append(mine)
+    return out
+
+
+def _acyclic(parents: Sequence[Sequence[int]]) -> bool:
+    remaining = {i: set(p) for i, p in enumerate(parents)}
+    while remaining:
+        ready = [i for i, p in remaining.items() if not p & remaining.keys()]
+        if not ready:
+            return False
+        for i in ready:
+            del remaining[i]
+    return True
+
+
+def parse_task_dag(text: Any) -> Optional[list[tuple[int, str, list[int]]]]:
+    """``(number, slug, direct parent numbers)`` of each Task DAG node in specification order, else ``None``: no
+    usable section, an unparsable node or reference, mixed or duplicate numbering, a duplicate slug, a dangling,
+    ambiguous or self reference, a cycle or more than `MAX_NODES` nodes. Numbered items keep their explicit
+    number, bullets their one-based position; references name a number or a (backticked) slug."""
+    lines = _section(text) if isinstance(text, str) and "\0" not in text else None
+    items = _items(lines) if lines is not None else None
+    if not items or len(items) > MAX_NODES or len({item.number is None for item in items}) != 1:
+        return None
+    numbers = [item.number or i for i, item in enumerate(items, 1)]
+    if len(set(numbers)) != len(items) or len({item.slug for item in items}) != len(items):
+        return None
+    parents = _parents(items, numbers)
+    if parents is None or not _acyclic(parents):
+        return None
+    return [(numbers[i], item.slug, [numbers[j] for j in parents[i]]) for i, item in enumerate(items)]
+
+
+def _build_slugs(units: Sequence[Sequence[Card]]) -> Optional[tuple[dict[str, int], bool]]:
+    """``(slug -> unit index, any unstamped Build)`` over the Units' Build Cards; ``None`` when a Unit's Builds
+    carry two slugs or two Units share one."""
+    owner: dict[str, int] = {}
+    unstamped = False
+    for i, cards in enumerate(units):
+        slugs: set[str] = set()
+        for card in (c for c in cards if norm_phase(c) == "build"):
+            raw = card.get("unit")
+            slug = _slug(raw) if isinstance(raw, str) else None
+            if slug is None:
+                unstamped = True
+            else:
+                slugs.add(slug)
+        if len(slugs) > 1 or slugs & owner.keys():
+            return None
+        owner.update(dict.fromkeys(slugs, i))
+    return owner, unstamped
+
+
+def dependency_plan(spec_text: Any, keys: Sequence[str], titles: Sequence[str], units: Sequence[Sequence[Card]]
+                    ) -> Optional[dict[str, Any]]:
+    """``{nodes, outside_unit_keys}`` of the served Units (``keys`` / ``titles`` as served, ``units`` their cards):
+    a node matched by its Build slug carries that Unit's key and title, an unmatched one ``unit_key: None`` and its
+    slug in sentence case; every other Unit is outside the plan, in served order. ``None`` when `parse_task_dag`
+    is, the served keys are not distinct, `_build_slugs` is ambiguous, or a node is unmatched while an unstamped
+    Build exists."""
+    nodes = parse_task_dag(spec_text)
+    slugs = _build_slugs(units) if nodes is not None and len(set(keys)) == len(keys) else None
+    if nodes is None or slugs is None:
+        return None
+    owner, unstamped = slugs
+    if unstamped and any(slug not in owner for _, slug, _ in nodes):
+        return None
+    served = [{"number": number, "title": titles[owner[slug]] if slug in owner else _sentence(slug),
+               "unit_key": keys[owner[slug]] if slug in owner else None, "depends_on": parents}
+              for number, slug, parents in nodes]
+    matched = {owner[slug] for _, slug, _ in nodes if slug in owner}
+    return {"nodes": served, "outside_unit_keys": [k for i, k in enumerate(keys) if i not in matched]}
+
+
+def _sentence(slug: str) -> str:
+    text = slug.replace("-", " ")
+    return text[:1].upper() + text[1:]
+
+
+def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, int], by_id: Mapping[str, Card],
+            keys: Sequence[str]) -> dict[str, Any]:
+    """The first proven wait of the Queued Unit ``index`` (`queue_reasons`)."""
+    newest = rounds[-1] if rounds else ()
+    current = max(newest, key=chrono_key, default=None)
+    raw = current.get("parents") if current is not None and current.get("status") == "todo" else None
+    waits = sorted({owner[p] for p in map(str, raw if isinstance(raw, list) else ())
+                    if owner.get(p, index) != index and by_id[p].get("status") != "done"})
+    if waits:
+        return {"kind": "upstream_unit", "sentence": UPSTREAM_ONE if len(waits) == 1 else UPSTREAM_MANY,
+                "on": [keys[i] for i in waits]}
+    build = newest[0] if newest and norm_phase(newest[0]) == "build" else None
+    if build is not None and build.get("status") == "done" and not any(norm_phase(c) in _VERIFY_PHASES
+                                                                         for c in newest):
+        return {"kind": "verify_not_started", "sentence": VERIFY_NOT_STARTED, "on": []}
+    return {"kind": "unknown", "sentence": UNKNOWN, "on": []}
+
+
+def queue_reasons(keys: Sequence[str], badges: Sequence[str], units: Sequence[Sequence[Card]],
+                  rounds: Sequence[Sequence[Sequence[Card]]]) -> list[Optional[dict[str, Any]]]:
+    """``{kind, sentence, on}`` of each served Unit whose badge is ``Queued`` (else ``None``), first proven case:
+    ``upstream_unit`` (the newest round's latest Card is Kanban ``todo`` with direct parents not ``done`` in other
+    Units: ``on`` their keys once each, in served order), ``verify_not_started`` (the newest round's Build is
+    ``done`` and has no Verify Card), else ``unknown``. Missing, same-Unit and framing parents never prove a wait."""
+    owner = {str(c.get("id")): i for i, cards in enumerate(units) for c in cards}
+    by_id = {str(c.get("id")): c for cards in units for c in cards}
+    return [_reason(i, rounds[i], owner, by_id, keys) if badge == "Queued" else None
+            for i, badge in enumerate(badges)]
+
+
+def attach(detail: Mapping[str, Any], spec_text: Any, units: Sequence[Sequence[Card]],
+           rounds: Sequence[Sequence[Sequence[Card]]]) -> dict[str, Any]:
+    """The workstream ``detail`` with its ``dependency_plan`` and each served unit's ``queue_reason`` (``units``:
+    each served unit's cards, ``rounds``: its `unit_rounds`), both decided from this one snapshot."""
+    served = detail["units"]
+    keys, titles = [u["key"] for u in served], [u["title"] for u in served]
+    reasons = queue_reasons(keys, [u["badge"] for u in served], units, rounds)
+    return {**detail, "units": [{**u, "queue_reason": r} for u, r in zip(served, reasons, strict=True)],
+            "dependency_plan": dependency_plan(spec_text, keys, titles, units)}

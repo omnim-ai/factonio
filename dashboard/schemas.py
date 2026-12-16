@@ -18,6 +18,7 @@ __all__ = [
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
     "InsightsPhaseDuration", "InsightsResponse", "InsightsPerformancePoint", "InsightsPerformanceSeries",
     "InsightsPerformance", "InsightsPerformanceResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
+    "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
     "CountersignV2", "SpecialistReviewerV2", "SpecialistRoundV2", "SpecialistHistoryV2", "SpecialistReviewV2", "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2",
@@ -557,23 +558,18 @@ _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_ga
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 
-
 def _non_negative(value: Optional[int], field: str) -> None:
     if value is not None and value < 0:
         raise ValueError(f"{field} must be a non-negative integer")
 
-
 class FramingV2(_Wire): define: Optional[str]; design: Optional[str]
-
 
 class ChangeV2(_Wire):
     forge: Optional[str]; change_id: int | str; url: Optional[str]; head_sha: Optional[str]
     state: Literal["open", "merged", "closed", "unknown"]  # as last confirmed (stored Merge Gate state or landing)
     merged_ms: Optional[int]  # the recorded landing (its governing merged `land_change` row) of a merged Change
 
-
 STATUS_LINE_MAX: Final = 80
-
 
 class UnitNeedRefV2(_Wire):
     """A needs-you `GET /v2/inbox` item a unit or a workstream's framing links to: ``item_id`` is that item's ``id``."""
@@ -581,7 +577,6 @@ class UnitNeedRefV2(_Wire):
     item_id: str; kind: InboxKindV2
 
     _text = field_validator("item_id")(staticmethod(_non_blank_text))
-
 
 class FramingActiveV2(_Wire):
     """The running Define or Design card of a workstream (live seconds = ``active_seconds + (now - anchor) / 1000``)."""
@@ -593,7 +588,6 @@ class FramingActiveV2(_Wire):
     active_seconds: Optional[int] = Field(ge=0)  # null: no recorded current attempt (no clock, never a zero)
     anchor_epoch_ms: Optional[int]
 
-
 class FramingLatestV2(_Wire):
     """The newest card of a framing step; live seconds = ``active_seconds + (now - anchor) / 1000``."""
 
@@ -604,7 +598,6 @@ class FramingLatestV2(_Wire):
     model_short: Optional[str]
     active_seconds: Optional[int] = Field(ge=0)  # null: no recorded current attempt (no clock, never a zero)
     anchor_epoch_ms: Optional[int]
-
 
 class FramingStepV2(_Wire):
     """The Define or Design stage of a workstream: ``latest`` is its newest card (live seconds as `CardV2`) and
@@ -621,12 +614,10 @@ class FramingStepV2(_Wire):
     need: Optional[UnitNeedRefV2]
     arena_count: int = Field(ge=0)
 
-
 def _check_focus(scope: str, marks: list[Optional[bool]]) -> None:
     """``in_session`` marks: all ``null`` (no ``focus_session``; always in ``session`` scope) or all set."""
     if (scope == "session" or None in marks) and any(m is not None for m in marks):
         raise ValueError("in_session is set on every row with focus_session (scope=global only), else null")
-
 
 def _check_unit_line(status_line: str, active_seconds: Optional[int], live_anchors_ms: list[int]) -> None:
     _non_blank(status_line, "status_line")
@@ -636,6 +627,38 @@ def _check_unit_line(status_line: str, active_seconds: Optional[int], live_ancho
     if live_anchors_ms != sorted(live_anchors_ms) or (active_seconds is None and live_anchors_ms):
         raise ValueError("live_anchors_ms must ascend, and be empty while active_seconds is null (no clock)")
 
+QueueReasonKindV2 = Literal["upstream_unit", "verify_not_started", "unknown"]
+QUEUE_REASON_SENTENCES: Final = {"verify_not_started": "Its Build passed. Verify hasn't started yet.", "unknown": "We don't know why this Unit is queued."}
+UPSTREAM_SENTENCES: Final = ("Waiting for this Unit to finish its Build:", "Waiting for these Units to finish their Build:")
+class QueueReasonV2(_Wire):  # why a Queued Unit waits (the first case the server proves); on: served keys it waits for
+    kind: QueueReasonKindV2; sentence: str; on: list[str]
+    @model_validator(mode="after")
+    def _literal(self) -> "QueueReasonV2":
+        want = UPSTREAM_SENTENCES[len(self.on) > 1] if self.kind == "upstream_unit" else QUEUE_REASON_SENTENCES[self.kind]
+        if self.sentence != want or (self.kind == "upstream_unit") != bool(self.on) or len(set(self.on)) != len(self.on):
+            raise ValueError("sentence is the kind's literal sentence; on names distinct Units, only for upstream_unit")
+        return self
+
+class DependencyNodeV2(_Wire): number: int = Field(ge=1); title: str = Field(min_length=1); unit_key: Optional[str]; depends_on: list[int]
+
+class DependencyPlanV2(_Wire):  # the spec's Task DAG in its order (intent, never why a Unit waits); unit_key null: no Unit yet
+    nodes: list[DependencyNodeV2] = Field(min_length=1); outside_unit_keys: list[str]  # depends_on: direct parents' numbers
+    @model_validator(mode="after")
+    def _graph(self) -> "DependencyPlanV2":
+        numbers = [n.number for n in self.nodes]
+        if len(set(numbers)) != len(numbers) or any(p == n.number or p not in numbers or n.depends_on.count(p) > 1
+                                                    for n in self.nodes for p in n.depends_on):
+            raise ValueError("plan numbers are unique and depends_on names other nodes, once each")
+        return self
+
+def _check_dependencies(plan: Optional[DependencyPlanV2], units: list[Any]) -> None:
+    keys = [u.key for u in units]
+    if any(u.queue_reason is not None and (u.badge != "Queued" or not set(u.queue_reason.on) <= set(keys) - {u.key})
+           for u in units):
+        raise ValueError("queue_reason is set only on a Queued Unit and names other served Units")
+    if plan is not None and (sorted([n.unit_key for n in plan.nodes if n.unit_key is not None] + plan.outside_unit_keys)
+                             != sorted(keys) or plan.outside_unit_keys != [k for k in keys if k in plan.outside_unit_keys]):
+        raise ValueError("dependency_plan places every served Unit exactly once, outside Units in served order")
 
 class _UnitFieldsV2(_Wire):
     """The leading fields a unit summary row and a unit detail share, in wire order (merged iff the Change merged)."""
@@ -650,6 +673,7 @@ class _UnitFieldsV2(_Wire):
     featured_stage: UnitStageV2
     merge_state: MergeStateV2
     activity: UnitActivityV2
+    queue_reason: Optional[QueueReasonV2] = None  # a Queued Unit's served reason; absent from an older backend
 
     @model_validator(mode="after")
     def _merge_truth(self) -> "_UnitFieldsV2":
@@ -660,7 +684,6 @@ class _UnitFieldsV2(_Wire):
             raise ValueError("merge_state / activity merged, spine[3] pass, badge Merged and tone ok iff the Change "
                              "merged; merged_ms only on a merged Change")
         return self
-
 
 class UnitSummaryV2(_UnitFieldsV2):
     """A workstream summary's unit row: ``spine`` = its 4 stage statuses (Build .. Merge Gate); the rest as detail."""
@@ -675,7 +698,6 @@ class UnitSummaryV2(_UnitFieldsV2):
         _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)
         return self
 
-
 def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...], reason: Optional[str]) -> None:
     if _STATUS_TONE[status] != tone:
         raise ValueError("tone must be the status tone")
@@ -683,7 +705,6 @@ def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...],
         raise ValueError("status_reason must be one line of text, set only on a waiting workstream")
     for value in counts:
         _non_negative(value, "counts and timestamps")
-
 
 class _WorkstreamFieldsV2(_Wire):
     """The summary fields a `GET /v2/workstreams` item and `GET /v2/workstreams/{workstream}` share, in wire order."""
@@ -708,6 +729,7 @@ class _WorkstreamFieldsV2(_Wire):
     version: str
     human_decision_count: Optional[int] = Field(ge=0)  # unsuperseded `GET /v2/trail?preset=human` rows of the ws
     framing_steps: list[FramingStepV2]  # exactly Define, then Design
+    dependency_plan: Optional[DependencyPlanV2] = None  # null: no usable Task DAG; absent from an older backend
 
     @model_validator(mode="after")
     def _workstream_consistent(self) -> "_WorkstreamFieldsV2":
@@ -716,8 +738,8 @@ class _WorkstreamFieldsV2(_Wire):
         _non_blank(self.title, "title")
         if [s.phase for s in self.framing_steps] != ["define", "design"]:
             raise ValueError("framing_steps must be the define and design steps, in order")
+        _check_dependencies(self.dependency_plan, getattr(self, "units", []))  # summary or detail units
         return self
-
 
 class WorkstreamNeedV2(_Wire):
     """One needs-you gate of a workstream summary; ``item_id`` is the ``id`` of the same `GET /v2/inbox` item."""
@@ -728,7 +750,6 @@ class WorkstreamNeedV2(_Wire):
     unit_key: Optional[str]
 
     _text = field_validator("item_id", "title")(staticmethod(_non_blank_text))
-
 
 class WorkstreamSummaryV2(_WorkstreamFieldsV2):
     """`GET /v2/workstreams` item: a workstream summary (no cards, no rounds)."""
@@ -744,7 +765,6 @@ class WorkstreamSummaryV2(_WorkstreamFieldsV2):
         if len(self.needs) != min(self.needs_you_count, WORKSTREAM_NEEDS_MAX):
             raise ValueError(f"needs holds the first min(needs_you_count, {WORKSTREAM_NEEDS_MAX}) needs-you items")
         return self
-
 
 class WorkstreamListResponse(_Wire):
     """`GET /v2/workstreams`: one keyset page, newest first by creation time."""
@@ -765,7 +785,6 @@ class WorkstreamListResponse(_Wire):
         _check_focus(self.scope, [w.in_session for w in self.workstreams])
         return self
 
-
 class StageV2(_Wire):
     stage: UnitStageV2; label: str; status: StageStatusV2; started_ms: Optional[int]; ended_ms: Optional[int]
 
@@ -774,7 +793,6 @@ class StageV2(_Wire):
         if self.started_ms is not None and self.ended_ms is not None and self.ended_ms < self.started_ms:
             raise ValueError("ended_ms must not precede started_ms")
         return self
-
 
 class CheckV2(_Wire):
     group: str; name: str; state: StageStatusV2
@@ -789,13 +807,11 @@ class CheckV2(_Wire):
             raise ValueError("url must be an https: link")
         return value
 
-
 class MergeGateCellV2(_Wire): key: str; label: str; state: ToneV2; value: Optional[str]  # the cell's word ("Approved", ...)
 class MergeGateV2(_Wire):
     state: StageStatusV2; method: Optional[str]; head_sha: Optional[str]; cells: list[MergeGateCellV2]
     snapshot_ms: Optional[int]; stale: bool
     ready_to_land: Optional[bool] = None  # merged, or exactly the land precondition (a green state is evidence only)
-
 
 class CardV2(_Wire):
     """One card of a round: server-inferred ``vendor`` / ``model_short`` and integer timers (``anchor_epoch_ms``:
@@ -804,14 +820,11 @@ class CardV2(_Wire):
     id: str; phase: Optional[str]; title: str; status: str; verdict: Optional[str]; vendor: Optional[str]
     model_short: Optional[str]; active_seconds: Optional[int]; anchor_epoch_ms: Optional[int]; panel_id: Optional[str]
 
-
 class RoundV2(_Wire):
     index: int; started_ms: Optional[int]; ended_ms: Optional[int]; duration_seconds: Optional[int]
     verdicts: dict[str, str]; cards: list[CardV2]
 
-
 class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]
-
 
 class PanelV2(_Wire):
     id: str; consensus: str; has_disagreement: bool; dissent_lead: Optional[str]; lanes: list[PanelLaneV2]
@@ -824,7 +837,6 @@ class PanelV2(_Wire):
                 len(self.lanes) > self.expected_lanes or (self.decided_lanes or 0) > self.expected_lanes):
             raise ValueError("decided_lanes <= expected_lanes >= the served lanes, served together")
         return self
-
 
 class CountersignV2(_Wire): id: str; panel_id: Optional[str]
 # A Unit's specialist review (#471): server-decided states, labels, tones and `ActionV2` pins; open enums for clients.
@@ -840,7 +852,6 @@ class SpecialistReviewV2(_Wire):
     round: Optional[SpecialistRoundV2]; countersignable: bool; failing_reviewer_ids: list[str]; countersign_id: Optional[str]
     reviewers: list[SpecialistReviewerV2]; history: list[SpecialistHistoryV2]; actions: list[ActionV2]
 class RetryV2(_Wire): round: int = Field(ge=1); max_rounds: Optional[int] = Field(ge=1)  # a queued or running Build retry (null max: unconfigured)
-
 
 class UnitDetailV2(_UnitFieldsV2):
     """One delivery unit of `GET /v2/workstreams/{workstream}` (unclipped: every round and card). Timers are
@@ -867,9 +878,7 @@ class UnitDetailV2(_UnitFieldsV2):
         _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)  # ascending anchors, seconds >= 0
         return self
 
-
 class ArenaV2(_Wire): arena_id: str; title: Optional[str]; status: str; target: str; created_ms: Optional[int]; candidate_count: int
-
 
 class WorkstreamDetailResponse(_WorkstreamFieldsV2):
     """`GET /v2/workstreams/{workstream}`: the list summary fields plus unit detail, arenas and design actions."""
@@ -877,7 +886,6 @@ class WorkstreamDetailResponse(_WorkstreamFieldsV2):
     units: list[UnitDetailV2]; arenas: list[ArenaV2]
     framing_cards: list[CardV2]  # every Define / Design card outside every unit, oldest first
     actions: list[ActionV2]
-
 
 # `InboxItemV2.intervention` (text served whole; open enums: an unknown ``type`` renders as a ``message``).
 class InterventionOptionV2(_Wire): id: str; label: str; consequence: str; recommended: bool
@@ -917,7 +925,6 @@ class InterventionPriorV2(_Wire):  # ``decisions``: newest first, a page of at m
     decisions: list[InterventionPriorDecisionV2] = Field(max_length=20); decisions_total: int = Field(ge=0); decisions_next: Optional[str]
 class InterventionMetaV2(_Wire): card_id: Optional[str]; run_id: Optional[int]; request_id: Optional[str]; workstream: Optional[str]; unit_key: Optional[str]; repo: Optional[str]
 class InterventionRecheckResponse(_Wire): ok: bool; check: str; checked_ms: Optional[int]; throttled: bool
-
 
 class InboxItemV2(_Wire):
     """One `GET /v2/inbox` item: something that needs (or soon needs) the owner, with its server-decided actions."""
@@ -961,7 +968,6 @@ class InboxItemV2(_Wire):
                 raise ValueError('needs_you must equal lane == "needs_you"')
         return data
 
-
 class InboxResponse(_Wire):
     """`GET /v2/inbox`: every attention item in scope (needs-you first) and its summary."""
 
@@ -982,7 +988,6 @@ class InboxResponse(_Wire):
         _check_focus(self.scope, [i.in_session for i in self.items])
         return self
 
-
 class InterventionDetailResponse(_Wire):
     """`GET /v2/inbox/{item_id}`: the item, its full worker message, attempts, evidence, runs, the current block's
     comments (oldest 50 of ``comments_total``), every run and a page of earlier blocks (newest 20 of ``prior_total``)."""
@@ -991,7 +996,6 @@ class InterventionDetailResponse(_Wire):
     evidence: list[InterventionEvidenceV2]; runs: list[InterventionRunV2]; meta: InterventionMetaV2; version: str
     comments: list[InterventionCommentV2] = Field(max_length=50); comments_total: int = Field(ge=0)
     prior: list[InterventionPriorV2] = Field(max_length=20); prior_total: int = Field(ge=0); prior_next: Optional[str]; request_key: Optional[str] = None
-
 
 class V2RefreshResponse(_Wire):
     """`POST /v2/refresh` (``202``): which background refreshers this request started (``false``: none was due, one
