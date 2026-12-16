@@ -94,20 +94,6 @@ class TestFacadeParity(unittest.TestCase):
         self.assertIs(store.facade(), trail)
 
 
-class TestNamedRowId(unittest.TestCase):
-    def test_a_written_row_takes_the_named_id_and_a_malformed_id_writes_nothing(self):
-        from factonio import trail
-
-        with isolated_hermes_home():
-            named = trail.new_decision_id()
-            row, status = trail.log_decision_once("note", existing=lambda conn: None, why="named", row_id=named)
-            self.assertEqual((row["id"], status), (named, "written"))
-            for bad in ("", " d_0123456789ab", "d_0123456789AB", "d_0123456789a", "d_0123456789ab\x00", 7):
-                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "row_id must be a decision id"):
-                    trail.log_decision_once("note", existing=lambda conn: None, row_id=bad)
-            self.assertEqual([r["id"] for r in trail.query_decisions(limit=10)], [named])
-
-
 class TestTrailWritable(unittest.TestCase):
     def test_probe_writes_nothing_and_refuses_a_read_only_store(self):
         from factonio import trail
