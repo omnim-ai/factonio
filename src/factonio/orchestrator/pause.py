@@ -1,8 +1,9 @@
 """Workstream pause on the board: the one state read, the Card creation gate, the hold Card and the status snapshot.
 
-The Decision Trail decides whether a Workstream is paused (`verification.pause.pause_state`). `read_state` is the
-single state read: it fails closed (`StateUnknown`) when the Trail or the board is missing, unreadable or corrupt,
-when the Workstream has Cards but no Trail row, or when an open hold Card has no pause behind it. `card_refusal` is the
+The Decision Trail decides whether a Workstream is paused (`verification.pause.pause_state`), with the pause's hold
+Card marking a resume that recorded its row but has not finished. `read_state` is the single state read: it fails
+closed (`StateUnknown`) when the Trail or the board is missing, unreadable or corrupt, when the Workstream has Cards
+but no Trail row, or when an open hold Card has no pause behind it. `card_refusal` is the
 pause check of the single Card creation point (`store_kanban.create_workstream_task`, under `kanban_spawn_lock`).
 One unassigned, ``blocked`` hold Card per pause (``[pause] <workstream>``), on the board the pause entry records,
 parents the queued Cards the owner's pause linked, so Hermes's dependency gate keeps them unstarted until the owner's
@@ -32,10 +33,17 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, StateUnknown
-from ..trail.pause import pause_row, require_writable
+from ..trail.pause import decision_row, pause_row, require_writable
 from ..trail.store import parse_iso, resolve_db_path, store_errors, store_problem, trail_db_exists, trail_writable
 from ..verification.panel import classify_phase
-from ..verification.pause import TERMINAL_STATUSES, VERIFY_CARD_PHASES, pause_refusal, pause_state
+from ..verification.pause import (
+    PAUSE_WORKSTREAM_DECISION,
+    TERMINAL_STATUSES,
+    VERIFY_CARD_PHASES,
+    pause_refusal,
+    pause_state,
+    resumed_pause_id,
+)
 
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
          f"started_at, completed_at, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
@@ -69,6 +77,12 @@ def holdable(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
 
 def open_holds(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
     return [str(t["id"]) for t in tasks if _is_hold(t) and t["status"] not in TERMINAL_STATUSES]
+
+
+def open_hold_pauses(tasks: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The pause decision id of every open hold Card (its key is `_hold_key`: the prefix, the id, maybe ``:<n>``)."""
+    return {str(t["idempotency_key"])[len(HOLD_KEY_PREFIX):].split(":", 1)[0]
+            for t in tasks if _is_hold(t) and t["status"] not in TERMINAL_STATUSES}
 
 
 def held_ids(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list[str]:
@@ -138,16 +152,32 @@ def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any
 def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
     """``{paused, decision}`` of ``workstream`` from its newest pause / resume row, checked against board ``conn``;
     `StateUnknown` when it cannot be established. Cards this very spawn created under its lock hold are not the
-    Workstream's history."""
+    Workstream's history. While a resume that recorded its row has not finished (`pause_state`), ``decision`` is the
+    pause it resumes and ``resuming`` its resume row."""
     tasks = _read_board(conn, workstream)
     row, known = pause_row(workstream)
     if not known and {str(t["id"]) for t in tasks} - created_in_this_hold():
         raise CardStateUnknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
-    state = pause_state([row] if row is not None else [])
+    resumed = resumed_pause_id(row) if row is not None else None
+    state = pause_state([row] if row is not None else [], _holds_of(conn, row, tasks) if row and resumed else ())
+    if state.get("resuming") and row is not None:
+        pause = decision_row(str(resumed), workstream)
+        if pause is None or pause["decision"] != PAUSE_WORKSTREAM_DECISION:
+            raise CardStateUnknown(f"the resume {row['id']} of workstream {workstream!r} names pause {resumed}, which "
+                                   "the Decision Trail does not hold", workstream)
+        return {"paused": True, "decision": pause, "resuming": row}
     if not state["paused"] and open_holds(tasks):
         raise CardStateUnknown(f"workstream {workstream!r} has an open pause hold Card but the Decision Trail records "
                                "no pause for it", workstream)
     return state
+
+
+def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict[str, Any]]) -> set[str]:
+    """`open_hold_pauses` on the board resume ``row`` recorded (``conn`` itself, or read-only when another)."""
+    if on_pause_board(conn, row):
+        return open_hold_pauses(tasks)
+    with _pause_board(conn, row) as held_on:
+        return open_hold_pauses(_read_board(held_on, str(row["workstream"])))
 
 
 def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str]) -> Optional[str]:
@@ -233,13 +263,15 @@ def undo_hold(conn: sqlite3.Connection, holds: Iterable[str]) -> None:
 
 
 def release_holds(conn: sqlite3.Connection, workstream: str, unblock: Iterable[str], *, summary: str) -> list[str]:
-    """Complete every open hold Card (Hermes's compare-and-set releases its children), then unblock the ``unblock``
-    Cards (those `resume_plan` found stopped with a ``workstream_paused:`` reason); returns the unblocked Card ids."""
+    """Unblock the ``unblock`` Cards (those `resume_plan` found stopped with a ``workstream_paused:`` reason), then
+    complete every open hold Card (Hermes's compare-and-set releases its children); returns the unblocked Card ids.
+    The hold goes last: while it is open, the resume is unfinished (`read_state`)."""
     from hermes_cli import kanban_db
 
+    unblocked = [card for card in unblock if kanban_db.unblock_task(conn, card)]
     for hold_id in open_holds(workstream_tasks(conn, workstream)):
         kanban_db.complete_task(conn, hold_id, result="resumed", summary=summary)
-    return [card for card in unblock if kanban_db.unblock_task(conn, card)]
+    return unblocked
 
 
 # --- read-only status ------------------------------------------------------------------------------------------------

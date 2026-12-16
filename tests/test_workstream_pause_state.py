@@ -117,6 +117,25 @@ def _unwritable_trail(path: Path, damage: str) -> Iterator[None]:
         holder.close()
 
 
+@contextlib.contextmanager
+def _commit_denied() -> Iterator[None]:
+    """Every `trail.db` connection opened inside refuses ``COMMIT`` (SQLite authorizer): the append is staged, then
+    its commit fails."""
+    real = sqlite3.connect
+
+    def deny(action: int, arg1: Any, *_: Any) -> int:
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT" else sqlite3.SQLITE_OK
+
+    def connect(database: Any, *args: Any, **kw: Any) -> sqlite3.Connection:
+        conn = real(database, *args, **kw)
+        if "trail.db" in str(database):
+            conn.set_authorizer(deny)
+        return conn
+
+    with mock.patch("sqlite3.connect", side_effect=connect):
+        yield
+
+
 class TestPauseStateUnknown(unittest.TestCase):
     """UC9 to UC13 and UC19: a missing, unreadable or corrupt Trail or board, or Cards with no Trail entry, refuse
     pause, resume, Verify and start with ``state_unknown``; status reports ``paused: null``; nothing changes."""
@@ -457,14 +476,19 @@ class TestTrailFaultsRefuseEveryCardCreatingCommand(unittest.TestCase):
 
 
 class TestResumeIncomplete(unittest.TestCase):
-    """UC5, UC6, UC16: a resume that cannot finish writes nothing and leaves the Workstream paused with every Card it
-    created held; only the owner's next resume continues it, archiving those Cards and starting a fresh full round."""
+    """UC5, UC6, UC16: a resume that cannot finish leaves the Workstream paused (its row recorded first, its hold open)
+    with every Card it created held; only the owner's next resume continues it, archiving those Cards and starting a
+    fresh full round, and records no second row."""
 
     def _assert_incomplete(self, res: dict[str, Any], decision: str, needle: str) -> None:
+        from factonio.orchestrator.panel import workstream_status
+
         self.assertEqual((res["ok"], res["paused"], res["resume_incomplete"], res["decision_id"]),
                          (False, True, True, decision), res)
         self.assertTrue(any(needle in item for item in res["incomplete"]), res["incomplete"])
-        self.assertEqual(_rows("resume_workstream"), [])
+        self.assertEqual(len(_rows("resume_workstream")), 1)  # recorded first (owner decision d_a94f36af5537)
+        self.assertEqual(len(_open_holds()), 1)  # an open hold keeps it paused
+        self.assertTrue(workstream_status(workstream=WS)["paused"])
 
     def _assert_one_fresh_round(self, res: dict[str, Any], earlier: list[str], lanes: list[str]) -> None:
         cards = _verify_cards()
@@ -527,35 +551,58 @@ class TestResumeIncomplete(unittest.TestCase):
             self.assertEqual(len(_verify_cards()), 2)
 
 
-    def test_a_trail_that_stops_taking_writes_or_a_failed_release_leaves_everything_held(self):
-        """Regression (Code Check reject t_dfbc4565): resume completes the hold only inside its own row's Trail write
-        transaction. A Trail that stops taking writes after the fresh round exists, or a failed release, records no
-        row, releases nothing and keeps the Workstream paused; the owner's next resume finishes."""
+    def test_a_trail_that_fails_the_resume_row_leaves_the_hold_open_and_creates_no_card(self):
+        """Regression (Behavior Check reject t_494c8c36, owner decision d_a94f36af5537): resume commits its row
+        before it creates or releases anything. A Trail that denies the row's commit, is locked or read-only at the
+        append refuses ``state_unknown`` with the hold open, no Card created and no row; the next resume finishes."""
         from factonio import trail
+        from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A
 
-        real = A._start
-        disk = sqlite3.OperationalError("disk I/O error")
-        for damage in ("locked", "release") + (() if os.geteuid() == 0 else ("mode0444",)):
+        for damage in ("commit", "locked") + (() if os.geteuid() == 0 else ("mode0444",)):
             with self.subTest(damage=damage), _paused_finished_feature() as ctx, contextlib.ExitStack() as faults:
-                fault = (mock.patch.object(A, "release_holds", side_effect=disk) if damage == "release"
-                         else _unwritable_trail(trail.trail_db_path(), damage))
+                real, holds = A.log_decision_once, _open_holds()
 
-                def start(*args: Any, _fault: Any = fault, _faults: Any = faults, **kw: Any) -> Any:
-                    note = real(*args, **kw)
-                    _faults.enter_context(_fault)  # the fresh round exists: fault the finishing step
-                    return note
+                def append(*args: Any, _damage: str = damage, _faults: Any = faults, _real: Any = real,
+                           **kw: Any) -> Any:
+                    _faults.enter_context(_commit_denied() if _damage == "commit"
+                                          else _unwritable_trail(trail.trail_db_path(), _damage))
+                    return _real(*args, **kw)
 
-                with mock.patch.object(A, "_start", side_effect=start):
-                    first = A.resume_workstream(WS)
+                with mock.patch.object(A, "log_decision_once", side_effect=append), \
+                        self.assertRaisesRegex(StateUnknown, "state_unknown: .*trail.db"):
+                    A.resume_workstream(WS)
                 faults.close()
-                self._assert_incomplete(first, ctx["decision"], "could not be recorded")
-                self.assertEqual(len(_open_holds()), 1)
-                self.assertEqual((_status(ctx["queued"]), {c["status"] for c in _verify_cards()}), ("todo", {"todo"}))
-                self.assertEqual(sorted(c["card_id"] for c in first["started"]), sorted(c["id"] for c in _verify_cards()))
-                earlier = [c["id"] for c in _verify_cards()]
-                self._assert_one_fresh_round(A.resume_workstream(WS), earlier, ["[verify:code]", "[verify:behavior]"])
+                self.assertEqual((_open_holds(), _verify_cards(), _rows("resume_workstream")), (holds, [], []))
+                self.assertEqual(_status(ctx["queued"]), "todo")
+                self._assert_one_fresh_round(A.resume_workstream(WS), [], ["[verify:code]", "[verify:behavior]"])
                 self.assertEqual(_status(ctx["queued"]), "ready")
+
+    def test_a_board_failure_after_the_row_commits_refuses_and_the_next_resume_finishes(self):
+        """Owner decision d_a94f36af5537: with the row committed, a failed release refuses ``state_unknown``; the
+        Workstream still reads paused with every Card held, and the next resume ends with one fresh round per due
+        Unit and the one row."""
+        from factonio.orchestrator import pause_actions as A, spawn_build_card
+        from factonio.orchestrator.panel import workstream_status
+
+        with _paused_finished_feature() as ctx:
+            with mock.patch.object(A, "release_holds", side_effect=sqlite3.OperationalError("disk I/O error")):
+                first = A.resume_workstream(WS)
+            self.assertEqual((first["ok"], first["paused"], first["resume_incomplete"], first.get("blocked_by")),
+                             (False, True, True, "state_unknown"), first)
+            self.assertIn("disk I/O error", first["error"])
+            [row] = _rows("resume_workstream")
+            earlier = [c["id"] for c in _verify_cards()]
+            self.assertEqual((len(_open_holds()), len(earlier), {_status(c) for c in earlier}), (1, 2, {"todo"}))
+            self.assertEqual((_status(ctx["queued"]), _dispatch(3)), ("todo", []))
+            self.assertTrue(workstream_status(workstream=WS)["paused"])
+            with self.assertRaisesRegex(ValueError, "is paused"):
+                spawn_build_card(ctx["entry"]["slug"], WS, "u", "body")
+            second = A.resume_workstream(WS)
+            self.assertEqual((second["already_resumed"], second["decision_id"]), (False, row["id"]))
+            self._assert_one_fresh_round(second, earlier, ["[verify:code]", "[verify:behavior]"])
+            self.assertEqual(_status(ctx["queued"]), "ready")
+            self.assertEqual((A.resume_workstream(WS)["already_resumed"], len(_rows("resume_workstream"))), (True, 1))
 
     def test_a_store_error_while_finishing_reports_the_cards_it_created_and_stays_paused(self):
         from factonio.orchestrator import pause_actions as A
@@ -841,6 +888,18 @@ def _trail_refuses() -> Any:
     return TrailUnavailable("the Decision Trail trail.db is unreadable (locked)", WS)
 
 
+def _move_trail(aside: Path, *, back: bool = False) -> None:
+    """Move `trail.db` with its WAL files into ``aside`` (``back``: return them)."""
+    from factonio import trail
+
+    path = trail.trail_db_path()
+    aside.mkdir(exist_ok=True)
+    for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
+        src, dst = (aside / name, path.with_name(name)) if back else (path.with_name(name), aside / name)
+        with contextlib.suppress(FileNotFoundError):
+            os.replace(src, dst)
+
+
 def _work_board() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Every work Card's status and every dependency link (the pause's own hold Card has no assignee)."""
     with _board() as conn:
@@ -936,6 +995,75 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
             self.assertEqual((res["ok"], res["already_paused"], res["decision_id"], res["held"], res["board"]),
                              (True, True, theirs["id"], [], "/elsewhere.db"))
             self.assertEqual((_work_board(), _open_holds(), _status(queued)), (before, [], "ready"))
+
+    def test_a_store_that_fails_after_the_hold_gets_the_hold_undone_and_is_named(self):
+        """Regression (Code Check reject t_dfcd92b7): a corrupt Trail or a failing board read after the hold undoes
+        it and names the store that failed; once the store is restored, pause and resume both work."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio import trail
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A
+
+        for store, other in (("trail.db", "kanban.db"), ("kanban.db", "trail.db")):
+            with self.subTest(store=store), isolated_hermes_home(stores=True) as home, \
+                    contextlib.ExitStack() as faults:
+                with _board() as conn:
+                    kb.claim_task(conn, _create(conn, "[build] running"))  # its forge writes are evidence
+                    queued = _create(conn, "[build] queued")
+                before, aside, real = _work_board(), home / "aside", A.hold_cards
+
+                def hold_then_fail(*args: Any, _store: str = store, _faults: Any = faults, _aside: Path = aside,
+                                   _real: Any = real) -> Any:
+                    held = _real(*args)
+                    if _store == "trail.db":
+                        _move_trail(_aside)
+                        trail.trail_db_path().write_bytes(b"not a database" * 512)
+                    else:
+                        _faults.enter_context(mock.patch.object(
+                            A, "held_ids", side_effect=sqlite3.OperationalError("disk I/O error")))
+                    return held
+
+                with mock.patch.object(A, "hold_cards", side_effect=hold_then_fail), \
+                        self.assertRaisesRegex(StateUnknown, f"state_unknown: .*{store}") as refused:
+                    A.pause_workstream(WS)
+                faults.close()
+                self.assertNotIn(other, str(refused.exception))
+                if store == "trail.db":
+                    trail.trail_db_path().unlink()
+                    _move_trail(aside, back=True)
+                self.assertEqual((_work_board(), _open_holds(), _rows("pause_workstream")), (before, [], []))
+                self.assertEqual((A.pause_workstream(WS)["already_paused"], _status(queued)), (False, "todo"))
+                self.assertEqual((A.resume_workstream(WS)["ok"], _open_holds()), (True, []))
+
+    def test_a_trail_deleted_right_before_the_append_is_refused_and_never_recreated(self):
+        """Regression (Code Check reject t_dfcd92b7): pause and resume append their row on the existing Trail
+        only; only Workstream start creates trail.db."""
+        from factonio import trail
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A
+
+        for action in ("pause", "resume"):
+            with self.subTest(action=action), isolated_hermes_home(stores=True) as home:
+                with _board() as conn:
+                    _create(conn, "[build] queued")
+                if action == "resume":
+                    A.pause_workstream(WS)
+                before, aside, real = _work_board(), home / "aside", A.log_decision_once
+
+                def vanish_then_append(*args: Any, _aside: Path = aside, _real: Any = real, **kw: Any) -> Any:
+                    _move_trail(_aside)
+                    return _real(*args, **kw)
+
+                with mock.patch.object(A, "log_decision_once", side_effect=vanish_then_append), \
+                        self.assertRaisesRegex(StateUnknown, "state_unknown: .*trail.db is missing"):
+                    getattr(A, f"{action}_workstream")(WS)
+                self.assertFalse(os.path.lexists(trail.trail_db_path()))
+                _move_trail(aside, back=True)
+                self.assertEqual((_work_board(), _rows("pause_workstream" if action == "pause" else
+                                                       "resume_workstream")), (before, []))
+                self.assertEqual(len(_open_holds()), int(action == "resume"))
+                self.assertTrue(getattr(A, f"{action}_workstream")(WS)["ok"])
 
 
 class TestCreationGateConcurrency(unittest.TestCase):

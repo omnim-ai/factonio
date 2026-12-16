@@ -1,14 +1,15 @@
 """Pure Core: Workstream pause state, the owner's resume plan and the forge operations a pause reports (zero I/O).
 
 The Decision Trail is the authority: a Workstream is paused while its newest ``pause_workstream`` /
-``resume_workstream`` row is a pause (`pause_state`). `resume_plan` decides, from facts the shell gathered just now,
+``resume_workstream`` row is a pause, or a resume whose pause still has an open hold Card (`pause_state`).
+`resume_plan` decides, from facts the shell gathered just now,
 what a resume releases, invalidates, unblocks and starts, and refuses (``state_unknown``) whenever a fact it needs is
 missing; nothing here reads a stored plan. The shell is `orchestrator.pause` / `orchestrator.pause_actions`.
 """
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import (
@@ -39,12 +40,27 @@ def invalidated_reason(pause_id: Any) -> str:
             "a fresh full round for each Unit that is due.")
 
 
-def pause_state(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def resumed_pause_id(row: Mapping[str, Any]) -> Optional[str]:
+    """The pause decision id a ``resume_workstream`` row resumed (``None`` for any other row)."""
+    raw = row.get("evidence")
+    pause = raw.get("pause_decision_id") if isinstance(raw, Mapping) else None
+    return pause if row.get("decision") == RESUME_WORKSTREAM_DECISION and isinstance(pause, str) and pause else None
+
+
+def pause_state(rows: Sequence[Mapping[str, Any]], open_hold_pauses: Collection[str] = ()) -> dict[str, Any]:
     """``{paused, decision}`` from one Workstream's Trail rows, newest first: the first pause / resume row decides;
-    other decisions are ignored. ``decision`` is that row (``None`` when the Workstream was never paused)."""
+    other decisions are ignored. ``decision`` is that row (``None`` when the Workstream was never paused).
+
+    Resume commits its row before it creates or releases anything and completes the pause's hold Card last, so a
+    resume row whose pause still has an open hold Card (``open_hold_pauses``: the pause ids of the open hold Cards on
+    the pause's board) is a resume that has not finished: the Workstream stays paused, with ``resuming`` naming that
+    pause id, until the owner's next resume finishes it."""
     for row in rows:
         name = row.get("decision")
         if name in WORKSTREAM_PAUSE_DECISIONS:
+            resumed = resumed_pause_id(row)
+            if resumed is not None and resumed in open_hold_pauses:
+                return {"paused": True, "decision": row, "resuming": resumed}
             return {"paused": name == PAUSE_WORKSTREAM_DECISION, "decision": row}
     return {"paused": False, "decision": None}
 
@@ -234,6 +250,6 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
 __all__ = [
     "FORGE_DECISIONS", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION", "RESUME_WORKSTREAM_DECISION",
     "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "forge_operations", "invalidated_reason", "is_landed", "needs_live_head",
-    "newest_builds", "pause_refusal", "pause_state", "recorded_head", "resume_plan", "round_card_ids",
-    "verification_key",
+    "newest_builds", "pause_refusal", "pause_state", "recorded_head", "resume_plan", "resumed_pause_id",
+    "round_card_ids", "verification_key",
 ]

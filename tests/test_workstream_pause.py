@@ -254,6 +254,11 @@ class TestPauseCore(unittest.TestCase):
         pause, resume = {"decision": "pause_workstream", "id": "p"}, {"decision": "resume_workstream", "id": "r"}
         self.assertTrue(pause_state([{"decision": "note"}, pause, resume])["paused"])
         self.assertEqual(pause_state([resume, pause]), {"paused": False, "decision": resume})
+        resumed = {"decision": "resume_workstream", "id": "r", "evidence": {"pause_decision_id": "p"}}
+        self.assertEqual(pause_state([resumed, pause], {"p"}), {"paused": True, "decision": resumed, "resuming": "p"})
+        self.assertEqual(pause_state([resumed], {"q"}), {"paused": False, "decision": resumed})
+        self.assertEqual((pause_state([resume], {"p"}), pause_state([pause], {"p"})),
+                         ({"paused": False, "decision": resume}, {"paused": True, "decision": pause}))
 
     def test_resume_plan_archives_every_unfinished_verify_card_and_releases_other_held_work(self):
         """UC4, UC22, UC23: a pre-resume Verify Card is archived whatever its commit, status or block reason; only
@@ -905,9 +910,10 @@ class TestResumeIsIdempotent(unittest.TestCase):
                              ([(ctx["head"], "unit-a")], 1))
             self.assertEqual(_status(ctx["queued"]), "ready")
 
-    def test_a_crash_after_the_hold_is_released_is_finished_by_the_next_resume(self):
-        """UC7: the hold was completed (round R1 ready) and one unblock ran before the crash; status stays Paused.
-        The next resume archives R1, starts one fresh round R2, finishes the unblocks and writes one row."""
+    def test_a_crash_while_releasing_is_finished_by_the_next_resume(self):
+        """UC7 under owner decision d_a94f36af5537: the row is recorded first and the hold is completed last, so a
+        crash after one unblock leaves the hold open (round R1 held) and status Paused. The next resume archives R1,
+        starts one fresh round R2, finishes the unblocks and writes no second row."""
         from hermes_cli import kanban_db as kb
 
         from factonio.orchestrator import pause_actions as A, spawn_build_card
@@ -929,11 +935,13 @@ class TestResumeIsIdempotent(unittest.TestCase):
 
             with mock.patch.object(kb, "unblock_task", side_effect=crash_on_second):
                 crashed = A.resume_workstream(WS)
-            self.assertEqual((crashed["ok"], crashed["paused"], crashed["resume_incomplete"]), (False, True, True))
+            self.assertEqual((crashed["ok"], crashed["paused"], crashed["resume_incomplete"], crashed["blocked_by"]),
+                             (False, True, True, "state_unknown"))
             self.assertIn("crash between unblocks", crashed["error"])
             first_round = [c["id"] for c in _verify_cards()]
-            self.assertEqual((_open_holds(), _rows("resume_workstream"), _status(ctx["queued"])), ([], [], "ready"))
-            self.assertEqual({_status(c) for c in first_round}, {"ready"})
+            self.assertEqual((len(_open_holds()), len(_rows("resume_workstream")), _status(ctx["queued"])),
+                             (1, 1, "todo"))
+            self.assertEqual({_status(c) for c in first_round}, {"todo"})
             self.assertTrue(workstream_status(workstream=WS)["paused"])
             with self.assertRaisesRegex(ValueError, "is paused"):
                 spawn_build_card(ctx["entry"]["slug"], WS, "u", "body")
@@ -1010,6 +1018,12 @@ class TestPauseIsBoardScoped(unittest.TestCase):
             self.assertEqual((wrong["ok"], wrong["paused"], _rows("resume_workstream"), _status(held)),
                              (False, True, [], "todo"))
             self.assertIn("board", wrong["error"])
+            with mock.patch.object(A, "release_holds", side_effect=OSError("disk I/O error")):
+                self.assertTrue(A.resume_workstream(WS)["resume_incomplete"])  # recorded, hold still open
+            with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
+                    self.assertRaisesRegex(sk.CardCreationRefused, "is paused"):
+                sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
+            self.assertEqual(A.pause_workstream(WS, board="other")["decision_id"], paused["decision_id"])
             done = A.resume_workstream(WS)
             self.assertEqual((done["ok"], _status(held)), (True, "ready"))
             self.assertEqual(_rows("resume_workstream")[0]["evidence"]["board"], row["evidence"]["board"])

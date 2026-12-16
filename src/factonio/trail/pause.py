@@ -78,6 +78,16 @@ def pause_row(workstream: str, *, db_path: Optional[Path] = None) -> tuple[Optio
             return latest_on(conn, [workstream]).get(workstream), known is not None
 
 
+def decision_row(decision_id: str, workstream: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """One row by id (shaped like `latest_on`'s), ``None`` when absent; read-only, never creates the store."""
+    path = resolve_db_path(db_path)
+    with store_errors(workstream):
+        _require_store(path)
+        with closing(query_trail_ro(path)) as conn:
+            row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+            return row_to_dict(row) if row is not None else None
+
+
 def require_writable(workstream: Optional[str] = None, *, db_path: Optional[Path] = None) -> None:
     """`TrailUnavailable` unless `trail.db` exists and takes a write within the busy timeout: a no-op ``DELETE`` in a
     write transaction that is rolled back. Opens ``mode=rw``, so it never creates the store."""

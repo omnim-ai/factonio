@@ -177,8 +177,7 @@ def new_decision_id() -> str:
 
 def log_decision_once(
     decision: str, *, existing: Callable[[sqlite3.Connection], Optional[str]],
-    request_evidence: Optional[Mapping[str, Any]] = None, before_commit: Optional[Callable[[], None]] = None,
-    **kwargs: Any,
+    request_evidence: Optional[Mapping[str, Any]] = None, **kwargs: Any,
 ) -> tuple[dict[str, Any], str]:
     """`log_decision_idempotent` that appends at most one row per ``existing`` identity: ``(row, status)``.
 
@@ -188,12 +187,10 @@ def log_decision_once(
     ``evidence`` an optional ``late()`` returns then (what ``existing`` observed), else the given ones. The key's
     request fingerprint covers ``request_evidence`` (default: the evidence), so mutable observations can stay out of
     it. An exception from ``existing`` or ``late`` writes nothing.
-    ``before_commit`` runs inside that transaction once the row is staged (not on a replay): an exception from it
-    rolls the row back, and nothing it does happens unless the Trail took the row. ``row_id`` (a fresh
-    `new_decision_id`) is the id a written row gets.
+    ``row_id`` (a fresh `new_decision_id`) is the id a written row gets. ``create=False`` appends only to an existing
+    `trail.db` (never created; a missing one is `TrailUnavailable`).
     """
-    return _append_decision(decision, existing=existing, request_evidence=request_evidence,
-                            before_commit=before_commit, **kwargs)
+    return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
 
 
 Chain = Callable[[list[dict[str, Any]]], Optional[str]]
@@ -263,7 +260,7 @@ def _append_decision(
     existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
     request_evidence: Optional[Mapping[str, Any]] = None,
     chain: Optional[Chain] = None,
-    before_commit: Optional[Callable[[], None]] = None,
+    create: bool = True,
     late: Optional[Late] = None,
     row_id: Optional[str] = None,
 ) -> tuple[dict[str, Any], str]:
@@ -294,7 +291,7 @@ def _append_decision(
     )
 
     def _append() -> tuple[dict[str, Any], str]:
-        with closing(facade()._connect(db_path, retry=False)) as conn:
+        with closing(facade()._connect(db_path, retry=False, create=create)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row_values = values if chain is None else _chain_head(conn, values, chain)
@@ -306,8 +303,6 @@ def _append_decision(
                 if status == "replayed":
                     conn.rollback()
                 else:
-                    if before_commit is not None:
-                        before_commit()
                     conn.commit()
             except BaseException:
                 conn.rollback()

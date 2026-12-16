@@ -1,21 +1,22 @@
 """Owner actions: pause one Workstream and resume it from its current state (`hermes factonio pause` / `resume`).
 
-Both run only when the owner asks; nothing finishes, retries or repairs either in the background. Pause first links
-every queued Card under one hold Card on its board, then records its row, which closes the Card creation gate: a Card
-the dispatcher starts before its link is reported running, and a Trail that refuses the row gets the hold undone.
-Resume recomputes everything from the live board and the Decision Trail every time it runs and never reads a stored
-plan: it archives every unfinished Verify Card created before it, starts one fresh full round per due Unit (from
-recorded Build heads, completed rounds and land records) as children of the hold Card, and only when nothing is left
-completes the hold, unblocks the Cards the pause stopped and writes its ``resume_workstream`` row last. A resume that
-cannot finish writes no row and leaves the Workstream paused.
+Both run only when the owner asks; nothing finishes, retries or repairs either in the background. Pause reads its
+evidence, links every queued Card under one hold Card on its board, then records its row on the existing Trail, which
+closes the Card creation gate: a Card the dispatcher starts before its link is reported running, and any failure
+before the row commits gets the hold undone. Resume recomputes everything from the live board and the Decision Trail
+every time it runs and never reads a stored plan. It records its ``resume_workstream`` row first (owner decision
+d_a94f36af5537), then archives every unfinished Verify Card created before it, starts one fresh full round per due
+Unit (from recorded Build heads, completed rounds and land records) as children of the hold Card, and only when
+nothing is left unblocks the Cards the pause stopped and completes the hold last. While the hold is open the
+Workstream reads paused, so a resume that cannot finish leaves it paused and the owner's next resume finishes it.
 Resume approves nothing and refuses (``state_unknown``) while any fact it needs cannot be read. A ``state_unknown``
-refusal is raised (`StateUnknown`), never returned: the CLI entry point renders it for every command.
+refusal before anything changed is raised (`StateUnknown`): the CLI entry point renders it for every command.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, in_worker_context, kanban_spawn_lock
 from ..foundation.store_kanban import (
@@ -37,7 +38,7 @@ from ..foundation.vocabulary import (
 from ..projections.workstreams import needs_you_total
 from ..trail import log_decision_once, new_decision_id, query_decisions_by_name, workstream_repos_from_trail
 from ..trail.pause import latest_on, require_writable
-from ..trail.store import iso
+from ..trail.store import iso, store_errors
 from ..verification.panel import card_targets, classify_phase, parse_json_dict, parse_unit_slug
 from ..verification.pause import (
     FORGE_DECISIONS,
@@ -104,10 +105,6 @@ def _refused(workstream: Any, error: str, **extra: Any) -> dict[str, Any]:
     return {"ok": False, "workstream": workstream if isinstance(workstream, str) else None, "error": error, **extra}
 
 
-class _ReleaseFailed(RuntimeError):
-    """Releasing the hold failed inside the resume row's Trail write transaction, which is rolled back."""
-
-
 def _clean_why(why: Any) -> Optional[str]:
     if why is None:
         return None
@@ -138,12 +135,11 @@ def repo_slug(workstream: str) -> str:
 
 
 def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
-                      result: str, before_commit: Optional[Callable[[], None]] = None,
-                      row_id: Optional[str] = None) -> tuple[dict[str, Any], bool]:
+                      result: str, row_id: Optional[str] = None) -> tuple[dict[str, Any], bool]:
     """Append one ``decision`` row unless the Workstream's newest pause / resume row already is one, checked inside
-    the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged.
-    ``before_commit`` runs inside that transaction; a written row gets ``row_id`` when given. A Trail store error is
-    `TrailUnavailable` (``state_unknown``)."""
+    the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged. A
+    written row gets ``row_id`` when given. The row goes only to an existing `trail.db` (only Workstream start creates
+    it); a missing one, or any other Trail store error, is `TrailUnavailable` (``state_unknown``)."""
     if decision not in WORKSTREAM_PAUSE_DECISIONS:
         raise ValueError(f"decision must be one of {', '.join(WORKSTREAM_PAUSE_DECISIONS)}")
 
@@ -153,8 +149,7 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
 
     row, status = log_decision_once(
         decision, existing=existing, workstream=workstream, repo_slug=repo_slug(workstream), phase="gate",
-        actor=actor, why=why, evidence=dict(evidence), result=result, before_commit=before_commit,
-        row_id=row_id)
+        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id, create=False)
     return row, status == "written"
 
 
@@ -176,12 +171,20 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
         return _locked_pause(conn, workstream, clean_why, actor)
 
 
-def _pause_evidence(conn: sqlite3.Connection, workstream: str, board: str) -> dict[str, Any]:
-    """What the pause reports, read from the board in one pass after the hold: a Card the dispatcher started before
-    its link is ``running``, every linked one ``held``."""
-    tasks = workstream_tasks(conn, workstream)
-    return {"workstream": workstream, "board": board, "running": running_cards(tasks), "held": held_ids(conn, tasks),
-            "pending_decisions": _pending_decisions(workstream), "forge_operations": _forge_rows(workstream, tasks)}
+def _pause_evidence(workstream: str, board: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the pause reports from the Decision Trail, read before the hold so its failure changes nothing."""
+    with store_errors(workstream):
+        forge = _forge_rows(workstream, tasks)
+    return {"workstream": workstream, "board": board, "pending_decisions": _pending_decisions(workstream),
+            "forge_operations": forge}
+
+
+def _held_now(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
+    """The board after the hold: a Card the dispatcher started before its link is ``running``, every linked one
+    ``held``. A board failure is ``state_unknown`` naming the board."""
+    with board_errors(workstream):
+        tasks = workstream_tasks(conn, workstream)
+        return {"running": running_cards(tasks), "held": held_ids(conn, tasks)}
 
 
 def _paused_elsewhere(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any]) -> dict[str, Any]:
@@ -210,13 +213,15 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     row, so a dispatcher tick never starts a Card that was queued when the row committed."""
     state = read_state(conn, workstream)
     row = state["decision"]
-    if not state["paused"] and not work_cards(workstream_tasks(conn, workstream)):
+    tasks = workstream_tasks(conn, workstream)
+    if not state["paused"] and not work_cards(tasks):
         return _refused(workstream, f"unknown workstream {workstream!r}: it has no Cards")
     board = board_file(conn)
     if board is None:
         raise CardStateUnknown("the board file cannot be told", workstream)
     if state["paused"] and not on_pause_board(conn, row):
         return _paused_elsewhere(conn, workstream, row)
+    evidence = _pause_evidence(workstream, board, tasks)  # every Trail read before the hold changes anything
     decision_id = str(row["id"]) if state["paused"] else new_decision_id()
     try:
         hold_cards(conn, workstream, decision_id)
@@ -228,18 +233,18 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
         _undo_first_hold(conn, workstream, f"holding the queued Cards failed ({exc})")
         return _refused(workstream, f"Pause refused, nothing was recorded and no Card is held: holding the queued "
                         f"Cards failed ({exc}); run `hermes factonio pause {workstream}` again.", paused=False)
-    evidence = _pause_evidence(conn, workstream, board)
     if state["paused"]:
         return {"ok": True, "workstream": workstream, "paused": True, "already_paused": True,
-                "decision_id": row["id"], **evidence}
+                "decision_id": row["id"], **evidence, **_held_now(conn, workstream)}
     return _record_first_pause(conn, workstream, why, actor, decision_id, evidence)
 
 
 def _record_first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str, decision_id: str,
                         evidence: Mapping[str, Any]) -> dict[str, Any]:
-    """Append the first pause's row, named ``decision_id``, after its hold; the hold is undone unless the row is
-    written."""
+    """Read the board after the first pause's hold and append its row, named ``decision_id``, to the existing Trail
+    (never created); the hold is undone unless the row is written."""
     try:
+        evidence = {**evidence, **_held_now(conn, workstream)}
         row, written = record_pause_once(
             PAUSE_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
             why=_why(f"Paused workstream {workstream}", why), evidence=evidence, result="paused", row_id=decision_id)
@@ -380,19 +385,20 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, fini
 
 
 def _plan(conn: sqlite3.Connection, workstream: str, pause_id: str, finishing: bool = False) -> dict[str, Any]:
-    """`resume_plan` over facts read now; when the state is known, every Verify Card it lists is archived, its reason
-    recorded on the Card first."""
-    from hermes_cli import kanban_db
-
+    """`resume_plan` over facts read now (reads only)."""
     try:
-        plan = resume_plan(_resume_facts(conn, workstream, pause_id, finishing))
+        return resume_plan(_resume_facts(conn, workstream, pause_id, finishing))
     except (sqlite3.Error, OSError, ValueError) as exc:
         return {"state_unknown": True, "unknown": [f"the resume facts cannot be read ({exc})"]}
-    if not plan["state_unknown"]:
-        for item in plan["invalidated"]:
-            kanban_db.add_comment(conn, item["card_id"], PLUGIN_ID, item["reason"])
-            kanban_db.archive_task(conn, item["card_id"])
-    return plan
+
+
+def _archive(conn: sqlite3.Connection, plan: Mapping[str, Any]) -> None:
+    """Archive every Verify Card a known ``plan`` invalidates, its reason recorded on the Card first."""
+    from hermes_cli import kanban_db
+
+    for item in plan["invalidated"] if not plan["state_unknown"] else []:
+        kanban_db.add_comment(conn, item["card_id"], PLUGIN_ID, item["reason"])
+        kanban_db.archive_task(conn, item["card_id"])
 
 
 # --- resume ----------------------------------------------------------------------------------------------------------
@@ -436,11 +442,14 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", b
     """Resume one paused Workstream from the state it is in now (owner-only, exactly once).
 
     Reads the board and the Decision Trail afresh and raises `StateUnknown` (still paused, nothing changed) when
-    any fact cannot be read. Archives every unfinished Verify Card created before it, starts one fresh full round per
-    due Unit at its recorded head under the hold Card, then, only when every round is complete, releases the hold,
-    unblocks the Cards the pause stopped and records one ``resume_workstream`` row. Otherwise it returns ``ok:
-    false``, ``paused: true``, ``resume_incomplete: true`` and ``incomplete`` and records nothing; only the owner's
-    next resume continues it. Approves nothing. A repeat returns ``already_resumed: true`` with the same decision."""
+    any fact cannot be read. Records its one ``resume_workstream`` row first, committed to the existing Trail, before
+    it creates, archives or releases anything (a Trail that refuses the row raises `StateUnknown` with nothing
+    changed). Then it archives every unfinished Verify Card created before it, starts one fresh full round per due
+    Unit at its recorded head under the hold Card and, only when every round is complete, unblocks the Cards the pause
+    stopped and completes the hold last. Until the hold is completed the Workstream still reads paused: an unfinished
+    run returns ``ok: false``, ``paused: true``, ``resume_incomplete: true`` and ``incomplete`` (with ``blocked_by:
+    state_unknown`` when a store failed), and only the owner's next resume continues it, writing no second row.
+    Approves nothing. A repeat returns ``already_resumed: true`` with the same decision."""
     refusal, clean_why = _preflight(workstream, why, "resume")
     if refusal is not None:
         return refusal
@@ -451,7 +460,7 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", b
 
 def _resume(workstream: str, why: Optional[str], actor: str, board: Optional[str]) -> dict[str, Any]:
     with board_lock(board), open_board(board) as conn:
-        done, row, plan = _prepare(conn, workstream)
+        done, row, plan = _prepare(conn, workstream, why, actor)
     if done is not None:
         return done
     handled: set[tuple[str, str]] = set()
@@ -464,14 +473,17 @@ def _resume(workstream: str, why: Optional[str], actor: str, board: Optional[str
             notes[str(item["card_id"])] = note
     try:
         with board_errors(workstream), board_lock(board), open_board(board) as conn:
-            return _finish(conn, workstream, row, plan, handled, notes, why, actor)
-    except StateUnknown as exc:  # Cards may exist: they stay held, nothing released
-        return _incomplete_result(_partial(workstream, row, plan, board), [f"The resume could not finish: {exc}"])
+            return _finish(conn, workstream, row, plan, handled, notes)
+    except StateUnknown as exc:  # the hold stays open: every Card it parents stays held
+        return {**_incomplete_result(_partial(workstream, row, plan, board), [f"The resume could not finish: {exc}"]),
+                "blocked_by": "state_unknown"}
 
 
-def _prepare(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[dict[str, Any]], Any, Any]:
+def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str
+             ) -> tuple[Optional[dict[str, Any]], Any, Any]:
     """Under the board lock: ``(final result, None, None)`` when there is nothing to resume here, else ``(None, pause
-    row, plan)`` with every earlier unfinished Verify Card archived and the hold Card present for the fresh rounds."""
+    row, plan)`` with the resume row committed, then every earlier unfinished Verify Card archived. The hold Card is
+    present before the row: it marks this resume unfinished until `_finish` completes it."""
     state = read_state(conn, workstream)
     row = state["decision"]
     if not state["paused"]:
@@ -483,8 +495,15 @@ def _prepare(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[dict[s
     plan = _plan(conn, workstream, str(row["id"]))
     if plan["state_unknown"]:
         raise CardStateUnknown("; ".join(plan["unknown"]), workstream)
-    if plan["start"]:
-        ensure_hold(conn, workstream, str(row["id"]))
+    ensure_hold(conn, workstream, str(row["id"]))
+    evidence = {"pause_decision_id": row["id"], "board": row_board(row) or board_file(conn),
+                "released": list(plan["released"]), "invalidated": list(plan["invalidated"]),
+                "started": [{k: s.get(k) for k in ("card_id", "unit", "head_sha")} for s in plan["start"]],
+                "unblocked": list(plan["unblock"]), "pending_decisions": plan["pending_decisions"],
+                "next_steps": list(plan["next_steps"])}
+    record_pause_once(RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor,  # an earlier run's row stands
+                      why=_why(f"Resumed workstream {workstream}", why), evidence=evidence, result="resumed")
+    _archive(conn, plan)
     return None, row, plan
 
 
@@ -496,50 +515,40 @@ def _incomplete(plan: Mapping[str, Any], handled: set[tuple[str, str]], notes: d
 
 
 def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], first: Mapping[str, Any],
-            handled: set[tuple[str, str]], notes: dict[str, str], why: Optional[str], actor: str) -> dict[str, Any]:
+            handled: set[tuple[str, str]], notes: dict[str, str]) -> dict[str, Any]:
     """Under the board lock: recompute the plan, archive every unfinished Verify Card this run did not create, and
-    release only when every due Unit got its full fresh round from this run."""
+    release only when every due Unit got its full fresh round from this run; the hold is completed last."""
     state = read_state(conn, workstream)
-    if not state["paused"] or str(state["decision"]["id"]) != str(row["id"]):
+    resumed = state.get("resuming")
+    if resumed is None or str(state["decision"]["id"]) != str(row["id"]):
         plan: dict[str, Any] = {"start": [], "unknown": ["the pause changed while this resume ran"], "released": [],
                                 "invalidated": [], "unblock": [], "next_steps": [],
                                 "pending_decisions": first["pending_decisions"]}
     else:
         plan = _plan(conn, workstream, str(row["id"]), finishing=True)
+        _archive(conn, plan)
     incomplete = _incomplete(plan, handled, notes)
     invalidated = list({i["card_id"]: i for i in [*first["invalidated"], *plan.get("invalidated", [])]}.values())
     result = {"workstream": workstream, "decision_id": row["id"], "invalidated": invalidated,
               "started": started_cards(workstream_tasks(conn, workstream), str(row["id"])),
               "pending_decisions": plan.get("pending_decisions", first["pending_decisions"]),
               "next_steps": list(plan.get("next_steps") or first["next_steps"])}
-    if incomplete:
+    if incomplete or resumed is None:
         return _incomplete_result(result, incomplete)
-    released = list(plan["released"])
-    unblocked: list[str] = []
-
-    def release() -> None:  # inside the row's write transaction: nothing is released unless the Trail takes the row
-        try:
-            unblocked.extend(release_holds(conn, workstream, plan["unblock"],
-                                           summary=f"Workstream {workstream} resumed (pause {row['id']})"))
-        except Exception as exc:
-            raise _ReleaseFailed(f"releasing the hold failed ({exc})") from exc
-
-    evidence = {"pause_decision_id": row["id"], "board": row_board(row) or board_file(conn), "released": released,
-                "invalidated": invalidated, "started": result["started"], "unblocked": list(plan["unblock"]),
-                "pending_decisions": result["pending_decisions"], "next_steps": result["next_steps"]}
     try:
-        resumed, written = record_pause_once(
-            RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
-            why=_why(f"Resumed workstream {workstream}", why), evidence=evidence, result="resumed",
-            before_commit=release)
-    except (StateUnknown, _ReleaseFailed) as exc:
-        return _incomplete_result(result, [f"The resume decision could not be recorded: {exc}"])
-    return {"ok": True, "paused": False, "already_resumed": not written, "resume_incomplete": False,
-            "incomplete": [], "released": released, "unblocked": unblocked, **result, "decision_id": resumed["id"]}
+        unblocked = release_holds(conn, workstream, plan["unblock"],
+                                  summary=f"Workstream {workstream} resumed (pause {row['id']})")
+    except StateUnknown:
+        raise
+    except Exception as exc:
+        raise CardStateUnknown(f"the resume {resumed['id']} is recorded, but releasing the hold failed ({exc})",
+                               workstream) from exc
+    return {"ok": True, "paused": False, "already_resumed": False, "resume_incomplete": False, "incomplete": [],
+            "released": list(plan["released"]), "unblocked": unblocked, **result, "decision_id": resumed["id"]}
 
 
 def _incomplete_result(result: Mapping[str, Any], incomplete: list[str]) -> dict[str, Any]:
-    """``resume_incomplete``: no resume row, still paused, every Card this run created held."""
+    """``resume_incomplete``: still paused (the hold stays open), every Card this run created held."""
     workstream = result["workstream"]
     return {"ok": False, "paused": True, "already_resumed": False, "resume_incomplete": True,
             "incomplete": incomplete, "released": [], "unblocked": [], **result,

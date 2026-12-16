@@ -555,10 +555,14 @@ def _initialized(conn: sqlite3.Connection) -> bool:
         return False  # e.g. no schema_meta table yet
 
 
-def open_store(path: Path) -> sqlite3.Connection:
-    """One read-write connection (WAL, busy timeout, FKs), initializing/migrating a fresh store."""
+def open_store(path: Path, *, create: bool = True) -> sqlite3.Connection:
+    """One read-write connection (WAL, busy timeout, FKs), initializing/migrating a fresh store. ``create=False``
+    opens only an existing `trail.db` (``mode=rw``, never created): a missing one is ``FileNotFoundError``."""
     busy_ms = busy_timeout_ms()
-    conn = sqlite3.connect(str(path), timeout=busy_ms / 1000)
+    if not create and not trail_db_exists(path):
+        raise FileNotFoundError(f"no such file: {path.name}")
+    target, uri = (str(path), False) if create else (f"{path.resolve().as_uri()}?mode=rw", True)
+    conn = sqlite3.connect(target, uri=uri, timeout=busy_ms / 1000)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={busy_ms}")
@@ -575,13 +579,16 @@ def open_store(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def connect(db_path: Optional[Path] = None, *, retry: bool = True) -> sqlite3.Connection:
-    """Open (creating if needed) the trail store with WAL, busy timeout, and FK enforcement.
+def connect(db_path: Optional[Path] = None, *, retry: bool = True, create: bool = True) -> sqlite3.Connection:
+    """Open (creating if needed; ``create=False``: only an existing one) the trail store with WAL, busy timeout, and
+    FK enforcement.
 
     Pass ``retry=False`` from inside an operation that already runs under `with_retry`.
     """
     seams = facade()
     path = Path(db_path) if db_path is not None else seams.trail_db_path()
+    if not create:
+        return with_retry(lambda: seams._open(path, create=False)) if retry else seams._open(path, create=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     return with_retry(lambda: seams._open(path)) if retry else seams._open(path)
 
