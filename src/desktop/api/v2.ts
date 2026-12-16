@@ -59,9 +59,9 @@ const HOST_MESSAGE_RE = /^(\d{3}):\s?([\s\S]*)$/
 const IPC_PREFIX_RE = /^Error invoking remote method '[^']+': (?:Error:\s*)?/
 
 /**
- * The one parser for a rejected request: the host `ctx.rest` `Error` (`.statusCode` + `"<status>: <body>"`)
- * and the `{status, body}` rejection of the capture and Bun render harnesses. Anything without an HTTP
- * status is a network failure (`status: null`).
+ * The one parser for a rejected request: the host `ctx.rest` `Error` (a `"<status>: <body>"` message, and
+ * `.statusCode` only where it isn't lost across Desktop IPC) and the `{status, body}` rejection of the capture
+ * and Bun render harnesses. Anything without an HTTP status is a network failure (`status: null`).
  */
 export function parseV2Error(err: unknown): V2ClientError {
   if (!isRecord(err)) return NETWORK
@@ -74,7 +74,11 @@ function harnessRejection(status: number, raw: unknown): V2ClientError {
   return fromBody(status, isRecord(body) ? body : { detail: body })
 }
 
-/** The host `Error`: `.statusCode` and/or a `"<status>: <body text>"` message; neither means a network failure. */
+/**
+ * The host `Error`. In the Desktop, Electron sends only `error.toString()` across IPC, so `.statusCode` never
+ * arrives and the status comes from the `"<status>: <body text>"` message after the IPC prefix. With neither, it
+ * is a network failure.
+ */
 function hostError(err: Record<string, unknown>): V2ClientError {
   const match = typeof err['message'] === 'string' ? HOST_MESSAGE_RE.exec(err['message'].replace(IPC_PREFIX_RE, '')) : null
   const fromMessage = match ? Number(match[1]) : null
