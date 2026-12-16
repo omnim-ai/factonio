@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional, Union
 
+from ..foundation.validators import no_duplicate_keys
 from ..foundation.vocabulary import WORKER_PROFILE, contains_holdout_reference
 from ..verification.panel import classify_phase, parse_json_list
 
@@ -281,13 +282,6 @@ def admission_request_id(board: str, task_id: str, run_id: int) -> str:
     return "kanban:" + json.dumps([board, task_id, run_id], separators=(",", ":"))
 
 
-def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate admission field")
-    return fields
-
-
 def admission_record(board: str, task_id: str, run_id: int, row: Optional[Mapping[str, Any]]) -> Optional[Admission]:
     """The `Admission` of an ``owner_admitted`` row (``id``, ``created_at``, ``payload``) binding exactly this
     board/Card/run to a session, or ``None`` (readers recompute `run_key` from the same row)."""
@@ -295,7 +289,7 @@ def admission_record(board: str, task_id: str, run_id: int, row: Optional[Mappin
         return None
     event_id, created_at, payload = _count(row.get("id")), _epoch(row.get("created_at")), row["payload"]
     try:
-        data = json.loads(payload, object_pairs_hook=_unique_fields)
+        data = json.loads(payload, object_pairs_hook=no_duplicate_keys)
     except (ValueError, RecursionError):
         return None
     if not event_id or created_at is None or not isinstance(data, dict):
@@ -396,6 +390,14 @@ def _in_window(first: float, last: float, end: float, now: Optional[float], ctx:
     return first >= ctx.started_at and (ctx.ended_at is None or last < ctx.ended_at + 1)
 
 
+def loss_key_end(event: LostEvent, now: float, ctx: RunContext) -> float:
+    """Without a known end, retain the digest through the latest possible completion, not just the start."""
+    if event.ended_at is not None:
+        return event.ended_at
+    latest = min(now, ctx.ended_at + 1) if ctx.ended_at is not None else now
+    return min(latest, event.started_at + MAX_CALL_SECONDS) if event.started_at is not None else latest
+
+
 def _clocks(event: Event) -> tuple[float, float, float]:
     stamps = [s for s in (event.started_at, event.ended_at) if s is not None]
     return min(stamps, default=math.inf), max(stamps, default=-math.inf), evidence_time(event) or math.inf
@@ -403,6 +405,9 @@ def _clocks(event: Event) -> tuple[float, float, float]:
 
 def eligible(event: Event, now: Optional[float], ctx: Optional[RunContext] = None) -> bool:
     """Use each known clock for exclusion, even on a malformed request. Board seconds are truncated."""
+    # Without either clock the request could be a replay of any pruned key in this run.
+    if now is not None and ctx is not None and evidence_time(event) is None and call_expired(ctx.started_at, now):
+        return False
     return _in_window(*_clocks(event), now, ctx)
 
 
@@ -556,7 +561,8 @@ class LossLedger:
     def uncertain(self, now: Optional[float] = None) -> int:
         """Unclassified coverage of the run's own evidence: what did not fit, plus events without a request id
         (which a repeat could not be told apart from) that are not past retention at ``now`` (`call_expired`)."""
-        return self.unclassified + sum(1 for e in self.anonymous if now is None or not call_expired(evidence_time(e), now))
+        expired = self.overflow if now is not None and call_expired(self.latest_end, now) else 0
+        return self.unclassified - expired + sum(eligible(e, now) for e in self.anonymous)
 
 
 def call_expired(ended_at: Optional[float], now: float) -> bool:
@@ -645,10 +651,10 @@ _SUMMARY_COUNTS = ("calls", "duration_calls", "output_calls", "output_sum", "amb
 def _summary_counts_valid(row: Mapping[str, Any]) -> bool:
     if any(_count(row.get(k)) is None for k in _SUMMARY_COUNTS):
         return False
-    calls = row["calls"]
-    return (row["duration_calls"] <= calls and row["output_calls"] + row["ambiguous_output"] <= calls
+    available = row["calls"] - row["conflicts"]
+    return (row["duration_calls"] <= available and row["output_calls"] + row["ambiguous_output"] <= available
             and row["output_calls"] <= row["output_sum"] <= row["output_calls"] * MAX_OUTPUT_TOKENS
-            and row["conflicts"] <= calls and row["duration_sum"] <= row["duration_calls"] * MAX_CALL_SECONDS)
+            and row["duration_sum"] <= row["duration_calls"] * MAX_CALL_SECONDS)
 
 
 def _summary_times_valid(row: Mapping[str, Any]) -> bool:
@@ -660,6 +666,8 @@ def _summary_times_valid(row: Mapping[str, Any]) -> bool:
 
 
 def _summary_labels_valid(row: Mapping[str, Any]) -> bool:
+    if row["conflicts"] and (row["route"], row["model"]) != (MIXED, MIXED):
+        return False
     idents = (row.get(k) for k in ("board", "task_id", "workstream"))
     return (all(safe_ident(v) is not None for v in idents) and bool(_DIGEST.fullmatch(row["key"]))
             and row["phase"] in PHASES and safe_label(row["route"], provider=True) is not None
@@ -704,6 +712,8 @@ def valid_call(row: Mapping[str, Any]) -> Optional[CallRow]:
         return None
     provider, model = safe_label(row.get("provider"), provider=True), safe_label(row.get("model"))
     if provider is None or model is None:
+        return None
+    if row["conflict"] and (duration, output, row["output_ambiguous"], provider, model) != (None, None, 0, MIXED, MIXED):
         return None
     return CallRow(ended, duration, output, provider, model, bool(row["output_ambiguous"]), bool(row["conflict"]))
 
@@ -758,8 +768,9 @@ def _consistent_totals(summary: RunSummary, calls: list[CallRow], missing: int) 
     conflicts = summary.conflicts - sum(c.conflict for c in calls)
     tokens = summary.output_sum - sum(c.output_tokens or 0 for c in calls)
     seconds = math.fsum(c.duration or 0 for c in calls)
-    return (0 <= timed <= missing and 0 <= conflicts <= missing and 0 <= ambiguous <= missing
-            and 0 <= reported <= missing - ambiguous and reported <= tokens <= reported * MAX_OUTPUT_TOKENS
+    available = missing - conflicts
+    return (0 <= conflicts <= missing and 0 <= timed <= available and 0 <= ambiguous <= available
+            and 0 <= reported <= available - ambiguous and reported <= tokens <= reported * MAX_OUTPUT_TOKENS
             and (seconds <= summary.duration_sum <= seconds + timed * MAX_CALL_SECONDS
                  or math.isclose(seconds, summary.duration_sum, abs_tol=1e-9)))
 

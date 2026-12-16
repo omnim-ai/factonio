@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
@@ -107,7 +107,7 @@ def _all_keys(home: Path) -> list[str]:
     path = home / "plugin-data/factonio/observations.db"
     if not path.exists():
         return []
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         return [r[0] for r in conn.execute("SELECT run_key FROM runs")]
 
 
@@ -301,7 +301,8 @@ class TestObservationPublicHook(_HookCase):
             self.fire({**_call("b", ago=900, now=self.now), "provider": f"https://{SECRET}"})
             self.fire(_compaction(MAIN, ROTATED), hook="post_compaction")
             self.settle()
-        dump = "\n".join(sqlite3.connect(self.home / "plugin-data/factonio/observations.db").iterdump())
+        with closing(sqlite3.connect(self.home / "plugin-data/factonio/observations.db")) as conn:
+            dump = "\n".join(conn.iterdump())
         for needle in SENSITIVE:
             self.assertNotIn(needle, dump)
             self.assertNotIn(needle, "\n".join(logs.output))
@@ -339,7 +340,7 @@ class TestObservationPublicHook(_HookCase):
         state, _, calls = store.read_run_calls(run.key, now=self.now)
         self.assertEqual((run.calls, run.route, run.model, state), (len(samples), "unknown", "unknown", "ok"))
         self.assertEqual({(c.provider, c.model) for c in calls}, {("unknown", "unknown")})
-        with sqlite3.connect(store.observations_db_path()) as conn:
+        with closing(sqlite3.connect(store.observations_db_path())) as conn, conn:
             dump = "".join(conn.iterdump())
         for sample in samples:
             self.assertNotIn(sample, dump)
@@ -376,7 +377,7 @@ class TestObservationPublicHook(_HookCase):
         self.assertEqual((state, calls[0].duration, calls[0].output_tokens), ("partial", None, 120))
 
     def test_observation_matching_unskilled_card_is_not_a_worker_phase(self):
-        with sqlite3.connect(self.home / "kanban.db") as conn:
+        with closing(sqlite3.connect(self.home / "kanban.db")) as conn, conn:
             conn.execute("UPDATE tasks SET skills='[]'")
         self.turn()
         self.fire(_call("title", ago=800, now=self.now))
@@ -668,6 +669,40 @@ class TestObservationBoundedFailure(unittest.TestCase):
         self.assertEqual((found[first.key].calls, found[first.key].lost), (1, 1))
         self.assertEqual((found[second.key].calls, found[second.key].lost, found[second.key].complete), (1, 0, True))
 
+    def test_observation_full_debt_keeps_replacement_loss_separate(self):
+        live = self.home / "kanban.db"
+        worker = wo.Observer(attribution=_boards({BOARD: live}), write=mock.Mock(side_effect=sqlite3.OperationalError()))
+        batch: list[wo.Item] = [(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))]
+        with mock.patch.object(wo, "BINDING_MAX", 1):
+            worker.drain(batch)
+            first = worker.contexts[self.binding]
+            replacement = self.home / "replacement.db"
+            _seed(replacement, self.now)
+            os.replace(replacement, live)
+            worker.drain([])  # discover the replacement while the first debt remains locked
+            worker.drain(batch)
+            second = worker.contexts[self.binding]
+            self.assertNotEqual(first.key, second.key)
+            worker.write = self._writer()
+            worker.drain([])
+        runs = _summaries(self.home)
+        self.assertEqual(set(runs), {first.key, second.key})
+        for run in runs.values():
+            self.assertEqual((run.calls, run.lost, run.complete), (0, 1, False))
+
+    def test_observation_overflow_expires_between_classification_and_write(self):
+        ctx = _context(self.binding)
+        lineage = obs.MainLineage()
+        lineage.admit(MAIN)
+        ledger = obs.LossLedger(0)
+        ledger.add(obs.as_lost(_fact("a", self.now)))
+        cutoff = ledger.latest_end + obs.RETENTION_S
+        own = ledger.classify(lineage, ctx, cutoff - 1)
+        self.assertEqual(own.uncertain(cutoff - 1), 1)
+        worker = wo.Observer(write=self._writer(), clock=lambda: cutoff)
+        worker._record(ctx, [], own)
+        self.assertEqual(_summaries(self.home), {})
+
     def test_observation_unreadable_board_overflow_is_uncertain_coverage_never_primary_loss(self):
         down = True
 
@@ -781,7 +816,7 @@ class TestObservationBoundedFailure(unittest.TestCase):
         live, now = self.home / "kanban.db", int(self.now)
         for mode in ("queue", "lookup", "write"):
             with self.subTest(mode=mode):
-                with sqlite3.connect(live) as conn:
+                with closing(sqlite3.connect(live)) as conn, conn:
                     conn.execute("UPDATE task_runs SET ended_at=NULL")
                 worker = wo.Observer(write=self._writer())
                 worker.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", now, ago=300))])
@@ -800,7 +835,7 @@ class TestObservationBoundedFailure(unittest.TestCase):
                     attr = "attribution" if mode == "lookup" else "write"
                     with mock.patch.object(worker, attr, side_effect=failure):
                         worker.drain(events)
-                with sqlite3.connect(live) as conn:
+                with closing(sqlite3.connect(live)) as conn, conn:
                     conn.execute("UPDATE task_runs SET ended_at=?", (now - 100,))
                 worker.flush(5)
                 run = _by_run(self.home)[1]
@@ -809,7 +844,7 @@ class TestObservationBoundedFailure(unittest.TestCase):
     def test_observation_flush_restarts_idle_loss_and_closes_intake(self):
         worker = wo.Observer(write=self._writer(), idle_exit_s=0)
         worker.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
-        with sqlite3.connect(self.db) as lock:
+        with closing(sqlite3.connect(self.db)) as lock, lock:
             lock.execute("BEGIN IMMEDIATE")
             worker.offer((self.binding, _fact("blocked", self.now)))
             worker.thread.join(5)
@@ -960,8 +995,82 @@ class TestObservationRetention(unittest.TestCase):
         return _fact(rid, self.now, ago=ended_ago + 2.0)
 
     def _physical_calls(self) -> int:
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             return conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
+
+    def test_observation_clockless_replay_at_exact_prune_never_adds_loss(self):
+        from dataclasses import replace
+
+        ctx = replace(self.ctx, ended_at=int(self.now))
+        fact = self._fact("a", 10)
+        cutoff = fact.ended_at + obs.RETENTION_S
+        store.record_calls(ctx, [fact], now=self.now, db_path=self.db)
+        store.record_calls(ctx, [], now=cutoff, db_path=self.db)
+        self.assertEqual(self._physical_calls(), 0)
+        replay = obs.LostEvent(MAIN, TURN, fact.request_id)
+        for when in (cutoff, cutoff + 1):
+            summary = store.record_calls(ctx, [], lost=[replay], now=when, db_path=self.db)
+            self.assertEqual((summary.calls, summary.lost), (1, 0))
+            with closing(sqlite3.connect(self.db)) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM lost_calls").fetchone()[0], 0)
+
+    def test_observation_start_only_loss_survives_until_valid_replay_expires(self):
+        fact = self._fact("a", 10)
+        loss = obs.LostEvent(MAIN, TURN, fact.request_id, fact.started_at)
+        before = store.record_calls(self.ctx, [], now=self.now, lost=[loss], db_path=self.db)
+        self.assertEqual((before.calls, before.lost), (0, 1))
+        cutoff = fact.started_at + obs.RETENTION_S
+        store.record_calls(self.ctx, [], now=cutoff, db_path=self.db)
+        after = store.record_calls(self.ctx, [fact], now=cutoff + 1, db_path=self.db)
+        self.assertEqual((after.calls, after.lost), (1, 0))
+
+    def test_observation_impossible_conflict_rows_and_totals_are_unavailable(self):
+        fact = self._fact("a", 1)
+        store.record_calls(self.ctx, [fact], now=self.now, db_path=self.db)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE calls SET conflict=1")
+            conn.execute("UPDATE runs SET conflicts=1")
+        self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db), ("unavailable", None, []))
+        self.assertEqual(store.read_run_summaries([self.ctx.key], db_path=self.db), ("ok", {}))
+
+    def test_observation_conflict_fields_cannot_hide_behind_other_calls(self):
+        from dataclasses import replace
+
+        fact = self._fact("a", 1)
+        facts = [fact, replace(fact, output_tokens=7), replace(fact, request_id="b", duration=None, output_tokens=None)]
+        for i, (detail, aggregate) in enumerate((("duration=0", "duration_calls=1"),
+                                                  ("output_tokens=7", "output_calls=1, output_sum=7"),
+                                                  ("output_ambiguous=1", "ambiguous_output=1"),
+                                                  ("provider='other'", "route='anthropic'"),
+                                                  ("model='other'", "model='claude-opus-4'"))):
+            with self.subTest(detail=detail):
+                db = self.home / f"conflict-{i}.db"
+                store.record_calls(self.ctx, facts, now=self.now, db_path=db)
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute(f"UPDATE calls SET {detail} WHERE conflict=1")
+                    if i < 3:
+                        conn.execute(f"UPDATE runs SET {aggregate}")
+                self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=db), ("unavailable", None, []))
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute(f"UPDATE runs SET {aggregate}, conflicts=2")
+                self.assertEqual(store.read_run_summaries([self.ctx.key], db_path=db), ("ok", {}))
+
+    def test_observation_failed_first_schema_leaves_no_poisoned_store(self):
+        with mock.patch.object(store, "SCHEMA_SQL", "CREATE TABLE runs(x); invalid SQL;"):
+            with self.assertRaises(sqlite3.DatabaseError):
+                store.record_calls(self.ctx, [], now=self.now, db_path=self.db)
+        self.assertEqual(list(self.db.parent.iterdir()), [])
+        store.record_calls(self.ctx, [self._fact("a", 10)], now=self.now, db_path=self.db)
+        self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)[0], "ok")
+
+    def test_observation_empty_stamp_is_not_absent(self):
+        from factonio.metrics.card_repos import observation_run_keys
+
+        repos = {"acme-api": {"repo": "acme/api"}}
+        for value in ("``", "", "`acme/api", "`acme/api`\n- Repository: ``"):
+            card = {"id": TASK, "workstream": WS, "body": f"- Repository: {value}"}
+            with self.subTest(value=value):
+                self.assertEqual(observation_run_keys([self.ctx], [card], {WS: "acme-api"}, repos, None), set())
 
     def test_observation_calls_expire_after_30_days_and_summaries_survive(self):
         ctx = obs.RunContext(**{**self.ctx.__dict__, "started_at": self.now - 40 * DAY})
@@ -1013,7 +1122,7 @@ class TestObservationRetention(unittest.TestCase):
         self.assertEqual(store.read_run_summaries(["k"], db_path=self.db), ("missing", {}))
         store.record_calls(self.ctx, [self._fact("a", 10)], now=self.now, db_path=self.db)
         self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)[0], "ok")
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE runs SET duration_sum = ?", (float("inf"),))  # REAL accepts inf; NaN reads as NULL
         self.assertEqual(store.read_run_summaries([self.ctx.key], db_path=self.db), ("ok", {}))
         self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)[0], "unavailable")
@@ -1034,10 +1143,10 @@ class TestObservationRetention(unittest.TestCase):
         summary = store.record_calls(ctx, [replay], now=self.now, lost=[lost["r1"], lost["sess-main-1-req-x"]],
                                      db_path=self.db)
         self.assertEqual((summary.calls, summary.lost), (2, 1))
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM lost_calls").fetchone()[0], 1)
         store.record_calls(ctx, [], now=self.now + 31 * DAY, db_path=self.db)  # per-request keys expire too
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM lost_calls").fetchone()[0], 0)
         kept = store.read_run_summaries([ctx.key], db_path=self.db)[1][ctx.key]
         self.assertEqual((kept.calls, kept.lost, kept.unclassified), (2, 1, 1))
@@ -1057,7 +1166,7 @@ class TestObservationRetention(unittest.TestCase):
         for when in (cutoff, cutoff, cutoff + DAY):  # the first pass prunes both keys; replays keep coming
             summary = store.record_calls(ctx, [], now=when, lost=list(replay.values()), db_path=self.db)
         self.assertEqual((summary.calls, summary.lost, summary.unclassified, self._physical_calls()), (1, 1, 1, 0))
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM lost_calls").fetchone()[0], 0)
         bound = self.now - obs.RETENTION_S  # the exact cutoff: expired; one float later: current, counted once
         edge, inside = (obs.LostEvent(MAIN, TURN, r, e - 2.0, e) for r, e in (("edge", bound), ("in", bound + 1e-6)))
@@ -1080,7 +1189,7 @@ class TestObservationRetention(unittest.TestCase):
         reader.execute("SELECT COUNT(*) FROM calls").fetchone()
         keeper.execute("INSERT INTO probe VALUES (1)")  # a WAL frame past the reader's snapshot
         probe = ("import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=0); "
-                 "print(c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0])")
+                 "print(c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]); c.close()")
 
         def checkpoint_blocked() -> bool:
             done = subprocess.run([sys.executable, "-c", probe, str(self.db)], capture_output=True, text=True,
@@ -1112,7 +1221,7 @@ class TestObservationRetention(unittest.TestCase):
 
     def test_observation_reader_recomputes_the_run_key_from_board_rows(self):
         board = self.home / "kanban.db"
-        with sqlite3.connect(board) as conn:
+        with closing(sqlite3.connect(board)) as conn, conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT t.created_at, r.started_at, e.id, e.created_at AS at, e.payload FROM tasks t "
                                "JOIN task_runs r ON r.task_id = t.id JOIN task_events e ON e.run_id = r.id "
@@ -1154,7 +1263,7 @@ class TestObservationRetention(unittest.TestCase):
             with self.subTest(change=change):
                 db = self.home / f"hostile-{i}.db"
                 store.record_calls(self.ctx, [self._fact("a", 1)], now=self.now, db_path=db)
-                with sqlite3.connect(db) as conn:
+                with closing(sqlite3.connect(db)) as conn, conn:
                     conn.execute("UPDATE " + change)
                 self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=db), ("unavailable", None, []))
                 if i < 6:
@@ -1164,7 +1273,7 @@ class TestObservationRetention(unittest.TestCase):
         parent = self.home / "redirect"
         parent.symlink_to(self.home, target_is_directory=True)
         wrong = self.home / "wrong.db"
-        with sqlite3.connect(wrong) as conn:
+        with closing(sqlite3.connect(wrong)) as conn, conn:
             conn.execute("CREATE TABLE unrelated (id)")
         wrong.chmod(0o600)
         linked = self.home / "linked.db"
@@ -1183,7 +1292,7 @@ class TestObservationRetention(unittest.TestCase):
             db = self.home / f"missing-{table}.db"
             fact = self._fact("a", 10)
             store.record_calls(self.ctx, [fact], now=self.now, db_path=db)
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute(f"DROP TABLE {table}")
             with self.assertRaises(sqlite3.DatabaseError):
                 store.record_calls(self.ctx, [fact], now=self.now, db_path=db)

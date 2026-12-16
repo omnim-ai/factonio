@@ -13,15 +13,17 @@ calls, revalidate every row and deny call detail past the retention boundary eve
 
 from __future__ import annotations
 
+import fcntl
 import os
 import sqlite3
 import stat
+import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, read_snapshot, sqlite_idle
+from ..foundation.store_kanban import chunked_in_query, guarded_ro, open_kanban_ro, read_snapshot
 from .observation import (
     RETENTION_S,
     CallFact,
@@ -31,7 +33,7 @@ from .observation import (
     RunSummary,
     checked_detail,
     eligible,
-    evidence_time,
+    loss_key_end,
     invalidate_call,
     empty_summary,
     fold_call,
@@ -145,25 +147,34 @@ def _check_paths(path: Path, *, write: bool) -> None:
             pass
 
 
+def _initialize(path: Path) -> None:
+    """Publish only a committed, closed store. A crashed initializer cannot poison the final path."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as stage:
+        db = Path(stage) / DB_NAME
+        with closing(sqlite3.connect(db, timeout=WRITE_TIMEOUT_S, isolation_level=None)) as conn:
+            conn.executescript(f"BEGIN IMMEDIATE; PRAGMA application_id={_APP_ID};{SCHEMA_SQL} COMMIT;")
+            _check_schema(conn)
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        db.chmod(0o600)
+        # Serialize first publishers only; never replace a concurrent winner or adopt orphaned journals.
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.lexists(path):
+                if any(os.path.lexists(f"{path}{s}") for s in ("-wal", "-shm", "-journal")):
+                    raise OSError("orphaned observation sidecar")
+                db.rename(path)
+        finally:
+            os.close(fd)
+
+
 def _open_rw(path: Path) -> sqlite3.Connection:
     _check_paths(path, write=True)
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
-    except FileExistsError:
-        created = False
-    else:
-        os.close(fd)
-        created = True
+    if not os.path.lexists(path):
+        _initialize(path)
     _owner_private(path)
-    conn = sqlite3.connect(str(path), timeout=WRITE_TIMEOUT_S, isolation_level=None)
+    conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=rw", uri=True, timeout=WRITE_TIMEOUT_S, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    if created:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(f"BEGIN IMMEDIATE; PRAGMA application_id={_APP_ID};{SCHEMA_SQL} COMMIT;")
-        except BaseException:
-            conn.close()
-            raise
     return conn
 
 
@@ -222,7 +233,7 @@ def _note_lost(conn: sqlite3.Connection, ctx: RunContext, lost: Iterable[LostEve
         digest = request_digest(ctx.key, event.request_id)
         if conn.execute("SELECT 1 FROM calls WHERE run_key = ? AND request_digest = ?", (ctx.key, digest)).fetchone():
             continue
-        ended = evidence_time(event) or now
+        ended = loss_key_end(event, now, ctx)
         newly += conn.execute("INSERT OR IGNORE INTO lost_calls VALUES (?, ?, ?)", (ctx.key, digest, ended)).rowcount
     return newly
 
@@ -272,20 +283,10 @@ def _open_ro(path: Path, *, immutable: bool) -> Optional[sqlite3.Connection]:
 
 @contextmanager
 def _reader(path: Path) -> Iterator[Optional[sqlite3.Connection]]:
-    # Same immutable-read guard as projections.watermark. An active WAL instead pins a normal transaction.
-    before = path.stat() if sqlite_idle(path) and path.exists() else None
-    conn = _open_ro(path, immutable=before is not None)
-    if conn is None:
-        yield None
-        return
-    with closing(conn), read_snapshot(conn):
-        _check_schema(conn)
+    with guarded_ro(path, lambda p, immutable: _open_ro(p, immutable=immutable)) as conn, read_snapshot(conn):
+        if conn is not None:
+            _check_schema(conn)
         yield conn
-        if before is not None:
-            after = path.stat()
-            if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
-                    or before.st_size != after.st_size):
-                raise sqlite3.DatabaseError("observation store changed during immutable read")
 
 
 def read_run_summaries(run_keys: Iterable[str], *,

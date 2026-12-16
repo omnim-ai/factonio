@@ -173,6 +173,13 @@ def resolve_workstream_repo(
     return _repo_path(info.get("repo")) if info is not None else None
 
 
+def _observation_stamps(body: str) -> Iterable[str]:
+    for line in body.splitlines():
+        if line.startswith("- Repository:"):
+            stamp = _REPO_STAMP_RE.match(line)
+            yield stamp[1] if stamp else ""  # an invalid stamp must veto even a valid trail slug
+
+
 def _observation_repo(cards: Sequence[Mapping[str, Any]], trail_repo: Optional[str],
                       repos: Mapping[str, Any]) -> Optional[str]:
     """Strict variant of Workstream resolution: every explicit stamp must name the same registered slug."""
@@ -180,7 +187,7 @@ def _observation_repo(cards: Sequence[Mapping[str, Any]], trail_repo: Optional[s
     for card in cards:
         body = card.get("body")
         if isinstance(body, str):
-            needles.extend(_REPO_STAMP_RE.findall(body))
+            needles.extend(_observation_stamps(body))
         for target in (card.get("pr"), card.get("local_target")):
             if target is not None:
                 if not isinstance(target, Mapping) or not isinstance(target.get("repo"), str):

@@ -241,12 +241,16 @@ class Observer:
             self.write(ctx, facts, now=now, lost=own.counted(), unclassified=own.uncertain(now))
         except Exception:  # never retry measurements, only the proven debt
             with self.lock:
-                if ctx.key not in self.owed and len(self.owed) >= BINDING_MAX:
-                    return
                 ledger = self.owed.setdefault(ctx.key, (ctx, LossLedger(PENDING_MAX)))[1]
                 for fact in facts:
                     ledger.add(as_lost(fact))
                 ledger.merge(own)
+                # Reserve one slot per active binding. A prolonged outage can also retain up to
+                # BINDING_MAX displaced generations, never at the expense of a still-live run.
+                active = {current.key for current in self.contexts.values()}
+                displaced = [key for key in self.owed if key not in active]
+                if len(displaced) > BINDING_MAX:
+                    del self.owed[displaced[0]]
 
     def _settle(self) -> None:
         with self.lock:
