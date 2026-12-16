@@ -11,13 +11,14 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._mechanical_verify import FORMAL, HOOK_RESULTS, HOOKS, MECHANICAL_CHECKS, _receipt
 from tests.test_insights_observation import _admitted, _call
-from tests.test_watchdog_metrics_api import _api, _kanban_conn, _write_registry
+from tests.test_watchdog_metrics_api import _api, _kanban_conn, _load_plugin_api, _write_registry
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -186,6 +187,36 @@ class TestPerformanceSummaryCore(unittest.TestCase):
         self.assertEqual(sum(b["code_check"]["total"] for b in payload["buckets"]), 8)
         self.assertEqual([t["previous"] for t in payload["tiles"]], [t["value"] for t in earlier["tiles"]])
 
+    def test_performance_summary_change_pct_uses_unrounded_sample_medians(self):
+        def change(current: float, prior: float) -> dict[str, Any]:
+            seen = [pf.Observation("call_seconds", 150, current, "c"), pf.Observation("call_seconds", 50, prior, "p")]
+            return pf.series("call_seconds", "seconds", seen, pf.Window([(100, 200)], 200, 100), False)
+
+        out = change(0.0024, 0.0014)
+        self.assertEqual((out["median"], out["previous_median"], out["change_pct"]), (0.002, 0.001, 71.4))
+        small = change(0.0008, 0.0004)  # a positive prior median that rounds to zero for display still compares
+        self.assertEqual((small["previous_median"], small["change_pct"]), (0.0, 100.0))
+
+    def test_performance_summary_extreme_run_epochs_are_invalid_not_a_crash(self):
+        task = {"id": "t", "assignee": "factonio", "skills": '["factonio:build"]', "workstream": "ws"}
+        runs = {"t": [{"id": i, "started_at": 1_800_000_000, "ended_at": end, "profile": "factonio"}
+                      for i, end in enumerate((1e308, 1_800_000_005, 5e12, -1.0), 1)]}
+        found = pf.worker_runs([task], runs, [], board="default", generation=None)
+        self.assertEqual([(r.identity, r.ended_s - r.started_s) for r in found], [("t#2", 5.0)])
+
+    def test_performance_summary_snapshot_digests_only_samples_a_series_reads(self):
+        window = pf.Window([(100, 200)], 150, 100)
+        seen = [pf.Observation("run_seconds", 120, 1.0, "now"), pf.Observation("run_seconds", 30, 2.0, "prior")]
+
+        def token(*extra: pf.Observation) -> str:
+            return pf.snapshot(["24h"], window, [*seen, *extra], ["ok"])
+
+        for unread in (180, 150 + 1, 70, 99):  # past the time cut, or past the shifted cut of the comparison span
+            with self.subTest(ts=unread):
+                self.assertEqual(token(pf.Observation("run_seconds", unread, 9.0, "x")), token())
+        self.assertNotEqual(token(pf.Observation("run_seconds", 40, 9.0, "x")), token())
+        self.assertNotEqual(token(pf.Observation("run_seconds", 150, 9.0, "x")), token())
+
     def test_performance_summary_wire_models_reject_hostile_payloads(self):
         from dashboard import schemas
 
@@ -281,6 +312,9 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         _log_receipt(_formal_receipt())
         _log_receipt(_formal_receipt(mechanical=99.0, repo="acme/web"), repo_slug="acme-web")
         _log_receipt(_formal_receipt(mechanical=55.0), repo_slug="acme-web")  # logged under a mismatched slug
+        clock = SimpleNamespace(time=lambda: self.clock, monotonic=time.monotonic, sleep=time.sleep)
+        self.clock = time.time()  # pinned after seeding: paired requests share one clock and bucket set
+        stack.enter_context(mock.patch.object(_load_plugin_api(), "time", clock))
 
     def _get(self, query: str) -> Any:
         return _api().get(URL + query)
@@ -416,7 +450,7 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         self.assertEqual(sorted(p for p in self.home.rglob("*") if p.is_file() and not p.name.endswith(("-wal", "-shm"))),
                          files)
         with mock.patch.object(insights, "read_run_summaries", side_effect=AssertionError("observations read")), \
-                mock.patch.object(insights, "load_performance", side_effect=AssertionError("performance read")):
+                mock.patch.object(insights, "load_paired", side_effect=AssertionError("performance read")):
             for route in ("/status", "/v2/workstreams", "/v2/inbox", "/v2/events", "/v2/repos", "/v2/insights",
                           "/v2/insights?range=24h"):
                 with self.subTest(route=route):
@@ -432,6 +466,66 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         self.assertEqual((output["count"], output["median"], output["state"]), (1, 100.0, "partial"))
         self.assertNotIn("openai", perf["routes"])
 
+
+    def test_performance_summary_scope_needs_explicit_repository_evidence(self):
+        base = self.base
+        _seed_card(self.db, "prefix", "acme-api-prefix-only", "acme/api", "factonio:build", [(30, base + 100, base + 200, False)])
+        _seed_card(self.db, "clash", "ws-clash", "acme/api", "factonio:build", [(31, base + 100, base + 300, False)])
+        _seed_card(self.db, "spec", "ws-spec", "acme/api", "factonio:verify-specialist", [(32, base + 100, base + 400, False)])
+        with _kanban_conn(self.db) as conn:
+            conn.execute("UPDATE tasks SET body = '' WHERE id = 'prefix'")  # only the Workstream name names the repo
+            conn.execute("UPDATE tasks SET body = body || '- Repository: `acme/web`\n' WHERE id = 'clash'")
+        perf = self._perf()["performance"]
+        runs = _series(perf, "run_seconds")
+        self.assertEqual((runs["count"], perf["phases"]), (4, ["build", "verify-code", "verify-specialist"]))
+        self.assertEqual(self._perf("&phase=verify-specialist")["performance"]["phases"], perf["phases"])
+        web = self._get("?performance=1&range=24h&repo=acme-web").json()["performance"]
+        self.assertEqual(_series(web, "run_seconds")["count"], 1)
+
+    def _race(self) -> None:
+        with _kanban_conn(self.db) as conn:
+            conn.execute("UPDATE task_runs SET started_at = started_at - 100 WHERE id = 1")
+            conn.execute("INSERT INTO task_events (task_id, run_id, kind, created_at) VALUES ('t1', 1, 'completed', ?)",
+                         (int(self.now),))
+
+    def test_performance_summary_a_concurrent_commit_never_mixes_revisions(self):
+        before = self._perf()
+        for name in ("_read_trail", "read_run_summaries"):  # inside the paired board/Trail read; the observation read
+            with self.subTest(between=name):
+                memo.clear()
+                real, raced = getattr(insights, name), []
+
+                def racing(*args: Any, real: Any = real, raced: list[int] = raced) -> Any:
+                    if not raced:
+                        raced.append(1)
+                        self._race()
+                    return real(*args)
+
+                with mock.patch.object(insights, name, side_effect=racing):
+                    torn = self._perf()
+                self.assertEqual(raced, [1])
+                self.assertEqual(torn, self._perf())
+                self.assertNotEqual(torn["phase_durations"], before["phase_durations"])
+                before = torn
+
+    def test_performance_summary_a_store_that_keeps_moving_is_unavailable_not_mixed(self):
+        real = insights._read_trail
+
+        def churn(*args: Any) -> Any:
+            self._race()
+            return real(*args)
+
+        with mock.patch.object(insights, "_read_trail", side_effect=churn) as spy:
+            res = self._get("?performance=1&range=24h&repo=acme-api")
+        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+        self.assertEqual(spy.call_count, insights.PAIRED_READ_ATTEMPTS)
+
+    def test_performance_summary_extreme_stored_epoch_is_excluded(self):
+        with _kanban_conn(self.db) as conn:
+            conn.execute("UPDATE task_runs SET ended_at = 1e308 WHERE id = 1")
+        res = self._get("?performance=1&range=24h&repo=acme-api")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(_series(res.json()["performance"], "run_seconds")["count"], 2)
 
 if __name__ == "__main__":
     unittest.main()

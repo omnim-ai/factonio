@@ -190,7 +190,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
   day (hourly for `24h`) and folds every KPI tile from that one bucket list. Its loader reads the stores once per
   watermark (memoized). Opt-in `performance=1` adds `performance.py` (pure) series over the same buckets: finished
   worker runs from `task_runs` with their scoped `observations.db` summaries (read per request) and successful
-  Mechanical Verification receipts from `trail.db`. No other read model opens `observations.db`.
+  Mechanical Verification receipts from `trail.db`. The quality inputs share their one transaction per store, retried
+  boundedly while the watermark moves. No other read model opens `observations.db`.
 - `workstreams.py` (`GET /v2/workstreams`, `GET /v2/workstreams/{workstream}`) folds the `metrics.workstream_summary`
   unit facts into the 5-state status, titles, vendors, integer timers and unit `actions[]`. `done` comes only from
   `metrics.workstream_closure`. An all-merged Workstream it does not close is `waiting` with `status_reason`

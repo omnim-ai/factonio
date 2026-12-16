@@ -19,6 +19,8 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.vocabulary import WORKER_PROFILE, duration_or_none
 from ..metrics.observation import (
+    MAX_EPOCH_S,
+    MIN_EPOCH_S,
     PHASES,
     UNKNOWN,
     RunContext,
@@ -104,7 +106,8 @@ def population_state(population: Sequence[Observation], unavailable: bool) -> st
 
 
 def _epoch_s(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+    """A real epoch in the observation range, else ``None`` (an absurd stored timestamp is invalid, never a crash)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not MIN_EPOCH_S <= value <= MAX_EPOCH_S:
         return None
     return float(value)
 
@@ -299,13 +302,29 @@ def _within(obs: Observation, start: int, end: int, cut: int) -> bool:
     return start <= obs.ts_ms < end and obs.ts_ms <= cut
 
 
+def _current(obs: Observation, window: Window) -> bool:
+    return _within(obs, window.edges[0][0], window.edges[-1][1], window.now_ms)
+
+
+def _prior(obs: Observation, window: Window) -> bool:
+    """A valued sample of the same elapsed portion of the previous equal span (the comparison population)."""
+    shift = window.shift_ms
+    return (shift is not None and obs.value is not None
+            and _within(obs, window.edges[0][0] - shift, window.edges[-1][1] - shift, window.now_ms - shift))
+
+
 def _point(population: list[Observation], start: int, end: int, unavailable: bool) -> dict[str, Any]:
     count, median, p90_value = stats([o.value for o in population if o.value is not None])
     return {"start_ms": start, "end_ms": end, "state": population_state(population, unavailable), "count": count,
             "median": median, "p90": p90_value}
 
 
+def _median(values: Sequence[float]) -> Optional[float]:
+    return statistics.median(values) if values else None
+
+
 def _change_pct(median: Optional[float], previous: Optional[float]) -> Optional[float]:
+    """Percent change of full-precision medians, rounded for display only."""
     if median is None or previous is None or previous == 0:
         return None
     return round((median - previous) / previous * 100, 1)
@@ -316,26 +335,23 @@ def series(metric: str, unit: str, observations: Sequence[Observation], window: 
     """One metric's window statistics (from samples), its previous-span median and per-bucket points."""
     start, end = window.edges[0][0], window.edges[-1][1]
     own = [] if unavailable else [o for o in observations if o.metric == metric]
-    current = [o for o in own if _within(o, start, end, window.now_ms)]
+    current = [o for o in own if _current(o, window)]
     whole = _point(current, start, end, unavailable)
-    previous = None
-    if window.shift_ms is not None:
-        shift = window.shift_ms
-        prior = [o.value for o in own if o.value is not None and _within(o, start - shift, end - shift, window.now_ms - shift)]
-        previous = stats(prior)[1]
+    median = _median([o.value for o in current if o.value is not None])
+    previous = _median([o.value for o in own if o.value is not None and _prior(o, window)])
     points = [_point([o for o in current if s <= o.ts_ms < e], s, e, unavailable) for s, e in window.edges]
     return {"metric": metric, "unit": unit, "state": whole["state"], "count": whole["count"], "median": whole["median"],
-            "p90": whole["p90"], "previous_median": None if unavailable else previous,
-            "change_pct": _change_pct(whole["median"], previous), "points": points}
+            "p90": whole["p90"], "previous_median": _stat(previous), "change_pct": _change_pct(median, previous),
+            "points": points}
 
 
 def snapshot(scope: Sequence[Any], window: Window, observations: Iterable[Observation], states: Sequence[str]) -> str:
-    """An opaque token pinning the time cut and a digest of the scoped selection and every observation in it
-    (identities only enter the digest): unrelated writes leave the digest unchanged; a late arrival, an expiry or a
-    store state change does not."""
+    """An opaque token pinning the time cut and a digest of the scoped selection and every observation a series
+    reads (identities only enter the digest): unrelated writes, and samples past the time cut or outside the
+    comparison, leave the digest unchanged; a late arrival, an expiry or a store state change does not."""
     start, end = window.edges[0][0], window.edges[-1][1]
     rows = sorted((o.metric, o.ts_ms, o.identity, o.value) for o in observations
-                  if (window.shift_ms is not None and start - window.shift_ms <= o.ts_ms < end) or start <= o.ts_ms < end)
+                  if _current(o, window) or _prior(o, window))
     raw = json.dumps([list(scope), start, end, list(states), rows], separators=(",", ":"))
     return f"{SNAPSHOT_VERSION}.{window.now_ms}.{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}"
 

@@ -5,8 +5,9 @@ Pure core (zero I/O): `card_facts` turns loaded cards and runs into dated facts 
 (verdicts, `[escape]` cards, Unit retries, active phase durations); `bucket_edges`, `fold_buckets`, `fold_tiles`
 and `project` bucket them and fold every tile from that one bucket list, never from a second query.
 Thin shell: `load_snapshot` reads `kanban.db`, `trail.db` and the strict `repos.read_registry` read-only once per watermark (memoized);
-`insights` filters by repository and projects. With ``performance``, `load_performance` adds the board's finished
-worker runs and `trail.db` receipts (memoized per watermark); observation summaries are read per request, scoped first.
+`insights` filters by repository and projects. With ``performance``, `load_paired` reads the quality inputs, the
+board's finished worker runs and `trail.db` receipts in the same per-store transactions; observation summaries are
+read per request, scoped first, and the request retries boundedly while the store watermark moves.
 """
 
 from __future__ import annotations
@@ -24,12 +25,12 @@ from ..foundation.store_kanban import (
     WORKSTREAM_SELECT,
     board_generation,
     chunked_in_query,
+    current_board,
     read_snapshot,
     resolve_kanban_db_path,
-    table_columns,
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, WORKER_PROFILE
-from ..metrics.card_repos import observation_run_keys, resolve_workstream_repo
+from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
 from ..metrics.observation import RunSummary
 from ..metrics.observation_store import read_run_summaries
 from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
@@ -356,84 +357,28 @@ def _cards_by_workstream(tasks: Sequence[dict[str, Any]],
     return by_ws
 
 
-def _trail_repos(workstreams: Iterable[str]) -> dict[str, str]:
-    """Each workstream's newest ``start_workstream`` repo slug, read strictly: an absent `trail.db` (or one without a
-    ``decisions`` table) is ``{}``, any read error on an existing one propagates."""
-    with open_trail() as conn:
-        if conn is None or not has_table(conn, "decisions"):
-            return {}
-        return workstream_repos_on_conn(conn, workstreams, fail_closed=True)
-
-
-def _read_snapshot() -> tuple[list[Fact], dict[str, Optional[str]], dict[str, Any]]:
-    repos = read_registry()
-    try:
-        with open_kanban() as conn:
-            tasks: list[dict[str, Any]] = []
-            runs: dict[str, list[dict[str, Any]]] = {}
-            if conn is not None and has_table(conn, "tasks"):
-                with read_snapshot(conn):
-                    tasks = metric_tasks(conn, assignee=WORKER_PROFILE, workstream=None, cutoff=None)
-                    runs = metric_runs(conn, [t["id"] for t in tasks]) if tasks else {}
-    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    by_ws = _cards_by_workstream(tasks, runs)
-    try:
-        newest = _trail_repos(sorted(by_ws))
-    except (sqlite3.Error, OSError) as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
-    return card_facts(tasks, runs), workstream_repos, repos
-
-
-def load_snapshot() -> tuple[list[Fact], dict[str, Optional[str]], dict[str, Any]]:
-    """``(facts, {workstream: owner/repo or None}, registry)`` read-only, memoized per store watermark;
-    `StoreUnavailableError` when a store exists but cannot be read."""
-    mark = read_watermark()
-    return memo.get_or_compute(("insights",), mark.token(), _read_snapshot)
+Snapshot = tuple[list[Fact], dict[str, Optional[str]], dict[str, Any]]
+Receipts = list[tuple[Any, Any, performance.Receipt]]
 
 
 class PerformanceInputs(NamedTuple):
-    """The board and `trail.db` side of the performance series, read once per watermark: finished worker runs, the
-    complete Card set and Workstream trail slugs `card_repos.observation_run_keys` scopes them with, and every valid
-    successful receipt as ``(repo_slug, receipt repo, Receipt)``."""
+    """The board and `trail.db` side of the performance series, read in the same per-store transactions as the
+    quality `Snapshot`: finished worker runs, the complete Card set and Workstream trail slugs
+    `card_repos.observation_run_keys` scopes them with, each Workstream's strictly attributed registered slug
+    (`card_repos.observation_workstream_repos`) and every valid successful receipt as ``(repo_slug, receipt repo,
+    Receipt)``."""
 
     runs: list[performance.WorkerRun]
     cards: list[dict[str, Any]]
     trail_repos: dict[str, str]
-    receipts: list[tuple[Any, Any, performance.Receipt]]
+    run_repos: dict[str, Optional[str]]
+    receipts: Receipts
 
 
-def _board_slug() -> str:
-    try:
-        from hermes_cli.kanban_db import get_current_board
-
-        return str(get_current_board())
-    except Exception:  # Hermes absent or older: its documented default board
-        return "default"
-
-
-def _worker_rows(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]],
-                                                     list[dict[str, Any]]]:
-    """Every Factonio-assigned Card (specialists included), its runs and their ``owner_admitted`` events."""
-    tasks = [dict(r) for r in conn.execute(
-        f"SELECT id, title, status, {WORKSTREAM_SELECT}, assignee, skills, created_at, body FROM tasks "
-        "WHERE assignee = ? ORDER BY created_at ASC", (WORKER_PROFILE,))]
-    ids = [t["id"] for t in tasks]
-    if not ids:
-        return [], {}, []
-    profile = "profile" if "profile" in table_columns(conn, "task_runs") else "NULL AS profile"
-    runs: dict[str, list[dict[str, Any]]] = {}
-    for row in chunked_in_query(conn, f"SELECT id, task_id, {profile}, started_at, ended_at, outcome, metadata "
-                                      "FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id ASC", ids):
-        runs.setdefault(row["task_id"], []).append(dict(row))
-    events = [dict(r) for r in chunked_in_query(
-        conn, "SELECT id, task_id, run_id, created_at, payload FROM task_events WHERE kind = 'owner_admitted' "
-              "AND task_id IN ({placeholders})", ids)] if has_table(conn, "task_events") else []
-    return tasks, runs, events
-
-
-def _trail_performance(workstreams: Iterable[str]) -> tuple[dict[str, str], list[tuple[Any, Any, performance.Receipt]]]:
+def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, str], Receipts]:
+    """Each workstream's newest ``start_workstream`` repo slug (and, with ``receipts``, every valid Mechanical
+    Verification receipt) in one read transaction, read strictly: an absent `trail.db` (or one without a
+    ``decisions`` table) is empty, any read error on an existing one propagates."""
     with open_trail() as conn:
         if conn is None or not has_table(conn, "decisions"):
             return {}, []
@@ -441,46 +386,97 @@ def _trail_performance(workstreams: Iterable[str]) -> tuple[dict[str, str], list
             repos = workstream_repos_on_conn(conn, workstreams, fail_closed=True)
             rows = conn.execute("SELECT id, ts, repo_slug, result, evidence_json FROM decisions WHERE decision IN "
                                 f"({', '.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})",
-                                MECHANICAL_VERIFY_DECISIONS).fetchall()
+                                MECHANICAL_VERIFY_DECISIONS).fetchall() if receipts else []
     return repos, [r for r in map(performance.receipt_row, rows) if r is not None]
 
 
-def _read_performance() -> PerformanceInputs:
+def _admissions(conn: sqlite3.Connection, ids: list[Any]) -> list[dict[str, Any]]:
+    if not ids or not has_table(conn, "task_events"):
+        return []
+    return [dict(r) for r in chunked_in_query(
+        conn, "SELECT id, task_id, run_id, created_at, payload FROM task_events WHERE kind = 'owner_admitted' "
+              "AND task_id IN ({placeholders})", ids)]
+
+
+Board = tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]],
+              Optional[str]]
+
+
+def _read_board(with_performance: bool) -> Board:
+    """``(quality tasks, every Factonio Card with performance (specialists included), their runs, their
+    ``owner_admitted`` events, board generation)`` in one `kanban.db` read transaction."""
     try:
         with open_kanban() as conn:
-            tasks: list[dict[str, Any]] = []
-            runs: dict[str, list[dict[str, Any]]] = {}
-            events: list[dict[str, Any]] = []
-            generation: Optional[str] = None
-            if conn is not None and has_table(conn, "tasks"):
-                generation = board_generation(resolve_kanban_db_path())
-                with read_snapshot(conn):
-                    tasks, runs, events = _worker_rows(conn)
+            if conn is None or not has_table(conn, "tasks"):
+                return [], [], {}, [], None
+            generation = board_generation(resolve_kanban_db_path()) if with_performance else None
+            with read_snapshot(conn):
+                tasks = metric_tasks(conn, assignee=WORKER_PROFILE, workstream=None, cutoff=None)
+                workers = [dict(r) for r in conn.execute(
+                    f"SELECT id, title, status, {WORKSTREAM_SELECT}, assignee, skills, created_at, body FROM tasks "
+                    "WHERE assignee = ? ORDER BY created_at ASC", (WORKER_PROFILE,))] if with_performance else []
+                ids = [t["id"] for t in (workers if with_performance else tasks)]
+                runs = metric_runs(conn, ids) if ids else {}
+                return tasks, workers, runs, _admissions(conn, ids if with_performance else []), generation
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    by_ws = _cards_by_workstream(tasks, runs)
+
+
+def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[PerformanceInputs]]:
+    """The quality `Snapshot` and, ``with_performance``, its `PerformanceInputs`: the registry, `kanban.db` and
+    `trail.db` are each read once, so both halves come from the same per-store revisions."""
+    repos = read_registry()
+    tasks, workers, runs, events, generation = _read_board(with_performance)
+    quality_runs = {t["id"]: runs[t["id"]] for t in tasks if t["id"] in runs}
+    by_ws = _cards_by_workstream(tasks, quality_runs)
+    worker_ws = _cards_by_workstream(workers, runs)
     try:
-        trail_repos, receipts = _trail_performance(sorted(by_ws))
+        newest, receipts = _read_trail(sorted({*by_ws, *worker_ws}), with_performance)
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    worker = performance.worker_runs(tasks, runs, events, board=_board_slug(), generation=generation)
-    return PerformanceInputs(worker, [c for cards in by_ws.values() for c in cards], trail_repos, receipts)
+    workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
+    quality = (card_facts(tasks, quality_runs), workstream_repos, repos)
+    if not with_performance:
+        return quality, None
+    cards = [c for group in worker_ws.values() for c in group]
+    worker = performance.worker_runs(workers, runs, events, board=current_board(), generation=generation)
+    return quality, PerformanceInputs(worker, cards, newest, observation_workstream_repos(cards, newest, repos),
+                                      receipts)
 
 
-def load_performance() -> PerformanceInputs:
-    """`PerformanceInputs`, read-only and memoized per store watermark (observations are read per request)."""
-    return memo.get_or_compute(("insights-performance",), read_watermark().token(), _read_performance)
+def load_snapshot() -> Snapshot:
+    """``(facts, {workstream: owner/repo or None}, registry)`` read-only, memoized per store watermark;
+    `StoreUnavailableError` when a store exists but cannot be read."""
+    mark = read_watermark()
+    return memo.get_or_compute(("insights",), mark.token(), lambda: _read_stores(False)[0])
 
 
-def _scoped_runs(inputs: PerformanceInputs, workstream_repos: Mapping[str, Optional[str]], registry: Mapping[str, Any],
-                 repo_slug: Optional[str], want: Optional[str]
+PAIRED_READ_ATTEMPTS = 3
+
+
+class _TornReadError(StoreUnavailableError):
+    """The store watermark moved while a paired read ran: its parts may mix revisions."""
+
+
+def _checked_paired(mark: str) -> tuple[Snapshot, PerformanceInputs]:
+    quality, inputs = _read_stores(True)
+    if inputs is None or read_watermark().token() != mark:
+        raise _TornReadError(STORE_UNAVAILABLE)
+    return quality, inputs
+
+
+def load_paired(mark: str) -> tuple[Snapshot, PerformanceInputs]:
+    """The quality `Snapshot` and its `PerformanceInputs` from one read per store, memoized only when the store
+    watermark ``mark`` held across the whole read (`_TornReadError` otherwise)."""
+    return memo.get_or_compute(("insights-paired",), mark, lambda: _checked_paired(mark))
+
+
+def _scoped_runs(inputs: PerformanceInputs, registry: Mapping[str, Any], repo_slug: Optional[str]
                  ) -> tuple[list[tuple[performance.WorkerRun, Optional[RunSummary]]], str]:
-    """The repository's worker runs, each with its own scoped observation summary, and the observation status."""
-    if repo_slug is None:
-        runs = list(inputs.runs)
-    else:
-        runs = [r for r in inputs.runs if want is not None and r.workstream is not None
-                and (workstream_repos.get(r.workstream) or "").lower() == want.lower()]
+    """The repository's worker runs (explicit, unambiguous attribution only: never a Workstream name prefix), each
+    with its own scoped observation summary, and the observation status."""
+    runs = [r for r in inputs.runs if repo_slug is None
+            or (r.workstream is not None and inputs.run_repos.get(r.workstream) == repo_slug)]
     contexts = [r.context for r in runs if r.context is not None]
     keys = observation_run_keys(contexts, inputs.cards, inputs.trail_repos, registry, repo_slug)
     status, summaries = read_run_summaries(keys)
@@ -488,10 +484,9 @@ def _scoped_runs(inputs: PerformanceInputs, workstream_repos: Mapping[str, Optio
             for r in runs], status
 
 
-def _with_performance(facts: Sequence[Fact], workstream_repos: Mapping[str, Optional[str]],
-                      registry: Mapping[str, Any], q: Query, want: Optional[str], now_ms: int) -> dict[str, Any]:
-    inputs = load_performance()
-    runs, status = _scoped_runs(inputs, workstream_repos, registry, q.repo, want)
+def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[str, Any], q: Query,
+                      want: Optional[str], now_ms: int) -> dict[str, Any]:
+    runs, status = _scoped_runs(inputs, registry, q.repo)
     labelled = [(run, summary, performance.run_route(summary)) for run, summary in runs]
     phases = sorted({run.phase for run, _, _ in labelled})
     routes = sorted({route for _, _, route in labelled})
@@ -511,6 +506,35 @@ def _with_performance(facts: Sequence[Fact], workstream_repos: Mapping[str, Opti
     return payload
 
 
+def _scope(snapshot: Snapshot, repo_slug: Optional[str]) -> tuple[list[Fact], Optional[str]]:
+    """The repository's quality facts and its ``owner/repo``; `UnknownRepoError` for an unregistered slug."""
+    facts, workstream_repos, registry = snapshot
+    if repo_slug is None:
+        return facts, None
+    entry = registry.get(repo_slug)
+    if entry is None:
+        raise UnknownRepoError("repo must be a registered repository slug")
+    want = entry.get("repo") or None
+    return (for_repo(facts, workstream_repos, want) if want else []), want
+
+
+def _paired_insights(q: Query, now_ms: int) -> dict[str, Any]:
+    """The performance payload from one revision of every watermarked store; the observation read is inside the
+    check. A watermark move anywhere in the request retries it, at most `PAIRED_READ_ATTEMPTS` times, then
+    `StoreUnavailableError`: never a mixed-revision response."""
+    for _ in range(PAIRED_READ_ATTEMPTS):
+        mark = read_watermark().token()
+        try:
+            quality, inputs = load_paired(mark)
+        except _TornReadError:
+            continue
+        facts, want = _scope(quality, q.repo)
+        payload = _with_performance(facts, inputs, quality[2], q, want, now_ms)
+        if read_watermark().token() == mark:
+            return payload
+    raise StoreUnavailableError(STORE_UNAVAILABLE)
+
+
 def insights(range_key: str, repo_slug: Optional[str], now_ms: int, *, query: Optional[Query] = None) -> dict[str, Any]:
     """The `/v2/insights` payload; `UnknownRepoError` for an unregistered ``repo_slug``, `ValueError` for a bad
     ``range_key`` (`InvalidSelectionError` for an unserved ``phase`` / ``route``), `StoreUnavailableError` for an
@@ -518,15 +542,8 @@ def insights(range_key: str, repo_slug: Optional[str], now_ms: int, *, query: Op
     q = query or Query(range_key, repo_slug, None, False, None, None)
     if q.range_key not in QUERY_RANGES:
         raise ValueError(f"range must be one of {', '.join(QUERY_RANGES)}")
-    facts, workstream_repos, registry = load_snapshot()
-    want = None
-    if q.repo is not None:
-        entry = registry.get(q.repo)
-        if entry is None:
-            raise UnknownRepoError("repo must be a registered repository slug")
-        want = entry.get("repo") or None
-        facts = for_repo(facts, workstream_repos, want) if want else []
     if q.performance:
-        return _with_performance(facts, workstream_repos, registry, q, want, now_ms)
+        return _paired_insights(q, now_ms)
+    facts, _ = _scope(load_snapshot(), q.repo)
     edges = bucket_edges(q.range_key, now_ms, first_ms(facts), q.day_ms)
     return project(facts, range_key=q.range_key, repo=q.repo, now_ms=now_ms, edges=edges)
