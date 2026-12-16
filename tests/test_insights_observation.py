@@ -166,7 +166,12 @@ class _HookCase(unittest.TestCase):
         # The loader imports the plugin under its own package name: patch the observer of that very module.
         hooks = [cb for cb in self.mgr._hooks["post_api_request"] if "worker_observation" in cb.__module__]
         loaded = sys.modules[hooks[0].__module__]
-        self.observer = loaded.Observer(idle_exit_s=0.05, attribution=_boards({BOARD: self.home / "kanban.db"}))
+        # The store path is pinned like the board: `fire` swaps the worker env, and restoring it clears os.environ
+        # for an instant, so a writer resolving HERMES_HOME then would commit into another home (CI flake: 1 of 4).
+        loaded_store = sys.modules[f"{loaded.__package__}.observation_store"]
+        db = self.home / "plugin-data/factonio/observations.db"
+        self.observer = loaded.Observer(idle_exit_s=0.05, attribution=_boards({BOARD: self.home / "kanban.db"}),
+                                        write=lambda *a, **k: loaded_store.record_calls(*a, db_path=db, **k))
         stack.enter_context(mock.patch.object(loaded, "OBSERVER", self.observer))
 
     def fire(self, payload: dict[str, Any], env: Optional[dict[str, str]] = None,
