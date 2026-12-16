@@ -132,10 +132,17 @@ class TestPerformanceDetailCore(unittest.TestCase):
                          [("arch", "architecture", False, None), ("props", "property_test", False, None),
                           ("f1", "formal_spec", False, 11.0), ("f2", "formal_spec", True, 17.0)])
         cards = [{"id": "t1", "workstream": "ws"}]
-        [formal] = pf.receipt_contributors([receipt], cards, "formal_seconds", (0, 10), 10)
+        board = pf.card_board(cards, {"ws": "acme-api"}, "acme-api")
+        [formal] = pf.receipt_contributors([receipt], board, "formal_seconds", (0, 10), 10)
         self.assertEqual((formal.value, formal.card_id, formal.phase, formal.route), (28.0, "t1", None, None))
-        self.assertEqual(pf.receipt_contributors([receipt], [{"id": "t1", "workstream": "other"}], "formal_seconds",
-                                                 (0, 10), 10)[0].card_id, None)
+        self.assertEqual(pf.card_board(cards, {"ws": "acme-api"}, None), board)
+        for other, repos, scope in (([{"id": "t1", "workstream": "other"}], {"other": "acme-api"}, "acme-api"),
+                                    (cards, {"ws": "acme-web"}, "acme-api"),  # attributed elsewhere
+                                    (cards, {"ws": None}, "acme-api"),  # conflicting or unproven
+                                    (cards, {"ws": None}, None), (cards, {}, None)):
+            with self.subTest(repos=repos, scope=scope):
+                self.assertEqual(pf.receipt_contributors([receipt], pf.card_board(other, repos, scope),
+                                                         "formal_seconds", (0, 10), 10)[0].card_id, None)
         self.assertEqual([(g["label"], g["median"], g["optional"]) for g in pf.hook_groups([formal], "formal_seconds")],
                          [("f2", 17.0, True), ("f1", 11.0, False)])
         payload = pf.contributor_payload(formal, snapshot="s", metric="formal_seconds", start=0, call_state=None,
@@ -143,7 +150,7 @@ class TestPerformanceDetailCore(unittest.TestCase):
         self.assertEqual(payload["statistics"], {"mechanical_seconds": 20.0, "formal_seconds": 28.0})
         self.assertEqual([h["seconds"] for h in payload["hooks"]], [11.0, 17.0])
         self.assertEqual((payload["call_state"], payload["distributions"], payload["tokens_per_second"]), (None, [], None))
-        [wall] = pf.receipt_contributors([receipt], cards, "mechanical_seconds", (0, 10), 10)
+        [wall] = pf.receipt_contributors([receipt], board, "mechanical_seconds", (0, 10), 10)
         self.assertEqual(len(pf.contributor_payload(wall, snapshot="s", metric="mechanical_seconds", start=0,
                                                     call_state=None, calls=[])["hooks"]), 4)
         dup = _formal_receipt()
@@ -412,6 +419,40 @@ class TestPerformanceDetailRoute(unittest.TestCase):
                 self.assertEqual(new["series"], old["series"])  # no observed value changed
                 after = self._get(**{**params, "snapshot": new["snapshot"]}).json()
                 self.assertNotEqual(shown(after), shown(before))
+
+    def _card_ids(self, scope: dict[str, str]) -> set[Any]:
+        """Every ``card_id`` of every page and single-contributor response of ``scope``, plus the raw JSON text."""
+        found: set[Any] = set()
+        texts = []
+        for metric, start in (("run_seconds", self.base), ("output_tokens_per_call", self.base),
+                              ("mechanical_seconds", self.base + 3600), ("formal_seconds", self.base + 3600)):
+            page = self._detail(metric, scope, start)
+            texts.append(json.dumps(page))
+            for row in page["contributors"]:
+                one = self._detail(metric, scope, start, key=row["key"])
+                texts.append(json.dumps(one))
+                found |= {row["card_id"], one["contributor"]["card_id"]}
+        self.assertNotIn("w1", "".join(texts))
+        return found
+
+    def test_performance_detail_receipt_card_links_need_the_scope_s_explicit_attribution(self):
+        _seed_card(self.db, "c1", "ws-mixed", "acme/api", "factonio:build", [(40, self.base - 900, self.base - 800, False)])
+        _seed_card(self.db, "c2", "ws-mixed", "acme/web", "factonio:build", [(41, self.base - 900, self.base - 800, False)])
+        _seed_card(self.db, "u1", "ws-unproven", "acme/api", "factonio:build",
+                   [(42, self.base - 900, self.base - 800, False)])
+        with _kanban_conn(self.db) as conn:
+            conn.execute("UPDATE tasks SET body = '' WHERE id = 'u1'")  # no repository evidence at all
+        _log(_formal_receipt(mechanical=77.0), ws="ws-web", card_id="w1")  # attributed to acme/web
+        _log(_formal_receipt(mechanical=66.0), ws="ws-mixed", card_id="c1")  # conflicting attribution
+        _log(_formal_receipt(mechanical=55.0), ws="ws-unproven", card_id="u1")  # unproven attribution
+        memo.clear()  # direct fixture inserts emit no host task events
+        page = self._detail("mechanical_seconds")
+        links = {c["value"]: c["card_id"] for c in page["contributors"]}
+        self.assertEqual(links, {77.0: None, 66.0: None, 55.0: None, 30.0: None, 20.0: "t1"})  # still in scope
+        for row in page["contributors"]:
+            one = self._detail("mechanical_seconds", key=row["key"])
+            self.assertEqual(one["contributor"]["card_id"], row["card_id"])
+        self.assertEqual(self._card_ids({"range": "24h", "repo": "acme-api"}), {"t1", "t2", None})
 
     def test_performance_detail_unknown_or_out_of_scope_contributor_is_404(self):
         web = self._detail("run_seconds", {"range": "24h", "repo": "acme-web"})["contributors"][0]["key"]

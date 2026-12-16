@@ -615,12 +615,17 @@ def worker_facet(run: WorkerRun, summary: Optional[RunSummary], route: str) -> l
     return [run.phase, route, _model(summary), tokens_per_second(summary)]
 
 
-def card_board(cards: Iterable[Mapping[str, Any]]) -> set[tuple[Any, Any]]:
-    return {(c.get("workstream"), c.get("id")) for c in cards}
+def card_board(cards: Iterable[Mapping[str, Any]], workstream_repos: Mapping[Any, Optional[str]],
+               repo_slug: Optional[str]) -> set[tuple[Any, Any]]:
+    """The ``(workstream, card id)`` pairs a receipt may link: Cards whose Workstream is explicitly attributed
+    (`card_repos.observation_workstream_repos`, the rule that scopes runs) to ``repo_slug`` (to any repository when
+    ``None``); a Card attributed elsewhere, conflicting or unproven is never linkable."""
+    return {(c.get("workstream"), c.get("id")) for c in cards
+            if (slug := workstream_repos.get(c.get("workstream"))) is not None and repo_slug in (None, slug)}
 
 
 def receipt_card(receipt: Receipt, board: set[tuple[Any, Any]]) -> Optional[str]:
-    """A receipt links its logged Card only when the board holds that Card in that Workstream."""
+    """A receipt links its logged Card only when the scoped `card_board` holds that Card in that Workstream."""
     return receipt.link[1] if receipt.link is not None and receipt.link in board else None
 
 
@@ -640,10 +645,9 @@ def worker_contributors(runs: Iterable[tuple[WorkerRun, Optional[RunSummary], st
     return out
 
 
-def receipt_contributors(receipts: Iterable[Receipt], cards: Iterable[Mapping[str, Any]], metric: str,
+def receipt_contributors(receipts: Iterable[Receipt], board: set[tuple[Any, Any]], metric: str,
                          point: tuple[int, int], cut: int) -> list[Contributor]:
-    """Receipt contributors, each with its `receipt_card` link."""
-    board = card_board(cards)
+    """Receipt contributors, each with its `receipt_card` link into the scoped `card_board`."""
     out = []
     for receipt in receipts:
         for o in receipt_observations(receipt):

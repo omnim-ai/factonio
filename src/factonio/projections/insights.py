@@ -510,13 +510,14 @@ def _joined(run: performance.WorkerRun, keys: set[str], summaries: Mapping[str, 
 
 class Cohort(NamedTuple):
     """One performance selection: the shared buckets, the worker runs left after ``phase`` / ``route`` (with their
-    summary and route label), the repository's receipts, the board Cards and the ``performance`` object."""
+    summary and route label), the repository's receipts, the Cards they may link (`performance.card_board`) and the
+    ``performance`` object."""
 
     edges: list[tuple[int, int]]
     window: performance.Window
     runs: list[tuple[performance.WorkerRun, Optional[RunSummary], str]]
     receipts: list[performance.Receipt]
-    cards: list[dict[str, Any]]
+    board: set[tuple[Any, Any]]
     performance: dict[str, Any]
 
 
@@ -539,13 +540,13 @@ def cohort(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[s
     history = min([*stamps, *[m for m in (first_ms(facts),) if m is not None]], default=None)
     edges = bucket_edges(q.range_key, now_ms, history, q.day_ms)
     window = performance.Window(edges, now_ms, None if q.range_key == "all" else edges[-1][1] - edges[0][0])
-    board = performance.card_board(inputs.cards)
+    board = performance.card_board(inputs.cards, inputs.run_repos, q.repo)
     facets = {**{run.identity: performance.worker_facet(run, summary, label) for run, summary, label in selected},
               **{r.identity: performance.receipt_facet(r, board) for r in receipts}}
     perf = performance.project_performance(
         [*worker, *verify], window, calls_unavailable=status == "unavailable", scope=[q.range_key, q.day_ms, q.repo],
         phase=phase, route=route, phases=phases, routes=routes, facets=facets)
-    return Cohort(edges, window, selected, receipts, inputs.cards, perf)
+    return Cohort(edges, window, selected, receipts, board, perf)
 
 
 def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[str, Any], q: Query,
@@ -671,7 +672,7 @@ def _point(edges: list[tuple[int, int]], start: int) -> tuple[int, int]:
 def _contributors(c: Cohort, q: DetailQuery, point: tuple[int, int]) -> list[performance.Contributor]:
     if q.metric in performance.WORKER_IDS:
         return performance.ordered(performance.worker_contributors(c.runs, q.metric, point, q.cut_ms))
-    return performance.ordered(performance.receipt_contributors(c.receipts, c.cards, q.metric, point, q.cut_ms))
+    return performance.ordered(performance.receipt_contributors(c.receipts, c.board, q.metric, point, q.cut_ms))
 
 
 def _call_detail(found: performance.Contributor, now_ms: int) -> tuple[Optional[str], list[Any]]:
