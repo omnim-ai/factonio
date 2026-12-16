@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Specialist reviewers
 
-A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. Only the owner [writes it](#writing-the-policy-owner-only). Only an owner [specialist countersign](#owner-countersign-of-failing-specialist-reviewers) accepts a failing required result. Verify rounds spawn one Card per reviewer, and required reviewers gate publication and landing (below).
+A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. Only the owner [writes it](#writing-the-policy-owner-only). Only an owner [specialist countersign](#owner-countersign-of-failing-specialist-reviewers) accepts a failing required result. Verify rounds spawn one Card per reviewer, and required reviewers gate publication and landing (below). Two [example briefs](examples/specialist-reviewers/README.md) come with an offline walkthrough.
 
 Stored fields (the key is absent when there are no reviewers):
 
@@ -180,6 +180,7 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - A local-first round counts for a numbered Change only through a `published` `publish_change` row linking that branch, head and base to the Change.
 - An invalid stored policy, a malformed roster or an unreadable `trail.db` or `kanban.db` blocks both gates. It is never read as "no policy".
 - With no policy and no roster, both gates are exactly as before. A round with an advisory-only roster is still recorded on the gate's trail row.
+- `specialists status` (JSON and text) withholds a review reason or reviewer name, reason or finding (history included) naming a host path, such as the Hermes home, as `[redacted]`, as the Dashboard API does. Ids, digests, heads and revisions are kept.
 
 ### Owner countersign of failing specialist reviewers
 
@@ -196,6 +197,18 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - It never covers a built-in Code Check, Behavior Check or Panel rejection, and a `countersign_rejection` never covers a specialist. `--specialist` excludes `--card` and `--panel`.
 - `--revoke <decision_id>` supersedes an active specialist countersign with a `revoked` row, as for a built-in one. A countersign already cited by a merged `land_change` or published `publish_change` row cannot be revoked.
 - `publish_change` and `land_change` rows record `specialist_review` and, when a countersign decided it, `specialist_countersign_decision_id`.
+
+### Specialist reviews in the Dashboard API
+
+The `/v2` read models serve the same decision as the gates. They never decide it again and never write.
+
+- `GET /v2/repos` items carry `specialist_policy_summary` (`required_count`, `advisory_count`, `required_policy_revision`, `valid`). An invalid stored policy counts nothing and reads `valid: false`.
+- `GET /v2/repos/{slug}` adds `specialist_policy`: the `specialists list` view (`valid`, `error`, `policy_digest`, `required_policy_revision`, `reviewers[]` with brief, digests, model selection and `resolved_model`) plus `editable` and `edit_disabled_reason` (`false` and the owner-only reason in a worker context).
+- `GET /v2/workstreams/{workstream}` Units carry `specialist_review`, the `specialists status` fields of the Unit's open Change or branch, read in the same snapshot as the rest of the Workstream. A numbered Change is judged at the head and base of its newest Merge Gate snapshot while that snapshot is `ok` and fresh for the Unit's head. Otherwise its base is unknown. A branch is judged at its current round: the newest Card its own Repository stamped at a new head. A late result for an earlier head never replaces it. Another Repository's stamp of the same branch name never counts. An unknown head or base blocks as `stale`. A merged Unit keeps the review it landed on, read-only: the round, state, revision and countersign its merged `land_change` row recorded. Never the merge SHA, the current policy or a later round: that round's results stay current, so an advisory result that arrives after landing is shown. A landing that recorded none is served as `not_recorded` with no round, reviewers or history: nothing is inferred from its head, the merge SHA, the current policy or a later round. A landing whose recorded round is missing, superseded or malformed is `blocked`, with no round, reviewers or history: no other round is shown in its place. Later rounds naming the same Cards never change the landed reviewers' results. A merged Unit's specialist review serves no action and no `specialist_rejection` inbox item. It is `null` when no policy is stored and no round recorded a roster. Then nothing extra is read.
+- The review carries a served `label` and `tone`: `Blocked`, `Passed`, `Countersigned`, `Not required` or (a merged Unit's unrecorded landing) `Not recorded`. Each reviewer row carries one too: `Running`, `Not started`, `No result`, `Stale`, `Crashed`, `Unreadable`, `Passed`, `Rejected` or `Inconclusive`. The `round` and each `history[]` round carry their 1-based `index`, head, base and required revision, and each `history[]` round keeps its reviewers' results as reviewed.
+- `actions[]` holds `countersign_specialists` only when the server judged the review countersignable. It is pinned to `change_id`, `expected_head_sha`, the exact `specialist_reviewer_ids`, `policy_revision` and `base_branch` and posts to `POST /countersign`. It is disabled while a Build retry runs. A countersigned review serves `revoke_countersign` instead.
+- `GET /v2/inbox` lists a `specialist_rejection` item (needs-you on a Change confirmed open, `handled` while a Build retry runs) with that same action. Pending, unfinished and advisory-only reviews are never items.
+- `GET /status` `capabilities` includes `specialist_reviewers`. A client without it shows no editor or panel.
 
 ## Harness (schema v4)
 
@@ -216,7 +229,7 @@ hermes factonio harness check owner/repo --run-doctor --run-hooks --json
 - **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`, see below).
 - **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`). Each runs with `HUSKY=0` so a `prepare` script cannot rewrite the checkout's `core.hooksPath`, and an `env HUSKY=1 ...` argv prefix overrides it.
 - **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`, one persistent per-repository root `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval key)[:16]>/` (mode `0700`), shared by setup, hooks, read-only probes and later runs.
-  - Each name a matched Stack Pack declares in `slotted_cache_env` (today only `js_ts`'s `NPM_CONFIG_CACHE`: npm/npx unpack without locking) resolves to a persistent `slot-<n>` subdirectory, exclusively `flock`ed by each setup run and hook using it.
+  - Each name a matched Stack Pack declares in `slotted_cache_env` resolves to a persistent `slot-<n>` subdirectory, exclusively `flock`ed by each setup run and hook using it. These are `js_ts`'s `NPM_CONFIG_CACHE` (npm/npx unpack without locking) and `python`'s `MYPY_CACHE_DIR` (separate checkouts would overwrite each other's module entries).
   - The slot is the lowest free of 8, so sequential runs reuse `slot-0` while setup, concurrent hooks and overlapping runs never share one. When all 8 are busy, a throwaway directory.
   - Other names stay shared: their tools lock or write atomically.
   - Under `devcontainer` the root maps to `/tmp/factonio-cache-<id>` inside the session container, removed afterwards, so those caches last one session.
@@ -831,6 +844,11 @@ Checkouts sit beside the caches so installs clone instead of copying ([Manual](h
 - Mechanical Verification and `prove-red` clone into `<root HERMES_HOME>/plugin-data/factonio/work/` (`0700`, owner-`flock`ed run directories), Mechanical Verification reusing `mv-slots/<id>/slot-<n>/`.
 - It shares a filesystem with `{cache_dir}`, so `uv`, `pnpm`, `bun` and `yarn` link or clone from their caches.
 - A symlinked, foreign, group/other-accessible or unwritable `work/` (or `plugin-data/factonio/`) falls back to the system temp directory, with one warning and `checkout_root: "temp_fallback"`.
+- A Mechanical Verification run with a failed required or optional hook keeps one private failure log at `<root HERMES_HOME>/plugin-data/factonio/mv-failures/<failure_log_ref>.json`.
+  - The log holds the exact `head_sha` and, per failed hook, its command, exit code or timeout and complete `stdout` and `stderr`. Passing hooks add nothing.
+  - The receipt and its Decision Trail row carry only the opaque `failure_log_ref` (32 hex characters). Read the log as the owner, for example `jq . <that path>`.
+  - The directory is `0700` and each file `0600`. The newest 20 logs are kept, and an expired reference simply finds no file.
+  - An unsafe or unwritable directory is never replaced by another location. The receipt then says `failure_log_ref: "unavailable"`, and the verification outcome is unchanged.
 - `hermes factonio harness setup .` runs the owner-approved `setup_steps` once in a linked Worktree, with the registered Repository's caches, slots and runtime.
 - `eval "$(hermes factonio harness env .)"` exports that approved `cache_env` for ad hoc installs, minus slotted names and `null` opt-outs.
 - `hermes factonio cache status` is read-only: cache roots, `cache_env` and `deps/` logical bytes, busy slots, orphan roots and stale `work/` entries.
