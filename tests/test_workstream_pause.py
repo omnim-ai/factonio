@@ -896,20 +896,34 @@ class TestResumeIsIdempotent(unittest.TestCase):
             self.assertEqual(([c["card_id"] for c in again["started"]], len(ctx["calls"]), _open_holds()),
                              ([c["id"] for c in second_round], 2, []))
 
-    def test_a_crash_before_the_hold_card_leaves_the_gate_closed_until_the_owner_pauses_again(self):
+    def test_a_hold_crash_records_no_pause_and_on_a_paused_workstream_keeps_the_gate_closed(self):
+        """Pause holds before it records: a first pause whose hold crashes undoes the hold and records nothing; a
+        repeat pause whose hold crashes keeps the recorded pause (the creation gate stays closed) until the owner
+        pauses again."""
+        from hermes_cli import kanban_db as kb
+
         from factonio.orchestrator import pause_actions as A
 
         with isolated_hermes_home(stores=True):
             with _board() as conn:
                 queued = _create(conn, "[build] queued")
+            with mock.patch.object(kb, "link_tasks", side_effect=RuntimeError("crash")):
+                first = A.pause_workstream(WS)
+            self.assertEqual((first["ok"], first["paused"], _status(queued), _open_holds(), _rows("pause_workstream")),
+                             (False, False, "ready", [], []))
+            self.assertIn("nothing was recorded", first["error"])
+            paused = A.pause_workstream(WS)
+            with _board() as conn:
+                late = _create(conn, "[build] queued after the pause")
             with mock.patch.object(A, "hold_cards", side_effect=RuntimeError("crash")):
                 crashed = A.pause_workstream(WS)
-            self.assertEqual((crashed["ok"], crashed["paused"], _status(queued)), (False, True, "ready"))
+            self.assertEqual((crashed["ok"], crashed["paused"], crashed["decision_id"], _status(late)),
+                             (False, True, paused["decision_id"], "ready"))
             self.assertIn("run `hermes factonio pause", crashed["error"])
             again = A.pause_workstream(WS)
             self.assertEqual((again["already_paused"], again["held"], again["decision_id"]),
-                             (True, [queued], crashed["decision_id"]))
-            self.assertEqual((len(_rows("pause_workstream")), _status(queued)), (1, "todo"))
+                             (True, [queued, late], paused["decision_id"]))
+            self.assertEqual((len(_rows("pause_workstream")), _status(late)), (1, "todo"))
 
 
 class TestPauseIsBoardScoped(unittest.TestCase):

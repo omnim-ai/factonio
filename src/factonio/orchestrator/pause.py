@@ -208,9 +208,8 @@ def ensure_hold(conn: sqlite3.Connection, workstream: str, decision_id: str) -> 
     ))
 
 
-def hold_cards(conn: sqlite3.Connection, workstream: str, decision_id: str) -> list[str]:
-    """Link every holdable Card (never a running one) under the open hold Card, creating it if needed; returns the
-    Cards now held."""
+def hold_cards(conn: sqlite3.Connection, workstream: str, decision_id: str) -> None:
+    """Link every holdable Card (never a running one) under the open hold Card, creating it if needed."""
     from hermes_cli import kanban_db
 
     hold_id = ensure_hold(conn, workstream, decision_id)
@@ -221,7 +220,16 @@ def hold_cards(conn: sqlite3.Connection, workstream: str, decision_id: str) -> l
                 kanban_db.link_tasks(conn, hold_id, str(task["id"]))
             except ValueError:  # started meanwhile (a running Card cannot be linked) or a cycle: never held
                 continue
-    return held_ids(conn, workstream_tasks(conn, workstream))
+
+
+def undo_hold(conn: sqlite3.Connection, holds: Iterable[str]) -> None:
+    """Unlink every Card under each of ``holds`` (Hermes re-gates them), then archive the hold Card."""
+    from hermes_cli import kanban_db
+
+    for hold_id in holds:
+        for child in kanban_db.child_ids(conn, hold_id):
+            kanban_db.unlink_tasks(conn, hold_id, child)
+        kanban_db.archive_task(conn, hold_id)
 
 
 def release_holds(conn: sqlite3.Connection, workstream: str, unblock: Iterable[str], *, summary: str) -> list[str]:

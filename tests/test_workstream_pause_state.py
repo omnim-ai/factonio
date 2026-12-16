@@ -189,6 +189,31 @@ class TestPauseStateUnknown(unittest.TestCase):
             self.assertEqual(trail.query_decisions(workstream=WS, limit=10), [])
             self.assertTrue(A.pause_workstream(OTHER)["ok"])
 
+    def test_a_failed_undo_leaves_an_open_hold_that_every_surface_reads_as_unknown(self):
+        """Owner decision d_e3fe0486b8cd: when the Trail refuses the pause row and undoing the hold fails too, the
+        refusal names the open hold Card, and status, pause, resume and Card creation refuse ``state_unknown``."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio import trail
+        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A, spawn_build_card
+
+        with isolated_hermes_home(stores=True) as home:
+            _repo, entry = _register_repo(home)
+            with _board() as conn:
+                _create(conn, "[build] queued")
+            with mock.patch.object(A, "record_pause_once", side_effect=_trail_refuses()), \
+                    mock.patch.object(kb, "archive_task", side_effect=sqlite3.OperationalError("disk I/O error")), \
+                    self.assertRaisesRegex(StateUnknown, "state_unknown") as refused:
+                A.pause_workstream(WS)
+            [hold] = _open_holds()
+            self.assertIn(hold, str(refused.exception))
+            self.assertEqual((refused.exception.workstream, _rows("pause_workstream")), (WS, []))
+            self._assert_unknown_everywhere(entry, WS, trail.trail_db_path(), start=False)
+            with self.assertRaisesRegex(CardStateUnknown, "open pause hold Card"):
+                spawn_build_card(entry["slug"], WS, "u", "body")
+
     def test_a_missing_or_corrupt_board(self):
         """UC12: never created, its bytes untouched, no traceback."""
         from factonio.foundation.store_kanban import CardStateUnknown, resolve_kanban_db_path
@@ -808,6 +833,108 @@ class TestNoAutomaticRecovery(unittest.TestCase):
             after = (_board_state(), len(_rows("pause_workstream")), _rows("resume_workstream"), _count())
             self.assertEqual(after[1:], before[1:])
             self.assertEqual([s for s in after[0] if s[0] != running], [s for s in before[0] if s[0] != running])
+
+
+def _trail_refuses() -> Any:
+    from factonio.trail.store import TrailUnavailable
+
+    return TrailUnavailable("the Decision Trail trail.db is unreadable (locked)", WS)
+
+
+def _work_board() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Every work Card's status and every dependency link (the pause's own hold Card has no assignee)."""
+    with _board() as conn:
+        cards = [(r[0], r[1]) for r in conn.execute(
+            "SELECT id, status FROM tasks WHERE COALESCE(assignee, '') != '' ORDER BY rowid")]
+        links = [(r[0], r[1]) for r in conn.execute("SELECT parent_id, child_id FROM task_links ORDER BY 1, 2")]
+    return cards, links
+
+
+class TestPauseHoldsBeforeItRecords(unittest.TestCase):
+    """Regression (Code Check reject t_474d07a9, owner decision d_e3fe0486b8cd): pause links every queued Card under
+    the hold Card before it records its row, so a real dispatcher tick starts a Card only before its link (reported
+    under ``running``) and never once the row commits; a Trail that refuses the row leaves the board as it was."""
+
+    def test_a_dispatcher_claim_during_the_hold_is_reported_running_never_neither(self):
+        from hermes_cli import kanban_db as kb
+
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                claimed = _create(conn, "[build] claimed while pause links")
+                blocked = _create(conn, "[define] blocked", skill="factonio:define")
+                kb.block_task(conn, blocked, reason="ask", kind="needs_input")
+            real_link, ticks = kb.link_tasks, []
+
+            def tick_then_link(conn: Any, parent: str, child: str, **kw: Any) -> bool:
+                if not ticks:  # one real dispatcher tick on its own connection, before the first link
+                    ticks.append(_dispatch(1))
+                return real_link(conn, parent, child, **kw)
+
+            with mock.patch.object(kb, "link_tasks", side_effect=tick_then_link):
+                res = A.pause_workstream(WS)
+            self.assertEqual((ticks, _status(claimed)), ([[claimed]], "running"))
+            self.assertEqual((res["ok"], [r["card_id"] for r in res["running"]], res["held"]),
+                             (True, [claimed], [blocked]))
+            [row] = _rows("pause_workstream")
+            self.assertEqual(([r["card_id"] for r in row["evidence"]["running"]], row["evidence"]["held"]),
+                             ([claimed], [blocked]))
+
+    def test_a_card_queued_when_the_row_commits_is_held_and_no_tick_starts_it(self):
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                queued = _create(conn, "[build] queued at pause")
+            real, seen = A.record_pause_once, {}
+
+            def record_between_ticks(*args: Any, **kw: Any) -> Any:
+                seen["before"] = (_dispatch(1), _status(queued))
+                recorded = real(*args, **kw)
+                seen["after"] = (_dispatch(1), _status(queued), len(_rows("pause_workstream")))
+                return recorded
+
+            with mock.patch.object(A, "record_pause_once", side_effect=record_between_ticks):
+                res = A.pause_workstream(WS)
+            self.assertEqual(seen, {"before": ([], "todo"), "after": ([], "todo", 1)})
+            self.assertEqual((res["ok"], res["running"], res["held"]), (True, [], [queued]))
+            self.assertEqual((_dispatch(3), _status(queued)), ([], "todo"))
+
+    def test_a_trail_that_refuses_the_row_leaves_the_board_unchanged(self):
+        from hermes_cli import kanban_db as kb
+
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                ready = _create(conn, "[build] ready")
+                _create(conn, "[build] after it", parents=[ready])
+                blocked = _create(conn, "[define] blocked", skill="factonio:define")
+                kb.block_task(conn, blocked, reason="ask", kind="needs_input")
+            before = _work_board()
+            with mock.patch.object(A, "record_pause_once", side_effect=_trail_refuses()), \
+                    self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is unreadable") \
+                    as refused:
+                A.pause_workstream(WS)
+            self.assertEqual(refused.exception.workstream, WS)
+            self.assertEqual((_work_board(), _open_holds(), _rows("pause_workstream")), (before, [], []))
+            self.assertEqual(_dispatch(1), [ready])
+
+    def test_a_pause_another_board_recorded_meanwhile_undoes_this_boards_hold(self):
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                queued = _create(conn, "[build] queued")
+            before = _work_board()
+            theirs = {"id": "d_0123456789ab", "decision": "pause_workstream", "evidence": {"board": "/elsewhere.db"}}
+            with mock.patch.object(A, "record_pause_once", return_value=(theirs, False)):
+                res = A.pause_workstream(WS)
+            self.assertEqual((res["ok"], res["already_paused"], res["decision_id"], res["held"], res["board"]),
+                             (True, True, theirs["id"], [], "/elsewhere.db"))
+            self.assertEqual((_work_board(), _open_holds(), _status(queued)), (before, [], "ready"))
 
 
 class TestCreationGateConcurrency(unittest.TestCase):

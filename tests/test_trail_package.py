@@ -44,7 +44,8 @@ ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechani
                 "PENDING_TTL_S", "TERMINAL_TTL_S", "capture_gate_snapshot", "is_gate_snapshot_due",
                 "public_gate_snapshot", "read_gate_snapshot", "read_gate_snapshots_for_targets", "write_gate_snapshot",
                 "published_changes_from_trail", "log_decision_once", "gate_snapshots_dir",
-                "read_trail_snapshot", "gate_snapshot_tokens", "journey_acceptances", "workstream_closure_marks_from_trail")
+                "read_trail_snapshot", "gate_snapshot_tokens", "journey_acceptances", "workstream_closure_marks_from_trail",
+                "new_decision_id")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
     "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",
@@ -91,6 +92,20 @@ class TestFacadeParity(unittest.TestCase):
         self.assertIs(trail.recall_decisions, recall.recall_decisions)
         self.assertIs(trail.render_trail_text, render.render_trail_text)
         self.assertIs(store.facade(), trail)
+
+
+class TestNamedRowId(unittest.TestCase):
+    def test_a_written_row_takes_the_named_id_and_a_malformed_id_writes_nothing(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            named = trail.new_decision_id()
+            row, status = trail.log_decision_once("note", existing=lambda conn: None, why="named", row_id=named)
+            self.assertEqual((row["id"], status), (named, "written"))
+            for bad in ("", " d_0123456789ab", "d_0123456789AB", "d_0123456789a", "d_0123456789ab\x00", 7):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "row_id must be a decision id"):
+                    trail.log_decision_once("note", existing=lambda conn: None, row_id=bad)
+            self.assertEqual([r["id"] for r in trail.query_decisions(limit=10)], [named])
 
 
 class TestTrailWritable(unittest.TestCase):

@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from collections import Counter
@@ -169,6 +170,11 @@ def log_decision_idempotent(decision: str, **kwargs: Any) -> tuple[dict[str, Any
     return row, status == "replayed"
 
 
+def new_decision_id() -> str:
+    """A fresh decision row id, for a caller that must name its row before it is appended (``row_id``)."""
+    return f"d_{uuid.uuid4().hex[:12]}"
+
+
 def log_decision_once(
     decision: str, *, existing: Callable[[sqlite3.Connection], Optional[str]],
     request_evidence: Optional[Mapping[str, Any]] = None, before_commit: Optional[Callable[[], None]] = None,
@@ -183,7 +189,8 @@ def log_decision_once(
     request fingerprint covers ``request_evidence`` (default: the evidence), so mutable observations can stay out of
     it. An exception from ``existing`` or ``late`` writes nothing.
     ``before_commit`` runs inside that transaction once the row is staged (not on a replay): an exception from it
-    rolls the row back, and nothing it does happens unless the Trail took the row.
+    rolls the row back, and nothing it does happens unless the Trail took the row. ``row_id`` (a fresh
+    `new_decision_id`) is the id a written row gets.
     """
     return _append_decision(decision, existing=existing, request_evidence=request_evidence,
                             before_commit=before_commit, **kwargs)
@@ -234,6 +241,17 @@ def _late_values(values: tuple[Any, ...], fields: Mapping[str, Any]) -> tuple[An
             _evidence_json(_decision_evidence(fields.get("evidence"))), *values[10:])
 
 
+_DECISION_ID = re.compile(r"d_[0-9a-f]{12}")
+
+
+def _row_id(row_id: Optional[str]) -> str:
+    if row_id is None:
+        return new_decision_id()
+    if not isinstance(row_id, str) or _DECISION_ID.fullmatch(row_id) is None:
+        raise ValueError("row_id must be a decision id (d_ and 12 lowercase hex digits)")
+    return row_id
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -258,6 +276,7 @@ def _append_decision(
     chain: Optional[Chain] = None,
     before_commit: Optional[Callable[[], None]] = None,
     late: Optional[Late] = None,
+    row_id: Optional[str] = None,
 ) -> tuple[dict[str, Any], str]:
     text = str(decision or "").strip()
     if not text:
@@ -279,7 +298,7 @@ def _append_decision(
         idem = (_sha256(key), request_hash)
     if sup is not None and not trail_db_exists(resolve_db_path(db_path)):
         raise DecisionNotFoundError(f"supersedes_id {sup!r} does not reference an existing decision")
-    row_id = f"d_{uuid.uuid4().hex[:12]}"
+    row_id = _row_id(row_id)
     values = (
         row_id, now_iso(), _public(workstream), _public(repo), _public(phase), _public(card_id),
         _public(actor) or "orchestrator", _public(text), _public(why), evidence_json, _public(result), sup,
