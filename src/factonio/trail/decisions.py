@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import logging
-import re
 import sqlite3
 import uuid
 from collections import Counter
@@ -19,6 +18,7 @@ from ..config.config import WORKSTREAM_MODES
 from ..foundation.validators import (
     decision_request_fingerprint,
     is_full_sha,
+    validate_decision_id,
     validate_idempotency_key,
 )
 from ..foundation.vocabulary import (
@@ -241,17 +241,6 @@ def _late_values(values: tuple[Any, ...], fields: Mapping[str, Any]) -> tuple[An
             _evidence_json(_decision_evidence(fields.get("evidence"))), *values[10:])
 
 
-_DECISION_ID = re.compile(r"d_[0-9a-f]{12}")
-
-
-def _row_id(row_id: Optional[str]) -> str:
-    if row_id is None:
-        return new_decision_id()
-    if not isinstance(row_id, str) or _DECISION_ID.fullmatch(row_id) is None:
-        raise ValueError("row_id must be a decision id (d_ and 12 lowercase hex digits)")
-    return row_id
-
-
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -298,7 +287,7 @@ def _append_decision(
         idem = (_sha256(key), request_hash)
     if sup is not None and not trail_db_exists(resolve_db_path(db_path)):
         raise DecisionNotFoundError(f"supersedes_id {sup!r} does not reference an existing decision")
-    row_id = _row_id(row_id)
+    row_id = new_decision_id() if row_id is None else validate_decision_id(row_id, "row_id")
     values = (
         row_id, now_iso(), _public(workstream), _public(repo), _public(phase), _public(card_id),
         _public(actor) or "orchestrator", _public(text), _public(why), evidence_json, _public(result), sup,
