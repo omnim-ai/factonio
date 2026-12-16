@@ -66,6 +66,7 @@ from .pause import (
     started_cards,
     undo_hold,
     unfinished_verify_cards,
+    unheld_cards,
     work_cards,
     workstream_tasks,
 )
@@ -179,12 +180,20 @@ def _pause_evidence(workstream: str, board: str, tasks: list[dict[str, Any]]) ->
             "forge_operations": forge}
 
 
-def _held_now(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
+def _held_now(conn: sqlite3.Connection, workstream: str, refused: Mapping[str, str]) -> dict[str, Any]:
     """The board after the hold: a Card the dispatcher started before its link is ``running``, every linked one
-    ``held``. A board failure is ``state_unknown`` naming the board."""
+    ``held``. A Card that is neither (``refused``: the link errors `hold_cards` met), or a board failure, is
+    ``state_unknown``."""
     with board_errors(workstream):
         tasks = workstream_tasks(conn, workstream)
-        return {"running": running_cards(tasks), "held": held_ids(conn, tasks)}
+        held = held_ids(conn, tasks)
+        report = {"running": running_cards(tasks), "held": held}
+    gaps = unheld_cards(held, tasks)
+    if gaps:
+        why = "; ".join(f"{card}: {refused.get(card, 'not linked under the hold Card')}" for card in gaps)
+        raise CardStateUnknown(f"after the hold, Card {', '.join(gaps)} of the workstream is neither running, finished "
+                               f"nor held ({why}); run `hermes factonio pause {workstream}` again", workstream)
+    return report
 
 
 def _paused_elsewhere(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any]) -> dict[str, Any]:
@@ -224,7 +233,7 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     evidence = _pause_evidence(workstream, board, tasks)  # every Trail read before the hold changes anything
     decision_id = str(row["id"]) if state["paused"] else new_decision_id()
     try:
-        hold_cards(conn, workstream, decision_id)
+        refused = hold_cards(conn, workstream, decision_id)
     except Exception as exc:
         if state["paused"]:  # the row stands, so the creation gate is closed; only the owner re-applies the hold
             return _refused(workstream, f"The pause {row['id']} is recorded, so Factonio creates no Card, but holding "
@@ -233,18 +242,18 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
         _undo_first_hold(conn, workstream, f"holding the queued Cards failed ({exc})")
         return _refused(workstream, f"Pause refused, nothing was recorded and no Card is held: holding the queued "
                         f"Cards failed ({exc}); run `hermes factonio pause {workstream}` again.", paused=False)
-    if state["paused"]:
+    if state["paused"]:  # a gap refuses and keeps this hold: the recorded pause stands
         return {"ok": True, "workstream": workstream, "paused": True, "already_paused": True,
-                "decision_id": row["id"], **evidence, **_held_now(conn, workstream)}
-    return _record_first_pause(conn, workstream, why, actor, decision_id, evidence)
+                "decision_id": row["id"], **evidence, **_held_now(conn, workstream, refused)}
+    return _record_first_pause(conn, workstream, why, actor, decision_id, evidence, refused)
 
 
 def _record_first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str, decision_id: str,
-                        evidence: Mapping[str, Any]) -> dict[str, Any]:
+                        evidence: Mapping[str, Any], refused: Mapping[str, str]) -> dict[str, Any]:
     """Read the board after the first pause's hold and append its row, named ``decision_id``, to the existing Trail
     (never created); the hold is undone unless the row is written."""
     try:
-        evidence = {**evidence, **_held_now(conn, workstream)}
+        evidence = {**evidence, **_held_now(conn, workstream, refused)}
         row, written = record_pause_once(
             PAUSE_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
             why=_why(f"Paused workstream {workstream}", why), evidence=evidence, result="paused", row_id=decision_id)

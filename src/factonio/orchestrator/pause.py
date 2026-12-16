@@ -238,18 +238,29 @@ def ensure_hold(conn: sqlite3.Connection, workstream: str, decision_id: str) -> 
     ))
 
 
-def hold_cards(conn: sqlite3.Connection, workstream: str, decision_id: str) -> None:
-    """Link every holdable Card (never a running one) under the open hold Card, creating it if needed."""
+def hold_cards(conn: sqlite3.Connection, workstream: str, decision_id: str) -> dict[str, str]:
+    """Link every holdable Card (never a running one) under the open hold Card, creating it if needed; returns each
+    Card Hermes refused to link with its error (one the dispatcher started meanwhile cannot be linked). Whether a
+    Card may stay unlinked is decided at the re-read (`unheld_cards`), never here."""
     from hermes_cli import kanban_db
 
     hold_id = ensure_hold(conn, workstream, decision_id)
     linked = set(kanban_db.child_ids(conn, hold_id))
+    refused: dict[str, str] = {}
     for task in holdable(workstream_tasks(conn, workstream)):
         if task["id"] not in linked:
             try:
                 kanban_db.link_tasks(conn, hold_id, str(task["id"]))
-            except ValueError:  # started meanwhile (a running Card cannot be linked) or a cycle: never held
-                continue
+            except ValueError as exc:
+                refused[str(task["id"])] = str(exc)
+    return refused
+
+
+def unheld_cards(held: Iterable[str], tasks: list[dict[str, Any]]) -> list[str]:
+    """The Cards of ``tasks`` that are neither running nor finished and not among ``held``: after a hold, any such
+    Card could start once the pause is recorded."""
+    covered = set(held)
+    return [str(t["id"]) for t in holdable(tasks) if str(t["id"]) not in covered]
 
 
 def undo_hold(conn: sqlite3.Connection, holds: Iterable[str]) -> None:

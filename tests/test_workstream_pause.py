@@ -84,20 +84,30 @@ def _end(task_id: str, outcome: str) -> None:
             assert kb.block_task(conn, task_id, reason="ask", kind="needs_input")
 
 
-def _pause_with_a_tick_before_the_holds() -> tuple[list[str], dict[str, Any]]:
-    """`pause_workstream` with one real dispatcher tick right before it links the holds (whatever the order of the
-    holds and the Trail row); returns the Cards that tick started and the pause result."""
+def _pause_with_a_tick_while_linking(*, block_started: bool = False) -> tuple[list[str], dict[str, Any]]:
+    """`pause_workstream` with one real dispatcher tick while it links its holds, right before its first link and
+    before the pause row commits; ``block_started``: the Card that tick started blocks before pause re-reads the
+    board. Returns the Cards the tick started and the pause result (raises what the pause raises)."""
+    from hermes_cli import kanban_db as kb
+
     from factonio.orchestrator import pause_actions as A
 
-    started: list[str] = []
-    real_hold = A.hold_cards
+    ticked: list[list[str]] = []
+    real_link = kb.link_tasks
 
-    def hold_after_a_tick(*args: Any) -> list[str]:
-        started.extend(_dispatch(1))
-        return real_hold(*args)
+    def tick_then_link(conn: Any, parent: str, child: str, **kw: Any) -> bool:
+        first = not ticked
+        if first:
+            ticked.append(_dispatch(1))
+        try:
+            return real_link(conn, parent, child, **kw)
+        finally:
+            for card in ticked[0] if first and block_started else ():
+                _end(card, "block")
 
-    with mock.patch.object(A, "hold_cards", hold_after_a_tick):
-        return started, A.pause_workstream(WS)
+    with mock.patch.object(kb, "link_tasks", side_effect=tick_then_link):
+        result = A.pause_workstream(WS)
+    return ticked[0], result
 
 
 def _dispatch(ticks: int = 3) -> list[str]:
@@ -477,16 +487,17 @@ class TestPauseRealDispatchBoundary(unittest.TestCase):
             self.assertEqual(_dispatch(3), [])
             self.assertEqual(_status(blocked), "todo")
 
-    def test_card_started_before_the_holds_apply_is_reported_running(self):
-        """UC28: a real dispatcher tick right before pause links its holds starts Q: both pauses list Q under
-        `running`, the repeated pause holds a still-queued Card, and Q's completion or block is recorded."""
+    def test_card_started_while_pause_links_is_reported_running(self):
+        """UC28: a real dispatcher tick while pause links its holds, before the row commits, starts Q: both pauses
+        list Q under `running`, the repeated pause holds a still-queued Card, and Q's completion or block is
+        recorded."""
         from factonio.orchestrator import pause_actions as A
 
         for outcome in ("complete", "block"):
             with self.subTest(outcome=outcome), isolated_hermes_home(stores=True):
                 with _board() as conn:
                     q = _create(conn, "[build] queued")
-                started, first = _pause_with_a_tick_before_the_holds()
+                started, first = _pause_with_a_tick_while_linking()
                 self.assertEqual((started, first["ok"], [r["card_id"] for r in first["running"]], first["held"]),
                                  ([q], True, [q], []))
                 self.assertEqual(first["running"][0]["phase"], "build")
@@ -500,6 +511,24 @@ class TestPauseRealDispatchBoundary(unittest.TestCase):
                 _end(q, outcome)
                 self.assertEqual((_status(q), _dispatch(3), _status(leaked)),
                                  ("done" if outcome == "complete" else "blocked", [], "todo"))
+
+    def test_card_started_while_pause_links_that_blocks_before_the_reread_refuses_the_pause(self):
+        """UC28 variant (Code Check reject at 070423bd): the Card the tick started blocks before the re-read, so it
+        is neither running nor held; pause undoes the hold, refuses with state_unknown naming it and records no
+        row; the owner's next pause holds it."""
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                q = _create(conn, "[build] queued")
+            with self.assertRaisesRegex(StateUnknown, f"state_unknown: .*{q}.*already running"):
+                _pause_with_a_tick_while_linking(block_started=True)
+            self.assertEqual((_status(q), _open_holds(), _rows("pause_workstream")), ("blocked", [], []))
+            again = A.pause_workstream(WS)
+            self.assertEqual((again["ok"], again["already_paused"], again["running"], again["held"]),
+                             (True, False, [], [q]))
+            self.assertEqual(len(_rows("pause_workstream")), 1)
 
     def test_pause_persists_across_a_store_reopen_in_a_fresh_process(self):
         from factonio.orchestrator import pause_actions as A

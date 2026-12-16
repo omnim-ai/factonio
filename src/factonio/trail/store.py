@@ -331,10 +331,12 @@ def _store_failure(exc: BaseException) -> bool:
 
 
 def store_problem(exc: BaseException) -> str:
-    """``missing``, ``corrupt`` or ``unreadable``: what a store failure says about the SQLite file."""
+    """``missing``, ``uninitialized``, ``corrupt`` or ``unreadable``: what a store failure says about the SQLite file."""
     if isinstance(exc, FileNotFoundError):
         return "missing"
     text = str(exc).lower()
+    if "is not initialized" in text:
+        return "uninitialized"
     return "corrupt" if "not a database" in text or "malformed" in text else "unreadable"
 
 
@@ -557,7 +559,8 @@ def _initialized(conn: sqlite3.Connection) -> bool:
 
 def open_store(path: Path, *, create: bool = True) -> sqlite3.Connection:
     """One read-write connection (WAL, busy timeout, FKs), initializing/migrating a fresh store. ``create=False``
-    opens only an existing `trail.db` (``mode=rw``, never created): a missing one is ``FileNotFoundError``."""
+    opens only an existing, initialized `trail.db` (``mode=rw``, never created): a missing one is
+    ``FileNotFoundError``, one without the Decision Trail schema (an empty file) is refused and gets none."""
     busy_ms = busy_timeout_ms()
     if not create and not trail_db_exists(path):
         raise FileNotFoundError(f"no such file: {path.name}")
@@ -569,6 +572,9 @@ def open_store(path: Path, *, create: bool = True) -> sqlite3.Connection:
         conn.execute("PRAGMA foreign_keys=ON")
         if _initialized(conn):
             return conn
+        if not create and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'"
+                                        ).fetchone() is None:
+            raise sqlite3.OperationalError(f"{path.name} is not initialized: it holds no Decision Trail schema")
         with _init_guard(path):
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA_SQL)

@@ -1036,6 +1036,100 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                 self.assertEqual((A.pause_workstream(WS)["already_paused"], _status(queued)), (False, "todo"))
                 self.assertEqual((A.resume_workstream(WS)["ok"], _open_holds()), (True, []))
 
+    def test_a_repeated_pause_that_leaves_a_card_neither_running_nor_held_refuses_and_keeps_the_hold(self):
+        """Regression (Code Check reject at 070423bd, spec pause step 3): a Card the dispatcher claims while a
+        repeated pause links and that blocks before the re-read is neither running nor held; the repeated pause
+        refuses with state_unknown naming it, records nothing and keeps the recorded pause's hold."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                held = _create(conn, "[build] held")
+            first = A.pause_workstream(WS)
+            with _board() as conn:
+                late = _create(conn, "[build] created after the pause")
+            holds, real_link = _open_holds(), kb.link_tasks
+
+            def claim_link_then_block(conn: Any, parent: str, child: str, **kw: Any) -> bool:
+                kb.claim_task(conn, child)
+                try:
+                    return real_link(conn, parent, child, **kw)
+                finally:
+                    kb.block_task(conn, child, reason="ask", kind="needs_input")
+
+            with mock.patch.object(kb, "link_tasks", side_effect=claim_link_then_block), \
+                    self.assertRaisesRegex(StateUnknown, f"state_unknown: .*{late}"):
+                A.pause_workstream(WS)
+            self.assertEqual((_status(late), _status(held), _open_holds(), len(_rows("pause_workstream"))),
+                             ("blocked", "todo", holds, 1))
+            again = A.pause_workstream(WS)
+            self.assertEqual((again["decision_id"], again["held"]), (first["decision_id"], [held, late]))
+
+    def test_a_link_hermes_refuses_for_a_queued_card_is_never_swallowed(self):
+        """Regression (Code Check reject at 070423bd): a link error for a Card that is neither running nor
+        finished is surfaced: the first pause undoes its hold and refuses with state_unknown naming the Card and
+        the error, before any row."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                queued = _create(conn, "[build] queued")
+            before = _work_board()
+            with mock.patch.object(kb, "link_tasks", side_effect=ValueError("would create a cycle")), \
+                    self.assertRaisesRegex(StateUnknown, f"state_unknown: .*{queued}.*would create a cycle"):
+                A.pause_workstream(WS)
+            self.assertEqual((_work_board(), _open_holds(), _rows("pause_workstream")), (before, [], []))
+
+    def test_an_uninitialized_trail_is_refused_and_never_initialized(self):
+        """Regression (Code Check reject at 070423bd): pause and resume append only to an initialized Trail; an
+        empty file or a schema-less SQLite file in its place is state_unknown, gets no schema, and pause's hold
+        is undone (resume's stays open, so the Workstream stays paused)."""
+        from factonio import trail
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A
+
+        def empty(path: Path) -> None:
+            path.write_bytes(b"")
+
+        def schemaless(path: Path) -> None:
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                conn.execute("CREATE TABLE unrelated (x)")
+                conn.commit()
+
+        for action, plant in ((a, f) for a in ("pause", "resume") for f in (empty, schemaless)):
+            with self.subTest(action=action, store=plant.__name__), isolated_hermes_home(stores=True) as home:
+                with _board() as conn:
+                    _create(conn, "[build] queued")
+                if action == "resume":
+                    A.pause_workstream(WS)
+                before, aside, real = _work_board(), home / "aside", A.log_decision_once
+
+                def swap_then_append(*args: Any, _aside: Path = aside, _real: Any = real, _plant: Any = plant,
+                                     **kw: Any) -> Any:
+                    _move_trail(_aside)
+                    _plant(trail.trail_db_path())
+                    return _real(*args, **kw)
+
+                with mock.patch.object(A, "log_decision_once", side_effect=swap_then_append), \
+                        self.assertRaisesRegex(StateUnknown, "state_unknown: .*trail.db is uninitialized"):
+                    getattr(A, f"{action}_workstream")(WS)
+                planted = trail.trail_db_path()
+                with contextlib.closing(sqlite3.connect(f"{planted.as_uri()}?mode=ro", uri=True)) as conn:
+                    tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+                self.assertEqual(tables, [] if plant is empty else ["unrelated"])
+                planted.unlink()
+                _move_trail(aside, back=True)
+                self.assertEqual((_work_board(), _rows("pause_workstream" if action == "pause" else
+                                                       "resume_workstream")), (before, []))
+                self.assertEqual(len(_open_holds()), int(action == "resume"))
+                self.assertTrue(getattr(A, f"{action}_workstream")(WS)["ok"])
+
     def test_a_trail_deleted_right_before_the_append_is_refused_and_never_recreated(self):
         """Regression (Code Check reject t_dfcd92b7): pause and resume append their row on the existing Trail
         only; only Workstream start creates trail.db."""
