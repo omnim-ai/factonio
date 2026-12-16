@@ -44,6 +44,7 @@ from .agent_tools_retry import (
 from ..projections.interventions import parse_run_id
 from .agent_tools_policy import (
     approval_message,
+    approve_directive,
     APPROVING_CHOICES,
     completion_barrier_block_message,
     COMPLETION_BARRIER_TOOLS,
@@ -51,7 +52,6 @@ from .agent_tools_policy import (
     consent_kwargs,
     decide_policy_gate,
     escalation_key,
-    escalation_rule_key,
     ESCALATION_TTL_SECONDS,
     EscalationKey,
     MAX_PENDING_ESCALATIONS,
@@ -334,9 +334,7 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
             f"BLOCKED: {tool_name} under {field}: ask needs a registered repo, a full 40/64-hex expected_head_sha "
             "and a valid change id, merge method and boolean flags (land) or single-line branch, title, base_branch "
             "and remote, a boolean draft and an inline body instead of body_file (publish).")}
-    rule_key = escalation_rule_key(key)
-    _register_pending_escalation(f"plugin_rule:{rule_key}", key)
-    return {"action": "approve", "message": approval_message(key), "rule_key": rule_key}
+    return approve_directive(key, approval_message(key), _register_pending_escalation)
 
 
 def completion_barrier_fields(args: Any) -> tuple[str, ...]:
