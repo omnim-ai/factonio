@@ -527,6 +527,28 @@ def find_idempotent_task(db_path: Path, idempotency_key: Any) -> Optional[str]:
     return str(row["id"]) if row else None
 
 
+RunAttribution = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[str]]
+
+
+def query_run_attribution(db_path: PathLike, task_id: str, run_id: int, *, timeout: float = 0.1) -> RunAttribution:
+    """``(task, run, owner_admitted payload)`` of one Card run in one read transaction, strictly read-only: the task's
+    ``id`` / ``assignee`` / ``workstream`` / ``skills`` / ``created_at``, the run's ``id`` / ``task_id`` / ``profile`` /
+    ``started_at`` / ``ended_at`` and the newest ``owner_admitted`` event payload for exactly that Card and run (each
+    ``None`` when absent). Raises `sqlite3.Error` / `OSError` when the board is missing or unreadable."""
+    conn = open_kanban_ro(Path(db_path), timeout=timeout, strict=True)
+    if conn is None:
+        raise sqlite3.OperationalError("kanban.db is missing")
+    with closing(conn), read_snapshot(conn):
+        task = conn.execute(f"SELECT id, assignee, {WORKSTREAM_SELECT}, skills, created_at FROM tasks WHERE id = ?",
+                            (task_id,)).fetchone()
+        run = conn.execute("SELECT id, task_id, profile, started_at, ended_at FROM task_runs WHERE id = ?",
+                           (run_id,)).fetchone()
+        event = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = "
+                             "'owner_admitted' ORDER BY id DESC LIMIT 1", (task_id, run_id)).fetchone()
+    payload = event["payload"] if event is not None else None
+    return (dict(task) if task else None, dict(run) if run else None, payload if isinstance(payload, str) else None)
+
+
 def resolve_calling_session_id(explicit: Optional[str] = None) -> Optional[str]:
     """Resolve the active chat session id from explicit kwargs or Hermes session context."""
     if explicit and str(explicit).strip():

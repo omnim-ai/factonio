@@ -37,6 +37,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
         on_otlp_worker_exited,
     )
     from .runtime.watchdog import run_watchdog_tick
+    from .metrics.worker_observation import make_post_api_request_hook
     from .repos import worktree_hooks
     from .trail import add_written_listener
     from .adapters import register_builtin_adapters
@@ -260,6 +261,14 @@ def _register_worktree_hooks(ctx: Any) -> None:
     ctx.register_hook("on_kanban_worker_exited", worktree_hooks.on_worker_exited)
 
 
+def _register_worker_observation(ctx: Any) -> None:
+    """Best-effort worker model-call observer; a host without the public hook is skipped, never failing load."""
+    try:
+        ctx.register_hook("post_api_request", make_post_api_request_hook(ctx))
+    except Exception as exc:
+        logger.debug("factonio worker observation skipped: %s", type(exc).__name__)
+
+
 def _register_blueprints(ctx: Any) -> None:
     """Automation Blueprints; a host without blueprint support skips them individually."""
     for spec in _BLUEPRINT_SPECS:
@@ -299,7 +308,7 @@ def _register_unsupported_platform(ctx: Any, message: str) -> None:
 
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
-    live OTLP export hooks, card-exit worktree housekeeping hooks and blueprints."""
+    live OTLP export hooks, card-exit worktree housekeeping hooks, the worker model-call observer and blueprints."""
     if UNSUPPORTED_PLATFORM_ERROR is not None:
         _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
         return
@@ -316,4 +325,5 @@ def register(ctx: Any) -> None:
     _register_summary_hooks(ctx)
     _register_otlp_hooks(ctx)
     _register_worktree_hooks(ctx)
+    _register_worker_observation(ctx)
     _register_blueprints(ctx)

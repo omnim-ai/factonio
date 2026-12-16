@@ -47,6 +47,7 @@ provides_hooks:
   - on_kanban_worker_exited
   - pre_tool_call
   - post_approval_response
+  - post_api_request
 config_schema:
   repos_root:
     type: str
