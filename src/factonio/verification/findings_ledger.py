@@ -7,21 +7,24 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   the 1-based index in that Verdict's ``findings`` (receipt: ``public_errors``).
 - **Lanes:** ``code``, ``behavior``, ``mechanical`` and ``specialist:<reviewer_id>`` (required reviewers only).
 - **Unit:** the card's ``- Unit:`` stamp; unstamped cards and receipts form the Workstream's implicit Unit (``None``).
-- **Order** is Kanban Card creation order: a finding's status is decided only by a same-lane Verdict on a Card created
+- **Order** is Kanban Card creation order (`board_order`: ``created_at``, then the board rowid): a finding's status is decided only by a same-lane Verdict on a Card created
   after the finding's Card (re-verifying the same Build counts), never by a sibling of its own panel. Fail closed: a
   Card linked to a Build older than the one the finding's Card verified (its **round**, `unit_rounds`) may set the
   finding ``open`` but never ``fixed``.
 - **Head** is the one the Verify Card was created to verify (its target stamp); Verdict metadata only fills a gap.
 - **Status** is exactly ``fixed`` or ``open`` (`_verify_status`, `_mechanical_status`); a required
   specialist's finding follows the same Card-order rule per reviewer, ``fixed`` only by that reviewer's ``pass``.
-- **Barrier:** a Behavior Check entry carries only ``rule``, ``input``, ``observed`` and ``expected``; any text that
-  mentions a holdout is withheld, and over-long text is cut with a visible marker naming the finding id.
+- **Barrier:** a Behavior Check entry carries only ``rule``, ``input``, ``observed`` and ``expected``; any of them that
+  mentions a holdout, or contains the basename of a restricted scenario file (the shell's listing of the Workstream's
+  hidden scenarios, plus every file a holdout path in the finding names), is withheld; with no listing (``None``)
+  every one is. Over-long text is cut with a visible marker naming the finding id.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Mapping, Optional, Sequence
+import re
+from typing import Any, Callable, Collection, Iterator, Mapping, Optional, Sequence
 
 # Foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
@@ -29,7 +32,7 @@ from .panel import (
     explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
-from .rounds import unit_rounds
+from .rounds import board_order, unit_rounds
 
 LEDGER_HEADING = "## Findings Ledger"
 FINDING_KINDS = ("code", "scenario", "verification")
@@ -47,6 +50,7 @@ NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or C
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 _COMPLETED_STATUSES = ("done", "archived")
 _EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
+_PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
 
 
 # --- Cards of one Unit -------------------------------------------------------------------------------------------
@@ -185,10 +189,11 @@ def _text(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
 
 
-def _safe(value: Any, finding_id: str) -> str:
-    """``value`` as text: withheld when it mentions a holdout, cut with a visible marker when over-long."""
+def _safe(value: Any, finding_id: str, hidden: Optional[Collection[str]] = ()) -> str:
+    """``value`` as text: withheld when it mentions a holdout or contains a casefolded ``hidden`` name (``None``:
+    always), cut with a visible marker when over-long."""
     text = _text(value)
-    if contains_holdout_reference(text):
+    if hidden is None or contains_holdout_reference(text) or any(name in text.casefold() for name in hidden):
         return WITHHELD_BARRIER
     if len(text) > MAX_TEXT_CHARS:
         return f"{text[:MAX_TEXT_CHARS]} [truncated: {finding_id}]"
@@ -200,17 +205,43 @@ def _kind(item: Any) -> str:
     return kind if kind in FINDING_KINDS else "code"
 
 
-def _rule(item: Any, finding_id: str) -> str:
+def _rule(item: Any, finding_id: str, hidden: Optional[Collection[str]] = ()) -> str:
     rule = item.get("rule") if isinstance(item, Mapping) else None
-    return _safe(rule, finding_id) if isinstance(rule, str) and rule.strip() else RULE_NOT_STATED
+    return _safe(rule, finding_id, hidden) if isinstance(rule, str) and rule.strip() else RULE_NOT_STATED
 
 
-def behavior_details(item: Any, finding_id: str) -> dict[str, str]:
+def _strings(value: Any, depth: int = 0) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping) and depth < 8:
+        for key, item in value.items():
+            yield from _strings(key, depth + 1)
+            yield from _strings(item, depth + 1)
+    elif isinstance(value, (list, tuple)) and depth < 8:
+        for item in value:
+            yield from _strings(item, depth + 1)
+
+
+def hidden_names(item: Any, restricted_names: Optional[Sequence[str]]) -> Optional[frozenset[str]]:
+    """Casefolded basenames a Behavior finding must never show: ``restricted_names`` plus the last segment of every
+    holdout path anywhere in ``item``; ``None`` (withhold everything) when ``restricted_names`` is not a list of
+    strings."""
+    if not isinstance(restricted_names, (list, tuple, set, frozenset)) \
+            or not all(isinstance(n, str) for n in restricted_names):
+        return None
+    names = {n.strip().casefold() for n in restricted_names}
+    for token in (t for text in _strings(item) for t in _PATH_TOKEN_RE.findall(text)):
+        if contains_holdout_reference(token):
+            names.add(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1].casefold())
+    return frozenset(n for n in names if n and not contains_holdout_reference(n))
+
+
+def behavior_details(item: Any, finding_id: str, hidden: Optional[Collection[str]] = ()) -> dict[str, str]:
     """The Behavior Check symptom projection: only ``input`` / ``observed`` / ``expected``, never another key."""
     if not isinstance(item, Mapping) or not any(isinstance(item.get(k), str) for k in BEHAVIOR_SYMPTOMS):
         return {"finding": WITHHELD_UNSTRUCTURED}
-    return {k: _safe(item[k], finding_id) if isinstance(item.get(k), str) and item[k].strip() else RULE_NOT_STATED
-            for k in BEHAVIOR_SYMPTOMS}
+    return {k: _safe(item[k], finding_id, hidden) if isinstance(item.get(k), str) and item[k].strip()
+            else RULE_NOT_STATED for k in BEHAVIOR_SYMPTOMS}
 
 
 def recorded_details(item: Any, finding_id: str) -> dict[str, str]:
@@ -231,10 +262,11 @@ def recorded_details(item: Any, finding_id: str) -> dict[str, str]:
 
 
 def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], head_sha: Optional[str],
-           status: str) -> dict[str, Any]:
-    details = behavior_details(item, finding_id) if lane == "behavior" else recorded_details(item, finding_id)
+           status: str, restricted_names: Optional[Sequence[str]] = ()) -> dict[str, Any]:
+    hidden = hidden_names(item, restricted_names) if lane == "behavior" else ()
+    details = behavior_details(item, finding_id, hidden) if lane == "behavior" else recorded_details(item, finding_id)
     return {"id": finding_id, "lane": lane, "round": round_no, "head_sha": head_sha, "kind": _kind(item),
-            "rule": _rule(item, finding_id), "status": status, "details": details}
+            "rule": _rule(item, finding_id, hidden), "status": status, "details": details}
 
 
 def _findings(meta: Mapping[str, Any]) -> list[Any]:
@@ -242,8 +274,8 @@ def _findings(meta: Mapping[str, Any]) -> list[Any]:
     return found if isinstance(found, list) else []
 
 
-def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], rounds: Mapping[str, int]
-                  ) -> list[dict[str, Any]]:
+def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], rounds: Mapping[str, int],
+                  restricted_names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
     lane = source["lane"]
     head = source["head_sha"]
     out = []
@@ -251,7 +283,8 @@ def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any
         fid = f"{source['card_id']}#{n}"
         status = _verify_status(fid, source, verdicts,
                                 _specialist_outcome if lane.startswith("specialist:") else _outcome)
-        out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=head, status=status))
+        out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=head, status=status,
+                          restricted_names=restricted_names))
     return out
 
 
@@ -311,17 +344,19 @@ def _receipt_entries(receipts: Sequence[Mapping[str, Any]], cards: Sequence[Mapp
 # --- Assembly and rendering --------------------------------------------------------------------------------------
 
 
-def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str]) -> dict[str, Any]:
+def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str],
+                          restricted_names: Optional[Sequence[str]] = ()) -> dict[str, Any]:
     """``{unit, entries}``: one entry ``{id, lane, round, head_sha, kind, rule, status, details}`` per finding.
 
     ``tasks`` are the Workstream's cards in creation order, ``receipts`` its Mechanical Verification trail rows
-    oldest first. Entries list Verify Card findings in card order, then receipt findings in receipt order.
+    oldest first, ``restricted_names`` the basenames of its hidden scenario files (``None``: unknown). Entries list
+    Verify Card findings in card order, then receipt findings in receipt order.
     """
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
-    cards = unit_cards(tasks, unit)
+    cards = board_order(unit_cards(tasks, unit))
     rounds = _round_numbers(cards)
     verdicts = _verdicts(cards, runs, rounds)
-    entries = [e for source in verdicts for e in _card_entries(source, verdicts, rounds)]
+    entries = [e for source in verdicts for e in _card_entries(source, verdicts, rounds, restricted_names)]
     entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, rounds)
     return {"unit": unit, "entries": entries}
 

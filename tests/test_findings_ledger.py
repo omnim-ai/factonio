@@ -396,6 +396,91 @@ class TestImplicitUnitRetrySummary(unittest.TestCase):
                          legacy["by_unit"].keys())
 
 
+def tied(cid: str, kind: str, seq: Optional[int], *, header: str = "", parents: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A card created at the same second as every other `tied` card; ``seq`` is its Kanban rowid."""
+    return {**card(cid, kind, 0, header=header), **({"seq": seq} if seq is not None else {}), "parents": list(parents)}
+
+
+def tied_older_build_pass(lane: str, *, seqs: bool = True) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Builds ``t_z_old`` then ``t_a_new`` (ids sort the other way), a finding on the newer Build, then a late pass
+    linked to the older Build that marks it fixed; all created in the same second."""
+    header = SPECIALIST.format(role="required") if lane == "specialist" else ""
+    s = (lambda n: n) if seqs else (lambda n: None)
+    tasks = [tied("t_z_old", "build", s(1)), tied("t_a_new", "build", s(2)),
+             tied("t_m_find", lane, s(3), header=header, parents=("t_a_new",)),
+             tied("t_b_late", lane, s(4), header=header, parents=("t_z_old",))]
+    runs = {"t_m_find": [run("reject", [{"rule": "r", "input": "i", "observed": "o", "expected": "e"}])],
+            "t_b_late": [run("pass", [], prior_findings=[{"id": "t_m_find#1", "status": "fixed"}])]}
+    return tasks, runs
+
+
+class TestTiedCreationTimes(unittest.TestCase):
+    def test_equal_timestamps_order_cards_by_board_insertion_not_card_id(self):
+        for lane in ("code", "behavior", "specialist"):
+            tasks, runs = tied_older_build_pass(lane)
+            for order in (tasks, tasks[::-1]):
+                ledger = fl.build_findings_ledger(order, runs, [], unit="u1")
+                self.assertEqual([(e["id"], e["round"], e["status"]) for e in ledger["entries"]],
+                                 [("t_m_find#1", 2, "open")], lane)
+
+    def test_without_rowids_equal_timestamps_keep_the_board_reads_input_order(self):
+        for lane in ("code", "behavior", "specialist"):
+            self.assertEqual(status_of(*tied_older_build_pass(lane, seqs=False), "t_m_find#1"), "open", lane)
+
+    def test_equal_timestamp_verify_cards_decide_in_insertion_order(self):
+        tasks = [tied("t_z_b1", "build", 1), tied("t_y_old", "code", 2), tied("t_a_new", "code", 3)]
+        runs = {"t_y_old": [run("reject", ["bad"])],
+                "t_a_new": [run("pass", [], prior_findings=[{"id": "t_y_old#1", "status": "fixed"}])]}
+        later_reject = {"t_a_new": [run("reject", ["bad"])],
+                        "t_y_old": [run("pass", [], prior_findings=[{"id": "t_a_new#1", "status": "fixed"}])]}
+        for order in (tasks, tasks[::-1]):
+            self.assertEqual(status_of(order, runs, "t_y_old#1"), "fixed")
+            self.assertEqual(status_of(order, later_reject, "t_a_new#1"), "open")
+
+    def test_unit_rounds_break_timestamp_ties_by_rowid(self):
+        from factonio.verification.rounds import unit_rounds
+
+        cards = [{"id": "a_new", "phase": "build", "created_at": 5, "seq": 2},
+                 {"id": "z_old", "phase": "build", "created_at": 5, "seq": 1},
+                 {"id": "b_ver", "phase": "verify-code", "created_at": 5, "seq": 3}]
+        self.assertEqual([[c["id"] for c in r] for r in unit_rounds(cards)], [["z_old"], ["a_new", "b_ver"]])
+
+
+class TestBehaviorBasenameBarrier(unittest.TestCase):
+    FIELDS = ("rule", "input", "observed", "expected")
+
+    def _entry(self, item: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        tasks = [card("t_b1", "build", 0), card("t_beh", "behavior", 1)]
+        return by_id(fl.build_findings_ledger(tasks, {"t_beh": [run("reject", [item])]}, [], unit="u1", **kw))["t_beh#1"]
+
+    def _shown(self, entry: dict[str, Any]) -> dict[str, str]:
+        return {"rule": entry["rule"], **entry["details"]}
+
+    def test_a_restricted_scenario_basename_is_withheld_standalone_or_in_prose(self):
+        item = {"rule": "checkout-flow.md", "input": "ran Checkout-Flow.md step 2", "observed": "checkout-flow.md fails",
+                "expected": "as in checkout-flow.md: 200", "kind": "code"}
+        entry = self._entry(item, restricted_names=["checkout-flow.md", "other.md"])
+        self.assertEqual(self._shown(entry), dict.fromkeys(self.FIELDS, fl.WITHHELD_BARRIER))
+        rendered = fl.render_entry(entry)
+        self.assertNotIn("checkout-flow", rendered.lower())
+        clean = self._entry({**item, "rule": "login works", "input": "POST /login"}, restricted_names=["checkout-flow.md"])
+        self.assertEqual((clean["rule"], clean["details"]["input"]), ("login works", "POST /login"))
+
+    def test_a_basename_of_a_hidden_path_named_in_the_finding_is_withheld_everywhere(self):
+        item = {"scenario": "holdout/u1/cart.md", "rule": "cart.md", "input": "run cart.md", "observed": "cart.md broke",
+                "expected": "cart.md passes"}
+        self.assertEqual(self._shown(self._entry(item)), dict.fromkeys(self.FIELDS, fl.WITHHELD_BARRIER))
+        item = {"script": f"bash {HIDDEN}", "rule": "r", "input": "i", "observed": "see LOGIN.md", "expected": "e"}
+        self.assertEqual(self._shown(self._entry(item)),
+                         {"rule": "r", "input": "i", "observed": fl.WITHHELD_BARRIER, "expected": "e"})
+
+    def test_an_unknown_restricted_listing_withholds_every_behavior_field(self):
+        item = {"rule": "r", "input": "i", "observed": "o", "expected": "e"}
+        self.assertEqual(self._shown(self._entry(item, restricted_names=None)),
+                         dict.fromkeys(self.FIELDS, fl.WITHHELD_BARRIER))
+        self.assertEqual(self._shown(self._entry(item)), dict(zip(self.FIELDS, "rioe", strict=True)))
+
+
 # --- Shell: `spawn_build_card` on a real Kanban board -------------------------------------------------------------
 
 
@@ -490,6 +575,56 @@ class TestRetryBuildCards(unittest.TestCase):
             body = _bodies()[task_id]
             self.assertIn("`t_late#1` (lane `code`, round 1", body)
             self.assertIn("`t_new#1` (lane `code`, round 2", body)
+
+    def test_tied_timestamp_retry_keeps_a_newer_builds_finding_open(self):
+        from factonio.orchestrator import spawn_build_card
+
+        for lane in ("code", "behavior", "specialist"):
+            with self.subTest(lane=lane), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                _seed(*tied_older_build_pass(lane))  # inserted oldest first: rowid is the true creation order
+                task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
+                body = _bodies()[task_id]
+                ledger = body[body.index(fl.LEDGER_HEADING):]
+                self.assertIn("Counts: open code 1, open non-code 0, fixed 0;", ledger)
+                open_code = ledger.split(f"### {fl.GROUP_OPEN_CODE}", 1)[1].split("\n### ", 1)[0]
+                self.assertIn("`t_m_find#1` (lane `", open_code)
+                self.assertIn(", round 2,", open_code)
+
+    def test_retry_ledger_withholds_a_restricted_scenario_basename(self):
+        from factonio.config.config import holdout_dir_path
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            (holdout_dir_path(WS) / "u1").mkdir()
+            (holdout_dir_path(WS) / "u1" / "checkout-flow.md").write_text("hidden\n", encoding="utf-8")
+            finding = {"rule": "checkout-flow.md", "kind": "code", "input": "step 2 of checkout-flow.md",
+                       "observed": "checkout-flow.md", "expected": "checkout-flow.md passes"}
+            _seed([card("t_b1", "build", 0), card("t_beh", "behavior", 1)], {"t_beh": [run("reject", [finding])]})
+            task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
+            body = _bodies()[task_id]
+            self.assertNotIn("checkout-flow", body)
+            self.assertIn(f"rule: {fl.WITHHELD_BARRIER}", body)
+            for key in ("input", "observed", "expected"):
+                self.assertIn(f"  - {key}: {fl.WITHHELD_BARRIER}", body)
+
+    def test_restricted_names_come_from_a_read_only_listing_and_fail_closed(self):
+        from factonio.orchestrator.guards import _run_dir, restricted_scenario_names
+
+        with isolated_hermes_home() as home:
+            self.assertEqual(restricted_scenario_names(WS), [])
+            self.assertFalse(_run_dir(WS).exists())
+            hidden = _run_dir(WS) / "holdout"
+            (hidden / "u1" / "deep").mkdir(parents=True)
+            for rel in ("top.md", "u1/a.md", "u1/deep/b.feature"):
+                (hidden / rel).write_text("x\n", encoding="utf-8")
+            self.assertEqual(restricted_scenario_names(WS), ["a.md", "b.feature", "top.md"])
+            (hidden / "u1" / "link.md").symlink_to(home / "elsewhere.md")
+            self.assertIsNone(restricted_scenario_names(WS))
+            hidden.rename(home / "real")
+            hidden.symlink_to(home / "real", target_is_directory=True)
+            self.assertIsNone(restricted_scenario_names(WS))
 
     def test_retry_is_refused_when_the_parent_link_read_fails(self):
         from factonio.orchestrator import spawn_build_card
