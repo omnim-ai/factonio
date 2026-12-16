@@ -56,7 +56,7 @@ class TestOpenCheckedDir(unittest.TestCase):
         self.root = Path(tmp.name)
         self.dir = self.root / "d"
         self.dir.mkdir(mode=0o700)
-        os.chmod(self.dir, 0o700)
+        self.dir.chmod(0o700)
 
     def _open(self, name: str | Path, forbidden: int = 0o077, ident: cd.Ident | None = None, need: int = 0,
               parent: int | None = None) -> int:
@@ -82,12 +82,12 @@ class TestOpenCheckedDir(unittest.TestCase):
         self.assertEqual((os.fstat(fd).st_dev, os.fstat(fd).st_ino), self._ident(self.dir))
 
     def test_masks_and_owner_requirements_are_the_callers(self):
-        os.chmod(self.dir, 0o755)
+        self.dir.chmod(0o755)
         self._open(self.dir, forbidden=0o022, need=0o700)
         with self.assertRaisesRegex(PermissionError, f"^{_ERR}$"):
             self._open(self.dir, forbidden=0o077)
-        os.chmod(self.dir, 0o500)
-        self.addCleanup(os.chmod, self.dir, 0o700)
+        self.dir.chmod(0o500)
+        self.addCleanup(self.dir.chmod, 0o700)
         self._open(self.dir, need=0)
         with self.assertRaisesRegex(PermissionError, f"^{_ERR}$"):
             self._open(self.dir, need=0o700)
@@ -112,7 +112,7 @@ class TestOpenCheckedDir(unittest.TestCase):
             self.assertNotEqual(str(raised.exception), _ERR)
 
     def test_rejected_opens_close_their_descriptor(self):
-        os.chmod(self.dir, 0o750)
+        self.dir.chmod(0o750)
         before = _live_fds()
         with self.assertRaisesRegex(PermissionError, f"^{_ERR}$"):
             self._open(self.dir)
@@ -139,7 +139,7 @@ class TestCallerMessages(unittest.TestCase):
         from factonio.harness import work_root
 
         with tempfile.TemporaryDirectory() as tmp:
-            os.chmod(tmp, 0o750)
+            Path(tmp).chmod(0o750)
             with self.assertRaisesRegex(PermissionError,
                                         f"^unusable throwaway checkout slot component: {Path(tmp).name}$"):
                 work_root._open_dir_at(None, Path(tmp), 0o077, None)
@@ -151,12 +151,12 @@ class TestCallerMessages(unittest.TestCase):
         with isolated_hermes_home():
             store = failure_log.failure_log_dir()
             store.mkdir(parents=True, mode=0o700)
-            os.chmod(store, 0o740)
+            store.chmod(0o740)
             with self.assertRaisesRegex(PermissionError, "^unusable private failure log directory$"):
                 failure_log._open_store()
             self.assertEqual(failure_log.publish_failure_log("0" * 40, []), FAILURE_LOG_UNAVAILABLE)
             self.assertEqual(os.listdir(store), [])
-            os.chmod(store, 0o700)
+            store.chmod(0o700)
             fd = failure_log._open_store()
             try:
                 self.assertEqual(os.fstat(fd).st_ino, os.lstat(store).st_ino)
