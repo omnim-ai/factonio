@@ -91,7 +91,7 @@ When `factonio_bootstrap_verify(action="audit")` or `harness audit` reports `sta
   - `owner_decision`: ask the owner once with the assessment's `recommendation`; the owner records the choice (`hermes factonio retry-decision`, or `factonio_record_retry_decision` with a one-shot human approval). Nothing proceeds on silence.
   - `amendment`: a `different_approach` / `spec_conflict` decision waits for a `done` amendment Card stamped with it.
   - `none`: `verification_problem`: fix the verification, not the code.
-- Builds spawned under a decision are stamped with it: `complete_fix` allows exactly one (with a `## Fix Inventory`); an amended approach gets `max_retries + 1`.
+- Builds spawned under a decision are stamped with it: `complete_fix` allows exactly one (with a `## Fix Inventory`); an amended approach gets a fresh `max_retries` budget over its stamped Builds (dispatcher re-runs spend it, interruptions do not). `complete_fix` needs the assessment's full inventory, whatever outcome it recommended.
 
 ### Mechanical Checks for Behavior Check (§4.3)
 
