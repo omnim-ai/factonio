@@ -249,6 +249,11 @@ class TestPerformanceDetailRoute(unittest.TestCase):
                           ("route_model", "openai / claude-opus-4", 1, 900.0),
                           ("route_model", "anthropic / claude-opus-4", 1, 100.0)])
         self.assertIsNone(data["next_cursor"])
+        for metric in ("step_seconds", "call_seconds", "calls_per_run"):  # unrounded samples, as the summary
+            summary_point = next(p for p in _series(summary, metric)["points"] if p["start_ms"] == point["start_ms"])
+            got = self._detail(metric)
+            self.assertEqual({k: got[k] for k in ("count", "median", "p90")},
+                             {k: summary_point[k] for k in ("count", "median", "p90")}, metric)
         narrowed = self._detail("run_seconds", {"range": "24h", "repo": "acme-api", "phase": "build"})
         self.assertEqual([c["value"] for c in narrowed["contributors"]], [540.0])
         empty = self._get(range="24h", repo="acme-api", snapshot=summary["snapshot"], metric="run_seconds",

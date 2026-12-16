@@ -535,7 +535,7 @@ class WorkerSource(NamedTuple):
 
 
 class Contributor(NamedTuple):
-    """One valued observation in the point; ``source`` stays server-side."""
+    """One valued observation in the point (``value`` unrounded until `row`); ``source`` stays server-side."""
 
     key: str
     card_id: Optional[str]
@@ -547,7 +547,7 @@ class Contributor(NamedTuple):
     source: Union[WorkerSource, Receipt]
 
     def row(self) -> dict[str, Any]:
-        return {"key": self.key, "card_id": self.card_id, "ended_ms": self.ended_ms, "value": self.value,
+        return {"key": self.key, "card_id": self.card_id, "ended_ms": self.ended_ms, "value": _stat(self.value),
                 "phase": self.phase, "route": self.route, "model": self.model}
 
 
@@ -610,8 +610,8 @@ def worker_contributors(runs: Iterable[tuple[WorkerRun, Optional[RunSummary], st
         for o in run_observations(run, summary):
             if o.metric == metric and o.value is not None and _within(o, *point, cut):
                 model = summary.model if summary is not None else UNKNOWN
-                out.append(Contributor(contributor_key(run.identity), _card_id(run.identity), o.ts_ms,
-                                       round(o.value, 3), run.phase, route, model, WorkerSource(run, summary, route)))
+                out.append(Contributor(contributor_key(run.identity), _card_id(run.identity), o.ts_ms, o.value,
+                                       run.phase, route, model, WorkerSource(run, summary, route)))
     return out
 
 
@@ -624,8 +624,8 @@ def receipt_contributors(receipts: Iterable[Receipt], cards: Iterable[Mapping[st
         for o in receipt_observations(receipt):
             if o.metric == metric and o.value is not None and _within(o, *point, cut):
                 card = receipt.link[1] if receipt.link is not None and receipt.link in board else None
-                out.append(Contributor(contributor_key(receipt.identity), card, o.ts_ms, round(o.value, 3),
-                                       None, None, None, receipt))
+                out.append(Contributor(contributor_key(receipt.identity), card, o.ts_ms, o.value, None, None, None,
+                                       receipt))
     return out
 
 
