@@ -902,7 +902,7 @@ def fails(lane: str, prior: Optional[dict[str, str]], metadata: Any) -> list[str
     return fl.verify_handoff_failures(lane, prior, metadata)
 
 
-class TestVerifyHandoffUseCases(unittest.TestCase):
+class TestHandoffUseCases(unittest.TestCase):
     def test_reject_missing_a_listed_prior_id_is_blocked_naming_it(self):
         out = fails("code", PRIOR_A, meta("reject", [CODE], [status("t_a#1", "fixed")]))
         self.assertEqual(len(out), 1, out)
@@ -926,7 +926,7 @@ class TestVerifyHandoffUseCases(unittest.TestCase):
         self.assertEqual(fails("code", None, meta("pass", [], coverage={"checked": [], "unchecked": []})), [])
 
 
-class TestVerdictSchema(unittest.TestCase):
+class TestHandoffVerdictSchema(unittest.TestCase):
     def test_code_findings_are_code_kind_objects_with_rule_and_severity(self):
         bad = [{**CODE, "kind": "scenario"}, {**CODE, "rule": "  "}, {**CODE, "severity": "major"}, "a string"]
         out = fails("code", None, meta("reject", [CODE, *bad]))
