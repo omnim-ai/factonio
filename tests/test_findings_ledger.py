@@ -883,7 +883,8 @@ class TestMechanicalReceiptsInTrailOrder(unittest.TestCase):
 # --- Verify reports: the Verdict schema, the Verify handoff rules and the Prior findings stamp -----------------
 
 COVERAGE = {"checked": ["the diff"], "unchecked": []}
-CODE = {"rule": "r", "kind": "code", "severity": "blocking", "location": "a.py:1", "issue": "bad"}
+CODE = {"rule": "r", "kind": "code", "severity": "blocking", "location": "a.py:1", "issue": "bad",
+        "repro": "pytest -k bad -> fails", "attribution": "introduced by the PR", "fix": "check the bound"}
 SYMPTOMS = {"input": "POST /x", "observed": "500", "expected": "200"}
 PRIOR_A = {"t_a#1": "code", "t_a#2": "code"}
 
@@ -933,6 +934,19 @@ class TestHandoffVerdictSchema(unittest.TestCase):
         self.assertEqual(out, ["findings[2].kind must be code", "findings[3].rule must be a non-blank string",
                                "findings[4].severity must be blocking or non-blocking",
                                "findings[5] must be an object with rule, severity and kind"])
+
+    def test_code_findings_need_every_evidence_field_as_non_blank_text(self):
+        self.assertEqual(fl.CODE_EVIDENCE, ("location", "issue", "repro", "attribution", "fix"))
+        for field in fl.CODE_EVIDENCE:
+            absent = {k: v for k, v in CODE.items() if k != field}
+            for item in (absent, *({**CODE, field: bad} for bad in ("", "  \n", None, 7, ["a.py:1"], {"x": "y"}))):
+                with self.subTest(field=field, value=item.get(field, "<absent>")):
+                    self.assertEqual(fails("code", None, meta("reject", [item])),
+                                     [f"findings[1].{field} must be a non-blank string"])
+        bare = {"rule": "promised behavior", "severity": "blocking", "kind": "code"}
+        self.assertEqual(fails("code", None, meta("reject", [bare])),
+                         [f"findings[1].{k} must be a non-blank string" for k in fl.CODE_EVIDENCE])
+        self.assertIn("non-blank `location`, `issue`, `repro`, `attribution` and `fix`", fl.verdict_report_section("code"))
 
     def test_behavior_kinds_and_symptoms(self):
         ok = [{"rule": "r", "kind": k, "severity": "non-blocking", **SYMPTOMS} for k in fl.FINDING_KINDS]
@@ -1058,11 +1072,36 @@ class TestPriorFindingsStamp(unittest.TestCase):
 
 
 class TestPriorFindingsSection(unittest.TestCase):
+    def test_behavior_lines_carry_the_finding_as_recorded_and_code_lines_never_a_holdout(self):
+        long_text = "x" * (fl.MAX_TEXT_CHARS + 200)
+        tasks = [card("t_b1", "build", 0), card("t_code", "code", 1), card("t_beh", "behavior", 2)]
+        items = [BEHAVIOR_FINDING, "GET /status returns 500 instead of 200",
+                 {"rule": "r", "kind": "code", "input": "i", "observed": long_text, "expected": "e"}]
+        code_item = {**CODE, "repro": f"compare with {HIDDEN}"}
+        runs = {"t_beh": [run("reject", items)], "t_code": [run("reject", [code_item])]}
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1", restricted_names=["login.md"])
+        recorded = fl.recorded_findings(tasks, runs, unit="u1")
+        lines = [fl.render_prior_line(e) for e in fl.prior_findings(ledger, "behavior", recorded)]
+        self.assertEqual([json.loads(line.split(": recorded: ", 1)[1]) for line in lines], items)
+        self.assertTrue(all("\n" not in line for line in lines))
+        self.assertEqual(by_id(ledger)["t_beh#2"]["details"], {"finding": fl.WITHHELD_UNSTRUCTURED})
+        self.assertIn("[truncated: t_beh#3]", by_id(ledger)["t_beh#3"]["details"]["observed"])
+        code_line = fl.render_prior_line(fl.prior_findings(ledger, "code", recorded)[0])
+        self.assertNotIn("holdout", code_line)
+        self.assertIn(f"repro: {fl.WITHHELD_BARRIER}; attribution: introduced by the PR", code_line)
+
     def test_round_two_inputs_are_the_open_entries_of_each_lane(self):
         tasks, runs = round_two()
         ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
-        self.assertEqual([e["id"] for e in fl.prior_findings(ledger, "code")], ["t_code#2", "t_code2#1"])
-        self.assertEqual(fl.prior_findings(ledger, "behavior"), [])
+        recorded = fl.recorded_findings(tasks, runs, unit="u1")
+        code = fl.prior_findings(ledger, "code", recorded)
+        self.assertEqual([e["id"] for e in code], ["t_code#2", "t_code2#1"])
+        self.assertEqual([e["recorded"] for e in code], ["plain string finding", {"rule": "r3", "kind": "code",
+                                                                                  "issue": "new"}])
+        self.assertEqual(fl.prior_findings(ledger, "behavior", recorded), [])
+        self.assertEqual(recorded["t_beh#1"], BEHAVIOR_FINDING)
+        with self.assertRaises(KeyError):
+            fl.prior_findings(ledger, "code", {})
         self.assertEqual(fl.completed_verdict_lanes(tasks, runs, unit="u1"), frozenset({"code", "behavior"}))
         self.assertEqual(fl.completed_verdict_lanes(tasks, runs, unit="u2"), frozenset())
         self.assertEqual((fl.build_card_count(tasks, "u1"), fl.build_card_count(tasks, None)), (2, 0))
@@ -1070,12 +1109,14 @@ class TestPriorFindingsSection(unittest.TestCase):
         self.assertEqual(fl.completed_verdict_lanes(running, runs, unit="u1"), frozenset({"code"}))
 
     def test_each_line_starts_with_the_id_and_unknowns_are_named(self):
-        entry = {"id": "t_a#1", "head_sha": SHA1, "round": 2, "kind": "code", "rule": "r\n  one",
-                 "details": {"issue": "multi\nline"}}
-        self.assertEqual(fl.render_prior_line(entry),
-                         f"`t_a#1` (round 2, head `{SHA1[:12]}`, kind `code`): rule: r one; issue: multi line")
-        bare = {**entry, "head_sha": None, "round": None, "details": {}}
-        self.assertEqual(fl.render_prior_line(bare), "`t_a#1` (round unknown, head `unknown`, kind `code`): rule: r one")
+        recorded = {"rule": "r\n  one", "issue": "multi\nline\u2028x"}
+        entry = {"id": "t_a#1", "lane": "code", "head_sha": SHA1, "round": 2, "kind": "code", "rule": "r one",
+                 "details": {"issue": "multi line"}, "recorded": recorded}
+        self.assertEqual(fl.render_prior_line(entry), f"`t_a#1` (round 2, head `{SHA1[:12]}`, kind `code`): "
+                                                      f"recorded: {json.dumps(recorded)}")
+        bare = {**entry, "head_sha": None, "round": None, "recorded": "legacy"}
+        self.assertEqual(fl.render_prior_line(bare),
+                         '`t_a#1` (round unknown, head `unknown`, kind `code`): recorded: "legacy"')
         zero = fl.render_prior_line({**bare, "round": 0})
         self.assertIn("(round 0,", zero)
         section = fl.render_prior_findings([entry, bare])

@@ -38,6 +38,7 @@ LEDGER_HEADING = "## Findings Ledger"
 FINDING_KINDS = ("code", "scenario", "verification")
 FINDING_STATUSES = ("fixed", "open")
 BEHAVIOR_SYMPTOMS = ("input", "observed", "expected")
+CODE_EVIDENCE = ("location", "issue", "repro", "attribution", "fix")
 RULE_NOT_STATED = "(not stated)"
 WITHHELD_BARRIER = "[withheld: barrier]"
 WITHHELD_UNSTRUCTURED = "[withheld: unstructured Behavior Check finding]"
@@ -440,22 +441,41 @@ def build_card_count(tasks: Any, unit: Optional[str]) -> int:
     return sum(1 for c in unit_cards(tasks, unit) if c["phase"] == "build")
 
 
-def prior_findings(ledger: Mapping[str, Any], lane: str) -> list[dict[str, Any]]:
-    """The ledger's ``open`` entries of ``lane`` (``code`` or ``behavior``), in ledger order."""
-    return [e for e in ledger.get("entries") or [] if e["lane"] == lane and e["status"] == "open"]
+def recorded_findings(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> dict[str, Any]:
+    """``{finding id: the finding exactly as its Verdict recorded it}`` for every Verify Card Verdict of ``unit`` (the
+    same Verdicts and ids as `build_findings_ledger`, before any barrier projection: Verify lanes only)."""
+    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
+    cards = board_order(unit_cards(tasks, unit))
+    return {f"{v['card_id']}#{n}": item for v in _verdicts(cards, runs, _round_numbers(cards))
+            for n, item in enumerate(_findings(v["meta"]), start=1)}
+
+
+def prior_findings(ledger: Mapping[str, Any], lane: str, recorded: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The ledger's ``open`` entries of ``lane`` (``code`` or ``behavior``), in ledger order, each with its
+    ``recorded`` finding (`recorded_findings`; an id missing there raises ``KeyError``)."""
+    return [{**e, "recorded": recorded[e["id"]]} for e in ledger.get("entries") or []
+            if e["lane"] == lane and e["status"] == "open"]
 
 
 def _one_line(text: Any) -> str:
     return " ".join(str(text).split())
 
 
+def _prior_text(entry: Mapping[str, Any]) -> str:
+    """The finding as recorded, as one line of JSON (ASCII-escaped, so it cannot break the line); a Code Check Card
+    whose recorded finding mentions a holdout gets the ledger's barrier-checked projection instead."""
+    recorded = json.dumps(entry["recorded"], sort_keys=False, default=str)
+    if entry["lane"] == "behavior" or not contains_holdout_reference(recorded):
+        return f"recorded: {recorded}"
+    details = "".join(f"; {_one_line(k)}: {_one_line(v)}" for k, v in entry["details"].items())
+    return f"rule: {_one_line(entry['rule'])}{details}"
+
+
 def render_prior_line(entry: Mapping[str, Any]) -> str:
-    """One prior finding on one line, starting with its id in backticks (details as the ledger projected them)."""
+    """One prior finding on one line, starting with its id in backticks, then the finding as its lane recorded it."""
     head = entry["head_sha"][:12] if entry.get("head_sha") else "unknown"
     round_no = entry["round"] if entry.get("round") is not None else "unknown"
-    details = "".join(f"; {_one_line(k)}: {_one_line(v)}" for k, v in entry["details"].items())
-    return (f"`{entry['id']}` (round {round_no}, head `{head}`, kind `{entry['kind']}`): rule: "
-            f"{_one_line(entry['rule'])}{details}")
+    return f"`{entry['id']}` (round {round_no}, head `{head}`, kind `{entry['kind']}`): {_prior_text(entry)}"
 
 
 def prior_findings_stamp(entries: Sequence[Mapping[str, Any]]) -> str:
@@ -497,7 +517,7 @@ def surface_rule_section(builds: int) -> str:
 
 
 _LANE_FINDING_FIELDS = {
-    "code": "`kind: code`, plus `location`, `issue`, `repro`, `attribution` and `fix`",
+    "code": "`kind: code` and non-blank `location`, `issue`, `repro`, `attribution` and `fix`",
     "behavior": "`kind` (`code` | `scenario` | `verification`) and non-blank `input`, `observed` and `expected` "
                 "(observable symptoms only)",
 }
@@ -534,6 +554,9 @@ def _shown_id(value: str) -> str:
     return f"`{value}`" if _FINDING_ID_RE.fullmatch(value) else "an id that is not a finding id"
 
 
+_LANE_TEXT_FIELDS = {"code": CODE_EVIDENCE, "behavior": BEHAVIOR_SYMPTOMS}
+
+
 def _finding_failures(lane: str, n: int, item: Any) -> list[str]:
     if not isinstance(item, Mapping):
         return [f"findings[{n}] must be an object with rule, severity and kind"]
@@ -542,10 +565,8 @@ def _finding_failures(lane: str, n: int, item: Any) -> list[str]:
         out.append(f"findings[{n}].severity must be blocking or non-blocking")
     if item.get("kind") not in LANE_KINDS[lane]:
         out.append(f"findings[{n}].kind must be {' | '.join(LANE_KINDS[lane])}")
-    if lane == "behavior":
-        out += [f"findings[{n}].{k} must be a non-blank string" for k in BEHAVIOR_SYMPTOMS
-                if not _nonblank(item.get(k))]
-    return out
+    return out + [f"findings[{n}].{k} must be a non-blank string" for k in _LANE_TEXT_FIELDS[lane]
+                  if not _nonblank(item.get(k))]
 
 
 def _coverage_failures(coverage: Any) -> list[str]:

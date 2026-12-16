@@ -5,10 +5,9 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import closing
 from typing import Any, Optional
 
-from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
+from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..trail import scrub_public
 from ..verification.findings_ledger import (
     VERIFY_HANDOFF_PREFIX, parse_prior_findings_stamp, verify_handoff_failures, verify_handoff_message,
@@ -21,12 +20,10 @@ _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
     """``(lane, body)`` of a Card carrying the Code Check or Behavior Check skill, read-only; ``None`` for any other
     Card, an absent row or an absent `kanban.db`."""
-    conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-    if conn is None:
+    row = read_task_row(resolve_kanban_db_path(), card_id, "body, skills")
+    if row is None:
         return None
-    with closing(conn):
-        row = conn.execute("SELECT body, skills FROM tasks WHERE id = ?", (card_id,)).fetchone()
-    lane = _LANE_OF_PHASE.get(classify_phase({"skills": row["skills"]})) if row is not None else None
+    lane = _LANE_OF_PHASE.get(classify_phase({"skills": row["skills"]}))
     return (lane, str(row["body"] or "")) if lane is not None else None
 
 

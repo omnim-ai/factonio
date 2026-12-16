@@ -15,7 +15,6 @@ from ..foundation.store_kanban import (
 )
 from ..trail import record_transition, scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
-from ..verification.findings_ledger import verdict_report_section
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
 from .common import (
     facade,
@@ -47,7 +46,7 @@ from .verify_cards import (
 )
 from .contracts import format_journey_section
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
-from .verify_prior import lane_additions, require_prior_stamp, verify_round_inputs
+from .verify_prior import lane_body, verify_round_inputs
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
 
 
@@ -282,22 +281,17 @@ def require_verify_unit_stamps(ctx: dict[str, Any], bodies: list[str]) -> None:
 def code_lane_body(ctx: dict[str, Any], suffix: str, *, panel_line: str = "", panel_note: str = "") -> str:
     """The Code Check body: it ends with the `## Verdict Report` and, when the Unit has an earlier Code Check Verdict,
     the stamped `## Prior Findings` (in a Retry round also the public-surface rule); the stamp must parse back."""
-    stamp, sections = lane_additions(ctx["round"], "code")
-    body = (diff_card_body(**ctx["common"], **ctx["diff_forge"], panel_line=panel_line, prior_line=stamp)
-            + ctx["code_journeys"] + panel_note + suffix + verdict_report_section("code") + sections)
-    require_prior_stamp(body, ctx["round"], "code")
-    return body
+    return lane_body(ctx["round"], "code", lambda stamp: diff_card_body(
+        **ctx["common"], **ctx["diff_forge"], panel_line=panel_line, prior_line=stamp),
+        ctx["code_journeys"] + panel_note + suffix)
 
 
 def behavior_lane_body(ctx: dict[str, Any], suffix: str, *, panel_line: str = "", panel_note: str = "") -> str:
     """The Behavior Check body, with its `## Verdict Report` and (after an earlier Behavior Check Verdict) its stamped
     `## Prior Findings`; the stamp must parse back."""
-    stamp, sections = lane_additions(ctx["round"], "behavior")
-    body = (blackbox_card_body(**ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
-                               panel_line=panel_line, acceptance_path=ctx["acceptance_path"], prior_line=stamp)
-            + panel_note + suffix + verdict_report_section("behavior") + sections)
-    require_prior_stamp(body, ctx["round"], "behavior")
-    return body
+    return lane_body(ctx["round"], "behavior", lambda stamp: blackbox_card_body(
+        **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"], panel_line=panel_line,
+        acceptance_path=ctx["acceptance_path"], prior_line=stamp), panel_note + suffix)
 
 
 def panel_lane_bodies(ctx: dict[str, Any], panel_id: str, entry: dict[str, Any],

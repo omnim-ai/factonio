@@ -19,7 +19,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
-    CODE, COVERAGE, REPO, SYMPTOMS, WS, _bodies, _register, _seed, card, meta, round_one, run, status,
+    BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, WS, _bodies, _register, _seed, card, meta, round_one,
+    run, status,
 )
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
@@ -78,11 +79,36 @@ class TestVerifyCardBodies(unittest.TestCase):
         beh_prior = _section(behavior, fl.PRIOR_FINDINGS_HEADING)
         assert beh_prior is not None
         self.assertEqual([line.split("`")[1] for line in beh_prior.splitlines() if line.startswith("`")], ["t_beh#1"])
-        self.assertIn(fl.WITHHELD_BARRIER, beh_prior)
-        self.assertNotIn("login.md", behavior)
-        self.assertNotIn("curl", beh_prior)
+        self.assertIn(f"recorded: {json.dumps(BEHAVIOR_FINDING)}", beh_prior)
         self.assertNotIn(fl.SURFACE_RULE, behavior)
         self.assertEqual(fl.parse_prior_findings_stamp(behavior), {"t_beh#1": "code"})
+
+    def test_behavior_cards_get_recorded_findings_intact_while_the_build_ledger_keeps_the_barrier(self):
+        from factonio.orchestrator import spawn_build_card
+
+        items = [BEHAVIOR_FINDING, "GET /status returns 500 instead of 200",
+                 {"rule": "r", "kind": "code", "input": "GET /big", "observed": "y" * (fl.MAX_TEXT_CHARS + 300),
+                  "expected": "200", "trace": "kept"}]
+        tasks = [card("t_b1", "build", 0), card("t_code", "code", 1), card("t_beh", "behavior", 2)]
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            _seed(tasks, {"t_code": [run("pass", [])], "t_beh": [run("reject", items)]})
+            build_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
+            build = _bodies()[build_id]
+            res = _spawn()
+            behavior, code = (_bodies()[res[k]] for k in ("verify_behavior_task_id", "verify_code_task_id"))
+        prior = _section(behavior, fl.PRIOR_FINDINGS_HEADING)
+        assert prior is not None
+        lines = [line for line in prior.splitlines() if line.startswith("`")]
+        self.assertEqual([json.loads(line.split(": recorded: ", 1)[1]) for line in lines], items)
+        self.assertEqual(fl.parse_prior_findings_stamp(behavior), {"t_beh#1": "code", "t_beh#2": "code",
+                                                                   "t_beh#3": "code"})
+        self.assertNotIn("t_beh#", code)
+        self.assertIn(f"`t_beh#2` (lane `behavior`, round 1, head `unknown`, kind `code`): rule: "
+                      f"{fl.RULE_NOT_STATED}\n  - finding: {fl.WITHHELD_UNSTRUCTURED}", build)
+        self.assertIn("[truncated: t_beh#3]", build)
+        for hidden in (HIDDEN, "login.md", "curl", "GET /status", "trace", "kept", "y" * (fl.MAX_TEXT_CHARS + 1)):
+            self.assertNotIn(hidden, build)
 
     def test_re_verifying_the_same_build_lists_prior_findings_without_the_surface_rule(self):
         with isolated_hermes_home() as home:
@@ -173,6 +199,25 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
             self.assertIsNone(self._complete(hook, beh_id, meta("inconclusive", [beh], [status("t_beh#1", "fixed")])))
             self.assertIsNone(self._complete(hook, "t_b2", {"anything": True}))
             self.assertIsNone(self._complete(hook, "t_absent", None))
+
+    def test_a_code_finding_missing_any_evidence_field_is_refused_by_the_hook(self):
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            hook = self._hook(stack)
+            _register(home)
+            _seed([card("t_b1", "build", 0)], {})
+            code_id = _spawn()["verify_code_task_id"]
+            self.assertIsNone(self._complete(hook, code_id, meta("reject", [CODE])))
+            bare = {k: CODE[k] for k in ("rule", "severity", "kind")}
+            cases = [({k: v for k, v in CODE.items() if k != f}, [f]) for f in fl.CODE_EVIDENCE]
+            cases += [({**CODE, f: bad}, [f]) for f in fl.CODE_EVIDENCE for bad in ("", " ", None, 3, ["x"])]
+            for item, missing in [*cases, (bare, list(fl.CODE_EVIDENCE))]:
+                with self.subTest(item=item):
+                    out = self._complete(hook, code_id, meta("reject", [item]))
+                    assert out is not None
+                    self.assertEqual(out["action"], "block")
+                    self.assertEqual(out["message"], fl.verify_handoff_message(
+                        [f"findings[1].{f} must be a non-blank string" for f in missing]))
 
     def test_the_gate_fails_closed(self):
         with contextlib.ExitStack() as stack:
