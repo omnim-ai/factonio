@@ -176,15 +176,22 @@ def awaits_reply(card: Card) -> bool:
     return card.get("status") in ("blocked", "triage") and card.get("block_kind") == "needs_input"
 
 
+def settled_cards(units: Sequence[Mapping[str, Any]], snapshots: Any) -> set[int]:
+    """``id()`` of every card of a Unit whose Change is settled by its resolved lifecycle (`change_lifecycle`): the
+    Trail fold, or merged on the forge outside Factonio. A Trail-merged Unit that `lifecycle_unit` serves non-merged
+    for lack of a servable Change stays settled here: that downgrade only withholds the merged claim."""
+    return {id(c) for u in units if change_lifecycle(u, snapshots) == "merged" for c in u["cards"]}
+
+
 def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], trail_rows: Any, *,
                      closed: bool = False, snapshots: Any = None) -> dict[str, int]:
     """Per inbox kind, this workstream's items that need the owner (all zero once it is ``closed``): replies to
-    needs-input cards outside landed units, designs awaiting approval, publishable and land-ready units, and settled
+    needs-input cards outside settled units (`settled_cards`), designs awaiting approval, publishable and land-ready units, and settled
     failing rounds the owner can countersign now (an enabled ``countersign``: none while a Build retry runs or a lane
     is still open) of a Change ``snapshots`` confirm ``open`` (`change_lifecycle`)."""
     if closed:
         return dict.fromkeys(NEEDS_YOU_KINDS, 0)
-    settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
+    settled = settled_cards(units, snapshots)
     enabled = [(u, a) for u in units for a in u["actions"] if a["enabled"]]
     return {
         "reply_blocked": sum(1 for c in cards if awaits_reply(c) and id(c) not in settled),
@@ -380,12 +387,12 @@ def reply_fact(card: Card, blocks: Mapping[str, Any], roots: Sequence[str], unit
 
 def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], trail_rows: Any
                     ) -> dict[str, list[dict[str, Any]]]:
-    """What the inbox reads beyond the detail, oldest first: the needs-input cards outside landed units (``reply``,
+    """What the inbox reads beyond the detail, oldest first: the needs-input cards outside settled units (``reply``,
     with their `block_reason`), the designs awaiting the owner (``designs``) and the open audit rows (``audit``,
     served as ``audit_count``, never needs-you); plus the Merge Gate refresh targets ``POST /v2/refresh`` kicks
     (``gate_targets``)."""
     roots = facts.host_roots
-    settled = {id(c) for u in unit_rows if u["merged"] for c in u["cards"]}
+    settled = settled_cards(unit_rows, facts.meta.get("change_gates"))
     owner = {id(c): u["key"] for u in unit_rows for c in u["cards"]}
 
     def view(card: Card) -> dict[str, Any]:

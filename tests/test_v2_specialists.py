@@ -792,6 +792,25 @@ class TestPureViews(unittest.TestCase):
         req = sp.unit_request({**local, "cards": [*local["cards"], other]}, []) or {}  # same branch, another Repository
         self.assertEqual((req["repo"], req["live_head"], req["target_base"]), ("acme/api", SHA, "dev"))
 
+    def test_a_late_result_for_an_earlier_head_never_replaces_the_current_local_round(self):
+        from factonio.projections.workstream_units import change_view
+
+        def build(cid: str, at: float, head: str) -> dict[str, Any]:
+            return fx._card(cid, "build", "done", at, local_target={"repo": "acme/api", "branch": "feat/x",
+                                                                    "head_sha": head, "base_branch": "dev"})
+
+        cards = [build("t_h1", fx.T0, SHA), build("t_h2", fx.T0 + 60, OTHER), build("t_h1b", fx.T0 + 120, SHA)]
+        local = {"key": "local:feat/x", "kind": "local", "number": None, "repo": "", "merged": False, "cards": cards}
+        req = sp.unit_request(local, []) or {}
+        self.assertEqual((req["live_head"], req["target_base"]), (OTHER, "dev"))  # H2, the round change_view serves
+        self.assertEqual((change_view(local, fx._facts(cards)) or {})["head_sha"], req["live_head"])
+        foreign = fx._card("t_o", "build", "done", fx.T0 + 180, local_target={
+            "repo": "acme/other", "branch": "feat/x", "head_sha": "c" * 40, "base_branch": "release"})
+        short = fx._card("t_s", "build", "done", fx.T0 + 240, local_target={
+            "repo": "acme/api", "branch": "feat/x", "head_sha": "abc123", "base_branch": "dev"})
+        req = sp.unit_request({**local, "cards": [*cards, foreign, short]}, []) or {}
+        self.assertEqual((req["live_head"], req["target_base"]), (OTHER, "dev"))  # other Repository, short SHA skipped
+
     def test_countersign_action_label_names_the_set_and_the_target(self):
         one = actions.countersign_specialists_action(repo="r", change_id="feat/x", expected_head_sha=SHA,
                                                      specialist_reviewer_ids=["a", "b"], policy_revision="e" * 64)

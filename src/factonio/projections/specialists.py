@@ -27,7 +27,7 @@ from ..config.config.specialists import specialist_policy_view, stored_policy
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import HOLDOUT_REDACTED
 from ..metrics.workstream_summary import unit_change, unit_gate_snapshot, unit_head, workstream_projection
-from ..metrics.workstream_summary.core import chrono_key
+from ..metrics.workstream_summary.core import local_round_current
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
 from ..repos.specialist_gate import (
     RosterIndex, repo_spellings, review_applies, roster_index, specialist_reviews,
@@ -63,7 +63,8 @@ def unit_request(unit: Mapping[str, Any], change_gates: Any) -> Optional[dict[st
     """``{repo, target, live_head, target_base, change_id}`` of a Unit's Change: a numbered Change at the ``(head,
     base)`` pair its newest Merge Gate snapshot records, only while that snapshot is ``ok`` and fresh for the Unit's
     head (the pair the landing gate reads live), else at the Unit's head against an unknown base; a local branch at
-    the newest head and base its Repository stamped (never another Repository's stamp of the same branch). A missing
+    the head and base of its current round (`local_round_current`, as `change_view` serves it) over the Cards its
+    Repository stamped at a full SHA (never another Repository's stamp of the same branch). A missing
     head or base is passed as ``None``, so a required review blocks as
     ``stale`` (fail closed). A merged Unit's request is ``landed`` (`specialist_gate.landed_review`: pinned to what
     its landing recorded, never a snapshot). ``None`` for a Unit without a Change."""
@@ -83,9 +84,10 @@ def unit_request(unit: Mapping[str, Any], change_gates: Any) -> Optional[dict[st
         pinned = head is not None and isinstance(base, str) and bool(base.strip())
         return {"repo": repo, "target": {"pr_number": cid}, "change_id": cid,
                 "live_head": head if pinned else unit_head(unit["cards"]), "target_base": base if pinned else None}
-    stamped = [t for c in sorted(unit["cards"], key=chrono_key) if isinstance(t := c.get("local_target"), Mapping)
-               and t.get("repo") == repo and t.get("branch") == cid and _full_sha(t.get("head_sha"))]
-    newest = stamped[-1] if stamped else {}
+    current, _ = local_round_current([c for c in unit["cards"] if isinstance(t := c.get("local_target"), Mapping)
+                                      and t.get("repo") == repo and t.get("branch") == cid
+                                      and _full_sha(t.get("head_sha"))])
+    newest = current["local_target"] if current is not None else {}
     return {"repo": repo, "target": {"branch": cid}, "change_id": cid, "live_head": _full_sha(newest.get("head_sha")),
             "target_base": newest.get("base_branch")}
 
