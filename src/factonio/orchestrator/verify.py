@@ -106,7 +106,16 @@ def _parents(ctx: Mapping[str, Any], conn: Any) -> list[str]:
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
                        model: dict[str, Any], lane: str) -> str:
     """One Verification Card for ``lane``; under the owner's resume, a child of the pause hold Card keyed by
-    `_resume_key`."""
+    `_resume_key`. A failure carries the note ``lane <lane>``, so the resume can name the lane it is missing."""
+    try:
+        return _create_verify_card(ctx, conn, title=title, body=body, skill=skill, model=model, lane=lane)
+    except Exception as exc:
+        exc.add_note(f"lane {lane}")
+        raise
+
+
+def _create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
+                        model: dict[str, Any], lane: str) -> str:
     return create_workstream_task(
         conn,
         title=title,
@@ -507,7 +516,9 @@ def spawn_verification_pair(
     before any Trail row or Mechanical Verification. Every Card of the round is created in one `kanban_spawn_lock`
     hold, where the Card creation point refuses (`CardCreationRefused`, a ``ValueError``) a paused Workstream, so a
     pause recorded while the gate ran creates no Card. ``resume_of`` (the owner's resume of that pause) creates a
-    fresh full round under the pause hold Card, each Card keyed uniquely to this call (`_resume_key`).
+    fresh full round under the pause hold Card, each Card keyed uniquely to this call (`_resume_key`), and verifies
+    the exact recorded ``head_sha`` of a local target whether or not its branch still points there (Mechanical
+    Verification and the Card instructions check that commit, never the branch tip).
     """
     validate_workstream_slug(workstream)
     require_known_state(workstream, board)
@@ -518,6 +529,8 @@ def spawn_verification_pair(
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
 
     pr, local = resolve_verify_target(repo, pr_number, branch, base_branch, head_sha)
+    if local is not None and resume_of is not None:  # the owner's resume verifies the recorded commit, not the tip
+        local = {**local, "exact_commit": "true"}
     reviewers = policy_reviewers(repo)  # an invalid stored policy stops Verify before anything runs
     slug = str(repo["slug"])
     effective_rigor = resolve_rigor(repo_slug=slug, override=rigor)
@@ -532,7 +545,7 @@ def spawn_verification_pair(
     gate = facade().run_mechanical_verify(
         repo_spec, workstream, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
         rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_mechanical_checks_fn=run_mechanical_checks_fn,
-        pr_gate_fn=pr_gate_fn, unit=clean_unit,
+        pr_gate_fn=pr_gate_fn, unit=clean_unit, **({"exact_commit": True} if resume_of is not None else {}),
     )
     if (mechanical_only or not gate["ok"]) and resume_of is None:
         with board_lock(board):  # the creation gate's own check: a paused Workstream is refused naming its pause

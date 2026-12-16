@@ -342,13 +342,17 @@ def mv_pr_metadata(t: dict[str, Any], pr_gate_fn: Any) -> tuple[Optional[dict[st
 
 
 def mv_head_drift(t: dict[str, Any]) -> Optional[str]:
-    """For a local target: an error unless ``refs/heads/<branch>`` is exactly ``head_sha``."""
+    """For a local target: an error unless ``refs/heads/<branch>`` is exactly ``head_sha``. The owner's resume
+    (``exact_commit``) verifies a recorded commit whatever its branch points at now (moved or deleted): an error
+    unless that commit exists in the checkout."""
     if not t["local"]:
         return None
-    tip = git_ok(t["path"], ["rev-parse", "--verify", "-q", f"refs/heads/{t['branch']}^{{commit}}"]) \
-        if t["path"] and Path(t["path"]).is_dir() else None
+    ref = f"{t['head_sha']}^{{commit}}" if t.get("exact_commit") else f"refs/heads/{t['branch']}^{{commit}}"
+    tip = git_ok(t["path"], ["rev-parse", "--verify", "-q", ref]) if t["path"] and Path(t["path"]).is_dir() else None
     if tip is not None and tip.lower() == t["head_sha"]:
         return None
+    if t.get("exact_commit"):
+        return f"head_unresolved: the recorded commit {t['head_sha'][:12]} is not in the checkout"
     return f"head_drift: refs/heads/{t['branch']} is not at the expected head_sha {t['head_sha'][:12]}"
 
 
@@ -384,6 +388,7 @@ def run_mechanical_verify(
     run_mechanical_checks_fn: Any = None,
     pr_gate_fn: Any = None,
     unit: Optional[str] = None,
+    exact_commit: bool = False,
 ) -> dict[str, Any]:
     """Mechanical Verification: the synchronous, zero-LLM, fail-closed gate before any AI Verification card.
 
@@ -398,7 +403,9 @@ def run_mechanical_verify(
     ``verification_mode``. ``status`` is ``pass``, ``fail``, ``pending`` or (nothing to pin and nothing to check)
     ``skipped``. ``unit`` (validated before anything runs) scopes the hidden scenarios to ``holdout/<unit>/``
     (`harness.resolve_holdout_scope`), is stamped on the receipt and returned additively, and a receipt is only reused
-    for the same unit. ``ValueError`` on an unregistered repo or invalid target / rigor / policy / unit.
+    for the same unit. ``exact_commit`` (only the owner's resume) checks a local target's recorded ``head_sha`` even
+    when its branch moved or was deleted (`mv_head_drift`). ``ValueError`` on an unregistered repo or invalid target /
+    rigor / policy / unit.
 
     While it runs, a barrier-safe live progress snapshot (`trail.LiveCheckTracker`: check_group states, per-hook status and
     timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
@@ -410,6 +417,7 @@ def run_mechanical_verify(
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit)
+    t["exact_commit"] = exact_commit is True
     live = mv_live_tracker(t)
     try:
         return mv_run(t, live, head_sha=head_sha, impl_card_id=impl_card_id, has_ui=has_ui,

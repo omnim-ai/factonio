@@ -189,7 +189,8 @@ def spawn_specialist_cards(ctx: Mapping[str, Any], conn: Any, plan: Mapping[str,
               "base_branch": plan["base_branch"], "reviewers": rows}
     public = {"policy_revision": plan["policy_revision"], "reviewers": [
         {"id": r["id"], "role": r["role"], "card_id": r["card_id"],
-         "status": "pending" if r["card_id"] else "not_started", "model": r["model"]} for r in rows]}
+         "status": "pending" if r["card_id"] else "not_started", "model": r["model"],
+         **({"start_error": r["start_error"]} if r["start_error"] else {})} for r in rows]}
     return {"roster": roster, "specialists": public,
             "specialist_cards": [r["card_id"] for r in rows if r["card_id"]]}
 

@@ -29,12 +29,16 @@ from ..foundation.store_kanban import (
     check_card_creation,
     create_workstream_task,
     created_in_this_hold,
+    load_runs_by_task,
     open_board_ro,
     open_kanban_ro,
     resolve_kanban_db_path,
 )
+from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
-from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, StateUnknown
+from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, StateUnknown
+from ..metrics.kpi import card_expected_head
+from ..trail import query_decisions_by_name
 from ..trail.pause import decision_row, pause_row, require_writable
 from ..trail.store import (
     bootstrap_store,
@@ -45,18 +49,22 @@ from ..trail.store import (
     store_problem,
     trail_db_exists,
 )
-from ..verification.panel import classify_phase
+from ..verification.panel import card_targets, parse_json_dict
 from ..verification.pause import (
+    FORGE_DECISIONS,
+    HOLD_RELEASED_RESULT,
     PAUSE_WORKSTREAM_DECISION,
     TERMINAL_STATUSES,
     VERIFY_CARD_PHASES,
+    card_phase,
+    forge_operations,
     pause_refusal,
     pause_state,
     resumed_pause_id,
 )
 
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
-         f"started_at, completed_at, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
+         f"started_at, completed_at, result, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
 
 
 def board_lock(board: Optional[str]) -> Any:
@@ -97,10 +105,31 @@ def open_holds(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
     return [str(t["id"]) for t in tasks if _is_hold(t) and t["status"] not in TERMINAL_STATUSES]
 
 
+def _hold_pause(task: Mapping[str, Any]) -> str:
+    """The pause decision id a hold Card's key (`_hold_key`: the prefix, the id, maybe ``:<n>``) names."""
+    return str(task["idempotency_key"])[len(HOLD_KEY_PREFIX):].split(":", 1)[0]
+
+
 def open_hold_pauses(tasks: Iterable[Mapping[str, Any]]) -> set[str]:
-    """The pause decision id of every open hold Card (its key is `_hold_key`: the prefix, the id, maybe ``:<n>``)."""
-    return {str(t["idempotency_key"])[len(HOLD_KEY_PREFIX):].split(":", 1)[0]
-            for t in tasks if _is_hold(t) and t["status"] not in TERMINAL_STATUSES}
+    """The pause decision id of every open hold Card."""
+    return {_hold_pause(t) for t in tasks if _is_hold(t) and t["status"] not in TERMINAL_STATUSES}
+
+
+def pause_holds(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[str]:
+    """The open hold Cards of pause ``pause_id``."""
+    return [str(t["id"]) for t in tasks if _is_hold(t) and t["status"] not in TERMINAL_STATUSES
+            and _hold_pause(t) == pause_id]
+
+
+def released_hold_pauses(conn: sqlite3.Connection, workstream: str) -> set[str]:
+    """The pause decision id of every hold Card the owner's resume completed (`release_holds`: ``done`` with
+    `HOLD_RELEASED_RESULT`, archived later or not). A hold archived or completed any other way, or a missing one,
+    releases no resume."""
+    rows = conn.execute(f"SELECT idempotency_key, assignee, result, completed_at FROM tasks WHERE "
+                        f"{KANBAN_WORKSTREAM_COLUMN} = ? AND idempotency_key LIKE ?",
+                        (workstream, f"{HOLD_KEY_PREFIX}%")).fetchall()
+    return {_hold_pause(dict(r)) for r in rows if _is_hold(dict(r)) and r["result"] == HOLD_RELEASED_RESULT
+            and r["completed_at"]}
 
 
 def held_ids(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list[str]:
@@ -112,7 +141,7 @@ def held_ids(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list[str]
 
 
 def is_verify_card(task: Mapping[str, Any]) -> bool:
-    return classify_phase(dict(task)) in VERIFY_CARD_PHASES
+    return card_phase(task) in VERIFY_CARD_PHASES
 
 
 def unfinished_verify_cards(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -124,7 +153,7 @@ def started_cards(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[dic
     """``{card_id, phase}`` of the unfinished Verify Cards keyed to a resume of ``pause_id``. Each resume run archives
     every earlier one before it creates its own, so these are the running resume's Cards."""
     prefix = f"{RESUME_CARD_KEY_PREFIX}{pause_id}:"
-    return [{"card_id": str(t["id"]), "phase": classify_phase(dict(t))} for t in unfinished_verify_cards(tasks)
+    return [{"card_id": str(t["id"]), "phase": card_phase(t)} for t in unfinished_verify_cards(tasks)
             if str(t.get("idempotency_key") or "").startswith(prefix)]
 
 
@@ -181,7 +210,8 @@ def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
         raise CardStateUnknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
     board = recorded_board(row, start_board, known)
     resumed = resumed_pause_id(row) if row is not None else None
-    state = pause_state([row] if row is not None else [], _holds_of(conn, row, tasks) if row and resumed else ())
+    holds = _holds_of(conn, row, tasks) if row is not None and resumed else (set(), set())
+    state = pause_state([row] if row is not None else [], *holds)
     if state.get("resuming") and row is not None:
         pause = decision_row(str(resumed), workstream)
         if pause is None or pause["decision"] != PAUSE_WORKSTREAM_DECISION:
@@ -212,12 +242,14 @@ def require_own_board(conn: sqlite3.Connection, workstream: str, state: Mapping[
         raise CardOnOtherBoard(workstream, str(state["board"]), here, action)
 
 
-def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict[str, Any]]) -> set[str]:
-    """`open_hold_pauses` on the board resume ``row`` recorded (``conn`` itself, or read-only when another)."""
-    if on_pause_board(conn, row):
-        return open_hold_pauses(tasks)
-    with _pause_board(conn, row) as held_on:
-        return open_hold_pauses(_read_board(held_on, str(row["workstream"])))
+def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict[str, Any]]
+              ) -> tuple[set[str], set[str]]:
+    """``(open_hold_pauses, released_hold_pauses)`` on the board resume ``row`` recorded (``conn`` itself, or
+    read-only when another)."""
+    workstream = str(row["workstream"])
+    with _pause_board(conn, row) as held_on, board_errors(workstream):
+        return (open_hold_pauses(tasks if held_on is conn else _read_board(held_on, workstream)),
+                released_hold_pauses(held_on, workstream))
 
 
 def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str],
@@ -249,7 +281,7 @@ def resume_card_refusal(conn: sqlite3.Connection, workstream: str, state: Mappin
         return f"no resume of pause {row['id']} of workstream {workstream!r} is running"
     if not on_pause_board(conn, row):
         raise CardOnOtherBoard(workstream, str(row_board(row)), board_file(conn), "a resume's Card")
-    if classify_phase(dict(card)) not in VERIFY_CARD_PHASES:
+    if card_phase(card) not in VERIFY_CARD_PHASES:
         return f"the resume of pause {row['id']} creates only Verification Cards"
     holds = {str(t["id"]) for t in workstream_tasks(conn, workstream)
              if open_hold_pauses([t]) == {str(row["id"])}}
@@ -379,15 +411,33 @@ def undo_first_hold(conn: sqlite3.Connection, workstream: str, decision_id: str,
         raise cause
 
 
-def release_holds(conn: sqlite3.Connection, workstream: str, unblock: Iterable[str], *, summary: str) -> list[str]:
-    """Unblock the ``unblock`` Cards (those `resume_plan` found stopped with a ``workstream_paused:`` reason), then
-    complete every open hold Card (Hermes's compare-and-set releases its children); returns the unblocked Card ids.
-    The hold goes last: while it is open, the resume is unfinished (`read_state`)."""
+def release_holds(conn: sqlite3.Connection, workstream: str, pause_id: str, unblock: Iterable[str], *,
+                  summary: str) -> list[str]:
+    """Release pause ``pause_id`` in one step (owner decision d_26a3bed82418): link each ``unblock`` Card (stopped
+    with a ``workstream_paused:`` reason, `resume_plan`) under the pause's open hold Card and unblock it there, where
+    it stays unstarted; then complete every open hold Card with `HOLD_RELEASED_RESULT`, which Hermes's
+    compare-and-set turns into one release of every Card under it. A Card that was running at pause therefore never
+    runs while the hold is open or after a failed completion. Every board operation's result is checked and the
+    board must then show no open hold: ``RuntimeError`` names the first that failed. Returns the unblocked Cards."""
     from hermes_cli import kanban_db
 
-    unblocked = [card for card in unblock if kanban_db.unblock_task(conn, card)]
-    for hold_id in open_holds(workstream_tasks(conn, workstream)):
-        kanban_db.complete_task(conn, hold_id, result="resumed", summary=summary)
+    tasks = workstream_tasks(conn, workstream)
+    mine = pause_holds(tasks, pause_id)
+    if not mine:
+        raise RuntimeError(f"the hold Card of pause {pause_id} is missing")
+    unblocked = []
+    for card in unblock:
+        if card not in kanban_db.child_ids(conn, mine[0]):
+            kanban_db.link_tasks(conn, mine[0], card)
+        if not kanban_db.unblock_task(conn, card):
+            raise RuntimeError(f"unblocking Card {card} under the hold Card {mine[0]} failed")
+        unblocked.append(card)
+    for hold_id in open_holds(tasks):
+        if not kanban_db.complete_task(conn, hold_id, result=HOLD_RELEASED_RESULT, summary=summary):
+            raise RuntimeError(f"completing the hold Card {hold_id} failed")
+    left = open_holds(workstream_tasks(conn, workstream))
+    if left or pause_id not in released_hold_pauses(conn, workstream):
+        raise RuntimeError(f"after the release the board still shows hold Card {', '.join(left) or mine[0]} unreleased")
     return unblocked
 
 
@@ -405,9 +455,39 @@ def _local_head(workspace: Any) -> Optional[str]:
         return None
 
 
-def running_cards(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{"card_id": t["id"], "phase": classify_phase(dict(t)), "title": t["title"], "branch": t.get("branch_name"),
-             "head_sha": _local_head(t.get("workspace_path"))} for t in work_cards(tasks) if t["status"] == "running"]
+def running_cards(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every running work Card with its phase and the branch and head it works on: its workspace first, else the
+    target the orchestrator stamped on the Card (a Verify Card's local target or ``- Expected HEAD SHA:``) or its
+    run handoffs recorded."""
+    running = [t for t in work_cards(tasks) if t["status"] == "running"]
+    runs = load_runs_by_task(conn, [str(t["id"]) for t in running]) if running else {}
+    out = []
+    for t in running:
+        stamped = recorded_target(t, list(runs.get(str(t["id"])) or []))
+        out.append({"card_id": t["id"], "phase": card_phase(t), "title": t["title"],
+                    "branch": t.get("branch_name") or stamped["branch"],
+                    "head_sha": _local_head(t.get("workspace_path")) or stamped["head_sha"]})
+    return out
+
+
+def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """``{branch, head_sha}`` a Card's trusted stamps or run handoffs record (``None`` each when they record none)."""
+    pr, local = card_targets(dict(task), runs)
+    handoff = next((m for m in (parse_json_dict(r.get("metadata")) for r in reversed(runs)) if m.get("head_sha")), {})
+    head = (local or {}).get("head_sha") or card_expected_head(task) or handoff.get("head_sha")
+    return {"branch": (local or {}).get("branch") or (handoff.get("branch") if isinstance(handoff.get("branch"), str)
+                                                       else None),
+            "head_sha": str(head).lower() if is_full_sha(head) else None, "pr_number": (pr or {}).get("number")}
+
+
+def forge_rows(workstream: str) -> list[dict[str, Any]]:
+    """Every forge write the Trail records as sent for ``workstream`` since its latest resume (all of them when it
+    was never resumed), whether or not a Card is running now: what a pause cannot recall. Dry runs and refused or
+    failed attempts sent nothing and are left out."""
+    resumes = query_decisions_by_name(RESUME_WORKSTREAM_DECISION, workstream=workstream)
+    since = max((str(r.get("ts") or "") for r in resumes), default="")
+    rows = [r for name in FORGE_DECISIONS for r in query_decisions_by_name(name, workstream=workstream)]
+    return forge_operations(rows, since)
 
 
 @contextmanager
@@ -441,9 +521,9 @@ def pause_snapshot(workstream: str, *, board: Optional[str] = None) -> Optional[
         with _pause_board(conn, row) as held_on:
             tasks = _read_board(held_on, workstream)
             held = held_ids(held_on, tasks)
-    raw = row.get("evidence")
-    evidence: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+            running = running_cards(held_on, tasks)
+        with store_errors(workstream):
+            forge = forge_rows(workstream)  # read now: a send reported after the pause is listed too
     return {"decision_id": row["id"], "paused_at_ms": int(parse_iso(str(row["ts"])).timestamp() * 1000),
-            "actor": row.get("actor"), "why": row.get("why"), "running": running_cards(tasks), "held": held,
-            "forge_operations": list(evidence.get("forge_operations") or []),
-            "review_href": f"/v2/workstreams/{workstream}"}
+            "actor": row.get("actor"), "why": row.get("why"), "running": running, "held": held,
+            "forge_operations": forge, "review_href": f"/v2/workstreams/{workstream}"}

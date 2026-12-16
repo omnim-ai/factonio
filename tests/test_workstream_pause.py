@@ -266,7 +266,11 @@ class TestPauseCore(unittest.TestCase):
         self.assertEqual(pause_state([resume, pause]), {"paused": False, "decision": resume})
         resumed = {"decision": "resume_workstream", "id": "r", "evidence": {"pause_decision_id": "p"}}
         self.assertEqual(pause_state([resumed, pause], {"p"}), {"paused": True, "decision": resumed, "resuming": "p"})
-        self.assertEqual(pause_state([resumed], {"q"}), {"paused": False, "decision": resumed})
+        self.assertEqual(pause_state([resumed], {"q"}, {"p"}), {"paused": False, "decision": resumed})
+        # finding 18: only a hold the resume completed finishes it; a missing or hand-archived hold does not
+        for open_, released in (((), ()), ({"q"}, {"q"}), ({"p"}, {"p"})):
+            self.assertEqual(pause_state([resumed], open_, released),
+                             {"paused": True, "decision": resumed, "resuming": "p"})
         self.assertEqual((pause_state([resume], {"p"}), pause_state([pause], {"p"})),
                          ({"paused": False, "decision": resume}, {"paused": True, "decision": pause}))
 
@@ -292,10 +296,15 @@ class TestPauseCore(unittest.TestCase):
         builds = [{"card_id": "t_1", "branch": "f1", "recorded_head": SHA_A, "live_head": SHA_B, "repo": "r"},
                   {"card_id": "t_2", "branch": "f2", "recorded_head": SHA_B, "repo": "r"},
                   {"card_id": "t_3", "branch": None, "pr_number": None, "recorded_head": SHA_A}]
-        plan = resume_plan({"pending_decisions": 0, "builds": builds,
-                            "completed": [{"repo": "R", "branch": "f2", "unit": None, "head_sha": SHA_B.upper()}]})
+        facts = {"pending_decisions": 0, "completed": [{"repo": "R", "branch": "f2", "unit": None,
+                                                        "head_sha": SHA_B.upper()}]}
+        plan = resume_plan({**facts, "builds": builds[:2]})
         self.assertEqual([(s["card_id"], s["head_sha"]) for s in plan["start"]], [("t_1", SHA_A)])
         self.assertFalse(plan["state_unknown"])
+        # finding 20: a done Build with no target is never skipped silently; resume refuses, naming it
+        plan = resume_plan({**facts, "builds": builds})
+        self.assertTrue(plan["state_unknown"])
+        self.assertIn("build t_3 recorded no target", plan["unknown"][0])
 
     def test_verification_identity_is_repository_target_unit_and_head(self):
         from factonio.verification.pause import resume_plan, verification_key
@@ -740,12 +749,13 @@ class TestOneCardCreationPoint(unittest.TestCase):
         from factonio import trail
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A, spawn_build_card, start_workstream
+        from factonio.orchestrator import pause_resume as R
 
         with isolated_hermes_home(stores=True) as home:
             entry = _register_repo(home)[1]
             path = trail.trail_db_path()
             path.unlink()  # a fresh install: an initialized board, no Factonio Card, no trail.db
-            for refused in (A.pause_workstream, A.resume_workstream):
+            for refused in (A.pause_workstream, R.resume_workstream):
                 with self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is missing"):
                     refused(WS)
             with self.assertRaisesRegex(StateUnknown, "state_unknown"):
@@ -928,14 +938,14 @@ class TestOneCardCreationPoint(unittest.TestCase):
 class TestResumeIsIdempotent(unittest.TestCase):
     def test_concurrent_and_repeated_resume_record_one_row(self):
         """UC3: one row, one decision id, the queued Card released once."""
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         with isolated_hermes_home(stores=True):
             with _board() as conn:
                 queued = _create(conn, "[build] queued")
             A.pause_workstream(WS)
-            results = _run_concurrently(*[partial(A.resume_workstream, WS)] * 4)
-            again = A.resume_workstream(WS)
+            results = _run_concurrently(*[partial(R.resume_workstream, WS)] * 4)
+            again = R.resume_workstream(WS)
             self.assertEqual(len(_rows("resume_workstream")), 1)
             self.assertEqual(sorted(r["already_resumed"] for r in results), [False, True, True, True])
             self.assertEqual({r["decision_id"] for r in [*results, again]}, {_rows("resume_workstream")[0]["id"]})
@@ -945,13 +955,13 @@ class TestResumeIsIdempotent(unittest.TestCase):
 
     def test_resume_with_a_verification_due_starts_one_round_and_repeats_start_nothing(self):
         """UC3: the Build finished during the pause at a head that is still current."""
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_resume as R
 
         with _paused_with_finished_build() as ctx:
-            first = A.resume_workstream(WS)
+            first = R.resume_workstream(WS)
             self.assertEqual((first["ok"], [c["phase"] for c in first["started"]]),
                              (True, ["verify-code", "verify-behavior"]))
-            repeats = [A.resume_workstream(WS), *_run_concurrently(*[partial(A.resume_workstream, WS)] * 2)]
+            repeats = [R.resume_workstream(WS), *_run_concurrently(*[partial(R.resume_workstream, WS)] * 2)]
             self.assertEqual({(r["already_resumed"], r["decision_id"], len(r["started"])) for r in repeats},
                              {(True, first["decision_id"], 0)})
             self.assertEqual(([(c["head_sha"], c["unit"]) for c in ctx["calls"]], len(_rows("resume_workstream"))),
@@ -963,8 +973,9 @@ class TestResumeIsIdempotent(unittest.TestCase):
         crash after one unblock leaves the hold open (round R1 held) and status Paused. The next resume archives R1,
         starts one fresh round R2, finishes the unblocks and writes no second row."""
         from hermes_cli import kanban_db as kb
+        from factonio.orchestrator import pause_resume as R
 
-        from factonio.orchestrator import pause_actions as A, spawn_build_card
+        from factonio.orchestrator import spawn_build_card
         from factonio.orchestrator.panel import workstream_status
 
         real = kb.unblock_task
@@ -982,7 +993,7 @@ class TestResumeIsIdempotent(unittest.TestCase):
                 return real(conn, task_id)
 
             with mock.patch.object(kb, "unblock_task", side_effect=crash_on_second):
-                crashed = A.resume_workstream(WS)
+                crashed = R.resume_workstream(WS)
             self.assertEqual((crashed["ok"], crashed["paused"], crashed["resume_incomplete"], crashed["blocked_by"]),
                              (False, True, True, "state_unknown"))
             self.assertIn("crash between unblocks", crashed["error"])
@@ -993,7 +1004,7 @@ class TestResumeIsIdempotent(unittest.TestCase):
             self.assertTrue(workstream_status(workstream=WS)["paused"])
             with self.assertRaisesRegex(ValueError, "is paused"):
                 spawn_build_card(ctx["entry"]["slug"], WS, "u", "body")
-            again = A.resume_workstream(WS)
+            again = R.resume_workstream(WS)
             self.assertEqual((again["ok"], again["already_resumed"], len(_rows("resume_workstream"))), (True, False, 1))
             self.assertEqual(sorted(i["card_id"] for i in again["invalidated"]), sorted(first_round))
             self.assertEqual([_status(c) for c in [*first_round, *stopped]], ["archived"] * 2 + ["ready"] * 2)
@@ -1046,7 +1057,7 @@ class TestPauseIsBoardScoped(unittest.TestCase):
 
         from factonio.config.config import kanban_spawn_lock
         from factonio.foundation import store_kanban as sk
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         with isolated_hermes_home(stores=True):
             create_board("other")
@@ -1065,17 +1076,17 @@ class TestPauseIsBoardScoped(unittest.TestCase):
             with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
                     self.assertRaisesRegex(sk.CardCreationRefused, "is paused"):
                 sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
-            wrong = A.resume_workstream(WS, board="other")
+            wrong = R.resume_workstream(WS, board="other")
             self.assertEqual((wrong["ok"], wrong["paused"], _rows("resume_workstream"), _status(held)),
                              (False, True, [], "todo"))
             self.assertIn("board", wrong["error"])
-            with mock.patch.object(A, "release_holds", side_effect=OSError("disk I/O error")):
-                self.assertTrue(A.resume_workstream(WS)["resume_incomplete"])  # recorded, hold still open
+            with mock.patch.object(R, "release_holds", side_effect=OSError("disk I/O error")):
+                self.assertTrue(R.resume_workstream(WS)["resume_incomplete"])  # recorded, hold still open
             with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
                     self.assertRaisesRegex(sk.CardCreationRefused, "is paused"):
                 sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
             self.assertEqual(A.pause_workstream(WS, board="other")["decision_id"], paused["decision_id"])
-            done = A.resume_workstream(WS)
+            done = R.resume_workstream(WS)
             self.assertEqual((done["ok"], _status(held)), (True, "ready"))
             self.assertEqual(_rows("resume_workstream")[0]["evidence"]["board"], row["evidence"]["board"])
             # One board per Workstream (owner decision d_26a3bed82418): the resume entry keeps it on its board.
@@ -1091,7 +1102,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
         their reason recorded on the Card; one fresh full round starts at the Build's recorded head."""
         from hermes_cli import kanban_db as kb
 
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
         from factonio.verification.pause import invalidated_reason
 
         with isolated_hermes_home(stores=True) as home:
@@ -1113,8 +1124,8 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                 return _fake_round(entry, kw)
 
             with mock.patch("factonio.orchestrator.spawn_verification_pair", side_effect=spawn):
-                res = A.resume_workstream(WS)
-                again = A.resume_workstream(WS)
+                res = R.resume_workstream(WS)
+                again = R.resume_workstream(WS)
             self.assertTrue(res["ok"], res)
             reason = invalidated_reason(decision)
             self.assertEqual(res["invalidated"], [{"card_id": stale, "reason": reason},
@@ -1130,7 +1141,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
     def test_pause_between_a_build_and_its_verify(self):
         """UC2: `verify` exits 1 naming the pause; resume starts exactly one real round for the Build's head."""
         from factonio.entrypoints.commands_workstreams import handle_verify
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         def verify_cards() -> list[tuple[str, str]]:
             with _board() as conn:
@@ -1152,10 +1163,10 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                 handle_verify(args, True, PLUGIN_ROOT)
             self.assertEqual((cm.exception.code, verify_cards()), (1, []))
             self.assertIn(f"paused (decision {decision})", json.loads(out.getvalue())["error"])
-            res = A.resume_workstream(WS)
+            res = R.resume_workstream(WS)
             self.assertEqual((res["ok"], verify_cards()),
                              (True, [("[verify:code]", "ready"), ("[verify:behavior]", "ready")]))
-            self.assertEqual((A.resume_workstream(WS)["started"], len(verify_cards())), ([], 2))
+            self.assertEqual((R.resume_workstream(WS)["started"], len(verify_cards())), ([], 2))
 
 
     def test_a_build_without_a_head_reads_its_branch_and_refuses_while_it_is_gone(self):
@@ -1165,7 +1176,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
         from hermes_cli import kanban_db as kb
 
         from factonio.foundation.vocabulary import StateUnknown
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         with isolated_hermes_home(stores=True) as home:
             repo, entry = _register_repo(home)
@@ -1179,21 +1190,21 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                                  metadata={"branch": "feat/n", "repo": entry["repo"]})
             before = _rows("pause_workstream") + _rows("resume_workstream")
             with self.assertRaisesRegex(StateUnknown, f"state_unknown: .*build {build} recorded no head") as refused:
-                A.resume_workstream(WS)
+                R.resume_workstream(WS)
             self.assertEqual((refused.exception.blocked_by, refused.exception.workstream), ("state_unknown", WS))
             self.assertEqual((_rows("pause_workstream") + _rows("resume_workstream"), _status(held), len(_open_holds())),
                              (before, "todo", 1))
             head = _branch(repo, "feat/n")
             with mock.patch("factonio.orchestrator.spawn_verification_pair",
                             side_effect=lambda _r, _w, **kw: _fake_round(entry, kw)) as spawn:
-                done = A.resume_workstream(WS)
+                done = R.resume_workstream(WS)
             self.assertEqual((done["ok"], _status(held), spawn.call_args.kwargs["head_sha"]), (True, "archived", head))
 
     def test_two_units_at_one_commit_each_get_their_own_round(self):
         """UC15: Unit B's completed round at the same commit does not stand in for Unit A's."""
         from hermes_cli import kanban_db as kb
 
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_resume as R
 
         with _paused_with_finished_build("unit-a") as ctx:
             with _board() as conn:
@@ -1201,7 +1212,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                 kb.claim_task(conn, other)
             _finish_build(other, ctx["entry"], "feat/c", ctx["head"])
             _fake_round(ctx["entry"], {"branch": "feat/c", "head_sha": ctx["head"], "unit": "unit-b"}, done=True)
-            res = A.resume_workstream(WS)
+            res = R.resume_workstream(WS)
             self.assertEqual([(c["unit"], c["head_sha"]) for c in ctx["calls"]], [("unit-a", ctx["head"])])
             self.assertEqual([c["phase"] for c in res["started"]], ["verify-code", "verify-behavior"])
 
@@ -1210,7 +1221,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
         not, so its Unit gets a fresh round."""
         from hermes_cli import kanban_db as kb
 
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_resume as R
 
         for variant in ("partial", "unfinished"):
             with self.subTest(variant=variant), _paused_with_finished_build() as ctx:
@@ -1222,7 +1233,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                     else:  # its Code Check was reopened: not every required Card is done
                         conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (first["verify_code_task_id"],))
                         conn.commit()
-                A.resume_workstream(WS)
+                R.resume_workstream(WS)
                 self.assertEqual([c["head_sha"] for c in ctx["calls"]], [ctx["head"]])
 
     def test_a_verify_card_blocked_during_the_pause_is_archived_never_unblocked(self):
@@ -1231,7 +1242,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
         fresh round targets h2."""
         from hermes_cli import kanban_db as kb
 
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         with isolated_hermes_home(stores=True) as home:
             repo, entry = _register_repo(home)
@@ -1248,7 +1259,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
             _finish_build(build, entry, "feat/u", h2)
             with mock.patch("factonio.orchestrator.spawn_verification_pair",
                             side_effect=lambda _r, _w, **kw: _fake_round(entry, kw)) as spawn:
-                res = A.resume_workstream(WS)
+                res = R.resume_workstream(WS)
             self.assertTrue(res["ok"], res)
             self.assertEqual(([i["card_id"] for i in res["invalidated"]], res["unblocked"], _status(check)),
                              ([check], [], "archived"))
@@ -1258,7 +1269,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
     def test_a_half_created_round_is_archived_and_replaced_by_one_full_round(self):
         """UC23: an ordinary Verify created Code Check C0 for h, then failed before its Behavior Check (no
         ``spawn_verify`` row); C0 was held. Resume archives C0 and creates one fresh pair for h, released together."""
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         with isolated_hermes_home(stores=True) as home:
             repo, entry = _register_repo(home)
@@ -1269,7 +1280,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
             with _board() as conn:
                 half = _verify_card(conn, entry, "feat", head)
             A.pause_workstream(WS)
-            res = A.resume_workstream(WS)
+            res = R.resume_workstream(WS)
             self.assertTrue(res["ok"], res)
             self.assertEqual(([i["card_id"] for i in res["invalidated"]], _status(half)), ([half], "archived"))
             self.assertEqual(sorted((c["title"].split()[0], c["status"]) for c in _verify_cards()),
@@ -1279,7 +1290,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
     def test_a_verify_card_that_appears_while_resume_runs_is_archived_before_release(self):
         from hermes_cli import kanban_db as kb
 
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_resume as R
 
         with _paused_with_finished_build() as ctx:
             late: list[str] = []
@@ -1291,7 +1302,7 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                 return _fake_round(ctx["entry"], kw)
 
             with mock.patch("factonio.orchestrator.spawn_verification_pair", side_effect=spawn):
-                res = A.resume_workstream(WS)
+                res = R.resume_workstream(WS)
             self.assertEqual((res["ok"], _status(late[0])), (True, "archived"))
             self.assertIn(late[0], [i["card_id"] for i in res["invalidated"]])
             self.assertEqual(len(_verify_cards()), 2)
@@ -1301,14 +1312,14 @@ class TestResumeGrantsNoApproval(unittest.TestCase):
     def test_resume_writes_no_approval_and_reports_pending(self):
         """UC21: every pending decision stays pending, and resume reads no earlier resume's evidence."""
         from factonio import trail
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         with isolated_hermes_home(stores=True):
             with _board() as conn:
                 _create(conn, "[build] queued")
             A.pause_workstream(WS)
-            with mock.patch.object(A, "_pending_decisions", return_value=2):
-                res = A.resume_workstream(WS)
+            with mock.patch.object(R, "_pending_decisions", return_value=2):
+                res = R.resume_workstream(WS)
             self.assertEqual(res["pending_decisions"], 2)
             self.assertTrue(any("approved none" in s for s in res["next_steps"]))
             names = {r["decision"] for r in trail.query_decisions(workstream=WS, limit=500)}
@@ -1317,13 +1328,13 @@ class TestResumeGrantsNoApproval(unittest.TestCase):
 
 class TestOwnerOnlyAndCli(unittest.TestCase):
     def test_worker_context_refuses_with_no_state_change(self):
-        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
 
         with isolated_hermes_home(stores=True):
             with _board() as conn:
                 queued = _create(conn, "[build] queued")
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
-                for fn in (A.pause_workstream, A.resume_workstream):
+                for fn in (A.pause_workstream, R.resume_workstream):
                     res = fn(WS)
                     self.assertFalse(res["ok"])
                     self.assertIn("owner-only", res["error"])

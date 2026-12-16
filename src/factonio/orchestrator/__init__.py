@@ -139,7 +139,8 @@ from .contracts import IMPL_PREFLIGHT_COMMANDS, FormalContractEntry
 from .design import spawn_design_card
 from .guards import workstream_closure_status
 from .panel import evaluate_verification_panel, workstream_status
-from .pause_actions import pause_workstream, resume_workstream
+from .pause_actions import pause_workstream
+from .pause_resume import resume_workstream
 from .mechanical_verify import run_mechanical_verify
 from .start import RECALL_SECTION_MAX_CHARS, start_workstream
 from .verify import spawn_verification_pair

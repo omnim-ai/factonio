@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any, Collection, Mapping, Optional, Sequence
 
 from ..foundation.validators import is_full_sha
+from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
 from ..foundation.vocabulary import (
     PAUSE_WORKSTREAM_DECISION,
     RESUME_WORKSTREAM_DECISION,
@@ -32,6 +33,19 @@ FORGE_DECISIONS: Mapping[str, frozenset[str]] = {
     "restack_change": frozenset({"continuous", "reverify_required"}),
 }
 TERMINAL_STATUSES = frozenset({"done", "archived"})
+# The result the owner's resume completes a pause's hold Card with: only such a hold marks that resume finished.
+HOLD_RELEASED_RESULT = "resumed"
+FORMAL_SKILL, FORMAL_TITLE = "factonio:verify-formal", "[verify:formal]"
+
+
+def card_phase(task: Mapping[str, Any]) -> str:
+    """`classify_phase`, plus the Formal Check (skill ``factonio:verify-formal`` or a ``[verify:formal]`` title), which
+    the panel classifier leaves ``other``: resume archives a Formal Check like every other Verify Card."""
+    phase = classify_phase(dict(task))
+    if phase != "other":
+        return phase
+    formal = FORMAL_SKILL in {s.lower() for s in parse_json_list(task.get("skills"))}
+    return "verify-formal" if formal or str(task.get("title") or "").lower().startswith(FORMAL_TITLE) else phase
 
 
 def invalidated_reason(pause_id: Any) -> str:
@@ -47,19 +61,21 @@ def resumed_pause_id(row: Mapping[str, Any]) -> Optional[str]:
     return pause if row.get("decision") == RESUME_WORKSTREAM_DECISION and isinstance(pause, str) and pause else None
 
 
-def pause_state(rows: Sequence[Mapping[str, Any]], open_hold_pauses: Collection[str] = ()) -> dict[str, Any]:
+def pause_state(rows: Sequence[Mapping[str, Any]], open_hold_pauses: Collection[str] = (),
+                released_pauses: Collection[str] = ()) -> dict[str, Any]:
     """``{paused, decision}`` from one Workstream's Trail rows, newest first: the first pause / resume row decides;
     other decisions are ignored. ``decision`` is that row (``None`` when the Workstream was never paused).
 
-    Resume commits its row before it creates or releases anything and completes the pause's hold Card last, so a
-    resume row whose pause still has an open hold Card (``open_hold_pauses``: the pause ids of the open hold Cards on
-    the pause's board) is a resume that has not finished: the Workstream stays paused, with ``resuming`` naming that
-    pause id, until the owner's next resume finishes it."""
+    Resume commits its row before it creates or releases anything and completes the pause's hold Card last (with
+    `HOLD_RELEASED_RESULT`), so a resume row whose pause has no hold Card completed that way (``released_pauses``),
+    or still has an open one (``open_hold_pauses``), is a resume that has not finished: the Workstream stays paused,
+    with ``resuming`` naming that pause id, until the owner's next resume finishes it. A hold someone archived or
+    completed by hand, or a missing one, never reads as a finished resume."""
     for row in rows:
         name = row.get("decision")
         if name in WORKSTREAM_PAUSE_DECISIONS:
             resumed = resumed_pause_id(row)
-            if resumed is not None and resumed in open_hold_pauses:
+            if resumed is not None and (resumed in open_hold_pauses or resumed not in released_pauses):
                 return {"paused": True, "decision": row, "resuming": resumed}
             return {"paused": name == PAUSE_WORKSTREAM_DECISION, "decision": row}
     return {"paused": False, "decision": None}
@@ -83,21 +99,48 @@ def _required_reviewer_ids(evidence: Mapping[str, Any]) -> list[Any]:
     return [r.get("card_id") for r in reviewers if r.get("role") == "required"]
 
 
+def _first_id(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
+    """The first present id among ``keys`` (canonical first, then legacy)."""
+    return next((mapping[k] for k in keys if mapping.get(k) is not None), None)
+
+
+def _lane_ids(evidence: Mapping[str, Any]) -> Optional[list[Any]]:
+    """The built-in lane Card ids of a ``spawn_verify`` row (canonical or legacy keys), ``None`` when its roster is
+    malformed: a high-rigor round needs at least two Panel lanes, each a mapping."""
+    lanes = evidence.get("panel_lanes")
+    if lanes is not None or evidence.get("rigor") == "high":
+        if not isinstance(lanes, list) or len(lanes) < 2 or not all(isinstance(lane, Mapping) for lane in lanes):
+            return None
+        return [i for lane in lanes for i in (_first_id(lane, CODE_TASK_KEYS), _first_id(lane, BEHAVIOR_TASK_KEYS))]
+    ids = [_first_id(evidence, CODE_TASK_KEYS)]
+    if evidence.get("blackbox_mode") != "mechanical_only":
+        ids.append(_first_id(evidence, BEHAVIOR_TASK_KEYS))
+    return ids
+
+
 def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
     """Every Card a recorded Verification round (``spawn_verify`` evidence) requires: the Code Check, the Behavior
     Check unless a Mechanical Checks receipt replaced it, both Cards of every Panel lane, and every required reviewer
-    on its specialist roster; ``None`` when one is missing (a partial round never counts as started)."""
+    on its specialist roster, read from the canonical or the legacy keys; ``None`` when one is missing, the roster is
+    malformed or two lanes name the same Card (a partial round never counts as started)."""
+    lanes = _lane_ids(evidence)
+    ids = None if lanes is None else [*lanes, *_required_reviewer_ids(evidence)]
+    if ids is None or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        return None
+    return [str(i) for i in ids]
+
+
+def round_lane_ids(evidence: Mapping[str, Any]) -> list[str]:
+    """Every Card id a ``spawn_verify`` row names, whole or partial (lanes and reviewers): what a superseded round
+    leaves on the board."""
     lanes = evidence.get("panel_lanes")
-    if isinstance(lanes, list) and lanes:
-        pairs = [(lane.get("verify_code_task_id"), lane.get("verify_behavior_task_id"))
-                 for lane in lanes if isinstance(lane, Mapping)]
-        ids = [i for pair in pairs for i in pair] if len(pairs) == len(lanes) else [None]
-    else:
-        ids = [evidence.get("verify_code_task_id")]
-        if evidence.get("blackbox_mode") != "mechanical_only":
-            ids.append(evidence.get("verify_behavior_task_id"))
-    ids.extend(_required_reviewer_ids(evidence))
-    return [str(i) for i in ids] if all(isinstance(i, str) and i for i in ids) else None
+    found = [_first_id(lane, keys) for lane in lanes if isinstance(lane, Mapping)
+             for keys in (CODE_TASK_KEYS, BEHAVIOR_TASK_KEYS)] if isinstance(lanes, list) else []
+    found += [_first_id(evidence, CODE_TASK_KEYS), _first_id(evidence, BEHAVIOR_TASK_KEYS)]
+    roster = evidence.get("specialists")
+    reviewers = roster.get("reviewers") if isinstance(roster, Mapping) else None
+    found += [r.get("card_id") for r in reviewers if isinstance(r, Mapping)] if isinstance(reviewers, list) else []
+    return list(dict.fromkeys(str(i) for i in found if isinstance(i, str) and i))
 
 
 def _head(value: Any) -> Optional[str]:
@@ -124,6 +167,29 @@ def verification_key(fact: Mapping[str, Any], head: Any) -> Optional[tuple[Any, 
     if sha is None or target is None:
         return None
     return (_repo(fact), *target, fact.get("unit"), sha)
+
+
+def _text(value: Any) -> Optional[str]:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def build_target(pr: Optional[Mapping[str, Any]], local: Optional[Mapping[str, Any]], handoff: Mapping[str, Any]
+                 ) -> dict[str, Any]:
+    """The target a done Build is verified at, ``{branch, pr_number, base_branch, repo, head_sha}``, from structured
+    facts first: ``local`` (its stamped or handoff local target, with its base) and ``pr`` (`card_targets`), except
+    that a branch its newest handoff names without Change metadata outranks a Change reference `card_targets` only
+    read from free text (an issue in the title is no Change). ``head_sha`` is ``None`` when none was recorded."""
+    branch = _text(handoff.get("branch"))
+    if local is None and branch is not None and not has_pr_metadata(handoff):
+        pr, local = None, {"branch": branch, "base_branch": _text(handoff.get("base_branch")), "head_sha": None}
+    repo = _text((local or pr or {}).get("repo")) or _text(handoff.get("repo"))
+    if local is not None:
+        return {"branch": local.get("branch"), "pr_number": None, "base_branch": local.get("base_branch"),
+                "repo": repo, "head_sha": _head(local.get("head_sha"))}
+    if pr is not None:
+        return {"branch": None, "pr_number": pr.get("number"), "base_branch": None, "repo": repo,
+                "head_sha": _head(handoff.get("head_sha"))}
+    return {"branch": None, "pr_number": None, "base_branch": None, "repo": repo, "head_sha": None}
 
 
 def newest_builds(builds: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -163,8 +229,12 @@ def needs_live_head(build: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
 
 def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: frozenset[tuple[Any, ...]],
                  failed: frozenset[tuple[Any, Any]]) -> tuple[str, Optional[str]]:
-    """``(start | skip | failed | unknown, head or reason)`` for the newest done Build of one Unit."""
-    if _target(build) is None or is_landed(build, facts.get("landed") or ()):
+    """``(start | skip | failed | unknown, head or reason)`` for the newest done Build of one Unit; a Build whose
+    target (branch or Change) is unknown cannot be verified, so it refuses rather than being skipped."""
+    if _target(build) is None:
+        return "unknown", (f"build {build.get('card_id')} recorded no target (branch or Change) to verify; record "
+                           "its target, then resume again")
+    if is_landed(build, facts.get("landed") or ()):
         return "skip", None
     head = recorded_head(build, facts.get("restacks") or ()) or _head(build.get("live_head"))
     if head is None:
@@ -188,6 +258,7 @@ def _plan_builds(facts: Mapping[str, Any], plan: dict[str, Any]) -> None:
         if verdict == "unknown":
             plan["unknown"].append(value)
         elif verdict == "failed":
+            plan["failed"].append(build["card_id"])
             plan["next_steps"].append(f"Mechanical Verification failed for build {build['card_id']} at its head; "
                                       "fix it before Verification can start.")
         elif verdict == "start":
@@ -196,28 +267,59 @@ def _plan_builds(facts: Mapping[str, Any], plan: dict[str, Any]) -> None:
                                   "base_branch": build.get("base_branch"), "unit": build.get("unit")})
 
 
+def _superseded(facts: Mapping[str, Any], plan: Mapping[str, Any]) -> list[dict[str, str]]:
+    """The ``done`` Cards of every recorded round, whole or partial, at the identity of a Unit that is due now: the
+    fresh round replaces them, so they are archived (their history stays), and no lane keeps two unarchived Cards
+    for one Unit and head."""
+    due = {verification_key(s, s["head_sha"]) for s in plan["start"]}
+    done = set(facts.get("done_verify") or ())
+    out = []
+    for row in facts.get("rounds") or ():
+        if verification_key(row, row.get("head_sha")) in due:
+            out += [{"card_id": c, "reason": SUPERSEDED_REASON} for c in row.get("card_ids") or () if c in done]
+    return list({o["card_id"]: o for o in out}.values())
+
+
+SUPERSEDED_REASON = ("Resume starts a fresh full Verification round for this Card's Unit and head; this Card belongs "
+                     "to an earlier round that never completed.")
+
+
 def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     """The resume decision over ``facts`` gathered now; ``state_unknown`` (with ``unknown`` reasons) refuses it.
 
     ``facts``: ``pause_id``; ``verify_cards`` (ids of every unfinished Verify Card) and ``own`` (those this resume
-    run created, never archived); ``held`` (ids of held non-Verification Cards); ``blocked`` (``card_id``,
-    ``block_reason`` of blocked non-Verification Cards); ``builds`` (`newest_builds` with ``card_id``, ``repo``,
-    ``branch`` / ``pr_number``, ``base_branch``, ``unit``, ``recorded_head``, ``completed_at`` and, only when
-    `needs_live_head`, ``live_head``); ``completed`` (``repo``, target, ``unit``, ``head_sha`` of each round whose
-    `round_card_ids` are all ``done``); ``landed``; ``restacks``; ``mv_failed`` (``head_sha``, ``unit``);
-    ``pending_decisions``. A Unit is due at its recorded head unless it landed or a completed round exists there.
-    Resume approves nothing: pending decisions are only reported.
+    run created, never archived); ``verify_blocked`` (``card_id``, ``block_reason`` of the blocked ones); ``held``
+    (ids of held non-Verification Cards); ``blocked`` (``card_id``, ``block_reason`` of blocked non-Verification
+    Cards); ``builds`` (`newest_builds` with ``card_id``, ``repo``, ``branch`` / ``pr_number``, ``base_branch``,
+    ``unit``, ``recorded_head``, ``completed_at`` and, only when `needs_live_head`, ``live_head``); ``completed``
+    (``repo``, target, ``unit``, ``head_sha`` of each round whose `round_card_ids` are all ``done``); ``rounds``
+    (every recorded round's identity and ``card_ids``) with ``done_verify`` (ids of the ``done`` Verify Cards);
+    ``landed``; ``restacks``; ``mv_failed`` (``head_sha``, ``unit``); ``pending_decisions``. A Unit is due at its
+    recorded head unless it landed or a completed round exists there. ``failed`` lists the Builds a recorded
+    Mechanical Verification failure keeps from a round. Resume approves nothing: pending decisions are only reported.
     """
     own, reason = set(facts.get("own") or ()), invalidated_reason(facts.get("pause_id"))
     stopped = [c["card_id"] for c in facts.get("blocked") or ()
                if str(c.get("block_reason") or "").startswith(PAUSE_BLOCK_PREFIX)]
     plan: dict[str, Any] = {
         "invalidated": [{"card_id": c, "reason": reason} for c in facts.get("verify_cards") or () if c not in own],
-        "released": list(facts.get("held") or ()), "start": [], "unknown": [], "next_steps": [], "unblock": stopped}
+        "released": list(facts.get("held") or ()), "start": [], "failed": [], "unknown": [], "next_steps": [],
+        "unblock": stopped}
     _plan_builds(facts, plan)
+    plan["invalidated"] += _superseded(facts, plan)
+    archived = {i["card_id"] for i in plan["invalidated"]}
+    plan["next_steps"] += [f"Verify Card {c['card_id']} was blocked waiting for the owner ({c['block_reason']}); "
+                           "resume archived it, and its Unit's fresh round replaces that request."
+                           for c in facts.get("verify_blocked") or () if c["card_id"] in archived
+                           and c.get("block_reason") and not str(c["block_reason"]).startswith(PAUSE_BLOCK_PREFIX)]
     plan["pending_decisions"] = _pending(facts.get("pending_decisions"), plan)
     plan["state_unknown"] = bool(plan["unknown"])
     return plan
+
+
+def pending_step(pending: int) -> Optional[str]:
+    """The ``next_steps`` line for ``pending`` waiting owner decisions (``None`` when there are none)."""
+    return f"{pending} owner decision(s) are still waiting; resuming approved none of them." if pending else None
 
 
 def _pending(pending: Any, plan: dict[str, Any]) -> int:
@@ -225,14 +327,15 @@ def _pending(pending: Any, plan: dict[str, Any]) -> int:
     if type(pending) is not int or pending < 0:
         plan["unknown"].append("the pending owner decisions cannot be counted")
         return 0
-    if pending:
-        plan["next_steps"].append(f"{pending} owner decision(s) are still waiting; resuming approved none of them.")
+    step = pending_step(pending)
+    if step:
+        plan["next_steps"].append(step)
     return pending
 
 
 def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict[str, Any]]:
-    """Forge writes the Trail recorded at or after ``since`` (ISO-8601), newest first, as
-    ``{card_id, kind, url, head_sha}``; refused or failed attempts sent nothing and are skipped."""
+    """Forge writes the Trail recorded at or after ``since`` (ISO-8601; ``""``: all), newest first, as
+    ``{card_id, kind, url, head_sha}``; refused or failed attempts and dry runs sent nothing and are skipped."""
     out = []
     for row in sorted(rows, key=lambda r: str(r.get("ts") or ""), reverse=True):
         sent = FORGE_DECISIONS.get(str(row.get("decision") or ""))
@@ -240,6 +343,8 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
             continue
         raw = row.get("evidence")
         evidence: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+        if evidence.get("dry_run") not in (None, False):
+            continue  # a dry run sent nothing
         head = evidence.get("head_sha") or evidence.get("new_head_sha")
         out.append({"card_id": row.get("card_id") or None, "kind": row["decision"],
                     "url": evidence.get("url") if isinstance(evidence.get("url"), str) else None,
@@ -248,8 +353,9 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
 
 
 __all__ = [
-    "FORGE_DECISIONS", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION", "RESUME_WORKSTREAM_DECISION",
-    "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "forge_operations", "invalidated_reason", "is_landed", "needs_live_head",
-    "newest_builds", "pause_refusal", "pause_state", "recorded_head", "resume_plan", "resumed_pause_id",
-    "round_card_ids", "verification_key",
+    "FORGE_DECISIONS", "HOLD_RELEASED_RESULT", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
+    "RESUME_WORKSTREAM_DECISION", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_target", "card_phase",
+    "forge_operations", "invalidated_reason", "is_landed", "needs_live_head", "newest_builds", "pause_refusal",
+    "pause_state", "pending_step", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
+    "round_lane_ids", "verification_key",
 ]
