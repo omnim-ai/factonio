@@ -620,6 +620,31 @@ class TestSpecialistReviewEvidence(unittest.TestCase):
         self.assertEqual((batch["a"]["state"], batch["b"]["state"]), ("blocked", "not_applicable"))
         self.assertIn("kanban.db could not be read", batch["a"]["reason"])
 
+    def test_a_batch_rostering_more_cards_than_the_bind_limit_decides_each_target_as_alone(self):
+        # PR #516 review: the cross-target Card read must chunk its ids, never exceed SQLite's bind-variable limit.
+        from factonio.config.config import list_repos
+        from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
+        from factonio.repos import specialist_gate as sg
+        from factonio.trail.store import query_trail_ro, resolve_db_path
+
+        limit, rounds = 500, 140  # per target 2 * 140 = 280 ids fit the limit; both targets (560) exceed it
+        for pr in (21, 22):
+            for n in range(rounds - 1):
+                _round(POLICY, pr=pr, ids={"sdk": f"t_old{pr}_{n}a", "maint": f"t_old{pr}_{n}b"})
+            _finish(_round(POLICY, pr=pr)["sdk"], "pass", "sdk")
+        requests: dict[str, dict[str, Any]] = {
+            str(pr): {"repo": REPO, "target": {"pr_number": pr}, "live_head": SHA, "target_base": "main"}
+            for pr in (21, 22)}
+        kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+        assert kconn is not None
+        kconn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+        with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):
+            batch = sg.specialist_reviews(requests, list_repos(), trail_conn=tconn, kanban_conn=kconn)
+        alone = {k: sg.specialist_review(REPO, r["target"], live_head=SHA, target_base="main")
+                 for k, r in requests.items()}
+        self.assertEqual([(r["state"], len(r["history"])) for r in batch.values()], [("pass", rounds - 1)] * 2)
+        self.assertEqual(batch, alone)
+
     def test_titles_and_built_in_cards_never_stand_in(self):
         from tests.test_merge_method_and_ask_defaults import _verify_card
 

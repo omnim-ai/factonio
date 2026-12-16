@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
-from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
+from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
 from ..foundation.validators import FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number
 from ..trail.audit import ACTIVE_DV_SQL, evidence_rowids
@@ -340,9 +340,8 @@ def _cards_of(tasks: list[dict[str, Any]], runs: Mapping[str, Any], owners: Mapp
 
 def _card_rows(conn: sqlite3.Connection, card_ids: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     available = table_columns(conn, "tasks", strict=True)
-    marks = ",".join("?" for _ in card_ids)
-    tasks = [dict(r) for r in conn.execute(
-        f"SELECT {select_list(_CARD_COLUMNS, available)} FROM tasks WHERE id IN ({marks})", card_ids)]
+    tasks = [dict(r) for r in chunked_in_query(
+        conn, f"SELECT {select_list(_CARD_COLUMNS, available)} FROM tasks WHERE id IN ({{placeholders}})", card_ids)]
     return tasks, load_runs_by_task(conn, [t["id"] for t in tasks])
 
 
