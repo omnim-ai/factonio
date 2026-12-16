@@ -410,6 +410,20 @@ class TestHistoryContracts(unittest.TestCase):
                 else:
                     self.assertTrue(all(name in f["reason"] for f in found), found)
 
+    def test_the_hook_command_finds_factonio_without_pythonpath(self) -> None:
+        # Harness hooks run the bare command; the parent validates contracts with `factonio` before seeding anything.
+        src = (PLUGIN_ROOT / "src").resolve()
+        env = _env(FACTONIO_JOURNEY_CONTRACTS="[]")
+        env["PYTHONPATH"] = os.pathsep.join(p for p in env.get("PYTHONPATH", "").split(os.pathsep)
+                                            if p and Path(p).resolve() != src)
+        with tempfile.TemporaryDirectory(prefix="factonio-history-path-") as tmp:
+            run = subprocess.run([sys.executable, str(HISTORY_PROBE), "measure", "--scale", "smoke", "--out",
+                                  str(Path(tmp) / "e.json")], cwd=PLUGIN_ROOT, env=env, capture_output=True,
+                                 text=True, timeout=120, check=False)
+        self.assertNotIn("ModuleNotFoundError", run.stderr)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("command refused or failed", run.stderr)
+
     def test_samples_just_under_3000_ms_meet_and_one_sample_at_exactly_3000_ms_misses(self) -> None:
         _, hook = _history_hooks()
         contracts = [(hook["name"], validate_journey(raw)) for raw in hook["report"]["journeys"]]

@@ -25,6 +25,9 @@ from unittest.mock import patch
 from cold_sidebar_probe import PAGE_LIMIT, ROOT, _client, _get, head_sha, home_env
 from history_workload import SCALES, mutate, seed
 
+# Harness hooks run this file without PYTHONPATH; the parent itself validates contracts with `factonio`.
+sys.path.insert(0, str(ROOT / "src"))
+
 PROPOSAL = ROOT / "docs/examples/journey-contracts/factonio-sidebar-history.json"
 KINDS = {"first-useful": "first-useful", "complete": "complete", "concurrent-batch": "batch"}
 CASES = ("restart-1x", "restart-2x", "rebuild-1x", "rebuild-2x")
