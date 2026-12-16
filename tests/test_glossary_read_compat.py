@@ -474,6 +474,11 @@ class TestCanonicalEvidenceKeys(unittest.TestCase):
 
 
 class TestUnitRetries(unittest.TestCase):
+    def test_cli_outcome_regression(self):
+        from tests.outcome_regression import check_cli_outcome
+
+        check_cli_outcome(self, "retry-budget")
+
     def test_repeat_build_cards_and_runs_unify(self):
         tasks = [
             _card("a", unit="u1", created=1),
