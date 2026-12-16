@@ -299,7 +299,7 @@ class TestPauseStateUnknown(unittest.TestCase):
 
         from factonio import trail
         from factonio.entrypoints.commands import handle_cli, setup_parser
-        from factonio.orchestrator import pause_actions as A, pause_resume as R
+        from factonio.orchestrator import pause_resume as R
 
         if os.geteuid() == 0:
             self.skipTest("root writes a mode-0444 file")
@@ -335,7 +335,7 @@ class TestPauseStateUnknown(unittest.TestCase):
                         before = (list(conn.iterdump()), _open_holds(), trail.query_decisions(limit=500))
                     out = io.StringIO()
                     with _unwritable_trail(trail.trail_db_path(), damage), \
-                            mock.patch.object(A, "in_worker_context", return_value=False), \
+                            mock.patch("factonio.orchestrator.pause_owner.in_worker_context", return_value=False), \
                             contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
                             self.assertRaises(SystemExit) as caught:
                         handle_cli(parser.parse_args([command, ws, "--json"]), PLUGIN_ROOT)
@@ -356,7 +356,6 @@ class TestPauseStateUnknown(unittest.TestCase):
 
         from factonio import trail
         from factonio.entrypoints.commands import handle_cli, setup_parser
-        from factonio.orchestrator import pause_actions as A
 
         if os.geteuid() == 0:
             self.skipTest("root writes a mode-0444 file")
@@ -366,7 +365,7 @@ class TestPauseStateUnknown(unittest.TestCase):
             with _board() as conn:
                 _create(conn, "[build] other queued", ws=OTHER)
             with _unwritable_trail(trail.trail_db_path(), "mode0444"), \
-                    mock.patch.object(A, "in_worker_context", return_value=False):
+                    mock.patch("factonio.orchestrator.pause_owner.in_worker_context", return_value=False):
                 for argv in (("pause", OTHER), ("resume", WS)):
                     for fmt in (("--json",), ()):
                         with self.subTest(argv=argv[0], json=bool(fmt)):
@@ -424,14 +423,13 @@ class TestTrailFaultsRefuseEveryCardCreatingCommand(unittest.TestCase):
         from factonio import trail
         from factonio.entrypoints.agent_tools import TOOL_SPECS, _json_tool_handler
         from factonio.entrypoints.commands import handle_cli, setup_parser
-        from factonio.orchestrator import pause_actions as A
 
         if os.geteuid() == 0:
             self.skipTest("root writes a mode-0444 file")
         parser = argparse.ArgumentParser(prog="hermes factonio")
         setup_parser(parser)
         tools = {spec.name: _json_tool_handler(spec) for spec in TOOL_SPECS}
-        with _paused_finished_feature() as ctx, mock.patch.object(A, "in_worker_context", return_value=False):
+        with _paused_finished_feature() as ctx, mock.patch("factonio.orchestrator.pause_owner.in_worker_context", return_value=False):
             slug = ctx["entry"]["slug"]
             with _board() as conn:
                 _create(conn, "[build] other queued", ws=OTHER)
@@ -561,11 +559,12 @@ class TestResumeIncomplete(unittest.TestCase):
         append refuses ``state_unknown`` with the hold open, no Card created and no row; the next resume finishes."""
         from factonio import trail
         from factonio.foundation.vocabulary import StateUnknown
-        from factonio.orchestrator import pause_actions as A, pause_resume as R
+        from factonio.orchestrator import pause_resume as R
+        from factonio.orchestrator import pause_owner as O
 
         for damage in ("commit", "locked") + (() if os.geteuid() == 0 else ("mode0444",)):
             with self.subTest(damage=damage), _paused_finished_feature() as ctx, contextlib.ExitStack() as faults:
-                real, holds = A.log_decision_once, _open_holds()
+                real, holds = O.log_decision_once, _open_holds()
 
                 def append(*args: Any, _damage: str = damage, _faults: Any = faults, _real: Any = real,
                            **kw: Any) -> Any:
@@ -573,7 +572,7 @@ class TestResumeIncomplete(unittest.TestCase):
                                           else _unwritable_trail(trail.trail_db_path(), _damage))
                     return _real(*args, **kw)
 
-                with mock.patch.object(A, "log_decision_once", side_effect=append), \
+                with mock.patch("factonio.orchestrator.pause_owner.log_decision_once", side_effect=append), \
                         self.assertRaisesRegex(StateUnknown, "state_unknown: .*trail.db"):
                     R.resume_workstream(WS)
                 faults.close()
@@ -1105,6 +1104,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
         (``target=side_effect``) apply: the first changes nothing, the repeated one keeps the recorded hold."""
         from hermes_cli import kanban_db as kb
 
+        from factonio import orchestrator
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A
 
@@ -1119,7 +1119,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                 before, holds, rows = _work_board(), _open_holds(), len(_rows("pause_workstream"))
                 with self.subTest(repeated=repeated), contextlib.ExitStack() as stack:
                     for target, effect in patches.items():
-                        owner = kb if target == "link_tasks" else A
+                        owner = {"link_tasks": kb, "needs_you_total": orchestrator}.get(target, A)
                         stack.enter_context(mock.patch.object(owner, target, side_effect=effect))
                     with self.assertRaisesRegex(StateUnknown, pattern) as refused:
                         A.pause_workstream(WS)
@@ -1153,6 +1153,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
         from factonio import trail
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_owner as O
         from factonio.orchestrator import pause_resume as R
 
         def empty(path: Path) -> None:
@@ -1169,7 +1170,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                     _create(conn, "[build] queued")
                 if action == "resume":
                     A.pause_workstream(WS)
-                before, aside, real = _work_board(), home / "aside", A.log_decision_once
+                before, aside, real = _work_board(), home / "aside", O.log_decision_once
 
                 def swap_then_append(*args: Any, _aside: Path = aside, _real: Any = real, _plant: Any = plant,
                                      **kw: Any) -> Any:
@@ -1177,7 +1178,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                     _plant(trail.trail_db_path())
                     return _real(*args, **kw)
 
-                with mock.patch.object(A, "log_decision_once", side_effect=swap_then_append), \
+                with mock.patch("factonio.orchestrator.pause_owner.log_decision_once", side_effect=swap_then_append), \
                         self.assertRaisesRegex(StateUnknown, "state_unknown: .*trail.db is uninitialized"):
                     {"pause": A.pause_workstream, "resume": R.resume_workstream}[action](WS)
                 planted = trail.trail_db_path()
@@ -1197,6 +1198,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
         from factonio import trail
         from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator import pause_owner as O
         from factonio.orchestrator import pause_resume as R
 
         for action in ("pause", "resume"):
@@ -1205,13 +1207,13 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                     _create(conn, "[build] queued")
                 if action == "resume":
                     A.pause_workstream(WS)
-                before, aside, real = _work_board(), home / "aside", A.log_decision_once
+                before, aside, real = _work_board(), home / "aside", O.log_decision_once
 
                 def vanish_then_append(*args: Any, _aside: Path = aside, _real: Any = real, **kw: Any) -> Any:
                     _move_trail(_aside)
                     return _real(*args, **kw)
 
-                with mock.patch.object(A, "log_decision_once", side_effect=vanish_then_append), \
+                with mock.patch("factonio.orchestrator.pause_owner.log_decision_once", side_effect=vanish_then_append), \
                         self.assertRaisesRegex(StateUnknown, "state_unknown: .*trail.db is missing"):
                     {"pause": A.pause_workstream, "resume": R.resume_workstream}[action](WS)
                 self.assertFalse(os.path.lexists(trail.trail_db_path()))

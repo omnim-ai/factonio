@@ -627,9 +627,10 @@ def _uses(source: str, name: str) -> list[int]:
 # only these modules reach the gate's state read (Card creation, owner pause / resume, status), and no hook
 # `register()` installs is a pause callback, so nothing on a tick, claim or completion reads or acts on it.
 PAUSE_STATE_READERS: dict[str, frozenset[str]] = {
-    "trail.pause": frozenset({"orchestrator.pause", "orchestrator.pause_actions"}),
-    "orchestrator.pause": frozenset({"", "orchestrator.pause_actions", "orchestrator.panel", "orchestrator.start",
-                                     "orchestrator.verify"}),
+    "trail.pause": frozenset({"orchestrator.pause", "orchestrator.pause_actions", "orchestrator.pause_owner",
+                              "orchestrator.pause_resume"}),
+    "orchestrator.pause": frozenset({"", "orchestrator.pause_actions", "orchestrator.pause_resume", "orchestrator.panel",
+                                     "orchestrator.start", "orchestrator.verify"}),
 }
 
 
@@ -1352,6 +1353,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("orchestrator", "define_executable_tests", "define_use_cases", "journey_receipts", "mechanical_verify_gate",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel",
               "workstream_modes", "workstream_done", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
+              "workstream_pause_resume",
               "findings_ledger", "verify_reports"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy",

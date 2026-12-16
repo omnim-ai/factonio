@@ -230,18 +230,15 @@ def _pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, 
     Workstream; ``paused: None`` and ``pause_error`` when its state is unknown (never reported as not paused)."""
     if not workstream:
         return {}
-    from ..projections.workstreams import needs_you_total
     from .pause import pause_snapshot
+    from .pause_owner import pending_decisions
 
     try:
         summary = pause_snapshot(workstream, board=board)
     except (StateUnknown, ValueError, sqlite3.Error, OSError) as exc:
         return {"paused": None, "pause": None, "pause_error": str(exc)}
-    if summary is not None:
-        try:
-            summary["pending_decisions"] = needs_you_total(workstream)
-        except Exception:  # an unreadable store is reported as an unknown count, never as zero
-            summary["pending_decisions"] = None
+    if summary is not None:  # read on the Workstream's board; an unreadable store is an unknown count, never zero
+        summary["pending_decisions"] = pending_decisions(workstream, board)
     return {"paused": summary is not None, "pause": summary}
 
 

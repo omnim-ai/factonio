@@ -1,0 +1,88 @@
+"""What the owner's pause and resume share (`orchestrator.pause_actions`, `orchestrator.pause_resume`): the
+owner-only preflight, the recorded reason, the Workstream's repository, the one pause / resume row writer and the
+board-scoped pending-decision count."""
+
+from __future__ import annotations
+
+import contextlib
+import sqlite3
+from typing import Any, Mapping, Optional
+
+from ..config.config import in_worker_context
+from ..foundation.store_kanban import CardStateUnknown
+from ..foundation.validators import validate_workstream_slug
+from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints
+from ..trail import log_decision_once
+from ..trail.decisions import workstream_repos_on_conn
+from ..trail.pause import latest_on, read_known
+from .common import facade
+
+WHY_MAX_CHARS = 4000
+OWNER_ONLY = ("`hermes factonio {action}` is owner-only: run it outside the factonio worker profile and outside any "
+              "Kanban worker run (HERMES_KANBAN_TASK).")
+
+
+def pending_decisions(workstream: str, board: Optional[str], *, strict: bool = False) -> Optional[int]:
+    """The Workstream's needs-you count from the served read model, read on ``board`` (the board the Workstream
+    lives on, which the action runs on). When it cannot be read: `StateUnknown` if ``strict`` (pause evidence),
+    else ``None`` (resume refuses an unknown count in `resume_plan`)."""
+    from hermes_cli.kanban_db import scoped_current_board
+
+    try:
+        with scoped_current_board(board) if board else contextlib.nullcontext():
+            return int(facade().needs_you_total(workstream))
+    except Exception as exc:
+        if not strict:
+            return None
+        raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
+
+
+def refused(workstream: Any, error: str, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "workstream": workstream if isinstance(workstream, str) else None, "error": error, **extra}
+
+
+def _clean_why(why: Any) -> Optional[str]:
+    if why is None:
+        return None
+    if not isinstance(why, str) or "\x00" in why or len(why) > WHY_MAX_CHARS:
+        raise ValueError(f"why must be a string of at most {WHY_MAX_CHARS} characters without NUL")
+    return why.strip() or None
+
+
+def preflight(workstream: Any, why: Any, action: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """``(refusal, clean why)``: refused inside a worker, for an invalid Workstream name or an invalid ``why``."""
+    if in_worker_context():
+        return refused(workstream, OWNER_ONLY.format(action=action)), None
+    try:
+        validate_workstream_slug(workstream)
+        return None, _clean_why(why)
+    except ValueError as exc:
+        return refused(workstream, str(exc)), None
+
+
+def decision_why(default: str, why: Optional[str]) -> str:
+    return scrub_loosening_hints(f"{default}: {why}" if why else default, default)[:WHY_MAX_CHARS]
+
+
+def repo_slug(workstream: str) -> str:
+    """The Workstream's repository from its start entry (``""`` when none); `TrailUnavailable` when unreadable."""
+    return read_known(workstream, lambda conn: workstream_repos_on_conn(conn, [workstream]).get(workstream, ""))
+
+
+def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
+                      result: str, repo: str, row_id: Optional[str] = None) -> tuple[dict[str, Any], bool]:
+    """Append one ``decision`` row unless the Workstream's newest pause / resume row already is one, checked inside
+    the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged. A
+    written row gets ``row_id`` when given. The row goes only to an existing `trail.db` (only Workstream start creates
+    it); a missing one, or any other Trail store error, is `TrailUnavailable` (``state_unknown``)."""
+    if decision not in WORKSTREAM_PAUSE_DECISIONS:
+        raise ValueError(f"decision must be one of {', '.join(WORKSTREAM_PAUSE_DECISIONS)}")
+
+    def existing(conn: sqlite3.Connection) -> Optional[str]:
+        latest = latest_on(conn, [workstream]).get(workstream)
+        return str(latest["id"]) if latest is not None and latest["decision"] == decision else None
+
+    row, status = log_decision_once(
+        decision, existing=existing, workstream=workstream, repo_slug=repo, phase="gate",
+        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id)
+    return row, status == "written"

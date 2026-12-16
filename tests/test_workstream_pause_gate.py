@@ -235,9 +235,8 @@ class TestFirstPauseRollback(unittest.TestCase):
         self.assertEqual((_open_holds(), _rows("pause_workstream"), _status(ctx["queued"])), ([], [], "ready"))
 
     def test_an_unreadable_repository_entry_refuses_before_the_hold(self):
-        from factonio.orchestrator import pause_actions as A
 
-        with _started() as ctx, mock.patch.object(A, "workstream_repos_on_conn",
+        with _started() as ctx, mock.patch("factonio.orchestrator.pause_owner.workstream_repos_on_conn",
                                                   side_effect=sqlite3.OperationalError("disk I/O error")):
             self._assert_unchanged(ctx, _cli("pause", WS), "trail.db")
 

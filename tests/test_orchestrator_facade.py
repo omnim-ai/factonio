@@ -16,13 +16,14 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 SUBMODULES = (
     "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
-    "define_guardrails", "specialists", "pause", "pause_actions", "workstream_done", "verify_prior",
+    "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
+    "verify_prior",
 )
 SEAMS = {
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "_format_impl_verification_contract",
     "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown", "load_panel_lanes",
     "summarize_panel", "expected_panel_lane_ids", "discover_harness", "auto_subscribe_task", "logger",
-    "spawn_verification_pair",
+    "spawn_verification_pair", "needs_you_total",
 }
 # Legacy private name -> (owning submodule, public definition).
 LEGACY_PRIVATE = {
@@ -52,7 +53,7 @@ PUBLIC = {
     "run_mechanical_verify": "mechanical_verify", "spawn_design_card": "design", "spawn_build_card": "build",
     "spawn_verification_pair": "verify", "start_workstream": "start", "verification_gap_section": "common",
     "workstream_closure_status": "guards", "workstream_status": "panel",
-    "pause_workstream": "pause_actions", "resume_workstream": "pause_actions",
+    "pause_workstream": "pause_actions", "resume_workstream": "pause_resume",
 }
 # Names the former ``orchestrator.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {

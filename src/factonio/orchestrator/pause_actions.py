@@ -9,23 +9,13 @@ before anything changed is raised (`StateUnknown`): the CLI entry point renders 
 
 from __future__ import annotations
 
-import contextlib
 import sqlite3
 from typing import Any, Mapping, Optional
 
-from ..config.config import in_worker_context
 from ..foundation.store_kanban import CardOnOtherBoard, CardStateUnknown, board_file, open_board, owner_action
-from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import (
-    PAUSE_WORKSTREAM_DECISION,
-    WORKSTREAM_PAUSE_DECISIONS,
-    StateUnknown,
-    scrub_loosening_hints,
-)
-from ..projections.workstreams import needs_you_total
-from ..trail import log_decision_once, new_decision_id
-from ..trail.decisions import workstream_repos_on_conn
-from ..trail.pause import latest_on, read_known, require_writable
+from ..foundation.vocabulary import PAUSE_WORKSTREAM_DECISION, StateUnknown
+from ..trail import new_decision_id
+from ..trail.pause import require_writable
 from ..trail.store import store_errors
 from .pause import (
     board_errors,
@@ -43,76 +33,7 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
-
-WHY_MAX_CHARS = 4000
-OWNER_ONLY = ("`hermes factonio {action}` is owner-only: run it outside the factonio worker profile and outside any "
-              "Kanban worker run (HERMES_KANBAN_TASK).")
-
-
-def _pending_decisions(workstream: str, board: Optional[str], *, strict: bool = False) -> Optional[int]:
-    """The Workstream's needs-you count from the served read model, read on ``board`` (the board the Workstream
-    lives on, which the action runs on). When it cannot be read: `StateUnknown` if ``strict`` (pause evidence),
-    else ``None`` (resume refuses an unknown count in `resume_plan`)."""
-    from hermes_cli.kanban_db import scoped_current_board
-
-    try:
-        with scoped_current_board(board) if board else contextlib.nullcontext():
-            return needs_you_total(workstream)
-    except Exception as exc:
-        if not strict:
-            return None
-        raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
-
-
-def _refused(workstream: Any, error: str, **extra: Any) -> dict[str, Any]:
-    return {"ok": False, "workstream": workstream if isinstance(workstream, str) else None, "error": error, **extra}
-
-
-def _clean_why(why: Any) -> Optional[str]:
-    if why is None:
-        return None
-    if not isinstance(why, str) or "\x00" in why or len(why) > WHY_MAX_CHARS:
-        raise ValueError(f"why must be a string of at most {WHY_MAX_CHARS} characters without NUL")
-    return why.strip() or None
-
-
-def _preflight(workstream: Any, why: Any, action: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-    if in_worker_context():
-        return _refused(workstream, OWNER_ONLY.format(action=action)), None
-    try:
-        validate_workstream_slug(workstream)
-        return None, _clean_why(why)
-    except ValueError as exc:
-        return _refused(workstream, str(exc)), None
-
-
-def _why(default: str, why: Optional[str]) -> str:
-    return scrub_loosening_hints(f"{default}: {why}" if why else default, default)[:WHY_MAX_CHARS]
-
-
-def repo_slug(workstream: str) -> str:
-    """The Workstream's repository from its start entry (``""`` when none); `TrailUnavailable` when unreadable."""
-    return read_known(workstream, lambda conn: workstream_repos_on_conn(conn, [workstream]).get(workstream, ""))
-
-
-def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
-                      result: str, repo: str, row_id: Optional[str] = None) -> tuple[dict[str, Any], bool]:
-    """Append one ``decision`` row unless the Workstream's newest pause / resume row already is one, checked inside
-    the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged. A
-    written row gets ``row_id`` when given. The row goes only to an existing `trail.db` (only Workstream start creates
-    it); a missing one, or any other Trail store error, is `TrailUnavailable` (``state_unknown``)."""
-    if decision not in WORKSTREAM_PAUSE_DECISIONS:
-        raise ValueError(f"decision must be one of {', '.join(WORKSTREAM_PAUSE_DECISIONS)}")
-
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
-        latest = latest_on(conn, [workstream]).get(workstream)
-        return str(latest["id"]) if latest is not None and latest["decision"] == decision else None
-
-    row, status = log_decision_once(
-        decision, existing=existing, workstream=workstream, repo_slug=repo, phase="gate",
-        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id)
-    return row, status == "written"
-
+from .pause_owner import decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug
 
 # --- pause -----------------------------------------------------------------------------------------------------------
 
@@ -125,7 +46,7 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
     from the board after the hold; raises `StateUnknown` when the board or the Decision Trail cannot be read or
     written, with the hold undone (or named, when undoing it failed too). A Workstream that lives on another board is
     refused (``blocked_by: other_board``), naming both boards."""
-    refusal, clean_why = _preflight(workstream, why, "pause")
+    refusal, clean_why = preflight(workstream, why, "pause")
     if refusal is not None:
         return refusal
     with board_errors(workstream), board_lock(board), open_board(board) as conn:
@@ -140,7 +61,7 @@ def _pause_evidence(workstream: str, board: Optional[str], slug: Optional[str]) 
         forge = forge_rows(workstream)
         repo = repo_slug(workstream)
     return {"workstream": workstream, "board": board, "forge_operations": forge,
-            "pending_decisions": _pending_decisions(workstream, slug, strict=True)}, repo
+            "pending_decisions": pending_decisions(workstream, slug, strict=True)}, repo
 
 
 def _held_now(conn: sqlite3.Connection, workstream: str, refused: Mapping[str, str]) -> dict[str, Any]:
@@ -184,24 +105,24 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
         return _paused_elsewhere(conn, workstream, row, slug)
     if not state["paused"] and state["board"] not in (None, board):
         other = CardOnOtherBoard(workstream, str(state["board"]), board, "pausing it")
-        return _refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=board,
+        return refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=board,
                         workstream_board=state["board"])
     if not state["paused"] and not work_cards(tasks):
-        return _refused(workstream, f"unknown workstream {workstream!r}: it has no Cards")
+        return refused(workstream, f"unknown workstream {workstream!r}: it has no Cards")
     evidence, repo = _pause_evidence(workstream, board, slug)  # every Trail read before the hold changes anything
     if not state["paused"]:
         return _first_pause(conn, workstream, why, actor, new_decision_id(), evidence, repo, slug)
     try:
         with board_errors(workstream), owner_action(workstream, str(row["id"])):
-            refused = hold_cards(conn, workstream, str(row["id"]))
+            link_errors = hold_cards(conn, workstream, str(row["id"]))
     except StateUnknown:  # a store failed: the recorded pause keeps its hold
         raise
     except Exception as exc:  # Hermes refused or crashed; the row stands, so the creation gate is closed
-        return _refused(workstream, f"The pause {row['id']} is recorded, so Factonio creates no Card, but holding "
+        return refused(workstream, f"The pause {row['id']} is recorded, so Factonio creates no Card, but holding "
                         f"the queued Cards failed ({exc}); run `hermes factonio pause {workstream}` again.",
                         paused=True, decision_id=row["id"])
     return {"ok": True, "workstream": workstream, "paused": True, "already_paused": True, "decision_id": row["id"],
-            **evidence, **_held_now(conn, workstream, refused)}  # a gap refuses and keeps this hold
+            **evidence, **_held_now(conn, workstream, link_errors)}  # a gap refuses and keeps this hold
 
 
 def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str, decision_id: str,
@@ -213,13 +134,13 @@ def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], 
     try:
         with board_errors(workstream), owner_action(workstream, decision_id):
             hold = ensure_hold(conn, workstream, decision_id)
-            refused = hold_cards(conn, workstream, decision_id)
+            link_errors = hold_cards(conn, workstream, decision_id)
         stage = "reading the board kanban.db after the hold"
-        report = {**evidence, **_held_now(conn, workstream, refused)}
+        report = {**evidence, **_held_now(conn, workstream, link_errors)}
         stage = "recording the pause in the Decision Trail trail.db"
         row, written = record_pause_once(
             PAUSE_WORKSTREAM_DECISION, workstream=workstream, actor=actor, repo=repo,
-            why=_why(f"Paused workstream {workstream}", why), evidence=report, result="paused", row_id=decision_id)
+            why=decision_why(f"Paused workstream {workstream}", why), evidence=report, result="paused", row_id=decision_id)
     except Exception as exc:
         undo_first_hold(conn, workstream, decision_id, hold, exc if isinstance(exc, StateUnknown)
                          else CardStateUnknown(f"{stage} failed ({exc})", workstream))

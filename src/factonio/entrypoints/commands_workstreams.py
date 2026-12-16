@@ -778,6 +778,8 @@ def _print_pause(res: dict[str, Any]) -> None:
         print("  Factonio cannot recall what was already sent.")
     print(f"  Not held: a Card Hermes restarts after its worker crashes, or one a running worker creates directly "
           f"with Hermes; run `hermes factonio pause {res['workstream']}` again to hold them.")
+    print("  Known limit: a Hermes `unblock_task` run outside Factonio on a Card that was running at the pause can let "
+          "it start while paused (Factonio adds no claim-time hook); let `resume` unblock it.")
 
 
 def _print_resume(res: dict[str, Any]) -> None:

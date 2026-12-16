@@ -77,6 +77,7 @@ from ..harness import (
     run_mechanical_verify_local,
 )
 from ..metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
+from ..projections.workstreams import needs_you_total as needs_you_total  # seam: the pause owner actions' count
 from ..foundation.store_kanban import (
     auto_subscribe_task,
     find_idempotent_task,

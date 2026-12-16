@@ -64,7 +64,11 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
-from .pause_actions import _pending_decisions, _preflight, _refused, _why, record_pause_once, repo_slug
+from .pause_owner import decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug
+
+def _pending_decisions(workstream: str, board: Optional[str]) -> Optional[int]:
+    return pending_decisions(workstream, board)
+
 
 NO_LONGER_DUE = "Its Build is no longer due (a newer Build, a land record or a completed round settled it)."
 
@@ -312,7 +316,7 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", b
     lane and the cause), what it archived and created so far, and ``blocked_by: state_unknown`` when a store failed;
     only the owner's next resume continues it, writing no second row. Approves nothing. A repeat returns
     ``already_resumed: true`` with the same decision."""
-    refusal, clean_why = _preflight(workstream, why, "resume")
+    refusal, clean_why = preflight(workstream, why, "resume")
     if refusal is not None:
         return refusal
     with board_errors(workstream), resume_lock(board, workstream):
@@ -349,7 +353,7 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
     if not state["paused"]:
         return _already_resumed(workstream, row, board), None, None
     if not on_pause_board(conn, row):
-        return _refused(workstream, f"Resume refused; the workstream stays paused: its pause {row['id']} holds board "
+        return refused(workstream, f"Resume refused; the workstream stays paused: its pause {row['id']} holds board "
                         f"{row_board(row)}; run `hermes factonio resume {workstream}` on that board.",
                         paused=True, blocked_by="other_board", board=board_file(conn),
                         workstream_board=row_board(row)), None, None
@@ -362,7 +366,7 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
                 "unblocked": list(plan["unblock"]), "pending_decisions": plan["pending_decisions"],
                 "next_steps": list(plan["next_steps"])}
     record_pause_once(RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor, repo=repo_slug(workstream),
-                      why=_why(f"Resumed workstream {workstream}", why), evidence=evidence, result="resumed")
+                      why=decision_why(f"Resumed workstream {workstream}", why), evidence=evidence, result="resumed")
     archived: list[dict[str, Any]] = []
     stage = "re-creating the pause hold Card"
     try:
@@ -414,7 +418,8 @@ def _reconcile(conn: sqlite3.Connection, workstream: str, pause_id: str, plan: M
             task = tasks.get(card)
             stamped = recorded_target(task, list(runs.get(card) or [])) if task is not None else {}
             if task is None or task["status"] in ("done", "archived") or card_phase(task) not in VERIFY_CARD_PHASES:
-                missing.append(f"The fresh Card {card} for build {build} is {task['status'] if task else 'missing'}")
+                missing.append(f"The fresh Card {card} for build {build} is "
+                               f"{task['status'] if task else 'missing or archived'}")
             elif card not in held:
                 missing.append(f"The fresh Card {card} for build {build} is not under the pause hold Card")
             elif stamped.get("head_sha") not in (None, str(item["head_sha"]).lower()):
@@ -451,7 +456,7 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
     except Exception as exc:  # the hold is open (or never completed): the resume stays incomplete
         missing = [f"The resume is recorded, but {stage} failed: {exc}"]
         store, unblocked = _store_failure(exc) or stage == "releasing the hold", []
-    result = _final(conn, workstream, row, plan, archived, board)
+    result = _final(conn, workstream, row, [first, plan], archived, board)
     if missing:
         return _incomplete_result(result, missing, store=store)
     return {"ok": True, "paused": False, "already_resumed": False, "resume_incomplete": False, "incomplete": [],
@@ -459,14 +464,15 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
             "decision_id": state["resuming"]["id"]}
 
 
-def _final(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any],
+def _final(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], plans: list[Mapping[str, Any]],
            archived: list[dict[str, Any]], board: Optional[str]) -> dict[str, Any]:
     """The reported state from one final read: the fresh Cards on the board now, and the pending owner decisions
-    with the ``next_steps`` line derived from that same count."""
+    with the ``next_steps`` line derived from that same count (the other steps of this run's ``plans`` kept)."""
     started = started_cards(workstream_tasks(conn, workstream), str(row["id"]))
     pending = _pending_decisions(workstream, board)
-    count = pending if pending is not None else plan["pending_decisions"]
-    steps = [s for s in plan["next_steps"] if s != pending_step(plan["pending_decisions"])]
+    count = pending if pending is not None else plans[-1]["pending_decisions"]
+    stale = {pending_step(p["pending_decisions"]) for p in plans}
+    steps = list(dict.fromkeys(s for p in plans for s in p["next_steps"] if s not in stale))
     step = pending_step(count)
     return {"workstream": workstream, "decision_id": row["id"], "invalidated": archived, "started": started,
             "pending_decisions": count, "next_steps": [*steps, *([step] if step else [])]}
