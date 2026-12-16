@@ -152,6 +152,30 @@ class TestPerformanceDetailCore(unittest.TestCase):
         failed = pf.receipt_hooks(_formal_receipt(formal=((11.0, True), (17.0, False))))
         self.assertEqual([h.name for h in failed], ["arch", "props", "f1"])
 
+    def test_performance_detail_snapshot_digests_receipt_hook_facts(self):
+        board = {("ws", "t1")}
+        receipt = pf.receipt_fact("decision:d", 150, "pass", _formal_receipt())._replace(link=("ws", "t1"))
+        late = pf.receipt_fact("decision:late", 180, "pass", _formal_receipt())
+        window = pf.Window([(100, 200)], 160, 100)
+
+        def token(*receipts: pf.Receipt, links: frozenset[tuple[str, str]] = frozenset(board)) -> str:
+            seen = [o for r in (*receipts, late) for o in pf.receipt_observations(r)]
+            return pf.snapshot(["24h"], window, seen, ["ok"], {r.identity: pf.receipt_facet(r, set(links))
+                                                                for r in (*receipts, late)})
+
+        last = receipt.hooks[-1]
+        changes: list[dict[str, Any]] = [{"name": "f3"}, {"kind": "x"}, {"optional": False}, {"seconds": 1.0}]
+        for change in changes:
+            with self.subTest(change=change):
+                changed = receipt._replace(hooks=(*receipt.hooks[:-1], last._replace(**change)))
+                self.assertNotEqual(token(changed), token(receipt))
+        self.assertNotEqual(token(receipt, links=frozenset()), token(receipt))  # the exact Card link
+        late_renamed = late._replace(hooks=())  # past the time cut: its facets never enter the digest
+        self.assertEqual(pf.snapshot(["24h"], window, pf.receipt_observations(late_renamed), ["ok"],
+                                     {late.identity: pf.receipt_facet(late_renamed, board)}),
+                         pf.snapshot(["24h"], window, pf.receipt_observations(late), ["ok"],
+                                     {late.identity: pf.receipt_facet(late, board)}))
+
     def test_performance_detail_wire_models_reject_hostile_payloads(self):
         from dashboard import schemas, schemas_insights
 
@@ -343,6 +367,51 @@ class TestPerformanceDetailRoute(unittest.TestCase):
         self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "stale_snapshot"))
         self.assertEqual(self._get(**{**params, "snapshot": self._summary()["performance"]["snapshot"]}).status_code,
                          200)
+
+    def _sql(self, path: Any, sql: str, *args: Any) -> None:
+        import sqlite3
+
+        with sqlite3.connect(path) as conn:
+            conn.execute(sql, args)
+
+    def _relabel(self, dimension: str) -> None:
+        """Change one detail-visible input of a scoped contributor, never an observed value (receipt hook facts are
+        append-only rows: `test_performance_detail_snapshot_digests_receipt_hook_facts`)."""
+        if dimension == "phase":  # the Code Check repro: a contributing Card's skill
+            with _kanban_conn(self.db) as conn:
+                conn.execute("UPDATE tasks SET skills = ? WHERE id = 't1'", (json.dumps(["factonio:design"]),))
+                conn.execute("INSERT INTO task_events (task_id, run_id, kind, created_at) VALUES ('t1', 1, 'updated', "
+                             "?)", (int(self.now),))
+        elif dimension in ("route", "model"):
+            self._sql(store.observations_db_path(), f"UPDATE runs SET {dimension} = 'other' WHERE task_id = 't1'")
+        else:  # the board now holds the Card a receipt logged: its Card link appears
+            with _kanban_conn(self.db) as conn:
+                conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, body, created_at) VALUES "
+                             "('nope', 'x', 'factonio', 'done', 'ws-api', ?, '', ?)",
+                             (json.dumps(["factonio:build"]), int(self.now)))
+                conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('nope', 'created', ?)",
+                             (int(self.now),))
+
+    def test_performance_detail_snapshot_pins_every_detail_visible_input(self):
+        worker = ("run_seconds", self.base)
+        verify = ("formal_seconds", self.base + 3600)
+        cases = [("phase", worker, lambda d: [g["label"] for g in d["groups"] if g["by"] == "phase"]),
+                 ("route", worker, lambda d: [c["route"] for c in d["contributors"]]),
+                 ("model", worker, lambda d: [c["model"] for c in d["contributors"]]),
+                 ("card", verify, lambda d: [c["card_id"] for c in d["contributors"]])]
+        for dimension, (metric, start), shown in cases:
+            with self.subTest(dimension=dimension):
+                old = self._summary()["performance"]
+                params = {"range": "24h", "repo": "acme-api", "snapshot": old["snapshot"], "metric": metric,
+                          "start_ms": int(start * 1000)}
+                before = self._get(**params).json()
+                self._relabel(dimension)
+                res = self._get(**params)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "stale_snapshot"))
+                new = self._summary()["performance"]
+                self.assertEqual(new["series"], old["series"])  # no observed value changed
+                after = self._get(**{**params, "snapshot": new["snapshot"]}).json()
+                self.assertNotEqual(shown(after), shown(before))
 
     def test_performance_detail_unknown_or_out_of_scope_contributor_is_404(self):
         web = self._detail("run_seconds", {"range": "24h", "repo": "acme-web"})["contributors"][0]["key"]

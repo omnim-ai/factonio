@@ -539,9 +539,12 @@ def cohort(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[s
     history = min([*stamps, *[m for m in (first_ms(facts),) if m is not None]], default=None)
     edges = bucket_edges(q.range_key, now_ms, history, q.day_ms)
     window = performance.Window(edges, now_ms, None if q.range_key == "all" else edges[-1][1] - edges[0][0])
+    board = performance.card_board(inputs.cards)
+    facets = {**{run.identity: performance.worker_facet(run, summary, label) for run, summary, label in selected},
+              **{r.identity: performance.receipt_facet(r, board) for r in receipts}}
     perf = performance.project_performance(
         [*worker, *verify], window, calls_unavailable=status == "unavailable", scope=[q.range_key, q.day_ms, q.repo],
-        phase=phase, route=route, phases=phases, routes=routes)
+        phase=phase, route=route, phases=phases, routes=routes, facets=facets)
     return Cohort(edges, window, selected, receipts, inputs.cards, perf)
 
 
@@ -606,9 +609,10 @@ def insights(range_key: str, repo_slug: Optional[str], now_ms: int, *, query: Op
 
 # --- drill-down: `GET /v2/insights/detail` -------------------------------------------------------------------------
 # Every request re-resolves the repository scope and re-builds the `cohort` at the snapshot's time cut from the
-# summary's `_paired` read (one transaction per store, the same bounded retry and 503); a snapshot whose digest no
-# longer matches is stale. Call detail is read only for the one selected, scoped run (`read_run_calls`, retention
-# checked against the real clock) and must pair with the summary the snapshot was built from.
+# summary's `_paired` read (one transaction per store, the same bounded retry and 503); a snapshot whose digest (every
+# scoped observation with its detail-visible facets) no longer matches is stale. Call detail is read only for the one
+# selected, scoped run (`read_run_calls`, retention checked against the real clock) and must pair with the summary
+# the snapshot was built from.
 
 DETAIL_PARAMS: tuple[str, ...] = ("range", "repo", "day", "phase", "route", "snapshot", "metric", "start_ms",
                                   "cursor", "key")

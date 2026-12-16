@@ -767,24 +767,38 @@ def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
                       {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
 
 
+def _insights_request(request: Request, params: tuple[str, ...], parse: Callable[[Any, int], Any],
+                      build: Callable[[Any, int], Any]) -> tuple[Any, Any]:
+    """``(parsed query, payload)`` of one Insights read: a strict query, then ``build`` over the store; a bad query,
+    unknown repository or unserved selection is a ``422``, a stale snapshot ``409``, an unknown contributor ``404``."""
+    insights = _projection_insights
+    query = _v2_query(request, params)
+    now_ms = int(time.time() * 1000)
+    try:
+        parsed = parse(query, now_ms)
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    try:
+        return parsed, _v2_store(lambda: build(parsed, now_ms))
+    except insights.UnknownRepoError:
+        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
+    except (insights.InvalidSelectionError, insights.InvalidDetailError) as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    except insights.StaleSnapshotError:
+        raise _v2_error(409, "stale_snapshot", "The snapshot is stale: re-fetch the summary.") from None
+    except insights.NotFoundError:
+        raise _v2_error(404, "not_found", "No such contributor in this selection.") from None
+
+
 @router.get("/v2/insights")
 def v2_insights(request: Request):
     """Bucket series, the KPI tiles folded from it and phase durations for ``range=24h|7d|30d|all`` (default
     ``30d``; ``24h`` hourly, optionally the UTC ``day=YYYY-MM-DD``), optionally only the workstreams of one registered
     ``repo`` slug. ``performance=1`` adds the worker and Mechanical Verification ``performance`` series, narrowed by
     the optional worker ``phase`` / ``route`` choices; without it the legacy shape is unchanged."""
-    query = _v2_query(request, _projection_insights.QUERY_PARAMS)
-    now_ms = int(time.time() * 1000)
-    try:
-        parsed = _projection_insights.parse_query(query, now_ms)
-    except ValueError as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
-    try:
-        payload = _v2_store(lambda: _projection_insights.insights(parsed.range_key, parsed.repo, now_ms, query=parsed))
-    except _projection_insights.UnknownRepoError:
-        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
-    except _projection_insights.InvalidSelectionError as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
+    insights = _projection_insights
+    parsed, payload = _insights_request(request, insights.QUERY_PARAMS, insights.parse_query, lambda q, now_ms: (
+        insights.insights(q.range_key, q.repo, now_ms, query=q)))
     model = _schemas.InsightsPerformanceResponse if parsed.performance else _schemas.InsightsResponse
     return _v2_public(model, payload)
 
@@ -794,23 +808,8 @@ def v2_insights_detail(request: Request):
     """One point of a ``performance`` series: its statistics, breakdowns and a page of contributors (``cursor``), or
     one contributor (``key``), for the scope and ``snapshot`` served by ``GET /v2/insights?performance=1``. A changed
     scoped selection is a ``409 stale_snapshot``, an unknown contributor a ``404 not_found``."""
-    detail = _projection_insights
-    query = _v2_query(request, detail.DETAIL_PARAMS)
-    now_ms = int(time.time() * 1000)
-    try:
-        parsed = detail.parse_detail_query(query, now_ms)
-    except ValueError as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
-    try:
-        payload = _v2_store(lambda: detail.detail(parsed, now_ms))
-    except detail.UnknownRepoError:
-        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
-    except (detail.InvalidSelectionError, detail.InvalidDetailError) as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
-    except detail.StaleSnapshotError:
-        raise _v2_error(409, "stale_snapshot", "The snapshot is stale: re-fetch the summary.") from None
-    except detail.NotFoundError:
-        raise _v2_error(404, "not_found", "No such contributor in this selection.") from None
+    insights = _projection_insights
+    parsed, payload = _insights_request(request, insights.DETAIL_PARAMS, insights.parse_detail_query, insights.detail)
     model = _schemas.InsightsContributorResponse if parsed.key is not None else _schemas.InsightsDetailResponse
     return _v2_public(model, payload)
 

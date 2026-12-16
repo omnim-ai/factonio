@@ -491,12 +491,15 @@ def series(metric: str, unit: str, observations: Sequence[Observation], window: 
             "points": points}
 
 
-def snapshot(scope: Sequence[Any], window: Window, observations: Iterable[Observation], states: Sequence[str]) -> str:
+def snapshot(scope: Sequence[Any], window: Window, observations: Iterable[Observation], states: Sequence[str],
+             facets: Optional[Mapping[str, Any]] = None) -> str:
     """An opaque token pinning the time cut and a digest of the scoped selection and every observation a series
-    reads (identities only enter the digest): unrelated writes, and samples past the time cut or outside the
-    comparison, leave the digest unchanged; a late arrival, an expiry or a store state change does not."""
+    reads, each with its identity's detail-visible ``facets`` (`worker_facet`, `receipt_facet`; identities and
+    facets only enter the digest): unrelated writes, and samples past the time cut or outside the comparison, leave
+    the digest unchanged; a late arrival, an expiry, a store state change or a changed facet does not."""
     start, end = window.edges[0][0], window.edges[-1][1]
-    rows = sorted((o.metric, o.ts_ms, o.identity, o.value) for o in observations
+    facets = facets or {}
+    rows = sorted((o.metric, o.ts_ms, o.identity, o.value, json.dumps(facets.get(o.identity))) for o in observations
                   if _current(o, window) or _prior(o, window))
     raw = json.dumps([list(scope), start, end, list(states), rows], separators=(",", ":"))
     return f"{SNAPSHOT_VERSION}.{window.now_ms}.{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}"
@@ -504,12 +507,13 @@ def snapshot(scope: Sequence[Any], window: Window, observations: Iterable[Observ
 
 def project_performance(observations: Sequence[Observation], window: Window, *, calls_unavailable: bool,
                         scope: Sequence[Any], phase: Optional[str], route: Optional[str], phases: Sequence[str],
-                        routes: Sequence[str]) -> dict[str, Any]:
+                        routes: Sequence[str], facets: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """The ``performance`` object: worker ``observations`` already narrowed by ``phase`` / ``route``, verification
-    ones by repository only; the choices are the distinct worker labels of the repository scope."""
+    ones by repository only; the choices are the distinct worker labels of the repository scope; ``facets`` (per
+    identity) only enter the snapshot."""
     out = [series(metric, unit, observations, window, calls_unavailable and metric in _CALL_IDS)
            for metric, unit in METRICS]
-    token = snapshot([*scope, phase, route], window, observations, [s["state"] for s in out])
+    token = snapshot([*scope, phase, route], window, observations, [s["state"] for s in out], facets)
     return {"snapshot": token, "phase": phase, "route": route, "phases": list(phases), "routes": list(routes),
             "series": out}
 
@@ -602,27 +606,49 @@ def _card_id(identity: str) -> Optional[str]:
     return safe_ident(identity.rsplit("#", 1)[0])
 
 
+def _model(summary: Optional[RunSummary]) -> str:
+    return summary.model if summary is not None else UNKNOWN
+
+
+def worker_facet(run: WorkerRun, summary: Optional[RunSummary], route: str) -> list[Any]:
+    """Every detail-visible fact of a worker run beyond its observations: phase, route, model and throughput."""
+    return [run.phase, route, _model(summary), tokens_per_second(summary)]
+
+
+def card_board(cards: Iterable[Mapping[str, Any]]) -> set[tuple[Any, Any]]:
+    return {(c.get("workstream"), c.get("id")) for c in cards}
+
+
+def receipt_card(receipt: Receipt, board: set[tuple[Any, Any]]) -> Optional[str]:
+    """A receipt links its logged Card only when the board holds that Card in that Workstream."""
+    return receipt.link[1] if receipt.link is not None and receipt.link in board else None
+
+
+def receipt_facet(receipt: Receipt, board: set[tuple[Any, Any]]) -> list[Any]:
+    """Every detail-visible fact of a receipt beyond its observations: its Card link and hook facts."""
+    return [receipt_card(receipt, board), [list(h) for h in receipt.hooks]]
+
+
 def worker_contributors(runs: Iterable[tuple[WorkerRun, Optional[RunSummary], str]], metric: str,
                         point: tuple[int, int], cut: int) -> list[Contributor]:
     out = []
     for run, summary, route in runs:
         for o in run_observations(run, summary):
             if o.metric == metric and o.value is not None and _within(o, *point, cut):
-                model = summary.model if summary is not None else UNKNOWN
                 out.append(Contributor(contributor_key(run.identity), _card_id(run.identity), o.ts_ms, o.value,
-                                       run.phase, route, model, WorkerSource(run, summary, route)))
+                                       run.phase, route, _model(summary), WorkerSource(run, summary, route)))
     return out
 
 
 def receipt_contributors(receipts: Iterable[Receipt], cards: Iterable[Mapping[str, Any]], metric: str,
                          point: tuple[int, int], cut: int) -> list[Contributor]:
-    """Receipt contributors; a receipt links its logged Card only when the board holds that Card in that Workstream."""
-    board = {(c.get("workstream"), c.get("id")) for c in cards}
+    """Receipt contributors, each with its `receipt_card` link."""
+    board = card_board(cards)
     out = []
     for receipt in receipts:
         for o in receipt_observations(receipt):
             if o.metric == metric and o.value is not None and _within(o, *point, cut):
-                card = receipt.link[1] if receipt.link is not None and receipt.link in board else None
+                card = receipt_card(receipt, board)
                 out.append(Contributor(contributor_key(receipt.identity), card, o.ts_ms, o.value, None, None, None,
                                        receipt))
     return out
