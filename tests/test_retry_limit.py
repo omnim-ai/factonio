@@ -227,16 +227,66 @@ class TestAssessmentOutcome(unittest.TestCase):
                          f"git -C '/r x' diff main...{SHA1}")
         self.assertIn("no Change", ra.change_diff_command(None, None, forge="local", repo_path="/r", default_branch="m"))
 
+ASSESS_BODY = ("## Factonio Retry Assessment Card\n- Repository: `acme/svc` (`/r`)\n- Workstream: `ws`\n- Unit: `u1`\n"
+               + LEDGER_BODY.split("\n", 2)[2])
+BOUND = {"repo": {"slug": "acme-svc", "repo": "acme/svc"}, "workstream": "ws", "unit": "u1"}
+
+
+def assessment(body: str = ASSESS_BODY, **meta: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """``(tasks, runs)``: one done assessment Card ``t_as`` with a full complete_fix inventory (``meta`` overrides)."""
+    full = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [item("t_c#1", "d_1#2")], **meta}
+    tasks = [{"id": "t_as", "status": "done", "skills": json.dumps(["factonio:assess"]), "body": body},
+             {"id": "t_b", "status": "done", "skills": json.dumps(["factonio:build"]), "body": body}]
+    return tasks, {"t_as": [{"metadata": json.dumps(full)}]}
+
+
+def bound_row(did: str = D1, choice: str = "complete_fix", *, repo_slug: str = "acme-svc", **ev: Any) -> dict[str, Any]:
+    return {**decision(did, choice, **{"workstream": "ws", **ev}), "repo_slug": repo_slug}
+
+
+class TestDecisionBinding(unittest.TestCase):
+    def failures(self, row: dict[str, Any], body: str = ASSESS_BODY, **meta: Any) -> list[str]:
+        tasks, runs = assessment(body, **meta)
+        return ra.decision_binding_failures(row, tasks=tasks, runs=runs, **BOUND)
+
+    def test_a_decision_binds_only_to_its_assessments_repository_workstream_unit_card_and_choice(self):
+        self.assertEqual(self.failures(bound_row()), [])
+        cases = ((bound_row(repo_slug="other-unrelated"), "Repository 'other-unrelated'"),
+                 (bound_row(workstream="other-ws"), "Workstream 'other-ws'"),
+                 (bound_row(unit="u2"), "no schema-1 Retry-limit decision of u1"),
+                 (bound_row(card_id="t_b"), "t_b is no assessment Card"),
+                 (bound_row(card_id="t_gone"), "t_gone is no assessment Card"),
+                 ({**bound_row(), "evidence": {**bound_row()["evidence"], "schema": 2}}, "no schema-1"))
+        for row, needle in cases:
+            with self.subTest(needle=needle):
+                self.assertIn(needle, "; ".join(self.failures(row)))
+        for stamp, other in (("`acme/svc`", "`other/unrelated`"), ("`ws`", "`other-ws`"), ("`u1`", "`u2`")):
+            with self.subTest(stamp=other):
+                self.assertIn("is stamped for", "; ".join(self.failures(bound_row(), ASSESS_BODY.replace(stamp, other, 1))))
+        unbacked = self.failures(bound_row(), outcome="different_approach", inventory=[])
+        self.assertIn("non-empty inventory", "; ".join(unbacked))
+        self.assertEqual(self.failures(bound_row(choice="different_approach"), outcome="different_approach",
+                                       inventory=[]), [])
+
+    def test_a_mismatched_row_authorizes_nothing_and_an_older_bound_row_still_governs(self):
+        tasks, runs = assessment()
+        mismatched = [bound_row(D2, repo_slug="other-unrelated"), bound_row(D2, workstream="w2"),
+                      bound_row(D2, card_id="t_b")]
+        for bad in mismatched:
+            with self.subTest(bad=bad):
+                self.assertIsNone(ra.bound_decision([bad], tasks=tasks, runs=runs, **BOUND))
+                self.assertEqual(ra.bound_decision([bound_row(), bad], tasks=tasks, runs=runs, **BOUND)["id"], D1)
+
 
 # --- Shells: spawn guard, assessment Card, owner decision -----------------------------------------------------------
 
 REVIEW = [{"rule": "r1", "kind": "code", "location": "a.py:1", "issue": "bad"}, "plain"]
 
 
-def at_limit(*, newest_status: str = "done", verify_status: str = "done") -> None:
-    """``max_retries: 1`` Unit ``u1``: two Builds, each rejected by a Code Check."""
-    b1, b2 = card("t_b1", "build", 0), card("t_b2", "build", 2, status=newest_status)
-    tasks = [b1, card("t_c1", "code", 1), b2, card("t_c2", "code", 3, status=verify_status)]
+def at_limit(*, newest_status: str = "done", verify_status: str = "done", unit: Optional[str] = "u1") -> None:
+    """``max_retries: 1`` Unit ``unit`` (``None``: implicit): two Builds, each rejected by a Code Check."""
+    b1, b2 = card("t_b1", "build", 0, unit=unit), card("t_b2", "build", 2, status=newest_status, unit=unit)
+    tasks = [b1, card("t_c1", "code", 1, unit=unit), b2, card("t_c2", "code", 3, status=verify_status, unit=unit)]
     tasks[1]["parents"], tasks[3]["parents"] = ("t_b1",), ("t_b2",)
     _seed(tasks, {"t_b1": [run(pr_number=7, repo=REPO, head_sha=SHA1)],
                   "t_b2": [run(pr_number=7, repo=REPO, head_sha=SHA2)],
@@ -562,6 +612,85 @@ class TestApprovalGatedTool(unittest.TestCase):
         self.assertNotIn("factonio_record_retry_decision", _worker_tools())
 
 
+OTHER_REPO = "other/unrelated"
+
+
+class TestDecisionBindsItsAssessment(unittest.TestCase):
+    """Owner consent binds to exactly the Repository, Workstream, Unit and assessment Card it was shown for."""
+
+    def setUp(self) -> None:
+        from factonio.entrypoints import agent_tools
+        from factonio.repos import add_repo
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        home = stack.enter_context(isolated_hermes_home())
+        for name in ("_approvals_off", "_yolo_active", "_interactive_human"):
+            stack.enter_context(mock.patch.object(agent_tools, name, return_value=name == "_interactive_human"))
+        _register(home, max_retries=1)
+        (home / "dev" / "other" / ".git").mkdir(parents=True)
+        add_repo(OTHER_REPO, local_path=str(home / "dev" / "other"), clone=False, inspect_remote=False, max_retries=1)
+        self.gate, self.tools = agent_tools, _tools()
+
+    def _assessed(self, unit: Optional[str]) -> str:
+        at_limit(unit=unit)
+        out = _call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Again", body="Fix",
+                         **({"unit": unit} if unit else {}))
+        _complete(out["retry_limit"]["assessment_task_id"], _full_fix(out["retry_limit"]["assessment_task_id"]))
+        return out["retry_limit"]["assessment_task_id"]
+
+    def assert_refused(self, args: dict[str, Any]) -> None:
+        from factonio.entrypoints.agent_tools_retry import record_approved_decision
+
+        unit = ("--unit", args["unit"]) if args.get("unit") else ()
+        code, out = _run_cli("retry-decision", args["repo"], "--workstream", args["workstream"], *unit, "--assessment",
+                             args["assessment_card_id"], "--choice", args["choice"], "--why", "w", "--confirm", "--json")
+        self.assertEqual(code, 1, out)
+        hook = self.gate.make_pre_tool_call_hook(None)(tool_name="factonio_record_retry_decision", args=args)
+        self.assertEqual(hook["action"], "block", hook)
+        with self.assertRaises(ValueError):  # even with an approval for exactly these arguments
+            record_approved_decision(args, consume=lambda key: True)
+        self.assertEqual(_rows("retry_limit_decision"), [])
+
+    def assert_mismatches_refused(self, unit: Optional[str]) -> None:
+        assess_id = self._assessed(unit)
+        args = {"repo": REPO, "workstream": WS, "unit": unit, "assessment_card_id": assess_id,
+                "choice": "complete_fix", "why": "w"}
+        for bad in ({"repo": OTHER_REPO}, {"workstream": "acme-svc-other"}, {"unit": "u2"},
+                    {"assessment_card_id": "t_b2"}):
+            with self.subTest(bad=bad):
+                self.assert_refused({k: v for k, v in {**args, **bad}.items() if v is not None})
+        self.assertIs(_spawn_unit(self.tools, unit)["ok"], False)
+
+    def test_a_decision_naming_another_repository_workstream_unit_or_assessment_is_refused(self):
+        self.assert_mismatches_refused("u1")
+
+    def test_the_implicit_units_decision_is_bound_the_same_way(self):
+        self.assert_mismatches_refused(None)
+
+    def test_a_mismatched_row_already_in_the_trail_authorizes_no_build(self):
+        from factonio.trail import log_decision_once
+
+        assess_id = self._assessed("u1")
+        evidence = {"schema": 1, "workstream": WS, "unit": "u1", "assessment_card_id": assess_id,
+                    "choice": "complete_fix"}
+        for slug, ev in (("other-unrelated", {}), ("acme-svc", {"workstream": "acme-svc-other"}),
+                         ("acme-svc", {"assessment_card_id": "t_b2"})):
+            log_decision_once("retry_limit_decision", existing=lambda conn: None, workstream=WS, repo_slug=slug,
+                              phase="build", card_id=assess_id, actor="cli", why="w", evidence={**evidence, **ev})
+            refused = _spawn(self.tools)
+            self.assertEqual((refused["ok"], refused["retry_limit"]["decision_id"],
+                              refused["retry_limit"]["awaiting"]), (False, None, "owner_decision"), (slug, ev))
+        log_decision_once("retry_limit_decision", existing=lambda conn: None, workstream=WS, repo_slug="acme-svc",
+                          phase="build", card_id=assess_id, actor="cli", why="w", evidence=evidence)
+        self.assertIs(_spawn(self.tools)["ok"], True)
+
+
+def _spawn_unit(tools: dict[str, Any], unit: Optional[str]) -> dict[str, Any]:
+    return _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Again", body="Fix",
+                      **({"unit": unit} if unit else {}))
+
+
 def _spawn_assessment(tools: dict[str, Any]) -> str:
     at_limit()
     assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
@@ -627,7 +756,7 @@ class TestGuidance(unittest.TestCase):
             self.assertIn(needle, assess)
 
 
-PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestAssessmentOutcome)
+PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestAssessmentOutcome, TestDecisionBinding)
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:

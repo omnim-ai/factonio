@@ -10,7 +10,9 @@ from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from ..config.config import in_worker_context, is_worker_profile
-from ..orchestrator.retry_limit import OWNER_SURFACES, load_assessment_card, record_retry_decision
+from ..orchestrator.retry_limit import (
+    OWNER_SURFACES, load_assessment_card, record_retry_decision, validate_retry_decision,
+)
 from ..verification.retry_assessment import OUTCOMES, assessment_handoff_failures, ledger_open_code_ids
 from .agent_tools_common import UNIT_SCHEMA
 from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
@@ -62,10 +64,20 @@ def _block_reason(is_worker: bool, decision: str) -> str:
     return "needs a registered repo and non-blank workstream, assessment_card_id, choice and why (unit a string)"
 
 
+def _refusal(args: Mapping[str, Any]) -> Optional[str]:
+    try:
+        validate_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
+                                args["choice"], args["why"])
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool, interactive_human: bool,
                         register: Callable[[str, tuple[Any, ...]], None]) -> dict[str, Any]:
-    """``pre_tool_call`` directive: ``block`` in workers and whenever no human can approve, else ``approve`` with a
-    non-authorizing pending escalation (``register``) for exactly these arguments (the tool always asks)."""
+    """``pre_tool_call`` directive: ``block`` in workers, whenever no human can approve and for a decision that does
+    not bind to its assessment Card (`validate_retry_decision`), else ``approve`` with a non-authorizing pending
+    escalation (``register``) for exactly these arguments (the tool always asks)."""
     is_worker = is_worker_profile(ctx)
     decision = decide_policy_gate(is_worker=is_worker, policy="ask", approvals_off=approvals_off, yolo=yolo,
                                   interactive_human=interactive_human)
@@ -73,6 +85,10 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
     if decision != "approve" or key is None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} {_block_reason(is_worker, decision)}. "
                                               f"The owner runs {OWNER_SURFACES}."}
+    refusal = _refusal(args)
+    if refusal is not None:
+        return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} refused, nothing was recorded: "
+                                              f"{refusal}."}
     return approve_directive(key, _approval_message(key), register)
 
 

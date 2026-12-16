@@ -24,7 +24,8 @@ from ..verification.panel import (
 )
 from ..verification.retry_assessment import (
     ASSESS_SKILL, OUTCOMES, RETRY_LIMIT_DECISION, assessment_awaiting, assessment_idempotency_key,
-    assessment_metadata, can_assess, change_diff_command, governing_decision, ledger_open_code_ids,
+    assessment_metadata, bound_decision, can_assess, change_diff_command, decision_binding_failures,
+    ledger_open_code_ids,
     newest_assessment, parse_amendment_stamp, render_assessment_card, render_fix_inventory, retry_allowance,
     retry_choice_failures,
 )
@@ -75,7 +76,8 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
     builds = unit_builds(tasks, unit)
-    decision = governing_decision(retry_decision_rows(workstream), unit) if builds else None
+    decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
+                              tasks=tasks, runs=runs) if builds else None
     verdict = retry_allowance(builds, limit, decision, _amendment_done(tasks, decision),
                               budget=check_unit_retry_budget(entry, limit), runs=runs)
     if verdict["allowed"]:
@@ -214,15 +216,13 @@ def _not_yet_decided(card_id: str) -> Any:
     return existing
 
 
-def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment_card_id: Any, choice: Any, why: Any,
-                          *, actor: str, board: Optional[str] = None) -> dict[str, Any]:
-    """Record the owner's one ``retry_limit_decision`` on the Unit's newest, ``done`` assessment Card.
+def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment_card_id: Any, choice: Any,
+                            why: Any, *, board: Optional[str] = None) -> dict[str, Any]:
+    """The ``retry_limit_decision`` row the owner would record (``repo_slug``, ``why``, ``evidence``), read-only.
 
-    Owner-only (``PermissionError`` in a worker); every refusal (``ValueError``) writes nothing.
+    ``ValueError`` unless it names the Unit's newest ``done`` assessment Card and binds exactly to the Repository,
+    Workstream and Unit that Card is stamped for, with a choice its outcome backs (`decision_binding_failures`).
     """
-    if in_worker_context():
-        raise PermissionError(f"the Retry-limit decision is owner-only and refused in the factonio worker profile and "
-                              f"Kanban worker runs; the owner runs {OWNER_SURFACES}.")
     clean_unit, card_id, clean_why = _decision_inputs(workstream, unit, assessment_card_id, choice, why)
     repo = facade().get_repo(repo_spec)
     if repo is None:
@@ -233,10 +233,29 @@ def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment
     _require_decidable(tasks, runs, clean_unit, card_id, choice)
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(clean_unit)
-    evidence = {"schema": 1, "workstream": workstream, "unit": clean_unit, "assessment_card_id": card_id,
-                "choice": choice, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit}
+    row = {"id": "pending", "decision": RETRY_LIMIT_DECISION, "repo_slug": str(repo["slug"]), "why": clean_why,
+           "evidence": {"schema": 1, "workstream": workstream, "unit": clean_unit, "assessment_card_id": card_id,
+                        "choice": choice, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit}}
+    failures = decision_binding_failures(row, repo=repo, workstream=workstream, unit=clean_unit, tasks=tasks, runs=runs)
+    if failures:
+        raise ValueError(f"the decision does not bind to assessment Card {card_id}: {'; '.join(failures)}")
+    return row
+
+
+def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment_card_id: Any, choice: Any, why: Any,
+                          *, actor: str, board: Optional[str] = None) -> dict[str, Any]:
+    """Record the owner's one ``retry_limit_decision`` that `validate_retry_decision` accepts.
+
+    Owner-only (``PermissionError`` in a worker); every refusal (``ValueError``) writes nothing.
+    """
+    if in_worker_context():
+        raise PermissionError(f"the Retry-limit decision is owner-only and refused in the factonio worker profile and "
+                              f"Kanban worker runs; the owner runs {OWNER_SURFACES}.")
+    pending = validate_retry_decision(repo_spec, workstream, unit, assessment_card_id, choice, why, board=board)
+    evidence = pending["evidence"]
+    card_id, clean_unit = evidence["assessment_card_id"], evidence["unit"]
     row, _ = log_decision_once(RETRY_LIMIT_DECISION, existing=_not_yet_decided(card_id), workstream=workstream,
-                               repo_slug=str(repo["slug"]), phase="build", card_id=card_id, actor=actor,
-                               why=clean_why, evidence=evidence, result="recorded")
+                               repo_slug=pending["repo_slug"], phase="build", card_id=card_id, actor=actor,
+                               why=pending["why"], evidence=evidence, result="recorded")
     return {"ok": True, "decision_id": row["id"], "choice": choice, "assessment_card_id": card_id,
             "workstream": workstream, **unit_field(clean_unit)}

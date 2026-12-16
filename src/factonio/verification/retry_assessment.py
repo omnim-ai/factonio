@@ -12,6 +12,9 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
   (`ledger_open_code_ids`). The owner's ``complete_fix`` needs that inventory whatever the outcome
   (`retry_choice_failures`).
+- **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
+  assessment Card is stamped for, and only a choice that Card's outcome backs; checked before it is recorded and
+  again whenever the Build guard reads it (`bound_decision`), so a mismatched Trail row authorizes nothing.
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one.
 """
 
@@ -26,7 +29,7 @@ from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
 from .panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
 )
-from .panel_parts.stamps import card_header_block
+from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .rounds import board_order
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
@@ -40,6 +43,7 @@ _DECISION_ID = r"d_[0-9a-f]{12}"
 _RETRY_DECISION_RE = re.compile(rf"^- Retry decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
+_WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 
 
 # --- Trusted header stamps ---------------------------------------------------------------------------------------
@@ -124,6 +128,43 @@ def governing_decision(rows: Sequence[Any], unit: Optional[str]) -> Optional[dic
     row = valid[-1]
     return {"id": str(row["id"]), "choice": row["evidence"]["choice"],
             "assessment_card_id": str(row["evidence"]["assessment_card_id"]), "why": row.get("why") or ""}
+
+
+def _assessment_card(tasks: Sequence[Any], card_id: str) -> Optional[Mapping[str, Any]]:
+    card = next((t for t in tasks if isinstance(t, Mapping) and str(t.get("id")) == card_id), None)
+    return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
+
+
+def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
+                              tasks: Sequence[Any], runs: Mapping[str, Any]) -> list[str]:
+    """Why a ``retry_limit_decision`` row does not authorize Builds of ``unit`` in ``workstream`` of ``repo``
+    (``slug`` and full ``repo`` name): its Repository, Workstream and Unit must be the ones its assessment Card (a Card
+    of ``tasks``) is stamped for, and that Card's outcome must back its choice (`retry_choice_failures`). ``[]``: it
+    binds."""
+    if not valid_retry_decision(row, unit):
+        return [f"it is no schema-1 Retry-limit decision of {unit or 'the implicit Unit'}"]
+    ev = row["evidence"]
+    out = [f"its {name} {got!r} is not {want!r}" for name, got, want in (
+        ("Repository", row.get("repo_slug"), repo["slug"]), ("Workstream", ev.get("workstream"), workstream)
+    ) if got != want]
+    card = _assessment_card(tasks, str(ev["assessment_card_id"]))
+    if card is None:
+        return out + [f"{ev['assessment_card_id']} is no assessment Card of Workstream {workstream}"]
+    body = card.get("body")
+    stamped = (_one(REPO_LINE_RE, body), _one(_WORKSTREAM_RE, body), parse_unit_slug(body))
+    if stamped != (repo["repo"], workstream, unit):
+        out.append(f"assessment Card {card['id']} is stamped for Repository {stamped[0]!r}, Workstream "
+                   f"{stamped[1]!r}, Unit {stamped[2]!r}, not {repo['repo']!r}, {workstream!r}, {unit!r}")
+    return out + retry_choice_failures(assessment_metadata(runs.get(card["id"])), ledger_open_code_ids(body),
+                                       ev["choice"])
+
+
+def bound_decision(rows: Sequence[Any], *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
+                   tasks: Sequence[Any], runs: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """The `governing_decision` among only the rows bound to this Repository, Workstream and Unit
+    (`decision_binding_failures`): a mismatched row authorizes nothing."""
+    return governing_decision([r for r in rows if not decision_binding_failures(
+        r, repo=repo, workstream=workstream, unit=unit, tasks=tasks, runs=runs)], unit)
 
 
 # --- Allowance ---------------------------------------------------------------------------------------------------
