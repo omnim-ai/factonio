@@ -38,12 +38,12 @@ def _build(pr: int = 21, head: str = SHA) -> dict[str, Any]:
             "meta": {"repo": lg.REPO, "pr_number": pr, "head_sha": head}}
 
 
-def _snapshot(head: str = SHA, base: str = "main", pr: int = 21) -> None:
+def _snapshot(head: str = SHA, base: str = "main", pr: int = 21, state: str = "OPEN") -> None:
     from factonio.repos.pr_gate import capture_change_gate_snapshot
     from tests.test_mechanical_verify_dashboard import _gate_result
 
-    capture_change_gate_snapshot(lg.REPO, pr, _gate_result(head_sha=head, base_branch=base, repo=lg.REPO),
-                                 source="change_gate")
+    capture_change_gate_snapshot(lg.REPO, pr, _gate_result(head_sha=head, base_branch=base, repo=lg.REPO,
+                                                           state=state), source="change_gate")
 
 
 class _Home(unittest.TestCase):
@@ -258,6 +258,31 @@ class TestUnitReview(_Home):
         self.assertEqual([(a["kind"], a["pins"]) for a in review["actions"]],
                          [("revoke_countersign", {"repo": "acme-sample", "change_id": 21, "revoke": row["id"]})])
         self.assertEqual(self._inbox(), [])
+
+    def test_only_an_open_change_serves_the_countersign_its_post_accepts(self):
+        from factonio.repos import countersign as cs
+        from tests.test_countersign import _FakeForge
+
+        cards = lg._round(POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk")
+        [act] = self._unit()["specialist_review"]["actions"]
+        self.assertEqual((act["kind"], act["enabled"]), ("countersign_specialists", True))
+        body = {**act["pins"], "why": "accepted", "confirmed": True}
+        with mock.patch.object(cs, "repo_forge", _FakeForge(state="open", head=SHA)):
+            posted = self._client().post(f"{API}/countersign", json=body)
+        self.assertEqual(posted.status_code, 201, posted.text)
+        cs.revoke_countersign(lg.REPO, 21, posted.json()["countersign"]["id"], why="reconsidered", actor="cli")
+        _snapshot(state="CLOSED")  # the same head and base, now closed on the forge
+        unit = self._unit()
+        review = unit["specialist_review"]
+        self.assertEqual((unit["change"]["state"], review["state"], review["countersignable"], review["actions"]),
+                         ("closed", "blocked", True, []))  # served read-only, like a merged Change
+        self.assertEqual((review["head_sha"], review["base_branch"], review["failing_reviewer_ids"]),
+                         (SHA, "main", ["sdk"]))
+        self.assertEqual(self._inbox(), [])
+        with mock.patch.object(cs, "repo_forge", _FakeForge(state="closed", head=SHA)):
+            refused = self._client().post(f"{API}/countersign", json=body)
+        self.assertEqual(refused.status_code, 409, refused.text)  # the guard the served view now mirrors
 
 
 class TestWarmCache(_Home):
@@ -775,6 +800,13 @@ class TestPureViews(unittest.TestCase):
                       [{**fx._gate(), "base_branch": " "}], [fx._gate()]):  # none, stale, failed, blank, baseless
             req = sp.unit_request(unit, gates)
             self.assertEqual((req["live_head"], req["target_base"]), (SHA, None), gates)
+        self.assertEqual(req["lifecycle"], "open")
+        closed = sp.unit_request(unit, [{**fx._gate(), "base_branch": "main", "state": "closed"}]) or {}
+        self.assertEqual((closed["live_head"], closed["target_base"], closed["lifecycle"]), (SHA, "main", "closed"))
+        self.assertEqual(sp.review_view({**closed, "review": {"state": "blocked", "reviewers": [], "history": [],
+                                                              "round": None, "countersignable": True,
+                                                              "failing_reviewer_ids": ["a"],
+                                                              "policy_revision": "e" * 64}}, slug="s")["actions"], [])
         stale = {**fx._gate(OTHER), "base_branch": "release", "checked_at": "2027-02-01T00:00:00+00:00"}
         self.assertIsNone(sp.unit_request(unit, [{**fx._gate(), "base_branch": "main"}, stale])["target_base"])
         self.assertEqual(sp.unit_request({**unit, "merged": True}, [{**fx._gate(), "base_branch": "main"}]),

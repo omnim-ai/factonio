@@ -26,7 +26,9 @@ from ..config.config import get_repo, resolve_phase_model
 from ..config.config.specialists import specialist_policy_view, stored_policy
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import HOLDOUT_REDACTED
-from ..metrics.workstream_summary import unit_change, unit_gate_snapshot, unit_head, workstream_projection
+from ..metrics.workstream_summary import (
+    change_lifecycle, unit_change, unit_gate_snapshot, unit_head, workstream_projection,
+)
 from ..metrics.workstream_summary.core import local_round_current
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
 from ..repos.specialist_gate import (
@@ -60,14 +62,15 @@ def _full_sha(value: Any) -> Optional[str]:
 
 
 def unit_request(unit: Mapping[str, Any], change_gates: Any) -> Optional[dict[str, Any]]:
-    """``{repo, target, live_head, target_base, change_id}`` of a Unit's Change: a numbered Change at the ``(head,
-    base)`` pair its newest Merge Gate snapshot records, only while that snapshot is ``ok`` and fresh for the Unit's
-    head (the pair the landing gate reads live), else at the Unit's head against an unknown base; a local branch at
-    the head and base of its current round (`local_round_current`, as `change_view` serves it) over the Cards its
-    Repository stamped at a full SHA (never another Repository's stamp of the same branch). A missing
-    head or base is passed as ``None``, so a required review blocks as
-    ``stale`` (fail closed). A merged Unit's request is ``landed`` (`specialist_gate.landed_review`: pinned to what
-    its landing recorded, never a snapshot). ``None`` for a Unit without a Change."""
+    """``{repo, target, live_head, target_base, change_id, lifecycle}`` of a Unit's Change: a numbered Change at the
+    ``(head, base)`` pair its newest Merge Gate snapshot records, only while that snapshot is ``ok`` and fresh for the
+    Unit's head (the pair the landing gate reads live), else at the Unit's head against an unknown base; a local
+    branch at the head and base of its current round (`local_round_current`, as `change_view` serves it) over the
+    Cards its Repository stamped at a full SHA (never another Repository's stamp of the same branch). A missing head
+    or base is passed as ``None``, so a required review blocks as ``stale`` (fail closed). ``lifecycle`` is the
+    Change's `change_lifecycle` (``open`` for a local branch), so a closed Change's review is served read-only. A
+    merged Unit's request is ``landed`` (`specialist_gate.landed_review`: pinned to what its landing recorded, never
+    a snapshot). ``None`` for a Unit without a Change."""
     change = unit_change(str(unit["key"]), unit["cards"])
     if change is None:
         return None
@@ -83,13 +86,14 @@ def unit_request(unit: Mapping[str, Any], change_gates: Any) -> Optional[dict[st
         head, base = _full_sha(snap.get("head_sha")), snap.get("base_branch")
         pinned = head is not None and isinstance(base, str) and bool(base.strip())
         return {"repo": repo, "target": {"pr_number": cid}, "change_id": cid,
-                "live_head": head if pinned else unit_head(unit["cards"]), "target_base": base if pinned else None}
+                "live_head": head if pinned else unit_head(unit["cards"]), "target_base": base if pinned else None,
+                "lifecycle": change_lifecycle(unit, change_gates)}
     current, _ = local_round_current([c for c in unit["cards"] if isinstance(t := c.get("local_target"), Mapping)
                                       and t.get("repo") == repo and t.get("branch") == cid
                                       and _full_sha(t.get("head_sha"))])
     newest = current["local_target"] if current is not None else {}
     return {"repo": repo, "target": {"branch": cid}, "change_id": cid, "live_head": _full_sha(newest.get("head_sha")),
-            "target_base": newest.get("base_branch")}
+            "target_base": newest.get("base_branch"), "lifecycle": change_lifecycle(unit, change_gates)}
 
 
 def _text(value: Any, roots: Sequence[str], limit: int = TEXT_MAX) -> Optional[str]:
@@ -168,12 +172,14 @@ def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], ro
                 retry_reason: Optional[str] = None) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one decided review (``decided``: `unit_request` plus ``review``), or
     ``None`` when nothing applies (no policy and no roster, `specialist_gate.review_applies`). A ``landed`` review is
-    read-only: pinned to its landed round's head and base, with no action."""
+    read-only: pinned to its landed round's head and base, with no action; so is a closed Change's (the countersign
+    route refuses it), pinned to its live head and base."""
     review = decided.get("review") if decided is not None else None
     landed = decided is not None and decided.get("landed") is True
     if decided is None or review is None or not (review_applies(review) or landed and review["history"]):
         return None
     label, tone = REVIEW_LABELS.get(str(review["state"]), REVIEW_LABELS["blocked"])
+    read_only = landed or decided.get("lifecycle") == "closed"
     pin = review.get("round") or {} if landed else {"head_sha": decided.get("live_head"),
                                                     "base_branch": decided.get("target_base")}
     return {"state": str(review["state"]), "label": label, "tone": tone,
@@ -186,7 +192,7 @@ def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], ro
             "reviewers": [_reviewer(r, roots) for r in review.get("reviewers") or ()],
             "history": [{**(_round(h, roots) or {}), "reviewers": [_reviewer(r, roots) for r in h.get("reviewers") or ()]}
                         for h in review.get("history") or ()],
-            "actions": [] if landed else review_actions(review, decided, slug=slug, retry_reason=retry_reason)}
+            "actions": [] if read_only else review_actions(review, decided, slug=slug, retry_reason=retry_reason)}
 
 
 def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dict[str, Any]]:
