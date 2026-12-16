@@ -12,7 +12,9 @@ from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, re
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.store_kanban import open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
-from ..trail import contains_holdout_reference, query_decisions_by_name_safe, workstream_closure_marks_from_trail
+from ..trail import (
+    contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
+)
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
 from ..metrics.workstream_closure import workstream_closure
@@ -167,14 +169,12 @@ def unit_label(unit: Optional[str]) -> str:
 
 
 def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's Mechanical Verification receipts oldest first; ``ValueError`` when `trail.db` is unreadable."""
-    rows: list[dict[str, Any]] = []
-    for name in MECHANICAL_VERIFY_DECISIONS:
-        found = query_decisions_by_name_safe(name, workstream=workstream)
-        if found is None:
-            raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.")
-        rows += reversed(found)  # newest first per name; the stable sort keeps same-`ts` rows in append order
-    return sorted(rows, key=lambda r: str(r.get("ts") or ""))
+    """The Workstream's Mechanical Verification receipts in Decision Trail append order (oldest first, whatever their
+    ``ts``); ``ValueError`` when `trail.db` is unreadable."""
+    try:
+        return query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
+    except (sqlite3.Error, OSError, ValueError):
+        raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
 
 
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -11,6 +11,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -747,6 +748,102 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
                 ledger = body[body.index(fl.LEDGER_HEADING):]
                 self.assertIn("open code 1, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
                 self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
+
+
+
+class TestExplicitVerdictRuns(unittest.TestCase):
+    """A Card's Verdict is its newest run carrying explicit verdict metadata; an outcome-only run never replaces it."""
+
+    def test_a_newer_outcome_only_run_never_erases_an_earlier_explicit_reject(self):
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1)]
+        for outcome in ("inconclusive", "changes_requested", "crashed", "completed"):
+            for later_meta in ("{}", "", json.dumps({"verdict": ""}), json.dumps({"findings": ["shadow"]})):
+                with self.subTest(outcome=outcome, later_meta=later_meta):
+                    runs = {"t_c1": [run("reject", [{"rule": "r1", "issue": "bad"}, "second"]),
+                                     {"metadata": later_meta, "outcome": outcome}]}
+                    entries = fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]
+                    self.assertEqual([(e["id"], e["status"], e["details"]) for e in entries],
+                                     [("t_c1#1", "open", {"issue": "bad"}), ("t_c1#2", "open", {"finding": "second"})])
+
+    def test_a_newer_explicit_verdict_still_replaces_an_older_one(self):
+        tasks = [card("t_c1", "code", 0)]
+        runs = {"t_c1": [run("reject", ["old"]), {"metadata": "{}", "outcome": "inconclusive"},
+                         run("reject", ["new"]), {"metadata": "{}", "outcome": "changes_requested"}]}
+        entries = fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]
+        self.assertEqual([(e["id"], e["details"]) for e in entries], [("t_c1#1", {"finding": "new"})])
+
+    def test_an_outcome_only_run_never_turns_an_explicit_pass_into_an_open_decider(self):
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2), card("t_c2", "code", 3)]
+        runs = {"t_c1": [run("reject", ["bad"])],
+                "t_c2": [run("pass", []), {"metadata": "{}", "outcome": "changes_requested"}]}
+        self.assertEqual(status_of(tasks, runs, "t_c1#1"), "fixed")
+
+    def test_without_any_explicit_metadata_the_newest_outcome_still_decides(self):
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2), card("t_c2", "code", 3)]
+        runs = {"t_c1": [run("reject", ["bad"])], "t_c2": [run("pass", [])]}
+        self.assertEqual(status_of(tasks, runs, "t_c1#1"), "fixed")
+        runs["t_c2"] = [{"metadata": "{}", "outcome": "completed"}, {"metadata": "{}", "outcome": "changes_requested"}]
+        self.assertEqual(status_of(tasks, runs, "t_c1#1"), "open")
+        runs["t_c2"] = [{"metadata": "{}", "outcome": "changes_requested"}, {"metadata": "{}", "outcome": "completed"}]
+        self.assertEqual(status_of(tasks, runs, "t_c1#1"), "open")
+
+
+class TestMechanicalReceiptsInTrailOrder(unittest.TestCase):
+    """`mechanical_receipts` orders legacy and current receipts by Decision Trail append order (rowid), never `ts`."""
+
+    def _append(self, rows: list[tuple[str, str, list[str]]], stamps: list[str]) -> list[str]:
+        from factonio import trail
+
+        with mock.patch("factonio.trail.decisions.now_iso", side_effect=stamps):  # the trail's own clock
+            return [trail.log_decision(name, workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b1", why="mv",
+                                       evidence={"status": status, "public_errors": errors, "unit": "u1",
+                                                 "head_sha": SHA1}, result=status)["id"]
+                    for name, status, errors in rows]
+
+    def _ledger(self) -> tuple[list[str], dict[str, dict[str, Any]]]:
+        from factonio.orchestrator.guards import mechanical_receipts
+
+        receipts = mechanical_receipts(WS)
+        tasks = [card("t_b1", "build", 0)]
+        ledger = fl.build_findings_ledger(tasks, {"t_b1": [run(head_sha=SHA1)]}, receipts, unit="u1")
+        return [r["id"] for r in receipts], by_id(ledger)
+
+    def test_a_tied_legacy_pass_appended_first_never_fixes_a_newer_current_failure(self):
+        tie = "2026-01-01T00:00:00+00:00"
+        with isolated_hermes_home():
+            ids = self._append([("deterministic_verify", "pass", []), ("mechanical_verify", "fail", ["ruff"])],
+                               [tie, tie])
+            order, entries = self._ledger()
+            self.assertEqual(order, ids)
+            self.assertEqual(entries[f"{ids[1]}#1"]["status"], "open")
+
+    def test_append_order_wins_over_a_skewed_timestamp(self):
+        with isolated_hermes_home():
+            ids = self._append([("mechanical_verify", "fail", ["ruff"]), ("deterministic_verify", "pass", []),
+                                ("mechanical_verify", "fail", ["types"])],
+                               ["2026-01-01T00:00:03+00:00", "2026-01-01T00:00:01+00:00",
+                                "2026-01-01T00:00:02+00:00"])
+            order, entries = self._ledger()
+            self.assertEqual(order, ids)
+            self.assertEqual((entries[f"{ids[0]}#1"]["status"], entries[f"{ids[2]}#1"]["status"]), ("fixed", "open"))
+
+    def test_other_workstreams_and_decisions_are_left_out_and_an_unreadable_trail_fails_closed(self):
+        from factonio import trail
+        from factonio.orchestrator.guards import mechanical_receipts
+
+        with isolated_hermes_home():
+            self.assertEqual(mechanical_receipts(WS), [])
+            for bad in ((), ("",), (" ",), ("mechanical_verify", 7)):
+                with self.assertRaisesRegex(ValueError, "decisions must be non-empty strings"):
+                    trail.query_decisions_in_append_order(bad, workstream=WS)  # type: ignore[arg-type]  # bad input
+            self.assertFalse(trail.trail_db_path().exists())
+            trail.log_decision("mechanical_verify", workstream="other-ws", why="x", evidence={"status": "fail"})
+            trail.log_decision("spawn_build", workstream=WS, why="x")
+            ids = self._append([("mechanical_verify", "fail", ["ruff"])], ["2026-01-01T00:00:00+00:00"])
+            self.assertEqual([r["id"] for r in mechanical_receipts(WS)], ids)
+            trail.trail_db_path().write_bytes(b"not a database" * 100)
+            with self.assertRaisesRegex(ValueError, "trail.db is unreadable"):
+                mechanical_receipts(WS)
 
 
 if __name__ == "__main__":

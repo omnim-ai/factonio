@@ -96,11 +96,15 @@ def _round_numbers(cards: Sequence[Mapping[str, Any]]) -> dict[str, int]:
 
 
 def _verdict_run(runs: Any) -> tuple[Optional[str], dict[str, Any]]:
-    """``(verdict, metadata)`` of the newest run that carries a verdict, else ``(None, {})``."""
-    for run in reversed(runs if isinstance(runs, (list, tuple)) else []):
-        verdict = explicit_verify_verdict([dict(run)]) if isinstance(run, Mapping) else None
-        if verdict:
-            return verdict, parse_json_dict(run.get("metadata"))
+    """``(verdict, metadata)`` of the newest run with an explicit ``metadata.verdict``; only when no run has one, of
+    the newest run whose outcome alone carries a verdict (so an outcome-only run never replaces a recorded Verdict);
+    else ``(None, {})``."""
+    newest_first = [dict(r) for r in reversed(runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    for strip_outcome in (True, False):
+        for run in newest_first:
+            verdict = explicit_verify_verdict([{**run, "outcome": None} if strip_outcome else run])
+            if verdict:
+                return verdict, parse_json_dict(run.get("metadata"))
     return None, {}
 
 
