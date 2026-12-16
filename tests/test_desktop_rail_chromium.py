@@ -28,12 +28,14 @@ def _probe(react: str, run: Callable[[Any, Any, str], dict[Any, Any]]) -> dict[A
     except FileNotFoundError as exc:
         raise unittest.SkipTest(str(exc)) from exc
     httpd, base = mod.media._start_capture_server(mod.media.harness_handler(react))
-    page = mod.CdpPipe(chrome, 1400, 1600)
     try:
-        page.open_page()
-        return run(mod, page, base)
+        page = mod.CdpPipe(chrome, 1400, 1600)
+        try:
+            page.open_page()
+            return run(mod, page, base)
+        finally:
+            page.close()
     finally:
-        page.close()
         httpd.shutdown()
         httpd.server_close()
 
