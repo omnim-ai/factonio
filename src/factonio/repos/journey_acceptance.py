@@ -79,7 +79,8 @@ def accept_journey_loosening_change(repo: Any, *, ref: Any, base_ref: Any, why: 
     Refused (`HarnessOwnerOnlyError` / ``ValueError``, nothing written) in any worker context, for a blank ``why``,
     an unregistered Repository, a ``ref`` that is not a full commit SHA, SHAs that do not resolve, a head without
     journey loosening, or a Change touching any file outside `.factonio/` and the base / head journeys' ``probe`` /
-    ``fixtures`` unless ``allowed_paths`` names exactly those files (no glob, directory or unchanged file). A repeat returns the existing decision (``status: existing``) and re-approves the same digest."""
+    ``fixtures`` unless ``allowed_paths`` names exactly those files (no glob, directory or unchanged file). A repeat
+    returns the existing decision (``status: existing``) and re-approves the same digest."""
     if in_worker_context():
         raise HarnessOwnerOnlyError(OWNER_ONLY_ERROR)
     why_text = validate_countersign_why(why)

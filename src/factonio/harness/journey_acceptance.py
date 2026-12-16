@@ -105,6 +105,14 @@ def upgrade_path_violations(changed: Iterable[str], pinned: Sequence[str], match
                    if not (p == ".factonio" or p.startswith(".factonio/") or match(pinned, p))})
 
 
+MAX_LISTED_PATHS = 5
+
+
+def _listed(paths: Sequence[str]) -> str:
+    more = f" (+{len(paths) - MAX_LISTED_PATHS} more)" if len(paths) > MAX_LISTED_PATHS else ""
+    return ", ".join(paths[:MAX_LISTED_PATHS]) + more
+
+
 def validate_allowed_paths(paths: Optional[Sequence[Any]]) -> list[str]:
     """The owner's ``--allow-path`` values, sorted and distinct: each an exact normalized repository-relative file path
     (`validate_runner_rel_path`: no glob, ``.`` / ``..`` segment, absolute path or trailing ``/``); ``ValueError``
@@ -129,14 +137,6 @@ def companion_path_errors(outside: Sequence[str], allowed: Sequence[str]) -> Opt
         return (f"--allow-path names no file this Change changes outside .factonio/ and its journeys' probe / "
                 f"fixtures ({_listed(extra)}): name each changed companion file exactly")
     return None
-
-
-MAX_LISTED_PATHS = 5
-
-
-def _listed(paths: Sequence[str]) -> str:
-    more = f" (+{len(paths) - MAX_LISTED_PATHS} more)" if len(paths) > MAX_LISTED_PATHS else ""
-    return ", ".join(paths[:MAX_LISTED_PATHS]) + more
 
 
 def build_acceptance_evidence(*, repo: str, base_sha: str, head_sha: str, loosened_journeys: Sequence[Mapping[str, Any]],
