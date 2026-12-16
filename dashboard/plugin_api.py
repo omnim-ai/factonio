@@ -122,6 +122,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_inbox": ("GET", "/v2/inbox"),
     "v2_insights": ("GET", "/v2/insights"),
     "v2_insights_performance": ("GET", "/v2/insights"),
+    "v2_insights_detail": ("GET", "/v2/insights/detail"),
     "v2_interventions": ("GET", "/v2/inbox/{item_id}"),
     "v2_recheck_blocker": ("POST", "/v2/inbox/{item_id}/recheck"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
@@ -785,6 +786,32 @@ def v2_insights(request: Request):
     except _projection_insights.InvalidSelectionError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
     model = _schemas.InsightsPerformanceResponse if parsed.performance else _schemas.InsightsResponse
+    return _v2_public(model, payload)
+
+
+@router.get("/v2/insights/detail")
+def v2_insights_detail(request: Request):
+    """One point of a ``performance`` series: its statistics, breakdowns and a page of contributors (``cursor``), or
+    one contributor (``key``), for the scope and ``snapshot`` served by ``GET /v2/insights?performance=1``. A changed
+    scoped selection is a ``409 stale_snapshot``, an unknown contributor a ``404 not_found``."""
+    detail = _projection_insights
+    query = _v2_query(request, detail.DETAIL_PARAMS)
+    now_ms = int(time.time() * 1000)
+    try:
+        parsed = detail.parse_detail_query(query, now_ms)
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    try:
+        payload = _v2_store(lambda: detail.detail(parsed, now_ms))
+    except detail.UnknownRepoError:
+        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
+    except (detail.InvalidSelectionError, detail.InvalidDetailError) as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    except detail.StaleSnapshotError:
+        raise _v2_error(409, "stale_snapshot", "The snapshot is stale: re-fetch the summary.") from None
+    except detail.NotFoundError:
+        raise _v2_error(404, "not_found", "No such contributor in this selection.") from None
+    model = _schemas.InsightsContributorResponse if parsed.key is not None else _schemas.InsightsDetailResponse
     return _v2_public(model, payload)
 
 

@@ -1072,7 +1072,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     CAPABILITIES = ("arena_evaluate", "countersign", "harness_approve", "harness_audit", "land_change",
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
                     "repo_settings", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
-                    "v2_insights", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
+                    "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
                     "v2_refresh", "v2_repos", "v2_trail", "v2_trail_decisions", "v2_workstreams",
                     "workstream_archive", "workstream_done", "workstream_report")
 
@@ -1267,10 +1267,13 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
             self.assertIs(sys.modules[fresh._schemas.__name__], fresh._schemas)
             self.assertEqual(Path(fresh._schemas.__file__).resolve(), schemas_path)
             self.assertEqual(fresh._schemas.API_VERSION, 1)
-        roots = {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
-                 for n in ast.walk(ast.parse(schemas_path.read_text(encoding="utf-8")))
-                 if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
-        self.assertEqual(roots, {"typing", "pydantic"})
+        def roots(path: Path) -> set[str]:
+            return {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
+                    for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+                    if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+
+        self.assertEqual(roots(schemas_path), {"typing", "pydantic", "importlib", "pathlib", "sys"})
+        self.assertEqual(roots(schemas_path.with_name("schemas_insights.py")), {"typing", "pydantic"})
 
 
 class TestRepoViewsConfigReads(unittest.TestCase):

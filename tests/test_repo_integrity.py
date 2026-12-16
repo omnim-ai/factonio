@@ -538,7 +538,7 @@ class TestCheckRepoProse(_TmpRepo):
         self.assertNotIn("Missing prose-checked doc", err.getvalue())
 
 
-API_TYPES_FILES = (apitypes.SCHEMAS_REL, apitypes.GENERATOR_REL, apitypes.OUTPUT_REL)
+API_TYPES_FILES = (*apitypes.INPUTS_REL, apitypes.OUTPUT_REL)
 
 
 class TestGeneratedApiTypes(_TmpRepo):

@@ -5,7 +5,8 @@ always, and the call metrics only from its complete observed `observation.RunSum
 Every successful Mechanical Verification receipt is one ``mechanical_seconds`` observation (local Mechanical Checks
 wall time) and, when Formal hooks ran, one ``formal_seconds`` observation (their complete measured sum). An eligible
 observation without valid evidence is a gap (``value`` ``None``): it marks the population ``partial`` and is never a
-number. Window statistics come from the samples themselves, never from bucket medians.
+number. Window statistics come from the samples themselves, never from bucket medians. The drill-down (contributors,
+breakdowns, one contributor's call distributions and hook timings) reuses these same observations and buckets.
 
 Every reduction over stored numbers is total: a non-finite or overflowing result is a gap (``None``), never an
 exception, and a stored row that defeats validation drops only itself.
@@ -16,16 +17,25 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
+import statistics
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple, Optional, Union
 
 from ..foundation.validators import validate_repo_path
-from ..foundation.vocabulary import WORKER_PROFILE, duration_or_none, parse_iso
+from ..foundation.vocabulary import (
+    WORKER_PROFILE,
+    contains_holdout_reference,
+    duration_or_none,
+    is_public_hook_name,
+    parse_iso,
+)
 from ..metrics.observation import (
     MAX_EPOCH_S,
     MIN_EPOCH_S,
     PHASES,
     UNKNOWN,
+    CallRow,
     RunContext,
     RunSummary,
     WorkerBinding,
@@ -47,8 +57,11 @@ WORKER_METRICS: tuple[tuple[str, str], ...] = (*CALL_METRICS, ("run_seconds", "s
 VERIFY_METRICS: tuple[tuple[str, str], ...] = (("mechanical_seconds", "seconds"), ("formal_seconds", "seconds"))
 METRICS: tuple[tuple[str, str], ...] = (*WORKER_METRICS, *VERIFY_METRICS)
 _CALL_IDS = frozenset(m for m, _ in CALL_METRICS)
+METRIC_IDS: tuple[str, ...] = tuple(m for m, _ in METRICS)
+WORKER_IDS = frozenset(m for m, _ in WORKER_METRICS)
 FORMAL_KIND = "formal_spec"
 SNAPSHOT_VERSION = "p1"
+MAX_HOOK_NAME = 128
 _FORMAL_TOLERANCE_S = 0.0005 + 1e-9  # the receipt rounds its Formal total to milliseconds
 
 
@@ -204,12 +217,27 @@ def run_route(summary: Optional[RunSummary]) -> str:
 # --- Mechanical Verification receipts -----------------------------------------------------------------------------
 
 
+class Hook(NamedTuple):
+    """One executed, successful hook of a receipt: its safe public name, kind, optional flag and measured seconds
+    (``None`` when untimed)."""
+
+    name: str
+    kind: str
+    optional: bool
+    seconds: Optional[float]
+
+
 class Receipt(NamedTuple):
+    """One successful receipt decision; ``link`` is its logged ``(workstream, card_id)`` (a Card link only when the
+    board holds exactly that Card)."""
+
     identity: str
     ts_ms: int
     mechanical_s: Optional[float]
     formal_s: Optional[float]
     formal_ran: bool
+    hooks: tuple[Hook, ...] = ()
+    link: Optional[tuple[str, str]] = None
 
 
 def _hook_kinds(receipt: Mapping[str, Any]) -> dict[Any, Any]:
@@ -264,6 +292,32 @@ def formal_seconds(receipt: Mapping[str, Any]) -> tuple[bool, Optional[float]]:
     return True, (measured if measured is not None and abs(measured - total) <= _FORMAL_TOLERANCE_S else None)
 
 
+def _hook(entry: Any, declared: Mapping[Any, Any], listed_optional: bool) -> Optional[Hook]:
+    if not isinstance(entry, Mapping) or entry.get("ok") is not True:
+        return None
+    name = entry.get("name")
+    if not isinstance(name, str) or not is_public_hook_name(name) or len(name) > MAX_HOOK_NAME \
+            or contains_holdout_reference(name):
+        return None
+    spec = declared.get(name)
+    spec = spec if isinstance(spec, Mapping) else {}
+    kind = safe_ident(entry.get("kind", spec.get("kind")))
+    if kind is None:
+        return None
+    return Hook(name, kind, listed_optional or spec.get("optional") is True, duration_or_none(entry.get("duration_s")))
+
+
+def receipt_hooks(receipt: Mapping[str, Any]) -> tuple[Hook, ...]:
+    """Every executed, successful hook (required results, then optional ones); none when a name repeats."""
+    declared = {h.get("name"): h for h in receipt.get("required_hooks") or []
+                if isinstance(h, Mapping) and isinstance(h.get("name"), str)}
+    hooks = [_hook(e, declared, listed_optional) for key, listed_optional in (("hook_results", False),
+                                                                              ("optional_hook_results", True))
+             for e in receipt.get(key) or []]
+    found = [h for h in hooks if h is not None]
+    return tuple(found) if len({h.name for h in found}) == len(found) else ()
+
+
 def _receipt_ok(receipt: Any) -> bool:
     """A passing receipt valid for its own recorded target (`verification.formal` rules; no live re-gating)."""
     if not isinstance(receipt, Mapping):
@@ -291,7 +345,7 @@ def receipt_fact(identity: str, ts_ms: Optional[int], result: Any, receipt: Any)
     checks = receipt_mechanical_checks(receipt)
     mechanical = duration_or_none(checks.get("duration_s")) if _checks_passed(checks) else None
     ran, formal = formal_seconds(receipt)
-    return Receipt(identity, ts_ms, mechanical, formal, ran)
+    return Receipt(identity, ts_ms, mechanical, formal, ran, receipt_hooks(receipt))
 
 
 def _ts_ms(value: Any) -> Optional[int]:
@@ -305,7 +359,8 @@ def _ts_ms(value: Any) -> Optional[int]:
 
 def receipt_row(row: Mapping[str, Any]) -> Optional[tuple[Any, Any, Receipt]]:
     """``(repo_slug, receipt repo, Receipt)`` of one `trail.db` Mechanical Verification decision row (``id``, ``ts``,
-    ``repo_slug``, ``result``, ``evidence_json``), else ``None``: a malformed row is never a number."""
+    ``repo_slug``, ``result``, ``evidence_json``, optional ``workstream`` / ``card_id``), else ``None``: a malformed
+    row is never a number."""
     try:
         receipt = json.loads(row["evidence_json"]) if isinstance(row["evidence_json"], str) else None
     except (ValueError, RecursionError):
@@ -317,7 +372,10 @@ def receipt_row(row: Mapping[str, Any]) -> Optional[tuple[Any, Any, Receipt]]:
         return None
     if fact is None or not isinstance(receipt, Mapping):
         return None
-    return row["repo_slug"], receipt.get("repo"), fact
+    columns = row.keys()
+    workstream, card = (safe_ident(row[c]) if c in columns else None for c in ("workstream", "card_id"))
+    link = (workstream, card) if workstream is not None and card is not None else None
+    return row["repo_slug"], receipt.get("repo"), fact._replace(link=link)
 
 
 class ReceiptJoin(NamedTuple):
@@ -455,3 +513,229 @@ def project_performance(observations: Sequence[Observation], window: Window, *, 
     token = snapshot([*scope, phase, route], window, observations, [s["state"] for s in out])
     return {"snapshot": token, "phase": phase, "route": route, "phases": list(phases), "routes": list(routes),
             "series": out}
+
+# --- drill-down: `GET /v2/insights/detail` -------------------------------------------------------------------------
+# The contributors of a point are exactly the valued observations its summary point counted (same reducer, buckets,
+# time cut and eligibility), ordered by value descending then opaque key and paged by `PAGE_SIZE` with a cursor bound
+# to the snapshot, metric and point. Group totals never depend on the page. Keys and cursors are opaque digests: they
+# carry no run, session, request or decision identifier and open nothing outside the scoped selection they are
+# checked against on every request.
+
+PAGE_SIZE = 20
+_SNAPSHOT_RE = re.compile(r"p1\.(0|[1-9][0-9]{0,15})\.[0-9a-f]{32}")
+_START_RE = re.compile(r"0|[1-9][0-9]{0,15}")
+_CURSOR_RE = re.compile(r"([1-9][0-9]{0,8})\.([0-9a-f]{24})")
+_KEY_RE = re.compile(r"k[0-9a-f]{32}")
+
+
+class WorkerSource(NamedTuple):
+    run: WorkerRun
+    summary: Optional[RunSummary]
+    route: str
+
+
+class Contributor(NamedTuple):
+    """One valued observation in the point; ``source`` stays server-side."""
+
+    key: str
+    card_id: Optional[str]
+    ended_ms: int
+    value: float
+    phase: Optional[str]
+    route: Optional[str]
+    model: Optional[str]
+    source: Union[WorkerSource, Receipt]
+
+    def row(self) -> dict[str, Any]:
+        return {"key": self.key, "card_id": self.card_id, "ended_ms": self.ended_ms, "value": self.value,
+                "phase": self.phase, "route": self.route, "model": self.model}
+
+
+# --- request tokens -----------------------------------------------------------------------------------------------
+
+
+def snapshot_cut(token: str, now_ms: int) -> int:
+    """The time cut of a well-formed, non-future snapshot token; ``ValueError`` otherwise."""
+    match = _SNAPSHOT_RE.fullmatch(token)
+    if match is None or int(match.group(1)) > now_ms:
+        raise ValueError("snapshot must be a snapshot served by GET /v2/insights?performance=1.")
+    return int(match.group(1))
+
+
+def start_ms(raw: str) -> int:
+    if _START_RE.fullmatch(raw) is None:
+        raise ValueError("start_ms must be an unsigned decimal bucket start in milliseconds.")
+    return int(raw)
+
+
+def contributor_key(identity: str) -> str:
+    return "k" + hashlib.sha256(f"insights-contributor\0{identity}".encode()).hexdigest()[:32]
+
+
+def valid_key(raw: str) -> bool:
+    return _KEY_RE.fullmatch(raw) is not None
+
+
+def _cursor_digest(binding: Sequence[Any], offset: int, last_key: str) -> str:
+    raw = json.dumps([*binding, offset, last_key], separators=(",", ":"))
+    return hashlib.sha256(f"insights-cursor\0{raw}".encode()).hexdigest()[:24]
+
+
+def _cursor(binding: Sequence[Any], contributors: Sequence[Contributor], offset: int) -> Optional[str]:
+    if offset >= len(contributors):
+        return None
+    return f"{offset}.{_cursor_digest(binding, offset, contributors[offset - 1].key)}"
+
+
+def cursor_offset(cursor: str, binding: Sequence[Any], contributors: Sequence[Contributor]) -> int:
+    """The page start of a cursor this exact selection emitted (a boundary with remaining rows); ``ValueError``."""
+    match = _CURSOR_RE.fullmatch(cursor)
+    offset = int(match.group(1)) if match is not None else 0
+    if match is None or offset % PAGE_SIZE or _cursor(binding, contributors, offset) != cursor:
+        raise ValueError("cursor must be a next_cursor served for this snapshot, metric and start_ms.")
+    return offset
+
+
+# --- contributors -------------------------------------------------------------------------------------------------
+
+
+def _card_id(identity: str) -> Optional[str]:
+    return safe_ident(identity.rsplit("#", 1)[0])
+
+
+def worker_contributors(runs: Iterable[tuple[WorkerRun, Optional[RunSummary], str]], metric: str,
+                        point: tuple[int, int], cut: int) -> list[Contributor]:
+    out = []
+    for run, summary, route in runs:
+        for o in run_observations(run, summary):
+            if o.metric == metric and o.value is not None and _within(o, *point, cut):
+                model = summary.model if summary is not None else UNKNOWN
+                out.append(Contributor(contributor_key(run.identity), _card_id(run.identity), o.ts_ms,
+                                       round(o.value, 3), run.phase, route, model, WorkerSource(run, summary, route)))
+    return out
+
+
+def receipt_contributors(receipts: Iterable[Receipt], cards: Iterable[Mapping[str, Any]], metric: str,
+                         point: tuple[int, int], cut: int) -> list[Contributor]:
+    """Receipt contributors; a receipt links its logged Card only when the board holds that Card in that Workstream."""
+    board = {(c.get("workstream"), c.get("id")) for c in cards}
+    out = []
+    for receipt in receipts:
+        for o in receipt_observations(receipt):
+            if o.metric == metric and o.value is not None and _within(o, *point, cut):
+                card = receipt.link[1] if receipt.link is not None and receipt.link in board else None
+                out.append(Contributor(contributor_key(receipt.identity), card, o.ts_ms, round(o.value, 3),
+                                       None, None, None, receipt))
+    return out
+
+
+def ordered(contributors: Iterable[Contributor]) -> list[Contributor]:
+    return sorted(contributors, key=lambda c: (-c.value, c.key))
+
+
+# --- groups -------------------------------------------------------------------------------------------------------
+
+
+def _group(by: str, label: str, values: Sequence[float], kind: Optional[str] = None,
+           optional: Optional[bool] = None) -> dict[str, Any]:
+    count, median, p90 = stats(values)
+    return {"by": by, "label": label, "count": count, "median": median, "p90": p90, "kind": kind,
+            "optional": optional}
+
+
+def _breakdown(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(rows, key=lambda g: (-(g["median"] or 0.0), g["label"], g["kind"] or "", bool(g["optional"])))
+
+
+def worker_groups(contributors: Sequence[Contributor]) -> list[dict[str, Any]]:
+    """Phase, then route / model breakdowns of the selected cohort's values in the point."""
+    phases: dict[str, list[float]] = {}
+    pairs: dict[str, list[float]] = {}
+    for c in contributors:
+        phases.setdefault(c.phase or UNKNOWN, []).append(c.value)
+        pairs.setdefault(f"{c.route} / {c.model}", []).append(c.value)
+    return [*_breakdown([_group("phase", label, v) for label, v in phases.items()]),
+            *_breakdown([_group("route_model", label, v) for label, v in pairs.items()])]
+
+
+def hook_groups(contributors: Sequence[Contributor], metric: str) -> list[dict[str, Any]]:
+    """Measured successful timings per check across the contributing receipts; only Formal hooks for Formal."""
+    samples: dict[tuple[str, str, bool], list[float]] = {}
+    for c in contributors:
+        if not isinstance(c.source, Receipt):
+            continue
+        for hook in c.source.hooks:
+            if hook.seconds is not None and (metric != "formal_seconds" or hook.kind == FORMAL_KIND):
+                samples.setdefault((hook.name, hook.kind, hook.optional), []).append(hook.seconds)
+    return _breakdown([_group("hook", name, v, kind, optional) for (name, kind, optional), v in samples.items()])
+
+
+def detail_page(contributors: list[Contributor], *, snapshot: str, metric: str, point: tuple[int, int],
+                offset: int) -> dict[str, Any]:
+    """The detail payload of the already ``ordered`` point contributors, page starting at ``offset``."""
+    groups = worker_groups(contributors) if metric in WORKER_IDS else hook_groups(contributors, metric)
+    count, median, p90 = stats([c.value for c in contributors])
+    binding = (snapshot, metric, point[0])
+    return {"snapshot": snapshot, "metric": metric, "start_ms": point[0], "end_ms": point[1], "count": count,
+            "median": median, "p90": p90, "groups": groups,
+            "contributors": [c.row() for c in contributors[offset:offset + PAGE_SIZE]],
+            "next_cursor": _cursor(binding, contributors, offset + PAGE_SIZE)}
+
+
+# --- one contributor ----------------------------------------------------------------------------------------------
+
+
+def _distribution(metric: str, values: Sequence[float]) -> dict[str, Any]:
+    count, median, p90 = stats(values)
+    return {"metric": metric, "count": count, "median": median, "p90": p90,
+            "max": _stat(max(values)) if values else None}
+
+
+def call_distributions(call_state: str, calls: Sequence[CallRow]) -> list[dict[str, Any]]:
+    """Individual measured call seconds and reported output tokens, each only from a complete retained series."""
+    if call_state != "ok" or not calls:
+        return []
+    out = []
+    durations = [c.duration for c in calls]
+    if all(d is not None for d in durations):
+        out.append(_distribution("call_seconds", [float(d) for d in durations if d is not None]))
+    outputs = [c.output_tokens for c in calls]
+    if all(o is not None for o in outputs):
+        out.append(_distribution("output_tokens", [float(o) for o in outputs if o is not None]))
+    return out
+
+
+def tokens_per_second(summary: Optional[RunSummary]) -> Optional[float]:
+    """Total reported output over summed measured call seconds of the same complete paired population."""
+    if summary is None or not summary.complete or summary.calls <= 0:
+        return None
+    paired = summary.output_calls == summary.duration_calls == summary.calls
+    if not paired or summary.duration_sum <= 0:
+        return None
+    return round(summary.output_sum / summary.duration_sum, 3)
+
+
+def worker_statistics(source: WorkerSource) -> dict[str, Optional[float]]:
+    return {o.metric: _stat(o.value) for o in run_observations(source.run, source.summary)}
+
+
+def receipt_statistics(receipt: Receipt) -> dict[str, Optional[float]]:
+    return {o.metric: _stat(o.value) for o in receipt_observations(receipt)}
+
+
+def hook_rows(receipt: Receipt, metric: str) -> list[dict[str, Any]]:
+    return [h._asdict() for h in receipt.hooks if metric != "formal_seconds" or h.kind == FORMAL_KIND]
+
+
+def contributor_payload(c: Contributor, *, snapshot: str, metric: str, start: int, call_state: Optional[str],
+                        calls: Sequence[CallRow]) -> dict[str, Any]:
+    """One contributor: a worker attempt's statistics, call state, distributions and throughput, or a receipt's
+    statistics and hook timings (inapplicable fields null or empty)."""
+    base = {"snapshot": snapshot, "metric": metric, "start_ms": start, "contributor": c.row()}
+    if isinstance(c.source, Receipt):
+        return {**base, "statistics": receipt_statistics(c.source), "call_state": None, "distributions": [],
+                "tokens_per_second": None, "hooks": hook_rows(c.source, metric)}
+    state = call_state or "unavailable"
+    return {**base, "statistics": worker_statistics(c.source), "call_state": state,
+            "distributions": call_distributions(state, calls), "tokens_per_second": tokens_per_second(c.source.summary),
+            "hooks": []}

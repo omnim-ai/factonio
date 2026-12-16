@@ -9,6 +9,8 @@ Thin shell: `load_snapshot` reads `kanban.db`, `trail.db` and the strict `repos.
 board's finished worker runs and raw `trail.db` receipt rows in the same per-store transactions; receipts and
 observation summaries are scoped to the requested repository before they are parsed or reduced, and the request
 retries boundedly while the store watermark moves.
+`detail` (`GET /v2/insights/detail`) re-derives that same `cohort` from the same paired read at a snapshot's time cut
+and drills into one point.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ import re
 import sqlite3
 from datetime import date
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.store_kanban import (
     WORKSTREAM_SELECT,
@@ -32,7 +34,7 @@ from ..foundation.store_kanban import (
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, WORKER_PROFILE
 from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
 from ..metrics.observation import RunSummary, finite_number, summary_matches
-from ..metrics.observation_store import read_run_summaries
+from ..metrics.observation_store import read_run_calls, read_run_summaries
 from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
 from .. import trail
 from ..trail.decisions import workstream_repos_on_conn
@@ -466,6 +468,7 @@ def load_snapshot() -> Snapshot:
 
 
 PAIRED_READ_ATTEMPTS = 3
+_T = TypeVar("_T")
 
 
 class _TornReadError(StoreUnavailableError):
@@ -505,27 +508,48 @@ def _joined(run: performance.WorkerRun, keys: set[str], summaries: Mapping[str, 
     return summary if summary is not None and ctx is not None and summary_matches(summary, ctx) else None
 
 
-def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[str, Any], q: Query,
-                      now_ms: int) -> dict[str, Any]:
+class Cohort(NamedTuple):
+    """One performance selection: the shared buckets, the worker runs left after ``phase`` / ``route`` (with their
+    summary and route label), the repository's receipts, the board Cards and the ``performance`` object."""
+
+    edges: list[tuple[int, int]]
+    window: performance.Window
+    runs: list[tuple[performance.WorkerRun, Optional[RunSummary], str]]
+    receipts: list[performance.Receipt]
+    cards: list[dict[str, Any]]
+    performance: dict[str, Any]
+
+
+def cohort(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[str, Any], q: Query,
+           now_ms: int) -> Cohort:
+    """The `Cohort` of ``q`` at the time cut ``now_ms``: summary and drill-down share this one selection."""
     runs, status = _scoped_runs(inputs, registry, q.repo)
     labelled = [(run, summary, performance.run_route(summary)) for run, summary in runs]
     phases = sorted({run.phase for run, _, _ in labelled})
     routes = sorted({route for _, _, route in labelled})
     phase, route = _choice(q.phase, phases, "phase"), _choice(q.route, routes, "route")
-    worker = [o for run, summary, label in labelled if phase in (None, run.phase) and route in (None, label)
-              for o in performance.run_observations(run, summary)]
+    selected = [(run, summary, label) for run, summary, label in labelled
+                if phase in (None, run.phase) and route in (None, label)]
+    worker = [o for run, summary, _ in selected for o in performance.run_observations(run, summary)]
     join = performance.ReceiptJoin({slug: e.get("repo") for slug, e in registry.items()}, inputs.run_repos,
                                    inputs.card_workstreams)
-    verify = [o for receipt in performance.scoped_receipts(inputs.receipts, q.repo, join)
-              for o in performance.receipt_observations(receipt)]
+    receipts = performance.scoped_receipts(inputs.receipts, q.repo, join)
+    verify = [o for receipt in receipts for o in performance.receipt_observations(receipt)]
     stamps = [int(run.ended_s * 1000) for run, _ in runs] + [o.ts_ms for o in verify]
     history = min([*stamps, *[m for m in (first_ms(facts),) if m is not None]], default=None)
     edges = bucket_edges(q.range_key, now_ms, history, q.day_ms)
-    payload = project(facts, range_key=q.range_key, repo=q.repo, now_ms=now_ms, edges=edges)
     window = performance.Window(edges, now_ms, None if q.range_key == "all" else edges[-1][1] - edges[0][0])
-    payload["performance"] = performance.project_performance(
+    perf = performance.project_performance(
         [*worker, *verify], window, calls_unavailable=status == "unavailable", scope=[q.range_key, q.day_ms, q.repo],
         phase=phase, route=route, phases=phases, routes=routes)
+    return Cohort(edges, window, selected, receipts, inputs.cards, perf)
+
+
+def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[str, Any], q: Query,
+                      now_ms: int) -> dict[str, Any]:
+    c = cohort(facts, inputs, registry, q, now_ms)
+    payload = project(facts, range_key=q.range_key, repo=q.repo, now_ms=now_ms, edges=c.edges)
+    payload["performance"] = c.performance
     return payload
 
 
@@ -541,11 +565,12 @@ def _scope(snapshot: Snapshot, repo_slug: Optional[str]) -> tuple[list[Fact], Op
     return (for_repo(facts, workstream_repos, want) if want else []), want
 
 
-def _paired_insights(q: Query, now_ms: int) -> dict[str, Any]:
-    """The performance payload from one revision of every watermarked store; the observation read is inside the
-    check. A watermark move anywhere in the request retries it, at most `PAIRED_READ_ATTEMPTS` times, then
-    `StoreUnavailableError`: never a mixed-revision response. `UnknownRepoError` / `InvalidSelectionError` take the
-    same recheck: they are raised only when the revision that produced them still holds."""
+def _paired(repo_slug: Optional[str],
+            build: Callable[[list[Fact], PerformanceInputs, Mapping[str, Any]], _T]) -> _T:
+    """``build`` over one revision of every watermarked store (the scoped facts, `PerformanceInputs` and registry); the observation read is inside the check. A watermark move anywhere in the request retries it,
+    at most `PAIRED_READ_ATTEMPTS` times, then `StoreUnavailableError`: never a mixed-revision response. A
+    selection outcome (`UnknownRepoError`, `InvalidSelectionError`, `_SELECTION_ERRORS`) counts only when the
+    watermark held, so a moving store is never a 409/404/422."""
     for _ in range(PAIRED_READ_ATTEMPTS):
         mark = read_watermark().token()
         try:
@@ -553,14 +578,14 @@ def _paired_insights(q: Query, now_ms: int) -> dict[str, Any]:
         except _TornReadError:
             continue
         try:
-            facts, _ = _scope(quality, q.repo)
-            payload = _with_performance(facts, inputs, quality[2], q, now_ms)
-        except (UnknownRepoError, InvalidSelectionError):
+            facts, _ = _scope(quality, repo_slug)
+            result = build(facts, inputs, quality[2])
+        except (UnknownRepoError, InvalidSelectionError, *_SELECTION_ERRORS):
             if read_watermark().token() == mark:
                 raise
             continue
         if read_watermark().token() == mark:
-            return payload
+            return result
     raise StoreUnavailableError(STORE_UNAVAILABLE)
 
 
@@ -572,7 +597,116 @@ def insights(range_key: str, repo_slug: Optional[str], now_ms: int, *, query: Op
     if q.range_key not in QUERY_RANGES:
         raise ValueError(f"range must be one of {', '.join(QUERY_RANGES)}")
     if q.performance:
-        return _paired_insights(q, now_ms)
+        return _paired(q.repo, lambda facts, inputs, registry: _with_performance(
+            facts, inputs, registry, q, now_ms))
     facts, _ = _scope(load_snapshot(), q.repo)
     edges = bucket_edges(q.range_key, now_ms, first_ms(facts), q.day_ms)
     return project(facts, range_key=q.range_key, repo=q.repo, now_ms=now_ms, edges=edges)
+
+
+# --- drill-down: `GET /v2/insights/detail` -------------------------------------------------------------------------
+# Every request re-resolves the repository scope and re-builds the `cohort` at the snapshot's time cut from the
+# summary's `_paired` read (one transaction per store, the same bounded retry and 503); a snapshot whose digest no
+# longer matches is stale. Call detail is read only for the one selected, scoped run (`read_run_calls`, retention
+# checked against the real clock) and must pair with the summary the snapshot was built from.
+
+DETAIL_PARAMS: tuple[str, ...] = ("range", "repo", "day", "phase", "route", "snapshot", "metric", "start_ms",
+                                  "cursor", "key")
+_SCOPE_PARAMS = ("range", "repo", "day", "phase", "route")
+
+
+class InvalidDetailError(ValueError):
+    """A point, cursor or key that this snapshot's selection never served (a safe message)."""
+
+
+class StaleSnapshotError(Exception):
+    """The scoped selection changed since the snapshot was served."""
+
+
+class NotFoundError(LookupError):
+    """A well-formed contributor key that is not in the scoped point."""
+
+
+_SELECTION_ERRORS = (StaleSnapshotError, NotFoundError, InvalidDetailError)
+
+
+class DetailQuery(NamedTuple):
+    scope: Query
+    snapshot: str
+    cut_ms: int
+    metric: str
+    start_ms: int
+    cursor: Optional[str]
+    key: Optional[str]
+
+
+def parse_detail_query(query: Mapping[str, str], now_ms: int) -> DetailQuery:
+    """The validated detail query (the summary scope without ``performance``); ``ValueError`` (safe message)."""
+    base = parse_query({**{k: query[k] for k in _SCOPE_PARAMS if k in query}, "performance": "1"}, now_ms)
+    snapshot = query.get("snapshot") or ""
+    cut = performance.snapshot_cut(snapshot, now_ms)
+    metric = query.get("metric")
+    if metric not in performance.METRIC_IDS:
+        raise ValueError(f"metric must be one of {', '.join(performance.METRIC_IDS)}.")
+    start = performance.start_ms(query.get("start_ms", ""))
+    cursor, key = query.get("cursor"), query.get("key")
+    if cursor is not None and key is not None:
+        raise ValueError("cursor and key cannot be combined.")
+    if key is not None and not performance.valid_key(key):
+        raise ValueError("key must be a contributor key served by this detail.")
+    return DetailQuery(base, snapshot, cut, metric, start, cursor, key)
+
+
+def _point(edges: list[tuple[int, int]], start: int) -> tuple[int, int]:
+    for edge in edges:
+        if edge[0] == start:
+            return edge
+    raise InvalidDetailError("start_ms must be a bucket start of this snapshot.")
+
+
+def _contributors(c: Cohort, q: DetailQuery, point: tuple[int, int]) -> list[performance.Contributor]:
+    if q.metric in performance.WORKER_IDS:
+        return performance.ordered(performance.worker_contributors(c.runs, q.metric, point, q.cut_ms))
+    return performance.ordered(performance.receipt_contributors(c.receipts, c.cards, q.metric, point, q.cut_ms))
+
+
+def _call_detail(found: performance.Contributor, now_ms: int) -> tuple[Optional[str], list[Any]]:
+    """``(call_state, calls)`` of a worker contributor's run, read only when it has a scoped summary."""
+    source = found.source
+    if not isinstance(source, performance.WorkerSource):
+        return None, []
+    if source.summary is None:
+        return "unavailable", []
+    state, summary, calls = read_run_calls(source.summary.key, now=now_ms / 1000)
+    if summary is not None and summary != source.summary:
+        raise StaleSnapshotError("observations changed since the snapshot")
+    return state, calls
+
+
+def _detail_of(selection: Cohort, q: DetailQuery, now_ms: int) -> dict[str, Any]:
+    if selection.performance["snapshot"] != q.snapshot:
+        raise StaleSnapshotError("the scoped selection changed")
+    point = _point(selection.edges, q.start_ms)
+    contributors = _contributors(selection, q, point)
+    if q.key is None:
+        try:
+            binding = (q.snapshot, q.metric, point[0])
+            offset = performance.cursor_offset(q.cursor, binding, contributors) if q.cursor is not None else 0
+        except ValueError as exc:
+            raise InvalidDetailError(str(exc)) from None
+        return performance.detail_page(contributors, snapshot=q.snapshot, metric=q.metric, point=point, offset=offset)
+    found = next((c for c in contributors if c.key == q.key), None)
+    if found is None:
+        raise NotFoundError("no such contributor")
+    state, calls = _call_detail(found, now_ms)
+    return performance.contributor_payload(found, snapshot=q.snapshot, metric=q.metric, start=point[0],
+                                           call_state=state, calls=calls)
+
+
+def detail(q: DetailQuery, now_ms: int) -> dict[str, Any]:
+    """The point page (``cursor``) or one contributor (``key``) of the snapshot's selection, built from the same
+    paired read, strict scope and digest as the summary: `StaleSnapshotError`, `NotFoundError`,
+    `InvalidDetailError`, `UnknownRepoError` / `InvalidSelectionError`, or `StoreUnavailableError` for an unreadable
+    or still-moving store."""
+    return _paired(q.scope.repo, lambda facts, inputs, registry: _detail_of(
+        cohort(facts, inputs, registry, q.scope, q.cut_ms), q, now_ms))
