@@ -83,6 +83,7 @@
   "tests.test_journey_dogfood.TestHistory1xScale": 128.1,
   "tests.test_journey_dogfood.TestHistory2xScale": 108.8,
   "tests.test_journey_dogfood.TestHistoryCalibrationScale": 88.6,
+  "tests.test_journey_dogfood.TestHistoryContracts": 0.2,
   "tests.test_journey_dogfood.TestHistorySidebarProbe": 88.7,
   "tests.test_journey_dogfood.TestHistorySyntheticHomes": 349.1,
   "tests.test_journey_loosening": 5.1,
