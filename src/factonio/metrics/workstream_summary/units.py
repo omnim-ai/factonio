@@ -407,7 +407,8 @@ def build_unit(key: str, cards: list[Card], scope: Scope, meta: Mapping[str, Any
     branch = key[len("local:"):] if kind == "local" else None
     # A local unit's receipt is scoped to its local target's repository, like a PR unit's to its PR's.
     scoped = str((unit_change(key, cards) or ("",))[0]) if kind == "local" else repo
-    checks = unit_checks({"kind": kind, "number": number, "repo": scoped, "branch": branch, "cards": cards}, gates)
+    check_scope = {"kind": kind, "number": number, "repo": scoped, "branch": branch}
+    checks = unit_checks({**check_scope, "cards": cards}, gates)
     countersign = next((scope.covered[i] for i in (str(c.get("id")) for c in cards) if i in scope.covered), None)
     facts = {
         "human": kind == "local" and not merged and any(
@@ -434,4 +435,5 @@ def build_unit(key: str, cards: list[Card], scope: Scope, meta: Mapping[str, Any
         "countersigned": countersign is not None, "countersign_id": countersign.get("id") if countersign else None,
         "covered_panel_id": _countersign_panel_id(countersign),
         "cards": cards, "panel_ids": panel_ids, "panel_hold": facts["panel_hold"], "checks": checks,
+        "check_scope": check_scope,  # the repository and target its receipts are scoped to (`holds.unit_receipts`)
     }

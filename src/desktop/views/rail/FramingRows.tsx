@@ -58,11 +58,13 @@ export function StepTime({ step }: { step: FramingStepV2 }) {
   return step.wall_seconds === null ? null : <span className="fc2-timer" data-live="false">{fmtDur(step.wall_seconds)}</span>
 }
 
-/** The step's latest card as a served card row (shown until the detail's cards arrive). */
+/** The step's latest card as a served card row (shown until the detail's cards arrive). shortcut: it lacks the
+ * additive history fields (`superseded`, `earlier_runs`) as an older gateway's card does; type it without the cast
+ * once the rail reads them (sidebar-history Unit). */
 const latestCard = (step: FramingStepV2): CardV2[] => (step.latest === null ? [] : [{
   id: step.latest.card_id, phase: step.phase, title: step.latest.title, status: step.latest.status, verdict: null, vendor: step.latest.vendor,
   model_short: step.latest.model_short, active_seconds: step.latest.active_seconds, anchor_epoch_ms: step.latest.anchor_epoch_ms, panel_id: null,
-}])
+} as CardV2])
 
 interface PeekProps { ws: string; step: FramingStepV2; detail: WorkstreamDetailResponse | undefined; taxonomy: TaxonomyResponse | null }
 

@@ -75,11 +75,21 @@ def _gate_status(gate: Mapping[str, Any], live: bool) -> str:
     return bound if status == "pass" and bound in ("fail", "pending") else status
 
 
+def unit_receipts(unit: Mapping[str, Any], gates: Any) -> list[Mapping[str, Any]]:
+    """Every receipt of ``gates`` scoped to the Unit's repository and target (`unit_checks` scope), in input order."""
+    return [g for g in list_or_empty(gates) if isinstance(g, Mapping) and _gate_matches(g, unit)]
+
+
+def receipt_status(gate: Mapping[str, Any]) -> str:
+    """One receipt's Mechanical Verification status (``running`` for a live run in progress)."""
+    return _gate_status(gate, gate.get("live") is True and gate.get("status") == "running")
+
+
 def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]:
     """``{status, blocked, live, receipt}`` of the Unit's Mechanical Verification (``receipt``: the one repo-scoped
     receipt it was decided from), else ``None`` (no receipt, or its newest Build started after the receipt: a Retry
     whose checks have not run yet)."""
-    gate = next((g for g in list_or_empty(gates) if isinstance(g, Mapping) and _gate_matches(g, unit)), None)
+    gate = next(iter(unit_receipts(unit, gates)), None)
     if gate is None:
         return None
     build = latest_card(c for c in unit["cards"] if norm_phase(c) == "build")

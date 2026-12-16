@@ -43,8 +43,8 @@ _CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 # Fail-closed verdict fold of one phase in one round: reject > inconclusive > any other non-pass verdict > pass.
 _VERDICT_SEVERITY: dict[Optional[str], int] = {"reject": 3, "warn": 2, None: 1, "pass": 0}
-_CARD_STAGE = {"running": "running", "done": "pass", "blocked": "fail", "triage": "fail"}
-_CHECK_STAGE = {"pass": "pass", "fail": "fail", "pending": "pending", "skipped": "skipped", "running": "running",
+CARD_STAGE = {"running": "running", "done": "pass", "blocked": "fail", "triage": "fail"}
+CHECK_STAGE = {"pass": "pass", "fail": "fail", "pending": "pending", "skipped": "skipped", "running": "running",
                 "queued": "running"}
 
 
@@ -88,7 +88,7 @@ def _epoch(value: Any) -> Optional[float]:
 
 
 Attempt = tuple[Optional[int], Optional[int]]  # (started_ms, ended_ms) of a card's current attempt
-_QUEUED = frozenset({"todo", "ready", "scheduled"})
+QUEUED = frozenset({"todo", "ready", "scheduled"})
 
 
 def current_attempt(runs: Sequence[tuple[Any, Any]], status: Any) -> Attempt:
@@ -96,7 +96,7 @@ def current_attempt(runs: Sequence[tuple[Any, Any]], status: Any) -> Attempt:
     earlier attempt of a restarted card and the queue gap before the run never count. A queued card (``todo`` /
     ``ready`` / ``scheduled``) has none yet; a running card's newest run must be open, any other card's closed and
     not before its start. Anything else is unavailable ``(None, None)``, never an earlier run or the card's age."""
-    if status in _QUEUED or not runs:
+    if status in QUEUED or not runs:
         return None, None
     start, end = _epoch(runs[-1][0]), _epoch(runs[-1][1])
     if start is None or (status == "running") != (end is None) or (end is not None and end < start):
@@ -136,8 +136,8 @@ def current_iteration(cards: Sequence[Card], attempts: Mapping[str, Attempt]) ->
     build = next((c for c in cards if norm_phase(c) == "build"), None)
     if build is None:
         return list(cards)
-    if build.get("status") in _QUEUED:
-        return [c for c in cards if c.get("status") in _QUEUED]
+    if build.get("status") in QUEUED:
+        return [c for c in cards if c.get("status") in QUEUED]
     started = attempts.get(str(build.get("id")), (None, None))[0]
     if started is None:
         return list(cards)
@@ -149,7 +149,7 @@ def round_clock(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tuple
     """``(active_seconds, live_anchors_ms)`` summed over ``cards``' current attempts; a queued card has not run yet
     and adds a known nothing. Unavailable ``(None, [])`` once any other card lacks its recorded current attempt, so
     missing evidence never reads as a measured zero or lets a partial sum undercount."""
-    timers = [attempt_timer(attempts.get(str(c.get("id")), (None, None))) for c in cards if c.get("status") not in _QUEUED]
+    timers = [attempt_timer(attempts.get(str(c.get("id")), (None, None))) for c in cards if c.get("status") not in QUEUED]
     if any(active is None for active, _ in timers):
         return None, []
     return sum(active or 0 for active, _ in timers), sorted(a for _, a in timers if a is not None)
@@ -180,6 +180,8 @@ class WorkstreamFacts:
     gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
     human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
+    runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first
+    receipts: Sequence[Mapping[str, Any]] = ()  # every active receipt of the workstream, oldest first (history)
 
     @cached_property
     def landings(self) -> LandingIndex:
@@ -201,7 +203,7 @@ def _build_stage(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tupl
     builds = [c for c in cards if norm_phase(c) == "build"]
     if not builds:
         return "pending", None, None
-    status = _CARD_STAGE.get(str(builds[-1].get("status")), "pending")
+    status = CARD_STAGE.get(str(builds[-1].get("status")), "pending")
     return (status, *attempts_span(builds[-1:], attempts, status == "running"))
 
 
@@ -211,7 +213,7 @@ def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
     if unit["countersigned"]:
         return "warn"
     tones = {verdict_tone(c.get("verdict")) for c in verify if not is_superseded_verdict(c, unit["cards"])}
-    if unit["panel_hold"] == "reject" or "reject" in tones or any(_CARD_STAGE.get(str(c.get("status"))) == "fail"
+    if unit["panel_hold"] == "reject" or "reject" in tones or any(CARD_STAGE.get(str(c.get("status"))) == "fail"
                                                                     for c in verify):
         return "fail"
     if unit["panel_hold"] == "inconclusive" or "warn" in tones:
@@ -242,7 +244,13 @@ def _gate_stage(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> s
         return "fail"
     if gate["ci"] in ("running", "pending"):
         return "running"
-    return "pending"  # green but unmerged: the fourth dot passes only once the Change merged
+    # green but unmerged: the fourth dot passes only once the Change merged; a blocking specialist review holds it
+    return "warn" if specialist_hold(unit) else "pending"
+
+
+def specialist_hold(unit: Mapping[str, Any]) -> bool:
+    """An unmerged Unit whose served required specialist review blocks landing (`land_gate.specialist_gate`)."""
+    return not unit["merged"] and _mapping(unit.get("specialist_review")).get("state") == "blocked"
 
 
 def gate_green(gate: Optional[Mapping[str, Any]]) -> bool:
@@ -284,7 +292,7 @@ def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]],
     cards = sorted(unit["cards"], key=chrono_key)
     checks = unit["checks"]
     mechanical = ("skipped" if unit["merged"] else "pending") if checks is None else \
-        _CHECK_STAGE.get(str(checks.get("status")), "pending")
+        CHECK_STAGE.get(str(checks.get("status")), "pending")
     (build, b_label), (mv, mv_label), (ai, ai_label), (mg, mg_label) = UNIT_STAGES
     ai_status, ai_started, ai_ended = _ai_stage(unit, unit_rounds(cards) if rounds is None else rounds, attempts)
     gate_status = _gate_stage(unit, gate)
@@ -385,7 +393,7 @@ def checks_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]] = Non
                 rows.append({"group": group, "name": name, "repro_command": None,
                              "url": _https_url(item.get("url"), roots) if group == "ci" else None,
                              "duration_seconds": duration_or_none(item.get("duration_s")),
-                             "state": _CHECK_STAGE.get(str(item.get("status")), "pending")})
+                             "state": CHECK_STAGE.get(str(item.get("status")), "pending")})
     return rows
 
 
