@@ -83,10 +83,9 @@ REFUSED = {
     "complete entries only under an empty-titled heading": f"### Use cases\n\n### ###\n{CASE}",
     "setext Use cases heading": f"Use cases\n---------\n{CASE}",
     "setext level-one Use cases heading": f"Use cases\n=========\n{CASE}",
-    "tab-separated Use cases heading": f"###\tUse cases\n{CASE}",
-    "indented Use cases heading": f"  ### Use cases\n{CASE}",
-    "one-space indented Use cases heading": f" ### Use cases\n{CASE}",
-    "two spaces after the hashes": f"###  Use cases\n{CASE}",
+    "prose underlined like a setext heading": f"### Use cases\nOther\n---\n{CASE}",
+    **{f"entry after the empty heading {empty!r}": f"### Use cases\n\n{empty}\n{CASE}"
+       for empty in ("### ", "###", "#### #", "######", "##")},
     **{f"value {value!r}": f"### Use cases\n- Starting state: {value}. Action: a. Expected: e.\n"
        for value in ("&nbsp;", "&#32;", "&#x20;", "<span></span>", "<br>")},
 }
@@ -106,7 +105,11 @@ ACCEPTED = {
     "blank-separated --- before the entry": f"### Use cases\n\n---\n\n{CASE}",
     "blank-separated --- after the entry": f"### Use cases\n{CASE}\n---\n\n",
     "blank-separated === before the entry": f"### Use cases\n\n===\n\n{CASE}",
-    "prose underlined like a setext heading": f"### Use cases\nOther\n---\n{CASE}",
+    "tab-separated heading": f"###\tUse cases\n{CASE}",
+    "indented heading": f"  ### Use cases\n{CASE}",
+    "one-space indented heading": f" ### Use cases\n{CASE}",
+    "three-space indented heading": f"   ### Use cases\n{CASE}",
+    "two spaces after the hashes": f"###  Use cases\n{CASE}",
 }
 
 
@@ -155,27 +158,64 @@ class TestUseCasesCheck(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(has_use_cases(text))
 
-    def test_only_atx_headings_count(self):
+    def test_setext_headings_and_thematic_breaks_follow_commonmark(self):
         setext_goals = f"# T\n\nGoals and acceptance criteria\n{{}}\n- [ ] x\n### Use cases\n{CASE}"
-        for underline in ("---", "===", "-----------------------------"):
+        for underline, ok in (("---", True), ("-----------------------------", True), ("===", False)):
             with self.subTest(setext_goals=underline):
-                self.assertFalse(has_use_cases(setext_goals.format(underline)))
-        for rule in ("---", "===", "- - -"):
+                self.assertEqual(has_use_cases(setext_goals.format(underline)), ok)
+        for rule in ("---", "===", "- - -", "***", "___"):
             with self.subTest(break_after_entry=rule):
                 forbidden = f"# T\n\n{GOALS}### Use cases\n{CASE}\n{rule}\n\n- [ ] a < b & c\n"
                 self.assertEqual([f.split(" needs")[0] for f in _failures(forbidden, forbidden)],
                                  ["use_cases_missing: spec.md", "use_cases_missing: acceptance.md"])
                 valid = f"# T\n\n{GOALS}### Use cases\n\n{rule}\n\n{CASE}\n{rule}\n\n## Non-goals\n<b> &\n"
                 self.assertEqual(_failures(valid, valid), [])
+        underlined = f"# T\n\n{GOALS}### Use cases\n{CASE}\nNotes\n---\n- [ ] a < b & c\n"
+        self.assertTrue(has_use_cases(underlined))
+        self.assertFalse(has_use_cases(underlined.replace("Notes\n---", "Notes\n\n---")))
 
-    def test_malformed_hash_lines_never_end_goals(self):
-        for end in ("##", "## ", "#", "######", "##\tNotes", "  ## Notes", " ## Notes", "##  Notes"):
-            with self.subTest(end=end):
+    def test_hash_lines_end_goals_as_commonmark_says(self):
+        for end in ("##", "## ", "#", "##\tNotes", "  ## Notes", " ## Notes", "   ## Notes", "##  Notes", "## Notes ##  ",
+                    "> ## Notes"):
+            with self.subTest(heading=end):
+                text = f"# T\n\n{GOALS}### Use cases\n{CASE}{end}\n- [ ] x < 3 & y\n"
+                self.assertTrue(has_use_cases(text))
+                self.assertEqual(_failures(text, text), [])
+        for end in ("######", "### ", "#Notes", "####### Notes", "\\## Notes"):
+            with self.subTest(not_a_goals_end=end):
                 forbidden = f"# T\n\n{GOALS}### Use cases\n{CASE}{end}\n- [ ] x < 3 & y\n"
                 self.assertFalse(has_use_cases(forbidden))
                 self.assertEqual([f.split(" needs")[0] for f in _failures(forbidden, forbidden)],
                                  ["use_cases_missing: spec.md", "use_cases_missing: acceptance.md"])
-        self.assertTrue(has_use_cases(f"# T\n\n{GOALS}### Use cases\n{CASE}## Notes ##  \n- [ ] x < 3 & y\n"))
+
+    def test_empty_title_heading_ends_the_use_cases_block(self):
+        for empty in ("### ", "###", "###### ##"):
+            with self.subTest(empty=empty):
+                text = f"# T\n\n{GOALS}### Use cases\n\n{empty}\n{CASE}\n## Non-goals\n- n\n"
+                self.assertEqual([f.split(" needs")[0] for f in _failures(COMPLETE, text)],
+                                 ["use_cases_missing: acceptance.md"])
+                self.assertEqual([f.split(" needs")[0] for f in _failures(text, COMPLETE)], ["use_cases_missing: spec.md"])
+
+    def test_a_later_goals_heading_never_reopens_the_section(self):
+        again = "## Goals and acceptance criteria\n- [ ] a < b & c\n```\n"
+        for second in (again, again.replace("## Goals and acceptance criteria", "Goals and acceptance criteria\n---")):
+            with self.subTest(second=second):
+                self.assertEqual(_failures(COMPLETE + second, COMPLETE + second), [])
+        late = f"# T\n\n{GOALS}\n## Non-goals\n- n\n{GOALS}### Use cases\n{CASE}"
+        self.assertEqual([f.split(" needs")[0] for f in _failures(COMPLETE, late)], ["use_cases_missing: acceptance.md"])
+        self.assertEqual([f.split(" needs")[0] for f in _failures(late, COMPLETE)], ["use_cases_missing: spec.md"])
+
+    def test_missing_markdown_it_refuses_as_unverifiable(self):
+        from unittest import mock
+
+        with mock.patch.dict(sys.modules, {"markdown_it": None}):
+            with self.assertRaises(ImportError):
+                has_use_cases(COMPLETE)
+            failures = _failures(COMPLETE, COMPLETE)
+        self.assertEqual([f.split(" cannot")[0] for f in failures],
+                         ["use_cases_unverifiable: spec.md", "use_cases_unverifiable: acceptance.md"])
+        self.assertTrue(all("`markdown_it`" in f and "markdown-it-py" in f and "/" not in f for f in failures), failures)
+        self.assertEqual(_failures(COMPLETE, COMPLETE), [])
 
     def test_missing_files_keep_their_own_checks_and_investigate_has_none(self):
         state = dg.HandoffState(spec_text=None, acceptance_text=None, report_ok=True, scenario_entries=())

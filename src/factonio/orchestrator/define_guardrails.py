@@ -221,6 +221,15 @@ def _use_cases_line(name: str) -> str:
             "section, write no code fences, HTML or entities: no ``` or ~~~, `<` or `&`.")
 
 
+def _use_case_failures(name: str, text: str) -> list[str]:
+    try:
+        complete = has_use_cases(text)
+    except ImportError as exc:  # fail closed: without the CommonMark parser no heading can be trusted
+        return [f"use_cases_unverifiable: {name} cannot be checked because the Python module "
+                f"`{exc.name or 'markdown_it'}` (markdown-it-py) cannot be imported in the Hermes environment."]
+    return [] if complete else [_use_cases_line(name)]
+
+
 def _spec_failures(scenario_dir: Path, state: HandoffState) -> list[str]:
     spec = state.spec_text
     if spec is None:
@@ -231,9 +240,7 @@ def _spec_failures(scenario_dir: Path, state: HandoffState) -> list[str]:
     if _references_scenarios(spec, scenario_dir, state.scenario_entries):
         failures.append("spec_references_hidden_scenarios: spec.md names the hidden scenario directory or one of "
                         "its files; describe the behaviour instead.")
-    if not has_use_cases(spec):
-        failures.append(_use_cases_line("spec.md"))
-    return failures
+    return failures + _use_case_failures("spec.md", spec)
 
 
 def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str, ...]:
@@ -250,8 +257,8 @@ def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str,
     failures = _spec_failures(card.scenario_dir, state)
     if state.acceptance_text is None:
         failures.append("acceptance_missing: acceptance.md is missing or empty at the Acceptance Contract output path.")
-    elif not has_use_cases(state.acceptance_text):
-        failures.append(_use_cases_line("acceptance.md"))
+    else:
+        failures += _use_case_failures("acceptance.md", state.acceptance_text)
     if not any(kind == "file" and rel.endswith(".md") for rel, kind in state.scenario_entries):
         failures.append("scenarios_missing: the hidden scenario directory holds no non-empty prose .md file.")
     bad = [(rel, kind) for rel, kind in state.scenario_entries if kind != "dir" and not _is_prose(rel, kind)]
