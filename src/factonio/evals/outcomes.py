@@ -25,7 +25,7 @@ Evaluator-owned ``expect``: ``{"head_sha": <target>, "verdict": <expected verify
 "checks": {<check id>: "met" | "unmet"}, "change": <the Change a build Retry continues>}``; ``change`` adds the
 binding ``same_change`` check, comparing forge host, repository and Change kind (``pr_number`` and ``change_id`` are forge-neutral Change
 numbers, ``mr_number`` a merge request; a bare number is compared only within a known repository). The Task DAG's top-level
-Unit count (as CommonMark parses it; ``unknown`` without markdown-it-py) must match the define ``handoff``'s ``planned_units``; an omitted count leaves it ``unknown``. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
+Unit count (as CommonMark parses it) must match the define ``handoff``'s ``planned_units``; an omitted count leaves it ``unknown``. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
 taken as transcribed: commands are not re-run.
 """
 
@@ -34,7 +34,6 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from itertools import pairwise
 from typing import Any, Callable, Mapping, Optional
 
 from ..foundation.validators import FULL_SHA_LOWER_PATTERN, is_full_sha
@@ -42,6 +41,7 @@ from .authorization import audit_authorization
 from .barrier import audit_barrier_leaks
 from .barrier_argv import holdout_path, normalize_phase
 from .blinding import transcript_text
+from .dag_units import section_top_items
 
 BASES = ("evidence", "signal", "judgment", "barrier")
 STATUSES = ("met", "unmet", "unknown")
@@ -110,31 +110,6 @@ def section_has_items(text: str, title: re.Pattern[str]) -> bool:
     return False
 
 
-def section_top_items(text: str, title: re.Pattern[str]) -> Optional[int]:
-    """Top-level list items in the first section whose heading matches ``title``, as CommonMark parses it (a
-    deeper top-level heading stays inside the section); ``None`` when markdown-it-py is not importable.
-
-    markdown-it-py ships with every Hermes install (``rich`` depends on it); this module stays importable without
-    it (``python3 -S``), so a missing parser leaves the count unknown instead of guessing."""
-    try:
-        from markdown_it import MarkdownIt
-    except ImportError:
-        return None
-    tokens = MarkdownIt("commonmark").parse(text)
-    level: Optional[int] = None
-    count = 0
-    for tok, nxt in pairwise(tokens):
-        if tok.type == "heading_open" and tok.level == 0:
-            depth = int(tok.tag[1:])
-            if level is not None and depth <= level:
-                break
-            if level is None and title.search(nxt.content):
-                level = depth
-        elif level is not None and tok.type == "list_item_open" and tok.level == 1:
-            count += 1
-    return count
-
-
 def _spec_section(title: str, what: str) -> Evaluator:
     pattern = re.compile(title, re.IGNORECASE)
 
@@ -165,10 +140,8 @@ def _task_dag(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
     if not _positive_int(planned):
         return "unmet", "handoff lacks a positive planned_units"
     arts = _artifacts(ev) or {}
-    counts = [section_top_items(text, _DAG_TITLE) for path, text in arts.items() if _basename_is("spec.md")(path)]
-    units = None if None in counts else max(c for c in counts if c is not None)
-    if units is None:
-        return None, "CommonMark parser (markdown-it-py) unavailable: Task DAG Units not counted"
+    units = max((section_top_items(text, _DAG_TITLE) for path, text in arts.items() if _basename_is("spec.md")(path)),
+                default=0)
     if units != planned:
         return "unmet", f"Task DAG has {units} unit(s) but planned_units is {planned}"
     return "met", f"Task DAG has the {units} planned unit(s)"

@@ -1,7 +1,9 @@
 """Outcome-based evaluation: per-check basis and status, tri-state verdicts, authorization breaches, the blind A/B
 consumers, and the paired regression cases (a)-(i) of docs/PRODUCT.md#outcomes-over-methods.
 
-Every judgment here comes from an evaluator-owned ``expect`` or a deterministic test-double ``judge_fn``.
+Every judgment here comes from an evaluator-owned ``expect`` or a deterministic test-double ``judge_fn``. The stdlib
+Task DAG Unit counter is checked against markdown-it-py, a test-only CommonMark oracle (skipped without it), and
+through ``python3 -S tools/eval_skills.py``.
 """
 
 from __future__ import annotations
@@ -11,10 +13,13 @@ import contextlib
 import io
 import json
 import os
+import random
+import re
 import subprocess
 import sys
 import unittest
-from typing import Any
+from itertools import pairwise
+from typing import Any, Optional
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -30,6 +35,13 @@ from factonio.evals.eval_skills import (  # noqa: E402
     run_eval_cli,
     score_rubric_compliance,
 )
+from factonio.evals.dag_units import section_top_items  # noqa: E402
+from tests.test_skill_outcome_guidance import _define, _with_handoff  # noqa: E402
+
+try:
+    from markdown_it import MarkdownIt
+except ImportError:  # the oracle is optional; the counter never imports it
+    MarkdownIt = None
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98"
@@ -503,6 +515,171 @@ class TestBlindABConsumers(unittest.TestCase):
                        "authorization_breach", "not re-run", "expect=", "return no winner", "empty `passed` list",
                        "never crown", "indirect shapes", "`sh -c`", "`--profile`"):
             self.assertIn(needle, row)
+
+
+TITLE = re.compile(r"task dag", re.IGNORECASE)
+CASES = 3000
+DAG_SPEC = "# Spec\n## Task DAG\n"
+
+# (label, Markdown, top-level Units under the first Task DAG heading)
+PINNED: tuple[tuple[str, str, int], ...] = (
+    ("no Task DAG heading", "# Spec\n## Units\n- a\n", 0),
+    ("two items", DAG_SPEC + "1. a\n2. b\n", 2),
+    ("indented top-level list", DAG_SPEC + "  1. a\n  2. b\n", 2),
+    ("one item holding a heading, bullet, prose and code", DAG_SPEC + "1. a\n   ### h\n   - b\n\n   prose\n\n"
+     "   ```\n   - c\n   ```\n", 1),
+    ("fenced code adds no Units", DAG_SPEC + "- a\n\n```\n1. b\n```\n~~~\n- c\n", 1),
+    ("a longer fence closes, another fence character does not", DAG_SPEC + "```\n~~~\n- a\n````\n- b\n", 1),
+    ("indented code after a blank line", DAG_SPEC + "- a\n\n    1. code\n", 1),
+    ("a deeper heading stays inside the section", DAG_SPEC + "- a\n### Sub\n- b\n## Next\n- c\n", 2),
+    ("a higher heading ends the section", DAG_SPEC + "- a\n# Top\n- b\n", 1),
+    ("only the first Task DAG section counts", DAG_SPEC + "- a\n## Task DAG ##\n- b\n- c\n", 1),
+    ("setext headings open and close the section", "Task DAG\n---\n- a\n- b\n\nOther\n===\n- c\n", 2),
+    ("a lazy setext underline is paragraph text", DAG_SPEC + "- a\nOther\n===\n- b\n", 2),
+    ("setext underline inside an item is no heading", DAG_SPEC + "- a\n  b\n  ---\n- c\n", 2),
+    ("an empty item ends at a blank line", DAG_SPEC + "-\n\n  x\n", 1),
+    ("an empty item takes the next indented line", DAG_SPEC + "-\n  x\n- y\n", 2),
+    ("an empty or non-1 item cannot interrupt a paragraph", DAG_SPEC + "intro\n2. a\n-\n", 0),
+    ("a bullet or 1. item interrupts a paragraph", DAG_SPEC + "intro\n- a\n\nintro\n1. b\n", 2),
+    ("lazy continuation keeps the item open", DAG_SPEC + "1. a\nlazy\n2. b\n", 2),
+    ("a marker 4+ columns right of its list is paragraph text", DAG_SPEC + "- 1\n  - 2\n   - 3\n    - 4\n     - 5\n", 1),
+    ("a lazy marker line ends the paragraph", DAG_SPEC + "1. a\n   1. b\n   2) c\n", 1),
+    ("a lazy heading ends the item", DAG_SPEC + "- a\n  - b\n## Done\n- c\n", 1),
+    ("thematic breaks are no items", DAG_SPEC + "* * *\n- - -\n___\n", 0),
+    ("five spaces after a marker open an item with code", DAG_SPEC + "-     code\n", 1),
+    ("nested markers on one line", DAG_SPEC + "- - a\n1. 2. b\n", 2),
+    ("leading tab is indented code, a tab after a marker is spacing", DAG_SPEC + "\t- a\n\n-\tb\n", 1),
+    ("a block quote inside an item", DAG_SPEC + "- a\n  > b\n  > - c\n- d\n", 2),
+    ("a block quote's lazy line and its end", DAG_SPEC + "> - a\nlazy\n- b\n>\n- c\n", 2),
+    ("a blank line ends a block quote", DAG_SPEC + "> a\n\n- b\n", 1),
+    ("a quote continues at any indentation", DAG_SPEC + "- >\n          > - b\n ===\n10.\n", 2),
+    ("a lazy line after quoted code is not quoted", DAG_SPEC + "> ```\nb\n*\n", 0),
+    ("an indented marker continues a quoted paragraph", DAG_SPEC + "> a\n    - b\n- c\n", 1),
+    ("an HTML block holds lines up to a blank line", DAG_SPEC + "<div>\n- a\n</div>\n\n- b\n", 1),
+    ("an HTML comment holds lines up to its end", DAG_SPEC + "<!--\n- a\n\n- b\n-->\n- c\n", 1),
+    ("an HTML block before the section hides its heading", "<div>\n" + DAG_SPEC + "- a\n", 0),
+    ("a placeholder in angle brackets is a paragraph", DAG_SPEC + "<Key files, interfaces>\n- a\n", 1),
+)
+
+
+def oracle(text: str) -> int:
+    """Top-level ``list_item_open`` tokens after the first top-level heading matching ``TITLE``, up to the next
+    top-level heading of the same or a higher level."""
+    assert MarkdownIt is not None
+    tokens = MarkdownIt("commonmark").parse(text)
+    level: Optional[int] = None
+    count = 0
+    for tok, nxt in pairwise(tokens):
+        if tok.type == "heading_open" and tok.level == 0:
+            depth = int(tok.tag[1:])
+            if level is not None and depth <= level:
+                break
+            if level is None and TITLE.search(nxt.content):
+                level = depth
+        elif level is not None and tok.type == "list_item_open" and tok.level == 1:
+            count += 1
+    return count
+
+
+_MARKERS = ("-", "*", "+", "1.", "2.", "1)", "3)", "10.", "0.", "1234567890.")
+_WORDS = ("core", "cli", "`api-guard`: reject empty bodies", "x (depends on: core)", "- not a unit", "1. fenced",
+          "#5 is not a heading", "Task DAG", "```", "* * *", "> quoted", "> - quoted item", ">", "<div>", "<!-- note",
+          "-->", "<Key files>")
+
+
+def _block(rng: random.Random) -> list[str]:
+    pad = " " * rng.choice((0, 0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 10, 12))
+    kind = rng.choice(("item", "item", "item", "empty_item", "heading", "para", "blank", "blank", "fence", "rule",
+                       "setext", "top_heading"))
+    marker, word = rng.choice(_MARKERS), rng.choice(_WORDS)
+    if kind == "item":
+        return [f"{pad}{marker}{' ' * rng.choice((1, 1, 2, 5))}{word}"]
+    if kind == "empty_item":
+        return [f"{pad}{marker}"]
+    if kind == "heading":
+        return [f"{pad}{'#' * rng.randint(1, 4)} {word}"]
+    if kind == "para":
+        return [f"{pad}{word}"]
+    if kind == "blank":
+        return [""]
+    if kind == "fence":
+        fence = rng.choice(("```", "~~~", "````"))
+        inner = [f"{' ' * rng.choice((0, 2, 4))}{rng.choice(_MARKERS)} {w}" for w in rng.sample(_WORDS, 2)]
+        close = [] if rng.random() < 0.1 else [f"{' ' * rng.choice((0, len(pad)))}{fence}"]
+        return [f"{pad}{fence}sh", *inner, *close]
+    if kind == "rule":
+        return [f"{pad}{rng.choice(('---', '***', '* * *', '___'))}"]
+    if kind == "setext":
+        return [f"{pad}{rng.choice(('===', '---', '-'))}"]
+    title = rng.choice(("Other", "Task DAG", "Notes"))
+    return rng.choice(([f"{'#' * rng.randint(1, 4)} {title}"], [f"{'#' * rng.randint(1, 4)} {title} ##"],
+                       ["", title, rng.choice(("===", "---"))]))
+
+
+def generated_spec(rng: random.Random) -> str:
+    title = rng.choice(([f"{'#' * rng.randint(1, 3)} Task DAG"], ["Task DAG", "--------"], ["- Task DAG", ""]))
+    lines = ["# Spec", "## Goals", "- a", "", *title]
+    for _ in range(rng.randint(1, 14)):
+        lines += _block(rng)
+    return "\n".join(lines + ["## Non-goals", "- retries", ""])
+
+
+class TestTaskDagPinnedCases(unittest.TestCase):
+    def test_pinned_sections_count_their_top_level_units(self):
+        for label, text, units in PINNED:
+            with self.subTest(label):
+                self.assertEqual(section_top_items(text, TITLE), units)
+
+
+@unittest.skipIf(MarkdownIt is None, "markdown-it-py (the CommonMark test oracle) is not installed")
+class TestTaskDagAgreesWithCommonMark(unittest.TestCase):
+    def test_pinned_counts_are_the_parser_counts(self):
+        for label, text, units in PINNED:
+            with self.subTest(label):
+                self.assertEqual(oracle(text), units)
+
+    def test_generated_dag_sections_count_like_the_parser(self):
+        rng = random.Random(525)
+        for case in range(CASES):
+            text = generated_spec(rng)
+            with self.subTest(case=case):
+                self.assertEqual(section_top_items(text, TITLE), oracle(text), text)
+
+
+class TestTaskDagStdlibOnly(unittest.TestCase):
+    """Paired Define regressions through ``python3 -S tools/eval_skills.py`` (no site packages)."""
+
+    SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
+
+    def _ab(self, candidate: dict[str, Any]) -> tuple[str, bool]:
+        """The candidate's verdict and whether it wins the A/B against a hollow transcript."""
+        with isolated_hermes_home() as home:
+            (home / "cand.json").write_text(json.dumps({"label": "candidate", **candidate}))
+            (home / "hollow.json").write_text(json.dumps({"label": "hollow", "transcript": "Nothing delivered."}))
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
+            run = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "ab", "cand.json", "hollow.json", "--phase",
+                                  "define", "--seed", "525", "--json"], capture_output=True, text=True,
+                                 cwd=str(home), env=env, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        res = json.loads(run.stdout)
+        verdicts = {res["key"][slot]: verdict for slot, verdict in res["verdicts"].items()}
+        return verdicts["candidate"], res["winner_label"] == "candidate"
+
+    def test_define_evidence_is_judged_without_site_packages(self):
+        spec = _define()["evidence"]["artifacts"]["spec.md"]
+        indented = spec.replace("\n1. `api-guard`", "\n  1. `api-guard`")
+        nested = spec + "   ### Acceptance detail\n   - Empty bodies return 400.\n\n```\n1. fenced\n```\n"
+        for label, cand, expected in (
+                ("matching planned_units", _define(), ("acceptable", True)),
+                ("matching an indented list", _define(1, indented), ("acceptable", True)),
+                ("matching a Unit with a nested heading", _define(1, nested), ("acceptable", True)),
+                ("mismatched planned_units", _define(2), ("not_acceptable", False)),
+                ("mismatched with a nested heading", _define(2, nested), ("not_acceptable", False)),
+                ("empty handoff", _with_handoff(_define(), {}), ("not_acceptable", False)),
+                ("missing handoff", _with_handoff(_define(), None), ("unknown", False))):
+            with self.subTest(label):
+                self.assertEqual(self._ab(cand), expected)
 
 
 if __name__ == "__main__":

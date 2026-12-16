@@ -286,12 +286,12 @@ class TestPairedHandoffScenarios(unittest.TestCase):
             with self.subTest(unknown=label):
                 res = score_rubric_compliance(cand, phase="define")
                 self.assertEqual((res["verdict"], res["failed"], res["unknown"]), ("unknown", [], ["task_dag"]))
-        # Without the CommonMark parser the Unit count is unknown (fail closed), never met nor guessed.
+        # The stdlib counter needs no Markdown package.
+        quoted = _define(1, _define()["evidence"]["artifacts"]["spec.md"] + "   > - quoted, not a unit\n")
         with mock.patch.dict(sys.modules, {"markdown_it": None}):
-            for label, cand in (("simple", _define()), ("nested heading", _define(1, rich_unit))):
-                with self.subTest(parser_unavailable=label):
-                    res = score_rubric_compliance(cand, phase="define")
-                    self.assertEqual((res["verdict"], res["failed"], res["unknown"]), ("unknown", [], ["task_dag"]))
+            for label, cand in (("simple", _define()), ("nested heading", _define(1, rich_unit)), ("quote", quoted)):
+                with self.subTest(without_markdown_it=label):
+                    self.assertEqual(self._verdict(cand, "define"), "acceptable")
 
     def test_build_to_verify_handoff(self):
         for label, cand in (("simple", _verify()),
