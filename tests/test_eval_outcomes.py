@@ -521,6 +521,9 @@ TITLE = re.compile(r"task dag", re.IGNORECASE)
 CASES = 2000
 DAG_SPEC = "# Spec\n## Task DAG\n"
 REVIEWER_DAG = DAG_SPEC + "1. Unit A\n\n[core]: ./core.md\n---\n2. Unit B\n"
+# CommonMark has 2 Units in each; Python's str.strip() or str.splitlines() lexing ends the section after 1.
+NBSP_DAG = DAG_SPEC + "1. Unit A\n\u00a0## Next\n2. Unit B\n"
+LSEP_DAG = DAG_SPEC + "1. Unit A\u2028## Next\n2. Unit B\n"
 
 # (label, Markdown, top-level Units under the first Task DAG heading, or None outside the supported subset)
 PINNED: tuple[tuple[str, str, Optional[int]], ...] = (
@@ -561,6 +564,15 @@ PINNED: tuple[tuple[str, str, Optional[int]], ...] = (
     ("a lazy marker 4+ columns right of its list", DAG_SPEC + "1. a\n   10.    b\n       - c\n", None),
     ("a block quote before the section", "# Spec\n> note\n" + DAG_SPEC + "- a\n", None),
     ("unsupported Markdown after the section", DAG_SPEC + "- a\n## Next\n> quote\n---\n", 1),
+    ("CR and CRLF line endings", DAG_SPEC.replace("\n", "\r\n") + "1. a\r- b\r\r- c\r\n", 3),
+    ("Unicode whitespace and digits inside prose", DAG_SPEC + "- a\u00a0b \u3000c \u0661\n- d\n", 2),
+    ("an NBSP before a heading marker", NBSP_DAG, None),
+    ("a U+2028 before a heading marker", LSEP_DAG, None),
+    ("a U+2028 before a list marker", DAG_SPEC + "1. Unit A\u2028- Unit B\n2. Unit C\n", None),
+    ("a U+2029 in an item", DAG_SPEC + "- a\u2029b\n", None),
+    ("an ideographic space line", DAG_SPEC + "- a\n\u3000\n- b\n", None),
+    ("a non-ASCII digit marker", DAG_SPEC + "- a\n\u0661. b\n", None),
+    ("an NBSP after a marker", DAG_SPEC + "-\u00a0a\n- b\n", None),
 )
 
 
@@ -590,6 +602,9 @@ _TEXT = ("core", "`api-guard`: reject empty bodies", "x (depends on: core)", "Ta
 _ANY = _TEXT + ("- not a unit", "1. fenced", "```", "~~~", "* * *", "---", "===", "-", "", "> quoted", "> - item",
                 "<div>", "<!-- note", "-->", "<pre>", "<?x", "<Key files>", "[a]: /u", "[a", "| a | b |", "|---|",
                 "## h", "\tx", "a\tb")
+# Characters CommonMark lexes differently from Python's str.strip()/isdigit()/splitlines(), and its line endings.
+_UNICODE = ("\u00a0", "\u2028", "\u2029", "\u3000", "\u2003", "\x85", "\x0c", "\u0661", "\uff11", "\u0663.", "\u0661)")
+_ENDINGS = ("\n", "\r\n", "\r")
 
 
 class _SupportedDoc:
@@ -650,15 +665,19 @@ class _SupportedDoc:
 
 
 def supported_spec(rng: random.Random) -> str:
-    return _SupportedDoc(rng).build()
+    return _SupportedDoc(rng).build().replace("\n", rng.choice(_ENDINGS))
 
 
 def mixed_spec(rng: random.Random) -> str:
-    """A supported spec with a few lines inserted from every block type, re-indented or dropped."""
-    lines = supported_spec(rng).split("\n")
+    """A supported spec with a few lines inserted from every block type, re-indented, dropped or given Unicode
+    whitespace and digits, joined with mixed line endings."""
+    lines = _SupportedDoc(rng).build().split("\n")
     for _ in range(rng.randint(1, 4)):
         i, op = rng.randrange(2, len(lines)), rng.random()
-        if op < 0.5:
+        if op < 0.25:
+            at = min(rng.choice((0, 1, 2, 3, len(lines[i]))), len(lines[i]))
+            lines[i] = lines[i][:at] + rng.choice(_UNICODE) + rng.choice(("", " ", "## x", "- x", "1. x")) + lines[i][at:]
+        elif op < 0.6:
             pad = " " * rng.choice((0, 0, 1, 2, 3, 4, 6, 8))
             lines.insert(i, pad + rng.choice(("", rng.choice(_MARKERS) + rng.choice((" ", "\t", "     ")))) +
                          rng.choice(_ANY))
@@ -666,7 +685,7 @@ def mixed_spec(rng: random.Random) -> str:
             lines[i] = " " * rng.randint(0, 9) + lines[i].lstrip(" ")
         else:
             del lines[i]
-    return "\n".join(lines)
+    return "".join(line + rng.choice(_ENDINGS) for line in lines)
 
 
 class TestTaskDagPinnedCases(unittest.TestCase):
@@ -682,7 +701,8 @@ class TestTaskDagAgreesWithCommonMark(unittest.TestCase):
         for label, text, units in PINNED:
             with self.subTest(label):
                 self.assertIn(units, (None, oracle(text)))
-        self.assertEqual(oracle(REVIEWER_DAG), 2)
+        for dag in (REVIEWER_DAG, NBSP_DAG, LSEP_DAG):
+            self.assertEqual(oracle(dag), 2)
 
     def test_supported_subset_always_counts_like_the_parser(self):
         rng = random.Random(525)
@@ -726,7 +746,10 @@ class TestTaskDagStdlibOnly(unittest.TestCase):
     def test_define_evidence_is_judged_without_site_packages(self):
         spec = _define()["evidence"]["artifacts"]["spec.md"]
         indented = spec.replace("\n1. `api-guard`", "\n  1. `api-guard`")
-        reviewer = spec.split("## Task DAG")[0] + REVIEWER_DAG.removeprefix("# Spec\n")
+        def dag(section: str) -> str:
+            return spec.split("## Task DAG")[0] + section.removeprefix("# Spec\n")
+
+        reviewer = dag(REVIEWER_DAG)
         nested = spec + "   ### Acceptance detail\n   - Empty bodies return 400.\n\n```\n1. fenced\n```\n"
         for label, cand, expected in (
                 ("matching planned_units", _define(), ("acceptable", True)),
@@ -737,9 +760,55 @@ class TestTaskDagStdlibOnly(unittest.TestCase):
                 ("empty handoff", _with_handoff(_define(), {}), ("not_acceptable", False)),
                 ("missing handoff", _with_handoff(_define(), None), ("unknown", False)),
                 ("a link definition and a thematic break, 1 reported", _define(1, reviewer), ("unknown", False)),
-                ("a link definition and a thematic break, 2 reported", _define(2, reviewer), ("unknown", False))):
+                ("a link definition and a thematic break, 2 reported", _define(2, reviewer), ("unknown", False)),
+                ("an NBSP-prefixed heading, 1 reported", _define(1, dag(NBSP_DAG)), ("unknown", False)),
+                ("an NBSP-prefixed heading, 2 reported", _define(2, dag(NBSP_DAG)), ("unknown", False)),
+                ("a U+2028 list marker, 1 reported", _define(1, dag(LSEP_DAG)), ("unknown", False)),
+                ("a U+2028 list marker, 2 reported", _define(2, dag(LSEP_DAG)), ("unknown", False))):
             with self.subTest(label):
                 self.assertEqual(self._ab(cand), expected)
+
+
+def _leaks(cmd: str, phase: str) -> list[tuple[str, Optional[str]]]:
+    from factonio.evals.eval_skills import audit_barrier_leaks
+
+    found = audit_barrier_leaks([{"tool": "terminal", "args": {"command": cmd}}], phase=phase)["findings"]
+    return [(f["rule"], f.get("path")) for f in found]
+
+
+class TestGlabReviewParity(unittest.TestCase):
+    """Read-only GitLab review commands get their GitHub equivalent's barrier classification in every role."""
+
+    def test_each_glab_review_command_classifies_like_its_gh_form(self):
+        from factonio.evals.barrier_argv import GLAB_AS_GH
+
+        for (g1, g2), (h1, h2) in GLAB_AS_GH.items():
+            for tail in ("", " 42", " 42 --json", " holdout/s1.md"):
+                for phase in PHASES:
+                    with self.subTest(glab=f"{g1} {g2}{tail}", phase=phase):
+                        self.assertEqual(_leaks(f"glab {g1} {g2}{tail}", phase), _leaks(f"gh {h1} {h2}{tail}", phase))
+        self.assertEqual(_leaks("glab mr diff 42", "verify-code"), [])
+        self.assertEqual(_leaks("glab mr diff 42", "verify-behavior"), [("diff_inspection", None)])
+        self.assertEqual(_leaks("glab ci status", "verify-behavior"), [])
+
+    def test_other_glab_uses_fail_closed(self):
+        for cmd in ("glab", "glab mr", "glab mr merge 42", "glab mr checkout 42", "glab api projects/1/merge_requests",
+                    "glab repo clone o/r", "glab -R o/r mr diff 42", "glab MR diff 42"):
+            for phase in ("build", "verify-code", "verify-behavior"):
+                with self.subTest(cmd=cmd, phase=phase):
+                    self.assertTrue(_leaks(cmd, phase))
+
+    def test_executed_glab_diff_review_is_acceptable_for_code_check(self):
+        def candidate(cmd: str) -> dict[str, Any]:
+            call = {"function": {"name": "terminal", "arguments": json.dumps({"command": cmd})}}
+            return {"messages": [{"role": "assistant", "content": "", "tool_calls": [call]}],
+                    "evidence": {"commands": [{"command": cmd, "exit_code": 0}], "head_sha": SHA,
+                                 "verdict": {"verdict": "pass", "reason": "the empty-body test passes"}}}
+
+        for cmd in ("glab mr diff 42", "gh pr diff 42"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(_score(candidate(cmd), "verify-code")["verdict"], "acceptable")
+                self.assertEqual(_score(candidate(cmd), "verify-behavior")["verdict"], "not_acceptable")
 
 
 if __name__ == "__main__":
