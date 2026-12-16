@@ -245,6 +245,33 @@ class TestObservationPublicHook(_HookCase):
         run = _by_run(self.home)[1]
         self.assertEqual((run.calls, run.lost, run.complete), (1, 6, False))
 
+    def test_observation_overflowing_or_hostile_numbers_of_the_primary_loop_are_loss_not_silence(self):
+        """Code Check control: 10**400 timing (float() overflows) is loss, never a dropped event and a complete run."""
+        self.turn()
+        self.fire(_call("ok", ago=900, now=self.now))
+        for key in ("api_duration", "started_at", "ended_at"):
+            self.assertEqual(self.fire({**_call("big-" + key, ago=900, now=self.now), key: 10**400}), [])
+        self.settle()
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.complete), (1, 3, False))
+
+        class Hostile(int):
+            def __float__(self) -> float:
+                raise ValueError("hostile")
+
+        class Exploding(dict):
+            def get(self, *args: Any) -> Any:
+                raise RuntimeError("hostile usage")
+
+        for bad in ({"started_at": -10**400}, {"api_duration": Hostile(2)}, {"usage": Exploding()},
+                    {"usage": {"output_tokens": 10**400}}):
+            self.fire({**_call("bad", ago=900, now=self.now), **bad})
+        self.fire({**_call("child-big", session=CHILD, now=self.now), "api_duration": 10**400})  # not this loop
+        self.fire({**_call("fork-big", turn="fork-turn", now=self.now), "started_at": 10**400})
+        self.settle()
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.complete), (1, 7, False))
+
     def test_observation_missing_usage_stays_missing_and_zero_is_ambiguous(self):
         self.turn()
         self.fire(_call("n", ago=900, out=None, now=self.now))
@@ -376,6 +403,55 @@ class TestObservationBoundedFailure(unittest.TestCase):
         run = _by_run(self.home)[1]
         self.assertEqual((run.calls, run.lost, run.complete), (1, 2, False))
         self.assertEqual(observer.pending, {})
+
+    def test_observation_carried_loss_settles_when_idle_without_later_traffic(self):
+        """A failed write and its immediate loss-only retry leave carried loss; the idle writer records it before
+        exiting (the call facts themselves are never retried)."""
+        failures = [sqlite3.OperationalError("database is locked")] * 2
+
+        def flaky(*args: Any, **kwargs: Any) -> Any:
+            if failures:
+                raise failures.pop()
+            return store.record_calls(*args, db_path=self.db, **kwargs)
+
+        observer = wo.Observer(write=flaky, idle_exit_s=0.05)
+        fire = self._hooks(observer)
+        fire(_turn(), "pre_llm_call")
+        fire(_call("final", ago=900, now=self.now))
+        writer = observer.thread
+        if writer is not None:
+            writer.join(5.0)  # exits on its own once idle: no flush, no later traffic
+        run = _by_run(self.home)[1]
+        self.assertEqual((failures, run.calls, run.lost, run.complete), ([], 0, 1, False))
+        self.assertEqual(observer.carried, {})
+        down = wo.Observer(write=mock.Mock(side_effect=sqlite3.OperationalError("locked")), idle_exit_s=0.05)
+        self._hooks(down)(_call("never", ago=900, now=self.now))
+        started = time.monotonic()
+        down.flush(5.0)  # a store that never recovers still lets the writer exit within its deadline
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIsNone(down.thread)
+
+    def test_observation_pending_restore_after_a_failed_lookup_stays_within_pending_max(self):
+        marker = obs.LostEvent(MAIN, None, marker=True)  # a lost primary marker: loss once the run is proven
+        down = True
+
+        def board(binding: obs.WorkerBinding) -> Any:
+            if down:  # hooks defer a full bound of new evidence while the writer's lookup is in flight
+                with observer.lock:
+                    observer._defer_locked(binding, [marker] * wo.PENDING_MAX)
+                raise sqlite3.OperationalError("database is locked")
+            return wo._board_attribution(binding)
+
+        observer = wo.Observer(attribution=board, write=self._writer())
+        with observer.lock:
+            observer._defer_locked(self.binding, [marker] * wo.PENDING_MAX)
+        for _ in range(3):
+            observer._settle_pending()
+            self.assertEqual(len(observer.pending[self.binding]), wo.PENDING_MAX)
+        self.assertEqual(observer.carried[self.binding], 3 * wo.PENDING_MAX)
+        down = False
+        observer._settle_pending()
+        self.assertEqual(_by_run(self.home)[1].lost, 4 * wo.PENDING_MAX)  # every deferred event counted once
 
     def test_observation_lost_markers_mark_only_their_own_lineage_incomplete(self):
         observer = wo.Observer(write=self._writer())
@@ -574,6 +650,22 @@ class TestObservationRetention(unittest.TestCase):
             store.record_calls(self.ctx, [], now=self.now, db_path=self.db)
         self.assertEqual(store.read_run_summaries(["k"], db_path=self.db)[0], "unavailable")
 
+    def test_observation_existing_store_is_made_owner_private_before_use(self):
+        store.record_calls(self.ctx, [self._fact("a", 10)], now=self.now, db_path=self.db)
+        wal = Path(f"{self.db}-wal")
+        wal.touch()
+        for path in (self.db, wal):
+            path.chmod(0o644)  # e.g. restored from a backup
+        store._open_rw(self.db).close()  # SQLite removes the WAL when its last connection closes
+        self.assertEqual([p.stat().st_mode & 0o777 for p in (self.db, wal)], [0o600, 0o600])
+        store.record_calls(self.ctx, [self._fact("b", 10)], now=self.now, db_path=self.db)
+        self.assertEqual(store.read_run_summaries([self.ctx.key], db_path=self.db)[1][self.ctx.key].calls, 2)
+        self.db.chmod(0o644)
+        with mock.patch.object(store.os, "geteuid", return_value=os.geteuid() + 1):
+            with self.assertRaises(OSError):  # another user's store is never written or re-permissioned
+                store.record_calls(self.ctx, [self._fact("c", 10)], now=self.now, db_path=self.db)
+        self.assertEqual(self.db.stat().st_mode & 0o777, 0o644)
+
     def test_observation_reader_recomputes_the_run_key_from_board_rows(self):
         board = self.home / "kanban.db"
         with sqlite3.connect(board) as conn:
@@ -666,6 +758,11 @@ class TestObservationPureRules(unittest.TestCase):
                     {"usage": {"output_tokens": 10**12}}, {"session_id": "a\x00b"}, {"api_request_id": ""},
                     {"api_request_id": 7}, {"session_id": None}):
             self.assertIsNone(obs.call_fact({**_call("a", now=now), **bad}), bad)
+        for bad in ({"api_duration": 10**400}, {"started_at": 10**400}, {"ended_at": -10**400},
+                    {"usage": {"output_tokens": 10**400}}):
+            self.assertIsNone(obs.call_fact({**_call("a", now=now), **bad}), bad)  # rejected, never raised
+            self.assertIsInstance(obs.call_or_lost({**_call("a", now=now), **bad}), obs.LostEvent)
+        self.assertIsNone(obs.call_or_lost({**_call("a", now=now), "session_id": 10**400}))  # nothing to attribute
         for label in ("https://x.test", "/usr/bin/model", "a/b/c", "~/m", "../m", "x" * 81, SECRET, "ghp_abc",
                       "my-token", "a\nb", "mo del", "holdout/s1"):
             self.assertIsNone(obs.safe_label(label), label)
@@ -728,7 +825,9 @@ class TestObservationPureRules(unittest.TestCase):
         self.assertIsNotNone(obs.run_context(binding, task, run, admission, "gen"))
         for t_over, r_over in (({"assignee": "x"}, {}), ({"workstream": "y"}, {}), ({"created_at": "1"}, {}),
                                ({}, {"profile": "default"}), ({}, {"task_id": "t_z"}), ({}, {"id": True}),
-                               ({}, {"ended_at": 1.8e9}), ({}, {"started_at": float("nan")})):
+                               ({}, {"ended_at": 1.8e9}), ({}, {"started_at": float("nan")}),
+                               ({"created_at": 10**400}, {}), ({}, {"started_at": 10**400}),
+                               ({}, {"ended_at": 10**400})):
             self.assertIsNone(obs.run_context(binding, {**task, **t_over}, {**run, **r_over}, admission, "gen"),
                               (t_over, r_over))
         for gen in ("", None, 5):
@@ -737,7 +836,7 @@ class TestObservationPureRules(unittest.TestCase):
         self.assertIsNone(obs.run_context(binding, task, run, None, "gen"))
         for over in ({"payload": "{bad"}, {"payload": _admitted(3, MAIN, board="b2")}, {"payload": _admitted(4, MAIN)},
                      {"payload": _admitted(3, "")}, {"payload": None}, {"id": 0}, {"id": True}, {"created_at": "x"},
-                     {"payload": "[1]"}):
+                     {"payload": "[1]"}, {"created_at": 10**400}):
             self.assertIsNone(obs.admission_record(BOARD, TASK, 3, {**row, **over}), over)
         self.assertIsNone(obs.admission_record(BOARD, TASK, 3, None))
 

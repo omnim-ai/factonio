@@ -85,10 +85,13 @@ def _positive_int_text(value: Any) -> Optional[int]:
 
 
 def _real(value: Any) -> Optional[float]:
-    """A finite real number (never a boolean or numeric string)."""
+    """A finite real number (never a boolean or numeric string); an int beyond float range is rejected, not raised."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):  # 10**400, or an int/float subclass with a hostile __float__
+        return None
     return number if math.isfinite(number) else None
 
 
@@ -250,6 +253,16 @@ def call_fact(kwargs: Mapping[str, Any]) -> Optional[CallFact]:
     model = safe_label(kwargs.get("model")) or UNKNOWN
     return CallFact(request_id, session_id, *timing, output[0], output[1], provider, model,
                     opaque_id(kwargs.get("turn_id")))
+
+
+def call_or_lost(kwargs: Mapping[str, Any]) -> Optional[Union[CallFact, LostEvent]]:
+    """Total classification of a ``post_api_request``: its `CallFact`, else (invalid, or any validation error) its
+    `LostEvent`, so a malformed primary-loop event is always loss and never silently dropped."""
+    try:
+        fact = call_fact(kwargs)
+    except Exception:
+        fact = None
+    return fact or lost_event(kwargs)
 
 
 # --- board attribution ------------------------------------------------------------------------------------------

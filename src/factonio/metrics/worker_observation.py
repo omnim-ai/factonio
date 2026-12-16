@@ -16,7 +16,8 @@ as the run's own:
 
 - a full queue or an unreadable board: classified with the last proven run context, or kept until the board proves
   the run (pending entries are classified only once the queue has drained past them, so their markers are applied);
-- a failed store write: the run's own calls, carried to the next successful write;
+- a failed store write: the run's own calls, carried to the next successful write (retried on idle polls and before
+  the writer exits, so a final batch needs no later traffic);
 - pending entries past `PENDING_MAX`: counted as loss once the run is proven (conservative, never complete).
 
 An ``atexit`` flush bounded by `FLUSH_TIMEOUT_S` keeps a short-lived worker's final calls.
@@ -45,10 +46,9 @@ from .observation import (
     WorkerBinding,
     admission_record,
     as_lost,
-    call_fact,
     call_in_run,
+    call_or_lost,
     loss_applies,
-    lost_event,
     rotation,
     run_context,
     turn_marker,
@@ -142,14 +142,17 @@ class Observer:
         while True:
             batch = self._take()
             if batch:
-                self._safe_drain(batch)
+                self._safe(self.drain, batch)
                 idle_since = self.clock()
-            elif self._should_exit(idle_since):
+                continue
+            # Idle (and before exiting): retry pending and carried loss without waiting for later traffic.
+            self._safe(self._settle_pending)
+            if self._should_exit(idle_since):
                 return
 
-    def _safe_drain(self, batch: list[Item]) -> None:
+    def _safe(self, step: Callable[..., None], *args: Any) -> None:
         try:
-            self.drain(batch)
+            step(*args)
         except Exception:  # an observer bug must never kill the writer or reach the agent loop
             logger.debug("factonio observation batch skipped")
 
@@ -236,9 +239,9 @@ class Observer:
             if ctx is _TRANSIENT:
                 ctx = self.contexts.get(binding, _TRANSIENT)  # a run proven earlier in this process stays proven
             if ctx is _TRANSIENT:
-                with self.lock:
-                    self.pending[binding] = events + self.pending.get(binding, [])
+                with self.lock:  # restore ahead of entries deferred meanwhile, still within PENDING_MAX
                     self.carried[binding] = self.carried.get(binding, 0) + carried
+                    self._defer_locked(binding, events + self.pending.pop(binding, []))
                 continue
             if ctx is None:  # the board does not prove this run: nothing is attributable to it
                 continue
@@ -265,7 +268,7 @@ OBSERVER = Observer()
 _PARSERS: dict[str, Callable[[Any], Optional[Payload]]] = {
     "pre_llm_call": turn_marker,
     "post_compaction": rotation,
-    "post_api_request": lambda kwargs: call_fact(kwargs) or lost_event(kwargs),
+    "post_api_request": call_or_lost,
 }
 
 

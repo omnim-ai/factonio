@@ -86,15 +86,36 @@ def observations_db_path() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / DB_NAME
 
 
-def _open_rw(path: Path) -> sqlite3.Connection:
-    """Writable connection, creating a ``0600`` regular file; a symlink or non-regular file raises `OSError`."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _owner_private(path: Path, flags: int) -> None:
+    """Make ``path`` an owner-private (``0600``) regular file of this user before SQLite opens it: a symlink, a
+    non-regular file or another user's file raises `OSError`; broader permissions (a restored ``0644`` copy) are
+    tightened through the open descriptor."""
+    fd = os.open(path, os.O_RDWR | flags | _NOFOLLOW, 0o600)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise OSError("observations store is not a regular file")
+        if info.st_uid != os.geteuid():
+            raise OSError("observations store is not owned by this user")
+        if info.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
+
+
+def _open_rw(path: Path) -> sqlite3.Connection:
+    """Writable connection to an owner-private store (`_owner_private`, existing WAL sidecars included), creating it
+    ``0600``; anything else raises `OSError`."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _owner_private(path, os.O_CREAT)
+    for sidecar in (Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            _owner_private(sidecar, 0)
+        except FileNotFoundError:
+            pass  # SQLite creates it with the (now private) store's mode
     conn = sqlite3.connect(str(path), timeout=WRITE_TIMEOUT_S, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {int(WRITE_TIMEOUT_S * 1000)}")
