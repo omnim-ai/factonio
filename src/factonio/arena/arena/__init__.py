@@ -679,6 +679,14 @@ def _maybe_spawn_deferred_judge(
     }
 
 
+def _require_judge_creatable(spawn_judge: bool, workstream: str, board: Optional[str]) -> None:
+    """When a judge is asked for, the manifest's Workstream passes the Card creation gate (paused: refused; unknown
+    state: ``state_unknown``) before any availability or existing-judge shortcut."""
+    if spawn_judge:
+        with state_unknown_boundary(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
+            preflight_card_creation(validate_workstream_slug(workstream), board)
+
+
 def evaluate_arena(
     *,
     arena_id: Optional[str] = None,
@@ -710,9 +718,7 @@ def evaluate_arena(
     aid = str(manifest["arena_id"])
     target = str(manifest.get("target") or "define")
     arena_workstream = str(manifest.get("workstream") or "")
-    if spawn_judge:  # creating the judge: the manifest's Workstream passes the creation gate before any shortcut
-        with state_unknown_boundary(arena_workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
-            preflight_card_creation(validate_workstream_slug(arena_workstream), board)
+    _require_judge_creatable(spawn_judge, arena_workstream, board)
     cand_meta = manifest_candidates(manifest)
     ids = [str(c["task_id"]) for c in cand_meta if c.get("task_id")]
     db_path = resolve_kanban_db_path(board)
