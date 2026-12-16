@@ -8,16 +8,28 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
-      sidebar_history_pilot:
-        description: Run the synthetic contract-scale sidebar history baseline
+      full_suite:
+        description: Run exhaustive tests and both sidebar benchmarks (no publication)
         type: boolean
         default: false
+  # The owner-only Release workflow (release.yml) calls this same graph with `full_suite: true` and publishes only
+  # from the strict `evidence` of that exact run attempt. Calling it never publishes anything by itself.
+  workflow_call:
+    inputs:
+      full_suite:
+        description: Run exhaustive tests and both sidebar benchmarks
+        type: boolean
+        required: true
+    outputs:
+      evidence:
+        description: Strict exhaustive-suite evidence (JSON) bound to this repository, SHA, run and attempt
+        value: ${{ jobs.result.outputs.evidence }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}${{ inputs.sidebar_history_pilot && format('-history-{0}', github.run_id) || '' }}
+  group: ci-${{ github.ref }}${{ inputs.full_suite && format('-full-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -61,8 +73,7 @@ jobs:
         run: bun run desktop:lint
       - name: Desktop architecture (dependency-cruiser DAG, isolated pure core, SDK runtime imports only in api/)
         run: bun run desktop:arch
-      - name: Desktop pure-core property tests (fast-check + bun test)
-        run: bun run desktop:test
+      # The required Harness runs desktop:test; do not repeat it in lint.
       - name: Desktop code health (jscpd clones <= 5%)
         run: bun run desktop:health
       - name: Manifest, skills, and documentation link integrity
@@ -110,14 +121,14 @@ jobs:
           exit 1
 
   tests:
-    name: Test suite on Hermes (shard ${{ matrix.shard }}/4)
+    name: Test suite on Hermes (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.full_suite && 45 || 15 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -158,21 +169,30 @@ jobs:
           COV_DIR: ${{ runner.temp }}/factonio-coverage
           # tests/test_owner_cli_e2e.py fails instead of skipping its owner-context CLI flows.
           FACTONIO_REQUIRE_OWNER_CLI_TESTS: "1"
+          FULL_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_suite }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           mkdir -p "$COV_DIR"
           py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
-          "$py" tools/run_tests.py --shard "${{ matrix.shard }}/4" \
+          suite=()
+          if [[ "$FULL_SUITE" == true ]]; then
+            suite+=(--full)
+          elif [[ -n "$BASE" ]]; then
+            suite+=(--affected-base "$BASE")
+          fi
+          "$py" tools/run_tests.py "${suite[@]}" --shard "${{ matrix.shard }}/${{ strategy.job-total }}" \
             --coverage-dir "$COV_DIR" --coverage-shard "$COV_DIR/coverage.shard-${{ matrix.shard }}" -v
       - name: Upload coverage shard
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: coverage-shard-${{ matrix.shard }}
+          # Exhaustive runs scope shards to this attempt, so a partial rerun cannot reuse an earlier attempt's shards.
+          name: coverage-shard-${{ matrix.shard }}${{ github.event_name == 'workflow_dispatch' && inputs.full_suite && format('-attempt-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/factonio-coverage/coverage.shard-${{ matrix.shard }}
           retention-days: 1
 
-  sidebar-history-pilot:
-    name: Sidebar history contract pilot
-    if: github.event_name == 'workflow_dispatch' && inputs.sidebar_history_pilot == true
+  benchmarks:
+    name: Full sidebar benchmarks
+    if: github.event_name == 'workflow_dispatch' && inputs.full_suite
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -190,33 +210,59 @@ jobs:
       - name: Sync Hermes Agent runtime
         working-directory: hermes-agent
         run: uv sync --locked --python 3.14 --group dev
-      - name: Measure all twelve synthetic history journeys
+      - name: Measure cold and history journeys; require complete evidence, not a latency target
         working-directory: factonio
         env:
           PYTHONPATH: ${{ github.workspace }}/factonio/src:${{ github.workspace }}:${{ github.workspace }}/hermes-agent
           XDG_CACHE_HOME: ${{ runner.temp }}/history-cache
-          HISTORY_OUT: ${{ runner.temp }}/sidebar-history.json
+          REPORTS: ${{ runner.temp }}/sidebar-reports
         run: |
           py="${{ github.workspace }}/hermes-agent/.venv/bin/python"
-          "$py" tools/journeys/sidebar_history_probe.py measure --scale contract --out "$HISTORY_OUT"
+          mkdir -p "$REPORTS"
+          # Keep the probes' contract semantics outside CI. Here only an incomplete run
+          # can time out: per-sample deadlines exceed the enclosing job's lifetime.
+          contracts() {
+            "$py" - "$1" <<'PY'
+          import json, sys
+          from pathlib import Path
+          rows = json.loads(Path(sys.argv[1]).read_text())["report"]["journeys"]
+          for row in rows:
+              row["samples"]["timeout_ms"] = 3600000
+          print(json.dumps(rows))
+          PY
+          }
+          cold=$(contracts docs/examples/journey-contracts/factonio-cold-sidebar.json)
+          history=$(contracts docs/examples/journey-contracts/factonio-sidebar-history.json)
+          FACTONIO_JOURNEY_CONTRACTS="$cold" "$py" tools/journeys/cold_sidebar_probe.py --scale proposal --out "$REPORTS/cold.json"
+          FACTONIO_JOURNEY_CONTRACTS="$history" "$py" tools/journeys/sidebar_history_probe.py measure --scale contract --out "$REPORTS/history.json"
           "$py" - <<'PY'
-          import json, os, pathlib
-          raw = json.loads(pathlib.Path(os.environ["HISTORY_OUT"]).read_text())
-          assert raw["head_sha"] == os.environ["GITHUB_SHA"]
-          assert raw["probe"]["scale"] == "contract" and not raw["probe"]["external_home"]
-          assert len(raw["journeys"]) == 12
-          for j in raw["journeys"]:
-              assert j["warmup"] == 1 and len(j["samples"]) == 10
-              assert all(s["outcome"] == "success" for s in j["samples"]), j["id"]
+          import json, math, os, pathlib
+          kinds = ("first-useful", "complete", "concurrent-batch")
+          cases = ("restart-1x", "restart-2x", "rebuild-1x", "rebuild-2x")
+          expected = {"cold": {f"factonio.sidebar.cold.{k}" for k in kinds},
+                      "history": {f"factonio.sidebar.history.{c}.{k}" for c in cases for k in kinds}}
           with pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as out:
-              out.write("## Sidebar history baseline\n\n```json\n" + json.dumps(raw, indent=2) + "\n```\n")
+              out.write("## Sidebar maximums (advisory)\n")
+              for name, ids in expected.items():
+                  raw = json.loads((pathlib.Path(os.environ["REPORTS"]) / f"{name}.json").read_text())
+                  assert raw["head_sha"] == os.environ["GITHUB_SHA"]
+                  assert raw["probe"]["scale"] == ("contract" if name == "history" else "proposal")
+                  if name == "history":
+                      assert raw["probe"]["external_home"] is False
+                  assert len(raw["journeys"]) == len(ids) and {j["id"] for j in raw["journeys"]} == ids
+                  for j in raw["journeys"]:
+                      assert j["warmup"] == 1 and len(j["samples"]) == 10
+                      assert all(s["outcome"] == "success" for s in j["samples"]), j["id"]
+                      times = [s["duration_ms"] for s in j["samples"]]
+                      assert all(type(t) in (float, int) and math.isfinite(t) and t >= 0 for t in times)
+                      out.write(f"- {j['id']}: {max(times):.1f} ms\n")
           PY
       - name: Upload raw synthetic pilot results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: sidebar-history-${{ github.run_id }}
-          path: ${{ runner.temp }}/sidebar-history.json
+          name: sidebar-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sidebar-reports/*.json
           if-no-files-found: error
           retention-days: 30
 
@@ -226,6 +272,9 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      broken_exit: ${{ steps.formal-controls.outputs.broken_exit }}
+      forged_exit: ${{ steps.formal-controls.outputs.forged_exit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -254,6 +303,7 @@ jobs:
         working-directory: hermes-agent
         run: uv sync --locked --python 3.14 --group dev
       - name: Formal model negative controls (broken Quint variant, forged JSONL trace)
+        id: formal-controls
         working-directory: factonio
         run: |
           cfg=.factonio/formal/panel_consensus_trace.json
@@ -267,6 +317,7 @@ jobs:
           forged=$?
           set -e
           echo "broken variant exit=$broken, forged trace exit=$forged"
+          printf 'broken_exit=%s\nforged_exit=%s\n' "$broken" "$forged" >> "$GITHUB_OUTPUT"
           test "$broken" -eq 1 && test "$forged" -eq 1
       - name: Verify .factonio/ harness (schema v2, hooks, read-only probes, property tests, code health, mutation, formal)
         working-directory: factonio
@@ -298,6 +349,8 @@ jobs:
     needs: [tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.shards.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -315,14 +368,24 @@ jobs:
       - name: Download test coverage shards
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          pattern: coverage-shard-*
+          pattern: coverage-shard-*${{ github.event_name == 'workflow_dispatch' && inputs.full_suite && format('-attempt-{0}', github.run_attempt) || '' }}
           merge-multiple: true
           path: ${{ runner.temp }}/factonio-coverage
+      - name: Record the nonempty coverage shards downloaded for this run
+        id: shards
+        env:
+          COV_DIR: ${{ runner.temp }}/factonio-coverage
+        run: |
+          shards=$(find "$COV_DIR" -maxdepth 1 -type f -name 'coverage.shard-*' -size +0 -printf '%f\n' \
+            | sed -n 's/^coverage\.shard-\([0-9][0-9]*\)$/\1/p' | sort -n | xargs)
+          echo "Coverage shards present: ${shards:-none}"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
       - name: Combine coverage shards to coverage.json
         working-directory: factonio
         env:
           COV_DIR: ${{ runner.temp }}/factonio-coverage
         run: |
+          for shard in {1..6}; do test -s "$COV_DIR/coverage.shard-$shard"; done
           uv run --no-project --with coverage==7.8.0 python tools/run_tests.py \
             --combine-coverage-dir "$COV_DIR" --coverage-json "$COV_DIR/coverage.json"
           # Fail closed unless the report measured production files inside this checkout.
@@ -358,14 +421,29 @@ jobs:
   result:
     name: CI passed
     # Single required check for branch protection: passes when every job above succeeded or was cleanly skipped.
+    # An exhaustive run instead needs positive success from every job except the pull-request-only media check, and
+    # emits the evidence the Release workflow requires.
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    needs: [lint, media, tests, harness, code-health]
+    needs: [lint, media, tests, harness, code-health, benchmarks]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      evidence: ${{ steps.check.outputs.evidence }}
     steps:
       - name: Check job results
+        id: check
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          FULL_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_suite }}
+          LINT: ${{ needs.lint.result }}
+          MEDIA: ${{ needs.media.result }}
+          TESTS: ${{ needs.tests.result }}
+          HARNESS: ${{ needs.harness.result }}
+          CODE_HEALTH: ${{ needs.code-health.result }}
+          BENCHMARKS: ${{ needs.benchmarks.result }}
+          SHARDS: ${{ needs.code-health.outputs.shards }}
+          BROKEN_EXIT: ${{ needs.harness.outputs.broken_exit }}
+          FORGED_EXIT: ${{ needs.harness.outputs.forged_exit }}
         run: |
           echo "Job outcomes: $RESULTS"
           for r in $RESULTS; do
@@ -374,3 +452,23 @@ jobs:
               *) echo "::error::A CI job ended with status: $r"; exit 1 ;;
             esac
           done
+          if [[ "$FULL_SUITE" != true ]]; then exit 0; fi
+          for job in "lint=$LINT" "tests=$TESTS" "harness=$HARNESS" "code-health=$CODE_HEALTH" "benchmarks=$BENCHMARKS"; do
+            if [[ "${job#*=}" != success ]]; then echo "::error::Exhaustive run requires ${job%%=*} success, got '${job#*=}'"; exit 1; fi
+          done
+          if [[ "$MEDIA" != skipped ]]; then echo "::error::The pull-request-only media check ran: '$MEDIA'"; exit 1; fi
+          if [[ "$SHARDS" != "1 2 3 4 5 6" ]]; then echo "::error::Coverage shards for this attempt: '$SHARDS'"; exit 1; fi
+          if [[ "$BROKEN_EXIT" != 1 ]]; then echo "::error::Broken formal model exited '$BROKEN_EXIT', expected 1"; exit 1; fi
+          if [[ "$FORGED_EXIT" != 1 ]]; then echo "::error::Forged formal trace exited '$FORGED_EXIT', expected 1"; exit 1; fi
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os
+          e = os.environ
+          print("evidence=" + json.dumps({
+              "repository": e["GITHUB_REPOSITORY"], "sha": e["GITHUB_SHA"], "run_id": int(e["GITHUB_RUN_ID"]),
+              "attempt": int(e["GITHUB_RUN_ATTEMPT"]), "full_suite": True,
+              "jobs": {"lint": e["LINT"], "media": e["MEDIA"], "tests": e["TESTS"], "harness": e["HARNESS"],
+                       "code_health": e["CODE_HEALTH"], "benchmarks": e["BENCHMARKS"]},
+              "shards": [int(s) for s in e["SHARDS"].split()],
+              "formal": {"broken_exit": int(e["BROKEN_EXIT"]), "forged_exit": int(e["FORGED_EXIT"])},
+          }, sort_keys=True, separators=(",", ":")))
+          PY
