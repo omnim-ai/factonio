@@ -4,13 +4,12 @@ recorded ``retry_limit_decision``. Every decision is `verification.retry_assessm
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
 from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, in_worker_context, resolve_repo_max_retries, spec_file_path
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import (
-    create_workstream_task, find_idempotent_task, open_kanban_ro, query_workstream_cards, resolve_calling_session_id,
+    create_workstream_task, find_idempotent_task, query_workstream_cards, read_task_row, resolve_calling_session_id,
     resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
@@ -168,12 +167,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
 
 def load_assessment_card(card_id: str) -> Optional[dict[str, Any]]:
     """The Card ``card_id`` (read-only) when it is an assessment Card, else ``None`` (also with no `kanban.db`)."""
-    conn = open_kanban_ro(resolve_kanban_db_path(None), strict=True)
-    if conn is None:
-        return None
-    with closing(conn):
-        row = conn.execute("SELECT id, title, body, skills FROM tasks WHERE id = ?", (card_id,)).fetchone()
-    card = dict(row) if row is not None else None
+    card = read_task_row(resolve_kanban_db_path(None), card_id, "id, title, body, skills")
     return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
 
 

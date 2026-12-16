@@ -19,7 +19,7 @@ Decide why the Unit's Retries did not converge and what the owner should choose 
 
 - `complete_fix`: one more Build fixes every remaining violation;
 - `different_approach`: a different approach inside the Specification converges;
-- `spec_conflict`: the promise itself must change;
+- `spec_conflict`: the promise must change;
 - `verification_problem`: a scenario, environment, Harness or measurement is wrong.
 
 ```json

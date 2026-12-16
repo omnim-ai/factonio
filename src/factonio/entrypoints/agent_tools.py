@@ -41,6 +41,7 @@ from .agent_tools_retry import (
     assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
     RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate,
 )
+from .agent_tools_verify_handoff import verify_handoff_gate
 from ..projections.interventions import parse_run_id
 from .agent_tools_policy import (
     approval_message,
@@ -453,6 +454,24 @@ def _owner_gate(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]
         return {"action": "block", "message": f"BLOCKED: {tool_name} policy gate failed closed: {exc}"}
 
 
+def completion_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
+    """The ``kanban_complete`` gates in order (barrier, Define, assessment and Verify handoff); each fails closed."""
+    gates: tuple[tuple[str, Callable[[], Optional[dict[str, Any]]]], ...] = (
+        ("completion barrier", lambda: completion_barrier_directive(ctx, tool_name, args)),
+        ("define handoff", define_handoff_directive),
+        ("assessment handoff", lambda: assessment_handoff_directive(args)),
+    )
+    for label, gate in gates:
+        try:
+            out = gate()
+        except Exception as exc:
+            return {"action": "block", "message": (
+                f"BLOCKED: {tool_name} {label} gate failed closed: {scrub_public(str(exc))}")}
+        if out is not None:
+            return out
+    return verify_handoff_gate(args)
+
+
 def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]:
     """The ``pre_tool_call`` hook ``register`` binds to ``ctx`` (fast ``None`` for non-gated tools)."""
 
@@ -466,18 +485,7 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
         if handoff is not None:
             return handoff
         if tool_name in COMPLETION_BARRIER_TOOLS:
-            try:
-                barrier = completion_barrier_directive(ctx, tool_name, args)
-            except Exception as exc:
-                return {"action": "block", "message": (
-                    f"BLOCKED: {tool_name} completion barrier gate failed closed: {scrub_public(str(exc))}")}
-            if barrier is not None:
-                return barrier
-            try:
-                return define_handoff_directive() or assessment_handoff_directive(args)
-            except Exception as exc:
-                return {"action": "block", "message": (
-                    f"BLOCKED: kanban_complete define handoff gate failed closed: {scrub_public(str(exc))}")}
+            return completion_directive(ctx, tool_name, args)
         return None
 
     return pre_tool_call
