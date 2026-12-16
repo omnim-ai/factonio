@@ -133,10 +133,11 @@ generated / frozen (ratio; required between 1 and 1.25):
 
 ### Measured at adoption
 
-Fresh measurement on the adoption branch (2026-12-15, commit `e4e22bca`; probe, generator and dashboard API code
-identical to `main` @ `de50b99f`; py3.11, Linux aarch64, 32 cores shared with other workers, load 3.6 to 8.3, probe wall
-386 s): `harness journeys --evidence` on the combined evidence exit 0, all twelve journeys `met` with 10/10 successes.
-Max ms; restarts reported 0 projected workstreams, rebuilds 189 projected and 0 stored entries used:
+Fresh measurement on the adoption branch (2026-12-15, commit `e4e22bca`: generator and dashboard API code identical to
+`main` @ `de50b99f`, the probe lacking only the later `sys.path` line that lets the bare hook command import
+`factonio`; py3.11, Linux aarch64, 32 cores shared with other workers, load 3.6 to 8.3, probe wall 386 s):
+`harness journeys --evidence` on the combined evidence exit 0, all twelve journeys `met` with 10/10 successes. Max ms;
+restarts reported 0 projected workstreams, rebuilds 189 projected and 0 stored entries used:
 
 | case | first-useful | complete | 8-client batch |
 | --- | --- | --- | --- |
