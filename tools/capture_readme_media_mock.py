@@ -55,8 +55,10 @@ export const V2_TAXONOMY = {
   stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
   workstream_statuses: [{ code: 'needs_you', label: 'Needs you' }, { code: 'attention', label: 'Attention' }, { code: 'in_progress', label: 'In progress' }, { code: 'waiting', label: 'Waiting' }, { code: 'done', label: 'Done' }],
   inbox_kinds: [['land_change', 'Land change'], ['approve_design', 'Approve design'], ['approve_harness', 'Approve harness'], ['reply_blocked', 'Blocked card'],
-    ['review_rejection', 'Review rejection'], ['publish_change', 'Publish change'], ['audit_finding', 'Audit finding']].map(([code, label]) => ({ code, label })),
+    ['review_rejection', 'Rejected'], ['publish_change', 'Publish change'], ['audit_finding', 'Audit finding']].map(([code, label]) => ({ code, label })),
   inbox_lanes: [['needs_you', 'Needs you'], ['handled', 'Being handled'], ['maintenance', 'Maintenance']].map(([code, label]) => ({ code, label })),
+  merge_states: [['not_started', 'Not started'], ['checking', 'Checking'], ['held', 'Held'], ['ready', 'Ready to merge'], ['merged', 'Merged']]
+    .map(([code, label]) => ({ code, label })),
   intervention_types: [['decision', 'Decision'], ['blocker', 'Blocker'], ['gate', 'Gate'], ['message', 'Message']].map(([code, label]) => ({ code, label })),
   phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }, { code: 'verify', label: 'Verify' }],
   card_phases: [['define', 'Define'], ['design', 'Design'], ['build', 'Build'], ['verify-code', 'Code Check'], ['verify-behavior', 'Behavior Check'],
@@ -447,6 +449,7 @@ const RW_PILL = 'omnim-ai-factonio-status-pill';
 const RW_CHK = 'omnim-ai-factonio-checkout-retry';
 const RW_TRAIL = 'omnim-ai-factonio-trail-keyset';
 const RW_CACHE = 'omnim-ai-factonio-cache-miss-spike';
+const RW_CLARITY = 'omnim-ai-factonio-sidebar-clarity';
 const P = 'pass';
 const RAIL_LAND_ID = `land_change:${V2_REPO}:352`;
 const RAIL_DESIGN_ID = `approve_design:${V2_REPO}:pill`;
@@ -481,10 +484,10 @@ const RAIL_FRAMING_DETAIL = {
 export const RAIL_WORKSTREAMS = railList('session', [
   railWs(RW_UI, 'UI-v2 Wave 2: thin desktop UI', 'needs_you', [
     railUnit('pr:352', 'Client foundation: live feed and executor', 'gate_wait', [P, P, P, P], { badge: 'Ready to land', tone: 'warn',
-      change: { forge: 'github', change_id: 352, url: null, head_sha: V2_HEAD, state: 'open' }, status_line: 'Land #352', active_seconds: 5200,
+      change: { forge: 'github', change_id: 352, url: 'https://github.com/omnim-ai/factonio/pull/352', head_sha: V2_HEAD, state: 'open' }, status_line: 'Land #352', active_seconds: 5200,
       need: { item_id: RAIL_LAND_ID, kind: 'land_change' } }),
     railUnit('pr:354', 'Session watch rail and Beacon popover', 'running', [P, P, 'running', 'pending'], { live: 252, active_seconds: 1500,
-      status_line: 'AI Verification · Code 1/1 · Behavior 0/1', change: { forge: 'github', change_id: 354, url: null, head_sha: V2_HEAD, state: 'open' } }),
+      status_line: 'AI Verification · Code 1/1 · Behavior 0/1', change: { forge: 'github', change_id: 354, url: 'https://github.com/omnim-ai/factonio/pull/354', head_sha: V2_HEAD, state: 'open' } }),
     railUnit('pr:355', 'Ledger and Insights', 'running', ['running', 'pending', 'pending', 'pending'], { live: 610,
       status_line: 'Build · claude-sonnet-5-5' }),
     railUnit('branch:repos', 'Repositories and policy', 'queued', ['pending', 'pending', 'pending', 'pending'], { badge: 'Queued', tone: 'muted' }),
@@ -507,12 +510,17 @@ export const RAIL_WORKSTREAMS = railList('session', [
   ], { needs_you_count: 1, needs: [{ item_id: RAIL_REPLY_ID, kind: 'reply_blocked', title: 'Choose where idempotency keys are stored',
     unit_key: 'branch:idem' }] }),
   railWs(RW_TRAIL, 'Trail keyset pagination', 'in_progress', [
-    railUnit('pr:47', 'Keyset cursor for the trail', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok' }),
+    railUnit('pr:47', 'Keyset cursor for the trail', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok',
+      change: { forge: 'github', change_id: 47, url: 'https://github.com/omnim-ai/factonio/pull/47', head_sha: V2_HEAD, state: 'merged', merged_ms: V2_NOW - 3 * 86400000 } }),
     railUnit('pr:49', 'Decision type registry', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok' }),
     railUnit('pr:51', 'Server facets', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok' }),
     railUnit('pr:53', 'Change feed cursor', 'running', [P, 'running', 'pending', 'pending'], { live: 95, active_seconds: 2100,
       status_line: 'Mechanical Verification · Harness 2/4' }),
   ]),
+  railWs(RW_CLARITY, 'Sidebar clarity', 'waiting', [
+    railUnit('pr:527', 'One closure rule and manual Done', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok',
+      change: { forge: 'github', change_id: 527, url: 'https://github.com/omnim-ai/factonio/pull/527', head_sha: V2_HEAD, state: 'merged', merged_ms: V2_NOW - 86400000 } }),
+  ], { status_reason: 'Between units', planned_units: 4 }),
   railWs(RW_CACHE, 'Cache-miss spike investigation', 'done', [], { mode: 'investigate', framing: { define: 'done', design: null }, planned_units: 0 }),
 ]);
 export const RAIL_INBOX = railInbox('session', [
@@ -568,8 +576,10 @@ export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: 
     ledgerItem({ id: 'd_railfixture001', ts_ms: V2_NOW - 86400000, canonical_code: 'approve_harness', label: 'Harness approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'verify', why: 'Reviewed the four harness commands before Mechanical Verification.' }),
   ] };
 export const RAIL_TRAIL_PATH = `/v2/trail?workstream=${RW_UI}&preset=human&limit=5`;
-/** The units the sidebar scene opens (`ctx.storage` `rail.open` ids: workstream NUL unit key). */
-export const RAIL_OPEN = [`${RW_UI}\u0000pr:352`];
+/** `ctx.storage` `rail.disclosure` overrides that open `[workstream, unit summary]` pairs at their served activity. */
+export const railOpened = (pairs) => pairs.map(([ws, u]) => ({ id: `${ws}\u0000${u.key}`, open: true, status_at_toggle: servedUnit(u).activity ?? '' }));
+/** The sidebar scene's stored overrides: none, so every workstream, unit and stage shows its served default. */
+export const RAIL_OPEN = [];
 /** The inbox items the sidebar scene opens in its stack (`ctx.storage` `rail.items`): the worker's decision. */
 export const RAIL_ITEMS_OPEN = [RAIL_REPLY_ID];
 export const RAIL_STATUS = { ...V2_STATUS, attention: { ...V2_ATTENTION, need_you_count: 4, running_count: 5, preview: RAIL_GLOBAL_INBOX.summary.preview } };
@@ -596,6 +606,31 @@ export const railFault = (status, v2) => (path) => {
   if (RAIL_LIST_ROUTES.includes(route) && v2 === 'error') return httpReject(500, 'Factonio answered HTTP 500.');
   return undefined;
 };
+const MARK_DONE_REFUSAL = 'Refusing to mark the workstream Done: live card(s) t_7c1d0a42';
+/**
+ * `?scene=mark-done` (QA): `/status` advertises `workstream_done`, so the waiting `Sidebar clarity` (and every other
+ * workstream not done) offers `Mark Done`. Its `POST /workstreams/{ws}/done` succeeds and the session list then
+ * serves that workstream `done`; with `refuse` it is refused as `409` (shown inline). Undefined for any other scene.
+ */
+export function markDoneScene(scene, refuse) {
+  if (scene !== 'mark-done') return undefined;
+  const done = new Set();
+  const answer = (route, query) => {
+    if (route === '/status') return { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'workstream_done'] };
+    if (route !== '/v2/workstreams' || new URLSearchParams(query).get('scope') !== 'session' || done.size === 0) return undefined;
+    return railList('session', RAIL_WORKSTREAMS.workstreams.map(w => (done.has(w.workstream)
+      ? { ...w, status: 'done', status_label: RAIL_LABEL.done, status_reason: null, tone: 'ok' } : w)));
+  };
+  const rest = (path) => {
+    const m = /^\/workstreams\/([^/]+)\/done$/u.exec(String(path));
+    if (m === null) return undefined;
+    if (refuse) return Promise.reject({ status: 409, body: { detail: { ok: false, code: 'conflict', refused: true, error: MARK_DONE_REFUSAL,
+      message: MARK_DONE_REFUSAL, live_card_ids: ['t_7c1d0a42'], open_unit_keys: [] } } });
+    done.add(decodeURIComponent(m[1]));
+    return Promise.resolve({ ok: true, done: true, already_done: false, decision_id: 'd_mark_done' });
+  };
+  return { answer, rest };
+}
 /** Unit 6 answers: the scene override first, then the session-scoped and running reads and their details. */
 export function v2RailFixture(route, query) {
   const scene = typeof globalThis.__fcV2Scene === 'function' ? globalThis.__fcV2Scene(route, query) : undefined;
@@ -625,7 +660,7 @@ export const LANE_MAINTENANCE = [maintRejection(314, 'merged', 2880), maintRejec
   actions: V2_INBOX.items.find(i => i.kind === 'approve_harness').actions, lane: 'maintenance', lane_reason: 'No workstream is waiting on this harness.' }];
 const laned = (i) => ({ ...i, lane: i.needs_you ? 'needs_you' : 'handled', lane_reason: null });
 /** A unit with nothing waiting on the owner: no need, and no stage that needs attention (the calm scene has no warn tone). */
-const calmUnit = (u) => ({ ...u, need: null, spine: u.spine.map(s => (s === 'warn' ? 'pass' : s)),
+const calmUnit = (u) => ({ ...u, ...('merge_state' in u ? {} : { landable: fixtureLandable(u) }), need: null, spine: u.spine.map(s => (s === 'warn' ? 'pass' : s)),
   ...(u.stage_flow ? { stage_flow: u.stage_flow.map(s => (s.status === 'warn' ? { ...s, status: 'pass' } : s)) } : {}) });
 /** A workstream (summary or detail) with nothing waiting on the owner: no needs, no unit need, not `needs_you`. */
 const calmWs = (w) => {
@@ -644,7 +679,7 @@ export const LANE_SCENE_PATHS = [['/status', 'StatusResponse'], ['/v2/inbox?scop
 /** `[<scene>/<surface> <path>, [model, payload]]` for every lane scene path (validated like `V2_SCHEMAS`). */
 export const laneSceneFixtures = () => ['calm', 'blocking'].flatMap(scene => ['sidebar', 'dashboard'].flatMap(surface => {
   const answer = laneScene(scene, surface);
-  return LANE_SCENE_PATHS.map(([path, model]) => [`${scene}/${surface} ${path}`, [model, answer(...path.split('?')) ?? v2Fixture(path)]]);
+  return LANE_SCENE_PATHS.map(([path, model]) => [`${scene}/${surface} ${path}`, [model, servedPayload(answer(...path.split('?')) ?? v2Fixture(path))]]);
 }));
 /** The `__fcV2Scene` answer of `?scene=calm|blocking` on the sidebar or the dashboard; undefined for any other scene. */
 export function laneScene(scene, surface) {
@@ -667,6 +702,51 @@ export function laneScene(scene, surface) {
   };
 }
 
+// ===== v2 served unit truth (fixtures only) =====
+// The served `merge_state`, `activity`, closed `badge` vocabulary, `change.merged_ms` and inbox `reason` a fixture
+// omits, derived from its state and spine the way `projections/workstream_units.py` serves them: the fourth dot and
+// the Merge Gate read `pass` only once merged. A fixture that sets `merge_state` is served as written; one marked
+// `older_backend` is served without `merge_state` and `activity`, as a backend before them serves it.
+const SERVED_BADGES = new Set(['Queued', 'Building', 'Verifying', 'Rejected', 'Inconclusive', 'Blocked', 'Needs reply', 'Ready to publish',
+  'Checking', 'Held', 'Ready to merge']);
+const STATE_BADGE = { attention: 'Rejected', needs_input: 'Needs reply', human: 'Ready to publish', queued: 'Queued', gate_wait: 'Checking' };
+const STATE_ACTIVITY = { attention: 'attention', running: 'running', gate_wait: 'running', queued: 'queued' };
+const KIND_REASON = { land_change: 'Merge Gate ready: land #352', approve_design: 'Design waits for your approval',
+  approve_harness: 'Harness waits for your approval', publish_change: 'Verified branch ready to publish', review_rejection: 'AI review rejected',
+  reply_blocked: 'Decision \u00b7 Build' };
+/** A fixture unit's Merge Gate readiness: its fixture-only `landable` fact, else its served `merge_gate.ready_to_land`,
+ * else a `land_change` need (removing a need never removes readiness: `calmUnit` keeps it as `landable`). */
+const fixtureLandable = (u) => u.landable ?? u.merge_gate?.ready_to_land ?? u.need?.kind === 'land_change';
+const fixtureMergeState = (u, merged, change) => merged ? 'merged' : !change ? 'not_started' : u.spine[2] !== 'pass' ? 'held'
+  : u.spine[3] === 'running' ? 'checking' : fixtureLandable(u) ? 'ready' : 'held';
+const servedUnit = (fixture) => {
+  if ('merge_state' in fixture) return fixture;
+  const { landable: _landable, older_backend: older, ...u } = fixture;
+  if (older) return u;
+  const merged = u.state === 'merged' || u.change?.state === 'merged';
+  const base = u.change ?? (merged ? { forge: 'github', change_id: Number(String(u.key).split(':')[1]) || 1, url: null, head_sha: null } : null);
+  const change = base && { merged_ms: null, ...base, ...(merged ? { state: 'merged' } : {}) };
+  const merge_state = fixtureMergeState(fixture, merged, change);
+  const last = merged ? 'pass' : u.spine[3] === 'pass' ? 'pending' : u.spine[3];
+  const badge = merged ? 'Merged' : change?.state === 'closed' ? 'Closed' : SERVED_BADGES.has(u.badge) ? u.badge
+    : ({ ready: 'Ready to merge', checking: 'Checking' })[merge_state] ?? STATE_BADGE[u.state]
+      ?? (u.state === 'running' && u.spine[0] === 'running' ? 'Building' : 'Verifying');
+  const activity = merged ? 'merged' : u.need || ['human', 'needs_input'].includes(u.state) ? 'needs_you'
+    : STATE_ACTIVITY[u.state] ?? (change?.state === 'closed' ? 'closed' : 'waiting');
+  return { ...u, spine: [...u.spine.slice(0, 3), last], badge, tone: merged ? 'ok' : u.tone === 'ok' ? 'info' : u.tone, change, merge_state, activity,
+    ...(u.stage_flow ? { stage_flow: u.stage_flow.map((s, i) => (i === 3 ? { ...s, status: last, ...(last === 'pending' ? { ended_ms: null } : {}) } : s)) } : {}),
+    ...(u.merge_gate ? { merge_gate: { ...u.merge_gate, state: merged ? 'pass' : u.merge_gate.state === 'pass' ? 'pending' : u.merge_gate.state } } : {}) };
+};
+const servedItem = (i) => ('reason' in i ? i : { ...i, reason: i.needs_you ? KIND_REASON[i.kind] ?? null : null });
+/** A `/v2` fixture payload with the served unit truth and inbox reasons filled in (anything else as is). */
+export const servedPayload = (p) => {
+  if (!p || typeof p !== 'object' || typeof p.then === 'function') return p;
+  if (Array.isArray(p.workstreams)) return { ...p, workstreams: p.workstreams.map(servedPayload) };
+  if (Array.isArray(p.units)) return { ...p, units: p.units.map(servedUnit) };
+  if (Array.isArray(p.items) && p.summary) return { ...p, items: p.items.map(servedItem) };
+  return p;
+};
+
 // ===== v2 router =====
 // Fixture path -> dashboard/schemas.py model (tests/test_desktop_plugin.py validates every fixture).
 export const V2_SCHEMAS = {
@@ -687,12 +767,12 @@ export function v2Fixture(path) {
   const [route, query = ''] = String(path).split('?');
   if (route === '/v2/events') return query.includes('since=') ? new Promise(() => {}) : V2_EVENTS_FIRST;
   const draft = new URLSearchParams(query).get('draft');
-  if (V2_DRAFT_STATES.includes(draft) && V2_DRAFT_ROUTES[route]) return v2DraftScene(draft)(route);
+  if (V2_DRAFT_STATES.includes(draft) && V2_DRAFT_ROUTES[route]) return servedPayload(v2DraftScene(draft)(route));
   const rail = v2RailFixture(route, query);
-  if (rail !== undefined) return rail;
+  if (rail !== undefined) return servedPayload(rail);
   if (/^\/v2\/inbox\/[^/]+$/u.test(route)) return inboxDetail(decodeURIComponent(route.slice('/v2/inbox/'.length)));
   const answer = V2_ROUTES[route];
-  return answer ? answer() : undefined;
+  return answer ? servedPayload(answer()) : undefined;
 }
 
 /** `GET /v2/inbox/{item_id}` of an item the page's inbox reads serve, without a scene detail: the item and its ids

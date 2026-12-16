@@ -98,6 +98,7 @@ from .workstream_units import (
     gate_cells,
     gate_green as gate_green,
     merge_gate_view,
+    merge_state,
     mv_receipt,
     panel_view,
     round_verdicts as round_verdicts,
@@ -107,6 +108,8 @@ from .workstream_units import (
     served_panel_id as served_panel_id,
     stage_flow,
     stage_row,
+    unit_activity,
+    unit_word,
     vendor_of as vendor_of,
     workstream_title,
 )
@@ -300,13 +303,13 @@ def unit_need(item: Optional[Mapping[str, Any]]) -> Optional[dict[str, str]]:
 
 def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[str, Any]],
                    framing_items: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
-    """``detail`` with each unit's ``need`` and `status_line` decided by its first inbox item in ``unit_items``
-    (unit key -> item, needs-you first: `inbox.workstream_refs`, which the caller builds; this module never imports
-    `inbox`); a unit without one keeps its own. Each ``framing_steps`` entry links its first needs-you item of
-    ``framing_items`` (`framing.with_needs`)."""
-    return {**detail, "units": [u if (item := unit_items.get(u["key"])) is None else
-                                {**u, "need": unit_need(item), "status_line": status_line(u, item)}
-                                for u in detail["units"]],
+    """``detail`` with each unit's ``need``, `unit_activity` and `status_line` decided by its first inbox item in
+    ``unit_items`` (unit key -> item, needs-you first: `inbox.workstream_refs`, which the caller builds; this module
+    never imports `inbox`); a unit without one keeps its own. Each ``framing_steps`` entry links its first needs-you
+    item of ``framing_items`` (`framing.with_needs`)."""
+    units = [u if (item := unit_items.get(u["key"])) is None else
+             {**u, "need": unit_need(item), "status_line": status_line(u, item)} for u in detail["units"]]
+    return {**detail, "units": [{**u, "activity": unit_activity(u)} for u in units],
             "framing_steps": framing.with_needs(detail["framing_steps"], detail["framing_cards"], framing_items)}
 
 
@@ -321,23 +324,32 @@ def _merge_gate(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], fact
     return {**view, "ready_to_land": bool(unit["merged"]) or land_block_reason(unit, gate, "ask") is None}
 
 
-def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> dict[str, Any]:
+def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
+                 rounds: Optional[Sequence[Sequence[Card]]] = None) -> dict[str, Any]:
+    if not unit["merged"] and change_lifecycle(unit, facts.meta.get("change_gates")) == "merged":
+        unit = {**unit, "merged": True}  # merged on the forge outside Factonio: its Change is merged all the same
+    if (change := change_view(unit, facts)) is None and unit["merged"]:
+        unit = {**unit, "merged": False}  # no servable Change to rest it on: never claim merged (fail closed)
     gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
-    flow, roots = stage_flow(unit, gate, facts.attempts), facts.host_roots
+    flow, roots = stage_flow(unit, gate, facts.attempts, rounds), facts.host_roots
     key = served_text(unit["key"], roots=roots)
+    merge_gate = _merge_gate(unit, gate, facts)
+    gate_state = merge_state(unit, gate, flow[2]["status"], bool(merge_gate and merge_gate["ready_to_land"]),
+                             change is not None)
+    badge, tone = unit_word(unit["badge"], unit["tone"], gate_state, (change or {}).get("state"))
     detail = {
         "key": key or "unit", "title": served_text(unit["title"], TITLE_MAX_CHARS, roots) or key or "Unit",
-        "state": unit["state"], "spine": [s["status"] for s in flow], "badge": unit["badge"], "tone": unit["tone"],
-        "change": change_view(unit, facts), "featured_stage": featured_stage(flow),
+        "state": unit["state"], "spine": [s["status"] for s in flow], "badge": badge, "tone": tone,
+        "change": change, "featured_stage": featured_stage(flow), "merge_state": gate_state,
         "fast_path": mv_receipt(unit).get("blackbox_mode") == BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
-        "retry": retry_view(unit["cards"], facts.meta.get("max_retries")),
-        "stage_flow": flow, "checks": checks_view(unit, gate, roots), "merge_gate": _merge_gate(unit, gate, facts),
-        "rounds": rounds_view(unit["cards"], facts.attempts, roots), "panel": panel_view(unit, panels, roots),
+        "retry": retry_view(unit["cards"], facts.meta.get("max_retries"), rounds),
+        "stage_flow": flow, "checks": checks_view(unit, gate, roots), "merge_gate": merge_gate,
+        "rounds": rounds_view(unit["cards"], facts.attempts, roots, rounds), "panel": panel_view(unit, panels, roots),
         "countersign": {"id": safe_card_id(unit["countersign_id"]) or "unknown", "panel_id": unit["covered_panel_id"]}
         if unit["countersigned"] else None,
         "actions": unit["actions"], **unit_timers(unit["cards"], facts.attempts), "need": None,
     }
-    return {**detail, "status_line": status_line(detail)}
+    return {**detail, "activity": unit_activity(detail), "status_line": status_line(detail)}
 
 
 def block_message(card: Card, blocks: Mapping[str, Any], roots: Sequence[str] = ()) -> Optional[ServedLines]:
@@ -357,7 +369,7 @@ def reply_fact(card: Card, blocks: Mapping[str, Any], roots: Sequence[str], unit
     served = block_message(card, blocks, roots)
     message = served.text if served is not None else None
     reason = served_text(safe_lines(served), roots=roots) if served is not None else None
-    return {**card_fact(card, roots, unit_key), "reason": reason, "message": message,
+    return {**card_fact(card, roots, unit_key), "reason": reason, "message": message, "phase": norm_phase(card),
             "status": card.get("status"), "block": blocks.get(str(card.get("id")))}
 
 
@@ -408,8 +420,10 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     rows = facts.meta.get("governing_trail")
     summary, units, panels = workstream_projection(facts.workstream, facts.cards, facts.meta, rows,
                                                    arenas=facts.arenas)
+    rounds = [unit_rounds(u["cards"]) for u in units]  # each unit's rounds, read by its actions and its detail
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels)} for u in units]
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r)}
+        for u, r in zip(units, rounds, strict=True)]
     closed = summary["closed"] is True
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
@@ -423,7 +437,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "repo": served_text(summary["repo"], roots=facts.host_roots),
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
-        "tone": STATUS_TONES[status], "framing": summary["framing"], "units": [_unit_detail(u, facts, panels) for u in unit_rows],
+        "tone": STATUS_TONES[status], "framing": summary["framing"],
+        "units": [_unit_detail(u, facts, panels, r) for u, r in zip(unit_rows, rounds, strict=True)],
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
@@ -461,7 +476,8 @@ SUMMARY_KEYS: tuple[str, ...] = (
 
 
 UNIT_SUMMARY_KEYS: tuple[str, ...] = ("key", "title", "state", "spine", "badge", "tone", "change", "featured_stage",
-                                      "status_line", "active_seconds", "live_anchors_ms", "need")
+                                      "merge_state", "activity", "status_line", "active_seconds", "live_anchors_ms",
+                                      "need")
 
 
 def framing_active(cards: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -772,6 +788,7 @@ class ScopeRead(NamedTuple):
     flagged: list[dict[str, Any]]  # every open `trail --audit` row (`ledger.flagged_on`), the views' audits included
     focus: Optional[FocusRead] = None  # chat ``focus_session``'s scope from the same read, when one is given
     versions: tuple[tuple[str, Hashable], ...] = ()  # ``(name, memo version)`` of each of ``views``: equal, same views
+    mark: Optional[Watermark] = None  # the watermark the read was taken at (before any of its store reads)
 
 
 def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
@@ -905,50 +922,53 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     try:
         identities, tokens = store_identities(), (_stat_token(Path(paths[0])), _stat_token(Path(paths[1])))
         token = tokens[1]
-        with memo.Batch[str]() as batch, open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), \
-                trail.read_trail_snapshot(tconn):
-            mark = watermark_on(kconn, tconn, identities)
-            head = _store_header(kconn, tconn, identities)
-            restore(head)  # once per process and home: persisted entries enter the memo under their stored versions
-            registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
-            roots = host_roots(registry)
-            grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
-            flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra)
-            # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
-            scope_key = (mark, paths, roots, session_id, only, focus_session)
-            names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
-            fp, lin = mark.fingerprints(), mark.lineage()
-            extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
-            live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
-            bases: dict[str, Hashable] = {
-                n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
-                    json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
-            grained = _grain_versions(bases, grain)
-            shares: dict[str, metrics.StatusShare] = {}
+        with memo.Batch[str]() as batch:
+            with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
+                mark = watermark_on(kconn, tconn, identities)
+                head = _store_header(kconn, tconn, identities)
+                restore(head)  # once per process and home: persisted entries enter the memo under their stored versions
+                registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
+                roots = host_roots(registry)
+                grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
+                flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra)
+                # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
+                scope_key = (mark, paths, roots, session_id, only, focus_session)
+                names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
+                fp, lin = mark.fingerprints(), mark.lineage()
+                extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
+                live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
+                bases: dict[str, Hashable] = {
+                    n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]")
+                    for n in names_all}
+                grained = _grain_versions(bases, grain)
+                shares: dict[str, metrics.StatusShare] = {}
 
-            def compute(own: list[str]) -> dict[str, Any]:
-                names_own = [n for n in own if n != _STATUS_SHARES]
-                out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                    o, registry, versions, roots, kconn, tconn, live, audits, reads, shares)) \
-                    if kconn is not None and names_own else {}
-                fresh_views.update(out)
-                if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it
-                    out[_STATUS_SHARES] = MappingProxyType(dict(shares))
-                    fresh_extra.append(Entry(status_shares_key(paths), status_version(mark), None, dict(shares)))
-                return out
+                def compute(own: list[str]) -> dict[str, Any]:
+                    names_own = [n for n in own if n != _STATUS_SHARES]
+                    out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
+                        o, registry, versions, roots, kconn, tconn, live, audits, reads, shares)) \
+                        if kconn is not None and names_own else {}
+                    fresh_views.update(out)
+                    if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it
+                        out[_STATUS_SHARES] = MappingProxyType(dict(shares))
+                        fresh_extra.append(Entry(status_shares_key(paths), status_version(mark), None, dict(shares)))
+                    return out
 
-            batch.claim({**{n: ((VIEW, n), grained[n]) for n in names_all},
-                         _STATUS_SHARES: (status_shares_key(paths), status_version(mark))}, compute)
-            (running, loose), focus_extras = copy.deepcopy(memo.coalesce(("v2_scope_extras", *scope_key), lambda: (
-                _scope_extras(kconn, tconn, session_id, only, roots, registry),
-                _scope_extras(kconn, tconn, focus_session, only, roots, registry) if focused is not None else None)))
+                batch.claim({**{n: ((VIEW, n), grained[n]) for n in names_all},
+                             _STATUS_SHARES: (status_shares_key(paths), status_version(mark))}, compute)
+                (running, loose), focus_extras = copy.deepcopy(memo.coalesce(("v2_scope_extras", *scope_key), lambda: (
+                    _scope_extras(kconn, tconn, session_id, only, roots, registry),
+                    _scope_extras(kconn, tconn, focus_session, only, roots, registry) if focused is not None else None)))
+            # Both snapshots closed unchanged: written before the batch publishes, so its coalesced readers wait
+            # for the write instead of contending with it (the store never raises).
+            persist(head, fresh_views, grained, fresh_extra)
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    persist(head, fresh_views, grained, fresh_extra)  # only a read that published cleanly gets here
     cached = batch.values  # stored only once both snapshots closed unchanged; waited-on names included
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,
-                     tuple((n, grained[n]) for n in names if n in cached))
+                     tuple((n, grained[n]) for n in names if n in cached), mark)
