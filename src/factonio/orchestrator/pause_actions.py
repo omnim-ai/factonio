@@ -232,6 +232,13 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     if state["paused"]:
         return {"ok": True, "workstream": workstream, "paused": True, "already_paused": True,
                 "decision_id": row["id"], **evidence}
+    return _record_first_pause(conn, workstream, why, actor, decision_id, evidence)
+
+
+def _record_first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str, decision_id: str,
+                        evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """Append the first pause's row, named ``decision_id``, after its hold; the hold is undone unless the row is
+    written."""
     try:
         row, written = record_pause_once(
             PAUSE_WORKSTREAM_DECISION, workstream=workstream, actor=actor,

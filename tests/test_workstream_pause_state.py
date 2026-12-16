@@ -914,12 +914,13 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                 blocked = _create(conn, "[define] blocked", skill="factonio:define")
                 kb.block_task(conn, blocked, reason="ask", kind="needs_input")
             before = _work_board()
-            with mock.patch.object(A, "record_pause_once", side_effect=_trail_refuses()), \
-                    self.assertRaisesRegex(StateUnknown, "state_unknown: the Decision Trail trail.db is unreadable") \
-                    as refused:
-                A.pause_workstream(WS)
-            self.assertEqual(refused.exception.workstream, WS)
-            self.assertEqual((_work_board(), _open_holds(), _rows("pause_workstream")), (before, [], []))
+            for failure, message in ((_trail_refuses(), "the Decision Trail trail.db is unreadable"),
+                                     (ValueError("bad row"), "the pause could not be recorded \\(bad row\\)")):
+                with self.subTest(failure=failure), mock.patch.object(A, "record_pause_once", side_effect=failure), \
+                        self.assertRaisesRegex(StateUnknown, f"state_unknown: {message}") as refused:
+                    A.pause_workstream(WS)
+                self.assertEqual(refused.exception.workstream, WS)
+                self.assertEqual((_work_board(), _open_holds(), _rows("pause_workstream")), (before, [], []))
             self.assertEqual(_dispatch(1), [ready])
 
     def test_a_pause_another_board_recorded_meanwhile_undoes_this_boards_hold(self):
