@@ -491,6 +491,81 @@ def run_pinned(page: CdpPipe, base: str, scene: str, pane: int, height: int, gro
     return {"scene": scene, "pane": pane, "height": height, **page.evaluate(f"{PINNED_JS}({height}, {json.dumps(grow)})")}
 
 
+# Counts each Escape keydown that reaches the document unhandled (neither stopped nor prevented): the host's share.
+HOST_ESCAPES_JS = r"""(() => { window.__fcHostEsc = 0;
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented) window.__fcHostEsc++; }); })()"""
+# The open units and workstreams (other levels Escape must leave alone) and the host's Escape count.
+LEVELS_JS = r"""({ units: document.querySelectorAll('[data-action="toggle-unit"][aria-expanded="true"]').length,
+  workstreams: document.querySelectorAll('[data-action="toggle-ws"][aria-expanded="true"]').length,
+  host: window.__fcHostEsc })"""
+
+
+def run_stage_escape(page: CdpPipe, base: str, scene: str, pane: int) -> dict[str, dict[str, Any]]:
+    """Real Escape on the open AI Verification stage: from its own row, then from its detail's link, then once more on
+    the closed row; each step's focus and the open levels / host Escape count around it."""
+    page.goto(f"{base}/__harness/sidebar.html?scene={scene}&pane={pane}")
+    page.evaluate(HOST_ESCAPES_JS)
+    _tab_until(page, _is_stage, 120)
+
+    def opened() -> None:
+        for _ in range(2):
+            if page.focus()["expanded"] == "true":
+                return
+            page.press("Enter")
+
+    def escape() -> dict[str, Any]:
+        was, before = page.focus(), page.evaluate(LEVELS_JS)
+        page.press("Escape")
+        return {"was": was, "focus": page.focus(), "before": before, "after": page.evaluate(LEVELS_JS)}
+
+    opened()
+    out = {"row": escape()}
+    opened()
+    _tab_until(page, _is_detail_link, 40)
+    out["detail"] = escape()
+    out["closed"] = escape()
+    return out
+
+
+# After each Tab that lands inside `Needs you`, a full re-render, then the focused control's box against the stack's.
+STACK_TAB_JS = r"""(async () => {
+  const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; };
+  if (!document.activeElement?.closest('.fc2-needs')) return null;
+  (await import('react')).__rerender();
+  await new Promise(r => setTimeout(r, 150));
+  const a = document.activeElement, needs = document.querySelector('.fc2-needs');
+  return { label: (a?.textContent ?? '').trim().slice(0, 40), inside: !!a?.closest('.fc2-needs'), box: box(a), needs: box(needs),
+    scroll: needs.scrollTop, capped: needs.scrollHeight > needs.clientHeight };
+})()"""
+OPEN_NEEDS_JS = r"""(async () => {
+  for (let i = 0; i < 20; i++) {
+    const shut = document.querySelector('.fc2-needs :is([data-action="toggle-item"], [data-action="fold-needs"])[aria-expanded="false"]');
+    if (!shut) break;
+    shut.click();
+    await new Promise(r => setTimeout(r, 100));
+  }
+  document.activeElement?.blur();
+})()"""
+
+
+def run_stack_tab(page: CdpPipe, base: str, pane: int, height: int, limit: int = 60) -> list[dict[str, Any]]:
+    """The default sidebar in a `height` px viewport, every Needs you item open, Tab-traversed: one `STACK_TAB_JS` row per
+    focused control inside the stack."""
+    page.send("Emulation.setDeviceMetricsOverride", {"width": 1200, "height": height, "deviceScaleFactor": 1, "mobile": False})
+    try:
+        page.goto(f"{base}/__harness/sidebar.html?pane={pane}")
+        page.evaluate(OPEN_NEEDS_JS)
+        rows = []
+        for _ in range(limit):
+            page.press("Tab", settle_ms=40)
+            row = page.evaluate(STACK_TAB_JS)
+            if row is not None:
+                rows.append(row)
+        return rows
+    finally:
+        page.send("Emulation.clearDeviceMetricsOverride")
+
+
 def probe(react: str, chrome: str) -> dict[str, Any]:
     """One renderer's journeys (per pane) and controls."""
     routes = media.harness_handler(react).routes

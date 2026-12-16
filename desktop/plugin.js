@@ -9767,21 +9767,21 @@ function DetailBody(p) {
     live
   });
 }
+var closeOnEscape2 = (onClose) => (e) => {
+  if (e.key !== "Escape")
+    return;
+  e.preventDefault();
+  e.stopPropagation();
+  onClose();
+};
 function StageDetail({ id, workstream, onClose, ...p }) {
-  const onKeyDown = (e) => {
-    if (e.key !== "Escape")
-      return;
-    e.preventDefault();
-    e.stopPropagation();
-    onClose();
-  };
   return /* @__PURE__ */ jsxs34("div", {
     className: "fc2-sp-peek",
     id,
     role: "group",
     "aria-label": `${p.stage.label} detail`,
     "data-stage": p.stage.stage,
-    onKeyDown,
+    onKeyDown: closeOnEscape2(onClose),
     children: [
       /* @__PURE__ */ jsx40(DetailBody, {
         ...p
@@ -9794,7 +9794,7 @@ function StageDetail({ id, workstream, onClose, ...p }) {
   });
 }
 var describedBy = (s, controls, unit) => s.stage === "merge_gate" && (unit.merge_gate?.cells.length ?? 0) > 0 ? `${controls}-cells` : undefined;
-function StageRow({ open, controls, detail, rowRef, onToggle, ...p }) {
+function StageRow({ open, controls, detail, rowRef, onToggle, onClose, ...p }) {
   const s = p.stage;
   const view = stateView(p.unit, s, p.taxonomy);
   return /* @__PURE__ */ jsxs34("li", {
@@ -9814,6 +9814,7 @@ function StageRow({ open, controls, detail, rowRef, onToggle, ...p }) {
         "aria-expanded": open ? "true" : "false",
         "aria-controls": open ? controls : undefined,
         onClick: onToggle,
+        onKeyDown: open ? closeOnEscape2(onClose) : undefined,
         children: [
           view.glyph,
           /* @__PURE__ */ jsxs34("span", {
@@ -9930,7 +9931,8 @@ function UnitSpine(p) {
         rowRef: (el) => {
           rows.current[s.stage] = el;
         },
-        onToggle: () => p.stages.set(s, !open)
+        onToggle: () => p.stages.set(s, !open),
+        onClose: () => close(s)
       }, s.stage);
     })
   }, "sp");
@@ -10081,6 +10083,7 @@ function StepRow({ open, id, onToggle, ...p }) {
         "aria-expanded": open ? "true" : "false",
         "aria-controls": open ? id : undefined,
         onClick: onToggle,
+        onKeyDown: open ? onKeyDown : undefined,
         children: [
           /* @__PURE__ */ jsx41(FramingGlyph, {
             status: s.status,
@@ -11782,6 +11785,10 @@ function useRevealOpens(reveal, items, open) {
       addRef.current(id);
   }, [id, at]);
 }
+var keepFocusedInView = (e) => {
+  const el = e.target;
+  el.scrollIntoView?.({ block: "nearest" });
+};
 function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }) {
   const revealRefs = useConsumeReveal(rest.reveal, items, absent, onRevealed);
   useRevealOpens(rest.reveal, items, rest.open);
@@ -11802,6 +11809,7 @@ function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, .
     className: "fc2-needs",
     "aria-labelledby": "fc2-needs-h",
     "data-note": "needs",
+    onFocus: keepFocusedInView,
     children: [
       /* @__PURE__ */ jsx48("h3", {
         id: "fc2-needs-h",

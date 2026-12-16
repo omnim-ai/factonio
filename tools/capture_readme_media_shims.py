@@ -145,6 +145,9 @@ function applyProps(el, props, isSvg) {
     } else if (k === 'onChange') {
       const tag = el.tagName.toLowerCase();
       el.addEventListener(tag === 'select' ? 'change' : 'input', v);
+    } else if ((k === 'onFocus' || k === 'onBlur') && typeof v === 'function') {
+      // React's onFocus / onBlur bubble (focusin / focusout), so a container sees its descendants' focus.
+      el.addEventListener(k === 'onFocus' ? 'focusin' : 'focusout', v);
     } else if (k.startsWith('on') && typeof v === 'function') {
       el.addEventListener(k.slice(2).toLowerCase(), v);
     } else if (k === 'disabled' || k === 'checked' || k === 'selected' || k === 'readOnly') {

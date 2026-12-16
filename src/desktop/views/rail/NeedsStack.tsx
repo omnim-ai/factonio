@@ -3,7 +3,7 @@
 // and context open with the item). Lanes, membership (`in_session`) and counts are served; the rail only groups and
 // folds them.
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { RefObject } from 'react'
+import type { FocusEvent, RefObject } from 'react'
 import { usePinnedHeight } from '../../api/host'
 import type { RailFocus, RailScope } from '../../api/host'
 import { useEffect, useRef, useState } from '../../api/runtime'
@@ -130,6 +130,13 @@ function useRevealOpens(reveal: RailFocus | null, items: readonly InboxItemV2[],
   useEffect(() => { if (id !== null) addRef.current(id) }, [id, at])
 }
 
+/** A control focused inside the capped stack scrolls into the stack's visible box (also when a renderer restores the
+ * focus after rebuilding the stack, which resets its inner scroll). */
+const keepFocusedInView = (e: FocusEvent) => {
+  const el = e.target as { scrollIntoView?: (o?: ScrollIntoViewOptions) => void }
+  el.scrollIntoView?.({ block: 'nearest' })
+}
+
 /**
  * The pinned `Needs you` stack (first block of the sidebar at every width), stuck under the top bar while the rail
  * scrolls; past half the pane it scrolls inside itself. Empty, it renders nothing, except in
@@ -143,7 +150,7 @@ export function NeedsStack({ items, scope, outside, onOtherChats, absent, onReve
   if (items.length === 0) {
     return others === 0 ? null : <p className="fc2-rail-calm" data-note="needs"><OtherChats text={`${others} need you in other chats`} onOtherChats={onOtherChats} /></p>
   }
-  return <section ref={pin} className="fc2-needs" aria-labelledby="fc2-needs-h" data-note="needs">
+  return <section ref={pin} className="fc2-needs" aria-labelledby="fc2-needs-h" data-note="needs" onFocus={keepFocusedInView}>
     <h3 key="h" id="fc2-needs-h" className="fc2-needs-h">{'Needs you'}</h3>
     <ul key="l" className="fc2-items">
       {groupsOf(items, scope === 'global' && isMarked(items)).map(g => <GroupRows key={g.key} {...rest} revealRefs={revealRefs} group={g} />)}
