@@ -7,6 +7,7 @@ import type { FieldErrors, ReviewerFields, Row, RowHandlers } from './reviewerDr
 
 const EMPTY = 'No specialist reviewers yet. Code Check, Behavior Check and the Verification Panel run as usual.'
 const MARK_TEXT: Readonly<Record<string, string>> = { new: ' · new', changed: ' · changed' }
+const REMOTE_TEXT: Readonly<Record<string, string>> = { changed: ' · changed elsewhere', removed: ' · removed elsewhere' }
 
 /** The model a row runs on: its chosen model as drafted, else the served Code Check model (`codeCheck`). */
 function modelLine(row: Row, codeCheck: string | null): string {
@@ -37,8 +38,9 @@ interface RowProps { slug: string; row: Row; editable: boolean; open: boolean; e
 function RowHead({ row, editable, open, codeCheck, handlers, back }: RowProps & { back: number | null }) {
   const removed = row.mark === 'removed'
   const mark = row.mark === null ? undefined : MARK_TEXT[row.mark]
-  return <div className="fc2-rv-head">
-    <span key="n" className="fc2-rv-name">{displayName(row)}{mark ? <span key="m" className="fc2-changed">{mark}</span> : null}</span>
+  const remote = row.remote === null ? undefined : REMOTE_TEXT[row.remote]
+  return <div className="fc2-rv-head" data-remote={row.remote ?? undefined}>
+    <span key="n" className="fc2-rv-name">{displayName(row)}{mark ? <span key="m" className="fc2-changed">{mark}</span> : null}{remote ? <span key="r" className="fc2-rv-remote">{remote}</span> : null}</span>
     {row.fields.id === '' ? null : <code key="id" className="fc2-mono">{row.fields.id}</code>}
     <span key="r" className="fc2-rv-role">{removed ? 'Removed when you save' : row.fields.role}</span>
     {removed ? null : <span key="m" className="fc2-help">{modelLine(row, codeCheck)}</span>}

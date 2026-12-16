@@ -1020,6 +1020,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-rv-form textarea.fc2-in { min-height: 132px; }
 .fc2-rv-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 12px 16px; }
 .fc2-rv-id { min-height: 30px; display: flex; align-items: center; }
+.fc2-repos-tab .fc2-drawer .fc2-rv-conflict { flex-wrap: wrap; gap: 6px 8px; padding: 8px 12px; }
+.fc2-rv-conflict > p { flex: 1 1 100%; margin: 0; text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-rv-remote { font-weight: 600; white-space: nowrap; color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
 .fc2-rv-changes { display: flex; flex-direction: column; gap: 2px; flex: 1 1 100%; margin: 0; padding: 0; list-style: none; color: var(--fc2-fg-0); }
 .fc2-repos-tab .fc2-savebar[data-guard="true"] > p { flex: 1 1 100%; margin: 0; text-wrap: pretty; }
 @container (max-width: 640px) { .fc2-repo-head, .fc2-pol, .fc2-repos-tab .fc2-drawer { padding-left: 12px; padding-right: 12px; } }
@@ -7743,7 +7746,7 @@ function GuardBar2({ count, onKeep, onDiscard }) {
     ]
   });
 }
-function SaveBar({ count, saving, onClose, label, action }) {
+function SaveBar({ count, saving, held = false, onClose, label, action }) {
   return /* @__PURE__ */ jsxs24("div", {
     className: "fc2-savebar",
     children: [
@@ -7764,7 +7767,7 @@ function SaveBar({ count, saving, onClose, label, action }) {
         type: "submit",
         className: "fc2-btn fc2-btn--sm fc2-btn--pri",
         "data-action": action,
-        disabled: saving || count === 0,
+        disabled: saving || held || count === 0,
         "aria-busy": saving ? "true" : "false",
         children: saving ? "Saving…" : label
       }, "s")
@@ -8004,7 +8007,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose, closeRef }) {
 }
 
 // src/desktop/views/repos/reviewerDraft.ts
-var EMPTY_DRAFT = { edits: {}, removed: [], added: [] };
+var EMPTY_DRAFT = { edits: {}, removed: [], added: [], base: null };
 var NEW_REVIEWER = { id: "", name: "", role: "advisory", selection: "inherit", provider: "", model: "", effort: "", brief: "" };
 var fieldsOf = (r) => ({
   id: r.id,
@@ -8021,13 +8024,49 @@ function bodyOf(f) {
   return { id: f.id, name: f.name, role: f.role, brief: f.brief, model };
 }
 var sameBody = (a, b) => JSON.stringify(bodyOf(a)) === JSON.stringify(bodyOf(b));
-function draftRows(stored, draft) {
-  const rows = stored.map((r) => {
-    const edit = Object.hasOwn(draft.edits, r.id) ? draft.edits[r.id] : undefined;
-    const mark = draft.removed.includes(r.id) ? "removed" : edit === undefined ? null : "changed";
-    return { key: r.id, stored: r, fields: edit ?? fieldsOf(r), mark };
-  });
-  return [...rows, ...draft.added.map((a) => ({ key: a.key, stored: null, fields: a.fields, mark: "new" }))];
+var isEmpty = (d) => Object.keys(d.edits).length === 0 && d.removed.length === 0 && d.added.length === 0;
+var touched = (d, id) => Object.hasOwn(d.edits, id) || d.removed.includes(id);
+var anchored = (next, served) => isEmpty(next) ? { ...next, base: null } : { ...next, base: next.base ?? { digest: served.digest, reviewers: served.reviewers } };
+var inConflict = (draft, servedDigest) => draft.base !== null && (draft.base.refused === true || draft.base.digest !== servedDigest);
+function touchedRow(draft, base, served) {
+  const edit = Object.hasOwn(draft.edits, base.id) ? draft.edits[base.id] : undefined;
+  const remote = served === undefined ? "removed" : sameBody(fieldsOf(served), fieldsOf(base)) ? null : "changed";
+  return { key: base.id, stored: base, fields: edit ?? fieldsOf(base), mark: draft.removed.includes(base.id) ? "removed" : "changed", remote };
+}
+function draftRows(served, draft) {
+  const base = draft.base?.reviewers ?? served;
+  const baseOf = (r) => base.find((b) => b.id === r.id) ?? r;
+  const rows = served.map((r) => touched(draft, r.id) ? touchedRow(draft, baseOf(r), r) : { key: r.id, stored: r, fields: fieldsOf(r), mark: null, remote: null });
+  const gone = base.filter((b) => touched(draft, b.id) && !served.some((r) => r.id === b.id)).map((b) => touchedRow(draft, b, undefined));
+  return [...rows, ...gone, ...draft.added.map((a) => ({ key: a.key, stored: null, fields: a.fields, mark: "new", remote: null }))];
+}
+var MODEL_FIELDS = ["selection", "provider", "model", "effort"];
+var GROUPS = [["name"], ["role"], ["brief"], MODEL_FIELDS];
+function overServed(edit, base, served) {
+  const out = { ...served };
+  for (const group of GROUPS)
+    if (group.some((f) => edit[f] !== base[f]))
+      for (const f of group)
+        out[f] = edit[f];
+  return out;
+}
+function rebased(draft, served, nextKey) {
+  const base = draft.base?.reviewers ?? [];
+  const edits = {};
+  const back = [];
+  for (const [id, edit] of Object.entries(draft.edits)) {
+    const was = base.find((b) => b.id === id);
+    const now = served.reviewers.find((r) => r.id === id);
+    if (now === undefined) {
+      back.push({ key: nextKey(), fields: edit });
+      continue;
+    }
+    const merged = was === undefined ? edit : overServed(edit, fieldsOf(was), fieldsOf(now));
+    if (!sameBody(merged, fieldsOf(now)))
+      edits[id] = merged;
+  }
+  const removed = draft.removed.filter((id) => served.reviewers.some((r) => r.id === id));
+  return anchored({ edits, removed, added: [...back, ...draft.added], base: { digest: served.digest, reviewers: served.reviewers } }, served);
 }
 var changeCount = (rows) => rows.filter((r) => r.mark !== null).length;
 function withFields(draft, row, fields) {
@@ -8326,6 +8365,7 @@ function ReviewerForm(p) {
 import { jsx as jsx33, jsxs as jsxs27 } from "react/jsx-runtime";
 var EMPTY = "No specialist reviewers yet. Code Check, Behavior Check and the Verification Panel run as usual.";
 var MARK_TEXT = { new: " · new", changed: " · changed" };
+var REMOTE_TEXT = { changed: " · changed elsewhere", removed: " · removed elsewhere" };
 function modelLine(row, codeCheck) {
   const f = row.fields;
   if (f.selection === "chosen")
@@ -8377,8 +8417,10 @@ function RowActs({ row, open, handlers, focus, onEdit }) {
 function RowHead({ row, editable, open, codeCheck, handlers, back }) {
   const removed = row.mark === "removed";
   const mark = row.mark === null ? undefined : MARK_TEXT[row.mark];
+  const remote = row.remote === null ? undefined : REMOTE_TEXT[row.remote];
   return /* @__PURE__ */ jsxs27("div", {
     className: "fc2-rv-head",
+    "data-remote": row.remote ?? undefined,
     children: [
       /* @__PURE__ */ jsxs27("span", {
         className: "fc2-rv-name",
@@ -8387,7 +8429,11 @@ function RowHead({ row, editable, open, codeCheck, handlers, back }) {
           mark ? /* @__PURE__ */ jsx33("span", {
             className: "fc2-changed",
             children: mark
-          }, "m") : null
+          }, "m") : null,
+          remote ? /* @__PURE__ */ jsx33("span", {
+            className: "fc2-rv-remote",
+            children: remote
+          }, "r") : null
         ]
       }, "n"),
       row.fields.id === "" ? null : /* @__PURE__ */ jsx33("code", {
@@ -8474,6 +8520,7 @@ var MAX_REVIEWERS = 8;
 var SURFACE = "Editing specialist reviewers";
 var LEAD = "Each reviewer runs as its own Card on every Verify round. Publish and landing wait for required reviewers, never for advisory ones.";
 var AT_LIMIT = `A repository can have ${MAX_REVIEWERS} reviewers. Remove one to add another.`;
+var CONFLICT = "These reviewers were changed elsewhere while you edited. Your draft is kept and still shows your version. Apply your changes to the current list, or discard them, before you save.";
 var REVISION_RULE = "Adding or removing a required reviewer, or changing its role, brief or model, changes the required revision. Changes verified before that then need a full Verify before they can publish or land.";
 function ReviewersDrawer(p) {
   const { status } = useStatusQuery(p.ctx);
@@ -8516,6 +8563,51 @@ function ReviewersBody(p) {
 }
 var codeCheckModel = (policy) => policy.reviewers.find((r) => r.model.selection === "inherit")?.resolved_model.model ?? null;
 var short = (v) => v == null ? "none" : v.slice(0, 12);
+function CurrentRevision({ revision }) {
+  return /* @__PURE__ */ jsxs28("p", {
+    className: "fc2-facts",
+    "data-field": "required-revision",
+    children: [
+      /* @__PURE__ */ jsx34("span", {
+        children: "Required revision"
+      }, "l"),
+      /* @__PURE__ */ jsx34("span", {
+        children: revision === null ? "None: no reviewer is required" : /* @__PURE__ */ jsx34("code", {
+          className: "fc2-mono",
+          title: revision,
+          children: short(revision)
+        })
+      }, "v")
+    ]
+  });
+}
+function ConflictNote({ onApply, onDiscard }) {
+  return /* @__PURE__ */ jsxs28("div", {
+    className: "fc2-note fc2-rv-conflict",
+    "data-tone": "warn",
+    role: "status",
+    "data-conflict": "true",
+    children: [
+      /* @__PURE__ */ jsx34("p", {
+        children: CONFLICT
+      }, "t"),
+      /* @__PURE__ */ jsx34("button", {
+        type: "button",
+        className: "fc2-btn fc2-btn--sm",
+        "data-action": "apply-current",
+        onClick: onApply,
+        children: "Apply my changes to the current list"
+      }, "a"),
+      /* @__PURE__ */ jsx34("button", {
+        type: "button",
+        className: "fc2-btn fc2-btn--sm",
+        "data-action": "discard-draft",
+        onClick: onDiscard,
+        children: "Discard my changes"
+      }, "d")
+    ]
+  });
+}
 function SavedNote({ saved }) {
   const from = saved.old_required_policy_revision ?? null;
   const to = saved.required_policy_revision ?? null;
@@ -8572,6 +8664,7 @@ function ConfirmBar({ name, lines, onKeep }) {
     ]
   });
 }
+var servedOf = (policy) => ({ digest: policy.policy_digest, reviewers: policy.reviewers });
 function useEditorState(policy) {
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [open, setOpen] = useState(null);
@@ -8580,10 +8673,18 @@ function useEditorState(policy) {
   const [confirm, setConfirm] = useState(false);
   const seq = useRef(0);
   const rows = draftRows(policy.reviewers, draft);
+  const conflict = inConflict(draft, policy.policy_digest);
   const edit = (next) => {
-    setDraft(next);
+    setDraft(anchored(next, servedOf(policy)));
     setConfirm(false);
     setNotice((n) => n?.kind === "saved" ? null : n);
+  };
+  const hold = () => setDraft((d) => d.base === null ? d : { ...d, base: { ...d.base, refused: true } });
+  const resolve = (next) => {
+    edit(next);
+    setNotice(null);
+    setOpen(null);
+    setErrors({});
   };
   const leave = (next) => {
     const row = rows.find((r) => r.key === open);
@@ -8596,12 +8697,14 @@ function useEditorState(policy) {
     next();
     return true;
   };
-  return { draft, rows, open, setOpen, errors, setErrors, notice, setNotice, confirm, setConfirm, edit, leave, seq };
+  return { draft, rows, conflict, open, setOpen, errors, setErrors, notice, setNotice, confirm, setConfirm, edit, hold, resolve, leave, seq };
 }
 function onRefused(s, error) {
   const at = error.status === 422 ? serverField(error.message, s.rows) : null;
   s.setConfirm(false);
   s.setNotice({ kind: "error", text: error.message });
+  if (error.status === 409)
+    s.hold();
   if (at === null)
     return;
   s.setOpen(at.row);
@@ -8611,10 +8714,10 @@ function useSave({ ctx, slug, name, policy, s }) {
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, "repo-reviewers");
   const save = async () => {
-    if (!locks.claim(slug))
+    if (s.conflict || !locks.claim(slug))
       return;
     try {
-      const saved = await patchSpecialistReviewers(ctx, slug, reviewersBody(s.rows), policy.policy_digest);
+      const saved = await patchSpecialistReviewers(ctx, slug, reviewersBody(s.rows), s.draft.base?.digest ?? policy.policy_digest);
       s.edit(EMPTY_DRAFT);
       s.setOpen(null);
       s.setNotice({ kind: "saved", saved: saved ?? {} });
@@ -8640,7 +8743,7 @@ function submitter(s, save) {
       save();
       return;
     }
-    if (changeCount(s.rows) === 0)
+    if (s.conflict || changeCount(s.rows) === 0)
       return;
     s.leave(() => {
       s.setOpen(null);
@@ -8666,6 +8769,9 @@ function ReviewersEditor(p) {
         className: "fc2-help",
         children: LEAD
       }, "lead"),
+      /* @__PURE__ */ jsx34(CurrentRevision, {
+        revision: p.policy.required_policy_revision
+      }, "rev"),
       p.policy.valid ? null : /* @__PURE__ */ jsx34("p", {
         className: "fc2-note",
         "data-tone": "warn",
@@ -8679,7 +8785,7 @@ function ReviewersEditor(p) {
       }, "ro"),
       /* @__PURE__ */ jsxs28("fieldset", {
         className: "fc2-rv-set",
-        disabled: saving,
+        disabled: saving || s.conflict,
         children: [
           /* @__PURE__ */ jsx34(ReviewerList, {
             slug: p.slug,
@@ -8700,7 +8806,8 @@ function ReviewersEditor(p) {
         s,
         count,
         saving,
-        guarded
+        guarded,
+        served: servedOf(p.policy)
       }, "foot") : null
     ]
   });
@@ -8760,8 +8867,8 @@ function AddReviewer({ s }) {
     ]
   });
 }
-function EditorFoot({ name, s, count, saving, guarded }) {
-  const bar = s.confirm && count > 0 ? /* @__PURE__ */ jsx34(ConfirmBar, {
+function EditorFoot({ name, s, count, saving, guarded, served }) {
+  const bar = s.confirm && count > 0 && !s.conflict ? /* @__PURE__ */ jsx34(ConfirmBar, {
     name,
     lines: changeLines(s.rows),
     onKeep: () => s.setConfirm(false)
@@ -8772,6 +8879,7 @@ function EditorFoot({ name, s, count, saving, guarded }) {
   }, "bar") : /* @__PURE__ */ jsx34(SaveBar, {
     count,
     saving,
+    held: s.conflict,
     onClose: () => guarded.close(),
     label: "Save reviewers",
     action: "save-reviewers"
@@ -8786,6 +8894,10 @@ function EditorFoot({ name, s, count, saving, guarded }) {
       s.notice?.kind === "saved" ? /* @__PURE__ */ jsx34(SavedNote, {
         saved: s.notice.saved
       }, "saved") : null,
+      s.conflict ? /* @__PURE__ */ jsx34(ConflictNote, {
+        onApply: () => s.resolve(rebased(s.draft, served, () => `new:${++s.seq.current}`)),
+        onDiscard: () => s.resolve(EMPTY_DRAFT)
+      }, "conflict") : null,
       bar
     ]
   });
@@ -8840,12 +8952,19 @@ function ReviewerSummary({ repo }) {
         children: "Specialist reviewers"
       }, "t"),
       /* @__PURE__ */ jsx35("dd", {
-        children: s.valid ? /* @__PURE__ */ jsx35("span", {
+        children: s.valid ? /* @__PURE__ */ jsxs29("span", {
           className: "fc2-pol-v",
-          children: /* @__PURE__ */ jsx35("span", {
-            className: "fc2-pol-eff",
-            children: text
-          })
+          children: [
+            /* @__PURE__ */ jsx35("span", {
+              className: "fc2-pol-eff",
+              children: text
+            }, "v"),
+            s.required_policy_revision == null ? null : /* @__PURE__ */ jsx35("span", {
+              className: "fc2-pol-src",
+              title: s.required_policy_revision,
+              children: `Required revision ${s.required_policy_revision.slice(0, 12)}`
+            }, "r")
+          ]
         }) : /* @__PURE__ */ jsx35(Badge, {
           tone: "warn",
           children: "Invalid · blocking Verify"

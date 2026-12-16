@@ -55,7 +55,12 @@ function ReviewerSummary({ repo }: { repo: RepoV2 }) {
   const text = s.required_count + s.advisory_count === 0 ? 'None' : `${s.required_count} required · ${s.advisory_count} advisory`
   return <div className="fc2-pol-item" data-field="specialist_reviewers">
     <dt key="t">{'Specialist reviewers'}</dt>
-    <dd key="d">{s.valid ? <span className="fc2-pol-v"><span className="fc2-pol-eff">{text}</span></span> : <Badge tone="warn">{'Invalid · blocking Verify'}</Badge>}</dd>
+    <dd key="d">{s.valid
+      ? <span className="fc2-pol-v">
+          <span key="v" className="fc2-pol-eff">{text}</span>
+          {s.required_policy_revision == null ? null : <span key="r" className="fc2-pol-src" title={s.required_policy_revision}>{`Required revision ${s.required_policy_revision.slice(0, 12)}`}</span>}
+        </span>
+      : <Badge tone="warn">{'Invalid · blocking Verify'}</Badge>}</dd>
   </div>
 }
 

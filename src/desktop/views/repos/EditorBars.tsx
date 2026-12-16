@@ -15,14 +15,14 @@ export function GuardBar({ count, onKeep, onDiscard }: { count: number; onKeep: 
   </div>
 }
 
-interface SaveBarProps { count: number; saving: boolean; onClose: () => void; label: string; action: string }
+interface SaveBarProps { count: number; saving: boolean; held?: boolean; onClose: () => void; label: string; action: string }
 
-/** The unsaved count, Cancel (Close without a draft) and the one filled submit button. */
-export function SaveBar({ count, saving, onClose, label, action }: SaveBarProps) {
+/** The unsaved count, Cancel (Close without a draft) and the one filled submit button (off while `held`). */
+export function SaveBar({ count, saving, held = false, onClose, label, action }: SaveBarProps) {
   return <div className="fc2-savebar">
     <span key="t" className="fc2-savebar-t" aria-live="polite">{count > 0 ? plural(count, 'unsaved change', 'unsaved changes') : 'No changes yet'}</span>
     <button key="c" type="button" className="fc2-btn fc2-btn--sm" data-action="close-editor" disabled={saving} onClick={onClose}>{count > 0 ? 'Cancel' : 'Close'}</button>
-    <button key="s" type="submit" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action={action} disabled={saving || count === 0} aria-busy={saving ? 'true' : 'false'}>
+    <button key="s" type="submit" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action={action} disabled={saving || held || count === 0} aria-busy={saving ? 'true' : 'false'}>
       {saving ? 'Saving…' : label}
     </button>
   </div>

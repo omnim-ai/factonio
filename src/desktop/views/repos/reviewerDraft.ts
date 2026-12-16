@@ -19,14 +19,26 @@ export interface ReviewerBody {
   readonly model: { readonly provider: string | null; readonly model: string; readonly reasoning_effort: string | null } | null
 }
 
+/** The served policy a draft was started from: its edits are diffs against these reviewers, saved under this digest. */
+export interface Base {
+  readonly digest: string | null
+  readonly reviewers: readonly SpecialistPolicyReviewerV2[]
+  /** A save under `digest` was refused with `409`: held until the owner resolves it, even before a refresh lands. */
+  readonly refused?: boolean
+}
+
 export interface Draft {
-  /** Stored reviewer id -> its edited fields (only while they differ from the stored reviewer). */
+  /** Stored reviewer id -> its edited fields (only while they differ from the base reviewer). */
   readonly edits: Readonly<Record<string, ReviewerFields>>
   readonly removed: readonly string[]
   readonly added: readonly { readonly key: string; readonly fields: ReviewerFields }[]
+  /** Set by the first change and cleared when the draft empties; never moved by a refresh. */
+  readonly base: Base | null
 }
 
 export type Mark = 'new' | 'changed' | 'removed' | null
+/** How the served list moved under an edited or removed row since its draft's base. */
+export type Remote = 'changed' | 'removed' | null
 
 export interface Row {
   /** The stored id, or `new:<n>` for a reviewer this draft adds. */
@@ -34,9 +46,10 @@ export interface Row {
   readonly stored: SpecialistPolicyReviewerV2 | null
   readonly fields: ReviewerFields
   readonly mark: Mark
+  readonly remote: Remote
 }
 
-export const EMPTY_DRAFT: Draft = { edits: {}, removed: [], added: [] }
+export const EMPTY_DRAFT: Draft = { edits: {}, removed: [], added: [], base: null }
 
 export const NEW_REVIEWER: ReviewerFields = { id: '', name: '', role: 'advisory', selection: 'inherit', provider: '', model: '', effort: '', brief: '' }
 
@@ -53,14 +66,66 @@ export function bodyOf(f: ReviewerFields): ReviewerBody {
 
 const sameBody = (a: ReviewerFields, b: ReviewerFields) => JSON.stringify(bodyOf(a)) === JSON.stringify(bodyOf(b))
 
-/** The served reviewers with this draft over them (stored order), then the added ones. */
-export function draftRows(stored: readonly SpecialistPolicyReviewerV2[], draft: Draft): Row[] {
-  const rows: Row[] = stored.map(r => {
-    const edit = Object.hasOwn(draft.edits, r.id) ? draft.edits[r.id] : undefined
-    const mark: Mark = draft.removed.includes(r.id) ? 'removed' : edit === undefined ? null : 'changed'
-    return { key: r.id, stored: r, fields: edit ?? fieldsOf(r), mark }
-  })
-  return [...rows, ...draft.added.map(a => ({ key: a.key, stored: null, fields: a.fields, mark: 'new' as const }))]
+const isEmpty = (d: Draft) => Object.keys(d.edits).length === 0 && d.removed.length === 0 && d.added.length === 0
+const touched = (d: Draft, id: string) => Object.hasOwn(d.edits, id) || d.removed.includes(id)
+
+/** `next` bound to its base: the one it already has, else `served` (its first change); an emptied draft has none. */
+export const anchored = (next: Draft, served: Base): Draft =>
+  (isEmpty(next) ? { ...next, base: null } : { ...next, base: next.base ?? { digest: served.digest, reviewers: served.reviewers } })
+
+/** The served list moved under the draft (or a save of it was refused): saving waits for the owner's choice. */
+export const inConflict = (draft: Draft, servedDigest: string | null): boolean =>
+  draft.base !== null && (draft.base.refused === true || draft.base.digest !== servedDigest)
+
+/** A touched row: the owner's version over its base reviewer, with how the served one moved since. */
+function touchedRow(draft: Draft, base: SpecialistPolicyReviewerV2, served: SpecialistPolicyReviewerV2 | undefined): Row {
+  const edit = Object.hasOwn(draft.edits, base.id) ? draft.edits[base.id] : undefined
+  const remote: Remote = served === undefined ? 'removed' : sameBody(fieldsOf(served), fieldsOf(base)) ? null : 'changed'
+  return { key: base.id, stored: base, fields: edit ?? fieldsOf(base), mark: draft.removed.includes(base.id) ? 'removed' : 'changed', remote }
+}
+
+/**
+ * The served reviewers (stored order) with the draft's rows over them, then touched reviewers the served list no
+ * longer has (kept, never hidden), then the added ones. A touched row is always shown against its base reviewer.
+ */
+export function draftRows(served: readonly SpecialistPolicyReviewerV2[], draft: Draft): Row[] {
+  const base = draft.base?.reviewers ?? served
+  const baseOf = (r: SpecialistPolicyReviewerV2) => base.find(b => b.id === r.id) ?? r
+  const rows: Row[] = served.map(r => (touched(draft, r.id)
+    ? touchedRow(draft, baseOf(r), r)
+    : { key: r.id, stored: r, fields: fieldsOf(r), mark: null, remote: null }))
+  const gone = base.filter(b => touched(draft, b.id) && !served.some(r => r.id === b.id)).map(b => touchedRow(draft, b, undefined))
+  return [...rows, ...gone, ...draft.added.map(a => ({ key: a.key, stored: null, fields: a.fields, mark: 'new' as const, remote: null }))]
+}
+
+const MODEL_FIELDS: readonly ReviewerField[] = ['selection', 'provider', 'model', 'effort']
+const GROUPS: readonly (readonly ReviewerField[])[] = [['name'], ['role'], ['brief'], MODEL_FIELDS]
+
+/** The owner's changed fields (the model as one group) over `served`; the rest is the served reviewer's. */
+function overServed(edit: ReviewerFields, base: ReviewerFields, served: ReviewerFields): ReviewerFields {
+  const out: Record<ReviewerField, string> = { ...served }
+  for (const group of GROUPS) if (group.some(f => edit[f] !== base[f])) for (const f of group) out[f] = edit[f]
+  return out
+}
+
+/**
+ * The owner's explicit "Apply my changes to the current list": the draft rebased onto `served`. Only the fields the
+ * owner changed move over; an edited reviewer the served list dropped comes back as a new one; removals of reviewers
+ * already gone are dropped. `nextKey` names each re-added row.
+ */
+export function rebased(draft: Draft, served: Base, nextKey: () => string): Draft {
+  const base = draft.base?.reviewers ?? []
+  const edits: Record<string, ReviewerFields> = {}
+  const back: { key: string; fields: ReviewerFields }[] = []
+  for (const [id, edit] of Object.entries(draft.edits)) {
+    const was = base.find(b => b.id === id)
+    const now = served.reviewers.find(r => r.id === id)
+    if (now === undefined) { back.push({ key: nextKey(), fields: edit }); continue }
+    const merged = was === undefined ? edit : overServed(edit, fieldsOf(was), fieldsOf(now))
+    if (!sameBody(merged, fieldsOf(now))) edits[id] = merged
+  }
+  const removed = draft.removed.filter(id => served.reviewers.some(r => r.id === id))
+  return anchored({ edits, removed, added: [...back, ...draft.added], base: { digest: served.digest, reviewers: served.reviewers } }, served)
 }
 
 export const changeCount = (rows: readonly Row[]): number => rows.filter(r => r.mark !== null).length
