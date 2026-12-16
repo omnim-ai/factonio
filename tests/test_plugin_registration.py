@@ -276,10 +276,9 @@ class TestManifestGlossaryLabels(unittest.TestCase):
 
     def test_tools_hooks_and_identity_unchanged(self):
         manifest = self._manifest()
-        self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick", "kanban_task_blocked",
-                                                      "kanban_task_completed", "on_kanban_worker_exited",
-                                                      "pre_tool_call", "post_approval_response", "pre_llm_call",
-                                                      "post_compaction", "post_api_request"])
+        self.assertEqual(manifest["provides_hooks"], [
+            "on_kanban_dispatch_tick", "kanban_task_blocked", "kanban_task_completed", "on_kanban_worker_exited",
+            "pre_tool_call", "post_approval_response", "pre_llm_call", "post_compaction", "post_api_request"])
         self.assertEqual(len(manifest["provides_tools"]), 19)
         self.assertEqual(len(set(manifest["provides_tools"])), 19)
         for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
