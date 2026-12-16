@@ -10,7 +10,7 @@ import os
 import sqlite3
 import sys
 import unittest
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -625,6 +625,22 @@ class TestGuidance(unittest.TestCase):
         assess = (PLUGIN_ROOT / "skills/assess/SKILL.md").read_text(encoding="utf-8")
         for needle in ra.OUTCOMES + ("`inventory`", "\"recommendation\"", "holdout/", "`why`"):
             self.assertIn(needle, assess)
+
+
+PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestAssessmentOutcome)
+
+
+def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
+    for item in suite:
+        yield from _cases(item) if isinstance(item, unittest.TestSuite) else (item,)
+
+
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Optional[str]) -> unittest.TestSuite:
+    """The zero-I/O cases first, so a failfast mutation run (`mutation-core`) kills a pure-core mutant before the
+    slower shell cases run."""
+    first = [loader.loadTestsFromTestCase(case) for case in PURE_CORE_CASES]
+    rest = [test for test in _cases(tests) if not isinstance(test, PURE_CORE_CASES)]
+    return unittest.TestSuite([*first, unittest.TestSuite(rest)])
 
 
 if __name__ == "__main__":
