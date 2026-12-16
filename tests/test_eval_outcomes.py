@@ -36,6 +36,7 @@ from factonio.evals.eval_skills import (  # noqa: E402
     score_rubric_compliance,
 )
 from factonio.evals.dag_units import section_top_items  # noqa: E402
+from tests.outcome_regression import check_cli_outcome  # noqa: E402
 from tests.test_skill_outcome_guidance import _define, _with_handoff  # noqa: E402
 
 try:
@@ -423,6 +424,9 @@ class TestBlindABConsumers(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = run_eval_cli(parser.parse_args(list(argv)))
         return code, json.loads(out.getvalue())
+
+    def test_cli_outcome_regression(self):
+        check_cli_outcome(self, "authorization-shapes")
 
     def test_acceptable_beats_unknown_even_against_the_judge(self):
         res = evaluate_blind_ab({"label": "good", **_build()}, {"label": "said", "transcript": STUFFED}, phase="build",
