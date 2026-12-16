@@ -25,7 +25,8 @@ Evaluator-owned ``expect``: ``{"head_sha": <target>, "verdict": <expected verify
 "checks": {<check id>: "met" | "unmet"}, "change": <the Change a build Retry continues>}``; ``change`` adds the
 binding ``same_change`` check, comparing forge host, repository and Change kind (``pr_number`` and ``change_id`` are forge-neutral Change
 numbers, ``mr_number`` a merge request; a bare number is compared only within a known repository). The Task DAG's top-level
-Unit count (as CommonMark parses it) must match the define ``handoff``'s ``planned_units``; an omitted count leaves it ``unknown``. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
+Unit count (as CommonMark parses it) must match the define ``handoff``'s ``planned_units``; an omitted count, or a
+``spec.md`` outside the supported Markdown subset of ``dag_units``, leaves it ``unknown``. Without a target, a judge or an expectation, revision and verdict correctness stay ``unknown``. Records are
 taken as transcribed: commands are not re-run.
 """
 
@@ -140,8 +141,10 @@ def _task_dag(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
     if not _positive_int(planned):
         return "unmet", "handoff lacks a positive planned_units"
     arts = _artifacts(ev) or {}
-    units = max((section_top_items(text, _DAG_TITLE) for path, text in arts.items() if _basename_is("spec.md")(path)),
-                default=0)
+    counts = [section_top_items(text, _DAG_TITLE) for path, text in arts.items() if _basename_is("spec.md")(path)]
+    units = max((n for n in counts if n is not None), default=0)
+    if None in counts:
+        return None, "spec.md uses Markdown outside the supported Task DAG subset, so its Unit count is unknown"
     if units != planned:
         return "unmet", f"Task DAG has {units} unit(s) but planned_units is {planned}"
     return "met", f"Task DAG has the {units} planned unit(s)"

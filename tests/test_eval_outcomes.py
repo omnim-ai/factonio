@@ -518,11 +518,12 @@ class TestBlindABConsumers(unittest.TestCase):
 
 
 TITLE = re.compile(r"task dag", re.IGNORECASE)
-CASES = 3000
+CASES = 2000
 DAG_SPEC = "# Spec\n## Task DAG\n"
+REVIEWER_DAG = DAG_SPEC + "1. Unit A\n\n[core]: ./core.md\n---\n2. Unit B\n"
 
-# (label, Markdown, top-level Units under the first Task DAG heading)
-PINNED: tuple[tuple[str, str, int], ...] = (
+# (label, Markdown, top-level Units under the first Task DAG heading, or None outside the supported subset)
+PINNED: tuple[tuple[str, str, Optional[int]], ...] = (
     ("no Task DAG heading", "# Spec\n## Units\n- a\n", 0),
     ("two items", DAG_SPEC + "1. a\n2. b\n", 2),
     ("indented top-level list", DAG_SPEC + "  1. a\n  2. b\n", 2),
@@ -530,35 +531,36 @@ PINNED: tuple[tuple[str, str, int], ...] = (
      "   ```\n   - c\n   ```\n", 1),
     ("fenced code adds no Units", DAG_SPEC + "- a\n\n```\n1. b\n```\n~~~\n- c\n", 1),
     ("a longer fence closes, another fence character does not", DAG_SPEC + "```\n~~~\n- a\n````\n- b\n", 1),
-    ("indented code after a blank line", DAG_SPEC + "- a\n\n    1. code\n", 1),
     ("a deeper heading stays inside the section", DAG_SPEC + "- a\n### Sub\n- b\n## Next\n- c\n", 2),
     ("a higher heading ends the section", DAG_SPEC + "- a\n# Top\n- b\n", 1),
     ("only the first Task DAG section counts", DAG_SPEC + "- a\n## Task DAG ##\n- b\n- c\n", 1),
-    ("setext headings open and close the section", "Task DAG\n---\n- a\n- b\n\nOther\n===\n- c\n", 2),
-    ("a lazy setext underline is paragraph text", DAG_SPEC + "- a\nOther\n===\n- b\n", 2),
-    ("setext underline inside an item is no heading", DAG_SPEC + "- a\n  b\n  ---\n- c\n", 2),
-    ("an empty item ends at a blank line", DAG_SPEC + "-\n\n  x\n", 1),
-    ("an empty item takes the next indented line", DAG_SPEC + "-\n  x\n- y\n", 2),
-    ("an empty or non-1 item cannot interrupt a paragraph", DAG_SPEC + "intro\n2. a\n-\n", 0),
-    ("a bullet or 1. item interrupts a paragraph", DAG_SPEC + "intro\n- a\n\nintro\n1. b\n", 2),
+    ("a heading inside an item does not open the section", "# Spec\n- a\n  ## Task DAG\n- b\n", 0),
     ("lazy continuation keeps the item open", DAG_SPEC + "1. a\nlazy\n2. b\n", 2),
-    ("a marker 4+ columns right of its list is paragraph text", DAG_SPEC + "- 1\n  - 2\n   - 3\n    - 4\n     - 5\n", 1),
-    ("a lazy marker line ends the paragraph", DAG_SPEC + "1. a\n   1. b\n   2) c\n", 1),
     ("a lazy heading ends the item", DAG_SPEC + "- a\n  - b\n## Done\n- c\n", 1),
-    ("thematic breaks are no items", DAG_SPEC + "* * *\n- - -\n___\n", 0),
-    ("five spaces after a marker open an item with code", DAG_SPEC + "-     code\n", 1),
+    ("a bullet or 1. item interrupts a paragraph", DAG_SPEC + "intro\n- a\n\nintro\n1. b\n", 2),
     ("nested markers on one line", DAG_SPEC + "- - a\n1. 2. b\n", 2),
-    ("leading tab is indented code, a tab after a marker is spacing", DAG_SPEC + "\t- a\n\n-\tb\n", 1),
-    ("a block quote inside an item", DAG_SPEC + "- a\n  > b\n  > - c\n- d\n", 2),
-    ("a block quote's lazy line and its end", DAG_SPEC + "> - a\nlazy\n- b\n>\n- c\n", 2),
-    ("a blank line ends a block quote", DAG_SPEC + "> a\n\n- b\n", 1),
-    ("a quote continues at any indentation", DAG_SPEC + "- >\n          > - b\n ===\n10.\n", 2),
-    ("a lazy line after quoted code is not quoted", DAG_SPEC + "> ```\nb\n*\n", 0),
-    ("an indented marker continues a quoted paragraph", DAG_SPEC + "> a\n    - b\n- c\n", 1),
-    ("an HTML block holds lines up to a blank line", DAG_SPEC + "<div>\n- a\n</div>\n\n- b\n", 1),
-    ("an HTML comment holds lines up to its end", DAG_SPEC + "<!--\n- a\n\n- b\n-->\n- c\n", 1),
-    ("an HTML block before the section hides its heading", "<div>\n" + DAG_SPEC + "- a\n", 0),
-    ("a placeholder in angle brackets is a paragraph", DAG_SPEC + "<Key files, interfaces>\n- a\n", 1),
+    ("a tab inside fenced code", DAG_SPEC + "- a\n\n```\n\tb\n```\n- c\n", 2),
+    ("a table before the section is a paragraph", "# Spec\n| a | b |\n|---|---|\n" + DAG_SPEC + "- a\n", 1),
+    ("checkbox and bracketed text", DAG_SPEC + "- [ ] a\n[x] done\n", 1),
+    ("a fence ends with its item", DAG_SPEC + "- ```\n  - x\n- b\n", 2),
+    ("a link reference definition and a thematic break", REVIEWER_DAG, None),
+    ("five spaces after a marker", DAG_SPEC + "-     code\n", None),
+    ("a block quote inside an item", DAG_SPEC + "- > a\n", None),
+    ("a lazy block start indented 4+", DAG_SPEC + "-    a\n    # h\n", None),
+    ("a setext underline", "Task DAG\n---\n- a\n", None),
+    ("a thematic break", DAG_SPEC + "- a\n\n* * *\n- b\n", None),
+    ("a block quote", DAG_SPEC + "- a\n> - b\n", None),
+    ("an HTML block", DAG_SPEC + "<div>\n- a\n</div>\n", None),
+    ("an angle-bracket placeholder", DAG_SPEC + "<Key files>\n- a\n", None),
+    ("indented code", DAG_SPEC + "    1. code\n- a\n", None),
+    ("indented code in an item", DAG_SPEC + "- a\n\n      code\n", None),
+    ("an empty item", DAG_SPEC + "-\n  x\n", None),
+    ("a table inside the section", DAG_SPEC + "| Unit | Depends |\n- a\n", None),
+    ("a tab in the indentation", DAG_SPEC + "\t- a\n", None),
+    ("a non-1 item after a paragraph", DAG_SPEC + "intro\n2. a\n", None),
+    ("a lazy marker 4+ columns right of its list", DAG_SPEC + "1. a\n   10.    b\n       - c\n", None),
+    ("a block quote before the section", "# Spec\n> note\n" + DAG_SPEC + "- a\n", None),
+    ("unsupported Markdown after the section", DAG_SPEC + "- a\n## Next\n> quote\n---\n", 1),
 )
 
 
@@ -582,50 +584,93 @@ def oracle(text: str) -> int:
 
 
 _MARKERS = ("-", "*", "+", "1.", "2.", "1)", "3)", "10.", "0.", "1234567890.")
-_WORDS = ("core", "cli", "`api-guard`: reject empty bodies", "x (depends on: core)", "- not a unit", "1. fenced",
-          "#5 is not a heading", "Task DAG", "```", "* * *", "> quoted", "> - quoted item", ">", "<div>", "<!-- note",
-          "-->", "<Key files>")
+_TEXT = ("core", "`api-guard`: reject empty bodies", "x (depends on: core)", "Task DAG", "#5 is text", "[ ] box",
+         "**bold** text", "2024 plan", "\\- escaped", "*emph*", "a ```b``` c")
+# Every CommonMark block start (and a GFM table row), for lines outside the supported subset.
+_ANY = _TEXT + ("- not a unit", "1. fenced", "```", "~~~", "* * *", "---", "===", "-", "", "> quoted", "> - item",
+                "<div>", "<!-- note", "-->", "<pre>", "<?x", "<Key files>", "[a]: /u", "[a", "| a | b |", "|---|",
+                "## h", "\tx", "a\tb")
 
 
-def _block(rng: random.Random) -> list[str]:
-    pad = " " * rng.choice((0, 0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 10, 12))
-    kind = rng.choice(("item", "item", "item", "empty_item", "heading", "para", "blank", "blank", "fence", "rule",
-                       "setext", "top_heading"))
-    marker, word = rng.choice(_MARKERS), rng.choice(_WORDS)
-    if kind == "item":
-        return [f"{pad}{marker}{' ' * rng.choice((1, 1, 2, 5))}{word}"]
-    if kind == "empty_item":
-        return [f"{pad}{marker}"]
-    if kind == "heading":
-        return [f"{pad}{'#' * rng.randint(1, 4)} {word}"]
-    if kind == "para":
-        return [f"{pad}{word}"]
-    if kind == "blank":
-        return [""]
-    if kind == "fence":
-        fence = rng.choice(("```", "~~~", "````"))
-        inner = [f"{' ' * rng.choice((0, 2, 4))}{rng.choice(_MARKERS)} {w}" for w in rng.sample(_WORDS, 2)]
-        close = [] if rng.random() < 0.1 else [f"{' ' * rng.choice((0, len(pad)))}{fence}"]
-        return [f"{pad}{fence}sh", *inner, *close]
-    if kind == "rule":
-        return [f"{pad}{rng.choice(('---', '***', '* * *', '___'))}"]
-    if kind == "setext":
-        return [f"{pad}{rng.choice(('===', '---', '-'))}"]
-    title = rng.choice(("Other", "Task DAG", "Notes"))
-    return rng.choice(([f"{'#' * rng.randint(1, 4)} {title}"], [f"{'#' * rng.randint(1, 4)} {title} ##"],
-                       ["", title, rng.choice(("===", "---"))]))
+class _SupportedDoc:
+    """A spec built only from the supported subset; ``para`` tracks an open paragraph (for lazy lines)."""
+
+    def __init__(self, rng: random.Random) -> None:
+        self.rng, self.lines, self.para, self.tables = rng, ["# Spec", "## Goals"], False, True
+
+    def add(self, line: str, para: bool) -> None:
+        self.lines.append(line)
+        self.para = para
+
+    def text(self) -> str:
+        return self.rng.choice([t for t in _TEXT + ("| a | b |",) if self.tables or not t.startswith("|")])
+
+    def items(self, col: int, depth: int) -> None:
+        rng = self.rng
+        start = rng.choice(("-", "*", "1.", "1)") + (() if self.para else ("+", "2.", "10.", "0.")))
+        pad = col + rng.choice((0, 0, 1, 3))
+        for i in range(rng.randint(1, 3)):
+            marker = f"{int(start[:-1]) + i}{start[-1]}" if start[-1] in ".)" else start
+            spaces = rng.choice((1, 1, 2, 4))
+            self.add(" " * pad + marker + " " * spaces + self.text(), True)
+            self.body(pad + len(marker) + spaces, depth + 1)
+            if rng.random() < 0.3:
+                self.add("", False)
+
+    def body(self, col: int, depth: int) -> None:
+        rng = self.rng
+        for _ in range(rng.randint(0, 3 if depth < 3 else 0)):
+            kind = rng.choice(("lazy", "more", "para", "items", "heading", "fence"))
+            if kind in ("lazy", "more") and self.para:
+                self.add(" " * (rng.randint(0, col) if kind == "lazy" else col + rng.randint(0, 6)) + self.text(), True)
+            elif kind in ("lazy", "more", "para"):
+                self.lines.append("")
+                self.add(" " * (col + rng.randint(0, 3)) + self.text(), True)
+            elif kind == "items":
+                self.items(col, depth)
+            elif kind == "heading":
+                self.add(" " * (col + rng.randint(0, 3)) + "#" * rng.randint(1, 4) + " Sub", False)
+            else:
+                pad, fence = " " * (col + rng.randint(0, 3)), rng.choice(("```", "~~~"))
+                self.lines += [pad + fence + "sh", pad + "- not\t1.", "", pad + "  > x"]
+                self.add(pad + fence, False)
+
+    def build(self) -> str:
+        for part in range(2):
+            if part:
+                self.tables = False
+                self.add("", False)
+                self.add("#" * self.rng.randint(1, 3) + " Task DAG" + self.rng.choice(("", " ##")), False)
+            for _ in range(self.rng.randint(0, 4)):
+                if self.rng.random() < 0.6:
+                    self.items(0, 0)
+                else:
+                    self.body(0, 2)
+        return "\n".join(self.lines + ["## Non-goals", "- retries", ""])
 
 
-def generated_spec(rng: random.Random) -> str:
-    title = rng.choice(([f"{'#' * rng.randint(1, 3)} Task DAG"], ["Task DAG", "--------"], ["- Task DAG", ""]))
-    lines = ["# Spec", "## Goals", "- a", "", *title]
-    for _ in range(rng.randint(1, 14)):
-        lines += _block(rng)
-    return "\n".join(lines + ["## Non-goals", "- retries", ""])
+def supported_spec(rng: random.Random) -> str:
+    return _SupportedDoc(rng).build()
+
+
+def mixed_spec(rng: random.Random) -> str:
+    """A supported spec with a few lines inserted from every block type, re-indented or dropped."""
+    lines = supported_spec(rng).split("\n")
+    for _ in range(rng.randint(1, 4)):
+        i, op = rng.randrange(2, len(lines)), rng.random()
+        if op < 0.5:
+            pad = " " * rng.choice((0, 0, 1, 2, 3, 4, 6, 8))
+            lines.insert(i, pad + rng.choice(("", rng.choice(_MARKERS) + rng.choice((" ", "\t", "     ")))) +
+                         rng.choice(_ANY))
+        elif op < 0.85:
+            lines[i] = " " * rng.randint(0, 9) + lines[i].lstrip(" ")
+        else:
+            del lines[i]
+    return "\n".join(lines)
 
 
 class TestTaskDagPinnedCases(unittest.TestCase):
-    def test_pinned_sections_count_their_top_level_units(self):
+    def test_pinned_sections_count_their_top_level_units_or_are_unknown(self):
         for label, text, units in PINNED:
             with self.subTest(label):
                 self.assertEqual(section_top_items(text, TITLE), units)
@@ -636,14 +681,26 @@ class TestTaskDagAgreesWithCommonMark(unittest.TestCase):
     def test_pinned_counts_are_the_parser_counts(self):
         for label, text, units in PINNED:
             with self.subTest(label):
-                self.assertEqual(oracle(text), units)
+                self.assertIn(units, (None, oracle(text)))
+        self.assertEqual(oracle(REVIEWER_DAG), 2)
 
-    def test_generated_dag_sections_count_like_the_parser(self):
+    def test_supported_subset_always_counts_like_the_parser(self):
         rng = random.Random(525)
         for case in range(CASES):
-            text = generated_spec(rng)
+            text = supported_spec(rng)
             with self.subTest(case=case):
                 self.assertEqual(section_top_items(text, TITLE), oracle(text), text)
+
+    def test_any_block_type_counts_like_the_parser_or_is_unknown(self):
+        rng = random.Random(526)
+        results = []
+        for case in range(CASES):
+            text = mixed_spec(rng)
+            results.append(section_top_items(text, TITLE))
+            with self.subTest(case=case):
+                self.assertIn(results[-1], (None, oracle(text)), text)
+        self.assertGreater(results.count(None), CASES // 10)
+        self.assertGreater(len(results) - results.count(None), CASES // 10)
 
 
 class TestTaskDagStdlibOnly(unittest.TestCase):
@@ -669,6 +726,7 @@ class TestTaskDagStdlibOnly(unittest.TestCase):
     def test_define_evidence_is_judged_without_site_packages(self):
         spec = _define()["evidence"]["artifacts"]["spec.md"]
         indented = spec.replace("\n1. `api-guard`", "\n  1. `api-guard`")
+        reviewer = spec.split("## Task DAG")[0] + REVIEWER_DAG.removeprefix("# Spec\n")
         nested = spec + "   ### Acceptance detail\n   - Empty bodies return 400.\n\n```\n1. fenced\n```\n"
         for label, cand, expected in (
                 ("matching planned_units", _define(), ("acceptable", True)),
@@ -677,7 +735,9 @@ class TestTaskDagStdlibOnly(unittest.TestCase):
                 ("mismatched planned_units", _define(2), ("not_acceptable", False)),
                 ("mismatched with a nested heading", _define(2, nested), ("not_acceptable", False)),
                 ("empty handoff", _with_handoff(_define(), {}), ("not_acceptable", False)),
-                ("missing handoff", _with_handoff(_define(), None), ("unknown", False))):
+                ("missing handoff", _with_handoff(_define(), None), ("unknown", False)),
+                ("a link definition and a thematic break, 1 reported", _define(1, reviewer), ("unknown", False)),
+                ("a link definition and a thematic break, 2 reported", _define(2, reviewer), ("unknown", False))):
             with self.subTest(label):
                 self.assertEqual(self._ab(cand), expected)
 

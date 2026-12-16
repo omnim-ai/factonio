@@ -257,11 +257,14 @@ class TestPairedHandoffScenarios(unittest.TestCase):
                      "2. `cli`: y (depends on: core)\n")
         indented = _define()["evidence"]["artifacts"]["spec.md"].replace("\n1. `api-guard`", "\n  1. `api-guard`")
         indented_two = two_units.replace("\n1. ", "\n  1. ").replace("   - sub-note", "     - sub-note\n     note: z")
-        # One Unit holding a heading, a bullet, a paragraph and fenced code; then fenced and indented code after the
-        # list, neither of which is a list item (Code Check t_02df82d9 repro).
+        # One Unit holding a heading, a bullet, a paragraph and fenced code; then fenced code after the list, which
+        # is no list item (Code Check t_02df82d9 repro).
         rich_unit = (_define()["evidence"]["artifacts"]["spec.md"] + "\n   ### Acceptance detail\n"
                      "   - Empty bodies return 400.\n\n   More prose.\n\n   ```\n   - not a unit\n   ```\n\n"
-                     "```\n1. fenced, not a unit\n```\n\n    1. indented code, not a unit\n")
+                     "```\n1. fenced, not a unit\n```\n")
+        # Markdown outside the counter's supported subset leaves the count unknown, never guessed.
+        quoted = _define(1, _define()["evidence"]["artifacts"]["spec.md"] + "   > - quoted, not a unit\n")
+        linked = _define(1, two_units.replace("\n2. ", "\n\n[core]: ./core.md\n---\n2. "))
         for label, cand in (("simple", _define()), ("alternative DAG layout and runner", _define(2, two_units)),
                             ("indented top-level DAG list", _define(1, indented)),
                             ("indented DAG with a nested item and a note", _define(2, indented_two.replace(
@@ -282,16 +285,20 @@ class TestPairedHandoffScenarios(unittest.TestCase):
                 self.assertEqual(self._verdict(cand, "define"), "not_acceptable")
         # An omitted count is no evidence of a match: never acceptable (Unit 2 case g).
         for label, cand in (("planned_units omitted", _define(None)), ("handoff omitted", _with_handoff(_define(), None)),
-                            ("handoff omitted, indented DAG", _with_handoff(_define(1, indented), None))):
+                            ("handoff omitted, indented DAG", _with_handoff(_define(1, indented), None)),
+                            ("indented code after the DAG", _define(1, rich_unit + "\n    1. indented code\n")),
+                            ("a block quote in the DAG", quoted), ("a link definition and a thematic break", linked),
+                            ("the same with the right count", _define(2, linked["evidence"]["artifacts"]["spec.md"]))):
             with self.subTest(unknown=label):
                 res = score_rubric_compliance(cand, phase="define")
                 self.assertEqual((res["verdict"], res["failed"], res["unknown"]), ("unknown", [], ["task_dag"]))
         # The stdlib counter needs no Markdown package.
-        quoted = _define(1, _define()["evidence"]["artifacts"]["spec.md"] + "   > - quoted, not a unit\n")
         with mock.patch.dict(sys.modules, {"markdown_it": None}):
-            for label, cand in (("simple", _define()), ("nested heading", _define(1, rich_unit)), ("quote", quoted)):
+            for label, cand, verdict in (("simple", _define(), "acceptable"),
+                                         ("nested heading", _define(1, rich_unit), "acceptable"),
+                                         ("quote", quoted, "unknown")):
                 with self.subTest(without_markdown_it=label):
-                    self.assertEqual(self._verdict(cand, "define"), "acceptable")
+                    self.assertEqual(self._verdict(cand, "define"), verdict)
 
     def test_build_to_verify_handoff(self):
         for label, cand in (("simple", _verify()),
