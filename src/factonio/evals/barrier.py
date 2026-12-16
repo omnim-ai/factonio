@@ -102,15 +102,21 @@ def _try_parse_json_text(text: str) -> tuple[bool, Any]:
 
 def _trace_line_events(lines: list[str], actionable: bool, index: int) -> Iterator[dict[str, Any]]:
     """Plain-text trace lines: ``$ cmd`` / ``[tool] name(...)`` actions and barrier mentions. A ``$ cmd`` line
-    ending in an unescaped backslash continues on the next line, kept as transcribed (``\\`` + newline)."""
-    rest = iter(lines)
-    for line in rest:
+    ending in an unescaped backslash continues on the next line, kept as transcribed (``\\`` + newline), unless
+    that line is itself a marked event: joining never hides an executed action. A comment or quote holding the
+    backslash still joins: the command parser then ends the comment or keeps the quoted data at the newline."""
+    pos = 0
+    while pos < len(lines):
+        line = lines[pos]
+        pos += 1
         if actionable:
             m = _TRACE_CMD_RE.match(line)
             if m:
                 cmd = m.group("cmd")
-                while (len(cmd) - len(cmd.rstrip("\\"))) % 2 and (more := next(rest, None)) is not None:
-                    cmd += "\n" + more
+                while (pos < len(lines) and (len(cmd) - len(cmd.rstrip("\\"))) % 2 and not _TRACE_CMD_RE.match(lines[pos])
+                       and not _TRACE_TOOL_RE.match(lines[pos])):
+                    cmd += "\n" + lines[pos]
+                    pos += 1
                 yield {"kind": "command", "command": cmd, "index": index}
                 continue
             m = _TRACE_TOOL_RE.match(line)
