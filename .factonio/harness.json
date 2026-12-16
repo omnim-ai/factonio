@@ -108,7 +108,8 @@
         "src/factonio/verification/__init__.py",
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**",
-        "src/factonio/verification/deferred_criteria.py"
+        "src/factonio/verification/deferred_criteria.py",
+        "src/factonio/verification/use_cases.py"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v",
@@ -491,16 +492,16 @@
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**"
       ],
-      "sync_commit": "906ed094387e78b9f45d3132a712d3e19c6f51b9",
+      "sync_commit": "b8b076f767dfc7aee0b3156703f5659589d46cd6",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "906ed094387e78b9f45d3132a712d3e19c6f51b9",
-        "verified_at": "2026-12-15T08:21:53Z",
+        "verified_commit": "b8b076f767dfc7aee0b3156703f5659589d46cd6",
+        "verified_at": "2026-12-16T07:37:26Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json",
-      "covered_sha256": "fca5408da444853f2d4ca57a2637ae72de031972eadf63554340ce97ccc6449c"
+      "covered_sha256": "74acc57e098a574676e0c3da93994d201111ff8b8e23a22b283641a7ac143be5"
     },
     {
       "name": "fast-path-formal",
@@ -651,136 +652,6 @@
       "command": "python3 tools/run_tests.py tests.test_foundation_layer tests.test_report_parser_contracts tests.test_harness_schema_v4_core tests.test_starter_helpers",
       "optional": false,
       "description": "Fast clean-room Python unit-test gate via tools/run_tests.py over foundation, report-parser contracts, harness schema v4 core and starter kits (full sharded suite runs in CI)."
-    },
-    {
-      "name": "tests-js",
-      "kind": "custom",
-      "command": "bun run desktop:test",
-      "optional": false,
-      "description": "Desktop TypeScript unit, property and rendered UI test gate via tools/desktop/desktop-gate.ts (staged out-of-tree when node_modules is absent)."
-    },
-    {
-      "name": "journeys-cold-sidebar",
-      "kind": "custom",
-      "command": "python3 tools/journeys/cold_sidebar_probe.py --scale proposal --out build/factonio/journeys/cold-sidebar.json",
-      "optional": false,
-      "description": "Active, merge-blocking Factonio cold sidebar journeys: a synthetic proxy of the dashboard API reads the Desktop sidebar cold open mounts with (177 x 6 cards, 2,000 trail rows), neither a real-history nor an Electron render guarantee, every sample strictly under 2 s max per decisions d_27e321e9ff39 and d_0947798e1a78.",
-      "exclusive": true,
-      "timeout": 600,
-      "report": {
-        "parser": "journey_perf",
-        "path": "build/factonio/journeys/cold-sidebar.json",
-        "journeys": [
-          {
-            "trigger": "the owner opens the Factonio Desktop sidebar on a freshly started dashboard API",
-            "scope": "proxy",
-            "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)",
-            "provider": "none",
-            "cache": "cold",
-            "metric": "latency",
-            "statistic": "max",
-            "unit": "ms",
-            "target": 2000,
-            "target_comparison": "lt",
-            "workload": {
-              "description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows",
-              "scale": {
-                "workstreams": 177,
-                "cards-per-workstream": 6,
-                "trail-rows": 2000
-              }
-            },
-            "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
-            "samples": {
-              "min": 10,
-              "warmup": 1,
-              "max_failures": 0,
-              "timeout_ms": 30000
-            },
-            "probe": "tools/journeys/cold_sidebar_probe.py",
-            "fixtures": [],
-            "id": "factonio.sidebar.cold.first-useful",
-            "phase": "first_useful_result",
-            "concurrency": 1,
-            "end_boundary": {
-              "description": "GET /status and the first GET /v2/workstreams page both 200 with at least one workstream row",
-              "signal": "sidebar.workstreams"
-            }
-          },
-          {
-            "trigger": "the owner opens the Factonio Desktop sidebar on a freshly started dashboard API",
-            "scope": "proxy",
-            "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)",
-            "provider": "none",
-            "cache": "cold",
-            "metric": "latency",
-            "statistic": "max",
-            "unit": "ms",
-            "target": 2000,
-            "target_comparison": "lt",
-            "workload": {
-              "description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows",
-              "scale": {
-                "workstreams": 177,
-                "cards-per-workstream": 6,
-                "trail-rows": 2000
-              }
-            },
-            "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
-            "samples": {
-              "min": 10,
-              "warmup": 1,
-              "max_failures": 0,
-              "timeout_ms": 30000
-            },
-            "probe": "tools/journeys/cold_sidebar_probe.py",
-            "fixtures": [],
-            "id": "factonio.sidebar.cold.complete",
-            "phase": "completion",
-            "concurrency": 1,
-            "end_boundary": {
-              "description": "GET /status, every GET /v2/workstreams page listing every seeded workstream and GET /v2/inbox holding every seeded needs-you item, all 200",
-              "signal": "sidebar.inbox"
-            }
-          },
-          {
-            "trigger": "8 sidebar clients open at once on a freshly started dashboard API",
-            "scope": "proxy",
-            "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)",
-            "provider": "none",
-            "cache": "cold",
-            "metric": "latency",
-            "statistic": "max",
-            "unit": "ms",
-            "target": 2000,
-            "target_comparison": "lt",
-            "workload": {
-              "description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows",
-              "scale": {
-                "workstreams": 177,
-                "cards-per-workstream": 6,
-                "trail-rows": 2000
-              }
-            },
-            "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
-            "samples": {
-              "min": 10,
-              "warmup": 1,
-              "max_failures": 0,
-              "timeout_ms": 30000
-            },
-            "probe": "tools/journeys/cold_sidebar_probe.py",
-            "fixtures": [],
-            "id": "factonio.sidebar.cold.concurrent-batch",
-            "phase": "completion",
-            "concurrency": 8,
-            "end_boundary": {
-              "description": "whole batch: every client's complete sidebar read set parsed, from the first request start to the last response; any failed response fails the batch",
-              "signal": "sidebar.batch"
-            }
-          }
-        ]
-      }
     }
   ],
   "sensitivity_probes": [

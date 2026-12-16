@@ -1121,6 +1121,17 @@ class TestQualityFloor(unittest.TestCase):
                          "tools/mutation_check.py"} <= tools, tools)
         self.assertEqual(sorted(t for t in tools if t not in files and t.split("/")[0] not in files), [])
 
+    def test_full_verification_is_explicit_and_desktop_tests_stay_required(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.full_suite", ci)
+        self.assertIn('suite+=(--full)', ci)
+        self.assertIn('tools/run_tests.py "${suite[@]}"', ci)
+        self.assertIn('cold_sidebar_probe.py --scale proposal', ci)
+        self.assertIn('sidebar_history_probe.py measure --scale contract', ci)
+        hooks = json.loads((ROOT / ".factonio/harness.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertTrue(any(h["command"] == "bun run desktop:test" and not h["optional"] for h in hooks))
+        self.assertNotIn("run: bun run desktop:test", ci)
+
     def test_ci_and_required_harness_hooks_run_the_floor_without_extra_arguments(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for cmd in ("uvx ruff check .", "uvx mypy"):
@@ -1278,15 +1289,16 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding"),
-    **_domain("orchestrator", "define_executable_tests", "journey_receipts", "mechanical_verify_gate", "orchestrator_and_repos",
-              "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes", "workstream_done"),
+    **_domain("orchestrator", "define_executable_tests", "define_use_cases", "journey_receipts", "mechanical_verify_gate",
+              "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel",
+              "workstream_modes", "workstream_done"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood"),
     **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc"),
     **_domain("setup", "profile_and_models", "specialist_reviewers"),
-    **_domain("skills", "skill_debias_behavior", "skill_debias_build_code"),
+    **_domain("skills", "skill_debias_behavior", "skill_debias_build_code", "skill_outcome_guidance"),
     **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),
 }
 # Legacy single-PR / regression files: new tests go into the owning domain suite, so these never grow.
