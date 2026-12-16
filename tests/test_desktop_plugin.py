@@ -36,7 +36,6 @@ LIGHT_TOKENS = {"color-scheme": "light", "--ui-base": "#1f2328", "--ui-accent": 
                 "--ui-bg-sidebar": "#f6f8fa", "--ui-bg-elevated": "color-mix(in srgb, #ffffff 28%, #fcfcfc)", "--ui-success": "#12a66d", "--dt-destructive": "#cf222e"}
 CAPTURE_SHIM_SCRIPT = r"""
 import { registerHooks } from 'node:module'
-const SHIMS = JSON.parse(process.env.FC_SHIMS)
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (Object.hasOwn(SHIMS, specifier)) return { url: 'shim:' + specifier, shortCircuit: true, format: 'module' }
@@ -84,8 +83,9 @@ def _shim_probe() -> dict:
     """Import the committed bundle under the README capture harness shims (once per run)."""
     mod = _capture_module("capture_readme_media")
     shims = {"react": mod.REACT_SHIM_JS, "react/jsx-runtime": mod.JSX_RUNTIME_SHIM_JS, "@hermes/plugin-sdk": mod.PLUGIN_SDK_SHIM_JS, "mock-data": mod.SHARED_MOCK_DATA_JS}
-    env = {"PATH": os.environ.get("PATH", ""), "FC_PLUGIN_URL": PLUGIN_JS.as_uri(), "FC_SHIMS": json.dumps(shims), "FC_SEARCHES": json.dumps(THEME_SEARCHES), "FC_THEME_JS": mod.THEME_BOOT_JS}
-    proc = subprocess.run(["node", "--input-type=module"], input=CAPTURE_SHIM_SCRIPT, capture_output=True, text=True, timeout=60, env=env)
+    env = {"PATH": os.environ.get("PATH", ""), "FC_PLUGIN_URL": PLUGIN_JS.as_uri(), "FC_SEARCHES": json.dumps(THEME_SEARCHES), "FC_THEME_JS": mod.THEME_BOOT_JS}
+    # The shims go in on stdin (`const SHIMS`): one environment string is capped at 128 KiB and the mock data outgrew it.
+    proc = subprocess.run(["node", "--input-type=module"], input=f"const SHIMS = {json.dumps(shims)}\n{CAPTURE_SHIM_SCRIPT}", capture_output=True, text=True, timeout=60, env=env)
     if proc.returncode != 0:
         raise AssertionError(f"capture shim probe failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
     return json.loads(proc.stdout)

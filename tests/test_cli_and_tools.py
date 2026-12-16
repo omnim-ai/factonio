@@ -1884,7 +1884,7 @@ class TestRailOneColumnGeometryInChromium(unittest.TestCase):
 
     PANES = (260, 280, 320, 480, 559, 560, 561, 600)
     # A short viewport scrolls the rail vertically (its scrollbar narrows the content box); a tall one does not.
-    VIEWPORTS = ((1000, 700), (1340, 1560), (1600, 1000))
+    VIEWPORTS = ((1000, 560), (1340, 1560), (1600, 1000))
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1906,7 +1906,7 @@ class TestRailOneColumnGeometryInChromium(unittest.TestCase):
     def test_every_theme_viewport_and_pane_was_measured_and_the_short_viewport_scrolls(self):
         self.assertEqual({(r["theme"], tuple(r["viewport"]), r["pane"]) for r in self.rows},
                          {(t, v, p) for t in ("dark", "light") for v in self.VIEWPORTS for p in self.PANES})
-        self.assertTrue(all(r["scroll_y"] for r in self.rows if r["viewport"] == [1000, 700] and r["pane"] >= 559))
+        self.assertTrue(all(r["scroll_y"] for r in self.rows if r["viewport"] == [1000, 560] and r["pane"] >= 559))
 
     def test_the_rail_is_exactly_the_pane_and_nothing_clips_or_scrolls_sideways(self):
         for r in self.rows:

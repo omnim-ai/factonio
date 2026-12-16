@@ -45,7 +45,8 @@ const CARDS_LIST = railList('session', [
       { status_line: 'Rejected', need: { item_id: CARDS_REJECT_ID, kind: 'review_rejection' } }),
     cUnit('pr:524', 'Sign payloads', 'running', ['pass', 'pass', 'running', 'pending'], 'Held', 'warn', 'held', 'running',
       { live: 75, active_seconds: 1310, status_line: 'AI Verification \u00b7 Code 1/1 \u00b7 Behavior 0/1' }),
-  ], { framing_steps: cSteps('pass', 'pass'), planned_units: 3, done_units: 1, needs_you_count: 1, human_decision_count: 0 }),
+  ], { framing_steps: cSteps('pass', 'pass'), planned_units: 3, done_units: 1, needs_you_count: 1, human_decision_count: 0,
+    needs: [{ item_id: CARDS_REJECT_ID, kind: 'review_rejection', title: 'Check export permissions', unit_key: 'pr:511' }] }),
   railWs(CW_UPLOADS, 'Retry failed uploads', 'attention', [
     cUnit('pr:514', 'Retry on timeout', 'attention', ['pass', 'pass', 'fail', 'pending'], 'Rejected', 'bad', 'held', 'attention', { status_line: 'Rejected \u00b7 Code Check' }),
   ], { mode: 'quick', framing: { define: 'skipped', design: 'skipped' }, framing_steps: cSteps('skipped', 'skipped'), human_decision_count: null }),
