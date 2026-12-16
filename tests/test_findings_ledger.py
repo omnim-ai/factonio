@@ -513,7 +513,7 @@ class TestRetryBuildCards(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(":memory:")) as conn:
             conn.row_factory = sqlite3.Row
             self.assertEqual(load_card_parents(conn, ["t_c"]), {})
-            with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: task_links or task_deps"):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: task_deps"):
                 load_card_parents(conn, ["t_c"], strict=True)
             conn.execute("CREATE TABLE task_deps (parent_id TEXT, child_id TEXT)")
             self.assertEqual(load_card_parents(conn, ["t_c"], strict=True), {})
