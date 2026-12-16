@@ -59,6 +59,7 @@ describe('rail unit header and copy', () => {
       unit('pr:7', 'Merged', { change: change(7, 'https://github.com/acme/x/pull/7', 'merged', MERGED_MS) }),
       unit('pr:8', 'Merged', { change: change(8, 'https://github.com/acme/x/pull/8', 'merged') }),
       unit('local:feat/x', 'Held', { change: change('feat/x', null, 'open') }),
+      unit('pr:9', 'Merged', { change: change(9, null, 'merged', 1e20) }),
     ])
     const opened: string[] = []
     const m = mountRail({ list, ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
@@ -66,13 +67,15 @@ describe('rail unit header and copy', () => {
     const pr = get(line2(tree, 'pr:7'), byAttr('data-action', 'open-change'))
     const date = get(line2(tree, 'pr:7'), n => n.type === 'time')
     expect([normText(line2(tree, 'pr:7')), pr.type, normText(pr), date.props['dateTime']]).toEqual([`Merged #7 ↗ ${normText(date)}`, 'button', '#7 ↗', new Date(MERGED_MS).toISOString()])
-    expect(normText(date)).toMatch(/12/)
+    expect(normText(date)).toBe(new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' }).format(new Date(MERGED_MS)))
     // No recorded merge: no date is guessed. A local branch: its name, no link.
     expect([normText(line2(tree, 'pr:8')), find(line2(tree, 'pr:8'), n => n.type === 'time')]).toEqual(['Merged #8 ↗', null])
     expect([normText(line2(tree, 'local:feat/x')), find(line2(tree, 'local:feat/x'), byAttr('data-action', 'open-change')), find(line2(tree, 'local:feat/x'), n => n.type === 'a')]).toEqual(['Held feat/x', null, null])
+    // A served time outside the Date range shows no date instead of breaking the row.
+    expect([normText(line2(tree, 'pr:9')), find(line2(tree, 'pr:9'), n => n.type === 'time')]).toEqual(['Merged #9', null])
     // The served word keeps its served tone (green only for a served `ok`); the PR control is never inside the toggle.
     expect([get(line2(tree, 'pr:7'), hasCls('fc2-urow-badge')).props['data-tone'], get(line2(tree, 'local:feat/x'), hasCls('fc2-urow-badge')).props['data-tone']]).toEqual(['ok', 'warn'])
-    expect(findAll(alpha(tree), byAttr('data-action', 'toggle-unit')).map(h => find(h.node, byAttr('data-action', 'open-change')))).toEqual([null, null, null])
+    expect(findAll(alpha(tree), byAttr('data-action', 'toggle-unit')).map(h => find(h.node, byAttr('data-action', 'open-change')))).toEqual([null, null, null, null])
     fire(find(line2(m.render(), 'pr:7'), byAttr('data-action', 'open-change')))
     await tick()
     const openRows = findAll(alpha(m.render()), n => n.props['data-action'] === 'toggle-unit' && n.props['aria-expanded'] === 'true')
@@ -115,6 +118,8 @@ describe('rail unit header and copy', () => {
     expect(STYLES).toContain('.fc2-rail { --fc2-info: var(--ui-info, var(--fc2-fg-1)); }')
     expect(STYLES).toContain('.fc2-rail :is(.fc2-link, .fc2-nav-link) { color: var(--fc2-fg-0); }')
     expect(STYLES).toContain('.fc2-rail .fc2-timer[data-live="true"] { color: var(--fc2-fg-1); }')
+    // A long change reference (a local branch) wraps inside line 2 instead of widening the rail.
+    expect(STYLES).toContain('.fc2-urow-pr { flex: 0 1 auto; min-width: 0; color: var(--fc2-fg-1); overflow-wrap: anywhere; }')
     // Green (--fc2-ok) on a line-2 word only for a served ok tone (Merged).
     expect(STYLES.match(/^\.fc2-urow-badge[^\n]*--fc2-ok[^\n]*$/gm)).toEqual(['.fc2-urow-badge[data-tone="ok"] { color: color-mix(in srgb, var(--fc2-ok) 53%, var(--fc2-fg-0)); }'])
   })

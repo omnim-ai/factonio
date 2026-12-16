@@ -58,6 +58,7 @@ const FULL = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle
 function MergedOn({ ms }: { ms: number | null | undefined }) {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return null
   const at = new Date(ms)
+  if (Number.isNaN(at.getTime())) return null
   return <time className="fc2-urow-date" dateTime={at.toISOString()} title={`Merged ${FULL.format(at)}`}>{DAY.format(at)}</time>
 }
 
