@@ -24,6 +24,7 @@ from tests.test_findings_ledger import (  # noqa: E402
 )
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
+BLOCKER = ("code", "blocking")
 
 # --- Shell: Verify Cards and the worker hook on a real Kanban board -----------------------------------------------
 
@@ -73,7 +74,7 @@ class TestVerifyCardBodies(unittest.TestCase):
         listed = [line for line in code_prior.splitlines() if line.startswith("`")]
         self.assertEqual([line.split("`")[1] for line in listed], ["t_code#1", "t_code#2"])
         self.assertIn("status", code_prior)
-        self.assertEqual(fl.parse_prior_findings_stamp(code), {"t_code#1": "code", "t_code#2": "code"})
+        self.assertEqual(fl.parse_prior_findings_stamp(code), {"t_code#1": BLOCKER, "t_code#2": BLOCKER})
         self.assertNotIn("t_beh#1", code)
         self.assertIn(f"blocking `code` finding with rule `{fl.SURFACE_RULE}`", code)
         beh_prior = _section(behavior, fl.PRIOR_FINDINGS_HEADING)
@@ -81,7 +82,7 @@ class TestVerifyCardBodies(unittest.TestCase):
         self.assertEqual([line.split("`")[1] for line in beh_prior.splitlines() if line.startswith("`")], ["t_beh#1"])
         self.assertIn(f"recorded: {json.dumps(BEHAVIOR_FINDING)}", beh_prior)
         self.assertNotIn(fl.SURFACE_RULE, behavior)
-        self.assertEqual(fl.parse_prior_findings_stamp(behavior), {"t_beh#1": "code"})
+        self.assertEqual(fl.parse_prior_findings_stamp(behavior), {"t_beh#1": BLOCKER})
 
     def test_behavior_cards_get_recorded_findings_intact_while_the_build_ledger_keeps_the_barrier(self):
         from factonio.orchestrator import spawn_build_card
@@ -101,8 +102,8 @@ class TestVerifyCardBodies(unittest.TestCase):
         assert prior is not None
         lines = [line for line in prior.splitlines() if line.startswith("`")]
         self.assertEqual([json.loads(line.split(": recorded: ", 1)[1]) for line in lines], items)
-        self.assertEqual(fl.parse_prior_findings_stamp(behavior), {"t_beh#1": "code", "t_beh#2": "code",
-                                                                   "t_beh#3": "code"})
+        self.assertEqual(fl.parse_prior_findings_stamp(behavior), dict.fromkeys(("t_beh#1", "t_beh#2", "t_beh#3"),
+                                                                                BLOCKER))
         self.assertNotIn("t_beh#", code)
         self.assertIn(f"`t_beh#2` (lane `behavior`, round 1, head `unknown`, kind `code`): rule: "
                       f"{fl.RULE_NOT_STATED}\n  - finding: {fl.WITHHELD_UNSTRUCTURED}", build)
@@ -116,7 +117,7 @@ class TestVerifyCardBodies(unittest.TestCase):
             _round_two_board(builds=1)
             code_id = _spawn()["verify_code_task_id"]
             code = _bodies()[code_id]
-        self.assertEqual(fl.parse_prior_findings_stamp(code), {"t_code#1": "code", "t_code#2": "code"})
+        self.assertEqual(fl.parse_prior_findings_stamp(code), {"t_code#1": BLOCKER, "t_code#2": BLOCKER})
         self.assertNotIn(fl.SURFACE_RULE, code)
 
     def test_a_lane_whose_earlier_verdict_fixed_everything_still_gets_an_empty_section(self):
@@ -146,8 +147,8 @@ class TestVerifyCardBodies(unittest.TestCase):
         self.assertEqual(len(lanes), 2)
         for lane in lanes:
             code, behavior = bodies[lane["verify_code_task_id"]], bodies[lane["verify_behavior_task_id"]]
-            self.assertEqual(fl.parse_prior_findings_stamp(code), {"t_code#1": "code", "t_code#2": "code"})
-            self.assertEqual(fl.parse_prior_findings_stamp(behavior), {"t_beh#1": "code"})
+            self.assertEqual(fl.parse_prior_findings_stamp(code), {"t_code#1": BLOCKER, "t_code#2": BLOCKER})
+            self.assertEqual(fl.parse_prior_findings_stamp(behavior), {"t_beh#1": BLOCKER})
             self.assertIn(fl.SURFACE_RULE, code)
 
     def test_an_unreadable_board_refuses_before_any_card(self):
@@ -218,6 +219,40 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
                     self.assertEqual(out["action"], "block")
                     self.assertEqual(out["message"], fl.verify_handoff_message(
                         [f"findings[1].{f} must be a non-blank string" for f in missing]))
+
+    def test_open_prior_findings_support_a_reject_only_at_their_recorded_blocking_severity(self):
+        advisory = {**CODE, "severity": "non-blocking"}
+        beh_advisory = {"rule": "r", "kind": "code", "severity": "non-blocking", **SYMPTOMS}
+        tasks = [card("t_b1", "build", 0), card("t_code", "code", 1), card("t_beh", "behavior", 2),
+                 card("t_b2", "build", 3)]
+        runs = {"t_code": [run("pass", [advisory, CODE, "legacy string finding"])],
+                "t_beh": [run("reject", [beh_advisory, BEHAVIOR_FINDING])]}
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            hook = self._hook(stack)
+            _register(home)
+            _seed(tasks, runs)
+            res = _spawn()
+            code_id, beh_id = res["verify_code_task_id"], res["verify_behavior_task_id"]
+            self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[code_id]),
+                             {"t_code#1": ("code", "non-blocking"), "t_code#2": BLOCKER, "t_code#3": BLOCKER})
+
+            def reject(card_id: str, ids: list[str], opened: str, verdict: str = "reject") -> Any:
+                found = [{"rule": "r", "kind": "scenario", "severity": "non-blocking", **SYMPTOMS}] \
+                    if verdict == "inconclusive" else []
+                prior = [status(i, "open" if i == opened else "fixed") for i in ids]
+                return self._complete(hook, card_id, meta(verdict, found, prior))
+
+            codes, behs = ["t_code#1", "t_code#2", "t_code#3"], ["t_beh#1", "t_beh#2"]
+            refused = fl.verify_handoff_message(["reject needs at least one blocking code finding (new, or a "
+                                                 "blocking prior one reported open)"])
+            self.assertEqual(reject(code_id, codes, "t_code#1"), {"action": "block", "message": refused})
+            self.assertEqual(reject(beh_id, behs, "t_beh#1"), {"action": "block", "message": refused})
+            self.assertIsNone(reject(code_id, codes, "t_code#2"))
+            self.assertIsNone(reject(code_id, codes, "t_code#3"))  # legacy: no recorded severity stays blocking
+            self.assertIsNone(reject(beh_id, behs, "t_beh#2"))
+            self.assertIsNone(reject(beh_id, behs, "t_beh#1", "inconclusive"))
+            self.assertEqual(reject(beh_id, behs, "t_beh#2", "inconclusive")["action"], "block")
 
     def test_the_gate_fails_closed(self):
         with contextlib.ExitStack() as stack:

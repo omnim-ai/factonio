@@ -426,7 +426,7 @@ LANE_KINDS = {"code": ("code",), "behavior": FINDING_KINDS}
 SEVERITIES = ("blocking", "non-blocking")
 _FINDING_ID = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
 _FINDING_ID_RE = re.compile(_FINDING_ID)
-_PRIOR_STAMP_RE = re.compile(rf"`({_FINDING_ID})`=({'|'.join(FINDING_KINDS)})")
+_PRIOR_STAMP_RE = re.compile(rf"`({_FINDING_ID})`=({'|'.join(FINDING_KINDS)})/({'|'.join(SEVERITIES)})")
 
 
 def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> frozenset[str]:
@@ -450,11 +450,18 @@ def recorded_findings(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> 
             for n, item in enumerate(_findings(v["meta"]), start=1)}
 
 
+def recorded_severity(item: Any) -> str:
+    """The severity a finding was recorded with: ``non-blocking`` only when recorded so explicitly; a legacy finding
+    without one (or with an unknown value) stays ``blocking`` (fail closed)."""
+    return "non-blocking" if isinstance(item, Mapping) and item.get("severity") == "non-blocking" else "blocking"
+
+
 def prior_findings(ledger: Mapping[str, Any], lane: str, recorded: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The ledger's ``open`` entries of ``lane`` (``code`` or ``behavior``), in ledger order, each with its
-    ``recorded`` finding (`recorded_findings`; an id missing there raises ``KeyError``)."""
-    return [{**e, "recorded": recorded[e["id"]]} for e in ledger.get("entries") or []
-            if e["lane"] == lane and e["status"] == "open"]
+    ``recorded`` finding (`recorded_findings`; an id missing there raises ``KeyError``) and that finding's
+    ``severity`` (`recorded_severity`)."""
+    return [{**e, "recorded": recorded[e["id"]], "severity": recorded_severity(recorded[e["id"]])}
+            for e in ledger.get("entries") or [] if e["lane"] == lane and e["status"] == "open"]
 
 
 def _one_line(text: Any) -> str:
@@ -479,23 +486,25 @@ def render_prior_line(entry: Mapping[str, Any]) -> str:
 
 
 def prior_findings_stamp(entries: Sequence[Mapping[str, Any]]) -> str:
-    """The Card header stamp the Verify handoff gate reads: every listed id with its kind, or ``none``."""
-    tokens = " ".join(f"`{e['id']}`={e['kind']}" for e in entries)
+    """The Card header stamp the Verify handoff gate reads: every listed id with its kind and severity, or
+    ``none``."""
+    tokens = " ".join(f"`{e['id']}`={e['kind']}/{e['severity']}" for e in entries)
     return f"{PRIOR_FINDINGS_LABEL} {tokens or 'none'}\n"
 
 
-def parse_prior_findings_stamp(body: Any) -> Optional[dict[str, str]]:
-    """``{finding id: kind}`` from the Card header's one ``- Prior findings:`` stamp (``{}`` for ``none``); ``None``
-    without a stamp. A repeated or malformed stamp raises ``ValueError`` (the gate fails closed)."""
+def parse_prior_findings_stamp(body: Any) -> Optional[dict[str, tuple[str, str]]]:
+    """``{finding id: (kind, severity)}`` from the Card header's one ``- Prior findings:`` stamp (``{}`` for
+    ``none``); ``None`` without a stamp. A repeated or malformed stamp raises ``ValueError`` (the gate fails
+    closed)."""
     stamps = [line.strip() for line in card_header_block(body).splitlines()
               if line.strip().startswith(PRIOR_FINDINGS_LABEL)]
     if not stamps:
         return None
     rest = stamps[0][len(PRIOR_FINDINGS_LABEL):].strip()
-    pairs = _PRIOR_STAMP_RE.findall(rest)
-    if len(stamps) > 1 or (rest != "none" and (not pairs or " ".join(f"`{i}`={k}" for i, k in pairs) != rest)):
+    found = _PRIOR_STAMP_RE.findall(rest)
+    if len(stamps) > 1 or (rest != "none" and (not found or " ".join(f"`{i}`={k}/{s}" for i, k, s in found) != rest)):
         raise ValueError("the Card's Prior findings stamp is malformed")
-    return dict(pairs)
+    return {i: (k, s) for i, k, s in found}
 
 
 def render_prior_findings(entries: Sequence[Mapping[str, Any]]) -> str:
@@ -542,7 +551,8 @@ def verdict_report_section(lane: str) -> str:
             "areas are never findings;\n"
             "- `prior_findings`: `[{\"id\", \"status\": \"fixed\" | \"open\", \"evidence\"}]` for exactly the ids of "
             f"this Card's `{PRIOR_FINDINGS_HEADING}` (empty or absent when it has none).\n"
-            "`reject` needs at least one blocking `code` finding (new, or a prior finding reported `open`); `pass` "
+            "`reject` needs at least one blocking `code` finding (new, or a prior one the Card's `- Prior findings:` "
+            "stamp marks `code/blocking`, reported `open`); `pass` "
             f"allows no blocking finding and no prior finding reported `open`.{_LANE_VERDICT_RULES[lane]}\n")
 
 
@@ -599,7 +609,7 @@ def _reported_prior(items: Any) -> tuple[dict[str, Any], list[str]]:
     return statuses, failures
 
 
-def _prior_id_failures(prior: Optional[Mapping[str, str]], statuses: Mapping[str, Any]) -> list[str]:
+def _prior_id_failures(prior: Optional[Mapping[str, Any]], statuses: Mapping[str, Any]) -> list[str]:
     if prior is None:
         return [f"prior_findings must be empty or absent: this Card has no {PRIOR_FINDINGS_HEADING} section"] \
             if statuses else []
@@ -612,27 +622,30 @@ def _prior_id_failures(prior: Optional[Mapping[str, str]], statuses: Mapping[str
 
 
 _NEW_OR_PRIOR = "(new, or a prior finding reported open)"
+_NEW_OR_PRIOR_BLOCKER = "(new, or a blocking prior one reported open)"
 
 
-def _verdict_failures(verdict: Optional[str], findings: Sequence[Any], open_prior: Mapping[str, str]) -> list[str]:
-    """The verdict rules over the object findings and the prior ids reported ``open`` (id -> kind)."""
+def _verdict_failures(verdict: Optional[str], findings: Sequence[Any], open_prior: Mapping[str, tuple[str, str]]
+                      ) -> list[str]:
+    """The verdict rules over the object findings and the prior ids reported ``open`` (id -> (kind, severity))."""
     items = [f for f in findings if isinstance(f, Mapping)]
-    code = "code" in open_prior.values() \
+    code = ("code", "blocking") in open_prior.values() \
         or any(f.get("severity") == "blocking" and f.get("kind") == "code" for f in items)
-    non_code = any(k != "code" for k in open_prior.values()) or any(f.get("kind") in FINDING_KINDS[1:] for f in items)
+    non_code = any(k != "code" for k, _ in open_prior.values()) \
+        or any(f.get("kind") in FINDING_KINDS[1:] for f in items)
     listed = ", ".join(f"`{i}`" for i in open_prior)
     checks = {
-        "reject": [(not code, f"reject needs at least one blocking code finding {_NEW_OR_PRIOR}")],
+        "reject": [(not code, f"reject needs at least one blocking code finding {_NEW_OR_PRIOR_BLOCKER}")],
         "pass": [(any(f.get("severity") == "blocking" for f in items), "pass allows no blocking finding"),
                  (bool(open_prior), f"pass allows no prior finding reported open ({listed})")],
-        "inconclusive": [(code, f"inconclusive allows no blocking code finding {_NEW_OR_PRIOR}"),
+        "inconclusive": [(code, f"inconclusive allows no blocking code finding {_NEW_OR_PRIOR_BLOCKER}"),
                          (not non_code, f"inconclusive needs at least one scenario or verification finding "
                                         f"{_NEW_OR_PRIOR}")],
     }
     return [line for failed, line in checks.get(verdict or "", []) if failed]
 
 
-def verify_handoff_failures(lane: str, prior: Optional[Mapping[str, str]], metadata: Any) -> list[str]:
+def verify_handoff_failures(lane: str, prior: Optional[Mapping[str, tuple[str, str]]], metadata: Any) -> list[str]:
     """Why a Code Check (``lane="code"``) or Behavior Check (``"behavior"``) Verdict cannot be handed off, one line per
     failed check (``[]``: it can). ``prior`` is the Card's Prior findings stamp (`parse_prior_findings_stamp`). Lines
     name fields, indexes and listed finding ids only, never a recorded value."""
@@ -649,7 +662,7 @@ def verify_handoff_failures(lane: str, prior: Optional[Mapping[str, str]], metad
     failures += _coverage_failures(meta.get("coverage"))
     statuses, prior_failures = _reported_prior(meta.get("prior_findings"))
     failures += prior_failures + _prior_id_failures(prior, statuses)
-    open_prior = {i: k for i, k in (prior or {}).items() if statuses.get(i) == "open"}
+    open_prior = {i: ks for i, ks in (prior or {}).items() if statuses.get(i) == "open"}
     return failures + _verdict_failures(verdict, findings, open_prior)
 
 

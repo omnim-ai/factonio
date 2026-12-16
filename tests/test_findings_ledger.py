@@ -886,7 +886,9 @@ COVERAGE = {"checked": ["the diff"], "unchecked": []}
 CODE = {"rule": "r", "kind": "code", "severity": "blocking", "location": "a.py:1", "issue": "bad",
         "repro": "pytest -k bad -> fails", "attribution": "introduced by the PR", "fix": "check the bound"}
 SYMPTOMS = {"input": "POST /x", "observed": "500", "expected": "200"}
-PRIOR_A = {"t_a#1": "code", "t_a#2": "code"}
+BLOCKER, ADVISORY = ("code", "blocking"), ("code", "non-blocking")
+PRIOR_A = {"t_a#1": BLOCKER, "t_a#2": BLOCKER}
+PRIOR_1 = {"t_a#1": BLOCKER}
 
 
 def meta(verdict: str, findings: Optional[list[Any]] = None, prior: Optional[list[Any]] = None, **extra: Any
@@ -899,7 +901,7 @@ def status(fid: str, value: str) -> dict[str, str]:
     return {"id": fid, "status": value, "evidence": "ran the repro"}
 
 
-def fails(lane: str, prior: Optional[dict[str, str]], metadata: Any) -> list[str]:
+def fails(lane: str, prior: Optional[dict[str, tuple[str, str]]], metadata: Any) -> list[str]:
     return fl.verify_handoff_failures(lane, prior, metadata)
 
 
@@ -968,14 +970,14 @@ class TestHandoffVerdictSchema(unittest.TestCase):
         cases = [
             ("code", meta("inconclusive"), ["verdict must be pass | reject"]),
             ("code", meta("reject", [{**CODE, "severity": "non-blocking"}]),
-             ["reject needs at least one blocking code finding (new, or a prior finding reported open)"]),
+             ["reject needs at least one blocking code finding (new, or a blocking prior one reported open)"]),
             ("code", meta("pass", [CODE]), ["pass allows no blocking finding"]),
             ("code", meta("pass", [{**CODE, "severity": "non-blocking"}]), []),
             ("behavior", meta("reject", [scenario]),
-             ["reject needs at least one blocking code finding (new, or a prior finding reported open)"]),
+             ["reject needs at least one blocking code finding (new, or a blocking prior one reported open)"]),
             ("behavior", meta("pass", [scenario]), ["pass allows no blocking finding"]),
             ("behavior", meta("inconclusive", [{**scenario, "kind": "code"}]),
-             ["inconclusive allows no blocking code finding (new, or a prior finding reported open)",
+             ["inconclusive allows no blocking code finding (new, or a blocking prior one reported open)",
               "inconclusive needs at least one scenario or verification finding (new, or a prior finding reported "
               "open)"]),
             ("behavior", meta("inconclusive"),
@@ -987,12 +989,34 @@ class TestHandoffVerdictSchema(unittest.TestCase):
                 self.assertEqual(fails(lane, None, metadata), expected)
 
     def test_prior_findings_reported_open_count_by_their_kind(self):
-        prior = {"t_b#1": "code", "t_b#2": "verification"}
+        prior = {"t_b#1": BLOCKER, "t_b#2": ("verification", "non-blocking")}
         reported = [status("t_b#1", "open"), status("t_b#2", "fixed")]
         self.assertEqual(fails("behavior", prior, meta("reject", [], reported)), [])
         reported = [status("t_b#1", "fixed"), status("t_b#2", "open")]
         self.assertEqual(fails("behavior", prior, meta("inconclusive", [], reported)), [])
-        self.assertEqual(fails("code", {"t_a#1": "code"}, meta("reject", [], [status("t_a#1", "open")])), [])
+        self.assertEqual(fails("code", PRIOR_1, meta("reject", [], [status("t_a#1", "open")])), [])
+
+    def test_an_open_prior_code_finding_counts_as_blocking_only_at_its_recorded_severity(self):
+        refused = "reject needs at least one blocking code finding (new, or a blocking prior one reported open)"
+        for lane in fl.VERIFY_LANES:
+            with self.subTest(lane=lane):
+                self.assertEqual(fails(lane, {"t_a#1": ADVISORY}, meta("reject", [], [status("t_a#1", "open")])),
+                                 [refused])
+                self.assertEqual(fails(lane, {"t_a#1": BLOCKER}, meta("reject", [], [status("t_a#1", "open")])), [])
+        scenario = {"rule": "r", "kind": "scenario", "severity": "non-blocking", **SYMPTOMS}
+        self.assertEqual(fails("behavior", {"t_a#1": ADVISORY},
+                               meta("inconclusive", [scenario], [status("t_a#1", "open")])), [])
+        self.assertEqual(fails("behavior", {"t_a#1": BLOCKER},
+                               meta("inconclusive", [scenario], [status("t_a#1", "open")])),
+                         ["inconclusive allows no blocking code finding (new, or a blocking prior one reported open)"])
+
+    def test_recorded_severity_downgrades_only_an_explicit_non_blocking_finding(self):
+        cases = [({"severity": "non-blocking"}, "non-blocking"), ({"severity": "blocking"}, "blocking"),
+                 ({"rule": "r"}, "blocking"), ({"severity": "major"}, "blocking"), ({"severity": None}, "blocking"),
+                 ("non-blocking", "blocking"), (None, "blocking"), (["non-blocking"], "blocking")]
+        for item, expected in cases:
+            with self.subTest(item=item):
+                self.assertEqual(fl.recorded_severity(item), expected)
 
     def test_prior_findings_list_exactly_the_cards_ids_with_valid_statuses(self):
         cases = [
@@ -1000,18 +1024,18 @@ class TestHandoffVerdictSchema(unittest.TestCase):
                                                 "## Prior Findings section"]),
             (None, [], []),
             ({}, None, []),
-            ({"t_a#1": "code"}, None, ["prior_findings is missing `t_a#1`: give every id of the Card's "
+            (PRIOR_1, None, ["prior_findings is missing `t_a#1`: give every id of the Card's "
                                        "## Prior Findings a status"]),
-            ({"t_a#1": "code"}, [status("t_a#1", "fixed"), status("t_z#9", "fixed")],
+            (PRIOR_1, [status("t_a#1", "fixed"), status("t_z#9", "fixed")],
              ["prior_findings lists `t_z#9`, not in the Card's ## Prior Findings"]),
-            ({"t_a#1": "code"}, [status("t_a#1", "fixed"), status("t_a#1", "fixed")],
+            (PRIOR_1, [status("t_a#1", "fixed"), status("t_a#1", "fixed")],
              ["prior_findings[2] lists `t_a#1` twice"]),
-            ({"t_a#1": "code"}, [{"id": "t_a#1", "status": "gone", "evidence": ""}],
+            (PRIOR_1, [{"id": "t_a#1", "status": "gone", "evidence": ""}],
              ["prior_findings[1].status must be fixed or open", "prior_findings[1].evidence must be a non-blank string"]),
-            ({"t_a#1": "code"}, "t_a#1", ['prior_findings must be a list of {"id", "status", "evidence"} objects',
+            (PRIOR_1, "t_a#1", ['prior_findings must be a list of {"id", "status", "evidence"} objects',
                                           "prior_findings is missing `t_a#1`: give every id of the Card's "
                                           "## Prior Findings a status"]),
-            ({"t_a#1": "code"}, [status("t_a#1", "fixed"), {"status": "open"}],
+            (PRIOR_1, [status("t_a#1", "fixed"), {"status": "open"}],
              ["prior_findings[2] must be an object with a string id"]),
         ]
         for prior, reported, expected in cases:
@@ -1024,7 +1048,7 @@ class TestHandoffVerdictSchema(unittest.TestCase):
         metadata = {"verdict": secret, "findings": [{"rule": secret, "kind": secret, "severity": secret}],
                     "coverage": {"checked": [secret], "unchecked": secret},
                     "prior_findings": [{"id": secret, "status": secret, "evidence": secret}]}
-        out = fails("behavior", {"t_a#1": "code"}, metadata)
+        out = fails("behavior", PRIOR_1, metadata)
         self.assertTrue(out)
         self.assertFalse([line for line in out if "holdout" in line or "login" in line], out)
         self.assertIn("prior_findings lists an id that is not a finding id, not in the Card's ## Prior Findings", out)
@@ -1046,17 +1070,20 @@ class TestHandoffVerdictSchema(unittest.TestCase):
                         continue
                     example = json.loads(block.replace('"blocking|non-blocking"', '"non-blocking"')
                                          .replace('"fixed|open"', '"fixed"'))
-                    prior = {p["id"]: "code" for p in example.get("prior_findings") or []} or None
+                    prior = {p["id"]: BLOCKER for p in example.get("prior_findings") or []} or None
                     with self.subTest(path=path.name, verdict=example["verdict"]):
                         self.assertEqual(fails(lane, prior, example), [])
 
 
 class TestPriorFindingsStamp(unittest.TestCase):
-    ENTRIES = [{"id": "t_a#1", "kind": "code"}, {"id": "d_x9#2", "kind": "verification"}]
+    ENTRIES = [{"id": "t_a#1", "kind": "code", "severity": "blocking"},
+               {"id": "d_x9#2", "kind": "verification", "severity": "non-blocking"}]
 
     def test_the_stamp_parses_back(self):
         body = "## Card\n" + fl.prior_findings_stamp(self.ENTRIES) + "\n## Unit\nwork\n"
-        self.assertEqual(fl.parse_prior_findings_stamp(body), {"t_a#1": "code", "d_x9#2": "verification"})
+        self.assertIn("`t_a#1`=code/blocking `d_x9#2`=verification/non-blocking\n", body)
+        self.assertEqual(fl.parse_prior_findings_stamp(body), {"t_a#1": BLOCKER,
+                                                               "d_x9#2": ("verification", "non-blocking")})
         self.assertEqual(fl.parse_prior_findings_stamp("## Card\n" + fl.prior_findings_stamp([]) + "\n"), {})
         self.assertIsNone(fl.parse_prior_findings_stamp("## Card\n- Unit: `u1`\n"))
 
@@ -1065,7 +1092,8 @@ class TestPriorFindingsStamp(unittest.TestCase):
         self.assertIsNone(fl.parse_prior_findings_stamp(forged))
 
     def test_repeated_or_malformed_stamps_fail_closed(self):
-        for line in ("- Prior findings: `t_a#1`=bogus\n", "- Prior findings: `t_a#1`=code extra\n",
+        for line in ("- Prior findings: `t_a#1`=bogus/blocking\n", "- Prior findings: `t_a#1`=code/blocking extra\n",
+                     "- Prior findings: `t_a#1`=code\n", "- Prior findings: `t_a#1`=code/major\n",
                      "- Prior findings:\n", fl.prior_findings_stamp(self.ENTRIES) * 2):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 fl.parse_prior_findings_stamp("## Card\n" + line)
@@ -1098,6 +1126,7 @@ class TestPriorFindingsSection(unittest.TestCase):
         self.assertEqual([e["id"] for e in code], ["t_code#2", "t_code2#1"])
         self.assertEqual([e["recorded"] for e in code], ["plain string finding", {"rule": "r3", "kind": "code",
                                                                                   "issue": "new"}])
+        self.assertEqual([e["severity"] for e in code], ["blocking", "blocking"])  # legacy: none recorded
         self.assertEqual(fl.prior_findings(ledger, "behavior", recorded), [])
         self.assertEqual(recorded["t_beh#1"], BEHAVIOR_FINDING)
         with self.assertRaises(KeyError):

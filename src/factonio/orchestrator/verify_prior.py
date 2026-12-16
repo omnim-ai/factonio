@@ -55,8 +55,9 @@ def lane_body(inputs: dict[str, Any], lane: str, header_body: Callable[[str], st
 
 
 def require_prior_stamp(body: str, inputs: dict[str, Any], lane: str) -> None:
-    """A generated Card body must parse back to exactly the ids and kinds it lists, before any Card exists."""
+    """A generated Card body must parse back to exactly the ids, kinds and severities it lists, before any Card
+    exists."""
     entries = inputs.get(lane)
-    expected = None if entries is None else {e["id"]: e["kind"] for e in entries}
+    expected = None if entries is None else {e["id"]: (e["kind"], e["severity"]) for e in entries}
     if parse_prior_findings_stamp(body) != expected:
         raise ValueError("Generated Verification card body: the Prior findings stamp does not parse back.")
