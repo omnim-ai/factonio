@@ -3,10 +3,11 @@
 Lives at `<root HERMES_HOME>/plugin-data/factonio/observations.db` (file ``0600``, never opened through a symlink),
 independent of `kanban.db`, `trail.db`, session logs and OTLP. Only the bounded observation writer
 (`metrics/worker_observation.py`) writes, with short lock budgets and no retries: each `record_calls` is one
-``BEGIN IMMEDIATE`` transaction that inserts distinct calls idempotently (``PRIMARY KEY (run_key, request_digest)``),
-folds them into the compact ``runs`` summary and prunes a bounded batch of expired call rows. Readers
-(`read_run_summaries`, `read_run_calls`) open it ``mode=ro`` (never creating it), revalidate every row and deny call
-detail past the retention boundary even before it is physically pruned.
+``BEGIN IMMEDIATE`` transaction on the WAL database that inserts distinct calls idempotently (``PRIMARY KEY (run_key,
+request_digest)``), folds them into the compact ``runs`` summary and prunes a bounded batch of expired call rows.
+Readers (`read_run_summaries`, `read_run_calls`) open it ``mode=ro`` (never creating it), read every result from one
+snapshot (`store_kanban.read_snapshot`), so a concurrent commit never pairs one revision's summary with another's
+calls, revalidate every row and deny call detail past the retention boundary even before it is physically pruned.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.store_kanban import chunked_in_query, open_kanban_ro
+from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, read_snapshot
 from .observation import (
     RETENTION_S,
     CallFact,
@@ -156,6 +157,7 @@ def record_calls(ctx: RunContext, facts: Iterable[CallFact], *, now: float, lost
     """Store ``facts`` for one attributed run and fold them into its summary in one transaction; raises
     `sqlite3.Error` / `OSError` on a locked, damaged or unwritable store (the caller counts the loss)."""
     with closing(_open_rw(Path(db_path) if db_path is not None else observations_db_path())) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")  # readers keep their snapshot while the writer commits
         conn.executescript(SCHEMA_SQL)
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -191,7 +193,7 @@ def read_run_summaries(run_keys: Iterable[str], *,
         conn = _open_ro(Path(db_path) if db_path is not None else observations_db_path())
         if conn is None:
             return "missing", {}
-        with closing(conn):
+        with closing(conn), read_snapshot(conn):
             rows = chunked_in_query(conn, "SELECT * FROM runs WHERE run_key IN ({placeholders})", keys) if keys else []
     except (sqlite3.Error, OSError):
         return "unavailable", {}
@@ -207,7 +209,7 @@ def read_run_calls(run_key: str, *, now: float,
         conn = _open_ro(Path(db_path) if db_path is not None else observations_db_path())
         if conn is None:
             return "unavailable", None, []
-        with closing(conn):
+        with closing(conn), read_snapshot(conn):
             run = conn.execute("SELECT * FROM runs WHERE run_key = ?", (run_key,)).fetchone()
             rows = conn.execute("SELECT * FROM calls WHERE run_key = ? AND ended_at > ? ORDER BY ended_at, rowid",
                                 (run_key, now - RETENTION_S)).fetchall()

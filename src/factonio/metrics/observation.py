@@ -1,17 +1,24 @@
 """Worker model-call observation: pure validation, identity digests, run reduction and retention (zero I/O).
 
-The `post_api_request` observer (`metrics/worker_observation.py`) and the `observations.db` store
-(`metrics/observation_store.py`) are thin shells around these rules:
+The observer hooks (`metrics/worker_observation.py`) and the `observations.db` store (`metrics/observation_store.py`)
+are thin shells around these rules:
 
-- `worker_binding` accepts only a dedicated ``factonio`` Kanban worker context; `call_fact` copies a whitelisted,
-  validated set of scalars out of the hook kwargs (never the kwargs object, prompts, responses or endpoints).
-- `run_context` proves the attribution against read-only board rows: the Card is assigned to ``factonio`` in the bound
-  Workstream, the run belongs to it and to that profile, and the run's ``owner_admitted`` event binds exactly this
-  board/Card/run to the calling session (`session_admitted`), so child, auxiliary or unrelated sessions never join.
-- `run_key` binds a run to its board lineage (board, Card creation and run start), so ID collisions between boards or
-  after a board replacement never join; `request_digest` keeps raw request and session ids out of storage.
+- `worker_binding` accepts only a dedicated ``factonio`` Kanban worker context; `call_fact`, `turn_marker` and
+  `rotation` copy a whitelisted, validated set of scalars out of the public hook kwargs (never the kwargs object,
+  prompts, responses or endpoints).
+- `admission_record` and `run_context` prove the attribution against read-only board rows: the Card is assigned to
+  ``factonio`` in the bound Workstream, the run belongs to it and to that profile, and the run's ``owner_admitted``
+  event binds exactly this board/Card/run to the worker's primary session.
+- `MainLineage` keeps (in memory only) which calls belong to that primary loop, from public hooks alone and never from
+  the shape of an opaque id: a turn counts when its ``pre_llm_call`` fired in a session descending from the admitted
+  one through committed ``post_compaction`` rotations. Hermes fires neither for a background-review fork (which shares
+  the admitted session id) nor for a child's session, so their calls never join.
+- `run_key` binds a run to its board generation (the board file's resolved path and inode) and its exact admission
+  event, so ID collisions between boards or after a board replacement never join; `request_digest` keeps raw request
+  and session ids out of storage.
 - `fold_call` reduces calls into compact per-run sufficient statistics that outlive the 30-day per-call retention
-  (`call_expired`); `call_detail_state` never presents a partially expired or damaged distribution as complete.
+  (`call_expired`); `loss_applies` decides which lost evidence marks a run incomplete; `call_detail_state` never
+  presents a partially expired, damaged or lossy distribution as complete.
 """
 
 from __future__ import annotations
@@ -21,7 +28,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Union
 
 from ..foundation.vocabulary import WORKER_PROFILE, contains_holdout_reference
 from ..verification.panel import classify_phase, parse_json_list
@@ -146,15 +153,62 @@ class CallFact:
 
 @dataclass(frozen=True)
 class LostEvent:
-    """An invalid event: only its session and turn are kept, so it counts as loss once attributed to the run."""
+    """Evidence that never became a stored call. Only its session, turn and (for a valid call) timing are kept, so it
+    counts as loss only once `loss_applies` classifies it as the run's own; ``marker`` is a lost turn or compaction
+    marker, which breaks the primary lineage of its session."""
 
     session_id: str
     turn_id: Optional[str]
+    started_at: Optional[float] = None
+    ended_at: Optional[float] = None
+    marker: bool = False
 
 
 def lost_event(kwargs: Mapping[str, Any]) -> Optional[LostEvent]:
+    """An invalid ``post_api_request`` event reduced to its session and turn (``None`` without a session)."""
     session_id = opaque_id(kwargs.get("session_id"))
     return None if session_id is None else LostEvent(session_id, opaque_id(kwargs.get("turn_id")))
+
+
+@dataclass(frozen=True)
+class TurnMarker:
+    """A ``pre_llm_call``: the turn ``turn_id`` started in ``session_id`` (both opaque, compared only)."""
+
+    session_id: str
+    turn_id: str
+
+
+@dataclass(frozen=True)
+class Rotation:
+    """A committed ``post_compaction`` that moved the transcript from ``old_session_id`` to ``session_id``."""
+
+    old_session_id: str
+    session_id: str
+
+
+def turn_marker(kwargs: Mapping[str, Any]) -> Optional[TurnMarker]:
+    session_id, turn_id = opaque_id(kwargs.get("session_id")), opaque_id(kwargs.get("turn_id"))
+    return None if session_id is None or turn_id is None else TurnMarker(session_id, turn_id)
+
+
+def rotation(kwargs: Mapping[str, Any]) -> Optional[Rotation]:
+    """The rotation of a ``post_compaction``; ``None`` for an in-place compaction (``old_session_id`` empty)."""
+    old, new = opaque_id(kwargs.get("old_session_id")), opaque_id(kwargs.get("session_id"))
+    return None if old is None or new is None or old == new else Rotation(old, new)
+
+
+Marker = Union[TurnMarker, Rotation]
+
+
+def as_lost(payload: Union[CallFact, LostEvent, Marker]) -> LostEvent:
+    """What survives of a payload that could not be stored (a full queue, an unreadable board, a failed write)."""
+    if isinstance(payload, LostEvent):
+        return payload
+    if isinstance(payload, TurnMarker):
+        return LostEvent(payload.session_id, payload.turn_id, marker=True)
+    if isinstance(payload, Rotation):
+        return LostEvent(payload.old_session_id, None, marker=True)
+    return LostEvent(payload.session_id, payload.turn_id, payload.started_at, payload.ended_at)
 
 
 def _timing(kwargs: Mapping[str, Any]) -> Optional[tuple[float, float, float]]:
@@ -201,9 +255,45 @@ def call_fact(kwargs: Mapping[str, Any]) -> Optional[CallFact]:
 # --- board attribution ------------------------------------------------------------------------------------------
 
 
-def run_key(board: str, task_id: str, task_created_at: Any, run_id: int, run_started_at: Any) -> str:
-    """Stable digest of one run's board lineage (readers recompute it from the same board rows)."""
-    raw = json.dumps([board, task_id, task_created_at, run_id, run_started_at], separators=(",", ":"))
+@dataclass(frozen=True)
+class Admission:
+    """A run's validated ``owner_admitted`` event: its row identity and payload digest enter `run_key`; the admitted
+    ``session_id`` is compared in memory only, never stored."""
+
+    event_id: int
+    created_at: float
+    digest: str
+    session_id: str
+
+
+def admission_request_id(board: str, task_id: str, run_id: int) -> str:
+    return "kanban:" + json.dumps([board, task_id, run_id], separators=(",", ":"))
+
+
+def admission_record(board: str, task_id: str, run_id: int, row: Optional[Mapping[str, Any]]) -> Optional[Admission]:
+    """The `Admission` of an ``owner_admitted`` row (``id``, ``created_at``, ``payload``) binding exactly this
+    board/Card/run to a session, or ``None`` (readers recompute `run_key` from the same row)."""
+    if row is None or not isinstance(row.get("payload"), str):
+        return None
+    event_id, created_at, payload = _count(row.get("id")), _epoch(row.get("created_at")), row["payload"]
+    try:
+        data = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    if event_id in (None, 0) or created_at is None or not isinstance(data, dict):
+        return None
+    session_id = opaque_id(data.get("session_id"))
+    if session_id is None or data.get("request_id") != admission_request_id(board, task_id, run_id):
+        return None
+    return Admission(event_id, created_at, hashlib.sha256(payload.encode("utf-8")).hexdigest(), session_id)
+
+
+def run_key(generation: str, board: str, task_id: str, task_created_at: Any, run_id: int, run_started_at: Any,
+            admission: Admission) -> str:
+    """Stable digest of one run's board lineage: the board generation (`store_kanban.board_generation`), the Card,
+    the run and its admission event, so colliding IDs and timestamps on another or a replaced board never join."""
+    raw = json.dumps([generation, board, task_id, task_created_at, run_id, run_started_at, admission.event_id,
+                      admission.created_at, admission.digest], separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -248,43 +338,99 @@ def _run_matches(binding: WorkerBinding, run: Mapping[str, Any]) -> bool:
             and run.get("profile") == WORKER_PROFILE and _run_window_valid(run))
 
 
-def run_context(binding: WorkerBinding, task: Optional[Mapping[str, Any]],
-                run: Optional[Mapping[str, Any]]) -> Optional[RunContext]:
-    """The attributable `RunContext` when the board's Card and run rows match ``binding`` exactly, else ``None``."""
-    if task is None or run is None or not _task_matches(binding, task) or not _run_matches(binding, run):
+def run_context(binding: WorkerBinding, task: Optional[Mapping[str, Any]], run: Optional[Mapping[str, Any]],
+                admission: Optional[Admission], generation: Any) -> Optional[RunContext]:
+    """The attributable `RunContext` when the board's Card, run and admission rows match ``binding`` exactly on a
+    known board generation, else ``None`` (fail closed)."""
+    if task is None or run is None or admission is None or not isinstance(generation, str) or not generation:
         return None
-    key = run_key(binding.board, binding.task_id, task["created_at"], binding.run_id, run["started_at"])
+    if not _task_matches(binding, task) or not _run_matches(binding, run):
+        return None
+    key = run_key(generation, binding.board, binding.task_id, task["created_at"], binding.run_id, run["started_at"],
+                  admission)
     ended = run.get("ended_at")
     return RunContext(key, binding.board, binding.task_id, binding.run_id, binding.workstream,
                       observed_phase(task.get("skills")), float(run["started_at"]),
                       None if ended is None else float(ended))
 
 
-def admission_request_id(binding: WorkerBinding) -> str:
-    return "kanban:" + json.dumps([binding.board, binding.task_id, binding.run_id], separators=(",", ":"))
-
-
-def session_admitted(binding: WorkerBinding, payload: Any, session_id: str, turn_id: Optional[str] = None) -> bool:
-    """The run's ``owner_admitted`` payload binds exactly this board/Card/run to the call's session: its
-    ``session_id`` is the admitted one, or its turn began in the admitted session (``<session>:`` turn ids survive
-    a mid-turn compression rotating the session id; a child or unrelated agent's turn starts in its own session)."""
-    try:
-        data = json.loads(payload) if isinstance(payload, str) else None
-    except (ValueError, RecursionError):
+def _in_run(ctx: RunContext, started_at: float, ended_at: float) -> bool:
+    if started_at < ctx.started_at - CLOCK_SLACK_S:
         return False
-    if not isinstance(data, dict) or data.get("request_id") != admission_request_id(binding):
-        return False
-    admitted = data.get("session_id")
-    if not isinstance(admitted, str) or not admitted:
-        return False
-    return session_id == admitted or (turn_id is not None and turn_id.startswith(admitted + ":"))
+    return ctx.ended_at is None or ended_at <= ctx.ended_at + CLOCK_SLACK_S
 
 
 def call_in_run(ctx: RunContext, fact: CallFact) -> bool:
     """The call lies inside its run (board clock precision only; never a fuzzy join)."""
-    if fact.started_at < ctx.started_at - CLOCK_SLACK_S:
+    return _in_run(ctx, fact.started_at, fact.ended_at)
+
+
+# --- primary-loop lineage ---------------------------------------------------------------------------------------
+
+MAX_TURNS = 4096
+MAX_ROTATIONS = 256
+
+
+class MainLineage:
+    """Which sessions and turns belong to one run's primary agent loop (process memory only, never stored).
+
+    The root is the run's admitted session; committed compaction rotations extend it; a turn is primary when its
+    ``pre_llm_call`` fired in a lineage session. Markers may arrive before the root is known. Bounded: a marker past
+    `MAX_TURNS` / `MAX_ROTATIONS` is not kept and counts once as loss (`take_overflow`).
+    """
+
+    def __init__(self) -> None:
+        self.root: Optional[str] = None
+        self.turns: dict[str, str] = {}
+        self.rotations: dict[str, set[str]] = {}
+        self.rotation_count = 0
+        self.overflow = 0
+
+    def note(self, marker: Marker) -> None:
+        if isinstance(marker, TurnMarker):
+            if marker.turn_id not in self.turns and len(self.turns) >= MAX_TURNS:
+                self.overflow += 1
+            else:
+                self.turns.setdefault(marker.turn_id, marker.session_id)
+        elif self.rotation_count >= MAX_ROTATIONS:
+            self.overflow += 1
+        else:
+            self.rotations.setdefault(marker.old_session_id, set()).add(marker.session_id)
+            self.rotation_count += 1
+
+    def admit(self, session_id: str) -> None:
+        self.root = session_id
+
+    def sessions(self) -> set[str]:
+        found: set[str] = set()
+        todo = [] if self.root is None else [self.root]
+        while todo:
+            current = todo.pop()
+            if current not in found:
+                found.add(current)
+                todo.extend(self.rotations.get(current, ()))
+        return found
+
+    def is_main(self, session_id: str, turn_id: Optional[str]) -> bool:
+        sessions = self.sessions()
+        return (session_id in sessions and turn_id is not None
+                and turn_id in self.turns and self.turns[turn_id] in sessions)
+
+    def take_overflow(self) -> int:
+        count, self.overflow = self.overflow, 0
+        return count
+
+
+def loss_applies(lineage: MainLineage, ctx: RunContext, event: LostEvent) -> bool:
+    """Lost evidence marks the run incomplete only when it was the run's own: a primary-loop call inside the run
+    window (or an invalid primary event), or a lost marker of a lineage session. Unrelated work never counts."""
+    if event.marker:
+        return event.session_id in lineage.sessions()
+    if not lineage.is_main(event.session_id, event.turn_id):
         return False
-    return ctx.ended_at is None or fact.ended_at <= ctx.ended_at + CLOCK_SLACK_S
+    if event.started_at is None or event.ended_at is None:
+        return True
+    return _in_run(ctx, event.started_at, event.ended_at)
 
 
 def call_expired(ended_at: float, now: float) -> bool:

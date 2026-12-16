@@ -1,7 +1,10 @@
 """Worker model-call observation (`metrics/observation.py`, `metrics/observation_store.py`,
-`metrics/worker_observation.py`): real public ``post_api_request`` dispatch through Hermes's `PluginManager`, exact
-board/Card/run/session attribution (retries separate, replays once, child and unrelated sessions excluded), bounded
-non-blocking loss handling, privacy, 30-day call expiry with surviving run summaries, and the public reader contract.
+`metrics/worker_observation.py`): real public ``pre_llm_call`` / ``post_compaction`` / ``post_api_request`` dispatch
+through Hermes's `PluginManager`, exact board/Card/run/primary-loop attribution (retries separate, replays once,
+background-review forks, children and unrelated sessions excluded, compaction rotations followed without parsing
+opaque ids), bounded non-blocking loss handling (including an unreadable board), board-generation isolation,
+snapshot-consistent paired reads, privacy, 30-day call expiry with surviving run summaries, and the public reader
+contract.
 """
 
 from __future__ import annotations
@@ -26,21 +29,24 @@ from tests.test_watchdog_metrics_api import _kanban_conn
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.foundation import store_kanban  # noqa: E402
 from factonio.metrics import observation as obs  # noqa: E402
 from factonio.metrics import observation_store as store  # noqa: E402
 from factonio.metrics import worker_observation as wo  # noqa: E402
 
 DAY = 86_400.0
-MAIN, CHILD = "sess-main-1", "sess-child-9"
+_HOOKS = ("pre_llm_call", "post_compaction", "post_api_request")
+MAIN, CHILD, ROTATED = "sess-main-1", "sess-child-9", "sess-rotated-2"
+TURN, TURN2 = "opaque-turn-A", "opaque-turn-B"  # never Hermes's private turn-id shape
 TASK, WS, BOARD = "t_obs1", "acme-api-i7", "default"
 SECRET = "sk-" + "Z" * 40
 SENSITIVE = ("PROMPT-TEXT-123", "RESPONSE-TEXT-456", "TOOL-ARGS-789", SECRET, "api.example.test", MAIN, CHILD,
-             ":api:", "/home/")
+             ROTATED, TURN, "/home/")
 
 
-def _admitted(run_id: int, session: str, board: str = BOARD, task: str = TASK) -> str:
+def _admitted(run_id: int, session: str, board: str = BOARD, task: str = TASK, pid: int = 1) -> str:
     request = "kanban:" + json.dumps([board, task, run_id], separators=(",", ":"))
-    return json.dumps({"db": "/home/x/state.db", "session_id": session, "request_id": request, "pid": 1})
+    return json.dumps({"db": "/home/x/state.db", "session_id": session, "request_id": request, "pid": pid})
 
 
 def _seed(db: Path, now: float, *, task: str = TASK, assignee: str = "factonio", title: str = "[build] Unit",
@@ -64,12 +70,23 @@ def _env(run_id: int = 1, **over: str) -> dict[str, str]:
     return env
 
 
-def _call(rid: str, *, session: str = MAIN, ago: float = 100.0, dur: float = 2.0, out: Any = 120,
-          now: Optional[float] = None, turn_session: Optional[str] = None) -> dict[str, Any]:
+def _turn(session: str = MAIN, turn: str = TURN) -> dict[str, Any]:
+    """A realistic ``pre_llm_call`` payload (prompt and history included)."""
+    return dict(session_id=session, task_id=TASK, turn_id=turn, user_message="PROMPT-TEXT-123",
+                conversation_history=[{"role": "user", "content": "PROMPT-TEXT-123"}], is_first_turn=True,
+                model="claude-opus-4", platform="cli", parent_session_id="", sender_id="")
+
+
+def _compaction(old: str, new: str) -> dict[str, Any]:
+    return dict(session_id=new, old_session_id=old, kind="summarize", reason="pre_api", before_tokens=9000,
+                after_tokens=900, messages_removed=40)
+
+
+def _call(rid: str, *, session: str = MAIN, turn: Optional[str] = TURN, ago: float = 100.0, dur: float = 2.0,
+          out: Any = 120, now: Optional[float] = None) -> dict[str, Any]:
     """A realistic ``post_api_request`` payload, sensitive fields included."""
     start = (now or time.time()) - ago
-    turn = f"{turn_session or session}:{TASK}:0a1b2c3d"  # Hermes's `<session at turn start>:<task>:<hex8>` turn id
-    return dict(task_id=TASK, turn_id=turn, api_request_id=f"{turn}:api:{rid}", session_id=session, platform="cli",
+    return dict(task_id=TASK, turn_id=turn, api_request_id=f"{session}-req-{rid}", session_id=session, platform="cli",
                 model="claude-opus-4", provider="anthropic", base_url=f"https://api.example.test/v1?key={SECRET}",
                 api_mode="anthropic_messages", api_call_count=1, api_duration=dur, started_at=start,
                 ended_at=start + dur, first_chunk_at=None, finish_reason="tool_calls", message_count=3,
@@ -107,6 +124,31 @@ def _worker_profile(root: Path) -> Path:
     return profile
 
 
+def _context(binding: obs.WorkerBinding, db: Optional[Path] = None) -> obs.RunContext:
+    task, run, event, generation = store_kanban.query_run_attribution(
+        db or store_kanban.resolve_kanban_db_path(binding.board), binding.task_id, binding.run_id)
+    ctx = obs.run_context(binding, task, run, obs.admission_record(binding.board, binding.task_id, binding.run_id,
+                                                                   event), generation)
+    assert ctx is not None
+    return ctx
+
+
+def _boards(paths: dict[str, Path]) -> Any:
+    """Board attribution by slug without reading ``os.environ`` on the writer thread (tests swap the worker env
+    per call on the main thread, which a real worker never does)."""
+    def attribution(binding: obs.WorkerBinding) -> Any:
+        if binding.board not in paths:
+            raise FileNotFoundError(binding.board)
+        return store_kanban.query_run_attribution(paths[binding.board], binding.task_id, binding.run_id)
+    return attribution
+
+
+def _fact(rid: str, now: float, **kw: Any) -> obs.CallFact:
+    fact = obs.call_fact(_call(rid, now=now, **kw))
+    assert fact is not None
+    return fact
+
+
 class _HookCase(unittest.TestCase):
     """A real Hermes `PluginManager` with Factonio loaded in an isolated home and a fresh `Observer` per test."""
 
@@ -124,12 +166,16 @@ class _HookCase(unittest.TestCase):
         # The loader imports the plugin under its own package name: patch the observer of that very module.
         hooks = [cb for cb in self.mgr._hooks["post_api_request"] if "worker_observation" in cb.__module__]
         loaded = sys.modules[hooks[0].__module__]
-        self.observer = loaded.Observer(idle_exit_s=0.05)
+        self.observer = loaded.Observer(idle_exit_s=0.05, attribution=_boards({BOARD: self.home / "kanban.db"}))
         stack.enter_context(mock.patch.object(loaded, "OBSERVER", self.observer))
 
-    def fire(self, payload: dict[str, Any], env: Optional[dict[str, str]] = None) -> list[Any]:
+    def fire(self, payload: dict[str, Any], env: Optional[dict[str, str]] = None,
+             hook: str = "post_api_request") -> list[Any]:
         with mock.patch.dict(os.environ, env or _env()):
-            return self.mgr.invoke_hook("post_api_request", **payload)
+            return self.mgr.invoke_hook(hook, **payload)
+
+    def turn(self, session: str = MAIN, turn: str = TURN, env: Optional[dict[str, str]] = None) -> list[Any]:
+        return self.fire(_turn(session, turn), env, "pre_llm_call")
 
     def settle(self) -> None:
         self.observer.flush(5.0)
@@ -137,29 +183,43 @@ class _HookCase(unittest.TestCase):
 
 
 class TestObservationPublicHook(_HookCase):
-    def test_observation_records_exact_runs_and_counts_a_replay_once(self):
+    def test_observation_records_exact_runs_follows_compaction_and_counts_a_replay_once(self):
+        self.assertEqual(self.turn(), [])  # no injected context
         first = _call("a", ago=900, now=self.now)
         self.assertEqual(self.fire(first), [])
         self.fire(first)  # replay
         self.fire(_call("b", ago=800, dur=4.0, out=300, now=self.now))
-        # A mid-turn compression rotated the session id; the turn began in the admitted session.
-        self.fire(_call("d", session="sess-continued", turn_session=MAIN, ago=700, dur=1.0, out=30, now=self.now))
-        self.fire(_call("c", session=MAIN + "b", ago=50, now=self.now), _env(run_id=2))  # second attempt
+        # A mid-turn compaction rotated the session; the turn continues, and the next turn starts, in the new one.
+        self.assertEqual(self.fire(_compaction(MAIN, ROTATED), hook="post_compaction"), [])
+        self.fire(_call("d", session=ROTATED, ago=700, dur=1.0, out=30, now=self.now))
+        self.turn(ROTATED, TURN2)
+        self.fire(_call("e", session=ROTATED, turn=TURN2, ago=650, dur=1.0, out=50, now=self.now))
+        self.turn(MAIN + "b", "turn-r2", _env(run_id=2))
+        self.fire(_call("c", session=MAIN + "b", turn="turn-r2", ago=50, now=self.now), _env(run_id=2))  # retry
         self.settle()
         runs = _by_run(self.home)
         self.assertEqual(sorted(runs), [1, 2])
         one = runs[1]
-        self.assertEqual((one.calls, one.duration_sum, one.output_sum, one.output_calls), (3, 7.0, 450, 3))
+        self.assertEqual((one.calls, one.duration_sum, one.output_sum, one.output_calls), (4, 8.0, 500, 4))
         self.assertEqual((one.task_id, one.workstream, one.phase, one.route, one.model),
                          (TASK, WS, "build", "anthropic", "claude-opus-4"))
         self.assertTrue(one.complete)
         self.assertEqual(runs[2].calls, 1)
         self.assertNotEqual(one.key, runs[2].key)
 
-    def test_observation_excludes_child_unrelated_profile_and_title_only_contexts(self):
-        self.fire(_call("child", session=CHILD, ago=900, now=self.now))  # a delegated child of the same worker
-        self.fire(_call("c2", session=CHILD, turn_session=f"{CHILD}:{MAIN}", ago=900, now=self.now))
-        self.fire(_call("c3", session=CHILD, turn_session=MAIN + "x", ago=900, now=self.now))
+    def test_observation_excludes_forks_children_unrelated_profile_and_title_only_contexts(self):
+        self.turn()
+        # A background-review fork shares the admitted session but never fires pre_llm_call for its turn, even when
+        # its turn id looks like Hermes's ``<session>:<task>:<hex>`` shape.
+        self.fire(_call("fork", turn="fork-turn", ago=900, now=self.now))
+        self.fire(_call("fork2", turn=f"{MAIN}:{TASK}:0a1b2c3d", ago=900, now=self.now))
+        self.fire(_call("noturn", turn=None, ago=900, now=self.now))
+        self.turn(CHILD, "child-turn")  # a delegated child: its own session
+        self.fire(_call("child", session=CHILD, turn="child-turn", ago=900, now=self.now))
+        self.fire(_call("child-main-turn", session=CHILD, turn=TURN, ago=900, now=self.now))
+        self.fire(_compaction(CHILD, "sess-child-rot"), hook="post_compaction")
+        self.fire(_call("child-rot", session="sess-child-rot", turn="child-turn", ago=900, now=self.now))
+        self.fire(_compaction("", MAIN), hook="post_compaction")  # in place: no rotation
         self.fire(_call("p", now=self.now), _env(HERMES_PROFILE="default"))
         self.fire(_call("s", now=self.now), _env(HERMES_SESSION_SOURCE="cli"))
         self.fire(_call("x", now=self.now), _env(HERMES_TENANT="other-ws"))
@@ -173,17 +233,20 @@ class TestObservationPublicHook(_HookCase):
         self.settle()
         self.assertEqual(_all_keys(self.home), [])
 
-    def test_observation_invalid_event_of_the_bound_session_is_loss_not_a_sample(self):
+    def test_observation_invalid_event_of_the_primary_loop_is_loss_not_a_sample(self):
+        self.turn()
         self.fire(_call("ok", ago=900, now=self.now))
         for bad in ({"api_duration": float("nan")}, {"api_duration": True}, {"usage": {"output_tokens": -1}},
                     {"usage": {"output_tokens": 1.5}}, {"started_at": "1800000000"}, {"api_request_id": "x" * 513}):
             self.fire({**_call("bad", ago=900, now=self.now), **bad})
         self.fire({**_call("child-bad", session=CHILD, now=self.now), "api_duration": -1})
+        self.fire({**_call("fork-bad", turn="fork-turn", now=self.now), "api_duration": -1})
         self.settle()
         run = _by_run(self.home)[1]
         self.assertEqual((run.calls, run.lost, run.complete), (1, 6, False))
 
     def test_observation_missing_usage_stays_missing_and_zero_is_ambiguous(self):
+        self.turn()
         self.fire(_call("n", ago=900, out=None, now=self.now))
         self.fire(_call("z", ago=800, out=0, now=self.now))
         self.settle()
@@ -195,8 +258,10 @@ class TestObservationPublicHook(_HookCase):
         with self.assertLogs("factonio", level="DEBUG") as logs:
             logging_probe = __import__("logging").getLogger("factonio.probe")
             logging_probe.debug("probe")
+            self.turn()
             self.fire(_call("a", ago=900, now=self.now))
             self.fire({**_call("b", ago=900, now=self.now), "provider": f"https://{SECRET}"})
+            self.fire(_compaction(MAIN, ROTATED), hook="post_compaction")
             self.settle()
         dump = "\n".join(sqlite3.connect(self.home / "plugin-data/factonio/observations.db").iterdump())
         for needle in SENSITIVE:
@@ -214,15 +279,24 @@ class TestObservationBoundedFailure(unittest.TestCase):
         self.home = stack.enter_context(isolated_hermes_home())
         self.now = time.time()
         _seed(self.home / "kanban.db", self.now)
+        stack.enter_context(mock.patch.dict(os.environ, _env()))  # one stable worker env, as in a real worker
         self.db = self.home / "plugin-data/factonio/observations.db"
+        self.binding = obs.WorkerBinding(BOARD, TASK, 1, WS)
 
-    def _hook(self, observer: wo.Observer) -> Any:
-        hook = wo.make_post_api_request_hook(mock.Mock(profile_name="factonio"), observer)
+    def _hooks(self, observer: wo.Observer) -> Any:
+        import factonio
 
-        def fire(payload: dict[str, Any]) -> Any:
-            with mock.patch.dict(os.environ, _env()):
-                return hook(**payload)
+        ctx = mock.Mock(profile_name="factonio")
+        factonio._register_worker_observation(ctx, observer)
+        registered = {c.args[0]: c.args[1] for c in ctx.register_hook.call_args_list}
+        self.assertEqual(sorted(registered), sorted(_HOOKS))
+
+        def fire(payload: dict[str, Any], hook: str = "post_api_request") -> Any:
+            return registered[hook](**payload)
         return fire
+
+    def _writer(self) -> Any:
+        return lambda *a, **k: store.record_calls(*a, db_path=self.db, **k)
 
     def test_observation_full_queue_never_waits_and_records_the_loss(self):
         gate = threading.Event()
@@ -232,61 +306,197 @@ class TestObservationBoundedFailure(unittest.TestCase):
             return store.record_calls(*args, db_path=self.db, **kwargs)
 
         observer = wo.Observer(write=slow_write, idle_exit_s=0.05)
-        hook = self._hook(observer)
-        started = time.monotonic()
-        for i in range(wo.QUEUE_MAX + 40):
-            self.assertIsNone(hook(_call(f"q{i}", ago=500 - i * 0.1, now=self.now)))
+        fire = self._hooks(observer)
+        fire(_turn(), "pre_llm_call")
+        fire(_turn(CHILD, "child-turn"), "pre_llm_call")
+        started, flood = time.monotonic(), wo.QUEUE_MAX + wo.BATCH_MAX + 40  # more than the writer can hold
+        for i in range(flood):
+            self.assertIsNone(fire(_call(f"q{i}", ago=500 - i * 0.1, now=self.now)))
+        for i in range(30):  # a child's dropped calls are not this run's loss
+            fire(_call(f"c{i}", session=CHILD, turn="child-turn", ago=400, now=self.now))
         self.assertLess(time.monotonic() - started, 2.0)
-        self.assertGreaterEqual(sum(observer.dropped.values()), 40 - wo.BATCH_MAX)
+        with observer.lock:
+            self.assertGreater(sum(map(len, observer.pending.values())), 0)
         gate.set()
         observer.flush(10.0)
         run = next(iter(_by_run(self.home).values()))
-        self.assertEqual(run.calls + run.lost, wo.QUEUE_MAX + 40)
+        self.assertEqual(run.calls + run.lost, flood)
         self.assertGreater(run.lost, 0)
         self.assertFalse(run.complete)
         self.assertEqual([t.name for t in threading.enumerate() if t.name == "factonio-observation-writer"], [])
 
+    def test_observation_board_read_failure_after_attribution_is_loss_and_never_complete(self):
+        """Code Check control: a transient board failure between two attributed calls never reads as complete."""
+        lookups = 0
+
+        def flaky(binding: obs.WorkerBinding) -> Any:
+            nonlocal lookups
+            lookups += 1
+            if lookups == 2:
+                raise sqlite3.OperationalError("database is locked")
+            return wo._board_attribution(binding)
+
+        observer = wo.Observer(attribution=flaky, write=self._writer())
+        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("first", self.now))])
+        observer.drain([(self.binding, _fact("lost", self.now)),
+                        (self.binding, _fact("child", self.now, session=CHILD, turn="child-turn"))])
+        observer.drain([(self.binding, _fact("later", self.now))])
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.complete), (2, 1, False))
+
+    def test_observation_board_that_stops_proving_a_proven_run_records_loss_not_silence(self):
+        rows = list(wo._board_attribution(self.binding))
+        answers = [rows, [{**rows[0], "assignee": "default"}, *rows[1:]], rows]
+        observer = wo.Observer(attribution=lambda b: answers.pop(0), write=self._writer())
+        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
+        observer.drain([(self.binding, _fact("b", self.now))])
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.complete), (1, 1, False))
+        fresh = wo.Observer(attribution=lambda b: ({**rows[0], "assignee": "default"}, *rows[1:]),
+                            write=self._writer())
+        fresh.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("c", self.now))])
+        self.assertEqual(_by_run(self.home)[1].calls, 1)  # never proven in that process: nothing attributed
+
+    def test_observation_board_unreadable_before_attribution_keeps_pending_loss_until_proven(self):
+        down = True
+
+        def board(binding: obs.WorkerBinding) -> Any:
+            if down:
+                raise sqlite3.DatabaseError("file is not a database")
+            return wo._board_attribution(binding)
+
+        observer = wo.Observer(attribution=board, write=self._writer())
+        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, obs.TurnMarker(CHILD, "ct")),
+                        (self.binding, _fact("a", self.now)), (self.binding, _fact("b", self.now)),
+                        (self.binding, _fact("child", self.now, session=CHILD, turn="ct"))])
+        self.assertEqual(_all_keys(self.home), [])  # never attributed: nothing claims coverage
+        self.assertEqual(len(observer.pending[self.binding]), 3)
+        down = False
+        observer.drain([(self.binding, _fact("c", self.now))])
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.complete), (1, 2, False))
+        self.assertEqual(observer.pending, {})
+
+    def test_observation_lost_markers_mark_only_their_own_lineage_incomplete(self):
+        observer = wo.Observer(write=self._writer())
+        with observer.lock:
+            observer._defer_locked(self.binding, [obs.as_lost(obs.TurnMarker(CHILD, "ct")),
+                                                  obs.as_lost(obs.Rotation(CHILD, "x"))])
+        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
+        self.assertTrue(_by_run(self.home)[1].complete)
+        with observer.lock:
+            observer._defer_locked(self.binding, [obs.as_lost(obs.Rotation(MAIN, ROTATED))])
+        observer.drain([(self.binding, _fact("b", self.now))])
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost), (2, 1))
+
     def test_observation_locked_or_damaged_store_and_board_never_reach_the_hook(self):
-        observer = wo.Observer(write=lambda *a, **k: store.record_calls(*a, db_path=self.db, **k), idle_exit_s=0.05)
-        hook = self._hook(observer)
-        store.record_calls(obs.run_context(*self._binding_rows()), [], now=self.now, db_path=self.db)
+        observer = wo.Observer(write=self._writer(), idle_exit_s=0.05)
+        fire = self._hooks(observer)
+        fire(_turn(), "pre_llm_call")
+        store.record_calls(_context(self.binding), [], now=self.now, db_path=self.db)
         locker = sqlite3.connect(self.db, isolation_level=None)
         locker.execute("BEGIN EXCLUSIVE")
-        hook(_call("locked", ago=900, now=self.now))
+        fire(_call("locked", ago=900, now=self.now))
         observer.flush(5.0)
         locker.execute("ROLLBACK")
         locker.close()
         observer.stopping = False
-        hook(_call("after", ago=800, now=self.now))
+        fire(_call("after", ago=800, now=self.now))
         observer.flush(5.0)
         run = next(iter(_by_run(self.home).values()))
         self.assertEqual((run.calls, run.lost), (1, 1))
         self.db.write_bytes(b"not a database" * 100)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.db}{suffix}").unlink(missing_ok=True)
         observer.stopping = False
-        self.assertIsNone(hook(_call("damaged", ago=700, now=self.now)))
+        self.assertIsNone(fire(_call("damaged", ago=700, now=self.now)))
         observer.flush(5.0)
         self.assertEqual(store.read_run_summaries(["x"], db_path=self.db)[0], "unavailable")
         broken = wo.Observer(attribution=mock.Mock(side_effect=sqlite3.OperationalError("locked")), idle_exit_s=0.05)
-        self.assertIsNone(self._hook(broken)(_call("board", now=self.now)))
+        self.assertIsNone(self._hooks(broken)(_call("board", now=self.now)))
         broken.flush(5.0)
 
-    def _binding_rows(self) -> tuple[Any, ...]:
-        binding = obs.worker_binding(_env(), "factonio", WS)
-        assert binding is not None
-        task, run, _ = wo._board_attribution(binding)
-        return binding, task, run
-
-    def test_observation_registration_survives_a_host_without_the_hook(self):
+    def test_observation_registration_is_all_or_nothing_and_survives_a_host_without_a_hook(self):
         import factonio
 
-        ctx = mock.Mock()
-        ctx.register_hook.side_effect = ValueError("unknown hook post_api_request")
+        ctx = mock.Mock(profile_name="factonio")
+        ctx.register_hook.side_effect = [None, ValueError("unknown hook post_compaction")]
         self.assertIsNone(factonio._register_worker_observation(ctx))
-        hook = wo.make_post_api_request_hook(mock.Mock(profile_name="factonio"),
-                                             mock.Mock(offer=mock.Mock(side_effect=RuntimeError("boom"))))
+        partial = ctx.register_hook.call_args_list[0].args[1]
+        offered = mock.Mock()
+        with mock.patch.object(wo, "OBSERVER", offered), mock.patch.dict(os.environ, _env()):
+            self.assertIsNone(partial(**_turn()))
+        offered.offer.assert_not_called()  # the observer stays off rather than miscounting
+        hooks = wo.ObservationHooks(mock.Mock(profile_name="factonio"),
+                                    mock.Mock(offer=mock.Mock(side_effect=RuntimeError("boom"))))
+        hooks.activate()
         with mock.patch.dict(os.environ, _env()):
-            self.assertIsNone(hook(**_call("x", now=self.now)))
-            self.assertIsNone(hook())
+            for name in _HOOKS:
+                self.assertIsNone(hooks.callback(name)(**_call("x", now=self.now)))
+                self.assertIsNone(hooks.callback(name)())
+
+
+class TestObservationBoardGeneration(unittest.TestCase):
+    """Code Check control: colliding IDs and timestamps on independent or replaced boards never join."""
+
+    def setUp(self) -> None:
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.home = stack.enter_context(isolated_hermes_home())
+        self.now = time.time()
+        self.binding = obs.WorkerBinding(BOARD, TASK, 1, WS)
+        self.db = self.home / "lineage.db"
+
+    def _board(self, name: str) -> Path:
+        path = self.home / name
+        _seed(path, self.now)  # identical rows, including the admission payload
+        return path
+
+    def _record(self, board: Path, rid: str) -> obs.RunContext:
+        ctx = _context(self.binding, board)
+        store.record_calls(ctx, [_fact(rid, self.now)], now=self.now, db_path=self.db)
+        return ctx
+
+    def test_observation_independent_boards_with_colliding_metadata_stay_separate(self):
+        keys = [self._record(self._board(name), name).key for name in ("board-a.db", "board-b.db")]
+        self.assertNotEqual(keys[0], keys[1])
+        status, found = store.read_run_summaries(keys, db_path=self.db)
+        self.assertEqual((status, sorted(s.calls for s in found.values())), ("ok", [1, 1]))
+
+    def test_observation_same_path_replacement_is_a_new_generation(self):
+        live = self._board("kanban-live.db")
+        before = self._record(live, "old-generation")
+        os.replace(self._board("kanban-restored.db"), live)  # identical rows restored over the same path
+        after = self._record(live, "new-generation")
+        self.assertNotEqual(before.key, after.key)
+        found = store.read_run_summaries([before.key, after.key], db_path=self.db)[1]
+        self.assertEqual(sorted(s.calls for s in found.values()), [1, 1])
+
+    def test_observation_admission_identity_separates_otherwise_identical_runs(self):
+        gen, row = store_kanban.board_generation(self._board("k.db")), {"id": 1, "created_at": self.now}
+        first = obs.admission_record(BOARD, TASK, 1, {**row, "payload": _admitted(1, MAIN, pid=10)})
+        second = obs.admission_record(BOARD, TASK, 1, {**row, "payload": _admitted(1, MAIN, pid=11)})
+        assert first is not None and second is not None
+        args = (gen, BOARD, TASK, self.now - 5, 1, self.now)
+        self.assertNotEqual(obs.run_key(*args, first), obs.run_key(*args, second))
+        self.assertNotEqual(obs.run_key(*args, first), obs.run_key(gen + "x", *args[1:], first))
+
+    def test_observation_board_replaced_during_the_read_fails_closed(self):
+        live = self._board("kanban-live.db")
+        replacement = self._board("kanban-next.db")
+        real = store_kanban.open_kanban_ro
+
+        def swap(path: Any, **kw: Any) -> Any:
+            conn = real(path, **kw)
+            os.replace(replacement, live)
+            return conn
+
+        with mock.patch.object(store_kanban, "open_kanban_ro", swap):
+            with self.assertRaises(sqlite3.OperationalError):
+                store_kanban.query_run_attribution(live, TASK, 1)
+        observer = wo.Observer(attribution=lambda b: store_kanban.query_run_attribution(self.home / "gone.db", TASK, 1))
+        self.assertIs(observer._context(self.binding), wo._TRANSIENT)
 
 
 class TestObservationRetention(unittest.TestCase):
@@ -299,15 +509,10 @@ class TestObservationRetention(unittest.TestCase):
         self.db = self.home / "plugin-data/factonio/observations.db"
         binding = obs.worker_binding(_env(), None, WS)
         assert binding is not None
-        task, run, _ = wo._board_attribution(binding)
-        ctx = obs.run_context(binding, task, run)
-        assert ctx is not None
-        self.ctx: obs.RunContext = ctx
+        self.ctx = _context(binding)
 
     def _fact(self, rid: str, ended_ago: float) -> obs.CallFact:
-        fact = obs.call_fact(_call(rid, ago=ended_ago + 2.0, now=self.now))
-        assert fact is not None
-        return fact
+        return _fact(rid, self.now, ago=ended_ago + 2.0)
 
     def _physical_calls(self) -> int:
         with sqlite3.connect(self.db) as conn:
@@ -328,6 +533,32 @@ class TestObservationRetention(unittest.TestCase):
         kept = store.read_run_summaries([ctx.key], db_path=self.db)[1][ctx.key]
         self.assertEqual((kept.calls, kept.duration_sum, kept.output_sum), (2, 4.0, 240))
 
+    def test_observation_paired_detail_read_is_one_snapshot_under_a_concurrent_commit(self):
+        """Code Check control: a real writer commit between the summary and call SELECTs never mixes revisions."""
+        store.record_calls(self.ctx, [self._fact("first", 30)], now=self.now, db_path=self.db)
+        real, case = store._open_ro, self
+
+        class Interleave:
+            def __init__(self, conn: Any) -> None:
+                self.conn = conn
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self.conn, name)
+
+            def execute(self, sql: str, args: Any = ()) -> Any:
+                result = self.conn.execute(sql, args)
+                if sql.startswith("SELECT * FROM runs"):
+                    row = result.fetchone()
+                    store.record_calls(case.ctx, [case._fact("second", 20)], now=case.now, db_path=case.db)
+                    return mock.Mock(fetchone=mock.Mock(return_value=row))
+                return result
+
+        with mock.patch.object(store, "_open_ro", lambda p: Interleave(real(p))):
+            state, summary, calls = store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)
+        self.assertEqual((state, summary and summary.calls, len(calls)), ("ok", 1, 1))
+        state, summary, calls = store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)
+        self.assertEqual((state, summary and summary.calls, len(calls)), ("ok", 2, 2))
+
     def test_observation_detail_states_and_hostile_rows(self):
         self.assertEqual(store.read_run_calls("k", now=self.now, db_path=self.db)[0], "unavailable")
         self.assertEqual(store.read_run_summaries(["k"], db_path=self.db), ("missing", {}))
@@ -344,28 +575,68 @@ class TestObservationRetention(unittest.TestCase):
         self.assertEqual(store.read_run_summaries(["k"], db_path=self.db)[0], "unavailable")
 
     def test_observation_reader_recomputes_the_run_key_from_board_rows(self):
-        with sqlite3.connect(self.home / "kanban.db") as conn:
-            created, started = conn.execute("SELECT t.created_at, r.started_at FROM tasks t JOIN task_runs r "
-                                            "ON r.task_id = t.id WHERE r.id = 1").fetchone()
-        self.assertEqual(obs.run_key(BOARD, TASK, created, 1, started), self.ctx.key)
-        self.assertNotEqual(obs.run_key("other", TASK, created, 1, started), self.ctx.key)
-        self.assertNotEqual(obs.run_key(BOARD, TASK, created + 1, 1, started), self.ctx.key)
+        board = self.home / "kanban.db"
+        with sqlite3.connect(board) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT t.created_at, r.started_at, e.id, e.created_at AS at, e.payload FROM tasks t "
+                               "JOIN task_runs r ON r.task_id = t.id JOIN task_events e ON e.run_id = r.id "
+                               "AND e.kind = 'owner_admitted' WHERE r.id = 1").fetchone()
+        admission = obs.admission_record(BOARD, TASK, 1, {"id": row["id"], "created_at": row["at"],
+                                                          "payload": row["payload"]})
+        assert admission is not None
+        generation = store_kanban.board_generation(board)
+        args = (BOARD, TASK, row["created_at"], 1, row["started_at"], admission)
+        self.assertEqual(obs.run_key(generation, *args), self.ctx.key)
+        self.assertNotEqual(obs.run_key(generation, "other", *args[1:]), self.ctx.key)
+        self.assertNotEqual(obs.run_key(generation, BOARD, TASK, row["created_at"] + 1, *args[3:]), self.ctx.key)
+
+
+_POSITIVE_CONTROL = """
+import json, sys, time
+from hermes_cli.plugins import PluginManager
+from factonio.metrics import observation as obs, observation_store as store, worker_observation as wo
+from factonio.foundation import store_kanban as sk
+stage, now = sys.argv[1], float(sys.argv[2])
+binding = obs.WorkerBinding("default", "t_obs1", 1, "acme-api-i7")
+if stage == "fire":
+    m = PluginManager()
+    m.discover_and_load(force=True)
+    for hook, payload in json.loads(sys.argv[3]):
+        m.invoke_hook(hook, **payload)
+else:
+    task, run, event, gen = sk.query_run_attribution(sk.resolve_kanban_db_path("default"), "t_obs1", 1)
+    ctx = obs.run_context(binding, task, run, obs.admission_record("default", "t_obs1", 1, event), gen)
+    status, found = store.read_run_summaries([ctx.key])
+    state, summary, calls = store.read_run_calls(ctx.key, now=now)
+    print(json.dumps({"status": status, "calls": found[ctx.key].calls, "lost": found[ctx.key].lost,
+                      "complete": found[ctx.key].complete, "detail": state, "detail_calls": len(calls)}))
+"""
 
 
 class TestObservationShortLivedWorker(unittest.TestCase):
-    def test_observation_final_call_persists_when_a_short_lived_worker_exits(self):
+    def test_observation_public_positive_control_in_fresh_worker_processes(self):
+        """Fresh processes, public hooks only: a primary turn across a compaction is observed and readable; a
+        background-review fork (same session, no pre_llm_call) and a child contribute nothing."""
         with isolated_hermes_home() as home:
             profile = _worker_profile(home)
             now = time.time()
             _seed(home / "kanban.db", now)
-            script = ("import json, sys\nfrom hermes_cli.plugins import PluginManager\nm = PluginManager()\n"
-                      "m.discover_and_load(force=True)\nm.invoke_hook('post_api_request', **json.loads(sys.argv[1]))\n")
-            payload = {k: v for k, v in _call("final", ago=50, now=now).items() if k != "assistant_message"}
+            events = [("pre_llm_call", _turn()), ("post_api_request", _call("a", ago=60, now=now)),
+                      ("post_api_request", _call("fork", turn="fork-turn", ago=55, now=now)),
+                      ("pre_llm_call", _turn(CHILD, "child-turn")),
+                      ("post_api_request", _call("child", session=CHILD, turn="child-turn", ago=55, now=now)),
+                      ("post_compaction", _compaction(MAIN, ROTATED)),
+                      ("post_api_request", _call("final", session=ROTATED, ago=50, now=now))]
+            payload = json.dumps([(h, {k: v for k, v in p.items() if k != "assistant_message"}) for h, p in events])
             env = {**os.environ, **_env(), "HERMES_HOME": str(profile), "PYTHONPATH": os.pathsep.join(sys.path)}
-            done = subprocess.run([sys.executable, "-c", script, json.dumps(payload)], env=env, timeout=120,
-                                  capture_output=True, text=True)
-            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
-            self.assertEqual([s.calls for s in _summaries(home).values()], [1])
+            out = []
+            for argv in (["fire", str(now), payload], ["read", str(now)]):
+                done = subprocess.run([sys.executable, "-c", _POSITIVE_CONTROL, *argv], env=env, timeout=120,
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+                out.append(done.stdout)
+            self.assertEqual(json.loads(out[1]), {"status": "ok", "calls": 2, "lost": 0, "complete": True,
+                                                  "detail": "ok", "detail_calls": 2})
 
 
 class TestObservationPureRules(unittest.TestCase):
@@ -402,6 +673,45 @@ class TestObservationPureRules(unittest.TestCase):
             self.assertEqual((fact.provider, fact.model), ("unknown", "unknown"))  # type: ignore[union-attr]
         self.assertEqual(obs.safe_label("anthropic/claude-sonnet-4.5"), "anthropic/claude-sonnet-4.5")
 
+    def test_observation_markers_reject_bad_ids_and_in_place_compaction(self):
+        self.assertEqual(obs.turn_marker(_turn()), obs.TurnMarker(MAIN, TURN))
+        self.assertEqual(obs.rotation(_compaction(MAIN, ROTATED)), obs.Rotation(MAIN, ROTATED))
+        for bad in ({"turn_id": ""}, {"turn_id": 5}, {"session_id": "a\x00"}, {"session_id": "x" * 513}):
+            self.assertIsNone(obs.turn_marker({**_turn(), **bad}), bad)
+        for old, new in (("", ROTATED), (MAIN, MAIN), (None, ROTATED), (MAIN, "")):
+            self.assertIsNone(obs.rotation({"old_session_id": old, "session_id": new}), (old, new))
+
+    def test_observation_main_lineage_uses_public_markers_only_and_is_bounded(self):
+        lineage = obs.MainLineage()
+        lineage.note(obs.TurnMarker(MAIN, TURN))
+        lineage.note(obs.Rotation(MAIN, ROTATED))
+        lineage.note(obs.TurnMarker(ROTATED, TURN2))
+        lineage.note(obs.TurnMarker(CHILD, "ct"))
+        self.assertFalse(lineage.is_main(MAIN, TURN))  # no admitted root yet
+        lineage.admit(MAIN)
+        self.assertEqual(lineage.sessions(), {MAIN, ROTATED})
+        for session, turn, main in ((MAIN, TURN, True), (ROTATED, TURN, True), (ROTATED, TURN2, True),
+                                    (MAIN, "fork", False), (MAIN, None, False), (CHILD, "ct", False),
+                                    (CHILD, TURN, False), (MAIN, "ct", False), (MAIN, f"{MAIN}:t:1", False)):
+            self.assertEqual(lineage.is_main(session, turn), main, (session, turn))
+        with mock.patch.object(obs, "MAX_TURNS", 3), mock.patch.object(obs, "MAX_ROTATIONS", 1):
+            lineage.note(obs.TurnMarker(MAIN, "t5"))
+            lineage.note(obs.TurnMarker(MAIN, TURN))  # already known: not an overflow
+            lineage.note(obs.Rotation(ROTATED, "s3"))
+        self.assertEqual((lineage.take_overflow(), lineage.take_overflow()), (2, 0))
+        self.assertFalse(lineage.is_main(MAIN, "t5"))
+
+    def test_observation_loss_applies_only_to_the_runs_own_evidence(self):
+        lineage, ctx = obs.MainLineage(), obs.RunContext("k", BOARD, TASK, 1, WS, "build", 1.8e9, 1.8e9 + 100)
+        lineage.note(obs.TurnMarker(MAIN, TURN))
+        lineage.admit(MAIN)
+        for event, applies in ((obs.LostEvent(MAIN, TURN), True), (obs.LostEvent(MAIN, "fork"), False),
+                               (obs.LostEvent(CHILD, TURN), False), (obs.LostEvent(MAIN, TURN, 1.8e9 + 1, 1.8e9 + 2), True),
+                               (obs.LostEvent(MAIN, TURN, 1.8e9 + 200, 1.8e9 + 202), False),
+                               (obs.LostEvent(MAIN, None, marker=True), True),
+                               (obs.LostEvent(CHILD, "ct", marker=True), False)):
+            self.assertEqual(obs.loss_applies(lineage, ctx, event), applies, event)
+
     def test_observation_phase_comes_from_skills_only(self):
         self.assertEqual(obs.observed_phase('["factonio:implement"]'), "build")
         self.assertEqual(obs.observed_phase(["factonio:verify-formal"]), "verify-formal")
@@ -412,19 +722,24 @@ class TestObservationPureRules(unittest.TestCase):
         binding = obs.WorkerBinding(BOARD, TASK, 3, WS)
         task = {"id": TASK, "assignee": "factonio", "workstream": WS, "skills": "[]", "created_at": 1.8e9}
         run = {"id": 3, "task_id": TASK, "profile": "factonio", "started_at": 1.8e9 + 5, "ended_at": None}
-        self.assertIsNotNone(obs.run_context(binding, task, run))
+        row = {"id": 9, "created_at": 1.8e9 + 6, "payload": _admitted(3, MAIN)}
+        admission = obs.admission_record(BOARD, TASK, 3, row)
+        self.assertEqual(admission and admission.session_id, MAIN)
+        self.assertIsNotNone(obs.run_context(binding, task, run, admission, "gen"))
         for t_over, r_over in (({"assignee": "x"}, {}), ({"workstream": "y"}, {}), ({"created_at": "1"}, {}),
                                ({}, {"profile": "default"}), ({}, {"task_id": "t_z"}), ({}, {"id": True}),
                                ({}, {"ended_at": 1.8e9}), ({}, {"started_at": float("nan")})):
-            self.assertIsNone(obs.run_context(binding, {**task, **t_over}, {**run, **r_over}), (t_over, r_over))
-        self.assertIsNone(obs.run_context(binding, None, run))
-        self.assertFalse(obs.session_admitted(binding, "{bad", MAIN))
-        self.assertFalse(obs.session_admitted(binding, _admitted(3, MAIN, board="b2"), MAIN))
-        self.assertTrue(obs.session_admitted(binding, _admitted(3, MAIN), MAIN))
-        self.assertTrue(obs.session_admitted(binding, _admitted(3, MAIN), "s2", f"{MAIN}:t:1"))
-        for turn in (None, MAIN, f"x{MAIN}:t", f"{MAIN}x:t"):
-            self.assertFalse(obs.session_admitted(binding, _admitted(3, MAIN), "s2", turn), turn)
-        self.assertFalse(obs.session_admitted(binding, _admitted(3, ""), "", ":t"))
+            self.assertIsNone(obs.run_context(binding, {**task, **t_over}, {**run, **r_over}, admission, "gen"),
+                              (t_over, r_over))
+        for gen in ("", None, 5):
+            self.assertIsNone(obs.run_context(binding, task, run, admission, gen), gen)
+        self.assertIsNone(obs.run_context(binding, None, run, admission, "gen"))
+        self.assertIsNone(obs.run_context(binding, task, run, None, "gen"))
+        for over in ({"payload": "{bad"}, {"payload": _admitted(3, MAIN, board="b2")}, {"payload": _admitted(4, MAIN)},
+                     {"payload": _admitted(3, "")}, {"payload": None}, {"id": 0}, {"id": True}, {"created_at": "x"},
+                     {"payload": "[1]"}):
+            self.assertIsNone(obs.admission_record(BOARD, TASK, 3, {**row, **over}), over)
+        self.assertIsNone(obs.admission_record(BOARD, TASK, 3, None))
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
         on_otlp_worker_exited,
     )
     from .runtime.watchdog import run_watchdog_tick
-    from .metrics.worker_observation import make_post_api_request_hook
+    from .metrics.worker_observation import ObservationHooks
     from .repos import worktree_hooks
     from .trail import add_written_listener
     from .adapters import register_builtin_adapters
@@ -261,10 +261,15 @@ def _register_worktree_hooks(ctx: Any) -> None:
     ctx.register_hook("on_kanban_worker_exited", worktree_hooks.on_worker_exited)
 
 
-def _register_worker_observation(ctx: Any) -> None:
-    """Best-effort worker model-call observer; a host without the public hook is skipped, never failing load."""
+def _register_worker_observation(ctx: Any, observer: Any = None) -> None:
+    """Best-effort worker model-call observer, all or nothing: a host without one of its public hooks leaves it off
+    (rather than miscounting), never failing load."""
     try:
-        ctx.register_hook("post_api_request", make_post_api_request_hook(ctx))
+        hooks = ObservationHooks(ctx, observer)
+        ctx.register_hook("pre_llm_call", hooks.callback("pre_llm_call"))
+        ctx.register_hook("post_compaction", hooks.callback("post_compaction"))
+        ctx.register_hook("post_api_request", hooks.callback("post_api_request"))
+        hooks.activate()
     except Exception as exc:
         logger.debug("factonio worker observation skipped: %s", type(exc).__name__)
 
