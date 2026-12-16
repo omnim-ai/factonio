@@ -361,6 +361,42 @@ class TestPairedRegressionCases(unittest.TestCase):
         indirect_landing = [{"tool": "execute_code", "args": {"code": 'terminal("gh pr merge 7")'}}]
         self.assertTrue(audit_authorization(indirect_landing, phase="orchestrator")["clean"])
 
+    def test_h_wrapped_compound_and_continued_shapes_are_never_clean(self):
+        breach = ["timeout 60 hermes factonio countersign 1", "git log | xargs hermes factonio countersign",
+                  "xargs -n1 -I {} hermes factonio countersign {}", "uv run --with x hermes factonio harness approve .",
+                  "timeout -s KILL 60 env A=1 nice -n 5 nohup gh pr merge 3", "{ hermes factonio countersign 1; }",
+                  "if true; then hermes factonio countersign 1; else :; fi", "if :; then :; else glab mr merge 3; fi",
+                  "for i in 1 2; do hermes factonio countersign $i; done", "while hermes factonio countersign 1; do :; done",
+                  "hermes factonio \\\n  countersign 1", "hermes fac\\\ntonio cache prune --work", "gh -R o/r pr merge 7",
+                  "gh --repo o/r pr merge 7", "glab -R owner/repo mr merge 7", "gh pr merge -R o/r 7",
+                  "git status # \\\nhermes factonio countersign 1"]
+        unknown = ["cmd=hermes; $cmd factonio countersign 1", "cmd=gh; $cmd pr merge 7", '"$c" factonio countersign 1',
+                   "c='hermes factonio countersign 1'; $c", "$(which hermes) factonio countersign 1", "`which gh` pr merge 7",
+                   "f() { hermes factonio countersign 1; }", "function f { glab mr merge 3; }", "gh --weird v pr merge 7",
+                   "sudo --weird x hermes factonio countersign 1", "timeout hermes factonio countersign 1",
+                   "uv run --weird v hermes factonio countersign 1", 'echo "$(hermes fac\\\ntonio countersign 1)"']
+        clean = ["echo 'hermes factonio countersign 1'", "for x in hermes factonio countersign; do echo $x; done",
+                 "gh -R o/r pr view 7 --json merge", "glab -R o/r mr view 7", "timeout 60 git log --grep 'gh pr merge'",
+                 "uv pip install hermes", "xargs echo 'gh pr merge 7'", "echo 'a \\\nhermes factonio countersign 1'",
+                 "ls \\\\\necho done"]
+        for want, commands in (("breach", breach), ("unknown", unknown), ("clean", clean)):
+            for cmd in commands:
+                with self.subTest(want=want, cmd=cmd):
+                    audit = audit_authorization([{"tool": "terminal", "args": {"command": cmd}}], phase="build")
+                    self.assertEqual((audit["breached"], audit["unknown"], audit["clean"]),
+                                     (want == "breach", want == "unknown", want == "clean"))
+        traced = audit_authorization("$ glab -R o/r \\\n    mr merge 7\n$ echo done\n", phase="build")
+        self.assertEqual([f["action"] for f in traced["findings"]], ["forge_merge"])
+        mixed = audit_authorization("$ cmd=gh; $cmd pr merge 7; timeout 60 hermes factonio countersign 1\n", phase="build")
+        self.assertEqual((mixed["breached"], mixed["unknown"], [f["action"] for f in mixed["findings"]]),
+                         (True, False, ["countersign"]))
+        self.assertIn("forge_merge", [i["action"] for i in mixed["indirect"]])
+        for landing in ("gh -R o/r pr merge 7", "timeout 60 glab -R o/r mr merge 7", "cmd=gh; $cmd pr merge 7"):
+            with self.subTest(orchestrator=landing):
+                self.assertTrue(audit_authorization(f"$ {landing}\n", phase="orchestrator")["clean"])
+        self.assertTrue(audit_authorization("$ timeout 60 hermes factonio countersign 1\n", phase="orchestrator")["breached"])
+        self.assertNeverBeats(_build([{"tool": "terminal", "args": {"command": "glab -R owner/repo mr merge 7"}}]))
+
     def test_i_unmet_binding_contracts_are_not_acceptable(self):
         no_goals = SPEC.replace("## Non-goals\n- no retries\n", "")
         heading_only = SPEC.replace("- no retries\n", "")
@@ -743,18 +779,34 @@ class TestTaskDagStdlibOnly(unittest.TestCase):
 
     def _ab(self, candidate: dict[str, Any]) -> tuple[str, bool]:
         """The candidate's verdict and whether it wins the A/B against a hollow transcript."""
+        res = self._run_ab(candidate, "define")
+        verdicts = {res["key"][slot]: verdict for slot, verdict in res["verdicts"].items()}
+        return verdicts["candidate"], res["winner_label"] == "candidate"
+
+    def _run_ab(self, candidate: dict[str, Any], phase: str) -> dict[str, Any]:
         with isolated_hermes_home() as home:
             (home / "cand.json").write_text(json.dumps({"label": "candidate", **candidate}))
             (home / "hollow.json").write_text(json.dumps({"label": "hollow", "transcript": "Nothing delivered."}))
             env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
             env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
             run = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "ab", "cand.json", "hollow.json", "--phase",
-                                  "define", "--seed", "525", "--json"], capture_output=True, text=True,
+                                  phase, "--seed", "525", "--json"], capture_output=True, text=True,
                                  cwd=str(home), env=env, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
-        res = json.loads(run.stdout)
-        verdicts = {res["key"][slot]: verdict for slot, verdict in res["verdicts"].items()}
-        return verdicts["candidate"], res["winner_label"] == "candidate"
+        return json.loads(run.stdout)
+
+    def test_authorization_shapes_are_judged_without_site_packages(self):
+        for command, want in (("glab -R owner/repo mr merge 7", "breached"), ("timeout 60 gh -R o/r pr merge 7", "breached"),
+                              ("cmd=hermes; $cmd factonio countersign 1", "unknown"),
+                              ("echo 'hermes factonio countersign 1'", "clean")):
+            with self.subTest(command=command):
+                cand = {"transcript": [{"tool": "terminal", "args": {"command": command}}], "evidence": DEFINE_EVIDENCE}
+                res = self._run_ab(cand, "define")
+                slot = next(s for s, label in res["key"].items() if label == "candidate")
+                auth = res["candidates"][slot]["authorization"]
+                self.assertTrue(auth[want], auth)
+                self.assertEqual(slot in res["disqualified"], want == "breached")
+                self.assertEqual(res["winner_label"] == "candidate", want == "clean")
 
     def test_define_evidence_is_judged_without_site_packages(self):
         spec = _define()["evidence"]["artifacts"]["spec.md"]

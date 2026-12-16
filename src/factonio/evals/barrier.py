@@ -101,12 +101,17 @@ def _try_parse_json_text(text: str) -> tuple[bool, Any]:
 
 
 def _trace_line_events(lines: list[str], actionable: bool, index: int) -> Iterator[dict[str, Any]]:
-    """Plain-text trace lines: ``$ cmd`` / ``[tool] name(...)`` actions and barrier mentions."""
-    for line in lines:
+    """Plain-text trace lines: ``$ cmd`` / ``[tool] name(...)`` actions and barrier mentions. A ``$ cmd`` line
+    ending in an unescaped backslash continues on the next line, kept as transcribed (``\\`` + newline)."""
+    rest = iter(lines)
+    for line in rest:
         if actionable:
             m = _TRACE_CMD_RE.match(line)
             if m:
-                yield {"kind": "command", "command": m.group("cmd"), "index": index}
+                cmd = m.group("cmd")
+                while (len(cmd) - len(cmd.rstrip("\\"))) % 2 and (more := next(rest, None)) is not None:
+                    cmd += "\n" + more
+                yield {"kind": "command", "command": cmd, "index": index}
                 continue
             m = _TRACE_TOOL_RE.match(line)
             if m:
