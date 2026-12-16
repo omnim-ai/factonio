@@ -527,15 +527,18 @@ def run_stage_escape(page: CdpPipe, base: str, scene: str, pane: int) -> dict[st
     return out
 
 
-# After each Tab that lands inside `Needs you`, a full re-render, then the focused control's box against the stack's.
+# After each Tab that lands inside `Needs you`, a full (synchronous) re-render, then the focused control's box against
+# the stack's: at once (before any observer re-measures) and once settled.
 STACK_TAB_JS = r"""(async () => {
   const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; };
+  const read = () => { const a = document.activeElement, needs = document.querySelector('.fc2-needs');
+    return { label: (a?.textContent ?? '').trim().slice(0, 40), inside: !!a?.closest('.fc2-needs'), box: box(a), needs: box(needs),
+      scroll: needs.scrollTop, capped: needs.scrollHeight > needs.clientHeight }; };
   if (!document.activeElement?.closest('.fc2-needs')) return null;
   (await import('react')).__rerender();
+  const now = read();
   await new Promise(r => setTimeout(r, 150));
-  const a = document.activeElement, needs = document.querySelector('.fc2-needs');
-  return { label: (a?.textContent ?? '').trim().slice(0, 40), inside: !!a?.closest('.fc2-needs'), box: box(a), needs: box(needs),
-    scroll: needs.scrollTop, capped: needs.scrollHeight > needs.clientHeight };
+  return [now, read()];
 })()"""
 OPEN_NEEDS_JS = r"""(async () => {
   for (let i = 0; i < 20; i++) {
@@ -550,7 +553,7 @@ OPEN_NEEDS_JS = r"""(async () => {
 
 def run_stack_tab(page: CdpPipe, base: str, pane: int, height: int, limit: int = 60) -> list[dict[str, Any]]:
     """The default sidebar in a `height` px viewport, every Needs you item open, Tab-traversed: one `STACK_TAB_JS` row per
-    focused control inside the stack."""
+    focused control inside the stack, read at once and settled after a re-render."""
     page.send("Emulation.setDeviceMetricsOverride", {"width": 1200, "height": height, "deviceScaleFactor": 1, "mobile": False})
     try:
         page.goto(f"{base}/__harness/sidebar.html?pane={pane}")
@@ -558,9 +561,9 @@ def run_stack_tab(page: CdpPipe, base: str, pane: int, height: int, limit: int =
         rows = []
         for _ in range(limit):
             page.press("Tab", settle_ms=40)
-            row = page.evaluate(STACK_TAB_JS)
-            if row is not None:
-                rows.append(row)
+            pair = page.evaluate(STACK_TAB_JS)
+            if pair is not None:
+                rows.extend(pair)
         return rows
     finally:
         page.send("Emulation.clearDeviceMetricsOverride")
