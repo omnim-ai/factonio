@@ -1,0 +1,437 @@
+"""`GET /v2/insights?performance=1` (`projections/performance.py`, `projections/insights.py`): seeded unequal
+samples, sample-based statistics, shared UTC time boundaries, receipt timings (overlapping Formal hooks), repository
+and worker scoping, observation freshness, strict errors, and the read-only, Insights-only read path."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import time
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._mechanical_verify import FORMAL, HOOK_RESULTS, HOOKS, MECHANICAL_CHECKS, _receipt
+from tests.test_insights_observation import _admitted, _call
+from tests.test_watchdog_metrics_api import _api, _kanban_conn, _write_registry
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.foundation import store_kanban  # noqa: E402
+from factonio.metrics import observation as obs  # noqa: E402
+from factonio.metrics import observation_store as store  # noqa: E402
+from factonio.projections import insights, memo  # noqa: E402
+from factonio.projections import performance as pf  # noqa: E402
+
+URL = "/api/plugins/factonio/v2/insights"
+HOUR_MS, DAY_MS = 3_600_000, 86_400_000
+METRIC_IDS = ["step_seconds", "output_tokens_per_call", "call_seconds", "calls_per_run", "run_seconds",
+              "mechanical_seconds", "formal_seconds"]
+UNITS = ["seconds", "tokens", "seconds", "calls", "seconds", "seconds", "seconds"]
+LEGACY_KEYS = ["buckets", "generated_ms", "phase_durations", "range", "repo", "tiles"]
+BARRIER = "hold" + "out"
+
+
+def _summary(calls: int, *, output: Optional[int] = None, seconds: Optional[float] = None, lost: int = 0,
+             output_calls: Optional[int] = None, duration_calls: Optional[int] = None) -> obs.RunSummary:
+    return obs.RunSummary("k" * 64, "default", "t1", 1, "ws", "build", "anthropic", "m", calls,
+                          calls if duration_calls is None else duration_calls, seconds or 0.0,
+                          calls if output_calls is None else output_calls, output or 0, 0, lost, 0, 0,
+                          1_800_000_000.0 if calls else None, 1_800_000_000.0 if calls else None)
+
+
+def _run(identity: str, ended_s: float, wall: float, phase: str = "build") -> pf.WorkerRun:
+    return pf.WorkerRun(identity, "ws", phase, ended_s - wall, ended_s, None)
+
+
+def _formal_receipt(*, mechanical: Optional[float] = 20.0, formal: tuple[Any, ...] = ((11.0, True), (17.0, True)),
+                    total: Optional[float] = 28.0, required: bool = True, repo: str = "acme/api") -> dict[str, Any]:
+    """Required ``f1`` and optional ``f2`` Formal hooks with ``formal`` ``(duration_s, ok)`` timings."""
+    results = [{"name": f"f{i + 1}", "kind": "formal_spec", "ok": ok, **({"duration_s": d} if d is not None else {})}
+               for i, (d, ok) in enumerate(formal)]
+    spec = {**FORMAL, "hook_count": len(formal), **({"duration_s": total} if total is not None else {})}
+    checks = {**MECHANICAL_CHECKS, **({"duration_s": mechanical} if mechanical is not None else {})}
+    return _receipt(repo=repo, mechanical_checks=checks, formal_spec=spec,
+                    required_hooks=[*HOOKS, *([{"name": "f1", "kind": "formal_spec", "optional": False}] if required else [])],
+                    hook_results=[*HOOK_RESULTS, *results[:1]], optional_hook_results=results[1:])
+
+
+def _series(perf: dict[str, Any], metric: str) -> dict[str, Any]:
+    return next(s for s in perf["series"] if s["metric"] == metric)
+
+
+class TestPerformanceSummaryCore(unittest.TestCase):
+    def test_performance_summary_statistics_average_the_middle_pair_and_use_nearest_rank_p90(self):
+        self.assertEqual(pf.stats([4.0, 1.0, 3.0, 2.0]), (4, 2.5, 4.0))
+        self.assertEqual(pf.stats([float(v) for v in range(1, 11)]), (10, 5.5, 9.0))
+        self.assertEqual(pf.stats([float(v) for v in range(1, 12)]), (11, 6.0, 10.0))
+        self.assertEqual(pf.stats([7.0]), (1, 7.0, 7.0))
+        self.assertEqual(pf.stats([]), (0, None, None))
+
+    def test_performance_summary_unequal_runs_are_one_sample_each_not_call_weighted(self):
+        light = pf.run_observations(_run("a", 1_800_000_000, 30), _summary(1, output=100, seconds=2.0))
+        heavy = pf.run_observations(_run("b", 1_800_000_100, 90), _summary(9, output=8100, seconds=90.0))
+        values = {o.metric: [] for o in light}
+        for o in light + heavy:
+            values[o.metric].append(o.value)
+        self.assertEqual(values["output_tokens_per_call"], [100.0, 900.0])
+        self.assertEqual(pf.stats(values["output_tokens_per_call"]), (2, 500.0, 900.0))
+        self.assertEqual(values["calls_per_run"], [1.0, 9.0])
+        self.assertEqual(values["step_seconds"], [30.0, 10.0])  # wall including tools / observed calls
+        self.assertEqual(values["call_seconds"], [2.0, 10.0])
+        self.assertEqual(values["run_seconds"], [30.0, 90.0])
+        self.assertEqual({o.ts_ms for o in heavy}, {1_800_000_100_000})  # dated by the run end
+
+    def test_performance_summary_call_metrics_need_complete_paired_evidence(self):
+        values = pf.call_values(40.0, _summary(4, output=400, seconds=8.0, output_calls=3))
+        self.assertEqual(values, {"step_seconds": 10.0, "output_tokens_per_call": None, "call_seconds": 2.0,
+                                  "calls_per_run": 4.0})
+        self.assertEqual(pf.call_values(40.0, _summary(4, output=400, seconds=8.0, duration_calls=2))["call_seconds"],
+                         None)
+        for summary in (None, _summary(4, output=400, seconds=8.0, lost=1), _summary(0)):
+            with self.subTest(summary=summary):
+                self.assertEqual(set(pf.call_values(40.0, summary).values()), {None})
+
+    def test_performance_summary_a_run_without_observation_keeps_only_its_wall_time(self):
+        found = {o.metric: o.value for o in pf.run_observations(_run("old", 1_800_000_000, 75), None)}
+        self.assertEqual(found, {"step_seconds": None, "output_tokens_per_call": None, "call_seconds": None,
+                                 "calls_per_run": None, "run_seconds": 75.0})
+        self.assertEqual(pf.run_route(None), "unknown")
+
+    def test_performance_summary_receipts_keep_wall_and_overlapping_formal_sum_apart(self):
+        fact = pf.receipt_fact("d", 5, "pass", _formal_receipt())
+        self.assertEqual((fact.mechanical_s, fact.formal_s, fact.formal_ran), (20.0, 28.0, True))
+        self.assertEqual([o.value for o in pf.receipt_observations(fact)], [20.0, 28.0])
+        gaps = {"untimed hook": _formal_receipt(formal=((11.0, True), (None, True))),
+                "failed optional hook": _formal_receipt(formal=((11.0, True), (17.0, False))),
+                "total mismatch": _formal_receipt(total=27.0), "no recorded total": _formal_receipt(total=None)}
+        for label, receipt in gaps.items():
+            with self.subTest(label=label):
+                fact = pf.receipt_fact("d", 5, "pass", receipt)
+                self.assertEqual((fact.mechanical_s, fact.formal_s, fact.formal_ran), (20.0, None, True))
+        legacy = pf.receipt_fact("d", 5, "pass", _receipt(repo="acme/api"))
+        self.assertEqual((legacy.mechanical_s, legacy.formal_s, legacy.formal_ran), (None, None, False))
+        self.assertEqual(len(pf.receipt_observations(legacy)), 1)
+        self.assertEqual(pf.receipt_fact("d", 5, "pass", _formal_receipt(mechanical=None)).formal_s, 28.0)
+        self.assertIsNone(pf.receipt_fact("d", 5, "fail", _formal_receipt()))
+        self.assertIsNone(pf.receipt_fact("d", None, "pass", _formal_receipt()))
+        failing = _formal_receipt()
+        failing["status"], failing["ok"] = "fail", False
+        self.assertIsNone(pf.receipt_fact("d", 5, "pass", failing))
+        for evidence in ("{not json", "[]", json.dumps({**_formal_receipt(), "schema_version": "1"})):
+            row = {"id": "d", "ts": "2026-12-09T10:00:00.000000Z", "repo_slug": "acme-api", "result": "pass",
+                   "evidence_json": evidence}
+            self.assertIsNone(pf.receipt_row(row))
+        row = {"id": "d", "ts": "2026-12-09T10:00:00.000000Z", "repo_slug": "acme-api", "result": "pass",
+               "evidence_json": json.dumps(_formal_receipt())}
+        slug, repo, fact = pf.receipt_row(row)
+        self.assertEqual((slug, repo, fact.ts_ms), ("acme-api", "acme/api", 1_796_810_400_000))
+        self.assertIsNone(pf.receipt_row({**row, "ts": "yesterday"}))
+
+    def test_performance_summary_buckets_are_inclusive_exclusive_and_never_future(self):
+        edges = [(0, 100), (100, 200), (200, 300)]
+        window = pf.Window(edges, 250, 300)
+        seen = [pf.Observation("run_seconds", ts, v, str(ts)) for ts, v in
+                ((0, 1.0), (99, 2.0), (100, 3.0), (250, 4.0), (251, 99.0), (300, 99.0), (-1, 99.0),
+                 (-300, 10.0), (-50, 6.0), (-49, 77.0))]
+        out = pf.series("run_seconds", "seconds", seen, window, False)
+        self.assertEqual([(p["count"], p["median"]) for p in out["points"]], [(2, 1.5), (1, 3.0), (1, 4.0)])
+        self.assertEqual((out["count"], out["median"], out["p90"], out["state"]), (4, 2.5, 4.0, "ok"))
+        # previous: the same elapsed portion ([-300, -50]) of the immediately previous equal span
+        self.assertEqual((out["previous_median"], out["change_pct"]), (8.0, -68.8))
+        self.assertEqual([p["state"] for p in out["points"]], ["ok", "ok", "ok"])
+        zero = pf.series("run_seconds", "seconds", [*seen, pf.Observation("run_seconds", -200, 0.0, "z")][:4]
+                         + [pf.Observation("run_seconds", -200, 0.0, "z")], window, False)
+        self.assertEqual((zero["previous_median"], zero["change_pct"]), (0.0, None))
+        flat = pf.series("run_seconds", "seconds", seen, pf.Window(edges, 250, None), False)
+        self.assertEqual((flat["previous_median"], flat["change_pct"]), (None, None))
+        gap = pf.series("call_seconds", "seconds", [pf.Observation("call_seconds", 120, None, "g")], window, False)
+        self.assertEqual([p["state"] for p in gap["points"]], ["empty", "partial", "empty"])
+        self.assertEqual((gap["state"], gap["count"], gap["median"]), ("partial", 0, None))
+        down = pf.series("call_seconds", "seconds", seen, window, True)
+        self.assertEqual((down["state"], down["count"], down["previous_median"]), ("unavailable", 0, None))
+        self.assertEqual({p["state"] for p in down["points"]}, {"unavailable"})
+
+    def test_performance_summary_hourly_and_day_windows(self):
+        now = 20_796 * DAY_MS + 13 * HOUR_MS + 5 * 60_000  # 2026-12-09 13:05 UTC
+        rolling = insights.bucket_edges("24h", now, None)
+        self.assertEqual((len(rolling), rolling[-1], rolling[0][0]), (24, (now - 5 * 60_000, now - 5 * 60_000 + HOUR_MS),
+                                                                     now - 5 * 60_000 + HOUR_MS - DAY_MS))
+        day = insights.bucket_edges("24h", now, None, 20_790 * DAY_MS)
+        self.assertEqual((day[0][0], day[-1][1], {e - s for s, e in day}), (20_790 * DAY_MS, 20_791 * DAY_MS, {HOUR_MS}))
+        self.assertEqual(insights.parse_query({"range": "24h", "day": "2026-12-09"}, now).day_ms, 20_796 * DAY_MS)
+        parsed = insights.parse_query({"performance": "1", "phase": "build", "route": "anthropic"}, now)
+        self.assertEqual(parsed, insights.Query("30d", None, None, True, "build", "anthropic"))
+        for query in ({"day": "2026-12-09"}, {"range": "7d", "day": "2026-12-09"}, {"range": "24h", "day": "2026-12-10"},
+                      {"range": "24h", "day": "2026-02-30"}, {"range": "24h", "day": "2026-1-09"},
+                      {"range": "24h", "day": "２０２６-12-09"}, {"range": "24h", "day": "1969-12-31"},
+                      {"performance": "0"}, {"performance": "true"}, {"performance": ""}, {"phase": "build"},
+                      {"route": "x"}, {"range": "1d"}):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                insights.parse_query(query, now)
+
+
+    def test_performance_summary_hourly_tiles_fold_from_hourly_buckets_with_the_previous_day(self):
+        now = 20_796 * DAY_MS + 13 * HOUR_MS + 5 * 60_000
+        facts = [insights.Fact("code", now - h * HOUR_MS, "ws", float(h % 2)) for h in range(0, 48, 3)]
+        edges = insights.bucket_edges("24h", now, None)
+        payload = insights.project(facts, range_key="24h", repo=None, now_ms=now, edges=edges)
+        earlier = insights.project(facts, range_key="24h", repo=None, now_ms=now - DAY_MS,
+                                   edges=insights.bucket_edges("24h", now - DAY_MS, None))
+        self.assertEqual(sum(b["code_check"]["total"] for b in payload["buckets"]), 8)
+        self.assertEqual([t["previous"] for t in payload["tiles"]], [t["value"] for t in earlier["tiles"]])
+
+    def test_performance_summary_wire_models_reject_hostile_payloads(self):
+        from dashboard import schemas
+
+        point = {"start_ms": 0, "end_ms": 10, "state": "ok", "count": 1, "median": 1.0, "p90": 1.0}
+        series = {"metric": "run_seconds", "unit": "seconds", "state": "ok", "count": 1, "median": 1.0, "p90": 1.0,
+                  "previous_median": None, "change_pct": None, "points": [point]}
+        schemas.InsightsPerformanceSeries.model_validate(series)
+        for bad in ({"median": float("nan")}, {"p90": float("inf")}, {"count": 0}, {"count": 2, "median": None},
+                    {"unit": "ms"}, {"state": "fresh"}, {"count": True}, {"extra": 1}, {"median": "1"},
+                    {"points": [{**point, "count": -1}]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                schemas.InsightsPerformanceSeries.model_validate({**series, **bad})
+        legacy = {"range": "24h", "repo": None, "tiles": [], "phase_durations": [], "generated_ms": 1,
+                  "buckets": [{"start_ms": 0, "end_ms": 10, "code_check": {"pass": 0, "total": 0},
+                               "behavior_check": {"pass": 0, "total": 0}, "escapes": {"escaped": 0, "verified": 0},
+                               "retries": {"retries": 0, "units": 0}, "workstreams_started": 0}]}
+        perf = {"snapshot": "s", "phase": None, "route": None, "phases": [], "routes": [], "series": [series]}
+        schemas.InsightsPerformanceResponse.model_validate({**legacy, "performance": perf})
+        misaligned = {**perf, "series": [{**series, "points": [{**point, "end_ms": 11}]}]}
+        with self.assertRaises(ValueError):
+            schemas.InsightsPerformanceResponse.model_validate({**legacy, "performance": misaligned})
+        with self.assertRaises(ValueError):
+            schemas.InsightsResponse.model_validate({**legacy, "performance": perf})
+
+
+# --- route ---------------------------------------------------------------------------------------------------------
+
+
+def _seed_card(db: Path, task: str, ws: str, repo: str, skills: str, runs: list[tuple[int, float, float, bool]]) -> None:
+    """One Factonio Card stamped with ``repo`` and its ``(run_id, started, ended, admitted)`` runs."""
+    with _kanban_conn(db) as conn:
+        conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, body, created_at) VALUES "
+                     "(?, ?, 'factonio', 'done', ?, ?, ?, ?)",
+                     (task, f"[x] {task}", ws, json.dumps([skills]), f"- Repository: `{repo}`\n",
+                      int(min(r[1] for r in runs)) - 60))
+        for run_id, started, ended, admitted in runs:
+            conn.execute("INSERT INTO task_runs (id, task_id, profile, status, started_at, ended_at) VALUES "
+                         "(?, ?, 'factonio', 'done', ?, ?)", (run_id, task, int(started), int(ended)))
+            if admitted:
+                payload = _admitted(run_id, f"sess-{run_id}", task=task)
+                conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES "
+                             "(?, ?, 'owner_admitted', ?, ?)", (task, run_id, payload, int(started) + 1))
+
+
+def _observe(db: Path, task: str, run_id: int, ws: str, calls: list[tuple[float, float, int]], now: float,
+             provider: str = "anthropic") -> None:
+    """Record ``(ended_at, duration, output)`` calls for one admitted run through the Unit 1 writer."""
+    task_row, run, event, generation = store_kanban.query_run_attribution(db, task, run_id)
+    binding = obs.WorkerBinding("default", task, run_id, ws)
+    ctx = obs.run_context(binding, task_row, run, obs.admission_record("default", task, run_id, event), generation)
+    assert ctx is not None
+    facts = []
+    for ended, duration, output in calls:
+        payload = _call(f"{run_id}-{int(ended)}", session=f"sess-{run_id}", ago=now - ended + duration, dur=duration,
+                        out=output, now=now)
+        payload["provider"] = provider
+        fact = obs.call_fact(payload)
+        assert fact is not None
+        facts.append(fact)
+    store.record_calls(ctx, facts, now=now)
+
+
+def _log_receipt(receipt: dict[str, Any], repo_slug: str = "acme-api") -> None:
+    from factonio import trail
+    from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
+
+    trail.log_decision(MECHANICAL_VERIFY_DECISION, workstream="ws-api", repo_slug=repo_slug, phase="verify",
+                       card_id="", actor="orchestrator", evidence=receipt, result=receipt["status"], why="mv")
+
+
+class TestPerformanceSummaryRoute(unittest.TestCase):
+    """Seeded in the previous full UTC hour: two observed acme/api runs (1 call of 100 tokens; 9 calls of 900),
+    a retried attempt that predates observation, one acme/web run, and one receipt with overlapping Formal hooks."""
+
+    def setUp(self) -> None:
+        memo.clear()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.home = stack.enter_context(isolated_hermes_home())
+        self.now = time.time()
+        base = (self.now // 3600) * 3600 - 3600  # the previous full hour: always in the past, one bucket
+        self.base = base
+        db = self.db = self.home / "kanban.db"
+        _write_registry(self.home, {"acme-api": {"repo": "acme/api"}, "acme-web": {"repo": "acme/web"}}, None)
+        _seed_card(db, "t1", "ws-api", "acme/api", "factonio:build", [(1, base + 60, base + 600, True),
+                                                                       (3, base - 7200, base - 5400, False)])
+        _seed_card(db, "t2", "ws-api", "acme/api", "factonio:verify-code", [(2, base + 100, base + 1200, True)])
+        _seed_card(db, "w1", "ws-web", "acme/web", "factonio:build", [(4, base + 100, base + 900, True)])
+        _observe(db, "t1", 1, "ws-api", [(base + 300, 2.0, 100)], self.now)
+        _observe(db, "t2", 2, "ws-api", [(base + 200 + 60 * i, 10.0, 900) for i in range(9)], self.now,
+                 provider="openai")
+        _observe(db, "w1", 4, "ws-web", [(base + 500, 4.0, 5000)], self.now)
+        _log_receipt(_formal_receipt())
+        _log_receipt(_formal_receipt(mechanical=99.0, repo="acme/web"), repo_slug="acme-web")
+        _log_receipt(_formal_receipt(mechanical=55.0), repo_slug="acme-web")  # logged under a mismatched slug
+
+    def _get(self, query: str) -> Any:
+        return _api().get(URL + query)
+
+    def _perf(self, query: str = "") -> dict[str, Any]:
+        res = self._get("?performance=1&range=24h&repo=acme-api" + query)
+        self.assertEqual(res.status_code, 200, res.text)
+        return res.json()
+
+    def _bucket(self, series: dict[str, Any], start_s: float) -> dict[str, Any]:
+        return next(p for p in series["points"] if p["start_ms"] == int(start_s * 1000))
+
+    def test_performance_summary_seeded_unequal_samples(self):
+        data = self._perf()
+        self.assertEqual(sorted(data), sorted([*LEGACY_KEYS, "performance"]))
+        perf = data["performance"]
+        self.assertEqual(sorted(perf), ["phase", "phases", "route", "routes", "series", "snapshot"])
+        self.assertEqual(([s["metric"] for s in perf["series"]], [s["unit"] for s in perf["series"]]),
+                         (METRIC_IDS, UNITS))
+        self.assertEqual((perf["phase"], perf["route"], perf["phases"], perf["routes"]),
+                         (None, None, ["build", "verify-code"], ["anthropic", "openai", "unknown"]))
+        spans = [(b["start_ms"], b["end_ms"]) for b in data["buckets"]]
+        for series in perf["series"]:
+            self.assertEqual([(p["start_ms"], p["end_ms"]) for p in series["points"]], spans)
+        output = _series(perf, "output_tokens_per_call")
+        self.assertEqual({k: self._bucket(output, self.base)[k] for k in ("count", "median", "p90")},
+                         {"count": 2, "median": 500.0, "p90": 900.0})
+        self.assertEqual(output["state"], "partial")  # the retried attempt predates observation
+        self.assertEqual(self._bucket(output, self.base - 7200)["state"], "partial")
+        self.assertEqual(self._bucket(output, self.base - 7200)["count"], 0)
+        runs = _series(perf, "run_seconds")
+        self.assertEqual((runs["state"], runs["count"], runs["median"]), ("ok", 3, 1100.0))
+        self.assertEqual(self._bucket(runs, self.base - 7200)["count"], 1)
+        self.assertEqual((_series(perf, "calls_per_run")["median"], _series(perf, "call_seconds")["p90"]), (5.0, 10.0))
+        step = _series(perf, "step_seconds")
+        self.assertEqual(self._bucket(step, self.base)["median"], round((540 + 1100 / 9) / 2, 3))
+        mech, formal = _series(perf, "mechanical_seconds"), _series(perf, "formal_seconds")
+        self.assertEqual((mech["count"], mech["median"], formal["count"], formal["median"]), (1, 20.0, 1, 28.0))
+        legacy = self._get("?range=24h&repo=acme-api").json()
+        self.assertEqual({k: v for k, v in data.items() if k not in ("performance", "generated_ms")},
+                         {k: v for k, v in legacy.items() if k != "generated_ms"})
+        text = json.dumps(perf)
+        for word in ('"t1', '"t2', "sess-", '"f1', "hook", "card", "req", BARRIER, str(self.home)):
+            self.assertFalse(word in text, word)
+
+    def test_performance_summary_legacy_shape_default_and_capability(self):
+        for query in ("", "?range=7d", "?range=all", "?range=24h", "?repo=acme-api"):
+            with self.subTest(query=query):
+                res = self._get(query)
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(sorted(res.json()), LEGACY_KEYS)
+        self.assertEqual((self._get("").json()["range"], len(self._get("").json()["buckets"])), ("30d", 30))
+        status = _api().get("/api/plugins/factonio/status").json()
+        self.assertIn("v2_insights_performance", status["capabilities"])
+        for key, count in (("7d", 7), ("30d", 30)):
+            data = self._get(f"?performance=1&range={key}").json()
+            self.assertEqual(len(data["buckets"]), count)
+            self.assertEqual(len(_series(data["performance"], "run_seconds")["points"]), count)
+        whole = self._get("?performance=1&range=all").json()
+        self.assertIsNone(_series(whole["performance"], "run_seconds")["previous_median"])
+        self.assertLessEqual(whole["buckets"][0]["start_ms"], int((self.base - 7200) * 1000))
+
+    def test_performance_summary_phase_and_route_narrow_only_workers(self):
+        full = self._perf()["performance"]
+        for query, runs in (("&phase=build", 2), ("&route=openai", 1), ("&phase=verify-code&route=openai", 1),
+                            ("&phase=build&route=openai", 0), ("&route=unknown", 1)):
+            with self.subTest(query=query):
+                perf = self._perf(query)["performance"]
+                self.assertEqual(_series(perf, "run_seconds")["count"], runs)
+                self.assertEqual((perf["phases"], perf["routes"]), (full["phases"], full["routes"]))
+                self.assertEqual(_series(perf, "mechanical_seconds"), _series(full, "mechanical_seconds"))
+                self.assertNotEqual(perf["snapshot"], full["snapshot"])
+        build = self._perf("&phase=build")["performance"]
+        self.assertEqual((build["phase"], _series(build, "output_tokens_per_call")["median"]), ("build", 100.0))
+
+    def test_performance_summary_repository_scope_is_applied_before_aggregation(self):
+        web = self._get("?performance=1&range=24h&repo=acme-web").json()["performance"]
+        self.assertEqual((_series(web, "output_tokens_per_call")["median"], web["routes"]), (5000.0, ["anthropic"]))
+        self.assertEqual(_series(web, "mechanical_seconds")["median"], 99.0)
+        both = self._get("?performance=1&range=24h").json()["performance"]
+        self.assertEqual((_series(both, "run_seconds")["count"], _series(both, "mechanical_seconds")["count"]), (4, 3))
+
+    def test_performance_summary_invalid_requests_are_422(self):
+        for query in ("?performance=1&repo=unknown", "?performance=1&phase=design", "?performance=1&route=x",
+                      "?performance=1&phase=", "?performance=2", "?performance=1&performance=1", "?phase=build",
+                      "?range=24h&day=2999-01-01", "?range=7d&day=2026-01-01", "?performance=1&cursor=x",
+                      "?performance=1&range=24h&day=2026-13-01"):
+            with self.subTest(query=query):
+                res = self._get(query)
+                self.assertEqual(res.status_code, 422, res.text)
+                self.assertEqual(res.json()["detail"]["code"], "invalid_request")
+                self.assertNotIn("2999", res.text)
+        self.assertEqual(self._get("?performance=1&range=24h&repo=acme-api&profile=other").status_code, 200)
+
+    def test_performance_summary_day_zoom_selects_exactly_one_past_date(self):
+        day = time.strftime("%Y-%m-%d", time.gmtime(self.base))
+        data = self._get(f"?performance=1&range=24h&day={day}&repo=acme-api").json()
+        start = int(self.base // 86400 * 86400 * 1000)
+        self.assertEqual((data["buckets"][0]["start_ms"], data["buckets"][-1]["end_ms"]), (start, start + DAY_MS))
+        self.assertEqual(self._get(f"?range=24h&day={day}").status_code, 200)
+
+    def test_performance_summary_unavailable_observations_leave_independent_series_usable(self):
+        path = store.observations_db_path()
+        path.write_bytes(b"damaged" * 1000)
+        perf = self._perf()["performance"]
+        for metric in ("step_seconds", "output_tokens_per_call", "call_seconds", "calls_per_run"):
+            self.assertEqual((_series(perf, metric)["state"], _series(perf, metric)["count"]), ("unavailable", 0))
+        self.assertEqual((_series(perf, "run_seconds")["state"], _series(perf, "run_seconds")["count"]), ("ok", 3))
+        self.assertEqual(_series(perf, "formal_seconds")["median"], 28.0)
+        self.assertEqual(perf["routes"], ["unknown"])
+
+    def test_performance_summary_fresh_observations_change_the_snapshot_without_a_board_write(self):
+        def digest(perf: dict[str, Any]) -> str:  # the token is `<version>.<time cut>.<digest>`
+            return perf["snapshot"].rsplit(".", 1)[1]
+
+        first = self._perf()["performance"]
+        self.assertEqual(digest(self._perf()["performance"]), digest(first))
+        _observe(self.db, "t1", 1, "ws-api", [(self.base + 400, 4.0, 300)], self.now)  # late arrival
+        later = self._perf()["performance"]
+        self.assertNotEqual(digest(later), digest(first))
+        self.assertEqual(self._bucket(_series(later, "calls_per_run"), self.base)["median"], 5.5)
+        web = digest(self._get("?performance=1&range=24h&repo=acme-web").json()["performance"])
+        _observe(self.db, "w1", 4, "ws-web", [(self.base + 600, 1.0, 10)], self.now)  # another repository
+        self.assertEqual(digest(self._perf()["performance"]), digest(later))
+        self.assertNotEqual(digest(self._get("?performance=1&range=24h&repo=acme-web").json()["performance"]), web)
+
+    def test_performance_summary_reads_are_read_only_and_never_reach_the_sidebar(self):
+        files = sorted(p for p in self.home.rglob("*") if p.is_file() and not p.name.endswith(("-wal", "-shm")))
+        before = [(p, p.read_bytes()) for p in files]
+        self._perf()
+        self._get("?performance=1&range=all")
+        self.assertEqual([(p, p.read_bytes()) for p in files], before)
+        self.assertEqual(sorted(p for p in self.home.rglob("*") if p.is_file() and not p.name.endswith(("-wal", "-shm"))),
+                         files)
+        with mock.patch.object(insights, "read_run_summaries", side_effect=AssertionError("observations read")), \
+                mock.patch.object(insights, "load_performance", side_effect=AssertionError("performance read")):
+            for route in ("/status", "/v2/workstreams", "/v2/inbox", "/v2/events", "/v2/repos", "/v2/insights",
+                          "/v2/insights?range=24h"):
+                with self.subTest(route=route):
+                    self.assertEqual(_api().get("/api/plugins/factonio" + route).status_code, 200)
+
+    def test_performance_summary_malformed_observation_rows_never_become_numbers(self):
+        with sqlite3.connect(store.observations_db_path()) as conn:
+            conn.execute("DROP TRIGGER IF EXISTS x")
+            conn.execute("UPDATE runs SET output_sum = 0 WHERE route = 'openai'")
+        conn.close()
+        perf = self._perf()["performance"]
+        output = _series(perf, "output_tokens_per_call")
+        self.assertEqual((output["count"], output["median"], output["state"]), (1, 100.0, "partial"))
+        self.assertNotIn("openai", perf["routes"])
+
+
+if __name__ == "__main__":
+    unittest.main()

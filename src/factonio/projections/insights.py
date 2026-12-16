@@ -1,34 +1,50 @@
-"""`GET /v2/insights`: one daily bucket series and the KPI tiles folded from it (Humble Object).
+"""`GET /v2/insights`: one bucket series (daily, or hourly for ``24h``) and the KPI tiles folded from it (Humble
+Object), plus the opt-in ``performance`` series (`projections/performance.py`) over the same buckets.
 
 Pure core (zero I/O): `card_facts` turns loaded cards and runs into dated facts with the existing `metrics.kpi` rules
 (verdicts, `[escape]` cards, Unit retries, active phase durations); `bucket_edges`, `fold_buckets`, `fold_tiles`
 and `project` bucket them and fold every tile from that one bucket list, never from a second query.
 Thin shell: `load_snapshot` reads `kanban.db`, `trail.db` and the strict `repos.read_registry` read-only once per watermark (memoized);
-`insights` filters by repository and projects.
+`insights` filters by repository and projects. With ``performance``, `load_performance` adds the board's finished
+worker runs and `trail.db` receipts (memoized per watermark); observation summaries are read per request, scoped first.
 """
 
 from __future__ import annotations
 
 import bisect
 import math
+import re
 import sqlite3
 import statistics
+from datetime import date
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.store_kanban import read_snapshot
-from ..foundation.vocabulary import VERIFY_PHASES, WORKER_PROFILE
-from ..metrics.card_repos import resolve_workstream_repo
+from ..foundation.store_kanban import (
+    WORKSTREAM_SELECT,
+    board_generation,
+    chunked_in_query,
+    read_snapshot,
+    resolve_kanban_db_path,
+    table_columns,
+)
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, WORKER_PROFILE
+from ..metrics.card_repos import observation_run_keys, resolve_workstream_repo
+from ..metrics.observation import RunSummary
+from ..metrics.observation_store import read_run_summaries
 from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
 from ..trail.decisions import workstream_repos_on_conn
 from ..verification.panel import card_targets, card_verdict, classify_phase, parse_unit_slug
-from . import memo
+from . import memo, performance
 from .repos import read_registry
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_kanban, open_trail, read_watermark
 
-RANGES: tuple[str, ...] = ("7d", "30d", "all")
+RANGES: tuple[str, ...] = ("7d", "30d", "all")  # whole-day buckets
+HOURLY_RANGE = "24h"
+QUERY_RANGES: tuple[str, ...] = (HOURLY_RANGE, *RANGES)
 DEFAULT_RANGE = "30d"
 DAY_MS = 86_400_000
+HOUR_MS = 3_600_000
 MAX_ALL_BUCKETS = 60
 PHASES: tuple[tuple[str, str], ...] = (
     ("define", "Define"), ("design", "Design"), ("build", "Build"), ("verify-code", "Code Check"),
@@ -135,9 +151,14 @@ def for_repo(facts: Iterable[Fact], workstream_repos: Mapping[str, Optional[str]
             and (workstream_repos.get(f.workstream) or "").lower() == want]
 
 
-def bucket_edges(range_key: str, now_ms: int, first_ms: Optional[int]) -> list[tuple[int, int]]:
+def bucket_edges(range_key: str, now_ms: int, first_ms: Optional[int],
+                 day_ms: Optional[int] = None) -> list[tuple[int, int]]:
     """Contiguous equal-width ``[start_ms, end_ms)`` buckets ending at the end of ``now_ms``'s UTC day: 7 or 30
-    daily ones, or for ``all`` at most `MAX_ALL_BUCKETS` whole-day-width ones reaching back to ``first_ms``'s day."""
+    daily ones, or for ``all`` at most `MAX_ALL_BUCKETS` whole-day-width ones reaching back to ``first_ms``'s day.
+    ``24h`` is 24 hourly ones ending with the current UTC hour, or exactly the UTC day starting at ``day_ms``."""
+    if range_key == HOURLY_RANGE:
+        last = day_ms + DAY_MS if day_ms is not None else (now_ms // HOUR_MS + 1) * HOUR_MS
+        return [(last - DAY_MS + i * HOUR_MS, last - DAY_MS + (i + 1) * HOUR_MS) for i in range(24)]
     end = (now_ms // DAY_MS + 1) * DAY_MS
     if range_key == "all":
         start_day = (min(first_ms, now_ms) // DAY_MS) * DAY_MS if first_ms is not None else end - DAY_MS
@@ -147,7 +168,7 @@ def bucket_edges(range_key: str, now_ms: int, first_ms: Optional[int]) -> list[t
     elif range_key in ("7d", "30d"):
         width, count = 1, int(range_key[:-1])
     else:
-        raise ValueError(f"range must be one of {', '.join(RANGES)}")
+        raise ValueError(f"range must be one of {', '.join(QUERY_RANGES)}")
     start = end - count * width * DAY_MS
     return [(start + i * width * DAY_MS, start + (i + 1) * width * DAY_MS) for i in range(count)]
 
@@ -251,10 +272,15 @@ def phase_durations(facts: Iterable[Fact], start_ms: int, end_ms: int) -> list[d
              "p90_seconds": percentile(samples[p], 90)} for p, label in PHASES]
 
 
-def project(facts: Sequence[Fact], *, range_key: str, repo: Optional[str], now_ms: int) -> dict[str, Any]:
-    """The `/v2/insights` payload of already repo-filtered ``facts``; ``repo`` is echoed (a registered slug)."""
-    first = min((f.ts_ms for f in facts if f.kind == "first"), default=None)
-    edges = bucket_edges(range_key, now_ms, first)
+def first_ms(facts: Iterable[Fact]) -> Optional[int]:
+    return min((f.ts_ms for f in facts if f.kind == "first"), default=None)
+
+
+def project(facts: Sequence[Fact], *, range_key: str, repo: Optional[str], now_ms: int,
+            edges: Optional[Sequence[tuple[int, int]]] = None) -> dict[str, Any]:
+    """The `/v2/insights` payload of already repo-filtered ``facts``; ``repo`` is echoed (a registered slug).
+    ``edges`` (default `bucket_edges` of ``range_key``) are the shared buckets."""
+    edges = edges or bucket_edges(range_key, now_ms, first_ms(facts))
     buckets = fold_buckets(facts, edges)
     previous = None
     if range_key != "all":
@@ -262,6 +288,57 @@ def project(facts: Sequence[Fact], *, range_key: str, repo: Optional[str], now_m
         previous = fold_buckets(facts, [(s - span, e - span) for s, e in edges])
     return {"range": range_key, "repo": repo, "buckets": buckets, "tiles": fold_tiles(buckets, previous),
             "phase_durations": phase_durations(facts, edges[0][0], edges[-1][1]), "generated_ms": now_ms}
+
+
+QUERY_PARAMS: tuple[str, ...] = ("range", "repo", "performance", "day", "phase", "route")
+_DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+class Query(NamedTuple):
+    range_key: str
+    repo: Optional[str]
+    day_ms: Optional[int]
+    performance: bool
+    phase: Optional[str]
+    route: Optional[str]
+
+
+def _day_ms(raw: str, range_key: str, now_ms: int) -> int:
+    if range_key != HOURLY_RANGE:
+        raise ValueError("day is only valid with range=24h.")
+    try:
+        day = date.fromisoformat(raw) if _DAY_RE.fullmatch(raw) else None
+    except ValueError:
+        day = None
+    ms = (day - date(1970, 1, 1)).days * DAY_MS if day is not None else -1
+    if not 0 <= ms <= now_ms // DAY_MS * DAY_MS:
+        raise ValueError("day must be a real, non-future UTC date (YYYY-MM-DD).")
+    return ms
+
+
+def parse_query(query: Mapping[str, str], now_ms: int) -> Query:
+    """The validated `/v2/insights` query (single-valued, known names); ``ValueError`` (a safe message, never the
+    raw input) otherwise. ``phase`` / ``route`` choices are checked against the scoped data by `insights`."""
+    range_key = query.get("range", DEFAULT_RANGE)
+    if range_key not in QUERY_RANGES:
+        raise ValueError(f"range must be one of {', '.join(QUERY_RANGES)}.")
+    performance = query.get("performance")
+    if performance not in (None, "1"):
+        raise ValueError("performance must be 1 when given.")
+    if performance is None and ("phase" in query or "route" in query):
+        raise ValueError("phase and route are only valid with performance=1.")
+    day = _day_ms(query["day"], range_key, now_ms) if "day" in query else None
+    return Query(range_key, query.get("repo"), day, performance == "1", query.get("phase"), query.get("route"))
+
+
+class InvalidSelectionError(ValueError):
+    """A ``phase`` or ``route`` that is not one of the scoped worker choices."""
+
+
+def _choice(value: Optional[str], choices: Sequence[str], name: str) -> Optional[str]:
+    if value is not None and value not in choices:
+        raise InvalidSelectionError(f"{name} must be one of the served {name} choices.")
+    return value
 
 
 # --- thin shell -----------------------------------------------------------------------------------------------
@@ -316,16 +393,140 @@ def load_snapshot() -> tuple[list[Fact], dict[str, Optional[str]], dict[str, Any
     return memo.get_or_compute(("insights",), mark.token(), _read_snapshot)
 
 
-def insights(range_key: str, repo_slug: Optional[str], now_ms: int) -> dict[str, Any]:
+class PerformanceInputs(NamedTuple):
+    """The board and `trail.db` side of the performance series, read once per watermark: finished worker runs, the
+    complete Card set and Workstream trail slugs `card_repos.observation_run_keys` scopes them with, and every valid
+    successful receipt as ``(repo_slug, receipt repo, Receipt)``."""
+
+    runs: list[performance.WorkerRun]
+    cards: list[dict[str, Any]]
+    trail_repos: dict[str, str]
+    receipts: list[tuple[Any, Any, performance.Receipt]]
+
+
+def _board_slug() -> str:
+    try:
+        from hermes_cli.kanban_db import get_current_board
+
+        return str(get_current_board())
+    except Exception:  # Hermes absent or older: its documented default board
+        return "default"
+
+
+def _worker_rows(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]],
+                                                     list[dict[str, Any]]]:
+    """Every Factonio-assigned Card (specialists included), its runs and their ``owner_admitted`` events."""
+    tasks = [dict(r) for r in conn.execute(
+        f"SELECT id, title, status, {WORKSTREAM_SELECT}, assignee, skills, created_at, body FROM tasks "
+        "WHERE assignee = ? ORDER BY created_at ASC", (WORKER_PROFILE,))]
+    ids = [t["id"] for t in tasks]
+    if not ids:
+        return [], {}, []
+    profile = "profile" if "profile" in table_columns(conn, "task_runs") else "NULL AS profile"
+    runs: dict[str, list[dict[str, Any]]] = {}
+    for row in chunked_in_query(conn, f"SELECT id, task_id, {profile}, started_at, ended_at, outcome, metadata "
+                                      "FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id ASC", ids):
+        runs.setdefault(row["task_id"], []).append(dict(row))
+    events = [dict(r) for r in chunked_in_query(
+        conn, "SELECT id, task_id, run_id, created_at, payload FROM task_events WHERE kind = 'owner_admitted' "
+              "AND task_id IN ({placeholders})", ids)] if has_table(conn, "task_events") else []
+    return tasks, runs, events
+
+
+def _trail_performance(workstreams: Iterable[str]) -> tuple[dict[str, str], list[tuple[Any, Any, performance.Receipt]]]:
+    with open_trail() as conn:
+        if conn is None or not has_table(conn, "decisions"):
+            return {}, []
+        with read_snapshot(conn):
+            repos = workstream_repos_on_conn(conn, workstreams, fail_closed=True)
+            rows = conn.execute("SELECT id, ts, repo_slug, result, evidence_json FROM decisions WHERE decision IN "
+                                f"({', '.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})",
+                                MECHANICAL_VERIFY_DECISIONS).fetchall()
+    return repos, [r for r in map(performance.receipt_row, rows) if r is not None]
+
+
+def _read_performance() -> PerformanceInputs:
+    try:
+        with open_kanban() as conn:
+            tasks: list[dict[str, Any]] = []
+            runs: dict[str, list[dict[str, Any]]] = {}
+            events: list[dict[str, Any]] = []
+            generation: Optional[str] = None
+            if conn is not None and has_table(conn, "tasks"):
+                generation = board_generation(resolve_kanban_db_path())
+                with read_snapshot(conn):
+                    tasks, runs, events = _worker_rows(conn)
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    by_ws = _cards_by_workstream(tasks, runs)
+    try:
+        trail_repos, receipts = _trail_performance(sorted(by_ws))
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    worker = performance.worker_runs(tasks, runs, events, board=_board_slug(), generation=generation)
+    return PerformanceInputs(worker, [c for cards in by_ws.values() for c in cards], trail_repos, receipts)
+
+
+def load_performance() -> PerformanceInputs:
+    """`PerformanceInputs`, read-only and memoized per store watermark (observations are read per request)."""
+    return memo.get_or_compute(("insights-performance",), read_watermark().token(), _read_performance)
+
+
+def _scoped_runs(inputs: PerformanceInputs, workstream_repos: Mapping[str, Optional[str]], registry: Mapping[str, Any],
+                 repo_slug: Optional[str], want: Optional[str]
+                 ) -> tuple[list[tuple[performance.WorkerRun, Optional[RunSummary]]], str]:
+    """The repository's worker runs, each with its own scoped observation summary, and the observation status."""
+    if repo_slug is None:
+        runs = list(inputs.runs)
+    else:
+        runs = [r for r in inputs.runs if want is not None and r.workstream is not None
+                and (workstream_repos.get(r.workstream) or "").lower() == want.lower()]
+    contexts = [r.context for r in runs if r.context is not None]
+    keys = observation_run_keys(contexts, inputs.cards, inputs.trail_repos, registry, repo_slug)
+    status, summaries = read_run_summaries(keys)
+    return [(r, summaries.get(r.context.key) if r.context is not None and r.context.key in keys else None)
+            for r in runs], status
+
+
+def _with_performance(facts: Sequence[Fact], workstream_repos: Mapping[str, Optional[str]],
+                      registry: Mapping[str, Any], q: Query, want: Optional[str], now_ms: int) -> dict[str, Any]:
+    inputs = load_performance()
+    runs, status = _scoped_runs(inputs, workstream_repos, registry, q.repo, want)
+    labelled = [(run, summary, performance.run_route(summary)) for run, summary in runs]
+    phases = sorted({run.phase for run, _, _ in labelled})
+    routes = sorted({route for _, _, route in labelled})
+    phase, route = _choice(q.phase, phases, "phase"), _choice(q.route, routes, "route")
+    worker = [o for run, summary, label in labelled if phase in (None, run.phase) and route in (None, label)
+              for o in performance.run_observations(run, summary)]
+    verify = [o for slug, repo, receipt in inputs.receipts if performance.in_repo(slug, repo, q.repo, want)
+              for o in performance.receipt_observations(receipt)]
+    stamps = [int(run.ended_s * 1000) for run, _ in runs] + [o.ts_ms for o in verify]
+    history = min([*stamps, *[m for m in (first_ms(facts),) if m is not None]], default=None)
+    edges = bucket_edges(q.range_key, now_ms, history, q.day_ms)
+    payload = project(facts, range_key=q.range_key, repo=q.repo, now_ms=now_ms, edges=edges)
+    window = performance.Window(edges, now_ms, None if q.range_key == "all" else edges[-1][1] - edges[0][0])
+    payload["performance"] = performance.project_performance(
+        [*worker, *verify], window, calls_unavailable=status == "unavailable", scope=[q.range_key, q.day_ms, q.repo],
+        phase=phase, route=route, phases=phases, routes=routes)
+    return payload
+
+
+def insights(range_key: str, repo_slug: Optional[str], now_ms: int, *, query: Optional[Query] = None) -> dict[str, Any]:
     """The `/v2/insights` payload; `UnknownRepoError` for an unregistered ``repo_slug``, `ValueError` for a bad
-    ``range_key``, `StoreUnavailableError` for an unreadable store."""
-    if range_key not in RANGES:
-        raise ValueError(f"range must be one of {', '.join(RANGES)}")
+    ``range_key`` (`InvalidSelectionError` for an unserved ``phase`` / ``route``), `StoreUnavailableError` for an
+    unreadable store. ``query`` (`parse_query`) adds the ``24h`` day and the opt-in ``performance`` object."""
+    q = query or Query(range_key, repo_slug, None, False, None, None)
+    if q.range_key not in QUERY_RANGES:
+        raise ValueError(f"range must be one of {', '.join(QUERY_RANGES)}")
     facts, workstream_repos, registry = load_snapshot()
-    if repo_slug is not None:
-        entry = registry.get(repo_slug)
+    want = None
+    if q.repo is not None:
+        entry = registry.get(q.repo)
         if entry is None:
             raise UnknownRepoError("repo must be a registered repository slug")
-        name = entry.get("repo")
-        facts = for_repo(facts, workstream_repos, name) if name else []
-    return project(facts, range_key=range_key, repo=repo_slug, now_ms=now_ms)
+        want = entry.get("repo") or None
+        facts = for_repo(facts, workstream_repos, want) if want else []
+    if q.performance:
+        return _with_performance(facts, workstream_repos, registry, q, want, now_ms)
+    edges = bucket_edges(q.range_key, now_ms, first_ms(facts), q.day_ms)
+    return project(facts, range_key=q.range_key, repo=q.repo, now_ms=now_ms, edges=edges)
