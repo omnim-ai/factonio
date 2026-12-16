@@ -229,7 +229,8 @@ class Observer:
 
     def _record(self, ctx: RunContext, facts: list[CallFact], own: LossLedger) -> None:
         try:
-            self.write(ctx, facts, now=self.clock(), lost=own.counted(), unclassified=own.uncertain())
+            now = self.clock()
+            self.write(ctx, facts, now=now, lost=own.counted(), unclassified=own.uncertain(now))
         except Exception:  # locked, damaged or unwritable store: keep the loss for this run, never retry the calls
             with self.lock:
                 ledger = self._ledger_locked(ctx)

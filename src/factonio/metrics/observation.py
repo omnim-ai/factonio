@@ -507,14 +507,17 @@ class LossLedger:
         """The run's own lost calls with a request id: primary loss once the store skips the ones it holds."""
         return list(self.events.values())
 
-    def uncertain(self) -> int:
+    def uncertain(self, now: Optional[float] = None) -> int:
         """Unclassified coverage of the run's own evidence: what did not fit, plus events without a request id
-        (which a repeat could not be told apart from)."""
-        return self.unclassified + len(self.anonymous)
+        (which a repeat could not be told apart from) that are not past retention at ``now`` (`call_expired`)."""
+        return self.unclassified + sum(1 for e in self.anonymous if now is None or not call_expired(e.ended_at, now))
 
 
-def call_expired(ended_at: float, now: float) -> bool:
-    return now - ended_at >= RETENTION_S
+def call_expired(ended_at: Optional[float], now: float) -> bool:
+    """Whether evidence that ended at ``ended_at`` is past retention at ``now`` (never when its end is unknown). The
+    cutoff is the very ``now - RETENTION_S`` bound the store prunes and reads with, so no float rounding lets one
+    side keep what the other expires."""
+    return ended_at is not None and ended_at <= now - RETENTION_S
 
 
 # --- per-run reduction and read validation ----------------------------------------------------------------------

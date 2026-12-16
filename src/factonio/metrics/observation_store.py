@@ -190,11 +190,12 @@ def _fold_facts(conn: sqlite3.Connection, ctx: RunContext, facts: Iterable[CallF
 
 
 def _note_lost(conn: sqlite3.Connection, ctx: RunContext, lost: Iterable[LostEvent], now: float) -> int:
-    """How many ``lost`` requests are newly lost: neither stored nor already counted lost for this run (each key is
-    dated by its call's end when known, so it expires with the call)."""
+    """How many ``lost`` requests are newly lost: neither stored nor already counted lost for this run, nor past
+    retention (a replay of an expired, possibly pruned, request is never evidence). Each key is dated by its call's
+    end when known, so it expires with the call."""
     newly = 0
     for event in lost:
-        if event.request_id is None:
+        if event.request_id is None or call_expired(event.ended_at, now):
             continue
         digest = request_digest(ctx.key, event.request_id)
         if conn.execute("SELECT 1 FROM calls WHERE run_key = ? AND request_digest = ?", (ctx.key, digest)).fetchone():

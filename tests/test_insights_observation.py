@@ -826,6 +826,30 @@ class TestObservationRetention(unittest.TestCase):
         kept = store.read_run_summaries([ctx.key], db_path=self.db)[1][ctx.key]
         self.assertEqual((kept.calls, kept.lost, kept.unclassified), (2, 1, 1))
 
+    def test_observation_expired_loss_replays_never_change_a_summary(self):
+        """Code Check t_fcf87897: a malformed replay of a stored or an already lost request past retention (exact
+        cutoff included) never becomes new loss, before or after its keys are pruned; current loss still counts."""
+        ctx = obs.RunContext(**{**self.ctx.__dict__, "started_at": self.now - 40 * DAY})
+        stored = self._fact("x", 10)
+        replay = {r: obs.LostEvent(MAIN, TURN, r, stored.started_at, stored.ended_at) for r in (stored.request_id, "r")}
+        store.record_calls(ctx, [stored], now=self.now, lost=[replay["r"]], unclassified=1, db_path=self.db)
+        cutoff = stored.ended_at + obs.RETENTION_S
+        with mock.patch.object(store, "prune_expired", return_value=0):  # bounded pruning has not reached them yet
+            for _ in range(3):
+                summary = store.record_calls(ctx, [], now=cutoff, lost=list(replay.values()), db_path=self.db)
+        self.assertEqual(self._physical_calls(), 1)
+        for when in (cutoff, cutoff, cutoff + DAY):  # the first pass prunes both keys; replays keep coming
+            summary = store.record_calls(ctx, [], now=when, lost=list(replay.values()), db_path=self.db)
+        self.assertEqual((summary.calls, summary.lost, summary.unclassified, self._physical_calls()), (1, 1, 1, 0))
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM lost_calls").fetchone()[0], 0)
+        bound = self.now - obs.RETENTION_S  # the exact cutoff: expired; one float later: current, counted once
+        edge, inside = (obs.LostEvent(MAIN, TURN, r, e - 2.0, e) for r, e in (("edge", bound), ("in", bound + 1e-6)))
+        for _ in range(2):
+            summary = store.record_calls(ctx, [], now=self.now, lost=[edge, inside], db_path=self.db)
+        self.assertEqual((summary.calls, summary.lost, summary.unclassified), (1, 2, 1))
+        self.assertEqual(store.read_run_calls(ctx.key, now=cutoff, db_path=self.db)[0], "expired")
+
     def test_observation_writer_preflight_keeps_this_process_sqlite_locks(self):
         """CodeRabbit FDDhD: checking and tightening the store and its sidecars never opens and closes them, which
         would drop the POSIX locks a same-process reader holds (here: a WAL snapshot a checkpoint must wait for)."""
@@ -1038,6 +1062,11 @@ class TestObservationPureRules(unittest.TestCase):
         own.merge(other)
         self.assertEqual(([e.request_id for e in own.counted()], own.uncertain()), (["r1"], 4))
         self.assertFalse(obs.LossLedger(1))
+        stale = obs.LossLedger(4)  # evidence without a request id past retention is not even uncertain coverage
+        for event in (obs.LostEvent(MAIN, TURN, None, 1.0, 2.0), obs.LostEvent(MAIN, TURN)):
+            stale.add(event)
+        self.assertEqual([stale.uncertain(now) for now in (None, 1.0 + obs.RETENTION_S, 2.0 + obs.RETENTION_S)],
+                         [2, 2, 1])
 
     def test_observation_phase_comes_from_skills_only(self):
         self.assertEqual(obs.observed_phase('["factonio:implement"]'), "build")
