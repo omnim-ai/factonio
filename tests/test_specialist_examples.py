@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import io
 import json
+import os
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -50,11 +53,18 @@ def _cli(*argv: str) -> tuple[int, Any]:
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+    """``git`` in ``repo``, never redirected by an inherited ``GIT_DIR``-style variable (a caller's Git hook)."""
+    from factonio.foundation.git_cli import clean_git_env
+
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+                          env=clean_git_env()).stdout
 
 
 def _show(repo: Path, rev: str, path: str) -> str | None:
-    done = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{path}"], capture_output=True, text=True)
+    from factonio.foundation.git_cli import clean_git_env
+
+    done = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{path}"], capture_output=True, text=True,
+                          env=clean_git_env())
     return done.stdout if done.returncode == 0 else None
 
 
@@ -150,6 +160,7 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
 
     def setUp(self) -> None:
         from factonio.foundation import git_cli
+        from factonio.foundation.git_cli import GIT_LOCATION_ENV_VARS
         from factonio.repos import add_repo
 
         stack = contextlib.ExitStack()
@@ -159,6 +170,8 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
             "GIT_AUTHOR_NAME": "Walkthrough", "GIT_AUTHOR_EMAIL": "walkthrough@example.com",
             "GIT_COMMITTER_NAME": "Walkthrough", "GIT_COMMITTER_EMAIL": "walkthrough@example.com",
             "GIT_CONFIG_NOSYSTEM": "1"}))
+        for name in GIT_LOCATION_ENV_VARS:  # also isolates Factonio's own git calls; the patch above restores them
+            os.environ.pop(name, None)
         self.fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         self.repos: dict[str, Path] = {}
         for name, files in self.fixture["repositories"].items():
@@ -303,6 +316,44 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
                                             "maintainability": ("advisory", "pass")}))
         code, refused = self._land(run)
         self.assertEqual((code, refused["merged"], refused["check"]), (1, False, "specialist_review"), refused)
+
+
+def _repo_state(repo: Path) -> tuple[str, str, str, str]:
+    """HEAD, every ref, the index bytes' digest and ``status`` of ``repo``: what a stray Git write would change."""
+    index = hashlib.sha256((repo / ".git" / "index").read_bytes()).hexdigest()
+    return (_git(repo, "rev-parse", "HEAD"), _git(repo, "for-each-ref"), index,
+            _git(repo, "status", "--porcelain", "--untracked-files=all"))
+
+
+class TestSpecialistExampleGitIsolation(unittest.TestCase):
+    """Run from a caller's Git hook, the walkthrough never touches the caller's Repository and restores its env."""
+
+    def test_inherited_git_location_variables_redirect_no_walkthrough_git_call(self) -> None:
+        from factonio.foundation.git_cli import GIT_LOCATION_ENV_VARS
+
+        for every in (False, True):  # what a pre-commit hook exports; then every location variable
+            with self.subTest(every=every), tempfile.TemporaryDirectory(prefix="specialist-examples-caller-") as tmp:
+                caller = Path(tmp) / "caller"  # a disposable sentinel, never the real checkout
+                caller.mkdir()
+                _git(caller, "init", "-q", "-b", "main")
+                (caller / "tracked.txt").write_text("caller\n", encoding="utf-8")
+                _git(caller, "add", "-A")
+                _git(caller, "-c", "user.name=C", "-c", "user.email=c@example.com", "commit", "-q", "-m", "c")
+                before = _repo_state(caller)
+                git_dir = caller / ".git"
+                env = {"GIT_DIR": str(git_dir), "GIT_INDEX_FILE": str(git_dir / "index")}
+                if every:
+                    env = {name: str(git_dir) for name in GIT_LOCATION_ENV_VARS} | env | {
+                        "GIT_WORK_TREE": str(caller), "GIT_OBJECT_DIRECTORY": str(git_dir / "objects"),
+                        "GIT_NAMESPACE": "caller", "GIT_PREFIX": "sub/"}
+                with mock.patch.dict(os.environ, env):
+                    snapshot = dict(os.environ)
+                    result = unittest.TestResult()
+                    TestSpecialistExampleWalkthrough("test_walkthrough").run(result)
+                    self.assertEqual(dict(os.environ), snapshot)  # the walkthrough restored the caller's env
+                self.assertEqual(_repo_state(caller), before)  # HEAD, refs, index and worktree untouched
+                self.assertEqual((caller / "tracked.txt").read_text(encoding="utf-8"), "caller\n")
+                self.assertEqual((result.testsRun, result.errors, result.failures), (1, [], []))
 
 
 class TestSpecialistExampleDocs(unittest.TestCase):
