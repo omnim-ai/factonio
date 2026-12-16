@@ -1598,9 +1598,9 @@ class TestRailHeaderLayoutInChromium(unittest.TestCase):
                 self.assertLessEqual(name["right"], menu["left"])
                 self.assertEqual(menu["top"], head["top"])  # the menu ends the title row
                 self.assertLessEqual(menu["right"], r["rail"]["right"])  # never pushed out of the pane
-                if count:
-                    self.assertEqual((count["top"], count["bottom"]), (badge["top"], badge["bottom"]))
-                    self.assertLess(badge["right"], count["left"])
+                if count:  # at the row's end; a narrow pane in a wide font wraps it whole onto its own line under the words
+                    same = (count["top"], count["bottom"]) == (badge["top"], badge["bottom"]) and badge["right"] < count["left"]
+                    self.assertTrue(same or (r["pane"] < 320 and count["top"] >= badge["bottom"]), (badge, count))
                     self.assertLessEqual(count["right"], menu["right"])
 
     def test_every_menu_and_count_share_one_right_edge(self):
