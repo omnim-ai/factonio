@@ -391,6 +391,10 @@ QA_STATIC_CAPTURES = {
         ("dashboard-blocking.png", "dashboard.html?scene=blocking", 1440, 1160),
         ("dashboard-blocking-light.png", "dashboard.html?scene=blocking&theme=light", 1440, 1160),
         ("dashboard-ledger-ready-light.png", "dashboard.html?tab=ledger&draft=ready&theme=light", 1440, 1160),
+        # Insights with Performance: wide and dark, narrow and light, and an older backend without it (legacy Insights).
+        ("dashboard-insights.png", "dashboard.html?tab=insights", 1440, 2200),
+        ("dashboard-insights-390-light.png", "dashboard.html?tab=insights&theme=light", 390, 3600),
+        ("dashboard-insights-legacy.png", "dashboard.html?tab=insights&scene=insights-legacy&range=24h", 1440, 1400),
     ),
     "settings": (("settings-light.png", "settings.html?theme=light", 980, 1660),),
 }

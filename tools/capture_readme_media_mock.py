@@ -34,7 +34,7 @@ const LAND = v2Action({
 export const V2_CAPABILITIES = [
   'arena_evaluate', 'countersign', 'harness_approve', 'harness_audit', 'land_change', 'metrics_history', 'panel_evaluate', 'publish_change',
   'record_decision', 'refresh_gate', 'repo_settings', 'trail_audit', 'workstream_archive', 'workstream_report', 'v2_events', 'v2_inbox',
-  'v2_insights', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions',
+  'v2_insights', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions',
   'v2_workstreams',
 ];
 export const V2_ATTENTION = {
@@ -263,18 +263,29 @@ export const V2_UNIT_TRAIL = { ...V2_TRAIL, total_count: 2, facets: { by_categor
   ] };
 
 // ===== v2 fixtures: insights (Unit 4) =====
-// 30 daily buckets; the tiles are the window totals the server folds from them (value, previous window, delta).
-const insightsBuckets = Array.from({ length: 30 }, (_, i) => {
+// 30 daily UTC buckets; the tiles are the window totals the server folds from them (value, previous window, delta).
+const HOUR_MS = 3600000;
+const DAY_MS = 86400000;
+const qualityBucket = ([start_ms, end_ms], i) => {
   const units = 5 + ((i * 7) % 4);
   const codePass = Math.max(0, units - (i % 9 === 0 ? 1 : 0));
   const behPass = Math.max(0, units - (i % 7 === 3 ? 1 : 0));
   return {
-    start_ms: V2_NOW - (30 - i) * 86400000, end_ms: V2_NOW - (29 - i) * 86400000,
+    start_ms, end_ms,
     code_check: { pass: codePass, total: units }, behavior_check: { pass: behPass, total: units },
     escapes: { escaped: i === 11 || i === 23 ? 1 : 0, verified: units }, retries: { retries: i % 3 === 0 ? 1 : 0, units },
     workstreams_started: [1, 0, 1, 1, 0, 1][i % 6] + (i % 10 === 4 ? 1 : 0),
   };
-});
+};
+/** Contiguous oldest-first edges: 24 hours of `day` (or the rolling 24 ending with this hour), 7 or 30 UTC days, or
+ * 20 three-day all-time buckets. */
+function insightsEdges(range, day) {
+  const edges = (n, width, end) => Array.from({ length: n }, (_, i) => [end - (n - i) * width, end - (n - 1 - i) * width]);
+  if (range === '24h') return edges(24, HOUR_MS, day ? Date.parse(`${day}T00:00:00Z`) + DAY_MS : Math.floor(V2_NOW / HOUR_MS) * HOUR_MS + HOUR_MS);
+  const [n, width] = { '7d': [7, DAY_MS], all: [20, 3 * DAY_MS] }[range] ?? [30, DAY_MS];
+  return edges(n, width, Math.floor(V2_NOW / DAY_MS) * DAY_MS + DAY_MS);
+}
+const insightsBuckets = insightsEdges('30d').map(qualityBucket);
 const sumOf = (f) => insightsBuckets.reduce((n, b) => n + f(b), 0);
 const insightsTile = (key, label, num, den, previous) => {
   const value = den ? num / den : null;
@@ -298,6 +309,51 @@ export const V2_INSIGHTS = {
     { phase: 'verify-behavior', label: 'Behavior Check', median_seconds: 780, p90_seconds: 1800, count: unitsTotal },
   ],
 };
+
+// ===== v2 fixtures: insights performance (`performance=1`) =====
+// Synthetic worker and Mechanical Verification series over the served buckets: a gap where a bucket has no samples
+// (every 11th from the 7th, plus every 5th from the 3rd for Formal) and the worker phase / route narrowing.
+const PERF_METRICS = [['run_seconds', 'seconds', 1180], ['step_seconds', 'seconds', 28], ['call_seconds', 'seconds', 9.4],
+  ['output_tokens_per_call', 'tokens', 640], ['calls_per_run', 'calls', 34], ['mechanical_seconds', 'seconds', 212], ['formal_seconds', 'seconds', 96]];
+const PERF_PHASES = { build: 1.25, define: 0.8, 'verify:code': 0.55, 'verify:behavior': 0.7 };
+const PERF_ROUTES = { anthropic: 1.1, 'openai-codex': 0.75, vertex: 0.9 };
+const round1 = (v) => Math.round(v * 10) / 10;
+function perfSeries([metric, unit, base], k, edges, scale) {
+  const worker = metric !== 'mechanical_seconds' && metric !== 'formal_seconds';
+  const points = edges.map(([start_ms, end_ms], i) => {
+    const gap = i % 11 === 6 || (metric === 'formal_seconds' && i % 5 === 2) || start_ms > V2_NOW;
+    const median = round1(base * (worker ? scale : 1) * (1 + 0.28 * Math.sin(i / (1.7 + k / 3) + k) + 0.012 * i * (k % 3 - 1)));
+    const count = gap ? 0 : 2 + ((i * 5) % 7);
+    return gap ? { start_ms, end_ms, state: 'empty', count: 0, median: null, p90: null }
+      : { start_ms, end_ms, state: 'ok', count, median, p90: round1(median * (1.45 + 0.2 * Math.cos(i))) };
+  });
+  const ok = points.filter(p => p.count > 0);
+  const sorted = ok.map(p => p.median).sort((a, b) => a - b);
+  return { metric, unit, state: ok.length ? 'ok' : 'empty', count: ok.reduce((n, p) => n + p.count, 0), median: sorted[sorted.length >> 1] ?? null,
+    p90: ok.length ? Math.max(...ok.map(p => p.p90)) : null, previous_median: null, change_pct: null, points };
+}
+/** `GET /v2/insights` for `query`: the quality buckets of its range and, with `performance=1`, the performance block. */
+export function v2Insights(query = '') {
+  const q = new URLSearchParams(query);
+  const range = q.get('range') ?? '30d';
+  const edges = insightsEdges(range, q.get('day'));
+  const legacy = { ...V2_INSIGHTS, range, repo: q.get('repo'), buckets: edges.map(qualityBucket) };
+  if (q.get('performance') !== '1') return legacy;
+  const scale = (PERF_PHASES[q.get('phase')] ?? 1) * (PERF_ROUTES[q.get('route')] ?? 1);
+  const series = PERF_METRICS.map((m, k) => perfSeries(m, k, edges, scale)).map((s, k) => (range === 'all' || s.median === null ? s
+    : { ...s, previous_median: round1(s.median / (1 + [8, 12, -6, 15, 4, -9, 3][k] / 100)), change_pct: [8, 12, -6, 15, 4, -9, 3][k] }));
+  return { ...legacy, performance: { snapshot: `p1.${V2_NOW}.synthetic`, phase: q.get('phase'), route: q.get('route'),
+    phases: Object.keys(PERF_PHASES), routes: Object.keys(PERF_ROUTES), series } };
+}
+/** `?scene=insights-legacy`: an older backend without `v2_insights_performance` that rejects the new query options. */
+export function insightsLegacyScene(scene) {
+  if (scene !== 'insights-legacy') return undefined;
+  return (route, query) => {
+    if (route === '/status') return { ...V2_STATUS, capabilities: V2_CAPABILITIES.filter(c => c !== 'v2_insights_performance') };
+    if (route !== '/v2/insights') return undefined;
+    return /(^|&)(performance|day|phase|route)=|range=24h/u.test(query ?? '') ? httpReject(422, 'Unknown query parameter.') : V2_INSIGHTS;
+  };
+}
 
 // ===== v2 fixtures: repositories, policy and settings (Unit 5) =====
 const V2_POLICY_DEFAULTS = {
@@ -754,14 +810,16 @@ export const V2_SCHEMAS = {
   '/status': 'StatusResponse', '/v2/meta/taxonomy': 'TaxonomyResponse', '/v2/events': 'EventsResponse', '/v2/refresh': 'V2RefreshResponse',
   '/v2/inbox': 'InboxResponse', '/v2/workstreams': 'WorkstreamListResponse', [`/v2/workstreams/${V2_WS}`]: 'WorkstreamDetailResponse',
   [`/v2/workstreams/${V2_WS_RATE}`]: 'WorkstreamDetailResponse',
-  '/v2/trail': 'LedgerResponse', [`/v2/trail?limit=20&preset=human&workstream=${V2_WS}&unit=pr%3A352`]: 'LedgerResponse', '/v2/insights': 'InsightsResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse',
+  '/v2/trail': 'LedgerResponse', [`/v2/trail?limit=20&preset=human&workstream=${V2_WS}&unit=pr%3A352`]: 'LedgerResponse', '/v2/insights': 'InsightsResponse',
+  '/v2/insights?range=30d&performance=1': 'InsightsPerformanceResponse', '/v2/insights?range=all&performance=1&phase=build&route=anthropic': 'InsightsPerformanceResponse',
+  '/v2/insights?range=24h&performance=1&day=2026-12-01': 'InsightsPerformanceResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse',
   ...V2_RAIL_SCHEMAS, ...V2_DRAFT_SCHEMAS,
 };
 const V2_ROUTES = {
   '/status': () => V2_STATUS, '/v2/meta/taxonomy': () => V2_TAXONOMY, '/v2/refresh': () => V2_REFRESH, '/v2/inbox': () => V2_INBOX,
   '/v2/workstreams': () => V2_WORKSTREAMS, [`/v2/workstreams/${V2_WS}`]: () => V2_WORKSTREAM_DETAIL,
   [`/v2/workstreams/${V2_WS_RATE}`]: () => V2_WORKSTREAM_DETAIL_RATE, '/v2/trail': () => V2_TRAIL,
-  '/v2/insights': () => V2_INSIGHTS, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
+  '/v2/insights': v2Insights, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
 };
 /** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store). */
 export function v2Fixture(path) {
@@ -773,7 +831,7 @@ export function v2Fixture(path) {
   if (rail !== undefined) return servedPayload(rail);
   if (/^\/v2\/inbox\/[^/]+$/u.test(route)) return inboxDetail(decodeURIComponent(route.slice('/v2/inbox/'.length)));
   const answer = V2_ROUTES[route];
-  return answer ? servedPayload(answer()) : undefined;
+  return answer ? servedPayload(answer(query)) : undefined;
 }
 
 /** `GET /v2/inbox/{item_id}` of an item the page's inbox reads serve, without a scene detail: the item and its ids

@@ -52,7 +52,7 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, interventionScene, laneScene, qaOverflow, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, insightsLegacyScene, interventionScene, laneScene, qaOverflow, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
@@ -61,7 +61,8 @@ DASHBOARD_HTML = f"""<!doctype html>
     // the first one selected (`interventionScene`; `&check=present|unavailable` on `recovery`, `&tab=work&item=<id>`).
     const qs = new URLSearchParams(location.search);
     const cards = interventionScene(qs.get('scene'), 'dashboard', qs.get('check') ?? undefined);
-    const lanes = cards?.answer ?? laneScene(qs.get('scene'), 'dashboard');
+    // `?tab=insights&scene=insights-legacy`: an older backend without Insights performance.
+    const lanes = cards?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsLegacyScene(qs.get('scene'));
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
     // drafts it (`ready` with a model, `partial` the model timed out, `unconfigured` no evidence model).
