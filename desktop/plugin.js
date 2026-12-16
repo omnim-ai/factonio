@@ -1059,6 +1059,9 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws[data-status="in_progress"] .fc2-rws-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The served status and x/y units done sit beside the title, open or collapsed. */
 .fc2-rws-meta { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: 28px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
+/* A served reason ("Waiting · Between units") wraps inside its badge rather than squeezing the title to a sliver. */
+.fc2-rws-meta[data-reason="true"] { flex: 0 1 auto; align-items: flex-start; min-width: 0; padding-top: 4px; }
+.fc2-rws-meta[data-reason="true"] > .fc2-badge { flex: 0 1 auto; min-width: 0; height: auto; min-height: 20px; padding-block: 1px; white-space: normal; }
 .fc2-rws-menu-wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; flex: none; }
 .fc2-rws-menu-wrap:has(> .fc2-rws-confirm) { flex: 1 1 100%; }
 .fc2-rws-menu-btn { min-width: 28px; padding: 1px 4px; color: var(--fc2-fg-2); }
@@ -12194,6 +12197,7 @@ function Meta({ ws }) {
   const reason = typeof ws.status_reason === "string" && ws.status_reason.trim() !== "" ? ws.status_reason : null;
   return /* @__PURE__ */ jsxs44("span", {
     className: "fc2-rws-meta",
+    "data-reason": reason === null ? undefined : "true",
     children: [
       /* @__PURE__ */ jsx51(Badge, {
         tone: ws.tone,

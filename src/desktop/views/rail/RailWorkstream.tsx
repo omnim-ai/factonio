@@ -37,7 +37,7 @@ const unitOpen = (open: Disclosure, workstream: string, u: UnitSummaryV2) => ope
 function Meta({ ws }: { ws: WorkstreamSummaryV2 }) {
   const total = ws.planned_units ?? ws.units.length
   const reason = typeof ws.status_reason === 'string' && ws.status_reason.trim() !== '' ? ws.status_reason : null
-  return <span className="fc2-rws-meta">
+  return <span className="fc2-rws-meta" data-reason={reason === null ? undefined : 'true'}>
     <Badge key="s" tone={ws.tone} glyph={ws.status === 'in_progress' ? 'spin' : undefined}>{reason === null ? ws.status_label : `${ws.status_label} \u00b7 ${reason}`}</Badge>
     {total === 0 ? null : <span key="n" className="fc2-rws-count" aria-label={`${ws.done_units} of ${total} units done`}>{`${ws.done_units}/${total}`}</span>}
   </span>

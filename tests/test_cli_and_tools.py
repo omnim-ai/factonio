@@ -1634,6 +1634,10 @@ class TestRailHeaderLayoutInChromium(unittest.TestCase):
         self.assertTrue(any(r["head"]["bottom"] - r["head"]["top"] > 28 for r in others if r["ws"] == "attn-long"))
         self.assertEqual({r["badgeText"] for r in others if r["ws"] == "wait-badge"}, {"Waiting · Between units"})
 
+    def test_a_served_reason_wraps_in_its_badge_and_never_squeezes_the_title(self):
+        squeezed = {(r["font"], r["pane"], r["expanded"]) for r in self.rows if r["ws"] == "wait-badge" and r["name"]["right"] - r["name"]["left"] < 64}
+        self.assertEqual(squeezed, set())
+
 def _focus_module() -> Any:
     import importlib.util
 
