@@ -470,6 +470,11 @@ class TestBehaviorBasenameBarrier(unittest.TestCase):
         item = {"scenario": "holdout/u1/cart.md", "rule": "cart.md", "input": "run cart.md", "observed": "cart.md broke",
                 "expected": "cart.md passes"}
         self.assertEqual(self._shown(self._entry(item)), dict.fromkeys(self.FIELDS, fl.WITHHELD_BARRIER))
+        deep: Any = ["holdout/u1/deep.md"]
+        for _ in range(50):
+            deep = {"k": [deep]}
+        item = {"meta": deep, "rule": "r", "input": "i", "observed": "deep.md broke", "expected": "e"}
+        self.assertEqual(self._entry(item)["details"]["observed"], fl.WITHHELD_BARRIER)
         item = {"script": f"bash {HIDDEN}", "rule": "r", "input": "i", "observed": "see LOGIN.md", "expected": "e"}
         self.assertEqual(self._shown(self._entry(item)),
                          {"rule": "r", "input": "i", "observed": fl.WITHHELD_BARRIER, "expected": "e"})
@@ -479,6 +484,8 @@ class TestBehaviorBasenameBarrier(unittest.TestCase):
         self.assertEqual(self._shown(self._entry(item, restricted_names=None)),
                          dict.fromkeys(self.FIELDS, fl.WITHHELD_BARRIER))
         self.assertEqual(self._shown(self._entry(item)), dict(zip(self.FIELDS, "rioe", strict=True)))
+        self.assertEqual(self._shown(self._entry(item, restricted_names=["", "  ", "holdout"])),
+                         dict(zip(self.FIELDS, "rioe", strict=True)))
 
 
 # --- Shell: `spawn_build_card` on a real Kanban board -------------------------------------------------------------

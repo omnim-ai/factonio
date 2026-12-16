@@ -210,16 +210,17 @@ def _rule(item: Any, finding_id: str, hidden: Optional[Collection[str]] = ()) ->
     return _safe(rule, finding_id, hidden) if isinstance(rule, str) and rule.strip() else RULE_NOT_STATED
 
 
-def _strings(value: Any, depth: int = 0) -> Iterator[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, Mapping) and depth < 8:
-        for key, item in value.items():
-            yield from _strings(key, depth + 1)
-            yield from _strings(item, depth + 1)
-    elif isinstance(value, (list, tuple)) and depth < 8:
-        for item in value:
-            yield from _strings(item, depth + 1)
+def _strings(value: Any) -> Iterator[str]:
+    """Every string key and value at any depth of JSON-decoded ``value`` (iterative, so depth never overflows)."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, Mapping):
+            stack += [part for pair in current.items() for part in pair]
+        elif isinstance(current, (list, tuple)):
+            stack += current
 
 
 def hidden_names(item: Any, restricted_names: Optional[Sequence[str]]) -> Optional[frozenset[str]]:
