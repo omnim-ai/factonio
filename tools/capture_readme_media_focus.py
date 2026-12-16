@@ -6,8 +6,8 @@ Drives the capture harness only with the browser's own key events (CDP `Input.di
 shim, the host's real React reconciler (`--react real`, after `bun install`), or both, and prints a JSON report:
 
 * `journeys`: the open Unit's keyboard-only verification flow at a narrow (320px) and a wide (560px) pane: Tab to the
-  AI Verification stage, Enter, Tab to `Earlier rounds`, Enter, Space, Space (never refocused), a data refresh plus
-  live-clock re-renders with the focus still visible on it, then Escape back to the stage row.
+  AI Verification stage, Enter, Space, Space (never refocused), a data refresh plus live-clock re-renders with the
+  focus still visible on it, Tab to its `AI Verification in dashboard` link, then Escape back to the stage row.
 * `controls`: a fixed fixture of the focus outcomes a reconciler decides: a re-rendered control keeps focus (also with
   changed props or a keyed sibling inserted before it); a removed, re-keyed or re-parented control, or a deliberate
   blur, leaves it on `BODY`; an effect's intentional move wins; a disabled control and a focused node outside the
@@ -283,8 +283,8 @@ def _is_stage(f: dict[str, Any]) -> bool:
     return f["action"] == "stage" and f["stage"] == "ai_verification"
 
 
-def _is_earlier(f: dict[str, Any]) -> bool:
-    return f["action"] == "earlier-rounds"
+def _is_detail_link(f: dict[str, Any]) -> bool:
+    return f["tag"] == "A" and f["peek"] == "ai_verification" and str(f["label"]).startswith("AI Verification in dashboard")
 
 
 def _visible(f: dict[str, Any]) -> bool:
@@ -322,19 +322,18 @@ def run_journey(page: CdpPipe, base: str, scene: str, pane: int) -> list[dict[st
             break
     record("Enter opens AI Verification", f, _is_stage(f) and f["expanded"] == "true" and f["peek"] == "ai_verification" and _visible(f),
            presses=presses)
-    tabs, f = _tab_until(page, _is_earlier, 40)
-    record("Tab to Earlier rounds", f, _is_earlier(f) and f["expanded"] == "false" and _visible(f), tabs=tabs)
-    for step, key, expanded in (("Enter opens Earlier rounds", "Enter", "true"), ("Space closes Earlier rounds", "Space", "false"),
-                                ("Space reopens Earlier rounds", "Space", "true")):
-        page.press(key)
+    for step, expanded in (("Space closes AI Verification", "false"), ("Space reopens AI Verification", "true")):
+        page.press("Space")
         f = page.focus()
-        record(step, f, _is_earlier(f) and f["expanded"] == expanded and _visible(f))
+        record(step, f, _is_stage(f) and f["expanded"] == expanded and _visible(f))
     calls = f["rest_calls"]
     page.settle(2300)
     page.evaluate(REFRESH_JS)
     f = page.focus()
     record("Focus stays visible through live ticks and a data refresh", f,
-           _is_earlier(f) and f["expanded"] == "true" and _visible(f) and f["rest_calls"] > calls, refetched=f["rest_calls"] - calls)
+           _is_stage(f) and f["expanded"] == "true" and _visible(f) and f["rest_calls"] > calls, refetched=f["rest_calls"] - calls)
+    tabs, f = _tab_until(page, _is_detail_link, 40)
+    record("Tab to AI Verification in dashboard", f, _is_detail_link(f) and _visible(f), tabs=tabs)
     page.press("Escape")
     f = page.focus()
     record("Escape returns to the AI Verification stage", f, _is_stage(f) and f["expanded"] == "false" and f["peek"] is None and _visible(f))
@@ -371,7 +370,7 @@ GEOMETRY_JS = r"""(() => {
   const peek = body?.querySelector('.fc2-sp-peek[data-stage="ai_verification"]') ?? null;
   const row = body?.querySelector('[data-action="stage"][data-stage="ai_verification"]') ?? null;
   const edge = rail.getBoundingClientRect();
-  const clipped = [...rail.querySelectorAll('button, a, .fc2-ln, .fc2-lanes-h, .fc2-sp-cells, .fc2-cell')].filter(el => {
+  const clipped = [...rail.querySelectorAll('button, a, .fc2-ln, .fc2-urow-sub, .fc2-sp-cells, .fc2-cell')].filter(el => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && (r.left < edge.left - 0.5 || r.right > edge.right + 0.5);
   }).map(el => el.dataset.action || el.className);

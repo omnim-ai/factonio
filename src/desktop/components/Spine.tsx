@@ -8,7 +8,7 @@ const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; 
   pending: { glyph: 'ring', tone: 'muted', word: 'waiting' },
   running: { glyph: 'spin', tone: 'info', word: 'running' },
   pass: { glyph: 'dot', tone: 'ok', word: 'passed' },
-  fail: { glyph: 'x', tone: 'bad', word: 'failed' },
+  fail: { glyph: 'x', tone: 'bad', word: 'rejected' },
   warn: { glyph: 'dia', tone: 'warn', word: 'needs attention' },
   skipped: { glyph: 'dash', tone: 'muted', word: 'skipped' },
 }

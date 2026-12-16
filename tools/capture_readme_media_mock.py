@@ -484,10 +484,10 @@ const RAIL_FRAMING_DETAIL = {
 export const RAIL_WORKSTREAMS = railList('session', [
   railWs(RW_UI, 'UI-v2 Wave 2: thin desktop UI', 'needs_you', [
     railUnit('pr:352', 'Client foundation: live feed and executor', 'gate_wait', [P, P, P, P], { badge: 'Ready to land', tone: 'warn',
-      change: { forge: 'github', change_id: 352, url: null, head_sha: V2_HEAD, state: 'open' }, status_line: 'Land #352', active_seconds: 5200,
+      change: { forge: 'github', change_id: 352, url: 'https://github.com/omnim-ai/factonio/pull/352', head_sha: V2_HEAD, state: 'open' }, status_line: 'Land #352', active_seconds: 5200,
       need: { item_id: RAIL_LAND_ID, kind: 'land_change' } }),
     railUnit('pr:354', 'Session watch rail and Beacon popover', 'running', [P, P, 'running', 'pending'], { live: 252, active_seconds: 1500,
-      status_line: 'AI Verification · Code 1/1 · Behavior 0/1', change: { forge: 'github', change_id: 354, url: null, head_sha: V2_HEAD, state: 'open' } }),
+      status_line: 'AI Verification · Code 1/1 · Behavior 0/1', change: { forge: 'github', change_id: 354, url: 'https://github.com/omnim-ai/factonio/pull/354', head_sha: V2_HEAD, state: 'open' } }),
     railUnit('pr:355', 'Ledger and Insights', 'running', ['running', 'pending', 'pending', 'pending'], { live: 610,
       status_line: 'Build · claude-sonnet-5-5' }),
     railUnit('branch:repos', 'Repositories and policy', 'queued', ['pending', 'pending', 'pending', 'pending'], { badge: 'Queued', tone: 'muted' }),
@@ -510,14 +510,16 @@ export const RAIL_WORKSTREAMS = railList('session', [
   ], { needs_you_count: 1, needs: [{ item_id: RAIL_REPLY_ID, kind: 'reply_blocked', title: 'Choose where idempotency keys are stored',
     unit_key: 'branch:idem' }] }),
   railWs(RW_TRAIL, 'Trail keyset pagination', 'in_progress', [
-    railUnit('pr:47', 'Keyset cursor for the trail', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok' }),
+    railUnit('pr:47', 'Keyset cursor for the trail', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok',
+      change: { forge: 'github', change_id: 47, url: 'https://github.com/omnim-ai/factonio/pull/47', head_sha: V2_HEAD, state: 'merged', merged_ms: V2_NOW - 3 * 86400000 } }),
     railUnit('pr:49', 'Decision type registry', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok' }),
     railUnit('pr:51', 'Server facets', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok' }),
     railUnit('pr:53', 'Change feed cursor', 'running', [P, 'running', 'pending', 'pending'], { live: 95, active_seconds: 2100,
       status_line: 'Mechanical Verification · Harness 2/4' }),
   ]),
   railWs(RW_CLARITY, 'Sidebar clarity', 'waiting', [
-    railUnit('pr:527', 'One closure rule and manual Done', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok' }),
+    railUnit('pr:527', 'One closure rule and manual Done', 'merged', [P, P, P, P], { badge: 'Merged', tone: 'ok',
+      change: { forge: 'github', change_id: 527, url: 'https://github.com/omnim-ai/factonio/pull/527', head_sha: V2_HEAD, state: 'merged', merged_ms: V2_NOW - 86400000 } }),
   ], { status_reason: 'Between units', planned_units: 4 }),
   railWs(RW_CACHE, 'Cache-miss spike investigation', 'done', [], { mode: 'investigate', framing: { define: 'done', design: null }, planned_units: 0 }),
 ]);
@@ -709,7 +711,8 @@ const SERVED_BADGES = new Set(['Queued', 'Building', 'Verifying', 'Rejected', 'I
 const STATE_BADGE = { attention: 'Rejected', needs_input: 'Needs reply', human: 'Ready to publish', queued: 'Queued', gate_wait: 'Checking' };
 const STATE_ACTIVITY = { attention: 'attention', running: 'running', gate_wait: 'running', queued: 'queued' };
 const KIND_REASON = { land_change: 'Merge Gate ready: land #352', approve_design: 'Design waits for your approval',
-  approve_harness: 'Harness waits for your approval', publish_change: 'Verified branch ready to publish', review_rejection: 'AI review rejected' };
+  approve_harness: 'Harness waits for your approval', publish_change: 'Verified branch ready to publish', review_rejection: 'AI review rejected',
+  reply_blocked: 'Decision \u00b7 Build' };
 /** A fixture unit's Merge Gate readiness: its fixture-only `landable` fact, else its served `merge_gate.ready_to_land`,
  * else a `land_change` need (removing a need never removes readiness: `calmUnit` keeps it as `landable`). */
 const fixtureLandable = (u) => u.landable ?? u.merge_gate?.ready_to_land ?? u.need?.kind === 'land_change';

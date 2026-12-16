@@ -17,7 +17,7 @@ const VW = 'omnim-ai-factonio-search-filters';
 const VU = 'pr:41';
 const VHEAD = 'a3ce9b2d17e5b40c8916f2a7d3e0b5c4f1e2d3c4';
 const VPANEL = 'vp_41a3ce9b2c';
-const VCHANGE = { forge: 'github', change_id: 41, url: null, head_sha: VHEAD, state: 'open' };
+const VCHANGE = { forge: 'github', change_id: 41, url: 'https://github.com/acme/search/pull/41', head_sha: VHEAD, state: 'open' };
 /** The served results this rail needs beyond the shared fixture: the consensus words `Pending` and `Inconclusive`. */
 const VERIFY_TAXONOMY = { ...RAIL_TAXONOMY, results: [...RAIL_TAXONOMY.results, { code: 'pending', label: 'Pending', tone: 'warn' },
   { code: 'inconclusive', label: 'Inconclusive', tone: 'warn' }] };

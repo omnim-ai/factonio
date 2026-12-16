@@ -1854,14 +1854,14 @@ class TestKeyboardFocusInChromium(unittest.TestCase):
         for react, report in self.reports.items():
             self.assertEqual(set(report["journeys"]), {f"{s}@{p}" for s in self.mod.JOURNEY_SCENES for p in self.mod.PANES})
             for journey, steps in report["journeys"].items():
-                self.assertEqual(len(steps), 8)
+                self.assertEqual(len(steps), 7)
                 for step in steps:
                     with self.subTest(react=react, journey=journey, step=step["step"]):
                         self.assertTrue(step["ok"], step)
 
     def test_real_react_keeps_the_very_same_disclosure_node_focused(self):
         for journey, steps in self.reports["real"]["journeys"].items():
-            for step in (steps[i] for i in (1, 3, 4, 5, 6)):  # every Enter / Space and the refresh, never Tab / Escape
+            for step in (steps[i] for i in (1, 2, 3, 4)):  # every Enter / Space and the refresh, never Tab / Escape
                 with self.subTest(journey=journey, step=step["step"]):
                     self.assertTrue(step["focus"]["same_node"], step)
 
@@ -1914,7 +1914,7 @@ class TestRailOneColumnGeometryInChromium(unittest.TestCase):
                 self.assertEqual((r["wide"], r["layout"], r["peek_in_row"], r["lane_rows"]), (None, None, True, 4))
                 self.assertGreaterEqual(r["peek"]["y"], r["row"]["b"] - 0.5)
                 order = r["order"]
-                self.assertEqual(order[order.index("stage:ai_verification") + 1:order.index("stage:merge_gate")], ["run", "earlier-rounds", "detail-link"])
+                self.assertEqual(order[order.index("stage:ai_verification") + 1:order.index("stage:merge_gate")], ["detail-link"])
 
 
 class TestRailClocksAndGateEvidenceInChromium(unittest.TestCase):
