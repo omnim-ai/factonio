@@ -73,6 +73,33 @@ def _rows(decision: str, ws: str = WS) -> list[dict[str, Any]]:
     return [r for r in trail.query_decisions(workstream=ws, limit=500) if r["decision"] == decision]
 
 
+def _end(task_id: str, outcome: str) -> None:
+    """Finish running Card ``task_id`` by completing (``complete``) or blocking it, as a worker would."""
+    from hermes_cli import kanban_db as kb
+
+    with _board() as conn:
+        if outcome == "complete":
+            assert kb.complete_task(conn, task_id, result="done", summary="finished")
+        else:
+            assert kb.block_task(conn, task_id, reason="ask", kind="needs_input")
+
+
+def _pause_with_a_tick_before_the_holds() -> tuple[list[str], dict[str, Any]]:
+    """`pause_workstream` with one real dispatcher tick right before it links the holds (whatever the order of the
+    holds and the Trail row); returns the Cards that tick started and the pause result."""
+    from factonio.orchestrator import pause_actions as A
+
+    started: list[str] = []
+    real_hold = A.hold_cards
+
+    def hold_after_a_tick(*args: Any) -> list[str]:
+        started.extend(_dispatch(1))
+        return real_hold(*args)
+
+    with mock.patch.object(A, "hold_cards", hold_after_a_tick):
+        return started, A.pause_workstream(WS)
+
+
 def _dispatch(ticks: int = 3) -> list[str]:
     """``ticks`` real Hermes `dispatch_once` calls; returns the Cards they spawned."""
     from hermes_cli import kanban_db_dispatch as kbd
@@ -444,6 +471,30 @@ class TestPauseRealDispatchBoundary(unittest.TestCase):
                 kb.unblock_task(conn, blocked)
             self.assertEqual(_dispatch(3), [])
             self.assertEqual(_status(blocked), "todo")
+
+    def test_card_started_before_the_holds_apply_is_reported_running(self):
+        """UC28: a real dispatcher tick right before pause links its holds starts Q: both pauses list Q under
+        `running`, the repeated pause holds a still-queued Card, and Q's completion or block is recorded."""
+        from factonio.orchestrator import pause_actions as A
+
+        for outcome in ("complete", "block"):
+            with self.subTest(outcome=outcome), isolated_hermes_home(stores=True):
+                with _board() as conn:
+                    q = _create(conn, "[build] queued")
+                started, first = _pause_with_a_tick_before_the_holds()
+                self.assertEqual((started, first["ok"], [r["card_id"] for r in first["running"]], first["held"]),
+                                 ([q], True, [q], []))
+                self.assertEqual(first["running"][0]["phase"], "build")
+                with _board() as conn:
+                    leaked = _create(conn, "[build] leaked")  # a queued Card nothing holds yet
+                second = A.pause_workstream(WS)
+                self.assertEqual((second["already_paused"], second["decision_id"], len(_rows("pause_workstream"))),
+                                 (True, first["decision_id"], 1))
+                self.assertEqual(([r["card_id"] for r in second["running"]], second["held"]), ([q], [leaked]))
+                self.assertEqual(_dispatch(3), [])
+                _end(q, outcome)
+                self.assertEqual((_status(q), _dispatch(3), _status(leaked)),
+                                 ("done" if outcome == "complete" else "blocked", [], "todo"))
 
     def test_pause_persists_across_a_store_reopen_in_a_fresh_process(self):
         from factonio.orchestrator import pause_actions as A
