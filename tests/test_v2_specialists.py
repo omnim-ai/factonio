@@ -629,6 +629,49 @@ class TestLandedReview(_Home):
         self.assertEqual((review["state"], review["actions"], review["round"]), ("blocked", [], None))
         self.assertIn("trail.db could not be read", review["reason"])
 
+    def test_a_missing_or_malformed_recorded_round_is_unreadable_and_borrows_no_other_round(self):
+        from factonio import trail
+
+        lg._finish(self._verified_round()["sdk"], "pass", "sdk")
+        self._land()
+        lg._finish(lg._round(POLICY, head=OTHER)["sdk"], "reject", "sdk", head=OTHER, findings=["post-landing finding"])
+        bad = trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="bad",
+                                 result="spawned", evidence={"pr_number": 21, "head_sha": SHA,
+                                                             "specialists": {"schema_version": 1}})
+        for round_id in ("d_gone", bad["id"]):  # never recorded / superseded, then a malformed roster
+            trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
+                               result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA,
+                                                          "specialist_review": {"state": "pass", "round_id": round_id,
+                                                                                "policy_revision": lg._revision(POLICY)}})
+            review = self._review()
+            self.assertEqual((review["state"], review["round"], review["head_sha"], review["reviewers"],
+                              review["history"], review["actions"]), ("blocked", None, None, [], [], []), round_id)
+            self.assertIn("recorded specialist round", review["reason"])
+            self.assertNotIn("post-landing finding", json.dumps(review))
+
+    def test_a_later_round_rostering_the_landed_cards_never_changes_their_landed_results(self):
+        cards = self._verified_round()
+        lg._finish(cards["sdk"], "pass", "sdk")
+        round_id = self._land()["specialist_review"]["round"]["id"]
+        landed = self._review()
+        self.assertEqual([r["state"] for r in landed["reviewers"]], ["pass", "pending"])
+        lg._round(POLICY, head=OTHER, ids=cards)  # a later round naming the same Cards
+        review = self._review()
+        self._read_only(review, "pass", round_id)
+        self.assertEqual(review, landed)
+
+    def test_an_unrecorded_landing_stays_not_recorded_when_a_later_rounds_card_is_unreadable(self):
+        from factonio import trail
+        from factonio.repos import specialist_gate
+
+        trail.log_decision("land_change", workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
+                           result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA})
+        lg._round(POLICY)  # a round after landing names Cards
+        memo.clear()
+        with mock.patch.object(specialist_gate, "_card_rows", side_effect=sqlite3.DatabaseError("malformed")):
+            review = fx._grain_read()[1][WS]["units"][0]["specialist_review"]
+        self.assertEqual((review["state"], review["round"], review["history"]), ("not_recorded", None, []))
+
     def test_a_merged_unit_without_policy_or_roster_reads_nothing_and_serves_null(self):
         from factonio import trail
         from factonio.repos import specialist_gate
@@ -704,6 +747,10 @@ class TestPureViews(unittest.TestCase):
         self.assertEqual((req["target"], req["live_head"], req["target_base"]), ({"branch": "feat/x"}, SHA, "dev"))
         req = sp.unit_request({**local, "merged": True}, [])
         self.assertEqual((req["target"], req["live_head"], req["landed"]), ({"branch": "feat/x"}, None, True))
+        other = fx._card("t_o", "build", "done", fx.T0 + 60, local_target={"repo": "acme/other", "branch": "feat/x",
+                                                                       "head_sha": OTHER, "base_branch": "release"})
+        req = sp.unit_request({**local, "cards": [*local["cards"], other]}, []) or {}  # same branch, another Repository
+        self.assertEqual((req["repo"], req["live_head"], req["target_base"]), ("acme/api", SHA, "dev"))
 
     def test_countersign_action_label_names_the_set_and_the_target(self):
         one = actions.countersign_specialists_action(repo="r", change_id="feat/x", expected_head_sha=SHA,

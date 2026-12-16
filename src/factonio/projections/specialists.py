@@ -62,7 +62,8 @@ def unit_request(unit: Mapping[str, Any], change_gates: Any) -> Optional[dict[st
     """``{repo, target, live_head, target_base, change_id}`` of a Unit's Change: a numbered Change at the ``(head,
     base)`` pair its newest Merge Gate snapshot records, only while that snapshot is ``ok`` and fresh for the Unit's
     head (the pair the landing gate reads live), else at the Unit's head against an unknown base; a local branch at
-    its newest stamped head and base. A missing head or base is passed as ``None``, so a required review blocks as
+    the newest head and base its Repository stamped (never another Repository's stamp of the same branch). A missing
+    head or base is passed as ``None``, so a required review blocks as
     ``stale`` (fail closed). A merged Unit's request is ``landed`` (`specialist_gate.landed_review`: pinned to what
     its landing recorded, never a snapshot). ``None`` for a Unit without a Change."""
     change = unit_change(str(unit["key"]), unit["cards"])
@@ -82,7 +83,7 @@ def unit_request(unit: Mapping[str, Any], change_gates: Any) -> Optional[dict[st
         return {"repo": repo, "target": {"pr_number": cid}, "change_id": cid,
                 "live_head": head if pinned else unit_head(unit["cards"]), "target_base": base if pinned else None}
     stamped = [t for c in sorted(unit["cards"], key=chrono_key) if isinstance(t := c.get("local_target"), Mapping)
-               and t.get("branch") == cid and _full_sha(t.get("head_sha"))]
+               and t.get("repo") == repo and t.get("branch") == cid and _full_sha(t.get("head_sha"))]
     newest = stamped[-1] if stamped else {}
     return {"repo": repo, "target": {"branch": cid}, "change_id": cid, "live_head": _full_sha(newest.get("head_sha")),
             "target_base": newest.get("base_branch")}
