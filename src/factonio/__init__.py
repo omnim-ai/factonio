@@ -265,11 +265,16 @@ def _register_worker_observation(ctx: Any, observer: Any = None) -> None:
     """Best-effort worker model-call observer, all or nothing: a host without one of its public hooks leaves it off
     (rather than miscounting), never failing load."""
     try:
+        from hermes_cli.plugins import VALID_HOOKS
+
+        if not {"pre_llm_call", "post_compaction", "post_api_request"}.issubset(VALID_HOOKS):
+            return
         hooks = ObservationHooks(ctx, observer)
-        ctx.register_hook("pre_llm_call", hooks.callback("pre_llm_call"))
-        ctx.register_hook("post_compaction", hooks.callback("post_compaction"))
-        ctx.register_hook("post_api_request", hooks.callback("post_api_request"))
-        hooks.activate()
+        handles = (ctx.register_hook("pre_llm_call", hooks.callback("pre_llm_call")),
+                   ctx.register_hook("post_compaction", hooks.callback("post_compaction")),
+                   ctx.register_hook("post_api_request", hooks.callback("post_api_request")))
+        if all(handle is not None and getattr(handle, "active", True) for handle in handles):
+            hooks.activate()
     except Exception as exc:
         logger.debug("factonio worker observation skipped: %s", type(exc).__name__)
 

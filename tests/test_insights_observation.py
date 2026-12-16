@@ -310,6 +310,80 @@ class TestObservationPublicHook(_HookCase):
         self.assertEqual(mode, 0o600)
 
 
+    def test_observation_callbacks_do_no_filesystem_io_and_reject_private_dimensions(self):
+        samples = ("api.example.test:8443/v1", "127.0.0.1:8000/v1", "user:pass@example.test", "demo@example.test",
+                   "x/notes.txt", "example.test", "ghp_short", "sk-demo")
+        callbacks = {name: next(cb for cb in self.mgr.iter_hook_callbacks(name)
+                                if "worker_observation" in cb.__module__) for name in _HOOKS}
+        operations = []
+
+        def profile(frame, event, func):
+            if event == "c_call" and func.__name__ in {"stat", "lstat", "readlink", "open"}:
+                operations.append(func.__name__)
+
+        for source in ("kanban", "cli"):
+            with mock.patch.dict(os.environ, _env(HERMES_SESSION_SOURCE=source)):
+                for name, payload in zip(_HOOKS, (_turn(), _compaction("", MAIN), _call("outside", now=self.now)), strict=True):
+                    previous = sys.getprofile()
+                    sys.setprofile(profile)
+                    try:
+                        result = callbacks[name](**payload)
+                    finally:
+                        sys.setprofile(previous)
+                    self.assertIsNone(result)
+        self.assertEqual(operations, [])
+        for i, sample in enumerate(samples):
+            self.fire(dict(_call(str(i), ago=800, now=self.now), provider=sample, model=sample))
+        self.settle()
+        run = _by_run(self.home)[1]
+        state, _, calls = store.read_run_calls(run.key, now=self.now)
+        self.assertEqual((run.calls, run.route, run.model, state), (len(samples), "unknown", "unknown", "ok"))
+        self.assertEqual({(c.provider, c.model) for c in calls}, {("unknown", "unknown")})
+        with sqlite3.connect(store.observations_db_path()) as conn:
+            dump = "".join(conn.iterdump())
+        for sample in samples:
+            self.assertNotIn(sample, dump)
+        for value in ("ghp_short", "sk-demo"):
+            self.assertIsNone(obs.worker_binding(_env(HERMES_KANBAN_BOARD=value), "factonio", WS))
+            self.assertIsNone(obs.worker_binding(_env(), "factonio", value))
+
+    def test_observation_identifiable_gaps_are_not_primary_counts(self):
+        self.turn()
+        self.fire(_call("first", ago=800, now=self.now))
+        self.fire(dict(_call("no-session", ago=800, now=self.now), session_id=None))
+        self.fire(_call("no-turn", turn=None, ago=800, now=self.now))
+        self.fire(_compaction("", ROTATED), hook="post_compaction")
+        self.fire(_call("rotated", session=ROTATED, ago=800, now=self.now))
+        self.fire(_call("fork", turn="fork", ago=800, now=self.now))
+        self.settle()
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.unclassified, run.complete), (1, 0, 3, False))
+
+    def test_observation_independent_duration_and_exclusion_clocks(self):
+        self.turn()
+        missing = _call("missing", ago=800, now=self.now)
+        del missing["api_duration"]
+        self.fire(missing)
+        self.fire(dict(_call("invalid", ago=800, now=self.now), api_duration=-1))
+        for i, override in enumerate(({"api_duration": None}, {"api_duration": -1}, {"api_duration": 3},
+                                      {"started_at": None}, {"ended_at": None}, {"usage": {"output_tokens": -1}})):
+            for ago in (1200, 500):
+                self.fire(dict(_call(f"{i}-{ago}", ago=ago, now=self.now), **override))
+        self.settle()
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.duration_calls, run.output_calls, run.output_sum, run.lost), (1, 0, 1, 120, 1))
+        state, _, calls = store.read_run_calls(run.key, now=self.now)
+        self.assertEqual((state, calls[0].duration, calls[0].output_tokens), ("partial", None, 120))
+
+    def test_observation_matching_unskilled_card_is_not_a_worker_phase(self):
+        with sqlite3.connect(self.home / "kanban.db") as conn:
+            conn.execute("UPDATE tasks SET skills='[]'")
+        self.turn()
+        self.fire(_call("title", ago=800, now=self.now))
+        self.settle()
+        self.assertEqual(_all_keys(self.home), [])
+
+
 class TestObservationBoundedFailure(unittest.TestCase):
     def setUp(self) -> None:
         stack = ExitStack()
@@ -586,6 +660,8 @@ class TestObservationBoundedFailure(unittest.TestCase):
         _seed(replacement, self.now)  # identical rows restored over the same path: a new board generation
         os.replace(replacement, live)
         observer.drain([(self.binding, _fact("c", self.now))])
+        self.assertNotIn(observer.contexts[self.binding].key, _summaries(self.home))
+        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("fresh", self.now))])
         second = observer.contexts[self.binding]
         self.assertNotEqual(first.key, second.key)
         found = _summaries(self.home)
@@ -675,6 +751,132 @@ class TestObservationBoundedFailure(unittest.TestCase):
                 self.assertIsNone(hooks.callback(name)())
 
 
+    def test_observation_silent_or_unsupported_registration_is_inert(self):
+        import factonio
+        from hermes_cli import plugins
+
+        for supported in (set(_HOOKS), {"pre_llm_call", "post_api_request"}):
+            ctx = mock.Mock(profile_name="factonio")
+            ctx.register_hook.side_effect = lambda name, cb: None if name == "post_compaction" else mock.Mock()
+            observer = mock.Mock()
+            with mock.patch.object(plugins, "VALID_HOOKS", supported):
+                factonio._register_worker_observation(ctx, observer)
+            for call in ctx.register_hook.call_args_list:
+                call.args[1](**_turn())
+            observer.offer.assert_not_called()
+
+    def test_observation_offer_order_is_not_writer_order(self):
+        worker = wo.Observer(write=self._writer())
+        with mock.patch.object(worker, "_ensure_writer"):
+            for event in (_fact("before-marker", self.now), obs.TurnMarker(CHILD, TURN), obs.TurnMarker(MAIN, TURN),
+                          _fact("real", self.now), _fact("early", self.now, session=ROTATED), obs.Rotation(MAIN, ROTATED),
+                          _fact("mid-turn", self.now, session=ROTATED), obs.TurnMarker(ROTATED, TURN2),
+                          _fact("backwards", self.now, turn=TURN2)):
+                worker.offer((self.binding, event))
+        worker.drain(worker._take())
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.complete), (2, 0, True))
+
+    def test_observation_recheck_window_after_queue_board_or_write_failure(self):
+        live, now = self.home / "kanban.db", int(self.now)
+        for mode in ("queue", "lookup", "write"):
+            with self.subTest(mode=mode):
+                with sqlite3.connect(live) as conn:
+                    conn.execute("UPDATE task_runs SET ended_at=NULL")
+                worker = wo.Observer(write=self._writer())
+                worker.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", now, ago=300))])
+                events = [(self.binding, _fact(mode + str(i), now, ago=ago))
+                          for i, ago in enumerate((200, 101, 1001, -3))]
+                failure = sqlite3.OperationalError("locked")
+                if mode == "queue":
+                    with mock.patch.object(worker, "_ensure_writer"):
+                        for _ in range(wo.QUEUE_MAX):
+                            worker.offer((self.binding, _fact("late", now, ago=10)))
+                        for item in events:
+                            worker.offer(item)
+                        for i in range(3 * wo.PENDING_MAX):
+                            worker.offer((self.binding, _fact(f"late{i}", now, ago=10 + i * 0.01)))
+                else:
+                    attr = "attribution" if mode == "lookup" else "write"
+                    with mock.patch.object(worker, attr, side_effect=failure):
+                        worker.drain(events)
+                with sqlite3.connect(live) as conn:
+                    conn.execute("UPDATE task_runs SET ended_at=?", (now - 100,))
+                worker.flush(5)
+                run = _by_run(self.home)[1]
+                self.assertEqual((run.calls, run.lost, run.unclassified), (1, ("queue", "lookup", "write").index(mode) + 1, 0))
+
+    def test_observation_flush_restarts_idle_loss_and_closes_intake(self):
+        worker = wo.Observer(write=self._writer(), idle_exit_s=0)
+        worker.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
+        with sqlite3.connect(self.db) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            worker.offer((self.binding, _fact("blocked", self.now)))
+            worker.thread.join(5)
+            self.assertIsNone(worker.thread)
+            self.assertTrue(worker.owed)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError()):
+            worker.flush()
+            self.assertIsNone(worker.thread)
+        worker.flush(5)
+        worker.offer((self.binding, _fact("ignored", self.now)))
+        self.assertTrue(worker.queue.empty())
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.complete), (1, 1, False))
+
+    def test_observation_preproof_collision_and_generation_replacement(self):
+        from dataclasses import replace
+
+        for swapped, order in ((False, True), (False, False), (True, True)):
+            worker = wo.Observer(write=self._writer())
+            primary = _fact(str(order), self.now)
+            child = replace(primary, session_id=CHILD, turn_id=TURN2)
+            with mock.patch.object(worker, "attribution", side_effect=sqlite3.OperationalError()):
+                calls = (child, primary) if order else (primary, child)
+                worker.drain([(self.binding, p) for p in (obs.TurnMarker(MAIN, TURN), obs.TurnMarker(CHILD, TURN2), *calls)])
+            if swapped:
+                replacement = self.home / "restored.db"
+                _seed(replacement, self.now)
+                os.replace(replacement, self.home / "kanban.db")
+            worker.flush(5)
+            ctx = _context(self.binding)
+            found = _summaries(self.home)
+            if swapped:
+                self.assertNotIn(ctx.key, found)
+            else:
+                self.assertEqual(found[ctx.key].lost, 1 if order else 2)
+                self.assertEqual(store.read_run_calls(ctx.key, now=self.now)[0], "partial")
+
+    def test_observation_only_expired_evidence_has_no_effect_even_at_capacity(self):
+        worker = wo.Observer(write=self._writer(), clock=lambda: self.now)
+        worker.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
+        before = _by_run(self.home)[1]
+        worker.clock = lambda: self.now + obs.RETENTION_S
+        store.record_calls(_context(self.binding), [], now=worker.clock(), db_path=self.db)
+        for field in ("started_at", "ended_at", "api_duration"):
+            replay = obs.call_or_lost(dict(_call("a", now=self.now), **{field: None}))
+            worker.drain([(self.binding, replay)])
+        with mock.patch.object(worker, "_ensure_writer"):
+            for i in range(wo.QUEUE_MAX + wo.PENDING_MAX + 1):
+                worker.offer((self.binding, _fact(str(i), self.now)))
+        worker.flush(5)
+        self.assertEqual(_by_run(self.home)[1], before)
+        empty = self.home / "empty.db"
+        store.record_calls(_context(self.binding), [_fact("a", self.now)], now=worker.clock(), db_path=empty)
+        self.assertEqual(store.read_run_summaries([before.key], db_path=empty), ("ok", {}))
+
+    def test_observation_extreme_marker_load_is_bounded_and_settled(self):
+        worker = wo.Observer(write=self._writer())
+        worker.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
+        for i in range(1000):
+            worker.offer((obs.WorkerBinding(BOARD, TASK, i + 1, WS), obs.TurnMarker(MAIN, TURN)))
+        self.assertLessEqual(len(worker.lineages), wo.BINDING_MAX)
+        with mock.patch.object(obs, "MAX_TURNS", 1):
+            worker.offer((self.binding, obs.TurnMarker(MAIN, TURN2)))
+        worker.flush(5)
+        self.assertEqual(_by_run(self.home)[1].unclassified, 1)
+
+
 class TestObservationBoardGeneration(unittest.TestCase):
     """Code Check control: colliding IDs and timestamps on independent or replaced boards never join."""
 
@@ -702,6 +904,11 @@ class TestObservationBoardGeneration(unittest.TestCase):
         status, found = store.read_run_summaries(keys, db_path=self.db)
         self.assertEqual((status, sorted(s.calls for s in found.values())), ("ok", [1, 1]))
 
+    def test_observation_worker_pin_selects_the_board_generation(self):
+        board = self._board("pinned.db")
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(board)}):
+            self.assertEqual(wo._board_attribution(self.binding)[3], store_kanban.board_generation(board))
+
     def test_observation_same_path_replacement_is_a_new_generation(self):
         live = self._board("kanban-live.db")
         before = self._record(live, "old-generation")
@@ -717,8 +924,8 @@ class TestObservationBoardGeneration(unittest.TestCase):
         second = obs.admission_record(BOARD, TASK, 1, {**row, "payload": _admitted(1, MAIN, pid=11)})
         assert first is not None and second is not None
         args = (gen, BOARD, TASK, self.now - 5, 1, self.now)
-        self.assertNotEqual(obs.run_key(*args, first), obs.run_key(*args, second))
-        self.assertNotEqual(obs.run_key(*args, first), obs.run_key(gen + "x", *args[1:], first))
+        self.assertNotEqual(obs.run_key(*args, first, WS), obs.run_key(*args, second, WS))
+        self.assertNotEqual(obs.run_key(*args, first, WS), obs.run_key(gen + "x", *args[1:], first, WS))
 
     def test_observation_board_replaced_during_the_read_fails_closed(self):
         live = self._board("kanban-live.db")
@@ -774,6 +981,10 @@ class TestObservationRetention(unittest.TestCase):
     def test_observation_paired_detail_read_is_one_snapshot_under_a_concurrent_commit(self):
         """Code Check control: a real writer commit between the summary and call SELECTs never mixes revisions."""
         store.record_calls(self.ctx, [self._fact("first", 30)], now=self.now, db_path=self.db)
+        # Keep WAL active so this exercises live SQLite snapshots, not the idle immutable-read guard.
+        keeper = sqlite3.connect(self.db)
+        self.addCleanup(keeper.close)
+        keeper.execute("SELECT 1 FROM runs").fetchall()
         real, case = store._open_ro, self
 
         class Interleave:
@@ -791,7 +1002,7 @@ class TestObservationRetention(unittest.TestCase):
                     return mock.Mock(fetchone=mock.Mock(return_value=row))
                 return result
 
-        with mock.patch.object(store, "_open_ro", lambda p: Interleave(real(p))):
+        with mock.patch.object(store, "_open_ro", lambda p, **kw: Interleave(real(p, **kw))):
             state, summary, calls = store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)
         self.assertEqual((state, summary and summary.calls, len(calls)), ("ok", 1, 1))
         state, summary, calls = store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)
@@ -910,10 +1121,108 @@ class TestObservationRetention(unittest.TestCase):
                                                           "payload": row["payload"]})
         assert admission is not None
         generation = store_kanban.board_generation(board)
-        args = (BOARD, TASK, row["created_at"], 1, row["started_at"], admission)
+        args = (BOARD, TASK, row["created_at"], 1, row["started_at"], admission, WS)
         self.assertEqual(obs.run_key(generation, *args), self.ctx.key)
         self.assertNotEqual(obs.run_key(generation, "other", *args[1:]), self.ctx.key)
         self.assertNotEqual(obs.run_key(generation, BOARD, TASK, row["created_at"] + 1, *args[3:]), self.ctx.key)
+
+
+    def test_observation_repository_scope_requires_exact_consistent_registered_evidence(self):
+        from dataclasses import replace
+        from factonio.metrics.card_repos import observation_run_keys
+
+        repos = {"acme": {"repo": "acme/base"}, "acme-api": {"repo": "acme/api"}}
+        card = {"id": TASK, "workstream": WS}
+        stamped = {**card, "body": "- Repository: `acme/api`"}
+        candidates = [self.ctx, replace(self.ctx, key="foreign", task_id="other"),
+                      replace(self.ctx, key="other", workstream=WS + "-2")]
+        for scope in ("acme-api", None):
+            self.assertEqual(observation_run_keys(candidates, [stamped], {}, repos, scope), {self.ctx.key})
+            self.assertEqual(observation_run_keys(candidates, [card], {WS: "acme-api"}, repos, scope), {self.ctx.key})
+            for cards, trail in (([card], {}), ([card], {WS: "missing"}), ([stamped], {WS: "acme"}),
+                                 ([{**stamped, "pr": {"repo": "acme/base"}}], {}),
+                                 ([{**card, "body": "- Repository: `acme/api`\n- Repository: `acme/base`"}], {})):
+                self.assertEqual(observation_run_keys(candidates, cards, trail, repos, scope), set())
+        self.assertEqual(observation_run_keys(candidates, [stamped], {}, repos, "acme"), set())
+
+    def test_observation_reader_rejects_impossible_aggregates_and_distributions(self):
+        for i, change in enumerate(("runs SET duration_sum=1e300", "runs SET output_sum=0", "runs SET output_sum=10000001",
+                                    "runs SET duration_calls=0", "runs SET phase='bogus'", "runs SET route='host.test'",
+                                    "runs SET first_call_ended=1700000000,last_call_ended=1700000000",
+                                    "calls SET duration=11,output_tokens=7", "calls SET ended_at=2100000000",
+                                    "calls SET model='user:pass@example.test'", "calls SET ended_at='bad'")):
+            with self.subTest(change=change):
+                db = self.home / f"hostile-{i}.db"
+                store.record_calls(self.ctx, [self._fact("a", 1)], now=self.now, db_path=db)
+                with sqlite3.connect(db) as conn:
+                    conn.execute("UPDATE " + change)
+                self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=db), ("unavailable", None, []))
+                if i < 6:
+                    self.assertEqual(store.read_run_summaries([self.ctx.key], db_path=db), ("ok", {}))
+
+    def test_observation_linked_wrong_and_partially_restored_files_are_not_initialized(self):
+        parent = self.home / "redirect"
+        parent.symlink_to(self.home, target_is_directory=True)
+        wrong = self.home / "wrong.db"
+        with sqlite3.connect(wrong) as conn:
+            conn.execute("CREATE TABLE unrelated (id)")
+        wrong.chmod(0o600)
+        linked = self.home / "linked.db"
+        os.link(wrong, linked)
+        before = wrong.read_bytes()
+        for path in (parent / "linked-parent.db", linked):
+            with self.assertRaises(OSError):
+                store.record_calls(self.ctx, [], now=self.now, db_path=path)
+            self.assertEqual(store.read_run_summaries([], db_path=path), ("unavailable", {}))
+        self.assertFalse((self.home / "linked-parent.db").exists())
+        linked.unlink()
+        with self.assertRaises(sqlite3.DatabaseError):
+            store.record_calls(self.ctx, [], now=self.now, db_path=wrong)
+        self.assertEqual(wrong.read_bytes(), before)
+        for table in ("runs", "calls", "lost_calls"):
+            db = self.home / f"missing-{table}.db"
+            fact = self._fact("a", 10)
+            store.record_calls(self.ctx, [fact], now=self.now, db_path=db)
+            with sqlite3.connect(db) as conn:
+                conn.execute(f"DROP TABLE {table}")
+            with self.assertRaises(sqlite3.DatabaseError):
+                store.record_calls(self.ctx, [fact], now=self.now, db_path=db)
+            self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=db), ("unavailable", None, []))
+
+    def test_observation_idle_reads_create_no_sidecars(self):
+        store.record_calls(self.ctx, [self._fact("a", 10)], now=self.now, db_path=self.db)
+        before = set(self.db.parent.iterdir())
+        self.assertEqual(before, {self.db})
+        self.assertEqual(store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)[0], "ok")
+        self.assertIn(self.ctx.key, store.read_run_summaries([self.ctx.key], db_path=self.db)[1])
+        self.assertEqual(set(self.db.parent.iterdir()), before)
+
+    def test_observation_conflicting_replays_are_invalidated_once_in_either_order(self):
+        for i, outputs in enumerate(((None, 0), (0, None), (120, 9), (9, 120))):
+            db = self.home / f"order-{i}.db"
+            a, b = [_fact("same", self.now, out=out) for out in outputs]
+            for fact in (a, a, b, b, a):
+                store.record_calls(self.ctx, [fact], now=self.now, db_path=db)
+            state, run, calls = store.read_run_calls(self.ctx.key, now=self.now, db_path=db)
+            self.assertEqual((state, run.calls, run.conflicts, run.lost), ("partial", 1, 1, 0))
+            self.assertEqual((run.output_calls, run.output_sum, run.ambiguous_output, run.duration_calls), (0, 0, 0, 0))
+            self.assertEqual((calls[0].duration, calls[0].output_tokens), (None, None))
+
+    def test_observation_rejects_colliding_dimensions_and_impossible_admission(self):
+        from dataclasses import replace
+
+        fact = self._fact("first", 10)
+        store.record_calls(self.ctx, [fact], now=self.now, db_path=self.db)
+        with self.assertRaises(sqlite3.DatabaseError):
+            store.record_calls(replace(self.ctx, workstream="other"), [fact], now=self.now, db_path=self.db)
+        binding = obs.WorkerBinding(BOARD, TASK, 1, WS)
+        task, run, event, gen = wo._board_attribution(binding)
+        admission = obs.admission_record(BOARD, TASK, 1, event)
+        self.assertIsNone(obs.run_context(binding, task, run, replace(admission, created_at=run["started_at"] - 1), gen))
+        duplicate = '{"session_id":"different",' + event["payload"][1:]
+        self.assertIsNone(obs.admission_record(BOARD, TASK, 1, dict(event, payload=duplicate)))
+        other = obs.run_context(replace(binding, workstream="other"), dict(task, workstream="other"), run, admission, gen)
+        self.assertNotEqual(self.ctx.key, other.key)
 
 
 _POSITIVE_CONTROL = """

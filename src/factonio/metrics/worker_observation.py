@@ -1,31 +1,5 @@
-"""Best-effort model-call observer for ``factonio`` Kanban workers (never a tool, prompt, exporter or gate).
-
-Three public Hermes hooks feed it: ``pre_llm_call`` (a turn started in a session), ``post_compaction`` (a committed
-compaction rotated the session) and ``post_api_request`` (a completed model request). Each callback does no I/O and
-never waits: it rejects non-worker contexts (`observation.worker_binding`) before copying anything, whitelists scalars
-(`observation.call_fact` / `turn_marker` / `rotation`) and returns ``None`` (no injected context, directive or changed
-result). Markers are applied at once to the binding's in-memory `observation.MainLineage` (never queued, so never
-lost); calls are offered to a fixed-size queue with ``put_nowait``. `ObservationHooks` stays inert until all three
-hooks are registered (`factonio._register_worker_observation`): a host missing one never observes, rather than
-miscounting.
-
-One daemon writer thread per process (started on demand, exiting when idle) drains bounded batches in order. It proves
-the run against the read-only board (`store_kanban.query_run_attribution`), which admits the lineage's root, and
-stores primary-loop calls in `observations.db` (`observation_store.record_calls`). Nothing is retried and no
-measurement is invented. A call that cannot be stored is classified with its identity intact and only the run's own
-primary calls (`observation.loss_applies`) enter that run's bounded `observation.LossLedger`, keyed by the proven run
-(never by the binding, so a replaced board's new run never inherits another run's loss):
-
-- a full queue: classified at once against the proven run; child and fork calls are dropped as unrelated;
-- an unreadable board: classified with the last proven run, else kept as a candidate (its turn has a marker) until
-  the board proves the run;
-- a failed store write: its calls are kept for the next write against the same run (on idle polls and before the
-  writer exits, so a final batch needs no later traffic).
-
-Only proven primary calls become ``lost`` (once per request id, never beside a stored copy). Evidence past a bound,
-without a request id, or whose turn marker did not fit (`MainLineage.take_overflow`) is ``unclassified``: incomplete
-coverage, never a primary-loss count. An ``atexit`` flush bounded by `FLUSH_TIMEOUT_S` keeps a short-lived worker's
-final calls.
+"""Best-effort worker observation. Hooks stamp transient turn evidence in order without I/O.
+Only the bounded writer proves board ownership and windows, including on loss-only recovery.
 """
 
 from __future__ import annotations
@@ -36,10 +10,11 @@ import os
 import queue
 import threading
 import time
-from typing import Any, Callable, Optional, Union
+from pathlib import Path
+from typing import Any, Callable, NamedTuple, Optional, Union
 
 from ..config.config.workers import ctx_profile_name
-from ..foundation.store_kanban import query_run_attribution, resolve_env_workstream, resolve_kanban_db_path
+from ..foundation.store_kanban import board_generation, query_run_attribution, resolve_env_workstream, resolve_kanban_db_path
 from .observation import (
     CallFact,
     LossLedger,
@@ -52,9 +27,9 @@ from .observation import (
     WorkerBinding,
     admission_record,
     as_lost,
-    call_in_run,
+    eligible,
+    opaque_id,
     call_or_lost,
-    loss_applies,
     rotation,
     run_context,
     turn_marker,
@@ -64,6 +39,7 @@ from .observation_store import record_calls
 
 logger = logging.getLogger(__name__)
 
+BINDING_MAX = 8  # a worker process normally has exactly one
 QUEUE_MAX = 256
 BATCH_MAX = 64
 PENDING_MAX = 256
@@ -71,7 +47,12 @@ POLL_S = 0.2
 IDLE_EXIT_S = 5.0
 FLUSH_TIMEOUT_S = 2.0
 
-Payload = Union[CallFact, LostEvent, Marker]
+class Captured(NamedTuple):
+    lineage: MainLineage
+    event: Optional[Union[CallFact, LostEvent]]
+
+
+Payload = Union[CallFact, LostEvent, Marker, Captured]
 Item = tuple[WorkerBinding, Payload]
 _TRANSIENT = object()  # the board could not be read: neither proof nor disproof of the run
 
@@ -86,8 +67,9 @@ class Observer:
         self.lock = threading.Lock()
         # Guarded by ``lock`` (hooks and the writer both use them; nothing under it does I/O).
         self.lineages: dict[WorkerBinding, MainLineage] = {}
+        self.generations: dict[WorkerBinding, Optional[str]] = {}
         self.contexts: dict[WorkerBinding, RunContext] = {}
-        self.pending: dict[WorkerBinding, LossLedger] = {}  # lost before the run was proven: candidates only
+        self.pending: dict[WorkerBinding, LossLedger] = {}  # provisional until board revalidation
         self.owed: dict[str, tuple[RunContext, LossLedger]] = {}  # the proven run's own loss, by run key
         self.thread: Optional[threading.Thread] = None
         self.stopping = False
@@ -100,39 +82,50 @@ class Observer:
     def offer(self, item: Item) -> None:
         binding, payload = item
         with self.lock:
-            if isinstance(payload, (TurnMarker, Rotation)):
-                self._lineage_locked(binding).note(payload)
+            if self.stopping or (binding not in self.lineages and len(self.lineages) >= BINDING_MAX):
+                return
+            captured = self._capture(binding, payload)
+            if captured is None:
+                if self.lineages[binding].overflow:
+                    self._ensure_writer()
                 return
             try:
-                self.queue.put_nowait(item)
+                self.queue.put_nowait((binding, captured))
             except queue.Full:
-                self._lose_locked(binding, as_lost(payload))
+                if captured.event is not None:
+                    self._lose_locked(binding, as_lost(captured.event))
             self._ensure_writer()
 
-    def _lineage_locked(self, binding: WorkerBinding) -> MainLineage:
-        return self.lineages.setdefault(binding, MainLineage())
-
-    def _ledger_locked(self, ctx: RunContext) -> LossLedger:
-        return self.owed.setdefault(ctx.key, (ctx, LossLedger(PENDING_MAX)))[1]
+    def _capture(self, binding: WorkerBinding, payload: Payload) -> Optional[Captured]:
+        if isinstance(payload, Captured):
+            return payload
+        lineage = self.lineages.setdefault(binding, MainLineage())
+        if isinstance(payload, (TurnMarker, Rotation)):
+            lineage.note(payload)
+            return None
+        if not eligible(payload, self.clock()):
+            return None
+        return Captured(lineage, lineage.capture(payload))
 
     def _lose_locked(self, binding: WorkerBinding, event: LostEvent) -> None:
-        """Classify an unstored call: the proven run's own primary call is owed loss; before proof a call whose turn
-        has a marker stays a candidate; anything else is unrelated and dropped."""
-        lineage, ctx = self._lineage_locked(binding), self.contexts.get(binding)
-        if ctx is not None:
-            if loss_applies(lineage, ctx, event):
-                self._ledger_locked(ctx).add(event)
-        elif lineage.maybe_main(event.turn_id):
+        lineage = self.lineages[binding]
+        if lineage.root is not None and event.origin != lineage.root:
+            return
+        if eligible(event, self.clock(), self.contexts.get(binding)):
             self.pending.setdefault(binding, LossLedger(PENDING_MAX)).add(event)
 
     def _ensure_writer(self) -> None:
-        if self.stopping or (self.thread is not None and self.thread.is_alive()):
+        if self.thread is not None and self.thread.is_alive():
             return
-        self.thread = threading.Thread(target=self._run, name="factonio-observation-writer", daemon=True)
-        self.thread.start()
         if not self.exit_registered:
             atexit.register(self.flush)
             self.exit_registered = True
+        thread = threading.Thread(target=self._run, name="factonio-observation-writer", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            return  # thread limit or interpreter shutdown: never join an unstarted thread
+        self.thread = thread
 
     # --- writer side ---
 
@@ -150,18 +143,18 @@ class Observer:
 
     def _should_exit(self, idle_since: float) -> bool:
         with self.lock:
-            if not self.queue.empty() or (not self.stopping and self.clock() - idle_since < self.idle_exit_s):
+            if not self.queue.empty() or (not self.stopping and time.monotonic() - idle_since < self.idle_exit_s):
                 return False
             self.thread = None
             return True
 
     def _run(self) -> None:
-        idle_since = self.clock()
+        idle_since = time.monotonic()
         while True:
             batch = self._take()
             if batch:
                 self._safe(self.drain, batch)
-                idle_since = self.clock()
+                idle_since = time.monotonic()
                 continue
             # Idle (and before exiting): retry pending and owed loss without waiting for later traffic.
             self._safe(self._settle)
@@ -175,104 +168,126 @@ class Observer:
             logger.debug("factonio observation batch skipped")
 
     def drain(self, batch: list[Item]) -> None:
-        """Write each binding's primary calls once per batch, then settle pending and owed loss."""
-        groups: dict[WorkerBinding, list[Payload]] = {}
-        for binding, payload in batch:
-            groups.setdefault(binding, []).append(payload)
-        for binding, payloads in groups.items():
-            self._write_group(binding, payloads)
+        groups: dict[WorkerBinding, list[Captured]] = {}
+        with self.lock:
+            for binding, payload in batch:
+                captured = self._capture(binding, payload)
+                if captured is not None:
+                    groups.setdefault(binding, []).append(captured)
+        for binding, events in groups.items():
+            self._write_group(binding, events)
         self._settle()
 
     def _context(self, binding: WorkerBinding) -> Any:
-        """The proven `RunContext`, ``None`` when the board disproves the run, or `_TRANSIENT` when it is unreadable."""
+        """Keep unproven candidates only on the same board file. Never settle against a cached open run."""
         try:
             task, run, event, generation = self.attribution(binding)
-        except Exception:  # missing, locked, damaged or replaced board
-            return _TRANSIENT
-        admission = admission_record(binding.board, binding.task_id, binding.run_id, event)
-        ctx = run_context(binding, task, run, admission, generation)
+            admission = admission_record(binding.board, binding.task_id, binding.run_id, event)
+            ctx = run_context(binding, task, run, admission, generation)
+        except Exception:  # SQLite contention, or malformed board metadata
+            ctx = admission = None
+            try:
+                generation = board_generation(_worker_board(binding))
+            except OSError:
+                generation = self.generations.get(binding)
         with self.lock:
-            if ctx is None or admission is None:
-                # A run proven earlier in this process that the board stops proving (rows changed mid-run): its
-                # later evidence is classified against the proven run, never silently dropped.
-                return _TRANSIENT if binding in self.contexts else None
-            self._lineage_locked(binding).admit(admission.session_id)
+            old = self.contexts.get(binding)
+            previous = self.generations.setdefault(binding, generation)
+            if previous != generation or (old and ctx and old.key != ctx.key):
+                self.lineages[binding] = MainLineage()
+                self.pending.pop(binding, None)
+                self.contexts.pop(binding, None)
+                self.generations[binding] = generation
+            if ctx is None or admission is None or ctx.phase == "other":
+                return _TRANSIENT
+            self.lineages.setdefault(binding, MainLineage()).admit(admission.session_id)
             self.contexts[binding] = ctx
         return ctx
 
-    def _write_group(self, binding: WorkerBinding, payloads: list[Payload]) -> None:
-        with self.lock:  # markers handed to `drain` directly (the hooks apply theirs in `offer`)
-            lineage = self._lineage_locked(binding)
-            for p in payloads:
-                if isinstance(p, (TurnMarker, Rotation)):
-                    lineage.note(p)
-        events = [p for p in payloads if isinstance(p, (CallFact, LostEvent))]
-        if not events:
-            return
+    def _write_group(self, binding: WorkerBinding, batch: list[Captured]) -> None:
         ctx = self._context(binding)
-        if ctx is _TRANSIENT:
-            with self.lock:
-                for p in events:
-                    self._lose_locked(binding, as_lost(p))
-            return
-        if ctx is None:
-            return
-        own = LossLedger(PENDING_MAX)
+        now = self.clock()
         with self.lock:
-            facts = [p for p in events if isinstance(p, CallFact) and lineage.is_main(p.session_id, p.turn_id)
-                     and call_in_run(ctx, p)]
-            for p in events:
-                if isinstance(p, LostEvent) and loss_applies(lineage, ctx, p):
-                    own.add(p)
-        if facts or own:  # a call outside its run or of another agent is not evidence: nothing to store
+            lineage = self.lineages[binding]
+            events = [c.event for c in batch if c.lineage is lineage and c.event is not None]
+            if ctx is _TRANSIENT:
+                for event in events:
+                    self._lose_locked(binding, as_lost(event))
+                return
+        facts: list[CallFact] = []
+        own = LossLedger(PENDING_MAX)
+        for event in events:
+            if event.origin == lineage.root and eligible(event, now, ctx):
+                if isinstance(event, CallFact):
+                    facts.append(event)
+                else:
+                    own.add(event)
+        self._commit_group(lineage, ctx, facts, own)
+
+    def _commit_group(self, lineage: MainLineage, ctx: RunContext, facts: list[CallFact], own: LossLedger) -> None:
+        # An unresolved callback alone cannot establish that this worker made any primary requests.
+        if not lineage.observed and not facts and not own.events:
+            lineage.gaps += own.uncertain(self.clock())
+            return
+        if facts or own:
+            lineage.observed = True
+            own.unclassified += lineage.gaps
+            lineage.gaps = 0
             self._record(ctx, facts, own)
 
     def _record(self, ctx: RunContext, facts: list[CallFact], own: LossLedger) -> None:
         try:
             now = self.clock()
             self.write(ctx, facts, now=now, lost=own.counted(), unclassified=own.uncertain(now))
-        except Exception:  # locked, damaged or unwritable store: keep the loss for this run, never retry the calls
+        except Exception:  # never retry measurements, only the proven debt
             with self.lock:
-                ledger = self._ledger_locked(ctx)
+                if ctx.key not in self.owed and len(self.owed) >= BINDING_MAX:
+                    return
+                ledger = self.owed.setdefault(ctx.key, (ctx, LossLedger(PENDING_MAX)))[1]
                 for fact in facts:
                     ledger.add(as_lost(fact))
                 ledger.merge(own)
 
     def _settle(self) -> None:
-        """Classify pending candidates once the board proves their run (an unreadable board keeps them, a board that
-        disproves it drops them), then write each proven run's owed loss against that run."""
         with self.lock:
-            waiting = list(self.pending)
+            waiting = set(self.pending) | {b for b, line in self.lineages.items() if line.overflow}
+            waiting.update(c.binding for c, _ in self.owed.values())
         for binding in waiting:
             ctx = self._context(binding)
+            if ctx is _TRANSIENT:
+                continue
             with self.lock:
-                proven = self.contexts.get(binding) if ctx is _TRANSIENT else ctx
-                if ctx is None:
-                    self.pending.pop(binding, None)  # the board does not prove this run: nothing is attributable
-                if isinstance(proven, RunContext) and binding in self.pending:
-                    own = self.pending.pop(binding).classify(self._lineage_locked(binding), proven)
-                    self._ledger_locked(proven).merge(own)
-        with self.lock:
-            for binding, ctx in self.contexts.items():
-                overflow = self._lineage_locked(binding).take_overflow()
-                if overflow:
-                    self._ledger_locked(ctx).unclassified += overflow
-            due, self.owed = self.owed, {}
-        for ctx, ledger in due.values():
-            if ledger:
-                self._record(ctx, [], ledger)
+                lineage = self.lineages[binding]
+                pending = self.pending.pop(binding, LossLedger(PENDING_MAX))
+                pending.unclassified += lineage.take_overflow()
+                due = [self.owed.pop(key) for key, (c, _) in list(self.owed.items())
+                       if c.binding == binding]
+            for old, ledger in due:
+                if old.key == ctx.key:
+                    pending.merge(ledger)
+                else:  # a replaced board cannot change an already proven debt's destination
+                    self._record(old, [], ledger)
+            own = pending.classify(lineage, ctx, self.clock())
+            self._commit_group(lineage, ctx, [], own)
 
     def flush(self, timeout: float = FLUSH_TIMEOUT_S) -> None:
-        """Stop accepting, then wait at most ``timeout`` for the writer to drain the queue."""
+        """Close intake and give outstanding evidence one bounded final opportunity, including after idle exit."""
         with self.lock:
             self.stopping = True
+            if self.pending or self.owed or not self.queue.empty() or any(line.overflow for line in self.lineages.values()):
+                self._ensure_writer()
             thread = self.thread
         if thread is not None:
             thread.join(timeout)
 
 
+def _worker_board(binding: WorkerBinding) -> Path:
+    # Passing an explicit slug to Hermes bypasses its worker-only DB pin, even for the default board.
+    return resolve_kanban_db_path(None if os.environ.get("HERMES_KANBAN_DB") else binding.board)
+
+
 def _board_attribution(binding: WorkerBinding) -> Any:
-    return query_run_attribution(resolve_kanban_db_path(binding.board), binding.task_id, binding.run_id)
+    return query_run_attribution(_worker_board(binding), binding.task_id, binding.run_id)
 
 
 OBSERVER = Observer()
@@ -289,7 +304,7 @@ class ObservationHooks:
     inert until all three are registered (`activate`)."""
 
     def __init__(self, ctx: Any, observer: Optional[Observer] = None) -> None:
-        self.ctx, self.observer, self.active = ctx, observer, False
+        self.profile, self.observer, self.active = ctx_profile_name(ctx), observer, False
 
     def activate(self) -> None:
         self.active = True
@@ -301,10 +316,12 @@ class ObservationHooks:
             try:
                 if not self.active:
                     return None
-                binding = worker_binding(os.environ, ctx_profile_name(self.ctx), resolve_env_workstream())
+                binding = worker_binding(os.environ, self.profile, resolve_env_workstream())
                 if binding is None:
                     return None
                 payload = parse(kwargs)
+                if payload is None and hook == "post_compaction" and (new := opaque_id(kwargs.get("session_id"))):
+                    payload = Rotation("", new)
                 if payload is not None:
                     (self.observer or OBSERVER).offer((binding, payload))
             except Exception:  # never fail, delay or redirect the model loop

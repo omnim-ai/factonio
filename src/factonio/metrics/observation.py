@@ -1,26 +1,4 @@
-"""Worker model-call observation: pure validation, identity digests, run reduction and retention (zero I/O).
-
-The observer hooks (`metrics/worker_observation.py`) and the `observations.db` store (`metrics/observation_store.py`)
-are thin shells around these rules:
-
-- `worker_binding` accepts only a dedicated ``factonio`` Kanban worker context; `call_fact`, `turn_marker` and
-  `rotation` copy a whitelisted, validated set of scalars out of the public hook kwargs (never the kwargs object,
-  prompts, responses or endpoints).
-- `admission_record` and `run_context` prove the attribution against read-only board rows: the Card is assigned to
-  ``factonio`` in the bound Workstream, the run belongs to it and to that profile, and the run's ``owner_admitted``
-  event binds exactly this board/Card/run to the worker's primary session.
-- `MainLineage` keeps (in memory only) which calls belong to that primary loop, from public hooks alone and never from
-  the shape of an opaque id: a turn counts when its ``pre_llm_call`` fired in a session descending from the admitted
-  one through committed ``post_compaction`` rotations. Hermes fires neither for a background-review fork (which shares
-  the admitted session id) nor for a child's session, so their calls never join.
-- `run_key` binds a run to its board generation (the board file's resolved path and inode) and its exact admission
-  event, so ID collisions between boards or after a board replacement never join; `request_digest` keeps raw request
-  and session ids out of storage.
-- `fold_call` reduces calls into compact per-run sufficient statistics that outlive the 30-day per-call retention
-  (`call_expired`); `loss_applies` decides which lost evidence is the run's own primary loss and `LossLedger` keeps it
-  bounded and once per request, apart from unclassified coverage; `call_detail_state` never presents a partially
-  expired, damaged or lossy distribution as complete.
-"""
+"""Pure worker observation rules. Opaque IDs are transient; only request and admission digests survive."""
 
 from __future__ import annotations
 
@@ -28,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional, Union
 
 from ..foundation.vocabulary import WORKER_PROFILE, contains_holdout_reference
@@ -36,7 +14,7 @@ from ..verification.panel import classify_phase, parse_json_list
 
 RETENTION_DAYS = 30
 RETENTION_S = RETENTION_DAYS * 86_400
-CLOCK_SLACK_S = 1.0  # Kanban run timestamps are whole epoch seconds
+PHASES = {"define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist"}
 MAX_CALL_SECONDS = 86_400.0
 MAX_OUTPUT_TOKENS = 10_000_000
 MIN_EPOCH_S, MAX_EPOCH_S = 946_684_800.0, 4_102_444_800.0  # 2000-01-01 .. 2100-01-01 UTC
@@ -47,7 +25,9 @@ FORMAL_SKILL, FORMAL_PHASE = "factonio:verify-formal", "verify-formal"
 KANBAN_SOURCE = "kanban"
 
 _IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
-_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:+@-]{0,79}(?:/[A-Za-z0-9][A-Za-z0-9_.:+@-]{0,79})?")
+_PROVIDER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
+_MODEL_RE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_-]{0,79}/)?[A-Za-z0-9][A-Za-z0-9_+-]*(?:\.[0-9][A-Za-z0-9_+-]*)*")
+_DIGEST = re.compile(r"[a-f0-9]{64}")
 _SECRET_RE = re.compile(
     r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk)[-_]|gh[pousr]_|github_pat_|xox[abposr]-|glpat-|AKIA|AIza|eyJ|"
     r"(?i:bearer|secret|token|passw|api[-_]?key)|[A-Za-z0-9]{32,}")
@@ -57,21 +37,24 @@ def safe_ident(value: Any) -> Optional[str]:
     """``value`` when it is a bounded public identifier (letters, digits, ``_.-``; no path, URL or control text)."""
     if not isinstance(value, str) or not _IDENT_RE.fullmatch(value) or ".." in value:
         return None
-    return None if contains_holdout_reference(value) else value
+    return None if _SECRET_RE.search(value) or contains_holdout_reference(value) else value
 
 
 def opaque_id(value: Any) -> Optional[str]:
     """A request or session id that is only compared or digested, never stored: a printable string of 1..512
     characters (Hermes composes request ids from the session, task and turn)."""
-    if not isinstance(value, str) or not 0 < len(value) <= MAX_OPAQUE_ID or not value.isprintable():
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_OPAQUE_ID or not value.strip() or not value.isprintable():
         return None
     return value
 
 
-def safe_label(value: Any) -> Optional[str]:
+def safe_label(value: Any, *, provider: bool = False) -> Optional[str]:
     """A provider or model label: bounded, at most one ``/`` segment separator, never a path, URL, secret-like or
     Information Barrier string; ``None`` otherwise (never coerced)."""
-    if not isinstance(value, str) or not _LABEL_RE.fullmatch(value) or ".." in value:
+    pattern = _PROVIDER_RE if provider else _MODEL_RE
+    if not isinstance(value, str) or len(value) > 161 or not pattern.fullmatch(value):
+        return None
+    if max(map(len, value.split("/"))) > 80 or not any(c.isalpha() for c in value):
         return None
     if _SECRET_RE.search(value) or contains_holdout_reference(value):
         return None
@@ -79,7 +62,7 @@ def safe_label(value: Any) -> Optional[str]:
 
 
 def _positive_int_text(value: Any) -> Optional[int]:
-    if not isinstance(value, str) or not value.isascii() or not value.isdigit() or value.startswith("0"):
+    if not isinstance(value, str) or len(value) > 16 or not value.isascii() or not value.isdigit() or value.startswith("0"):
         return None
     number = int(value)
     return number if number <= MAX_SAFE_INT else None
@@ -147,12 +130,13 @@ class CallFact:
     session_id: str
     started_at: float
     ended_at: float
-    duration: float
+    duration: Optional[float]
     output_tokens: Optional[int]
     output_ambiguous: bool
     provider: str
     model: str
     turn_id: Optional[str] = None
+    origin: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -165,18 +149,20 @@ class LostEvent:
     request_id: Optional[str] = None
     started_at: Optional[float] = None
     ended_at: Optional[float] = None
+    origin: Optional[str] = None
 
 
 def lost_event(kwargs: Mapping[str, Any]) -> Optional[LostEvent]:
     """An invalid ``post_api_request`` event reduced to its session, turn, request id and valid timing (so a late reply
-    stays outside its run whatever else is malformed); ``None`` without a session."""
+    stays outside its run whatever else is malformed). A missing session can only signal a gap."""
     session_id = opaque_id(kwargs.get("session_id"))
     if session_id is None:
-        return None
-    timing = _timing(kwargs)
-    started, ended = (timing[0], timing[1]) if timing else (None, None)
+        if kwargs.get("session_id") is not None or opaque_id(kwargs.get("turn_id")) is None:
+            return None
+        return LostEvent("", opaque_id(kwargs.get("turn_id")), None,
+                         _epoch(kwargs.get("started_at")), _epoch(kwargs.get("ended_at")))
     return LostEvent(session_id, opaque_id(kwargs.get("turn_id")), opaque_id(kwargs.get("api_request_id")),
-                     started, ended)
+                     _epoch(kwargs.get("started_at")), _epoch(kwargs.get("ended_at")))
 
 
 @dataclass(frozen=True)
@@ -197,6 +183,8 @@ class Rotation:
 
 def turn_marker(kwargs: Mapping[str, Any]) -> Optional[TurnMarker]:
     session_id, turn_id = opaque_id(kwargs.get("session_id")), opaque_id(kwargs.get("turn_id"))
+    if kwargs.get("parent_session_id") not in (None, ""):
+        return None
     return None if session_id is None or turn_id is None else TurnMarker(session_id, turn_id)
 
 
@@ -213,17 +201,20 @@ def as_lost(payload: Union[CallFact, LostEvent]) -> LostEvent:
     """What survives of a call that could not be stored (a full queue, an unreadable board, a failed write)."""
     if isinstance(payload, LostEvent):
         return payload
-    return LostEvent(payload.session_id, payload.turn_id, payload.request_id, payload.started_at, payload.ended_at)
+    return LostEvent(payload.session_id, payload.turn_id, payload.request_id, payload.started_at, payload.ended_at,
+                     payload.origin)
 
 
-def _timing(kwargs: Mapping[str, Any]) -> Optional[tuple[float, float, float]]:
-    started, ended, duration = (_epoch(kwargs.get("started_at")), _epoch(kwargs.get("ended_at")),
-                                _real(kwargs.get("api_duration")))
-    if started is None or ended is None or duration is None or not 0.0 <= duration <= MAX_CALL_SECONDS:
+def _timing(kwargs: Mapping[str, Any]) -> Optional[tuple[float, float, Optional[float]]]:
+    start, end = _epoch(kwargs.get("started_at")), _epoch(kwargs.get("ended_at"))
+    if start is None or end is None or not 0 <= end - start <= MAX_CALL_SECONDS:
         return None
-    if ended < started or abs((ended - started) - duration) > 1e-3:
+    if kwargs.get("api_duration") is None:
+        return start, end, None  # completed, not timed: never infer a measurement from wall clocks
+    duration = _real(kwargs["api_duration"])
+    if duration is None or not 0 <= duration <= MAX_CALL_SECONDS or abs(end - start - duration) > 1e-3:
         return None
-    return started, ended, duration
+    return start, end, duration
 
 
 _ABSENT = object()
@@ -251,7 +242,7 @@ def call_fact(kwargs: Mapping[str, Any]) -> Optional[CallFact]:
     timing, output = _timing(kwargs), _output(kwargs.get("usage"))
     if request_id is None or session_id is None or timing is None or output is None:
         return None
-    provider = safe_label(kwargs.get("provider")) or UNKNOWN
+    provider = safe_label(kwargs.get("provider"), provider=True) or UNKNOWN
     model = safe_label(kwargs.get("model")) or UNKNOWN
     return CallFact(request_id, session_id, *timing, output[0], output[1], provider, model,
                     opaque_id(kwargs.get("turn_id")))
@@ -290,6 +281,13 @@ def admission_request_id(board: str, task_id: str, run_id: int) -> str:
     return "kanban:" + json.dumps([board, task_id, run_id], separators=(",", ":"))
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate admission field")
+    return fields
+
+
 def admission_record(board: str, task_id: str, run_id: int, row: Optional[Mapping[str, Any]]) -> Optional[Admission]:
     """The `Admission` of an ``owner_admitted`` row (``id``, ``created_at``, ``payload``) binding exactly this
     board/Card/run to a session, or ``None`` (readers recompute `run_key` from the same row)."""
@@ -297,7 +295,7 @@ def admission_record(board: str, task_id: str, run_id: int, row: Optional[Mappin
         return None
     event_id, created_at, payload = _count(row.get("id")), _epoch(row.get("created_at")), row["payload"]
     try:
-        data = json.loads(payload)
+        data = json.loads(payload, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
         return None
     if not event_id or created_at is None or not isinstance(data, dict):
@@ -309,10 +307,10 @@ def admission_record(board: str, task_id: str, run_id: int, row: Optional[Mappin
 
 
 def run_key(generation: str, board: str, task_id: str, task_created_at: Any, run_id: int, run_started_at: Any,
-            admission: Admission) -> str:
+            admission: Admission, workstream: str) -> str:
     """Stable digest of one run's board lineage: the board generation (`store_kanban.board_generation`), the Card,
     the run and its admission event, so colliding IDs and timestamps on another or a replaced board never join."""
-    raw = json.dumps([generation, board, task_id, task_created_at, run_id, run_started_at, admission.event_id,
+    raw = json.dumps([generation, board, workstream, task_id, task_created_at, run_id, run_started_at, admission.event_id,
                       admission.created_at, admission.digest], separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -338,6 +336,10 @@ class RunContext:
     phase: str
     started_at: float
     ended_at: Optional[float]
+
+    @property
+    def binding(self) -> WorkerBinding:
+        return WorkerBinding(self.board, self.task_id, self.run_id, self.workstream)
 
 
 def _task_matches(binding: WorkerBinding, task: Mapping[str, Any]) -> bool:
@@ -366,23 +368,42 @@ def run_context(binding: WorkerBinding, task: Optional[Mapping[str, Any]], run: 
         return None
     if not _task_matches(binding, task) or not _run_matches(binding, run):
         return None
+    if admission.created_at < run["started_at"] or (run.get("ended_at") is not None
+                                                  and admission.created_at > run["ended_at"]):
+        return None
     key = run_key(generation, binding.board, binding.task_id, task["created_at"], binding.run_id, run["started_at"],
-                  admission)
+                  admission, binding.workstream)
     ended = run.get("ended_at")
     return RunContext(key, binding.board, binding.task_id, binding.run_id, binding.workstream,
                       observed_phase(task.get("skills")), float(run["started_at"]),
                       None if ended is None else float(ended))
 
 
-def _in_run(ctx: RunContext, started_at: float, ended_at: float) -> bool:
-    if started_at < ctx.started_at - CLOCK_SLACK_S:
+Event = Union[CallFact, LostEvent]
+
+
+def evidence_time(event: Event) -> Optional[float]:
+    return event.ended_at if event.ended_at is not None else event.started_at
+
+
+def _in_window(first: float, last: float, end: float, now: Optional[float], ctx: Optional[RunContext]) -> bool:
+    if now is not None and (last > now or call_expired(end, now)):
         return False
-    return ctx.ended_at is None or ended_at <= ctx.ended_at + CLOCK_SLACK_S
+    if ctx is None:
+        return True
+    if now is not None and ctx.ended_at is not None and call_expired(ctx.ended_at + 1, now):
+        return False
+    return first >= ctx.started_at and (ctx.ended_at is None or last < ctx.ended_at + 1)
 
 
-def call_in_run(ctx: RunContext, fact: CallFact) -> bool:
-    """The call lies inside its run (board clock precision only; never a fuzzy join)."""
-    return _in_run(ctx, fact.started_at, fact.ended_at)
+def _clocks(event: Event) -> tuple[float, float, float]:
+    stamps = [s for s in (event.started_at, event.ended_at) if s is not None]
+    return min(stamps, default=math.inf), max(stamps, default=-math.inf), evidence_time(event) or math.inf
+
+
+def eligible(event: Event, now: Optional[float], ctx: Optional[RunContext] = None) -> bool:
+    """Use each known clock for exclusion, even on a malformed request. Board seconds are truncated."""
+    return _in_window(*_clocks(event), now, ctx)
 
 
 # --- primary-loop lineage ---------------------------------------------------------------------------------------
@@ -392,86 +413,101 @@ MAX_ROTATIONS = 256
 
 
 class MainLineage:
-    """Which sessions and turns belong to one run's primary agent loop (process memory only, never stored).
-
-    The root is the run's admitted session; committed compaction rotations extend it; a turn is primary when its
-    ``pre_llm_call`` fired in a lineage session. Markers may arrive before the root is known. Bounded: a marker past
-    `MAX_TURNS` / `MAX_ROTATIONS` is not kept and counts once as unclassified coverage (`take_overflow`: its calls can
-    no longer be classified), unless the known lineage already excludes its session (a child's marker: a session joins
-    the lineage only by a later rotation into it).
-    """
+    """Stamp each completion with its possible root at offer time. A later turn or rotation cannot
+    authorize an earlier completion. A committed rotation carries existing turns forward, never back."""
 
     def __init__(self) -> None:
         self.root: Optional[str] = None
-        self.turns: dict[str, str] = {}
-        self.rotations: dict[str, set[str]] = {}
-        self.rotation_count = 0
+        self.turns: dict[tuple[str, str], str] = {}
+        self.parents: dict[str, str] = {}
+        self.uncertain_sessions: set[str] = set()
         self.overflow = 0
+        self.gaps = 0
+        self.observed = False
+
+    def _origin(self, session: str) -> str:
+        while session in self.parents:
+            session = self.parents[session]
+        return session
 
     def note(self, marker: Marker) -> None:
         if isinstance(marker, TurnMarker):
-            if marker.turn_id not in self.turns and len(self.turns) >= MAX_TURNS:
+            pair = (marker.session_id, marker.turn_id)
+            if pair not in self.turns and len(self.turns) >= MAX_TURNS:
                 self._overflow(marker.session_id)
             else:
-                self.turns.setdefault(marker.turn_id, marker.session_id)
-        elif self.rotation_count >= MAX_ROTATIONS:
+                self.turns.setdefault(pair, self._origin(marker.session_id))
+        elif not marker.old_session_id:
+            if len(self.uncertain_sessions) < MAX_ROTATIONS:
+                self.uncertain_sessions.add(marker.session_id)
+        elif marker.session_id in self.parents or self._origin(marker.old_session_id) == marker.session_id:
+            return
+        elif len(self.parents) >= MAX_ROTATIONS:
             self._overflow(marker.old_session_id)
         else:
-            self.rotations.setdefault(marker.old_session_id, set()).add(marker.session_id)
-            self.rotation_count += 1
+            self.parents[marker.session_id] = marker.old_session_id
 
     def _overflow(self, session_id: str) -> None:
-        if self.root is None or session_id in self.sessions():
+        if self.root is None or self._origin(session_id) == self.root:
             self.overflow += 1
 
     def admit(self, session_id: str) -> None:
         self.root = session_id
 
     def sessions(self) -> set[str]:
-        found: set[str] = set()
-        todo = [] if self.root is None else [self.root]
-        while todo:
-            current = todo.pop()
-            if current not in found:
-                found.add(current)
-                todo.extend(self.rotations.get(current, ()))
-        return found
+        if not self.root:
+            return set()
+        return {self.root} | {s for s in self.parents if self._origin(s) == self.root}
+
+    def _turn_root(self, session: str, turn: Optional[str]) -> Optional[str]:
+        if turn is None:
+            return None
+        origin = self._origin(session)
+        while session:
+            if self.turns.get((session, turn)) == origin:
+                return origin
+            session = self.parents.get(session, "")
+        return None
 
     def is_main(self, session_id: str, turn_id: Optional[str]) -> bool:
-        sessions = self.sessions()
-        return (session_id in sessions and turn_id is not None
-                and turn_id in self.turns and self.turns[turn_id] in sessions)
+        return self.root is not None and self._turn_root(session_id, turn_id) == self.root
 
-    def maybe_main(self, turn_id: Optional[str]) -> bool:
-        """Whether a call of ``turn_id`` can still prove primary once the root is known (its turn has a marker)."""
-        return turn_id is not None and turn_id in self.turns
+    def capture(self, event: Event) -> Optional[Event]:
+        """A stamped candidate, an anonymous gap tied to a possible primary, or unrelated work."""
+        session, turn = event.session_id, event.turn_id
+        origin = self._turn_root(session, turn)
+        if origin is not None:
+            return replace(event, origin=origin)
+        if not turn and session:
+            origin = self._origin(session)
+        elif not session or session in self.uncertain_sessions:
+            roots = {r for (_, t), r in self.turns.items() if t == turn}
+            origin = self.root if self.root in roots else next(iter(roots), None)
+        if origin is None:
+            return None
+        return LostEvent(session, turn, None, event.started_at, event.ended_at, origin)
 
     def take_overflow(self) -> int:
         count, self.overflow = self.overflow, 0
         return count
 
 
-def loss_applies(lineage: MainLineage, ctx: RunContext, event: LostEvent) -> bool:
-    """Lost evidence is the run's own primary loss only when it was a primary-loop call (`MainLineage.is_main`) inside
-    the run window, or an invalid primary event without valid timing. Unrelated work never counts."""
-    if not lineage.is_main(event.session_id, event.turn_id):
-        return False
-    if event.started_at is None or event.ended_at is None:
-        return True
-    return _in_run(ctx, event.started_at, event.ended_at)
+def loss_applies(lineage: MainLineage, ctx: RunContext, event: LostEvent, now: Optional[float] = None) -> bool:
+    origin = event.origin or lineage._turn_root(event.session_id, event.turn_id)
+    return origin is not None and origin == lineage.root and eligible(event, now, ctx)
 
 
 class LossLedger:
-    """Lost evidence awaiting its store write: at most ``limit`` events, each kept with its own identity (never
-    coarsened or merged into another). An event with a request id is kept once per request, so a repeated request
-    counts once (the store also skips one it holds or later receives). Evidence that does not fit is
-    ``unclassified``: incomplete coverage, never a primary-loss count."""
+    """Keep distinct candidates until ownership is proven. Past the bound, only coverage is uncertain.
+    The envelope still excludes overflow wholly outside the final window or retention horizon."""
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
-        self.events: dict[str, LostEvent] = {}
+        self.events: dict[tuple[Any, ...], LostEvent] = {}
         self.anonymous: list[LostEvent] = []
         self.unclassified = 0
+        self.overflow = 0
+        self.latest_first, self.earliest_last, self.latest_end = -math.inf, math.inf, -math.inf
 
     def __len__(self) -> int:
         return len(self.events) + len(self.anonymous)
@@ -480,27 +516,37 @@ class LossLedger:
         return len(self) > 0 or self.unclassified > 0
 
     def add(self, event: LostEvent) -> None:
-        if event.request_id is not None and event.request_id in self.events:
+        key = (event.origin, event.session_id, event.turn_id, event.request_id, event.started_at, event.ended_at)
+        if key in self.events:
             return
         if len(self) >= self.limit:
-            self.unclassified += 1
+            self._overflow(1, *_clocks(event))
         elif event.request_id is None:
             self.anonymous.append(event)
         else:
-            self.events[event.request_id] = event
+            self.events[key] = event
+
+    def _overflow(self, count: int, first: float, last: float, end: float) -> None:
+        self.overflow += count
+        self.unclassified += count
+        self.latest_first = max(first, self.latest_first)
+        self.earliest_last = min(last, self.earliest_last)
+        self.latest_end = max(end, self.latest_end)
 
     def merge(self, other: LossLedger) -> None:
         for event in (*other.events.values(), *other.anonymous):
             self.add(event)
-        self.unclassified += other.unclassified
+        self.unclassified += other.unclassified - other.overflow
+        self._overflow(other.overflow, other.latest_first, other.earliest_last, other.latest_end)
 
-    def classify(self, lineage: MainLineage, ctx: RunContext) -> LossLedger:
-        """The run's own part (`loss_applies`) of evidence lost before its run was proven; unrelated work drops."""
+    def classify(self, lineage: MainLineage, ctx: RunContext, now: Optional[float] = None) -> LossLedger:
         own = LossLedger(self.limit)
         for event in (*self.events.values(), *self.anonymous):
-            if loss_applies(lineage, ctx, event):
+            if loss_applies(lineage, ctx, event, now):
                 own.add(event)
-        own.unclassified += self.unclassified
+        own.unclassified += self.unclassified - self.overflow
+        if self.overflow and _in_window(self.latest_first, self.earliest_last, self.latest_end, now, ctx):
+            own._overflow(self.overflow, self.latest_first, self.earliest_last, self.latest_end)
         return own
 
     def counted(self) -> list[LostEvent]:
@@ -510,7 +556,7 @@ class LossLedger:
     def uncertain(self, now: Optional[float] = None) -> int:
         """Unclassified coverage of the run's own evidence: what did not fit, plus events without a request id
         (which a repeat could not be told apart from) that are not past retention at ``now`` (`call_expired`)."""
-        return self.unclassified + sum(1 for e in self.anonymous if now is None or not call_expired(e.ended_at, now))
+        return self.unclassified + sum(1 for e in self.anonymous if now is None or not call_expired(evidence_time(e), now))
 
 
 def call_expired(ended_at: Optional[float], now: float) -> bool:
@@ -578,7 +624,7 @@ def fold_call(summary: RunSummary, fact: CallFact) -> RunSummary:
     return RunSummary(
         summary.key, summary.board, summary.task_id, summary.run_id, summary.workstream, summary.phase,
         _merge_label(summary.route, fact.provider, first), _merge_label(summary.model, fact.model, first),
-        summary.calls + 1, summary.duration_calls + 1, summary.duration_sum + fact.duration,
+        summary.calls + 1, summary.duration_calls + int(fact.duration is not None), summary.duration_sum + (fact.duration or 0),
         summary.output_calls + int(measured), summary.output_sum + (fact.output_tokens or 0),
         summary.ambiguous_output + int(fact.output_ambiguous), summary.lost, summary.unclassified, summary.conflicts,
         fact.ended_at if first else min(summary.first_call_ended or fact.ended_at, fact.ended_at),
@@ -601,7 +647,8 @@ def _summary_counts_valid(row: Mapping[str, Any]) -> bool:
         return False
     calls = row["calls"]
     return (row["duration_calls"] <= calls and row["output_calls"] + row["ambiguous_output"] <= calls
-            and (row["output_calls"] > 0 or row["output_sum"] == 0))
+            and row["output_calls"] <= row["output_sum"] <= row["output_calls"] * MAX_OUTPUT_TOKENS
+            and row["conflicts"] <= calls and row["duration_sum"] <= row["duration_calls"] * MAX_CALL_SECONDS)
 
 
 def _summary_times_valid(row: Mapping[str, Any]) -> bool:
@@ -609,13 +656,14 @@ def _summary_times_valid(row: Mapping[str, Any]) -> bool:
     if row["calls"] == 0:
         return first is None and last is None
     first_ok, last_ok = _epoch(first), _epoch(last)
-    return first_ok is not None and last_ok is not None and first_ok <= last_ok
+    return first_ok is not None and last_ok is not None and first_ok <= last_ok and (row["calls"] > 1 or first == last)
 
 
 def _summary_labels_valid(row: Mapping[str, Any]) -> bool:
-    idents = (row.get(k) for k in ("key", "board", "task_id", "workstream", "phase"))
-    labels = (row.get(k) for k in ("route", "model"))
-    return all(safe_ident(v) is not None for v in idents) and all(safe_label(v) is not None for v in labels)
+    idents = (row.get(k) for k in ("board", "task_id", "workstream"))
+    return (all(safe_ident(v) is not None for v in idents) and bool(_DIGEST.fullmatch(row["key"]))
+            and row["phase"] in PHASES and safe_label(row["route"], provider=True) is not None
+            and safe_label(row["model"]) is not None)
 
 
 def valid_summary(row: Mapping[str, Any]) -> Optional[RunSummary]:
@@ -635,23 +683,29 @@ class CallRow:
     """One retained call: measured duration and reported output (``None`` when unreported or ambiguous)."""
 
     ended_at: float
-    duration: float
+    duration: Optional[float]
     output_tokens: Optional[int]
     provider: str
     model: str
+    output_ambiguous: bool
+    conflict: bool
 
 
 def valid_call(row: Mapping[str, Any]) -> Optional[CallRow]:
     ended, duration = _epoch(row.get("ended_at")), _real(row.get("duration"))
     output = row.get("output_tokens")
-    if ended is None or duration is None or not 0.0 <= duration <= MAX_CALL_SECONDS:
+    if ended is None or (row.get("duration") is not None and (duration is None or not 0 <= duration <= MAX_CALL_SECONDS)):
+        return None
+    if any(_count(row.get(k), 1) is None for k in ("output_ambiguous", "conflict")):
+        return None
+    if row["output_ambiguous"] and output is not None:
         return None
     if output is not None and _count(output, MAX_OUTPUT_TOKENS) in (None, 0):
         return None
-    provider, model = safe_label(row.get("provider")), safe_label(row.get("model"))
+    provider, model = safe_label(row.get("provider"), provider=True), safe_label(row.get("model"))
     if provider is None or model is None:
         return None
-    return CallRow(ended, duration, output, provider, model)
+    return CallRow(ended, duration, output, provider, model, bool(row["output_ambiguous"]), bool(row["conflict"]))
 
 
 def call_detail_state(summary: Optional[RunSummary], retained: int, now: float) -> str:
@@ -660,9 +714,59 @@ def call_detail_state(summary: Optional[RunSummary], retained: int, now: float) 
     if summary is None:
         return "unavailable"
     if summary.calls == 0:
-        return "empty"
+        return "empty" if summary.complete else "partial"
     if summary.last_call_ended is not None and call_expired(summary.last_call_ended, now):
         return "expired"
     if retained != summary.calls or not summary.complete:
         return "partial"
     return "ok"
+
+
+def invalidate_call(summary: RunSummary, old: CallRow) -> RunSummary:
+    remaining = summary.duration_calls - int(old.duration is not None)
+    return replace(summary, conflicts=summary.conflicts + 1, route=MIXED, model=MIXED,
+                   output_calls=summary.output_calls - int(old.output_tokens is not None),
+                   output_sum=summary.output_sum - (old.output_tokens or 0),
+                   ambiguous_output=summary.ambiguous_output - int(old.output_ambiguous),
+                   duration_calls=remaining,
+                   duration_sum=max(0.0, summary.duration_sum - (old.duration or 0)) if remaining else 0.0)
+
+
+def _consistent(summary: RunSummary, calls: list[CallRow], now: float) -> bool:
+    missing = summary.calls - len(calls)
+    if missing < 0 or bool(missing) != call_expired(summary.first_call_ended, now):
+        return False
+    if not calls:
+        return not summary.calls or call_expired(summary.last_call_ended, now)
+    if summary.last_call_ended != calls[-1].ended_at or calls[-1].ended_at > now:
+        return False
+    if not missing and summary.first_call_ended != calls[0].ended_at:
+        return False
+    pairs = ((summary.route, {c.provider for c in calls}), (summary.model, {c.model for c in calls}))
+    for label, labels in pairs:
+        if label != MIXED and labels != {label}:
+            return False
+        if not missing and label == MIXED and len(labels) == 1 and MIXED not in labels:
+            return False
+    return _consistent_totals(summary, calls, missing)
+
+
+def _consistent_totals(summary: RunSummary, calls: list[CallRow], missing: int) -> bool:
+    timed = summary.duration_calls - sum(c.duration is not None for c in calls)
+    reported = summary.output_calls - sum(c.output_tokens is not None for c in calls)
+    ambiguous = summary.ambiguous_output - sum(c.output_ambiguous for c in calls)
+    conflicts = summary.conflicts - sum(c.conflict for c in calls)
+    tokens = summary.output_sum - sum(c.output_tokens or 0 for c in calls)
+    seconds = math.fsum(c.duration or 0 for c in calls)
+    return (0 <= timed <= missing and 0 <= conflicts <= missing and 0 <= ambiguous <= missing
+            and 0 <= reported <= missing - ambiguous and reported <= tokens <= reported * MAX_OUTPUT_TOKENS
+            and (seconds <= summary.duration_sum <= seconds + timed * MAX_CALL_SECONDS
+                 or math.isclose(seconds, summary.duration_sum, abs_tol=1e-9)))
+
+
+def checked_detail(summary: Optional[RunSummary], rows: list[Optional[CallRow]], now: float
+                   ) -> tuple[str, Optional[RunSummary], list[CallRow]]:
+    calls = [c for c in rows if c is not None]
+    if summary is None or len(calls) != len(rows) or not _consistent(summary, calls, now):
+        return "unavailable", None, []
+    return call_detail_state(summary, len(calls), now), summary, calls

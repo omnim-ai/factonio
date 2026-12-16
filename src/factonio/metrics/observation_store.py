@@ -16,12 +16,12 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, read_snapshot
+from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, read_snapshot, sqlite_idle
 from .observation import (
     RETENTION_S,
     CallFact,
@@ -29,8 +29,10 @@ from .observation import (
     LostEvent,
     RunContext,
     RunSummary,
-    call_detail_state,
-    call_expired,
+    checked_detail,
+    eligible,
+    evidence_time,
+    invalidate_call,
     empty_summary,
     fold_call,
     request_digest,
@@ -71,10 +73,12 @@ CREATE TABLE IF NOT EXISTS calls (
     run_key TEXT NOT NULL REFERENCES runs(run_key),
     request_digest TEXT NOT NULL,
     ended_at REAL NOT NULL,
-    duration REAL NOT NULL CHECK (duration >= 0),
+    duration REAL CHECK (duration >= 0),
     output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens > 0),
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
+    output_ambiguous INTEGER NOT NULL CHECK (output_ambiguous IN (0, 1)),
+    conflict INTEGER NOT NULL CHECK (conflict IN (0, 1)),
     PRIMARY KEY (run_key, request_digest)
 );
 CREATE INDEX IF NOT EXISTS idx_calls_ended ON calls(ended_at);
@@ -99,46 +103,67 @@ def observations_db_path() -> Path:
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
-def _owner_private(path: Path) -> None:
+def _owner_private(path: Path, *, tighten: bool = True) -> None:
     """Make an existing ``path`` an owner-private (``0600``) regular file of this user without opening it: closing any
     descriptor of the store would release the POSIX locks this process's SQLite connections hold on it. A symlink, a
     non-regular file or another user's file raises `OSError`; broader permissions (a restored ``0644`` copy) are
     tightened before SQLite opens it."""
     info = os.lstat(path)
-    if not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise OSError("observations store is not a regular file")
     if info.st_uid != os.geteuid():
         raise OSError("observations store is not owned by this user")
     if info.st_mode & 0o077:
+        if not tighten:
+            raise OSError("observations store is not private")
         os.chmod(path, 0o600)
         after = os.lstat(path)
         if after.st_ino != info.st_ino or not stat.S_ISREG(after.st_mode) or after.st_mode & 0o077:
             raise OSError("observations store changed while it was made private")
 
 
-def _create_private(path: Path) -> None:
-    """Create ``path`` as an empty ``0600`` file when absent (nothing can hold a lock on a file this call creates)."""
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
-    except FileExistsError:
-        return
-    os.close(fd)
+_APP_ID = 0x464F4253  # FOBS
+
+
+def _check_schema(conn: sqlite3.Connection) -> None:
+    if conn.execute("PRAGMA application_id").fetchone()[0] != _APP_ID:
+        raise sqlite3.DatabaseError("not an observation store")
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if not {"runs", "calls", "lost_calls"} <= tables:
+        raise sqlite3.DatabaseError("incomplete observation store")
+
+
+def _check_paths(path: Path, *, write: bool) -> None:
+    if path.parent.resolve() != path.parent.absolute():
+        raise OSError("linked observation directory")
+    if write:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            _owner_private(Path(f"{path}{suffix}"), tighten=write)
+        except FileNotFoundError:
+            pass
 
 
 def _open_rw(path: Path) -> sqlite3.Connection:
-    """Writable connection to an owner-private store (`_owner_private`, existing WAL sidecars included), creating it
-    ``0600``; anything else raises `OSError`."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _create_private(path)
+    _check_paths(path, write=True)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    except FileExistsError:
+        created = False
+    else:
+        os.close(fd)
+        created = True
     _owner_private(path)
-    for sidecar in (Path(f"{path}-wal"), Path(f"{path}-shm")):
-        try:
-            _owner_private(sidecar)
-        except FileNotFoundError:
-            pass  # SQLite creates it with the (now private) store's mode
     conn = sqlite3.connect(str(path), timeout=WRITE_TIMEOUT_S, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {int(WRITE_TIMEOUT_S * 1000)}")
+    if created:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(f"BEGIN IMMEDIATE; PRAGMA application_id={_APP_ID};{SCHEMA_SQL} COMMIT;")
+        except BaseException:
+            conn.close()
+            raise
     return conn
 
 
@@ -152,40 +177,37 @@ def _load_summary(conn: sqlite3.Connection, ctx: RunContext) -> RunSummary:
     if row is None:
         return empty_summary(ctx)
     summary = valid_summary({**dict(row), "key": row["run_key"]})
-    if summary is None:
+    if summary is None or (summary.board, summary.task_id, summary.run_id, summary.workstream, summary.phase) != (
+            ctx.board, ctx.task_id, ctx.run_id, ctx.workstream, ctx.phase):
         raise sqlite3.DatabaseError("damaged observation summary")
     return summary
 
 
-def _same_call(row: sqlite3.Row, fact: CallFact) -> bool:
-    return (row["ended_at"], row["duration"], row["output_tokens"], row["provider"], row["model"]) == (
-        fact.ended_at, fact.duration, fact.output_tokens, fact.provider, fact.model)
-
-
-def _insert_call(conn: sqlite3.Connection, ctx: RunContext, fact: CallFact) -> str:
-    """``inserted``, ``duplicate`` (an identical replay counts once) or ``conflict``."""
-    digest = request_digest(ctx.key, fact.request_id)
-    cur = conn.execute("INSERT OR IGNORE INTO calls VALUES (?, ?, ?, ?, ?, ?, ?)",
-                       (ctx.key, digest, fact.ended_at, fact.duration, fact.output_tokens, fact.provider, fact.model))
-    if cur.rowcount == 1:
-        return "inserted"
-    row = conn.execute("SELECT * FROM calls WHERE run_key = ? AND request_digest = ?", (ctx.key, digest)).fetchone()
-    return "duplicate" if row is not None and _same_call(row, fact) else "conflict"
+def _insert_call(conn: sqlite3.Connection, ctx: RunContext, fact: CallFact, summary: RunSummary) -> RunSummary:
+    key = ctx.key, request_digest(ctx.key, fact.request_id)
+    values = (fact.ended_at, fact.duration, fact.output_tokens, fact.provider, fact.model, int(fact.output_ambiguous))
+    cur = conn.execute("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) "
+                       "ON CONFLICT(run_key, request_digest) DO NOTHING", (*key, *values))
+    if cur.rowcount:
+        recovered = conn.execute("DELETE FROM lost_calls WHERE run_key = ? AND request_digest = ?", key).rowcount
+        return with_anomalies(fold_call(summary, fact), lost=-recovered)
+    row = conn.execute("SELECT * FROM calls WHERE run_key = ? AND request_digest = ?", key).fetchone()
+    old = valid_call(dict(row))
+    if old is None:
+        raise sqlite3.DatabaseError("damaged observation detail")
+    if old.conflict or tuple(row)[2:-1] == values:
+        return summary
+    # Keep one request identity, but neither version's disputed measurements.
+    conn.execute("UPDATE calls SET conflict=1, duration=NULL, output_tokens=NULL, output_ambiguous=0, "
+                 "provider='mixed', model='mixed' WHERE run_key=? AND request_digest=?", key)
+    return invalidate_call(summary, old)
 
 
 def _fold_facts(conn: sqlite3.Connection, ctx: RunContext, facts: Iterable[CallFact], now: float,
                 summary: RunSummary) -> RunSummary:
     for fact in facts:
-        if call_expired(fact.ended_at, now):  # a replay of an expired (possibly pruned) call is never evidence
-            continue
-        outcome = _insert_call(conn, ctx, fact)
-        if outcome == "inserted":
-            summary = fold_call(summary, fact)
-            recovered = conn.execute("DELETE FROM lost_calls WHERE run_key = ? AND request_digest = ?",
-                                     (ctx.key, request_digest(ctx.key, fact.request_id))).rowcount
-            summary = with_anomalies(summary, lost=-recovered)  # counted lost earlier, stored now: no longer lost
-        elif outcome == "conflict":
-            summary = with_anomalies(summary, conflicts=1)
+        if eligible(fact, now, ctx):
+            summary = _insert_call(conn, ctx, fact, summary)
     return summary
 
 
@@ -195,12 +217,12 @@ def _note_lost(conn: sqlite3.Connection, ctx: RunContext, lost: Iterable[LostEve
     end when known, so it expires with the call."""
     newly = 0
     for event in lost:
-        if event.request_id is None or call_expired(event.ended_at, now):
+        if event.request_id is None or not eligible(event, now, ctx):
             continue
         digest = request_digest(ctx.key, event.request_id)
         if conn.execute("SELECT 1 FROM calls WHERE run_key = ? AND request_digest = ?", (ctx.key, digest)).fetchone():
             continue
-        ended = now if event.ended_at is None else event.ended_at
+        ended = evidence_time(event) or now
         newly += conn.execute("INSERT OR IGNORE INTO lost_calls VALUES (?, ?, ?)", (ctx.key, digest, ended)).rowcount
     return newly
 
@@ -220,14 +242,16 @@ def record_calls(ctx: RunContext, facts: Iterable[CallFact], *, now: float, lost
     only while it is not a stored call) and its ``unclassified`` evidence, folded into its summary in one transaction;
     raises `sqlite3.Error` / `OSError` on a locked, damaged or unwritable store (the caller keeps the loss)."""
     with closing(_open_rw(Path(db_path) if db_path is not None else observations_db_path())) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")  # readers keep their snapshot while the writer commits
-        conn.executescript(SCHEMA_SQL)
+        _check_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
             summary = _fold_facts(conn, ctx, facts, now, _load_summary(conn, ctx))
             summary = with_anomalies(summary, lost=_note_lost(conn, ctx, lost, now), unclassified=unclassified)
-            conn.execute(f"INSERT OR REPLACE INTO runs ({', '.join(_RUN_COLUMNS)}) "
-                         f"VALUES ({', '.join('?' for _ in _RUN_COLUMNS)})", _summary_row(summary))
+            if summary.calls or summary.lost or summary.unclassified:
+                if valid_summary(summary.__dict__) is None:
+                    raise sqlite3.DatabaseError("invalid observation summary")
+                conn.execute(f"INSERT OR REPLACE INTO runs ({', '.join(_RUN_COLUMNS)}) "
+                             f"VALUES ({', '.join('?' for _ in _RUN_COLUMNS)})", _summary_row(summary))
             prune_expired(conn, now)
             conn.execute("COMMIT")
         except BaseException:
@@ -239,12 +263,29 @@ def record_calls(ctx: RunContext, facts: Iterable[CallFact], *, now: float, lost
 # --- public read contract ---------------------------------------------------------------------------------------
 
 
-def _open_ro(path: Path) -> Optional[sqlite3.Connection]:
+def _open_ro(path: Path, *, immutable: bool) -> Optional[sqlite3.Connection]:
     """``mode=ro`` connection (`store_kanban.open_kanban_ro`, strict) or ``None`` when the store is absent; a
     symlink or non-regular file raises."""
-    if path.is_symlink():
-        raise OSError("observations store is a symlink")
-    return open_kanban_ro(path, timeout=READ_TIMEOUT_S, strict=True)
+    _check_paths(path, write=False)
+    return open_kanban_ro(path, timeout=READ_TIMEOUT_S, strict=True, immutable=immutable)
+
+
+@contextmanager
+def _reader(path: Path) -> Iterator[Optional[sqlite3.Connection]]:
+    # Same immutable-read guard as projections.watermark. An active WAL instead pins a normal transaction.
+    before = path.stat() if sqlite_idle(path) and path.exists() else None
+    conn = _open_ro(path, immutable=before is not None)
+    if conn is None:
+        yield None
+        return
+    with closing(conn), read_snapshot(conn):
+        _check_schema(conn)
+        yield conn
+        if before is not None:
+            after = path.stat()
+            if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+                    or before.st_size != after.st_size):
+                raise sqlite3.DatabaseError("observation store changed during immutable read")
 
 
 def read_run_summaries(run_keys: Iterable[str], *,
@@ -253,10 +294,9 @@ def read_run_summaries(run_keys: Iterable[str], *,
     ``unavailable`` (unreadable or damaged store). Malformed rows are dropped, never coerced."""
     keys = sorted(set(run_keys))
     try:
-        conn = _open_ro(Path(db_path) if db_path is not None else observations_db_path())
-        if conn is None:
-            return "missing", {}
-        with closing(conn), read_snapshot(conn):
+        with _reader(Path(db_path) if db_path is not None else observations_db_path()) as conn:
+            if conn is None:
+                return "missing", {}
             rows = chunked_in_query(conn, "SELECT * FROM runs WHERE run_key IN ({placeholders})", keys) if keys else []
     except (sqlite3.Error, OSError):
         return "unavailable", {}
@@ -269,15 +309,13 @@ def read_run_calls(run_key: str, *, now: float,
     """``(call_state, summary, calls)`` for one run, read-only: calls past retention are never returned (even when
     not yet pruned); ``call_state`` is `observation.call_detail_state` (``unavailable`` on any store failure)."""
     try:
-        conn = _open_ro(Path(db_path) if db_path is not None else observations_db_path())
-        if conn is None:
-            return "unavailable", None, []
-        with closing(conn), read_snapshot(conn):
+        with _reader(Path(db_path) if db_path is not None else observations_db_path()) as conn:
+            if conn is None:
+                return "unavailable", None, []
             run = conn.execute("SELECT * FROM runs WHERE run_key = ?", (run_key,)).fetchone()
             rows = conn.execute("SELECT * FROM calls WHERE run_key = ? AND ended_at > ? ORDER BY ended_at, rowid",
                                 (run_key, now - RETENTION_S)).fetchall()
     except (sqlite3.Error, OSError):
         return "unavailable", None, []
     summary = valid_summary({**dict(run), "key": run["run_key"]}) if run is not None else None
-    calls = [c for c in (valid_call(dict(r)) for r in rows) if c is not None] if summary is not None else []
-    return call_detail_state(summary, len(calls), now), summary, calls
+    return checked_detail(summary, [valid_call(dict(r)) for r in rows], now)
