@@ -786,6 +786,9 @@ class TestExplicitVerdictRuns(unittest.TestCase):
         self.assertEqual(status_of(tasks, runs, "t_c1#1"), "open")
         runs["t_c2"] = [{"metadata": "{}", "outcome": "changes_requested"}, {"metadata": "{}", "outcome": "completed"}]
         self.assertEqual(status_of(tasks, runs, "t_c1#1"), "open")
+        runs["t_c2"] = [{"metadata": json.dumps({"findings": ["outcome-only"]}), "outcome": "changes_requested"}]
+        self.assertEqual(by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c2#1"]["details"],
+                         {"finding": "outcome-only"})
 
 
 class TestMechanicalReceiptsInTrailOrder(unittest.TestCase):
