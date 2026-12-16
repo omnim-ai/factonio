@@ -22,7 +22,9 @@ from ..verification.panel import (
     parse_workstream_mode,
     summarize_unit_retries,
 )
-from ..verification.findings_ledger import build_findings_ledger, render_findings_ledger, unfinished_verify_cards
+from ..verification.findings_ledger import (
+    build_findings_ledger, has_build_card, render_findings_ledger, unfinished_verify_cards,
+)
 from .common import facade
 
 
@@ -204,10 +206,14 @@ def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
 
 def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
                           runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int]) -> str:
-    """The generated ``## Findings Ledger`` of a Retry Build Card, read-only.
+    """The generated ``## Findings Ledger`` of a Retry Build Card, read-only; ``""`` for the Unit's first Build.
 
-    Refuses (``ValueError``) while any Verify Card of the Unit is unfinished, so a Retry starts from complete rounds.
+    A Retry is any Build after an earlier non-archived Build Card of the Unit, whatever Retry budget that Card's runs
+    spent. Refuses (``ValueError``) while any Verify Card of the Unit is unfinished, so a Retry starts from complete
+    rounds.
     """
+    if not has_build_card(tasks, unit):
+        return ""
     unfinished = unfinished_verify_cards(tasks, unit)
     if unfinished:
         raise ValueError(

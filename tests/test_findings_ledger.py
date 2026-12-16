@@ -512,9 +512,10 @@ def _seed(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]]) ->
                          "VALUES (?, ?, ?, 'factonio', ?, ?, ?, ?)",
                          (t["id"], t["title"], t["body"], t["status"], WS, t["skills"], t["created_at"]))
             for r in runs.get(t["id"], []):
-                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
-                             "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
-                             (t["id"], t["created_at"], t["created_at"] + 1, r["metadata"]))
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, error, "
+                             "metadata) VALUES (?, 'factonio', ?, ?, ?, ?, ?, ?)",
+                             (t["id"], r["outcome"], t["created_at"], t["created_at"] + 1, r["outcome"],
+                              r.get("error"), r["metadata"]))
             for parent in t.get("parents", ()):
                 conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, t["id"]))
 
@@ -689,6 +690,63 @@ class TestRetryBuildCards(unittest.TestCase):
             body = _bodies()[task_id]
             self.assertIn("this is Retry 1 of max_retries 2", body)
             self.assertIn("`t_c#1`", body)
+
+
+# Runs that spend no Retry: a dispatcher quota wall, an operator's manual reclaim, a terminal provider refusal.
+UNBUDGETED_RUNS = {
+    "rate_limited": {"outcome": "rate_limited", "metadata": "{}"},
+    "manual_reclaim": {"outcome": "reclaimed", "error": "manual_reclaim: operator", "metadata": "{}"},
+    "provider_refused": {"outcome": "crashed", "metadata": "{}",
+                         "error": "pid 42 exited on a terminal provider error (exit 78): refused"},
+}
+
+
+class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
+    """The guarantees hold whenever the Unit has an earlier non-archived Build Card, whatever Retry budget it spent."""
+
+    def _earlier_build(self, outcome: str, verify_status: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        tasks = [card("t_b1", "build", 0, status="ready"), card("t_c", "code", 1, status=verify_status)]
+        runs = {"t_b1": [UNBUDGETED_RUNS[outcome]],
+                **({"t_c": [run("reject", ["broken"])]} if verify_status == "done" else {})}
+        return tasks, runs
+
+    def test_the_unit_already_has_a_build_whatever_its_runs_spent(self):
+        for outcome in UNBUDGETED_RUNS:
+            with self.subTest(outcome=outcome):
+                tasks, runs = self._earlier_build(outcome, "done")
+                entry = summarize_unit_retries(tasks, runs, implicit_unit=True)["by_unit"]["u1"]
+                self.assertEqual(entry["executions"], 0)  # Retry budget accounting is unchanged
+                self.assertTrue(fl.has_build_card(tasks, "u1"))
+        self.assertFalse(fl.has_build_card([card("t_b1", "build", 0, status="archived")], "u1"))
+        self.assertFalse(fl.has_build_card([card("t_b1", "build", 0, unit="u2")], "u1"))
+        self.assertFalse(fl.has_build_card([card("t_c", "code", 0)], "u1"))
+        self.assertTrue(fl.has_build_card([card("t_b1", "build", 0, status="cancelled")], "u1"))
+
+    def test_another_build_is_refused_while_the_units_verify_is_running(self):
+        from factonio.orchestrator import spawn_build_card
+
+        for outcome in UNBUDGETED_RUNS:
+            with self.subTest(outcome=outcome), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                _seed(*self._earlier_build(outcome, "running"))
+                before = set(_bodies())
+                with self.assertRaisesRegex(ValueError, r"still unfinished: t_c\."):
+                    spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
+                self.assertEqual(set(_bodies()), before)
+                self.assertEqual(_spawn_rows(), [])
+
+    def test_with_verify_done_the_new_build_carries_the_findings_ledger(self):
+        from factonio.orchestrator import spawn_build_card
+
+        for outcome in UNBUDGETED_RUNS:
+            with self.subTest(outcome=outcome), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                _seed(*self._earlier_build(outcome, "done"))
+                task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
+                body = _bodies()[task_id]
+                ledger = body[body.index(fl.LEDGER_HEADING):]
+                self.assertIn("open code 1, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
+                self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
 
 
 if __name__ == "__main__":
