@@ -1,7 +1,7 @@
-// Define and Design in a rail workstream: while live, a two-row mini Signal Spine from the served `framing_steps` (glyph,
-// label, state word, vendor / model chip, ticking or final time); once both are passed or skipped, one compact line of
+// Define and Design in a rail workstream: while live, a two-row mini Signal Spine from the served `framing_steps`, each
+// row one line (glyph, label, state word, ticking or final time); once both are passed or skipped, one compact line of
 // two controls (a served Quick workstream with both skipped shows none). Either opens one step at a time in place to its
-// cards (from the workstream detail, one row from `latest` until it arrives), its Arenas and its `<Step> in dashboard ↗`
+// cards with their models (from the workstream detail, one row from `latest` until it arrives), its Arenas and its `<Step> in dashboard ↗`
 // link; then the framing need unless the scope's `Needs you` stack holds it. An older gateway without `framing_steps`
 // keeps the stage line and the running framing card. Served fields only.
 import type { KeyboardEvent, RefObject } from 'react'
@@ -99,7 +99,8 @@ const Peek = ({ id, onKeyDown, ...p }: PeekProps & { id: string; onKeyDown: (e: 
     <PeekBody {...p} />
   </div>
 
-/** One live Define / Design row: glyph, label, state word, chip, time and chevron; opened, its detail in place. */
+/** One live Define / Design row on one line: glyph, label, state word, time and chevron; opened, its detail in place
+ * (the model lives there, not on the row). */
 function StepRow({ open, id, onToggle, ...p }: RowProps) {
   const row = useRef<HTMLButtonElement | null>(null)
   const s = p.step
@@ -111,7 +112,6 @@ function StepRow({ open, id, onToggle, ...p }: RowProps) {
       <span key="n" className="fc2-sp-name">
         <span key="l">{s.label}</span>
         <span key="w" className="fc2-sp-word">{stepWord(s.status)}</span>
-        {s.latest === null ? null : <VendorChip key="v" vendor={s.latest.vendor} model={s.latest.model_short} />}
       </span>
       <span key="t" className="fc2-sp-time"><StepTime step={s} /></span>
       {CHEVRON}

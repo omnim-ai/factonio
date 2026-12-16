@@ -643,7 +643,7 @@ describe('Define and Design rows', () => {
     expect(STYLES).toContain('.fc2-sp-stage:is([data-status="pending"], [data-status="skipped"]) .fc2-sp-name { color: var(--fc2-fg-1); font-weight: 400; }')
   })
 
-  test('a row: label, state word, vendor / model chip (vendor foldable, full title) and the ticking time of a running step, else its wall time', () => {
+  test('a row is one line: label, state word and the ticking time of a running step, else its wall time; no model on the row', () => {
     const steps = [RUNNING[0] ?? {}, STEP('design', 'Design', 'pass', { card_count: 1, wall_seconds: 754, latest: { ...LATEST, card_id: 't_g1', status: 'done', anchor_epoch_ms: null, vendor: null, model_short: 'gpt-6.1' } })]
     // Capture the shared 1s card clock's tick so the clock advances on demand, not in real time.
     const ticks: (() => void)[] = []
@@ -657,11 +657,10 @@ describe('Define and Design rows', () => {
       interval.mockRestore()
     }
     const define = stepRow(tree, 'define')
-    expect([normText(get(define, hasCls('fc2-sp-name'))), get(define, byAttr('data-chip', 'vendor')).props['title'], normText(get(define, hasCls('fc2-chip-vendor')))])
-      .toEqual(['Define Running anthropic · opus', 'anthropic · opus', 'anthropic ·'])
+    expect([normText(get(define, hasCls('fc2-sp-name'))), find(define, byAttr('data-chip', 'vendor')), find(define, hasCls('fc2-ln-model'))]).toEqual(['Define Running', null, null])
     expect([normText(get(define, hasCls('fc2-sp-time'))), get(define, hasCls('fc2-timer')).props['data-live']]).toEqual(['1m 15s', 'true'])
     const design = stepRow(tree, 'design')
-    expect([normText(design), find(design, hasCls('fc2-chip-vendor')), get(design, hasCls('fc2-timer')).props['data-live']]).toEqual(['Design Done gpt-6.1 12m 34s', null, 'false'])
+    expect([normText(design), find(design, byAttr('data-chip', 'vendor')), get(design, hasCls('fc2-timer')).props['data-live']]).toEqual(['Design Done 12m 34s', null, 'false'])
     // The old line and running row are gone; nothing reads the workstream detail while every row is closed.
     expect([find(section(tree, 'alpha'), hasCls('fc2-frame')), find(section(tree, 'alpha'), byAttr('aria-label', 'Framing in progress')), detailReads()]).toEqual([null, null, 0])
     // The clock advances 5s: the running Define ticks to exactly 1m 20s; Design's wall time stays put.
@@ -669,6 +668,16 @@ describe('Define and Design rows', () => {
     for (const t of ticks) t()
     tree = m.render()
     expect([ticks.length, normText(get(stepRow(tree, 'define'), hasCls('fc2-sp-time'))), normText(get(stepRow(tree, 'design'), hasCls('fc2-timer')))]).toEqual([1, '1m 20s', '12m 34s'])
+  })
+
+  test('the model lives in the opened step detail, not on its row', () => {
+    const m = mountRail({ answers: answers(framed(RUNNING), { 'workstream/alpha': undefined }) })
+    const models = (n: unknown) => findAll(n, hasCls('fc2-ln-model')).map(h => normText(h.node))
+    expect([models(stepRow(m.render(), 'define')), find(section(m.render(), 'alpha'), byAttr('aria-label', 'Define detail'))]).toEqual([[], null])
+    toggle(m.render(), 'define')
+    const tree = m.render()
+    expect([models(get(section(tree, 'alpha'), byAttr('aria-label', 'Define detail'))), models(stepRow(tree, 'define')), find(stepRow(tree, 'define'), byAttr('data-chip', 'vendor'))])
+      .toEqual([['opus'], [], null])
   })
 
   test('a row opens in place: its cards (one row from latest until the detail arrives), Arenas, the idle line and its Inspector link', () => {
