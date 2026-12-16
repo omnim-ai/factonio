@@ -371,6 +371,25 @@ def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit:
     return {"unit": unit, "entries": entries}
 
 
+def unit_builds(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
+    """The Unit's Build Cards (archived too), oldest first in Kanban Card order (`board_order`)."""
+    return [c for c in board_order(unit_cards(tasks, unit)) if c["phase"] == "build"]
+
+
+def newest_round_has_evidence(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str]) -> bool:
+    """Does the round of the Unit's newest Build hold a completed Verdict or a Mechanical Verification receipt?"""
+    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
+    cards = board_order(unit_cards(tasks, unit))
+    rounds = _round_numbers(cards)
+    newest = max((rounds[str(c["id"])] for c in cards if c["phase"] == "build"), default=None)
+    if newest is None:
+        return False
+    if any(v["completed"] and v["round"] == newest for v in _verdicts(cards, runs, rounds)):
+        return True
+    heads = _build_heads(cards, runs, rounds)
+    return any(_receipt_round(r, cards, rounds, heads) == newest for r in unit_receipts(receipts, unit))
+
+
 def ledger_groups(ledger: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Entries by Build-facing group: open ``code`` kind, open non-code kinds, then fixed."""
     entries = list(ledger.get("entries") or [])

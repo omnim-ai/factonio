@@ -795,6 +795,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.deferred_criteria": frozenset(),
     "verification.findings_ledger": frozenset(),
     "verification.rounds": frozenset(),
+    "verification.retry_assessment": frozenset(),
 }
 
 
@@ -1293,7 +1294,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "status_watchdog_finding"),
     **_domain("orchestrator", "define_executable_tests", "define_use_cases", "journey_receipts", "mechanical_verify_gate",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel",
-              "workstream_modes", "workstream_done", "findings_ledger"),
+              "workstream_modes", "workstream_done", "findings_ledger", "retry_limit"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy",
               "owner_release_workflows"),
