@@ -2036,6 +2036,10 @@ function Spine({ states, labels }) {
 // src/desktop/api/locks.ts
 class Emitter {
   listeners = new Set;
+  changes = 0;
+  get version() {
+    return this.changes;
+  }
   subscribe(listener) {
     this.listeners.add(listener);
     return () => {
@@ -2043,6 +2047,7 @@ class Emitter {
     };
   }
   emit() {
+    this.changes++;
     for (const listener of [...this.listeners])
       listener();
   }
@@ -2080,12 +2085,19 @@ function storeFor(registry, ctx, kind, make) {
 }
 var registry = new WeakMap;
 var pendingLocksFor = (ctx, kind) => storeFor(registry, ctx, kind, () => new PendingLocks);
-function usePendingLocks(ctx, kind) {
-  const locks = pendingLocksFor(ctx, kind);
+function useSubscribed(store) {
   const [, setVersion] = useState(0);
-  useEffect(() => locks.subscribe(() => setVersion((v) => v + 1)), [locks]);
-  return locks;
+  const rendered = store.version;
+  useEffect(() => {
+    const bump = () => setVersion((v) => v + 1);
+    const unsubscribe = store.subscribe(bump);
+    if (store.version !== rendered)
+      bump();
+    return unsubscribe;
+  }, [store, rendered]);
+  return store;
 }
+var usePendingLocks = (ctx, kind) => useSubscribed(pendingLocksFor(ctx, kind));
 
 class Refusals extends Emitter {
   messages = new Map;
@@ -2101,12 +2113,7 @@ class Refusals extends Emitter {
   }
 }
 var refusals = new WeakMap;
-function useRefusals(ctx, kind) {
-  const store = storeFor(refusals, ctx, kind, () => new Refusals);
-  const [, setVersion] = useState(0);
-  useEffect(() => store.subscribe(() => setVersion((v) => v + 1)), [store]);
-  return store;
-}
+var useRefusals = (ctx, kind) => useSubscribed(storeFor(refusals, ctx, kind, () => new Refusals));
 
 // src/desktop/api/actions.ts
 var valueOf = (values, name) => {
@@ -8238,7 +8245,7 @@ function useWsAction(ctx, workstream, kind) {
   };
   return { kind, busy: locks.has(workstream), error: refusals.get(workstream), run, reset: () => setError(null) };
 }
-function ActionConfirm({ action, ws, onDone }) {
+function ActionConfirm({ action, ws, onDone, onCancel = onDone, eligible = true }) {
   const copy = COPY[action.kind];
   const confirm = async () => {
     if (await action.run())
@@ -8249,14 +8256,14 @@ function ActionConfirm({ action, ws, onDone }) {
     role: "group",
     "aria-label": `${copy.label} ${ws.title}`,
     children: [
-      /* @__PURE__ */ jsx33("p", {
+      eligible ? /* @__PURE__ */ jsx33("p", {
         className: "fc2-act-consequence",
         children: copy.consequence
-      }, "c"),
+      }, "c") : null,
       /* @__PURE__ */ jsxs27("div", {
         className: "fc2-act-row",
         children: [
-          /* @__PURE__ */ jsx33("button", {
+          eligible ? /* @__PURE__ */ jsx33("button", {
             type: "button",
             className: "fc2-btn fc2-btn--sm fc2-btn--pri",
             "data-action": `confirm-${action.kind}`,
@@ -8265,14 +8272,14 @@ function ActionConfirm({ action, ws, onDone }) {
               confirm();
             },
             children: action.busy ? copy.busy : copy.label
-          }, "ok"),
+          }, "ok") : null,
           /* @__PURE__ */ jsx33("button", {
             type: "button",
             className: "fc2-btn fc2-btn--sm",
             "data-action": `cancel-${action.kind}`,
             onClick: () => {
               action.reset();
-              onDone();
+              onCancel();
             },
             children: "Cancel"
           }, "no")
@@ -8343,11 +8350,19 @@ function Menu({ ctx, ws, inWorkstreams = false }) {
   const status = useStatusQuery(ctx).status.data;
   const actions = ws.status !== "done" && hasCapability(status, "workstream_done") ? [done, archive] : [archive];
   const button = useRef(null);
+  const menuRef = useRef(menu);
+  useEffect(() => {
+    menuRef.current = menu;
+  });
   const close = () => {
     setMenu("closed");
     try {
       button.current?.focus();
     } catch {}
+  };
+  const closeFrom = (kind) => () => {
+    if (menuRef.current === kind)
+      close();
   };
   const onKeyDown = (e) => {
     if (e.key !== "Escape")
@@ -8359,7 +8374,8 @@ function Menu({ ctx, ws, inWorkstreams = false }) {
     setMenu("closed");
     host.navigate(inspectorHref(ws.workstream));
   };
-  const confirming = actions.find((a) => a.kind === menu) ?? (menu === "closed" ? actions.find((a) => a.error !== null) ?? null : null);
+  const shown = (a) => actions.includes(a) || a.error !== null;
+  const confirming = [done, archive].find((a) => a.kind === menu && shown(a)) ?? (menu === "closed" ? [done, archive].find((a) => a.error !== null) ?? null : null);
   return /* @__PURE__ */ jsxs27("div", {
     className: "fc2-rws-menu-wrap",
     onKeyDown,
@@ -8385,7 +8401,9 @@ function Menu({ ctx, ws, inWorkstreams = false }) {
       confirming === null ? null : /* @__PURE__ */ jsx33(ActionConfirm, {
         action: confirming,
         ws,
-        onDone: close
+        onDone: closeFrom(confirming.kind),
+        onCancel: close,
+        eligible: actions.includes(confirming)
       }, `c-${confirming.kind}`)
     ]
   });

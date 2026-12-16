@@ -3,7 +3,7 @@ import type { KeyboardEvent } from 'react'
 import { isStaleState, refreshStale } from '../../api/actions'
 import { usePendingLocks, useRefusals } from '../../api/locks'
 import { inspectorHref } from '../../api/routes'
-import { host, useQueryClient, useRef, useState } from '../../api/runtime'
+import { host, useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
 import { useStatusQuery } from '../../api/live'
 import { V2_KEY, hasCapability, parseV2Error } from '../../api/v2'
 import { framingStepView, legacyFramingStatus } from '../../components/Spine'
@@ -66,14 +66,18 @@ function useWsAction(ctx: PluginContext, workstream: string, kind: WsAction) {
 
 type WsActionState = ReturnType<typeof useWsAction>
 
-function ActionConfirm({ action, ws, onDone }: { action: WsActionState; ws: WorkstreamRef; onDone: () => void }) {
+interface ConfirmProps { action: WsActionState; ws: WorkstreamRef; onDone: () => void; onCancel?: () => void; eligible?: boolean }
+
+/** The inline confirmation; once the action is no longer `eligible` (a refresh served `done`), only a kept refusal
+ * and Cancel remain, so it cannot post again. */
+function ActionConfirm({ action, ws, onDone, onCancel = onDone, eligible = true }: ConfirmProps) {
   const copy = COPY[action.kind]
   const confirm = async () => { if (await action.run()) onDone() }
   return <div className="fc2-confirm fc2-rws-confirm" role="group" aria-label={`${copy.label} ${ws.title}`}>
-    <p key="c" className="fc2-act-consequence">{copy.consequence}</p>
+    {eligible ? <p key="c" className="fc2-act-consequence">{copy.consequence}</p> : null}
     <div key="row" className="fc2-act-row">
-      <button key="ok" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action={`confirm-${action.kind}`} disabled={action.busy} onClick={() => { void confirm() }}>{action.busy ? copy.busy : copy.label}</button>
-      <button key="no" type="button" className="fc2-btn fc2-btn--sm" data-action={`cancel-${action.kind}`} onClick={() => { action.reset(); onDone() }}>{'Cancel'}</button>
+      {eligible ? <button key="ok" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action={`confirm-${action.kind}`} disabled={action.busy} onClick={() => { void confirm() }}>{action.busy ? copy.busy : copy.label}</button> : null}
+      <button key="no" type="button" className="fc2-btn fc2-btn--sm" data-action={`cancel-${action.kind}`} onClick={() => { action.reset(); onCancel() }}>{'Cancel'}</button>
     </div>
     {action.error ? <p key="e" className="fc2-err" role="alert">{action.error}</p> : null}
   </div>
@@ -116,10 +120,14 @@ function Menu({ ctx, ws, inWorkstreams = false }: MenuProps) {
   const status = useStatusQuery(ctx).status.data
   const actions = ws.status !== 'done' && hasCapability(status, 'workstream_done') ? [done, archive] : [archive]
   const button = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<MenuState>(menu)
+  useEffect(() => { menuRef.current = menu })
   const close = () => {
     setMenu('closed')
     try { button.current?.focus() } catch { /* focus is best-effort */ }
   }
+  // A request settling after its confirmation was dismissed (Cancel, then another action) leaves the menu as it is.
+  const closeFrom = (kind: WsAction) => () => { if (menuRef.current === kind) close() }
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key !== 'Escape') return
     e.preventDefault()
@@ -129,15 +137,16 @@ function Menu({ ctx, ws, inWorkstreams = false }: MenuProps) {
     setMenu('closed')
     host.navigate(inspectorHref(ws.workstream))
   }
-  // A kept refusal reopens its confirmation in a remounted row until dismissed.
-  const confirming = actions.find(a => a.kind === menu) ?? (menu === 'closed' ? actions.find(a => a.error !== null) ?? null : null)
+  // A kept refusal reopens its confirmation in a remounted row until dismissed, even once its action is no longer offered.
+  const shown = (a: WsActionState) => actions.includes(a) || a.error !== null
+  const confirming = [done, archive].find(a => a.kind === menu && shown(a)) ?? (menu === 'closed' ? [done, archive].find(a => a.error !== null) ?? null : null)
   return <div className="fc2-rws-menu-wrap" onKeyDown={onKeyDown}>
     <button key="b" ref={button} type="button" className="fc2-btn fc2-btn--sm fc2-btn--ghost fc2-rws-menu-btn" data-action="ws-menu" aria-haspopup="menu"
       aria-expanded={menu === 'open' ? 'true' : 'false'} aria-label={`Actions for ${ws.title}`} onClick={() => setMenu(m => (m === 'open' ? 'closed' : 'open'))}>
       {MENU_ICON}
     </button>
     {menu === 'open' ? <MenuList key="m" ws={ws} inWorkstreams={inWorkstreams} actions={actions} onOpen={open} onPick={setMenu} /> : null}
-    {confirming === null ? null : <ActionConfirm key={`c-${confirming.kind}`} action={confirming} ws={ws} onDone={close} />}
+    {confirming === null ? null : <ActionConfirm key={`c-${confirming.kind}`} action={confirming} ws={ws} onDone={closeFrom(confirming.kind)} onCancel={close} eligible={actions.includes(confirming)} />}
   </div>
 }
 

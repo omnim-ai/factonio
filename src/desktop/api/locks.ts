@@ -3,11 +3,15 @@ import { useEffect, useState } from './runtime'
 /** Listeners re-rendered on every change of a context-wide store. */
 class Emitter {
   private readonly listeners = new Set<() => void>()
+  /** Bumped on every change: a consumer that subscribes after rendering detects a change it missed. */
+  private changes = 0
+  get version(): number { return this.changes }
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
   protected emit(): void {
+    this.changes++
     for (const listener of [...this.listeners]) listener()
   }
 }
@@ -51,13 +55,21 @@ const registry = new WeakMap<object, Map<string, PendingLocks>>()
 /** The locks of mutation `kind` for this plugin context, created on first use. */
 export const pendingLocksFor = (ctx: object, kind: string): PendingLocks => storeFor(registry, ctx, kind, () => new PendingLocks())
 
-/** `pendingLocksFor`, re-rendering the caller whenever a lock of this kind is taken or released. */
-export function usePendingLocks(ctx: object, kind: string): PendingLocks {
-  const locks = pendingLocksFor(ctx, kind)
+/** Re-render the caller on every change of `store`, including one made between its render and its subscription. */
+function useSubscribed<T extends Emitter>(store: T): T {
   const [, setVersion] = useState(0)
-  useEffect(() => locks.subscribe(() => setVersion(v => v + 1)), [locks])
-  return locks
+  const rendered = store.version
+  useEffect(() => {
+    const bump = () => setVersion(v => v + 1)
+    const unsubscribe = store.subscribe(bump)
+    if (store.version !== rendered) bump()
+    return unsubscribe
+  }, [store, rendered])
+  return store
 }
+
+/** `pendingLocksFor`, re-rendering the caller whenever a lock of this kind is taken or released. */
+export const usePendingLocks = (ctx: object, kind: string): PendingLocks => useSubscribed(pendingLocksFor(ctx, kind))
 
 /** The last server refusal per target of one `register(ctx)` and one kind, kept until dismissed: a row remounted by
  *  the refetch a refusal triggers (a `409` refreshes every read) still shows why the request did not take effect. */
@@ -74,9 +86,4 @@ class Refusals extends Emitter {
 const refusals = new WeakMap<object, Map<string, Refusals>>()
 
 /** This context's refusals of mutation `kind`, re-rendering the caller whenever one is set or dismissed. */
-export function useRefusals(ctx: object, kind: string): Refusals {
-  const store = storeFor(refusals, ctx, kind, () => new Refusals())
-  const [, setVersion] = useState(0)
-  useEffect(() => store.subscribe(() => setVersion(v => v + 1)), [store])
-  return store
-}
+export const useRefusals = (ctx: object, kind: string): Refusals => useSubscribed(storeFor(refusals, ctx, kind, () => new Refusals()))

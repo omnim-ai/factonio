@@ -5,7 +5,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult, Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
+import { Hooks, byAttr, env, find, findAll, fire, get, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
+
+const { usePendingLocks, useRefusals } = await import('../api/locks')
 
 type Rec = Record<string, unknown>
 
@@ -246,4 +248,66 @@ describe('Mark Done in the workstream menu', () => {
     fire(at(section(m.render(), 'w'), 'cancel-done'))
     expect([alert(), find(section(m.render(), 'w'), byAttr('role', 'group'))]).toEqual([null, null])
   })
+})
+
+describe('the shared mutation stores', () => {
+  test('a change made between a render and its subscription still re-renders the consumer', () => {
+    const RefusalsConsumer = (ctx: object) => useRefusals(ctx, 'done')
+    const LocksConsumer = (ctx: object) => usePendingLocks(ctx, 'done')
+    for (const Consumer of [RefusalsConsumer, LocksConsumer]) {
+      const dirty = (change: boolean) => {
+        const hooks = new Hooks()
+        env.hooks = hooks
+        const prev = hooks.enter('menu')
+        const store = Consumer({})
+        hooks.leave(prev)
+        if (change) {
+          if ('claim' in store) store.claim('w')
+          else store.set('w', 'Refused')
+        }
+        hooks.flush()
+        const out = [...hooks.dirty]
+        hooks.unmount()
+        return out
+      }
+      expect([dirty(true), dirty(false)]).toEqual([['menu'], []])
+    }
+  })
+})
+
+describe('Mark Done confirmations and kept refusals', () => {
+  const openMenu = (m: Mounted, id: string) => { fire(find(section(m.render(), id), byAttr('data-action', 'ws-menu'))) }
+  const refusal = { status: 409, body: { detail: { ok: false, code: 'conflict', refused: true, error: 'Unit pr:7 has an open Change.' } } }
+
+  test('a Done request settling after Cancel leaves a newer Archive confirmation open', async () => {
+    let release: (v: unknown) => void = () => undefined
+    const m = mountRail(makeStorage(), {}, () => new Promise(r => { release = r }))
+    openMenu(m, 'w')
+    fire(at(section(m.render(), 'w'), 'ws-done'))
+    fire(at(section(m.render(), 'w'), 'confirm-done'))
+    fire(at(section(m.render(), 'w'), 'cancel-done'))
+    openMenu(m, 'w')
+    fire(at(section(m.render(), 'w'), 'ws-archive'))
+    release({ ok: true, done: true, already_done: false, decision_id: 'd_1' })
+    await tick()
+    expect([m.posts().length, get(section(m.render(), 'w'), byAttr('role', 'group')).props['aria-label']]).toEqual([1, 'Archive WS w'])
+  })
+
+  const ineligible: [string, Served][] = [['served status turns done', { list: WORKSTREAMS.map(w => (w['workstream'] === 'w' ? { ...w, status: 'done' } : w)) }],
+    ['workstream_done is no longer advertised', { caps: ['v2_inbox', 'v2_workstreams'] }]]
+  for (const [why, served] of ineligible) {
+    test(`a kept Done refusal stays with Cancel and no second POST once ${why}`, async () => {
+      const storage = makeStorage({ 'rail.filter': 'all' })
+      const m = mountRail(storage, {}, () => Promise.reject(refusal))
+      openMenu(m, 'w')
+      fire(at(section(m.render(), 'w'), 'ws-done'))
+      fire(at(section(m.render(), 'w'), 'confirm-done'))
+      await tick()
+      serve(served)
+      const group = () => find(section(m.render(), 'w'), byAttr('role', 'group'))
+      expect([normText(group()?.node), at(section(m.render(), 'w'), 'confirm-done'), m.posts().length]).toEqual(['Cancel Unit pr:7 has an open Change.', null, 1])
+      fire(at(section(m.render(), 'w'), 'cancel-done'))
+      expect(group()).toBeNull()
+    })
+  }
 })

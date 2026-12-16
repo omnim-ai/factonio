@@ -454,7 +454,7 @@ describe('session watch rail', () => {
     expect(m.posts().length).toBe(1)
     settle({ ok: true, archived: true })
     await tick()
-    fire(at('ws-menu'))
+    // The reopened menu stays open: a settling request closes only the confirmation that started it.
     const done = must(at('ws-archive'), 'archive item').node
     expect([normText(done), done.props['disabled'], m.posts().length]).toEqual(['Archive', false, 1])
   })
