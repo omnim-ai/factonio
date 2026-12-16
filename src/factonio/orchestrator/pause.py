@@ -508,22 +508,31 @@ def _pause_board(conn: sqlite3.Connection, row: Mapping[str, Any]) -> Iterator[s
 
 
 def pause_snapshot(workstream: str, *, board: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """The live pause summary of a paused Workstream, ``None`` when it is not paused: ``decision_id``,
-    ``paused_at_ms``, ``actor``, ``why``, ``running``, ``held``, ``forge_operations``, ``review_href`` (no
-    ``pending_decisions``). Reads only; `StateUnknown` when the state cannot be established, by the same store checks
-    as pause, resume and Card creation (a store that refuses writes is unknown too)."""
+    """The summary of `governed_pause_snapshot`."""
+    return governed_pause_snapshot(workstream, board=board)[0]
+
+
+def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
+                            ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """``(summary, governing board)`` of a paused Workstream, ``(None, None)`` when it is not paused. The summary:
+    ``decision_id``, ``paused_at_ms``, ``actor``, ``why``, ``running``, ``held``, ``forge_operations``,
+    ``review_href`` (no ``pending_decisions``), its Cards read on the governing board: the real path of the board the
+    pause recorded, whichever board the caller names, where the caller counts the pending decisions too. Reads only;
+    `StateUnknown` when the state cannot be established, by the same store checks as pause, resume and Card creation
+    (a store that refuses writes is unknown too)."""
     with board_errors(workstream), open_board_ro(board) as conn:
         require_writable(workstream)
         state = read_state(conn, workstream)
         row = state["decision"]
         if not state["paused"]:
-            return None
+            return None, None
         with _pause_board(conn, row) as held_on:
             tasks = _read_board(held_on, workstream)
             held = held_ids(held_on, tasks)
             running = running_cards(held_on, tasks)
+        governing = row_board(row) or board_file(conn)
         with store_errors(workstream):
             forge = forge_rows(workstream)  # read now: a send reported after the pause is listed too
     return {"decision_id": row["id"], "paused_at_ms": int(parse_iso(str(row["ts"])).timestamp() * 1000),
             "actor": row.get("actor"), "why": row.get("why"), "running": running, "held": held,
-            "forge_operations": forge, "review_href": f"/v2/workstreams/{workstream}"}
+            "forge_operations": forge, "review_href": f"/v2/workstreams/{workstream}"}, governing

@@ -201,6 +201,40 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
                     self.assertRaisesRegex(sk.WorkstreamOnOtherBoard, "lives on board"):
                 sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
 
+    def test_the_pause_summary_counts_pending_decisions_on_the_governing_board(self):
+        """Code Check t_64027d25: status of a Workstream on another board (any caller board, the public CLI) and a
+        repeated pause from another board count its pending owner decisions on the board its held Cards are read
+        from."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio import trail
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator.panel import workstream_status
+
+        with isolated_hermes_home(stores=True):
+            create_board("other")
+            trail.record_transition("start_workstream", workstream=WS, phase="define", why="seed", result="spawned",
+                                    evidence={"board": os.path.realpath(resolve_kanban_db_path("other"))})
+            with _board("other") as conn:
+                asks = _create(conn, "[define] asks", skill="factonio:define")
+                queued = _create(conn, "[define] queued", skill="factonio:define")
+                kb.claim_task(conn, asks)
+                self.assertTrue(kb.block_task(conn, asks, reason="Which database?", kind="needs_input"))
+            paused = A.pause_workstream(WS, board="other")
+            self.assertEqual((paused["ok"], paused["pending_decisions"]), (True, 1), paused)
+            for board in ("other", None):
+                with self.subTest(board=board):
+                    summary = workstream_status(workstream=WS, board=board)["pause"]
+                    self.assertEqual(summary["pending_decisions"], 1)
+                    self.assertEqual(sorted(summary["held"]), sorted(paused["held"]))
+            cli = _cli("status", "--workstream", WS)
+            self.assertEqual((cli["rc"], cli["paused"], cli["pause"]["pending_decisions"]), (0, True, 1), cli)
+            self.assertIn(queued, cli["pause"]["held"])
+            again = A.pause_workstream(WS)  # the caller's board holds nothing of it
+            self.assertEqual((again["already_paused"], again["pending_decisions"]), (True, 1), again)
+
 
 class TestNoPartlyRunnableRound(unittest.TestCase):
     """Finding 15: an ordinary Verification round whose lane, required reviewer or receipt fails leaves no Card and

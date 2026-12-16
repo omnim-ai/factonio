@@ -40,6 +40,7 @@ from tests.test_workstream_pause import (  # noqa: E402
     _rows,
     _run_concurrently,
     _status,
+    _verify_card,
     _verify_cards,
 )
 
@@ -845,6 +846,33 @@ class TestResumeDueFromRecords(unittest.TestCase):
                 res = self._resume_without_branch_reads()
             self.assertTrue(res["ok"], res)
             self.assertEqual([c.kwargs.get("unit") for c in spawn.call_args_list], [None])  # only the feature Build
+
+    def test_a_done_mechanical_only_round_in_any_recorded_spelling_settles_its_unit(self):
+        """Evidence-integrity review t_99add702: a done Code Check-only round settles its Unit whether its row uses
+        the canonical spelling or the pre-rename one the panel reader accepts (``layer_a_deterministic``,
+        ``layer_a_receipt``, ``verify_diff_task_id``): resume starts no round and archives nothing of it."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio import trail
+
+        receipt = {"ran": True, "ok": True, "hooks_ok": True}
+        spellings = {"canonical": {"blackbox_mode": "mechanical_only", "mechanical_checks_receipt": receipt},
+                     "historical": {"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": receipt}}
+        for name, mode in spellings.items():
+            with self.subTest(spelling=name), _paused_finished_feature() as ctx:
+                with _board() as conn:
+                    code = _verify_card(conn, ctx["entry"], "feat", ctx["head"])
+                    kb.complete_task(conn, code, result="pass", summary="pass", force=True)
+                lane = "verify_code_task_id" if name == "canonical" else "verify_diff_task_id"
+                trail.record_transition("spawn_verify", workstream=WS, repo_slug=ctx["entry"]["slug"], phase="verify",
+                                        card_id=ctx["build"], why="round", result="spawned", evidence={
+                                            "branch": "feat", "head_sha": ctx["head"], lane: code,
+                                            "blackbox_card_id": None, **mode})
+                with mock.patch("factonio.orchestrator.spawn_verification_pair",
+                                side_effect=AssertionError("a Verification round was started")):
+                    res = self._resume_without_branch_reads()
+                self.assertTrue(res["ok"], res)
+                self.assertEqual((res["started"], res["invalidated"], _status(code)), ([], [], "done"))
 
 
 class TestNoAutomaticRecovery(unittest.TestCase):

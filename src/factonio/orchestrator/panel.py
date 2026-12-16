@@ -226,19 +226,20 @@ def settings_value(key: str, resolve_default: Callable[[], str]) -> dict[str, An
 
 
 def _pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, Any]:
-    """``paused`` and ``pause`` (`orchestrator.pause.pause_snapshot` plus ``pending_decisions``) of one named
-    Workstream; ``paused: None`` and ``pause_error`` when its state is unknown (never reported as not paused)."""
+    """``paused`` and ``pause`` (`orchestrator.pause.governed_pause_snapshot` plus ``pending_decisions``, counted on
+    the governing board its Cards are read on) of one named Workstream; ``paused: None`` and ``pause_error`` when its
+    state is unknown (never reported as not paused)."""
     if not workstream:
         return {}
-    from .pause import pause_snapshot
-    from .pause_owner import pending_decisions
+    from .pause import governed_pause_snapshot
+    from .pause_owner import pending_on_board
 
     try:
-        summary = pause_snapshot(workstream, board=board)
+        summary, governing = governed_pause_snapshot(workstream, board=board)
     except (StateUnknown, ValueError, sqlite3.Error, OSError) as exc:
         return {"paused": None, "pause": None, "pause_error": str(exc)}
-    if summary is not None:  # read on the Workstream's board; an unreadable store is an unknown count, never zero
-        summary["pending_decisions"] = pending_decisions(workstream, board)
+    if summary is not None:  # an unreadable store is an unknown count, never zero
+        summary["pending_decisions"] = pending_on_board(workstream, governing)
     return {"paused": summary is not None, "pause": summary}
 
 

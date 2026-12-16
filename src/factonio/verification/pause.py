@@ -14,6 +14,7 @@ from typing import Any, Collection, Mapping, Optional, Sequence
 from ..foundation.validators import is_full_sha
 from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
 from ..foundation.vocabulary import (
+    BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     PAUSE_WORKSTREAM_DECISION,
     RESUME_WORKSTREAM_DECISION,
     SPECIALIST_PHASE,
@@ -113,7 +114,7 @@ def _lane_ids(evidence: Mapping[str, Any]) -> Optional[list[Any]]:
             return None
         return [i for lane in lanes for i in (_first_id(lane, CODE_TASK_KEYS), _first_id(lane, BEHAVIOR_TASK_KEYS))]
     ids = [_first_id(evidence, CODE_TASK_KEYS)]
-    if evidence.get("blackbox_mode") != "mechanical_only":
+    if evidence.get("blackbox_mode") not in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY:
         ids.append(_first_id(evidence, BEHAVIOR_TASK_KEYS))
     return ids
 

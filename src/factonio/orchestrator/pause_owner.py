@@ -5,11 +5,12 @@ board-scoped pending-decision count."""
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
 from typing import Any, Mapping, Optional
 
 from ..config.config import in_worker_context
-from ..foundation.store_kanban import CardStateUnknown
+from ..foundation.store_kanban import CardStateUnknown, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints
 from ..trail import log_decision_once
@@ -35,6 +36,31 @@ def pending_decisions(workstream: str, board: Optional[str], *, strict: bool = F
         if not strict:
             return None
         raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
+
+
+def _board_slug(db_path: str) -> Optional[str]:
+    """The slug of the Hermes board whose `kanban.db` is ``db_path`` (a real path, as pause entries record it),
+    ``None`` when no board resolves to it."""
+    from hermes_cli.kanban_db import kanban_db_path
+    from hermes_cli.kanban_db_boards import list_boards
+
+    slugs = (str(meta.get("slug") or "") for meta in list_boards())
+    return next((s for s in slugs if s and os.path.realpath(kanban_db_path(board=s)) == db_path), None)
+
+
+def pending_on_board(workstream: str, db_path: Optional[str], *, strict: bool = False) -> Optional[int]:
+    """`pending_decisions` on the board whose `kanban.db` is ``db_path`` (the board a pause entry recorded, where its
+    held Cards are read), whichever board the caller runs on; a board no slug resolves to is an unknown count."""
+    try:
+        here = db_path is None or db_path == os.path.realpath(resolve_kanban_db_path(None))
+        slug = None if here else _board_slug(str(db_path))
+        if not here and slug is None:
+            raise LookupError(f"no board resolves to {db_path}")
+    except Exception as exc:
+        if not strict:
+            return None
+        raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
+    return pending_decisions(workstream, slug, strict=strict)
 
 
 def refused(workstream: Any, error: str, **extra: Any) -> dict[str, Any]:

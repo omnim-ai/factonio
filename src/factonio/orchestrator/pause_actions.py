@@ -33,7 +33,7 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
-from .pause_owner import decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug
+from .pause_owner import decision_why, pending_on_board, preflight, record_pause_once, refused, repo_slug
 
 # --- pause -----------------------------------------------------------------------------------------------------------
 
@@ -51,17 +51,19 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
         return refusal
     with board_errors(workstream), board_lock(board), open_board(board) as conn:
         require_writable(workstream)  # every branch, before any read: a Trail that takes no write is unknown
-        return _locked_pause(conn, workstream, clean_why, actor, board)
+        return _locked_pause(conn, workstream, clean_why, actor)
 
 
-def _pause_evidence(workstream: str, board: Optional[str], slug: Optional[str]) -> tuple[dict[str, Any], str]:
-    """``(what the pause reports, the Workstream's repository)`` from the Decision Trail and the board ``slug`` it
-    runs on, read before the hold so its failure changes nothing: any piece that cannot be read is `StateUnknown`."""
+def _pause_evidence(workstream: str, board: Optional[str], *, strict: bool = True) -> tuple[dict[str, Any], str]:
+    """``(what the pause reports, the Workstream's repository)`` from the Decision Trail and ``board`` (the real path
+    of the board that holds the pause, where its pending decisions are counted), read before the hold so its failure
+    changes nothing: any piece that cannot be read is `StateUnknown` (a count that cannot be read is ``None``
+    unless ``strict``)."""
     with store_errors(workstream):
         forge = forge_rows(workstream)
         repo = repo_slug(workstream)
     return {"workstream": workstream, "board": board, "forge_operations": forge,
-            "pending_decisions": pending_decisions(workstream, slug, strict=True)}, repo
+            "pending_decisions": pending_on_board(workstream, board, strict=strict)}, repo
 
 
 def _held_now(conn: sqlite3.Connection, workstream: str, refused: Mapping[str, str]) -> dict[str, Any]:
@@ -80,17 +82,16 @@ def _held_now(conn: sqlite3.Connection, workstream: str, refused: Mapping[str, s
     return report
 
 
-def _paused_elsewhere(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], slug: Optional[str]
-                      ) -> dict[str, Any]:
-    """A pause another board holds: this board holds nothing for it."""
+def _paused_elsewhere(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any]) -> dict[str, Any]:
+    """A pause another board holds: this board holds nothing for it. Its pending decisions are counted on that board
+    (``None`` when they cannot be: the pause stands either way)."""
     tasks = workstream_tasks(conn, workstream)
-    evidence, _repo = _pause_evidence(workstream, row_board(row), slug)
+    evidence, _repo = _pause_evidence(workstream, row_board(row), strict=False)
     return {"ok": True, "paused": True, "already_paused": True, "decision_id": row["id"], **evidence,
             "running": running_cards(conn, tasks), "held": []}
 
 
-def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str, slug: Optional[str]
-                  ) -> dict[str, Any]:
+def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str) -> dict[str, Any]:
     """`pause_workstream` under the board lock on the existing board ``conn``, which the pause entry records: its
     hold lives there only. While another board holds the pause, this one holds nothing; a Workstream that lives on
     another board is refused. Every Trail read comes before the hold, and the hold comes before the row, so a
@@ -102,16 +103,16 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     if board is None:
         raise CardStateUnknown("the board file cannot be told", workstream)
     if state["paused"] and not on_pause_board(conn, row):
-        return _paused_elsewhere(conn, workstream, row, slug)
+        return _paused_elsewhere(conn, workstream, row)
     if not state["paused"] and state["board"] not in (None, board):
         other = WorkstreamOnOtherBoard(workstream, str(state["board"]), board, "pausing it")
         return refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=board,
                         workstream_board=state["board"])
     if not state["paused"] and not work_cards(tasks):
         return refused(workstream, f"unknown workstream {workstream!r}: it has no Cards")
-    evidence, repo = _pause_evidence(workstream, board, slug)  # every Trail read before the hold changes anything
+    evidence, repo = _pause_evidence(workstream, board)  # every Trail read before the hold changes anything
     if not state["paused"]:
-        return _first_pause(conn, workstream, why, actor, new_decision_id(), evidence, repo, slug)
+        return _first_pause(conn, workstream, why, actor, new_decision_id(), evidence, repo)
     try:
         with board_errors(workstream), owner_action(workstream, str(row["id"])):
             link_errors = hold_cards(conn, workstream, str(row["id"]))
@@ -126,7 +127,7 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
 
 
 def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], actor: str, decision_id: str,
-                 evidence: Mapping[str, Any], repo: str, slug: Optional[str]) -> dict[str, Any]:
+                 evidence: Mapping[str, Any], repo: str) -> dict[str, Any]:
     """Hold, re-read the board and append the first pause's row, named ``decision_id``, to the existing Trail (never
     created). Every failure after the hold Card exists and before the row commits takes `undo_first_hold`."""
     hold: Optional[str] = None
@@ -147,7 +148,7 @@ def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], 
         raise  # unreachable: the undo always raises the cause
     if not written:  # a pause was recorded meanwhile: this board holds nothing for it
         undo_first_hold(conn, workstream, decision_id, hold, None)
-        return _paused_elsewhere(conn, workstream, row, slug)
+        return _paused_elsewhere(conn, workstream, row)
     return {"ok": True, "workstream": workstream, "paused": True, "already_paused": False, "decision_id": row["id"],
             **report}
 
