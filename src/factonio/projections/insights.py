@@ -6,8 +6,9 @@ Pure core (zero I/O): `card_facts` turns loaded cards and runs into dated facts 
 and `project` bucket them and fold every tile from that one bucket list, never from a second query.
 Thin shell: `load_snapshot` reads `kanban.db`, `trail.db` and the strict `repos.read_registry` read-only once per watermark (memoized);
 `insights` filters by repository and projects. With ``performance``, `load_paired` reads the quality inputs, the
-board's finished worker runs and `trail.db` receipts in the same per-store transactions; observation summaries are
-read per request, scoped first, and the request retries boundedly while the store watermark moves.
+board's finished worker runs and raw `trail.db` receipt rows in the same per-store transactions; receipts and
+observation summaries are scoped to the requested repository before they are parsed or reduced, and the request
+retries boundedly while the store watermark moves.
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ import bisect
 import math
 import re
 import sqlite3
-import statistics
 from datetime import date
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
@@ -73,8 +73,9 @@ class UnknownRepoError(ValueError):
 
 
 def _ms(value: Any) -> Optional[int]:
-    """Epoch seconds -> integer milliseconds; ``None`` for a missing, boolean, non-numeric or non-finite value."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    """Epoch seconds -> integer milliseconds; ``None`` for a missing, boolean, non-numeric, non-finite or
+    overflowing value."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or performance.finite(value * 1000) is None:
         return None
     return int(value * 1000)
 
@@ -261,6 +262,12 @@ def fold_tiles(buckets: Sequence[Mapping[str, Any]],
     return tiles
 
 
+def _median_1dp(values: Sequence[float]) -> Optional[float]:
+    """The overflow-free median (`performance.median`) of finite ``values``, rounded to 0.1."""
+    value = performance.median(values)
+    return None if value is None else round(value, 1)
+
+
 def phase_durations(facts: Iterable[Fact], start_ms: int, end_ms: int) -> list[dict[str, Any]]:
     """Median / p90 active seconds of the done cards of each phase completed in ``[start_ms, end_ms)``."""
     samples: dict[str, list[float]] = {p: [] for p, _ in PHASES}
@@ -268,8 +275,7 @@ def phase_durations(facts: Iterable[Fact], start_ms: int, end_ms: int) -> list[d
         phase = fact.kind.removeprefix("phase:")
         if fact.kind.startswith("phase:") and phase in samples and start_ms <= fact.ts_ms < end_ms:
             samples[phase].append(fact.value)
-    return [{"phase": p, "label": label, "count": len(samples[p]),
-             "median_seconds": round(statistics.median(samples[p]), 1) if samples[p] else None,
+    return [{"phase": p, "label": label, "count": len(samples[p]), "median_seconds": _median_1dp(samples[p]),
              "p90_seconds": percentile(samples[p], 90)} for p, label in PHASES]
 
 
@@ -358,26 +364,26 @@ def _cards_by_workstream(tasks: Sequence[dict[str, Any]],
 
 
 Snapshot = tuple[list[Fact], dict[str, Optional[str]], dict[str, Any]]
-Receipts = list[tuple[Any, Any, performance.Receipt]]
+ReceiptRows = list[dict[str, Any]]
 
 
 class PerformanceInputs(NamedTuple):
     """The board and `trail.db` side of the performance series, read in the same per-store transactions as the
     quality `Snapshot`: finished worker runs, the complete Card set and Workstream trail slugs
     `card_repos.observation_run_keys` scopes them with, each Workstream's strictly attributed registered slug
-    (`card_repos.observation_workstream_repos`) and every valid successful receipt as ``(repo_slug, receipt repo,
-    Receipt)``."""
+    (`card_repos.observation_workstream_repos`) and every raw Mechanical Verification decision row, parsed only once
+    a request has scoped it (`performance.scoped_receipts`)."""
 
     runs: list[performance.WorkerRun]
     cards: list[dict[str, Any]]
     trail_repos: dict[str, str]
     run_repos: dict[str, Optional[str]]
-    receipts: Receipts
+    receipts: ReceiptRows
 
 
-def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, str], Receipts]:
-    """Each workstream's newest ``start_workstream`` repo slug (and, with ``receipts``, every valid Mechanical
-    Verification receipt) in one read transaction, read strictly: an absent `trail.db` (or one without a
+def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, str], ReceiptRows]:
+    """Each workstream's newest ``start_workstream`` repo slug (and, with ``receipts``, every Mechanical
+    Verification decision row, unparsed) in one read transaction, read strictly: an absent `trail.db` (or one without a
     ``decisions`` table) is empty, any read error on an existing one propagates."""
     with open_trail() as conn:
         if conn is None or not has_table(conn, "decisions"):
@@ -387,7 +393,7 @@ def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, s
             rows = conn.execute("SELECT id, ts, repo_slug, result, evidence_json FROM decisions WHERE decision IN "
                                 f"({', '.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})",
                                 MECHANICAL_VERIFY_DECISIONS).fetchall() if receipts else []
-    return repos, [r for r in map(performance.receipt_row, rows) if r is not None]
+    return repos, [dict(r) for r in rows]
 
 
 def _admissions(conn: sqlite3.Connection, ids: list[Any]) -> list[dict[str, Any]]:
@@ -493,7 +499,7 @@ def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry
     phase, route = _choice(q.phase, phases, "phase"), _choice(q.route, routes, "route")
     worker = [o for run, summary, label in labelled if phase in (None, run.phase) and route in (None, label)
               for o in performance.run_observations(run, summary)]
-    verify = [o for slug, repo, receipt in inputs.receipts if performance.in_repo(slug, repo, q.repo, want)
+    verify = [o for receipt in performance.scoped_receipts(inputs.receipts, q.repo, want)
               for o in performance.receipt_observations(receipt)]
     stamps = [int(run.ended_s * 1000) for run, _ in runs] + [o.ts_ms for o in verify]
     history = min([*stamps, *[m for m in (first_ms(facts),) if m is not None]], default=None)

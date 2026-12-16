@@ -6,6 +6,9 @@ Every successful Mechanical Verification receipt is one ``mechanical_seconds`` o
 wall time) and, when Formal hooks ran, one ``formal_seconds`` observation (their complete measured sum). An eligible
 observation without valid evidence is a gap (``value`` ``None``): it marks the population ``partial`` and is never a
 number. Window statistics come from the samples themselves, never from bucket medians.
+
+Every reduction over stored numbers is total: a non-finite or overflowing result is a gap (``None``), never an
+exception, and a stored row that defeats validation drops only itself.
 """
 
 from __future__ import annotations
@@ -13,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
@@ -74,6 +76,27 @@ class WorkerRun(NamedTuple):
 # --- statistics -------------------------------------------------------------------------------------------------
 
 
+def finite(value: Any) -> Optional[float]:
+    """``value`` as a finite float, else ``None``: a non-finite or overflowing reduction is a gap, never a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an int beyond float range
+        return None
+    return number if math.isfinite(number) else None
+
+
+def median(values: Sequence[float]) -> Optional[float]:
+    """The median of finite ``values`` (``None`` for none); the middle pair is averaged as halves, so the result
+    stays finite even for values near the float maximum."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else ordered[mid - 1] / 2 + ordered[mid] / 2
+
+
 def p90(values: Sequence[float]) -> Optional[float]:
     """Nearest-rank P90: the sorted value at index ``ceil(0.9 * n) - 1`` (``None`` for no values)."""
     if not values:
@@ -82,14 +105,15 @@ def p90(values: Sequence[float]) -> Optional[float]:
 
 
 def _stat(value: Optional[float]) -> Optional[float]:
-    return None if value is None else round(float(value), 3)
+    number = finite(value)
+    return None if number is None else round(number, 3)
 
 
 def stats(values: Sequence[float]) -> tuple[int, Optional[float], Optional[float]]:
     """``(count, median, P90)``; the median averages the middle pair; null statistics for no values."""
     if not values:
         return 0, None, None
-    return len(values), _stat(statistics.median(values)), _stat(p90(values))
+    return len(values), _stat(median(values)), _stat(p90(values))
 
 
 def population_state(population: Sequence[Observation], unavailable: bool) -> str:
@@ -153,6 +177,13 @@ def worker_runs(tasks: Iterable[Mapping[str, Any]], runs_by_task: Mapping[str, S
     return out
 
 
+def _per_call(total: float, calls: int) -> Optional[float]:
+    try:
+        return finite(total / calls)
+    except OverflowError:  # an integer total too large for a float
+        return None
+
+
 def call_values(wall_s: float, summary: Optional[RunSummary]) -> dict[str, Optional[float]]:
     """The run's call metrics from its own summary: none without a complete call count (detected loss, unclassified
     evidence or a conflict invalidates every count-dependent value); a per-call mean needs that measurement on
@@ -161,17 +192,17 @@ def call_values(wall_s: float, summary: Optional[RunSummary]) -> dict[str, Optio
         return dict.fromkeys(_CALL_IDS)
     calls = summary.calls
     return {
-        "step_seconds": wall_s / calls,
-        "output_tokens_per_call": summary.output_sum / calls if summary.output_calls == calls else None,
-        "call_seconds": summary.duration_sum / calls if summary.duration_calls == calls else None,
-        "calls_per_run": float(calls),
+        "step_seconds": _per_call(wall_s, calls),
+        "output_tokens_per_call": _per_call(summary.output_sum, calls) if summary.output_calls == calls else None,
+        "call_seconds": _per_call(summary.duration_sum, calls) if summary.duration_calls == calls else None,
+        "calls_per_run": finite(calls),
     }
 
 
 def run_observations(run: WorkerRun, summary: Optional[RunSummary]) -> list[Observation]:
     wall = run.ended_s - run.started_s
-    ts = int(run.ended_s * 1000)
-    values = {**call_values(wall, summary), "run_seconds": wall}
+    ts = int(run.ended_s * 1000)  # `worker_runs` keeps only epochs in the observation range
+    values = {**call_values(wall, summary), "run_seconds": finite(wall)}
     return [Observation(metric, ts, values[metric], run.identity) for metric, _ in WORKER_METRICS]
 
 
@@ -222,8 +253,11 @@ def formal_seconds(receipt: Mapping[str, Any]) -> tuple[bool, Optional[float]]:
     total = duration_or_none(spec.get("duration_s"))
     if any(d is None for d in durations) or total is None:
         return True, None
-    measured = math.fsum(d for d in durations if d is not None)
-    return True, (measured if abs(measured - total) <= _FORMAL_TOLERANCE_S else None)
+    try:
+        measured = finite(math.fsum(d for d in durations if d is not None))
+    except OverflowError:  # finite durations whose sum overflows: only the Formal value is a gap
+        measured = None
+    return True, (measured if measured is not None and abs(measured - total) <= _FORMAL_TOLERANCE_S else None)
 
 
 def _receipt_ok(receipt: Any) -> bool:
@@ -265,7 +299,11 @@ def receipt_row(row: Mapping[str, Any]) -> Optional[tuple[Any, Any, Receipt]]:
         receipt = json.loads(row["evidence_json"]) if isinstance(row["evidence_json"], str) else None
     except (ValueError, RecursionError):
         return None
-    fact = receipt_fact(f"decision:{row['id']}", _ts_ms(row["ts"]), row["result"], receipt)
+    try:
+        fact = receipt_fact(f"decision:{row['id']}", _ts_ms(row["ts"]), row["result"], receipt)
+    except (ArithmeticError, ValueError, TypeError, RecursionError):
+        # Stored evidence is untrusted: a row that defeats validation drops only itself, never the response.
+        return None
     if fact is None or not isinstance(receipt, Mapping):
         return None
     return row["repo_slug"], receipt.get("repo"), fact
@@ -277,6 +315,20 @@ def in_repo(slug: Any, repo: Any, repo_slug: Optional[str], want: Optional[str])
     if repo_slug is None:
         return True
     return slug == repo_slug and isinstance(repo, str) and want is not None and repo.lower() == want.lower()
+
+
+def scoped_receipts(rows: Iterable[Mapping[str, Any]], repo_slug: Optional[str], want: Optional[str]) -> list[Receipt]:
+    """The valid receipts of ``rows`` (`receipt_row` shape) in the repository scope (`in_repo`): a row logged under
+    another slug is skipped before it is parsed or reduced, so another repository's evidence never reaches a scoped
+    request."""
+    out = []
+    for row in rows:
+        if repo_slug is not None and row.get("repo_slug") != repo_slug:
+            continue
+        parsed = receipt_row(row)
+        if parsed is not None and in_repo(parsed[0], parsed[1], repo_slug, want):
+            out.append(parsed[2])
+    return out
 
 
 def receipt_observations(receipt: Receipt) -> list[Observation]:
@@ -314,20 +366,17 @@ def _prior(obs: Observation, window: Window) -> bool:
 
 
 def _point(population: list[Observation], start: int, end: int, unavailable: bool) -> dict[str, Any]:
-    count, median, p90_value = stats([o.value for o in population if o.value is not None])
+    count, mid, p90_value = stats([o.value for o in population if o.value is not None])
     return {"start_ms": start, "end_ms": end, "state": population_state(population, unavailable), "count": count,
-            "median": median, "p90": p90_value}
+            "median": mid, "p90": p90_value}
 
 
-def _median(values: Sequence[float]) -> Optional[float]:
-    return statistics.median(values) if values else None
-
-
-def _change_pct(median: Optional[float], previous: Optional[float]) -> Optional[float]:
-    """Percent change of full-precision medians, rounded for display only."""
-    if median is None or previous is None or previous == 0:
+def _change_pct(current: Optional[float], previous: Optional[float]) -> Optional[float]:
+    """Percent change of full-precision medians, rounded for display only; ``None`` when it overflows."""
+    if current is None or previous is None or previous == 0:
         return None
-    return round((median - previous) / previous * 100, 1)
+    pct = finite((current - previous) / previous * 100)
+    return None if pct is None else round(pct, 1)
 
 
 def series(metric: str, unit: str, observations: Sequence[Observation], window: Window,
@@ -337,11 +386,11 @@ def series(metric: str, unit: str, observations: Sequence[Observation], window: 
     own = [] if unavailable else [o for o in observations if o.metric == metric]
     current = [o for o in own if _current(o, window)]
     whole = _point(current, start, end, unavailable)
-    median = _median([o.value for o in current if o.value is not None])
-    previous = _median([o.value for o in own if o.value is not None and _prior(o, window)])
+    now_median = median([o.value for o in current if o.value is not None])
+    previous = median([o.value for o in own if o.value is not None and _prior(o, window)])
     points = [_point([o for o in current if s <= o.ts_ms < e], s, e, unavailable) for s, e in window.edges]
     return {"metric": metric, "unit": unit, "state": whole["state"], "count": whole["count"], "median": whole["median"],
-            "p90": whole["p90"], "previous_median": _stat(previous), "change_pct": _change_pct(median, previous),
+            "p90": whole["p90"], "previous_median": _stat(previous), "change_pct": _change_pct(now_median, previous),
             "points": points}
 
 

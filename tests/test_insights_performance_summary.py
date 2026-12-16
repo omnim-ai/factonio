@@ -62,6 +62,17 @@ def _formal_receipt(*, mechanical: Optional[float] = 20.0, formal: tuple[Any, ..
                     hook_results=[*HOOK_RESULTS, *results[:1]], optional_hook_results=results[1:])
 
 
+def _replace(summary: obs.RunSummary, **changes: Any) -> obs.RunSummary:
+    import dataclasses
+
+    return dataclasses.replace(summary, **changes)
+
+
+def _facts(fact: Optional[pf.Receipt]) -> tuple[Any, ...]:
+    assert fact is not None
+    return fact.mechanical_s, fact.formal_s, fact.formal_ran
+
+
 def _series(perf: dict[str, Any], metric: str) -> dict[str, Any]:
     return next(s for s in perf["series"] if s["metric"] == metric)
 
@@ -203,6 +214,50 @@ class TestPerformanceSummaryCore(unittest.TestCase):
                       for i, end in enumerate((1e308, 1_800_000_005, 5e12, -1.0), 1)]}
         found = pf.worker_runs([task], runs, [], board="default", generation=None)
         self.assertEqual([(r.identity, r.ended_s - r.started_s) for r in found], [("t#2", 5.0)])
+
+    def test_performance_summary_extreme_values_are_gaps_or_finite_never_a_crash(self):
+        from dashboard import schemas
+
+        big, inf, nan = 1e308, float("inf"), float("nan")
+        huge = _summary(1, output=1, seconds=1.0)
+        cases: list[tuple[str, Any, Any]] = [
+            ("median of a 1e308 pair", lambda: pf.stats([big, big]), (2, big, big)),
+            ("odd count near the maximum", lambda: pf.stats([big, 1.0, big]), (3, big, big)),
+            ("median helper", lambda: pf.median([big, big / 2]), big * 0.75),
+            ("finite gate", lambda: [pf.finite(v) for v in (inf, -inf, nan, 10**400, True, "1", 2)],
+             [None, None, None, None, None, None, 2.0]),
+            ("call metrics from an integer total beyond float range",
+             lambda: pf.call_values(5.0, _replace(huge, output_sum=10**400))["output_tokens_per_call"], None),
+            ("call metrics from a non-finite duration total",
+             lambda: pf.call_values(5.0, _replace(huge, duration_sum=inf))["call_seconds"], None),
+            ("wall seconds per call stays finite", lambda: pf.call_values(big, huge)["step_seconds"], big),
+            ("Formal 1e308 pair keeps Mechanical wall time", lambda: _facts(
+                pf.receipt_fact("d", 5, "pass", _formal_receipt(formal=((big, True), (big, True)), total=big))),
+             (20.0, None, True)),
+            ("Formal infinite duration", lambda: _facts(
+                pf.receipt_fact("d", 5, "pass", _formal_receipt(formal=((inf, True), (1.0, True)), total=inf))),
+             (20.0, None, True)),
+            ("Mechanical non-finite wall time", lambda: _facts(pf.receipt_fact("d", 5, "pass", _formal_receipt(
+                mechanical=nan))), (None, 28.0, True)),
+            ("change_pct overflow", lambda: pf._change_pct(big, 1e-300), None),
+            ("change_pct finite", lambda: pf._change_pct(big, big / 2), 100.0),
+            ("epoch-to-ms overflow", lambda: [insights._ms(v) for v in (1e306, -1e306, inf, nan, 1_800_000_000)],
+             [None, None, None, None, 1_800_000_000_000]),
+            ("phase median of a 1e308 pair", lambda: insights.phase_durations(
+                [insights.Fact("phase:build", 5, "ws", big)] * 2, 0, 10)[2]["median_seconds"], big),
+        ]
+        for label, compute, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(compute(), expected)
+        window = pf.Window([(100, 200)], 200, 100)
+        for values in ((big, big), (big, 1e-300), (0.0, big)):
+            seen = [pf.Observation(metric, ts, v, f"{metric}{ts}") for metric, _ in pf.METRICS
+                    for ts, v in ((150, values[0]), (160, values[0]), (50, values[1]))]
+            for out in pf.project_performance(seen, window, calls_unavailable=False, scope=[], phase=None, route=None,
+                                              phases=[], routes=[])["series"]:
+                with self.subTest(values=values, metric=out["metric"]):
+                    schemas.InsightsPerformanceSeries.model_validate(out)  # finite numbers only on the wire
+                    self.assertEqual((out["count"], out["median"]), (2, round(values[0], 3)))
 
     def test_performance_summary_snapshot_digests_only_samples_a_series_reads(self):
         window = pf.Window([(100, 200)], 150, 100)
@@ -526,6 +581,43 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         res = self._get("?performance=1&range=24h&repo=acme-api")
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(_series(res.json()["performance"], "run_seconds")["count"], 2)
+
+    def _store_raw_receipt(self, evidence: str) -> None:
+        """A stored copy of an existing acme-api decision with raw ``evidence`` (non-finite JSON numbers included)."""
+        from factonio import trail
+
+        with sqlite3.connect(trail.trail_db_path()) as conn:
+            conn.row_factory = sqlite3.Row
+            row = dict(conn.execute("SELECT * FROM decisions WHERE repo_slug = 'acme-api' LIMIT 1").fetchone())
+            row.update(id=f"raw-{len(evidence)}-{hash(evidence)}", evidence_json=evidence)
+            conn.execute(f"INSERT INTO decisions ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                         list(row.values()))
+        conn.close()
+
+    def test_performance_summary_overflowing_stored_receipt_gaps_only_itself(self):
+        scopes = ("acme-api", "acme-web")
+        before = {r: self._get(f"?performance=1&range=24h&repo={r}").json()["performance"] for r in scopes}
+        _log_receipt(_formal_receipt(formal=((1e308, True), (1e308, True)), total=1e308))  # finite, sum overflows
+        for raw in ("NaN", "Infinity", "1e400"):  # non-finite numbers JSON text can store
+            receipt = json.dumps(_formal_receipt()).replace('"duration_s": 20.0', f'"duration_s": {raw}', 1)
+            self._store_raw_receipt(receipt.replace('"duration_s": 28.0', f'"duration_s": {raw}', 1))
+        self.clock = time.time()  # the overflowing receipt is now inside the time cut
+        for query in ("?performance=1", "?performance=1&repo=acme-web", "?performance=1&repo=acme-api",
+                      "?performance=1&range=all&repo=acme-api", "?repo=acme-api"):
+            with self.subTest(query=query):
+                res = self._get(query)
+                self.assertEqual(res.status_code, 200, res.text)
+        web = self._get("?performance=1&range=24h&repo=acme-web").json()["performance"]
+        self.assertEqual(web["series"], before["acme-web"]["series"])  # another repository's evidence is inert
+        perf = self._perf()["performance"]
+        mech, formal = _series(perf, "mechanical_seconds"), _series(perf, "formal_seconds")
+        self.assertEqual((mech["state"], mech["count"], mech["median"]), ("ok", 2, 20.0))  # wall time kept
+        self.assertEqual((formal["state"], formal["count"], formal["median"]), ("partial", 1, 28.0))
+        self.assertEqual(_series(perf, "run_seconds"), _series(before["acme-api"], "run_seconds"))
+        with mock.patch.object(pf, "receipt_row", wraps=pf.receipt_row) as parse:
+            self._get("?performance=1&range=24h&repo=acme-web")
+        self.assertEqual({c.args[0]["repo_slug"] for c in parse.call_args_list}, {"acme-web"})  # scoped before parsing
+
 
 if __name__ == "__main__":
     unittest.main()
