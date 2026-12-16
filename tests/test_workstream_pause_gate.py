@@ -174,7 +174,7 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
         with _started():
             create_board("other")
             with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
-                    self.assertRaisesRegex(sk.CardOnOtherBoard, "lives on board"):
+                    self.assertRaisesRegex(sk.WorkstreamOnOtherBoard, "lives on board"):
                 sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
 
 

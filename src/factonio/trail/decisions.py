@@ -140,9 +140,10 @@ def log_decision(
     reference an existing row (`DecisionNotFoundError`), or (``reject_reserved``: user- and agent-facing surfaces) a
     reserved system decision either logged or targeted by ``supersedes_id``. Every free-text field (including
     ``repo_slug`` and ``phase``) and the evidence pass through `scrub_public` before they are persisted. With an
-    ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row). Every writer appends only to
-    an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one): a missing
-    or damaged store is `TrailUnavailable` (``state_unknown``).
+    ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row). A Workstream's row appends
+    only to an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one for
+    a Workstream): a missing or damaged store is `TrailUnavailable` (``state_unknown``). A row with no Workstream (a
+    Repository-level owner write such as the specialist policy) creates a missing store, as before pause existed.
     """
     row, _ = _append_decision(
         decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,
@@ -270,7 +271,7 @@ def _append_decision(
     )
 
     def _append() -> tuple[dict[str, Any], str]:
-        with closing(facade()._connect(db_path, retry=False)) as conn:
+        with closing(facade()._connect(db_path, retry=False, create=not values[2])) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row_values = values if chain is None else _chain_head(conn, values, chain)

@@ -12,7 +12,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Mapping, Optional
 
-from ..foundation.store_kanban import CardOnOtherBoard, CardStateUnknown, board_file, open_board, owner_action
+from ..foundation.store_kanban import CardStateUnknown, WorkstreamOnOtherBoard, board_file, open_board, owner_action
 from ..foundation.vocabulary import PAUSE_WORKSTREAM_DECISION, StateUnknown
 from ..trail import new_decision_id
 from ..trail.pause import require_writable
@@ -104,7 +104,7 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     if state["paused"] and not on_pause_board(conn, row):
         return _paused_elsewhere(conn, workstream, row, slug)
     if not state["paused"] and state["board"] not in (None, board):
-        other = CardOnOtherBoard(workstream, str(state["board"]), board, "pausing it")
+        other = WorkstreamOnOtherBoard(workstream, str(state["board"]), board, "pausing it")
         return refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=board,
                         workstream_board=state["board"])
     if not state["paused"] and not work_cards(tasks):

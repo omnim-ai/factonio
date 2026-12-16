@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -994,10 +994,7 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
                 "policy_digest"]}
             self.assertEqual(patch("/repos/acme-sample", json=clear).status_code, 503)
             self.assertEqual(store.read_bytes(), written)
-            db.rmdir()
-            self.assertEqual(patch("/repos/acme-sample", json=clear).status_code, 503)  # a writer never recreates it
-            self.assertEqual((store.read_bytes(), db.exists()), (written, False))
-            init_trail_store()
+            db.rmdir()  # a Repository-level owner write recreates the missing Trail (owner decision d_7dfac9ffd32a)
             rows_before = rows()
             if os.name == "posix" and os.geteuid() != 0:
                 for mode in (0, 0o500):  # an inaccessible, then a readable but unwritable, registry directory
@@ -1010,7 +1007,7 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
                     self.assertNotIn(str(home), res.text)
                     self.assertEqual((store.read_bytes(), rows()), (written, rows_before))
             ok = patch("/repos/acme-sample", json=clear)
-            self.assertEqual((ok.status_code, len(rows())), (200, len(rows_before) + 1), ok.text)
+            self.assertEqual((ok.status_code, len(rows()), db.is_file()), (200, len(rows_before) + 1, True), ok.text)
 
 
 class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):

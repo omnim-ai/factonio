@@ -1,6 +1,7 @@
 """Workstream pause (#476 Unit 1), store boundary: one non-mutating health check of the board and the Decision Trail
 in front of every pause, resume, start, status and Card creation, one ``state_unknown`` envelope naming the
-Workstream and the store, existing-only Trail writers with start as the only creator of `trail.db`, archived Cards
+Workstream and the store, existing-only Workstream Trail writers with start as the only Workstream creator of
+`trail.db` (a Repository-level write still creates it), archived Cards
 as Workstream history, and ``paused: null`` in status whenever the state is unknown.
 
 Every case drives the public owner CLI (`handle_cli`) or the agent tools with real stores, git and Mechanical
@@ -291,6 +292,34 @@ class TestOnlyStartCreatesTheTrail(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 trail.log_decision("note", workstream=OTHER, why="an incidental writer")
             self.assertFalse(path.exists())
+
+    def test_a_repository_level_owner_write_creates_a_missing_trail_and_workstreams_stay_unknown(self):
+        """Owner decision d_7dfac9ffd32a: a write no Workstream scopes (the specialist policy, a Workstream-less note
+        or metric snapshot) keeps creating a missing `trail.db`; the Workstream whose history it lost stays
+        ``state_unknown``."""
+        from factonio import trail
+        from tests.test_trail import _no_worker_env
+
+        with _workstream() as ctx, _no_worker_env():
+            path = trail.trail_db_path()
+            writes = {"note": lambda: trail.log_decision("note", why="a Repository-level note")["workstream"] == "",
+                      "snapshot": lambda: trail.record_metric_snapshot({}, source="manual")["workstream"] == "",
+                      "specialists": lambda: _cli("specialists", "set", ctx["slug"], "sdk", "--name", "SDK", "--role",
+                                                  "required", "--brief", "Flag removed methods.", "--confirm")}
+            for name, write in writes.items():
+                for part in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
+                    with contextlib.suppress(FileNotFoundError):
+                        path.with_name(part).unlink()
+                res = write()
+                self.assertTrue(res and path.exists(), (name, res))
+            assert isinstance(res, dict)
+            self.assertEqual((res["rc"], res["ok"], res["changed"]), (0, True, True), res)
+            self.assertEqual([r["repo_slug"] for r in trail.query_decisions(limit=500)
+                              if r["decision"] == "update_specialist_policy"], [ctx["slug"]])
+            paused = _cli("pause", WS)
+            self.assertEqual((paused["rc"], paused.get("blocked_by")), (1, "state_unknown"), paused)
+            self.assertIn("has Cards but no Decision Trail entries", paused["error"])
+            self.assertEqual(_rows("pause_workstream", WS), [])
 
 
 class TestWorkstreamHistory(unittest.TestCase):

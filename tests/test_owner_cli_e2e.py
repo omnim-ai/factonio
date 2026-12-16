@@ -272,6 +272,7 @@ class TestOwnerContextCli(unittest.TestCase):
 
     def test_done_marks_a_between_units_workstream_done_once(self) -> None:
         from factonio import trail
+        from factonio.trail.store import bootstrap_store
         from hermes_cli.kanban_db_connect import connect_closing
 
         with _hermes() as h:
@@ -283,6 +284,7 @@ class TestOwnerContextCli(unittest.TestCase):
                              (json.dumps({"pr_number": 5, "repo": "acme/svc"}),))
                 conn.commit()
             db = h.data / "trail.db"
+            bootstrap_store(db)  # the Trail this Workstream's start created; Workstream writers never create it
             trail.log_decision("land_change", workstream="acme-svc-ws", repo_slug="acme/svc", phase="merge",
                                evidence={"change_id": 5}, result="merged", db_path=db)
             code, res = h.run("done", "acme-svc-ws", "--why", "No more units planned")
@@ -372,7 +374,9 @@ class TestOwnerContextCli(unittest.TestCase):
         with _hermes() as h:
             seed = ("from hermes_cli import kanban_db as kb\n"
                     "from hermes_cli.kanban_db_connect import connect_closing\n"
-                    "from factonio import trail\n"  # as `start` does: the Trail entry precedes the first Card
+                    "from factonio import trail\n"  # as `start` does: create the Trail, its entry precedes the Card
+                    "from factonio.trail.store import bootstrap_store\n"
+                    "bootstrap_store()\n"
                     "trail.log_decision('start_workstream', workstream='acme-ws', phase='build', result='spawned')\n"
                     "with connect_closing() as c:\n"
                     "    print(kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws',"

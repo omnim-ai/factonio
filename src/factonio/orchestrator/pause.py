@@ -23,7 +23,7 @@ from ..config.config import PLUGIN_ID, WORKER_PROFILE, kanban_spawn_lock
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     BoardUnavailable,
-    CardOnOtherBoard,
+    WorkstreamOnOtherBoard,
     CardStateUnknown,
     board_file,
     check_card_creation,
@@ -236,10 +236,10 @@ def recorded_board(row: Optional[Mapping[str, Any]], start_board: Optional[str],
 
 def require_own_board(conn: sqlite3.Connection, workstream: str, state: Mapping[str, Any],
                       action: str = "creating a Card") -> None:
-    """`CardOnOtherBoard` unless ``conn`` is the board the Workstream lives on (any board for a new Workstream)."""
+    """`WorkstreamOnOtherBoard` unless ``conn`` is the board the Workstream lives on (any board for a new Workstream)."""
     here = board_file(conn)
     if state.get("board") is not None and here != state["board"]:
-        raise CardOnOtherBoard(workstream, str(state["board"]), here, action)
+        raise WorkstreamOnOtherBoard(workstream, str(state["board"]), here, action)
 
 
 def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict[str, Any]]
@@ -256,7 +256,7 @@ def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[
                  card: Optional[Mapping[str, Any]] = None) -> Optional[str]:
     """The pause gate of the single Card creation point, run under `kanban_spawn_lock` on every board: refuses while
     the Workstream is paused, except a Verification Card of the owner's running resume of that very pause
-    (``resume_of``, `resume_card_refusal`); raises `CardOnOtherBoard` on a board the Workstream does not live on, and
+    (``resume_of``, `resume_card_refusal`); raises `WorkstreamOnOtherBoard` on a board the Workstream does not live on, and
     `StateUnknown` when the state cannot be established or the Trail takes no write."""
     state = read_state(conn, workstream)
     require_writable(workstream)  # the Card's Trail rows must be recordable: a read-only or locked Trail is unknown
@@ -280,7 +280,7 @@ def resume_card_refusal(conn: sqlite3.Connection, workstream: str, state: Mappin
     if state.get("resuming") is None:
         return f"no resume of pause {row['id']} of workstream {workstream!r} is running"
     if not on_pause_board(conn, row):
-        raise CardOnOtherBoard(workstream, str(row_board(row)), board_file(conn), "a resume's Card")
+        raise WorkstreamOnOtherBoard(workstream, str(row_board(row)), board_file(conn), "a resume's Card")
     if card_phase(card) not in VERIFY_CARD_PHASES:
         return f"the resume of pause {row['id']} creates only Verification Cards"
     holds = {str(t["id"]) for t in workstream_tasks(conn, workstream)

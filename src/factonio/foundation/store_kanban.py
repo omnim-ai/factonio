@@ -279,7 +279,7 @@ class BoardUnavailable(CardStateUnknown):
     """``state_unknown``: `kanban.db` is missing or not a regular file."""
 
 
-class CardOnOtherBoard(CardCreationRefused):
+class WorkstreamOnOtherBoard(CardCreationRefused):
     """``other_board``: the Workstream's Cards live on the board its start or pause entry recorded (owner decision
     d_26a3bed82418), and this is another board; the error names both. Nothing was created or decided."""
 
@@ -293,7 +293,7 @@ class CardOnOtherBoard(CardCreationRefused):
 
 # ``(conn, workstream, resume_of, card {title, skills, body, parents}) -> refusal or None``: the pause gate, installed
 # once by the package (`register_card_gate`; Foundation cannot import the Trail it reads). It raises `StateUnknown`
-# when the state cannot be established, and `CardOnOtherBoard` on a board the Workstream does not live on.
+# when the state cannot be established, and `WorkstreamOnOtherBoard` on a board the Workstream does not live on.
 CardGate = Callable[[Any, str, Optional[str], Mapping[str, Any]], Optional[str]]
 _CARD_GATE: list[CardGate] = []
 _SPAWN_LOCKS = threading.local()
@@ -539,7 +539,7 @@ def gate_state(conn: Any, workstream: str, resume_of: Optional[str] = None,
                card: Optional[Mapping[str, Any]] = None) -> Optional[str]:
     """The registered pause gate's verdict for ``workstream`` on board ``conn``: its refusal, or ``None``. Raises
     `CardStateUnknown` when the state cannot be established (any gate error counts) and `CardCreationRefused`
-    (`CardOnOtherBoard`) when the gate refuses with a structured error."""
+    (`WorkstreamOnOtherBoard`) when the gate refuses with a structured error."""
     if not _CARD_GATE:
         raise CardStateUnknown("no pause gate is registered, so the pause state cannot be checked", workstream)
     try:
