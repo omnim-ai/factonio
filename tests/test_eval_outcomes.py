@@ -694,6 +694,15 @@ class TestTaskDagPinnedCases(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(section_top_items(text, TITLE), units)
 
+    def test_unsupported_markdown_that_may_hide_the_dag_is_unknown_not_unmet(self):
+        spec = _define()["evidence"]["artifacts"]["spec.md"].split("## Task DAG")[0]
+        for label, dag, status in (("a quoted list", "## Task DAG\n> - Unit\n", "unknown"),
+                                   ("a setext heading", "Task DAG\n---\n1. Unit\n", "unknown"),
+                                   ("a supported empty section", "## Task DAG\nNone yet.\n", "unmet")):
+            res = score_rubric_compliance(_define(1, spec + dag), phase="define")
+            with self.subTest(label):
+                self.assertEqual(next(c for c in res["checks"] if c["id"] == "task_dag")["status"], status)
+
 
 @unittest.skipIf(MarkdownIt is None, "markdown-it-py (the CommonMark test oracle) is not installed")
 class TestTaskDagAgreesWithCommonMark(unittest.TestCase):

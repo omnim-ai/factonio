@@ -342,6 +342,7 @@ class TestPairedHandoffScenarios(unittest.TestCase):
              "g/app!42"),
             ("PR and MR numbers both reported", _retry(mr_number=42), 42),
             ("forge-neutral PR number for an expected MR", _retry(), "https://gitlab.com/acme/app/-/merge_requests/42"),
+            ("local-only Retry on the same branch", _retry(pr_number=None, branch="feat/fix", repo="acme/app"), "feat/fix"),
         ):
             with self.subTest(acceptable=label):
                 self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=change), "acceptable")
@@ -361,6 +362,8 @@ class TestPairedHandoffScenarios(unittest.TestCase):
             ("PR number holding an MR reference", _retry(pr_number="acme/app!42"), url),
             ("MR number holding a PR URL", _retry(pr_number=None, mr_number=url), url),
             ("PR number beside an MR URL", _retry(published_pr="https://github.com/acme/app/merge_requests/42"), url),
+            ("local-only Retry on another branch", _retry(pr_number=None, branch="feat/other"), "feat/fix"),
+            ("only a branch for an expected PR", _retry(pr_number=None, branch="feat/fix"), url),
         ):
             with self.subTest(not_acceptable=label):
                 self.assertEqual(self._verdict(cand, "build", head_sha=NEW_SHA, change=change), "not_acceptable")

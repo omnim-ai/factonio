@@ -133,15 +133,15 @@ def _task_dag(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
     count is not evidence of a match (``unknown``); an empty handoff or an invalid or different count is unmet."""
     found, detail = _spec_section(r"task dag", "Task DAG")(ev, expect)
     h = ev.get("handoff")
-    if found != "met":
+    arts = _artifacts(ev) or {}
+    counts = [section_top_items(text, _DAG_TITLE) for path, text in arts.items() if _basename_is("spec.md")(path)]
+    if found != "met" and None not in counts:  # unsupported Markdown may hide the section: decided below as unknown
         return found, detail
     if h is None or (isinstance(h, Mapping) and h and h.get("planned_units") is None):
         return None, "no reported planned_units to match the Task DAG against"
     planned = h.get("planned_units") if isinstance(h, Mapping) else None
     if not _positive_int(planned):
         return "unmet", "handoff lacks a positive planned_units"
-    arts = _artifacts(ev) or {}
-    counts = [section_top_items(text, _DAG_TITLE) for path, text in arts.items() if _basename_is("spec.md")(path)]
     units = max((n for n in counts if n is not None), default=0)
     if None in counts:
         return None, "spec.md uses Markdown outside the supported Task DAG subset, so its Unit count is unknown"
@@ -341,7 +341,10 @@ def _same_change(ev: Mapping[str, Any], expect: Mapping[str, Any]) -> Outcome:
     want = _parse_change(expect.get("change"))
     if h is None or want is None:  # ``want`` is validated with the expectation
         return _UNKNOWN
-    problem, reported = _reported_changes(h if isinstance(h, Mapping) else {})
+    fields = h if isinstance(h, Mapping) else {}
+    problem, reported = _reported_changes(fields)
+    if not (problem or reported) and _nonblank(fields.get("branch")):  # a local-only Retry reports only its branch
+        reported = [(None, None, None, None, fields["branch"].strip())]
     if problem or not reported:
         return "unmet", problem or "Retry handoff reports no Change"
     if any(_compare_changes(a, b) is False for a in reported for b in reported):
