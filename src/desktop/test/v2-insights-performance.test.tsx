@@ -188,6 +188,44 @@ describe('Insights Performance section', () => {
     expect(env.navigations).toEqual([])
   })
 
+  test('a shared range or repository choice leaves the hourly view; returning to the origin never revives it', async () => {
+    v2Env()
+    const m = mountInsights('&range=7d')
+    const zoomIn = async () => {
+      click(must(hits(row(m.at(), 'run_seconds'))[2]))
+      click(get(m.at(), byAttr('data-action', 'view-hourly')))
+      m.at()
+      expect(await request(m)).toContain('day=2026-12-03')
+    }
+    const pick = async (value: string) => { click(get(m.at(), n => n.props['data-value'] === value)); m.at(); return request(m) }
+    await zoomIn()
+    expect(await pick('30d')).toBe('/v2/insights?range=30d&performance=1')
+    expect(await pick('7d')).toBe('/v2/insights?range=7d&performance=1')
+    expect(normText(get(m.at(), byAttr('id', 'fc2-ins-scope-h')))).toBe('Last 7 days · All repositories')
+    await zoomIn()
+    expect(await pick('7d')).toBe('/v2/insights?range=7d&performance=1')
+    expect(find(m.at(), byAttr('data-action', 'zoom-back'))).toBeNull()
+    await zoomIn()
+    change(get(m.at(), byAttr('name', 'repo')), 'acme-api')
+    m.at()
+    expect(await request(m)).toBe('/v2/insights?range=7d&repo=acme-api&performance=1')
+    change(get(m.at(), byAttr('name', 'repo')), '')
+    m.at()
+    expect(await request(m)).toBe('/v2/insights?range=7d&performance=1')
+    expect(find(m.at(), byAttr('data-action', 'zoom-back'))).toBeNull()
+  })
+
+  test('filters dropped by a repository change stay dropped when the repository comes back', async () => {
+    v2Env()
+    const m = mountInsights()
+    change(get(m.at(), byAttr('name', 'phase')), 'build')
+    change(get(m.at(), byAttr('name', 'repo')), 'acme-api')
+    change(get(m.at(), byAttr('name', 'repo')), '')
+    m.at()
+    expect(await request(m)).toBe('/v2/insights?range=30d&performance=1')
+    expect(get(m.at(), byAttr('name', 'phase')).props['value']).toBe('')
+  })
+
   test('a wider all-time bucket offers its own days; the plots are one keyboard slider each', async () => {
     const wide = { ...PERF, range: 'all' as const, buckets: [bucket(T0, 3 * DAY), bucket(T0 + 3 * DAY, 3 * DAY)] }
     wide.performance = { ...PERF.performance, series: [series('run_seconds', 'seconds', [600, 700])] }
@@ -232,6 +270,21 @@ describe('Insights without performance', () => {
     expect(findAll(get(tree, byAttr('aria-label', 'Range')), n => n.type === 'button').map(h => h.node.props['data-value'])).toEqual(['7d', '30d', 'all'])
     expect(field(tree as HostNode, 'range-note')).toBe('24 hours needs a newer Factonio backend; showing the last 30 days.')
     expect([find(tree, hasCls('fc2-ins-perf')), find(tree, byAttr('name', 'phase'))]).toEqual([null, null])
+  })
+
+  test('an older backend says Performance is not served yet, sends no performance request and draws no chart', async () => {
+    v2Env(['v2_events', 'v2_insights', 'v2_repos'], () => ok(LEGACY))
+    const m = mountInsights()
+    let tree = m.at()
+    const note = get(tree, byAttr('data-field', 'perf-note'))
+    expect([note.props['role'], normText(note)]).toEqual(['status', "This Factonio backend doesn't provide performance metrics yet; update it to see Performance."])
+    expect(await request(m)).toBe('/v2/insights?range=30d')
+    click(get(tree, n => n.props['data-value'] === 'all'))
+    tree = m.at()
+    expect(await request(m)).toBe('/v2/insights?range=all')
+    expect([find(tree, hasCls('fc2-ins-perf')), find(tree, n => n.type === 'svg' && n.props['role'] === 'slider'), find(tree, byAttr('data-field', 'perf-note')) !== null])
+      .toEqual([null, null, true])
+    expect(findAll(tree, n => n.type === 'article').length).toBe(1)
   })
 
   test('a response without a performance block keeps legacy Insights; errors stay errors with a retry', () => {

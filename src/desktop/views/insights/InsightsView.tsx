@@ -45,10 +45,13 @@ interface Zoom { readonly day: string; readonly origin: Scope; readonly filters:
 
 const sameScope = (a: Scope, b: Scope) => a.range === b.range && a.repo === b.repo
 
-/** The worker filters (kept per repository) and the hourly zoom (kept per window): both drop when the scope moves. */
-function usePerfState(scope: Scope) {
+/** The worker filters (kept per repository) and the hourly zoom (kept per window). A scope move (control, link or
+ * history) drops them instead of hiding them, so returning to the old scope never revives them; only Back restores. */
+function usePerfState(scope: Scope, apply: (next: Scope) => void) {
   const [kept, setKept] = useState<{ readonly repo: string; readonly filters: PerfFilters }>({ repo: scope.repo, filters: ALL })
   const [zoom, setZoom] = useState<Zoom | null>(null)
+  if (kept.repo !== scope.repo) setKept({ repo: scope.repo, filters: ALL })
+  if (zoom !== null && !sameScope(zoom.origin, scope)) setZoom(null)
   const filters = kept.repo === scope.repo ? kept.filters : ALL
   const z = zoom !== null && sameScope(zoom.origin, scope) ? zoom : null
   return {
@@ -56,6 +59,8 @@ function usePerfState(scope: Scope) {
     setFilters: (next: PerfFilters) => setKept({ repo: scope.repo, filters: next }),
     zoomTo: (day: string) => setZoom({ day, origin: scope, filters }),
     back: () => { if (z !== null) setKept({ repo: scope.repo, filters: z.filters }); setZoom(null) },
+    /** A shared range / repository choice, even the zoom origin's own range, leaves the hourly view. */
+    navigate: (next: Scope) => { setZoom(null); apply(next) },
   }
 }
 type PerfState = ReturnType<typeof usePerfState>
@@ -203,10 +208,11 @@ function useServedScope(status: StatusResponse) {
 }
 
 const UNSUPPORTED_NOTE = `24 hours needs a newer Factonio backend; showing the last ${rangeLabel(DEFAULT_RANGE)}.`
+const LEGACY_NOTE = "This Factonio backend doesn't provide performance metrics yet; update it to see Performance."
 
 function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusResponse }) {
   const { scope, apply, capable, unsupported } = useServedScope(status)
-  const state = usePerfState(scope)
+  const state = usePerfState(scope, apply)
   const perf = capable ? state : null
   const query = insightsQuery(scope, perf)
   const insights = useV2Query<InsightsResponse>(ctx, { queryKey: v2Key('insights', query), queryFn: () => getInsights(ctx, query) })
@@ -222,9 +228,10 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
     <section key="s" className="fc2-ins-scope" aria-labelledby="fc2-ins-scope-h">
       <div key="head" className="fc2-ins-scope-head">
         <h3 key="h" id="fc2-ins-scope-h" className="fc2-ins-h">{scopeTitle(scope, zoom)}</h3>
-        <Seg key="r" label="Range" options={capable ? RANGE_OPTIONS : LEGACY_OPTIONS} value={scope.range} onChange={v => apply({ ...scope, range: v as InsightRange })} />
-        <RepoSelect key="p" value={scope.repo} repos={(repos.query.data?.repos ?? []).map(r => r.slug)} onChange={repo => apply({ ...scope, repo })} />
+        <Seg key="r" label="Range" options={capable ? RANGE_OPTIONS : LEGACY_OPTIONS} value={scope.range} onChange={v => state.navigate({ ...scope, range: v as InsightRange })} />
+        <RepoSelect key="p" value={scope.repo} repos={(repos.query.data?.repos ?? []).map(r => r.slug)} onChange={repo => state.navigate({ ...scope, repo })} />
       </div>
+      {capable ? null : <p key="l" className="fc2-note" role="status" data-field="perf-note">{LEGACY_NOTE}</p>}
       {unsupported ? <p key="n" className="fc2-note" role="status" data-field="range-note">{UNSUPPORTED_NOTE}</p> : null}
       <ScreenState key="c" query={insights.query} paused={insights.paused} isEmpty={(d: InsightsResponse) => d.tiles.length === 0} empty="No factory activity in this range yet.">
         {(data: InsightsResponse) => <InsightsContent data={data} period={period} perf={<PerfSection key="perf" data={data} state={perf} scope={scope} />} />}

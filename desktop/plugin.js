@@ -5426,9 +5426,13 @@ function useScope() {
 }
 var ALL = { phase: "", route: "" };
 var sameScope = (a, b) => a.range === b.range && a.repo === b.repo;
-function usePerfState(scope) {
+function usePerfState(scope, apply) {
   const [kept, setKept] = useState({ repo: scope.repo, filters: ALL });
   const [zoom, setZoom] = useState(null);
+  if (kept.repo !== scope.repo)
+    setKept({ repo: scope.repo, filters: ALL });
+  if (zoom !== null && !sameScope(zoom.origin, scope))
+    setZoom(null);
   const filters = kept.repo === scope.repo ? kept.filters : ALL;
   const z = zoom !== null && sameScope(zoom.origin, scope) ? zoom : null;
   return {
@@ -5440,6 +5444,10 @@ function usePerfState(scope) {
       if (z !== null)
         setKept({ repo: scope.repo, filters: z.filters });
       setZoom(null);
+    },
+    navigate: (next) => {
+      setZoom(null);
+      apply(next);
     }
   };
 }
@@ -5760,9 +5768,10 @@ function useServedScope(status) {
   return { scope, apply, capable, unsupported };
 }
 var UNSUPPORTED_NOTE = `24 hours needs a newer Factonio backend; showing the last ${rangeLabel(DEFAULT_RANGE)}.`;
+var LEGACY_NOTE = "This Factonio backend doesn't provide performance metrics yet; update it to see Performance.";
 function InsightsSurface({ ctx, status }) {
   const { scope, apply, capable, unsupported } = useServedScope(status);
-  const state = usePerfState(scope);
+  const state = usePerfState(scope, apply);
   const perf = capable ? state : null;
   const query = insightsQuery(scope, perf);
   const insights = useV2Query(ctx, { queryKey: v2Key("insights", query), queryFn: () => getInsights(ctx, query) });
@@ -5802,15 +5811,21 @@ function InsightsSurface({ ctx, status }) {
                 label: "Range",
                 options: capable ? RANGE_OPTIONS : LEGACY_OPTIONS,
                 value: scope.range,
-                onChange: (v) => apply({ ...scope, range: v })
+                onChange: (v) => state.navigate({ ...scope, range: v })
               }, "r"),
               /* @__PURE__ */ jsx21(RepoSelect, {
                 value: scope.repo,
                 repos: (repos.query.data?.repos ?? []).map((r) => r.slug),
-                onChange: (repo) => apply({ ...scope, repo })
+                onChange: (repo) => state.navigate({ ...scope, repo })
               }, "p")
             ]
           }, "head"),
+          capable ? null : /* @__PURE__ */ jsx21("p", {
+            className: "fc2-note",
+            role: "status",
+            "data-field": "perf-note",
+            children: LEGACY_NOTE
+          }, "l"),
           unsupported ? /* @__PURE__ */ jsx21("p", {
             className: "fc2-note",
             role: "status",
