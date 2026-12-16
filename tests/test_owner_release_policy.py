@@ -1,7 +1,7 @@
 """Offline owner-release policy, publish sequence and probe regressions (stdlib only, no token, no network).
 
 `tools/release_policy.py` decides, `tools/release_publish.py` applies the decisions against a transport and
-`tools/release_probe.py` drives that same sequence against an in-memory GitHub. Every refusal family has a passing
+`tools/release_probe.py` drives that same sequence through the real transport against an in-memory GitHub. Every refusal family has a passing
 control, and the publisher is shown to send only the two create requests, in order, never an update or delete.
 """
 
@@ -68,7 +68,9 @@ class Recorder:
 
 
 def _publish(options: dict[str, Any], github: Any = None, cancelled: Any = lambda: False) -> tuple[Any, Recorder]:
-    github = Recorder(github or probe.FakeGitHub(options))
+    """Publish through the real ``GitHub.request`` over ``github`` (a fresh FakeGitHub by default)."""
+    github = github or probe.FakeGitHub(options)
+    github = Recorder(probe.transport(github) if isinstance(github, probe.FakeGitHub) else github)
     env = {**probe.actions_env(options, options["attempt"]), "RELEASE_EVIDENCE": probe.evidence(options),
            "RELEASE_ADMITTED": f"{policy.REPOSITORY}@{SHA}#run-{probe.RUN_ID}-attempt-{options['attempt']}/"
                                f"v{options['version']}"}
@@ -408,14 +410,14 @@ EXPECTED_SEQUENCE = [
 
 class TestPublishSequence(unittest.TestCase):
     def test_a_valid_dispatch_creates_the_tag_then_the_release_and_confirms_both(self) -> None:
-        result, github = _publish(_options())
+        inner = probe.FakeGitHub(_options())
+        result, github = _publish(_options(), inner)
         self.assertEqual(result.outcome, "published", result.reason)
         self.assertEqual(github.log, EXPECTED_SEQUENCE)
         self.assertEqual(github.bodies[0], {"ref": "refs/tags/v0.5.3", "sha": SHA})
         self.assertEqual(github.bodies[1], policy.release_request("v0.5.3", SHA, CTX))
         self.assertEqual(result.writes, [{"op": "create_tag", "tag": "v0.5.3", "sha": SHA},
                                          {"op": "create_release", "tag": "v0.5.3", "sha": SHA}])
-        inner = github.inner
         self.assertEqual(inner.refs["refs/tags/v0.5.3"], SHA)
         self.assertEqual([r["tag_name"] for r in inner.releases], ["v0.5.2", "v0.5.3"])
 
@@ -482,6 +484,68 @@ class TestPublishSequence(unittest.TestCase):
                 self.assertNotEqual(result.outcome, "published")
                 self.assertEqual(result.outcome, "denied" if fail_at <= 4 else "stopped")
                 self.assertIn("TimeoutError", result.reason)
+
+
+class _MainMovesAfterTag(probe.FakeGitHub):
+    """Main moves to ``after`` (descendant/diverged/unknown) right after the tag is created."""
+
+    def __init__(self, after: str) -> None:
+        super().__init__(_options())
+        self.after = after
+
+    def _create_ref(self, rest: str, body: Any) -> tuple[int, Any]:
+        answer = super()._create_ref(rest, body)
+        self.o = {**self.o, "main": self.after}
+        self.refs[policy.MAIN_REF] = probe.DESCENDANT_SHA if self.after == "descendant" else probe.DIVERGED_SHA
+        return answer
+
+
+class TestAncestryThroughTheRealTransport(unittest.TestCase):
+    """Main advancing before or after the tag goes through ``GitHub.request``'s containment, never around it."""
+
+    def test_a_still_reachable_candidate_publishes_only_itself_whenever_main_advances(self) -> None:
+        for name, github in (("unchanged", probe.FakeGitHub(_options())),
+                             ("before", probe.FakeGitHub(_options(main="descendant"))),
+                             ("after tag", _MainMovesAfterTag("descendant"))):
+            with self.subTest(main=name):
+                result, log = _publish(_options(), github)
+                self.assertEqual(result.outcome, "published", result.reason)
+                self.assertEqual(result.writes, [{"op": op, "tag": "v0.5.3", "sha": SHA}
+                                                 for op in ("create_tag", "create_release")])
+                self.assertEqual(github.refs["refs/tags/v0.5.3"], SHA)
+                self.assertEqual([r["tag_name"] for r in github.releases], ["v0.5.2", "v0.5.3"])
+                self.assertEqual(sum(p.startswith("/compare/") for _, p in log.log), 0 if name == "unchanged" else
+                                 1 if name == "after tag" else 2)
+
+    def test_losing_or_unproven_ancestry_after_the_tag_stops_with_a_structured_report(self) -> None:
+        for after, needle in (("diverged", "no longer on main"), ("unknown", "compare HTTP 502")):
+            with self.subTest(after=after):
+                github = _MainMovesAfterTag(after)
+                result, log = _publish(_options(), github)
+                self.assertEqual((result.outcome, result.writes), ("stopped", [
+                    {"op": "create_tag", "tag": "v0.5.3", "sha": SHA}]))
+                self.assertIn(needle, result.reason)
+                self.assertIn("Inspect the tag and every release for v0.5.3", result.reason)
+                self.assertEqual([m for m, _ in log.log].count("POST"), 1)
+                self.assertEqual(github.refs["refs/tags/v0.5.3"], SHA)  # left alone, never repaired
+                self.assertEqual([r["tag_name"] for r in github.releases], ["v0.5.2"])
+
+    def test_unexpected_errors_are_reported_as_denied_or_stopped_never_raised(self) -> None:
+        class Breaks:
+            def __init__(self, at: tuple[str, str]) -> None:
+                self.inner, self.at = probe.transport(probe.FakeGitHub(_options())), at
+
+            def request(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+                if (method, path.removeprefix(publisher.API_PREFIX)) == self.at:
+                    raise RuntimeError("boom \x00")
+                return self.inner.request(method, path, body)
+
+        for at, outcome, ops in ((("GET", "/git/ref/heads/main"), "denied", []),
+                                 (("GET", "/releases/100"), "stopped", ["create_tag", "create_release"])):
+            with self.subTest(at=at):
+                result, _ = _publish(_options(), Breaks(at))
+                self.assertEqual((result.outcome, [w["op"] for w in result.writes]), (outcome, ops))
+                self.assertIn("unexpected RuntimeError: 'boom \\x00'", result.reason)
 
 
 PROBE_TABLE: list[tuple[dict[str, Any], str, list[str], str]] = [
@@ -583,7 +647,7 @@ class TestReleaseProbe(unittest.TestCase):
             raise AssertionError("the probe must not touch the network")
 
         with mock.patch.object(socket.socket, "connect", no_network), \
-                mock.patch.object(publisher.GitHub, "request", no_network), \
+                mock.patch.object(http.client, "HTTPSConnection", no_network), \
                 mock.patch.dict(os.environ, {"GH_TOKEN": "ghs_secret"}), \
                 mock.patch.object(os.environ.__class__, "get", side_effect=AssertionError("env read")):
             for overrides, outcome, _, _ in PROBE_TABLE:
@@ -623,9 +687,24 @@ class TestGitHubTransport(unittest.TestCase):
         self.assertEqual(f"https://{publisher.GitHub.HOST}", policy.API_URL)
         for path in ("/repos/omnim-ai/other/git/refs", "/user", f"{publisher.API_PREFIX}/../other/x",
                      f"{publisher.API_PREFIX}", "https://evil.example/repos/omnim-ai/factonio/x"):
-            with self.subTest(path=path), self.assertRaises(ValueError):
+            with self.subTest(path=path), self.assertRaises(policy.Refusal):
                 github.request("GET", path)
         self.assertEqual(len(conn.sent), 1)
+
+    def test_containment_is_per_segment_so_the_ancestry_compare_is_allowed(self) -> None:
+        conn = _Conn(b"{}")
+        github = publisher.GitHub("ghs_token", lambda: conn)
+        allowed = [p for _, p in EXPECTED_SEQUENCE] + [f"/compare/{SHA}...{probe.DESCENDANT_SHA}"]
+        for path in allowed:
+            github.request("GET", publisher.API_PREFIX + path)
+        self.assertEqual([p for _, p, _, _ in conn.sent], [publisher.API_PREFIX + p for p in allowed])
+        for rest in ("/..", "/git/../../other", "/./git/refs", "/git//refs", "/git/refs/", "/%2e%2e/other",
+                     "/git\\..\\x", "/git/refs?page=../x", "/git/refs?a=1/b", "/git/refs#frag", "/git/re fs",
+                     "/git/refs\n", "/git/refs\x00", "/git/r\u00e9fs", "/git/refs?"):
+            with self.subTest(rest=rest), self.assertRaises(policy.Refusal) as cm:
+                github.request("GET", publisher.API_PREFIX + rest)
+            self.assertNotIn("ghs_token", str(cm.exception))
+        self.assertEqual(len(conn.sent), len(allowed))
 
     def test_default_connections_are_verified_https_to_the_api_host_only(self) -> None:
         conn = publisher.GitHub("t")._connect()

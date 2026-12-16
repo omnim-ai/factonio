@@ -17,6 +17,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import signal
 import ssl
 import sys
@@ -31,6 +32,8 @@ MAX_FILE_BYTES = 16 * 1024 * 1024
 TIMEOUT_SECONDS = 30
 API_PREFIX = f"/repos/{policy.REPOSITORY}"
 RUNBOOK = "docs/releasing.md"
+# Plain path segments and an optional plain query: no percent-escapes, backslashes, controls, spaces or fragments.
+_PATH_RE = re.compile(r"(?:/[A-Za-z0-9_.-]+)+(?:\?[A-Za-z0-9_=&]+)?")
 
 
 class TransportError(Exception):
@@ -61,8 +64,10 @@ class GitHub:
             self.HOST, timeout=TIMEOUT_SECONDS, context=ssl.create_default_context()))
 
     def request(self, method: str, path: str, body: Optional[dict[str, Any]] = None) -> tuple[int, Any]:
-        if not path.startswith(f"{API_PREFIX}/") or ".." in path or "\\" in path:
-            raise ValueError(f"refusing a request outside {API_PREFIX}: {policy.shown(path)}")
+        route = path.partition("?")[0]
+        if not _PATH_RE.fullmatch(path) or not route.startswith(f"{API_PREFIX}/") \
+                or any(segment in (".", "..") for segment in route.split("/")):
+            policy.refuse(f"refusing a request outside {API_PREFIX}: {policy.shown(path)}")
         data = json.dumps(body).encode() if body is not None else None
         headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {self._token}",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "factonio-release",
@@ -166,10 +171,12 @@ def publish(env: Mapping[str, str], transport: Transport, files: Reader, reports
         tag = policy.tag_for(version)
         release_id = _create(transport, ctx, tag, writes, cancelled)
     except (policy.Refusal, TransportError) as exc:
-        if not writes:
-            return Outcome("denied", str(exc), writes)
-        return Outcome("stopped", _stopped(str(exc), writes), writes)
-    return Outcome("published", f"published {tag} at {ctx.sha} (release {release_id}); tag target confirmed", writes)
+        reason = str(exc)
+    except Exception as exc:  # fail closed: an unexpected error after a write must still report it as stopped
+        reason = f"unexpected {type(exc).__name__}: {policy.shown(str(exc))}"
+    else:
+        return Outcome("published", f"published {tag} at {ctx.sha} (release {release_id}); tag target confirmed", writes)
+    return Outcome("stopped", _stopped(reason, writes), writes) if writes else Outcome("denied", reason, writes)
 
 
 def read_contained(root: Path, rel: str) -> Optional[str]:

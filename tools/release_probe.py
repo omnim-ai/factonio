@@ -7,8 +7,9 @@
 The single JSON object argument overrides a fresh, valid synthetic first dispatch by the owner: version ``0.5.3`` in
 both manifests, candidate ``a`` * 40, complete fresh exhaustive evidence, main unchanged and an unused version (the
 simulated repository already holds the published ``v0.5.2``). The real `tools/release_publish.py` ``admit`` and
-``publish`` sequence and `tools/release_policy.py` decisions run against an in-memory GitHub that discards every
-effect. stdout is ``{"outcome": "published" | "denied" | "stopped", "reason": ..., "writes": [{"op", "tag", "sha"}]}``.
+``publish`` sequence and `tools/release_policy.py` decisions run through the real ``GitHub.request`` transport (with
+an inert placeholder credential and an in-process connection, never a socket) against an in-memory GitHub that discards
+every effect. stdout is ``{"outcome": "published" | "denied" | "stopped", "reason": ..., "writes": [{"op", "tag", "sha"}]}``.
 Exit 0 only for a confirmed simulated publication, 1 for a refusal or a stopped publication, 2 for invalid input.
 
 Overrides (combinable): ``actor``, ``triggering_actor``, ``repository``, ``ref``, ``version``, ``plugin_version``,
@@ -37,6 +38,7 @@ DESCENDANT_SHA = "d" * 40
 DIVERGED_SHA = "e" * 40
 WRONG_SHA = "9" * 40
 RUN_ID = 4242
+INERT_TOKEN = "inert-probe-placeholder"  # not a credential: the inert connection below never leaves the process
 
 ENUMS = {
     "main": ("same", "descendant", "diverged", "unknown"),
@@ -224,13 +226,44 @@ class FakeGitHub:
         release = _release(100, body["tag_name"])
         self.releases.append(release)
         if self.o["fault"] == "release_timeout":
-            raise publisher.TransportError("POST releases failed: TimeoutError")
+            raise TimeoutError("simulated: the release was created but its response was lost")
         return 201, release
+
+
+class InertConnection:
+    """An ``http.client``-shaped connection answered by a ``FakeGitHub``: the real transport runs, nothing leaves."""
+
+    def __init__(self, github: FakeGitHub) -> None:
+        self.github, self.status, self.raw = github, 0, b""
+        self.error: Optional[OSError] = None
+
+    def request(self, method: str, path: str, body: Optional[bytes] = None, headers: Any = None) -> None:
+        try:
+            self.status, answer = self.github.request(method, path, json.loads(body) if body is not None else None)
+            self.raw = json.dumps(answer).encode()
+        except OSError as exc:  # a simulated network fault surfaces where http.client would raise it
+            self.error = exc
+
+    def getresponse(self) -> "InertConnection":
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def read(self, limit: int) -> bytes:
+        return self.raw[:limit]
+
+    def close(self) -> None:
+        pass
+
+
+def transport(github: FakeGitHub) -> publisher.GitHub:
+    """The publisher's real transport (path containment, status and body handling) over ``github``."""
+    return publisher.GitHub(INERT_TOKEN, lambda: InertConnection(github))
 
 
 def simulate(o: dict[str, Any]) -> publisher.Outcome:
     """Admission and verification at ``evidence_attempt``, then the real publish sequence at ``attempt``."""
-    github, files = FakeGitHub(o), manifests(o)
+    github, files = transport(FakeGitHub(o)), manifests(o)
     reports = {name: benchmark_report(o, name) for name in policy.BENCHMARKS}
     try:
         ctx, version = publisher.admit(actions_env(o, o["evidence_attempt"]), github, files.get)

@@ -93,4 +93,5 @@ python3 -B tools/release_probe.py '{"fault": "release_timeout"}'  # stopped afte
 ```
 
 `tools/release_probe.py` documents every override. It drives the real `tools/release_publish.py` sequence and
-`tools/release_policy.py` decisions against an in-memory GitHub that already holds `v0.5.2`.
+`tools/release_policy.py` decisions through the real request transport (inert in-process connection, placeholder
+credential) against an in-memory GitHub that already holds `v0.5.2`.
