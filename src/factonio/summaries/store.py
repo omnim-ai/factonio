@@ -1,7 +1,7 @@
 """`summaries.db` I/O shell: a WAL SQLite cache + durable queue of opt-in `factonio_summary` results.
 
 Lives at `<root HERMES_HOME>/plugin-data/factonio/summaries.db`, separate from the append-only `trail.db`.
-Readers open it `?mode=ro` (never creating it). Every exported call fails closed (empty / ``None`` / ``False``)
+Readers open it read-only (`sqlite_store.open_ro`, never creating it). Every exported call fails closed (empty / ``None`` / ``False``)
 on a missing, unreadable, directory or corrupt store instead of raising `sqlite3.Error` / `OSError`. Writers
 serialize first-use schema init on a `summaries.db.lock` sidecar `flock` with a bounded wait; caller-thread
 writes (`enqueue_summary`, `put_ready_sync`) use `CALLER_BUSY_TIMEOUT_MS` so contention fails fast. Rows are
@@ -23,13 +23,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, ParamSpec, TypeVar, cast
 
-try:
-    import fcntl
-except ImportError:  # non-POSIX: the in-process lock alone serializes init
-    fcntl = None  # type: ignore[assignment]
-
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.store_kanban import sqlite_idle
+from ..foundation.sqlite_store import ensure_schema, immediate, open_ro, open_rw, sqlite_idle
 from . import core
 
 logger = logging.getLogger(__name__)
@@ -38,7 +33,6 @@ DB_NAME = "summaries.db"
 BUSY_TIMEOUT_MS = 5000  # background drainer writes
 CALLER_BUSY_TIMEOUT_MS = 50  # caller-thread writes: lock and SQLite contention waits
 CLAIM_LEASE_S = 60.0
-_LOCK_POLL_S = 0.005
 _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()  # resolved DB paths whose schema this process has already ensured
 
@@ -111,13 +105,9 @@ def open_summaries_ro(path: Path) -> Optional[sqlite3.Connection]:
     try:
         if not path.is_file():
             return None
-        uri = f"{path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(f"{uri}&immutable=1" if sqlite_idle(path) else uri, uri=True,
-                               timeout=BUSY_TIMEOUT_MS / 1000)
+        return open_ro(path, timeout_s=BUSY_TIMEOUT_MS / 1000, immutable=sqlite_idle(path))
     except (OSError, sqlite3.Error):
         return None
-    conn.row_factory = sqlite3.Row
-    return conn
 
 
 @contextmanager
@@ -263,67 +253,20 @@ def has_due_pending(*, now: Optional[float] = None, db_path: Optional[Path] = No
 # --- write side -------------------------------------------------------------------------------------
 
 
-def _flock_until(fd: int, deadline: float) -> None:
-    """Non-blocking ``LOCK_EX`` retried until ``deadline`` (monotonic), then ``TimeoutError``."""
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("summaries.db.lock is held by another writer") from None
-            time.sleep(_LOCK_POLL_S)
-
-
-@contextmanager
-def _init_guard(path: Path, wait_s: float) -> Iterator[None]:
-    """In-process and sidecar-`flock` exclusion, each waited for at most ``wait_s`` (``TimeoutError``)."""
-    deadline = time.monotonic() + wait_s
-    if not _INIT_LOCK.acquire(timeout=wait_s):
-        raise TimeoutError("summaries.db init lock is busy")
-    try:
-        with open(path.with_name(path.name + ".lock"), "a") as fh:
-            if fcntl is not None:
-                _flock_until(fh.fileno(), deadline)
-            try:
-                yield
-            finally:
-                if fcntl is not None:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    finally:
-        _INIT_LOCK.release()
-
-
-def _connect(target: Path, busy_ms: int) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(target), timeout=busy_ms / 1000, isolation_level=None)
-    try:
-        conn.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
-    except sqlite3.Error:
-        conn.close()
-        raise
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def open_summaries_rw(path: Optional[Path] = None, *, busy_ms: int = BUSY_TIMEOUT_MS) -> sqlite3.Connection:
     """Writable WAL connection waiting at most ``busy_ms`` on contention.
 
     The schema is created once per process and path under the sidecar lock; later opens skip the lock.
     """
     target = resolve_db_path(path)
-    key = str(target.resolve())
-    if key in _INITIALIZED and target.is_file():
-        return _connect(target, busy_ms)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with _init_guard(target, busy_ms / 1000):
-        conn = _connect(target, busy_ms)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA_SQL)
-        except sqlite3.Error:
-            conn.close()
-            raise
-    _INITIALIZED.add(key)
+    conn = open_rw(target, busy_ms=busy_ms)
+    try:
+        ensure_schema(conn, target, SCHEMA_SQL, ready=_INITIALIZED, thread_lock=_INIT_LOCK,
+                      deadline=time.monotonic() + busy_ms / 1000, on_timeout=TimeoutError)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -335,14 +278,8 @@ def _writing(db_path: Optional[Path], busy_ms: int = BUSY_TIMEOUT_MS) -> Iterato
     """
     target = resolve_db_path(db_path)
     try:
-        with closing(open_summaries_rw(target, busy_ms=busy_ms)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            conn.execute("COMMIT")
+        with closing(open_summaries_rw(target, busy_ms=busy_ms)) as conn, immediate(conn):
+            yield conn
     except sqlite3.Error:
         _INITIALIZED.discard(str(target.resolve()))
         raise

@@ -38,7 +38,7 @@ from ..foundation.git_cli import (
 )
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY
-from ..config.config import get_root_hermes_home_path
+from ..config.config import get_root_hermes_home_path, resolve_host_resources
 from .approval import HarnessApprovalError, enforce_harness_approval, resolve_approval_key
 from .reports import (
     JourneyRun, active_quarantined_tests, check_preexisting_report, gate_report, report_config,
@@ -91,6 +91,7 @@ from .runtime_parts.env_sessions import (
     runtime_runner, session_command, setup_step, CONTAINER_MKDIR_TIMEOUT_S as CONTAINER_MKDIR_TIMEOUT_S,
     HOST_RUNTIME as HOST_RUNTIME, session_cache_env as session_cache_env,
 )
+from .runtime_parts.resource_slots import ResourceDeadlock, hold_resources, resource_env, resource_status
 from .runtime_parts.setup_approval import (
     execution_approval_kwargs, owned_label, owned_worktree, refused_setup, standalone_setup_refusal,
     STANDALONE_SETUP_ERROR as STANDALONE_SETUP_ERROR,
@@ -632,14 +633,36 @@ def harness_setup(path: str | Path, timeout: Optional[int | float] = None) -> di
             "stdout": tail(res.get("stdout")), "stderr": tail(res.get("stderr"))}
 
 
+def harness_run_hooks(path: str | Path, names: Optional[Sequence[str]] = None, *, base_ref: Optional[str] = None,
+                      timeout: int = DEFAULT_HOOK_TIMEOUT, parallel_hooks: bool = False) -> dict[str, Any]:
+    """Run the `_owned_worktree`'s approved hooks (all, or only ``names``) through `run_harness_hooks`, so Build shares
+    the resource slots, approval and caches of Mechanical Verification."""
+    owned = owned_worktree(path)
+    res = run_harness_hooks(owned["root"], names=names, base_ref=base_ref, timeout=timeout,
+                            parallel_hooks=parallel_hooks, approval_key=owned["approval_key"])
+    return {"repo": owned_label(owned), **res}
+
+
+def harness_resources(path: str | Path) -> dict[str, Any]:
+    """This host's resource capacity, holders and queue, and the slots the `_owned_worktree`'s hooks claim."""
+    owned = owned_worktree(path)
+    claims = {h["name"]: h["resources"] for h in discover_harness(owned["root"])["hooks"] if h.get("resources")}
+    try:
+        capacities = resolve_host_resources()
+    except ValueError as exc:
+        return {"ok": False, "repo": owned_label(owned), "error": str(exc), "claims": claims, "resources": {}}
+    return {"ok": True, "repo": owned_label(owned), "claims": claims, "resources": resource_status(capacities)}
+
+
 def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   caches: tuple[str, Optional[str], Optional[Mapping[str, str]], Optional[Collection[str]]],
                   session: Optional[EnvSession], opt_outs: Collection[str] = (),
                   quarantined_tests: Optional[Sequence[str]] = None,
                   changed_files_file: Optional[str] = None,
-                  journeys: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+                  journeys: Optional[Mapping[str, str]] = None,
+                  resource_vars: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
     """The command result of ``hook`` run in ``session`` (`hook_env`, ``quarantined_tests``,
-    ``changed_files_file`` and `journey_env` ``journeys`` exported) with its own
+    ``changed_files_file``, `journey_env` ``journeys`` and the held `resource_env` ``resource_vars`` exported) with its own
     throwaway `hook_cache_env` below
     ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
     ``(scratch_dir, cache_root, cache_env, slotted)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
@@ -652,8 +675,8 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
             return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
                     "stderr": f"hook did not run: {exc}"}
         scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
-        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests, changed_files_file, journeys), scratch), **cache_vars},
-                               opt_outs)
+        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests, changed_files_file, journeys), scratch), **cache_vars,
+                                **(resource_vars or {})}, opt_outs)
         return session_command(session, hook["command"], root, hook_timeout, env, opt_outs)
 
 
@@ -662,6 +685,48 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
                   opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
                   as_of: Optional[date] = None, changed_files_file: Optional[str] = None) -> dict[str, Any]:
+    """`_run_hook_body`, first holding the hook's ``resources`` host slots (`resource_slots.hold_resources`): queued
+    with one ``hook_waiting`` progress event per new reason, the command run with ``FACTONIO_RESOURCE_<NAME>``, the
+    slots released when it ends. The wait is not part of ``duration_s``; the result carries it as ``resource_wait_s``
+    next to the held ``resources`` labels. A wait that would deadlock fails the hook without running it. A hook the
+    owner stops to free a removed slot goes back in the queue at its old place and runs again from the start once it
+    holds its slots; ``requeued`` lists each stop's reason and ``resource_wait_s`` counts every wait."""
+    body = (hook, root, hook_timeout, base_ref, cache_dirs, progress_cb, cache_env, session, opt_outs, slotted, as_of,
+            changed_files_file)
+    claims = hook.get("resources")
+    if not claims:
+        return _run_hook_body(*body)
+    public = hook_public(hook, hook_timeout)
+    queued = time.monotonic()
+    requeued: list[str] = []
+    try:
+        with hold_resources(claims, {"hook": hook["name"], "repo": root.name},
+                            lambda info: emit_progress(progress_cb, {"event": "hook_waiting", **public, **info})) as held:
+            wait_s = time.monotonic() - queued
+            entry = _run_hook_body(*body, resource_vars=resource_env(held))
+            while held.stopped is not None:
+                requeued.append(held.stopped)
+                again = time.monotonic()
+                held.requeue()
+                wait_s += time.monotonic() - again
+                entry = _run_hook_body(*body, resource_vars=resource_env(held))
+    except ResourceDeadlock as exc:
+        emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": False, "duration_s": 0.0})
+        return {**public, "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
+                "stderr": str(exc), "duration_s": 0.0, "resources": {}, "deadlock": str(exc),
+                "resource_wait_s": round(time.monotonic() - queued, 3)}
+    if requeued:
+        entry = {**entry, "requeued": requeued}
+    return {**entry, "resources": {name: list(labels) for name, labels in held.items()},
+            "resource_wait_s": round(wait_s, 3)}
+
+
+def _run_hook_body(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
+                   cache_dirs: tuple[str, Optional[str]], progress_cb: Optional[ProgressCallback],
+                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
+                   opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
+                   as_of: Optional[date] = None, changed_files_file: Optional[str] = None,
+                   resource_vars: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
     """One hook's result (``changed_files_file``: `write_changed_files_file`). A hook declaring ``report`` is gated on the host around its command: an entry already at
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
     the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise). A
@@ -683,7 +748,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     def attempt() -> tuple[dict[str, Any], Optional[dict[str, Any]], Optional[str]]:
         blocked = check_preexisting_report(root, config) if config is not None else None
         res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
-                            opt_outs, quarantined, changed_files_file, journeys) if blocked is None else {
+                            opt_outs, quarantined, changed_files_file, journeys, resource_vars) if blocked is None else {
             "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
         meta: dict[str, Any] = {}
         report: Optional[dict[str, Any]] = None
@@ -710,6 +775,15 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     return entry
 
 
+def _named_hooks(hooks: list[dict[str, Any]], names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
+    if names is None:
+        return hooks
+    unknown = sorted(set(names) - {h["name"] for h in hooks})
+    if unknown:
+        raise ValueError(f"Unknown hook name(s): {', '.join(unknown)}")
+    return [h for h in hooks if h["name"] in set(names)]
+
+
 def run_harness_hooks(
     repo_path: str | Path,
     *,
@@ -726,8 +800,9 @@ def run_harness_hooks(
     cache_root: Optional[str] = None,
     cache_env_opt_outs: Optional[Collection[str]] = None,
     slotted_cache_env: Optional[Collection[str]] = None,
+    names: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
-    """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails or the session this
+    """Run target-repo hooks in ``repo_path`` (only the declared ``names`` when given; an unknown name raises); ``ok`` is False only when a required hook fails or the session this
     call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup, and after a failed
     hook no queued hook starts while those that already finished stay in the report). Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
@@ -751,7 +826,9 @@ def run_harness_hooks(
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
     best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
     ``hook_finished`` per hook; events carry only the public ``name`` / ``kind`` / ``optional`` / ``timeout_s``
-    (+ ``ok`` / ``duration_s``), never commands or output."""
+    (+ ``ok`` / ``duration_s``), never commands or output. A hook declaring ``resources`` first holds that many
+    owner-configured host slots (`resource_slots`, FIFO per resource); while it can't, it stays pending and emits
+    ``hook_waiting`` with a ``message`` saying why."""
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
     as_of = datetime.now(timezone.utc).date()  # the one host UTC day every quarantine of this run is judged on
@@ -760,7 +837,7 @@ def run_harness_hooks(
         effective = effective_stack_metadata(manifest)
         cache_env = effective["cache_env"]
         slotted_cache_env = effective["slotted_cache_env"] if slotted_cache_env is None else slotted_cache_env
-    hook_list = selected_hooks(root, hooks, kinds, manifest)
+    hook_list = _named_hooks(selected_hooks(root, hooks, kinds, manifest), names)
     opt_outs = effective_cache_env_opt_outs(manifest) if cache_env_opt_outs is None else cache_env_opt_outs
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
                                        **execution_approval_kwargs(manifest, []))

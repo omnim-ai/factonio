@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 from ...foundation.store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
 from ...foundation.store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
 from ...foundation.store_kanban import normalize_reasoning_effort as normalize_reasoning_effort  # re-export
-from ...foundation.validators import is_local_only_entry, normalize_repo
+from ...foundation.validators import compact_host_resources, is_local_only_entry, normalize_repo, validate_host_resources
 from ...foundation.validators import single_line as single_line  # re-export
 from ...foundation.vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
     DESIGN_APPROVAL_POLICIES as DESIGN_APPROVAL_POLICIES,
@@ -841,6 +841,38 @@ def resolve_default_overlap_rebase_policy() -> str:
             raw["default_overlap_rebase_policy"], source="settings.default_overlap_rebase_policy"
         )
     return str(DEFAULT_SETTINGS["default_overlap_rebase_policy"])
+
+
+def resolve_host_resources() -> dict[str, tuple[str, ...]]:
+    """Owner-set ``settings.resources`` from the root config.yaml (read-only): ``{name: slot labels}``, ``{}`` when
+    absent. A corrupt or unreadable config or an invalid value raises ``ValueError``; a Repository never sets this."""
+    raw = read_plugin_settings_strict()
+    if raw is None:
+        raise ValueError("settings.resources: root config.yaml is unreadable or malformed")
+    return validate_host_resources(raw.get("resources"))
+
+
+def save_host_resources(raw: Any) -> dict[str, tuple[str, ...]]:
+    """Validate the owner's ``settings.resources`` (`validate_host_resources`) and persist its compact form; an invalid
+    value raises ``ValueError`` and writes nothing. Returns ``{name: slot labels}``."""
+    return save_resource_settings({"resources": raw})
+
+
+def save_resource_settings(updates: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    """Persist ``resources`` (as `save_host_resources`) and/or ``tab`` (``settings.resources_tab``, whether the Desktop
+    shows the Resources tab: a bool) in one write. Anything invalid raises ``ValueError`` and writes nothing. Returns
+    ``{name: slot labels}`` of the saved ``resources`` (``{}`` when only ``tab`` is given)."""
+    write: dict[str, Any] = {}
+    resources: dict[str, tuple[str, ...]] = {}
+    if "resources" in updates:
+        resources = validate_host_resources(updates["resources"])
+        write["resources"] = compact_host_resources(resources)
+    if "tab" in updates:
+        if not isinstance(updates["tab"], bool):
+            raise ValueError(f"settings.resources_tab must be true or false; got {updates['tab']!r}")
+        write["resources_tab"] = updates["tab"]
+    save_settings(write)
+    return resources
 
 
 def resolve_overlap_rebase_policy(

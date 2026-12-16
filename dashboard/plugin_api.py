@@ -114,6 +114,8 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
     "v2_refresh": ("POST", "/v2/refresh"),
+    "v2_resources": ("GET", "/v2/resources"),
+    "v2_resources_write": ("PUT", "/v2/resources"),
     "v2_repos": ("GET", "/v2/repos"),
     "v2_trail": ("GET", "/v2/trail"),
     "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
@@ -644,6 +646,50 @@ async def _v2_json_body(request: Request) -> Any:
         return json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
         raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
+
+
+_RESOURCES_FIELDS = ("resources", "tab", "stop", "confirmed")
+_RESOURCES_OWNER_ONLY = "Shared resource capacity is owner-only: it cannot be changed from a Factonio worker."
+
+
+@router.get("/v2/resources")
+def v2_resources(request: Request):
+    """Every shared resource slot with the Card holding it, and each resource's FIFO queue (live from `resources.db`,
+    Card titles from `kanban.db`); ``503`` when `config.yaml` is unreadable."""
+    _v2_query(request, ())
+    settings = _config.read_plugin_settings_strict()
+    if settings is None:
+        raise _v2_error(503, "store_unavailable", "config.yaml is unreadable.")
+    return _v2_public(_schemas.ResourcesBoardV2, _projection_repos.resources_board(settings))
+
+
+@router.put("/v2/resources")
+def v2_put_resources(request: Request, payload: Any = Depends(_v2_json_body)):
+    """Replace the owner's ``settings.resources`` and/or set ``settings.resources_tab``
+    (``{resources?: {name: count | [slot names]}, tab?: bool, stop?: bool, confirmed: true}``, at least one of the
+    first two), validated like the config file and stored compactly in one write. ``stop: true`` then asks every hook
+    holding a slot the new capacity lacks to stop; without it those hooks finish first. ``403`` from a worker; ``422``
+    on any other body (nothing is written); ``503`` when `config.yaml` is unreadable. ``200 {ok, resources, stopping}``."""
+    _v2_query(request, ())
+    if _config.is_worker_profile():
+        raise _v2_error(403, "forbidden", _RESOURCES_OWNER_ONLY)
+    with _as_v2_error():
+        body = _validation.require_json_object(payload)
+        if any(k not in _RESOURCES_FIELDS for k in body) or not ({"resources", "tab"} & body.keys()):
+            raise _validation.unprocessable("Body must be {resources?, tab?, confirmed} with resources or tab.")
+        _validation.require_confirmed(body)
+        if not isinstance(body.get("stop", False), bool):
+            raise _validation.unprocessable("stop must be true or false.")
+        try:
+            _config.save_resource_settings({k: v for k, v in body.items() if k in ("resources", "tab")})
+        except ValueError as exc:
+            raise _validation.unprocessable(str(exc)) from None
+    settings = _config.read_plugin_settings_strict()
+    if settings is None:
+        raise _v2_error(503, "store_unavailable", "config.yaml is unreadable after the write.")
+    stopping = _projection_repos.stop_removed_slots(settings) if body.get("stop") is True else 0
+    return _v2_public(_schemas.ResourcesWriteResponseV2,
+                      {"ok": True, "resources": _projection_repos.resources_policy(settings), "stopping": stopping})
 
 
 @router.post("/v2/trail/decisions", status_code=201)

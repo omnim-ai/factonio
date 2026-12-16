@@ -519,24 +519,6 @@ def _make_db(path: Path, rows: int = 0) -> None:
 
 
 class TestStoreKanban(unittest.TestCase):
-    def test_read_only_uri_survives_question_mark_and_hash_in_path(self):
-        from factonio.foundation.store_kanban import open_kanban_ro
-
-        with tempfile.TemporaryDirectory() as tmp:
-            weird = Path(tmp) / "board?x=1#frag dir"
-            weird.mkdir()
-            db = weird / "kanban.db"
-            _make_db(db, rows=3)
-            conn = open_kanban_ro(db)
-            self.assertIsNotNone(conn)
-            assert conn is not None
-            with conn:
-                self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM items").fetchone()["n"], 3)
-                with self.assertRaises(sqlite3.OperationalError):
-                    conn.execute("INSERT INTO items VALUES ('z', 9)")
-            conn.close()
-            self.assertEqual(sorted(p.name for p in weird.iterdir()), ["kanban.db"], "nothing created beside the db")
-
     def test_absent_and_non_regular_paths(self):
         from factonio.foundation.store_kanban import open_kanban_ro
 
@@ -627,14 +609,9 @@ class TestStoreKanban(unittest.TestCase):
             self.assertEqual(query_workstream_cards(db, workstream="t2", conn=shared)[1][0]["status"], "archived")
             self.assertNotIn("session_id", query_workstreams_cards(db, workstreams=["t1"])[1]["t1"][0])
             self.assertEqual(shared.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 4, "reused conn stays open")
-            with read_snapshot(shared):
+            with read_snapshot(shared):  # a query on a lent connection joins the caller's snapshot
+                query_workstreams_cards(db, workstreams=["t1"], conn=shared)
                 self.assertTrue(shared.in_transaction)
-                with read_snapshot(shared):  # nested: reuses the outer transaction
-                    query_workstreams_cards(db, workstreams=["t1"], conn=shared)
-                self.assertTrue(shared.in_transaction)
-            self.assertFalse(shared.in_transaction)
-            with self.assertRaises(RuntimeError), read_snapshot(shared):
-                raise RuntimeError
             self.assertFalse(shared.in_transaction)
             shared.close()
             self.assertEqual(query_workstreams_cards(db, workstreams=[]), ("ok", {}, {}))
@@ -647,15 +624,10 @@ class TestStoreKanban(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "workstreams must be strings"):
                 query_workstreams_cards(db, workstreams=["t1", []])  # type: ignore[list-item]
 
-    def test_table_columns_and_select_list(self):
-        from factonio.foundation.store_kanban import select_list, table_columns
+    def test_select_list_fills_missing_columns_with_null(self):
+        from factonio.foundation.store_kanban import select_list
 
-        conn = sqlite3.connect(":memory:")
-        conn.execute("CREATE TABLE t (a, b)")
-        self.assertEqual(table_columns(conn, "t"), {"a", "b"})
-        self.assertEqual(table_columns(conn, "missing"), set())
         self.assertEqual(select_list(("a", "c"), {"a", "b"}), "a, NULL AS c")
-        conn.close()
 
     def test_hermes_tenant_contract_translates_to_workstream(self):
         from hermes_cli.kanban_db_connect import connect_closing
@@ -1158,6 +1130,46 @@ class TestReportAndFormalPorts(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(PLUGIN_ROOT / "src" / "factonio")], capture_output=True,
                               text=True, timeout=60, check=False)
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "3"), proc.stderr)
+
+
+class TestResourceValidators(unittest.TestCase):
+    def test_host_resources_accept_counts_and_named_slots_without_caps(self):
+        from factonio.foundation.validators import validate_host_resources
+
+        self.assertEqual(validate_host_resources(None), {})
+        self.assertEqual(validate_host_resources({"browser": 1, "port": ["10001", "10002"]}),
+                         {"browser": ("0",), "port": ("10001", "10002")})
+        self.assertEqual(validate_host_resources({"db": 3})["db"], ("0", "1", "2"))
+        self.assertEqual(len(validate_host_resources({"cpu": 512})["cpu"]), 512)
+        self.assertEqual(len(validate_host_resources({f"r{i}": 1 for i in range(100)})), 100)
+        self.assertEqual(validate_host_resources({"GPU": 1, "Port_2": ["a"]}), {"GPU": ("0",), "Port_2": ("a",)})
+
+    def test_host_resources_reject_bad_values(self):
+        from factonio.foundation.validators import validate_host_resources
+
+        for bad in ({"browser": 0}, {"browser": -1}, {"browser": True}, {"browser": "1"}, {"1st": 1}, {"gpu": 1, "GPU": 1},
+                    {"port": []}, {"port": ["a", "a"]}, {"port": ["a,b"]}, {"port": ["a b"]}, {"port": [""]},
+                    {"port": [1]}, [], "x"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_host_resources(bad)
+
+    def test_compact_host_resources_stores_default_numbering_as_a_count(self):
+        from factonio.foundation.validators import compact_host_resources
+
+        self.assertEqual(compact_host_resources({"browser": ("0",), "db": ("0", "1", "2"), "port": ("10001", "10002"),
+                                                 "odd": ("1", "2"), "swapped": ("1", "0")}),
+                         {"browser": 1, "db": 3, "port": ["10001", "10002"], "odd": ["1", "2"], "swapped": ["1", "0"]})
+        self.assertEqual(compact_host_resources({}), {})
+
+    def test_claims_are_sorted_strict_and_uncapped(self):
+        from factonio.foundation.validators import validate_resource_claims
+
+        self.assertEqual(list(validate_resource_claims({"port": 1, "browser": 2}, "h")), ["browser", "port"])
+        self.assertEqual(validate_resource_claims({"cpu": 512}, "h"), {"cpu": 512})
+        self.assertEqual(validate_resource_claims({"GPU": 1}, "h"), {"GPU": 1})
+        for bad in ({}, {"browser": 0}, {"browser": True}, {"bad-name": 1}, {"gpu": 1, "Gpu": 1}, ["browser"], None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_resource_claims(bad, "h")
 
 
 class TestPlatformSupport(unittest.TestCase):

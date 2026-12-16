@@ -13,11 +13,16 @@ import os
 import re
 import sqlite3
 import stat
-from contextlib import closing, contextmanager
+from contextlib import closing
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
+from .sqlite_store import open_ro
+# Re-exported for callers that read `kanban.db` through this module.
+from .sqlite_store import (
+    has_table as has_table, read_snapshot as read_snapshot, sqlite_idle as sqlite_idle, table_columns as table_columns,
+)
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import REASONING_EFFORT_LEVELS, WORKER_PROFILE, canonical_or_legacy, contains_holdout_reference
 
@@ -27,14 +32,6 @@ PathLike = Union[str, Path]
 KANBAN_WORKSTREAM_COLUMN = "tenant"
 WORKSTREAM_SELECT = f"{KANBAN_WORKSTREAM_COLUMN} AS workstream"
 DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIABLE_NUMBER
-
-
-def sqlite_idle(path: Path) -> bool:
-    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
-    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
-    closed when the file changes under the read."""
-    real = path.resolve()
-    return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
 
 
 def get_hermes_home_path() -> Path:
@@ -92,14 +89,11 @@ def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = Fa
     elif not path.is_file():
         return None
     try:
-        uri = f"{path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(f"{uri}&immutable=1" if immutable else uri, uri=True, timeout=timeout)
+        return open_ro(path, timeout_s=timeout, immutable=immutable)
     except sqlite3.Error as exc:
         if strict:
             raise sqlite3.OperationalError(f"cannot open {path}: {exc}") from None
         raise
-    conn.row_factory = sqlite3.Row
-    return conn
 
 
 def chunked_in_query(
@@ -125,34 +119,6 @@ def chunked_in_query(
         sql = sql_template.format(placeholders=",".join("?" for _ in chunk))
         rows.extend(conn.execute(sql, [*prefix_params, *chunk, *suffix_params]).fetchall())
     return rows
-
-
-@contextmanager
-def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
-    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.
-
-    Always rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op.
-    """
-    if conn is None or conn.in_transaction:
-        yield
-        return
-    conn.execute("BEGIN")
-    try:
-        yield
-    finally:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-
-
-def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False) -> set[str]:
-    """Column names of ``table`` (empty when it does not exist). An unreadable or corrupt database also reads as
-    empty, unless ``strict`` propagates its `sqlite3.Error` (callers that must fail closed)."""
-    try:
-        return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    except sqlite3.Error:
-        if strict:
-            raise
-        return set()
 
 
 def select_list(wanted: tuple[str, ...], available: set[str]) -> str:
@@ -262,6 +228,17 @@ def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str
     ):
         out.setdefault(r["task_id"], []).append(dict(r))
     return out
+
+
+def query_card_heads(db_path: PathLike, card_ids: Iterable[str]) -> dict[str, dict[str, str]]:
+    """``{card id: {title, workstream}}`` for the ``card_ids`` the board still has; an absent board reads as ``{}``."""
+    ids = sorted(set(card_ids))
+    conn = open_kanban_ro(db_path) if ids else None
+    if conn is None:
+        return {}
+    with closing(conn):
+        rows = chunked_in_query(conn, f"SELECT id, title, {WORKSTREAM_SELECT} FROM tasks WHERE id IN ({{placeholders}})", ids)
+    return {r["id"]: {"title": str(r["title"] or ""), "workstream": task_workstream(dict(r))} for r in rows}
 
 
 def _card_rows(conn: sqlite3.Connection, where: list[str], params: list[Any]) -> list[dict[str, Any]]:

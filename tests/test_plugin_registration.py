@@ -458,7 +458,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**Pure Core vs Thin Shell:**", "**DB/Schema invariants:**",
             "**Gate & ratchet integrity:**", "**`MUST KILL` surprise comments:**",
             "validate-only `hermes factonio harness check . --json`", "hermes factonio harness audit . --json",
-            "declared hooks and Repository tests directly", "Never `harness approve` (owner-only)",
+            "then hooks via `harness run-hooks .`, tests directly", "Never `harness approve` (owner-only)",
             "**Formal Check awareness:**", "`covers`",
             "**5-point fail-closed self-audit**", "NUL", "`-z`", "filemode", "symlink", "roll back",
             "read-only probes", "`sync_commit`",
@@ -1864,7 +1864,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             sys.path.pop(0)
         guide = self._read("docs/cli-and-tools.md")
         routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
-        self.assertEqual(len(routes), 39)
+        self.assertEqual(len(routes), 41)
         for verb, path in routes:
             self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
         self.assertEqual(len(integrity.EXPECTED_SKILLS), 9)

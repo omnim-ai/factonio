@@ -233,7 +233,8 @@ class TestImportGraph(unittest.TestCase):
             "foundation.vocabulary": set(),
             "foundation.git_cli": set(),
             "foundation.validators": {"foundation.vocabulary"},
-            "foundation.store_kanban": {"foundation.vocabulary"},
+            "foundation.store_kanban": {"foundation.vocabulary", "foundation.sqlite_store"},
+            "foundation.sqlite_store": set(),
             "foundation.journey_contract": set(),
             "foundation.ports": {"foundation.journey_contract"},
             "foundation.registries": {"foundation.journey_contract", "foundation.ports", "foundation.validators",
@@ -343,11 +344,18 @@ class TestImportGraph(unittest.TestCase):
 
 class TestSingleSources(unittest.TestCase):
     def test_single_kanban_read_only_opener(self):
-        # `trail/store.py` / `summaries/store.py` open their own `trail.db` / `summaries.db` read-only; every
-        # `kanban.db` opener is `store_kanban.py`.
+        # Every read-only SQLite URI comes from `sqlite_store.open_ro`; every `kanban.db` opener is `store_kanban.py`.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
-        self.assertEqual(holders, ["foundation.store_kanban", "summaries.store", "trail.store"])
-        self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.store_kanban"))
+        self.assertEqual(holders, ["foundation.sqlite_store"])
+        # Table introspection and store setup live in `sqlite_store` too (`table_columns`, `has_table`,
+        # `ensure_schema`); a store adds its schema and queries, never another copy of these. `trail.store` sets up
+        # its own WAL because it migrates under the same `init_guard` and checks readiness by schema version.
+        for needle, holders in (("PRAGMA table_info", ["foundation.sqlite_store"]),
+                                ("FROM sqlite_master WHERE type = 'table'", ["foundation.sqlite_store"]),
+                                ("PRAGMA journal_mode=WAL", ["foundation.sqlite_store", "trail.store"])):
+            self.assertEqual(sorted(m for m in MODULES if needle in _source(m)), holders, needle)
+        self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.sqlite_store"))
+        self.assertIn("open_ro(path", _source("foundation.store_kanban"))
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
 
@@ -1136,8 +1144,6 @@ class TestQualityFloor(unittest.TestCase):
         "config.config": 1,
         "harness.approval": 1,
         "harness.runtime": 1,
-        "summaries.store": 1,
-        "trail.store": 1,
     }
 
     @staticmethod
@@ -1221,7 +1227,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("desktop-ui", "desktop_plugin"),
     **_domain("eval", "eval_skills", "eval_portability"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
-    **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
+    **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers", "sqlite_store",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports",
               "mutation_hardening_arch_rules", "mutation_hardening_land_gate", "mutation_hardening_cold_read"),
@@ -1233,7 +1239,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache",
               "storage_diagnostics", "harness_schema_v4", "harness_schema_v4_core", "starter_helpers",
               "stateful_core_audit", "harness_gap_report", "feature_flags",
-              "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening"),
+              "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening",
+              "harness_resource_slots"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",

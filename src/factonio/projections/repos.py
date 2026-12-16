@@ -38,8 +38,11 @@ from ..foundation.vocabulary import (
     RIGOR_LEVELS,
     is_host_path_value,
 )
+from ..foundation.store_kanban import query_card_heads, resolve_kanban_db_path
+from ..foundation.validators import RESOURCE_NAME_HINT, RESOURCE_SLOT_HINT, validate_host_resources
 from ..harness import approval
 from ..harness.approval import APPROVALS_FILE
+from ..harness.runtime_parts.resource_slots import resource_status, stop_outside
 from ..metrics import otlp
 from ..setup.profile_setup import run_doctor
 from . import memo
@@ -646,11 +649,65 @@ def telemetry_policy(settings: Mapping[str, Any], environ: Mapping[str, str]) ->
     return {**otlp.telemetry_view(resolved), "auth_headers_configured": len(headers)}
 
 
+def _resource_status(settings: Mapping[str, Any]) -> tuple[dict[str, tuple[str, ...]], dict[str, Any], Optional[str]]:
+    """``(capacities, live resource_status, validation error)`` for ``settings.resources``."""
+    try:
+        capacities = validate_host_resources(settings.get("resources"))
+    except ValueError as exc:
+        return {}, {}, str(exc)
+    return capacities, (resource_status(capacities) if capacities else {}), None
+
+
+def resources_policy(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """The `/v2/policy` ``resources`` block: each owner-configured shared resource with its slot names and how many
+    slots are in use / requests are queued right now (read-only `resource_status`), and whether the owner shows the
+    Resources tab, plus the name and slot rules in words. An invalid ``settings.resources`` serves no items and its
+    validation ``error``."""
+    capacities, status, error = _resource_status(settings)
+    return {"tab": settings.get("resources_tab") is True, "name_hint": RESOURCE_NAME_HINT, "slot_hint": RESOURCE_SLOT_HINT,
+            "error": error, "items": [
+        {"name": name, "slots": list(labels), "in_use": len(status[name]["held"]), "queued": len(status[name]["queued"]),
+         "busy": sorted({h["label"] for h in status[name]["held"]})}
+        for name, labels in sorted(capacities.items())]}
+
+
+STOP_REASON = "the host owner removed the shared resource slot it held"
+
+
+def stop_removed_slots(settings: Mapping[str, Any]) -> int:
+    """Ask the hooks holding a slot ``settings.resources`` no longer has to stop (`resource_slots.stop_outside`);
+    an invalid setting stops nothing. Returns how many hooks were asked."""
+    capacities, _status, error = _resource_status(settings)
+    return 0 if error is not None else stop_outside(capacities, STOP_REASON)
+
+
+def resources_board(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """`GET /v2/resources`: every slot with the Card holding it and each resource's FIFO queue (oldest first). A Card
+    the board no longer has keeps its id with an empty title and Workstream."""
+    capacities, status, error = _resource_status(settings)
+    card_ids = {e["card_id"] for s in status.values() for e in (*s["held"], *s["queued"]) if e["card_id"]}
+    heads = query_card_heads(resolve_kanban_db_path(), card_ids)
+
+    def who(e: Mapping[str, Any]) -> dict[str, Any]:
+        head = heads.get(e["card_id"] or "", {})
+        return {"card_id": e["card_id"], "title": head.get("title", ""), "workstream": head.get("workstream", ""),
+                "hook": e["hook"], "repo": e["repo"], "since": e["since"]}
+
+    items = []
+    for name, labels in sorted(capacities.items()):
+        holders = {e["label"]: who(e) for e in status[name]["held"]}
+        items.append({"name": name, "slots": [{"label": label, "holder": holders.get(label)} for label in labels],
+                      "retiring": [{"label": label, "holder": holders.get(label)} for label in status[name]["retiring"]],
+                      "queue": [{**who(e), "needed": e["needed"]} for e in status[name]["queued"]]})
+    return {"tab": settings.get("resources_tab") is True, "error": error, "items": items}
+
+
 def load_policy(plugin_dir: Path) -> dict[str, Any]:
-    """`GET /v2/policy`: ``{defaults, phase_models, verify_panel, precedence, watchdog, telemetry, doctor}``
-    (``telemetry`` is outside the memo: it also reads the OTLP header env vars)."""
+    """`GET /v2/policy`: ``{defaults, phase_models, verify_panel, precedence, watchdog, telemetry, resources, doctor}``
+    (``telemetry`` and ``resources`` are outside the memo: they read the OTLP header env vars and live slot use)."""
     settings, registry = _read_inputs()
     version = _version(registry)
     policy = memo.get_or_compute(("v2.policy",), version, lambda: _compute_policy(settings))
-    live = {"telemetry": telemetry_policy(settings, os.environ), "doctor": doctor_summary(plugin_dir)}
+    live = {"telemetry": telemetry_policy(settings, os.environ), "resources": resources_policy(settings),
+            "doctor": doctor_summary(plugin_dir)}
     return public_tree({**policy, **live}, _all_aliases(registry))

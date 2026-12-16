@@ -186,7 +186,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 
 /* == fc2:workstreams == */
 .fc2-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; }
-.fc2-field--inline { flex-direction: row; align-items: center; gap: 8px; }
+.fc2-field--inline { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fc2-spacer { margin-left: auto; }
 .fc2-ws-list { display: flex; flex-direction: column; gap: 8px; }
 .fc2-ws { padding: 4px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
@@ -483,6 +483,66 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-repos-tab .fc2-doc-tally { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
 .fc2-repos-tab .fc2-doc li { min-height: 24px; }
 @container (max-width: 640px) { .fc2-repo-head, .fc2-pol, .fc2-repos-tab .fc2-drawer { padding-left: 12px; padding-right: 12px; } }
+
+/* == fc2:resources == Settings → Shared resources (rows and the create/edit form) and the Resources tab board. */
+.fc2-res-body { container-type: inline-size; display: flex; flex-direction: column; }
+.fc2-res-rows { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.fc2-res-row { display: grid; grid-template-columns: minmax(96px, 160px) minmax(0, 1fr) auto auto; grid-template-areas: "name chips use edit"; align-items: center; gap: 6px 12px; padding: 8px 0; border-top: 1px solid var(--fc2-line); }
+.fc2-res-row:first-child { border-top: 0; }
+.fc2-res-row > .fc2-res-name { grid-area: name; }
+.fc2-res-row > .fc2-res-chips { grid-area: chips; }
+.fc2-res-row > .fc2-help { grid-area: use; white-space: nowrap; }
+.fc2-res-row > .fc2-btn { grid-area: edit; }
+.fc2-res-row--edit { display: block; padding: 0; }
+.fc2-res-name { font-weight: 600; color: var(--fc2-fg-0); }
+.fc2-res-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.fc2-res-gap { white-space: nowrap; }
+.fc2-res-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fc2-res-switch { font-size: var(--fc2-t12); color: var(--fc2-fg-1); }
+.fc2-res-add { align-self: flex-start; gap: 4px; }
+.fc2-in.fc2-mono { font-family: var(--dt-font-mono, ui-monospace, monospace); font-variant-ligatures: none; }
+.fc2-res-form { display: flex; flex-direction: column; gap: 14px; margin: 4px 0; padding: 12px 14px 12px; border-radius: var(--fc2-r2); background: var(--fc2-bg-2); }
+.fc2-res-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; margin: 0; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; color: var(--fc2-fg-0); }
+.fc2-res-form .fc2-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.fc2-res-form .fc2-help { margin: 0; }
+.fc2-res-name-in { width: 100%; max-width: 280px; }
+.fc2-res-form .fc2-in::placeholder { color: var(--fc2-fg-2); opacity: 1; }
+.fc2-res-step { display: inline-flex; align-items: center; gap: 4px; }
+.fc2-res-step .fc2-in { width: 56px; text-align: center; font-variant-numeric: tabular-nums; }
+.fc2-res-start { width: 96px; }
+.fc2-res-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.fc2-res-grid .fc2-in { width: 104px; }
+.fc2-res-formbar { padding-top: 10px; border-top: 1px solid var(--fc2-line); }
+.fc2-res-busy { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 45%, var(--fc2-line)); border-radius: var(--fc2-r2); background: color-mix(in srgb, var(--fc2-warn) 7%, transparent); }
+.fc2-res-busy legend { float: left; width: 100%; margin-bottom: 2px; padding: 0; color: var(--fc2-fg-0); }
+.fc2-res-choice { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+.fc2-res-choice input { margin-top: 3px; accent-color: var(--ui-accent); }
+.fc2-res-choice > span { display: flex; flex-direction: column; gap: 2px; }
+.fc2-res-choice-t { color: var(--fc2-fg-0); }
+.fc2-res-grow { flex: 1 1 160px; min-width: 0; }
+.fc2-res-remove { color: color-mix(in srgb, var(--fc2-bad) 72%, var(--fc2-fg-0)); }
+@container (max-width: 520px) {
+  .fc2-res-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name edit" "chips chips" "use use"; }
+}
+.fc2-res-board { container-type: inline-size; display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font-size: var(--fc2-t13); }
+.fc2-res-split { display: grid; grid-template-columns: minmax(160px, 220px) minmax(0, 1fr); gap: 16px; }
+.fc2-res-list { display: flex; flex-direction: column; gap: 4px; padding-right: 12px; border-right: 1px solid var(--fc2-line); }
+.fc2-res-li { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); text-align: left; cursor: pointer; font: inherit; }
+.fc2-res-li:hover { background: var(--fc2-bg-2); }
+.fc2-res-li[aria-selected="true"] { border-color: var(--ui-accent); background: color-mix(in srgb, var(--ui-accent) 10%, transparent); }
+.fc2-res-li-top { display: flex; justify-content: space-between; gap: 8px; }
+.fc2-res-bar { display: block; height: 4px; border-radius: 2px; background: var(--fc2-line); overflow: hidden; }
+.fc2-res-bar > span { display: block; height: 100%; background: var(--fc2-ok); }
+.fc2-res-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.fc2-res-detail h4 { margin: 8px 0 0; }
+.fc2-res-slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+.fc2-res-slot { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r2); }
+.fc2-res-slot[data-busy="retiring"] { border-style: dashed; border-color: color-mix(in srgb, var(--fc2-warn) 55%, var(--fc2-line)); }
+.fc2-res-slot[data-busy="true"] { border-color: color-mix(in srgb, var(--fc2-ok) 55%, var(--fc2-line)); background: color-mix(in srgb, var(--fc2-ok) 6%, transparent); }
+.fc2-res-user { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fc2-res-queue { display: flex; flex-direction: column; gap: 6px; margin: 0; padding-left: 20px; }
+.fc2-res-queue li::marker { color: var(--fc2-warn); }
+@container (max-width: 520px) { .fc2-res-split { grid-template-columns: minmax(0, 1fr); } .fc2-res-list { padding-right: 0; border-right: 0; } }
 
 /* == fc2:settings == */
 .fc2-settings { max-width: 640px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); }
