@@ -371,6 +371,56 @@ class TestFinalBoardRead(unittest.TestCase):
             self.assertEqual(len([i for i in res["invalidated"] if "no longer due" in i["reason"]]), 2)
 
 
+class TestFinalPlanUnknown(unittest.TestCase):
+    """A fact that becomes unknown while resume runs keeps the hold open: a Build running at pause that finishes
+    during the real Verification of another, recording no head on a branch that does not resolve."""
+
+    def test_a_build_finishing_unknown_during_resume_keeps_it_incomplete_until_repaired(self):
+        from hermes_cli import kanban_db as kb
+
+        from factonio.orchestrator import pause_actions as A, pause_resume as R
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, entry = _register_repo(home)
+            head = _branch(repo, "feat")
+            with _board() as conn:
+                build = _create(conn, "[build] first", body="- Unit: `first`\n")
+                late = _create(conn, "[build] second", body="- Unit: `second`\n")
+                for card in (build, late):
+                    assert kb.claim_task(conn, card)
+                queued = _create(conn, "[define] queued", skill="factonio:define")
+            A.pause_workstream(WS)
+            _finish_build(build, entry, "feat", head)
+            real = R._start
+
+            def start_then_finish_late(*args: Any, **kw: Any) -> Any:
+                result = real(*args, **kw)  # real Mechanical Verification and Card creation
+                with _board() as conn:
+                    assert kb.complete_task(conn, late, result="done", summary="no head", metadata={
+                        "branch": "gone", "base_branch": "main", "repo": entry["repo"]})
+                return result
+
+            with mock.patch.object(R, "_start", side_effect=start_then_finish_late):
+                first = _cli("resume", WS)
+            self.assertEqual((first["rc"], first["ok"], first["paused"], first["resume_incomplete"],
+                              first["blocked_by"]), (1, False, True, True, "state_unknown"), first)
+            self.assertIn(late, first["error"])
+            self.assertTrue(any(late in item for item in first["incomplete"]), first["incomplete"])
+            self.assertEqual((_status(queued), len(_open_holds()), _paused_status(), _dispatch(3)),
+                             ("todo", 1, True, []))
+            self.assertEqual(_lanes(), [("[verify:behavior]", "todo"), ("[verify:code]", "todo")])
+            late_head = _branch(repo, "gone", "g.txt")  # the evidence is repaired: the branch resolves
+            second = _cli("resume", WS)
+            self.assertEqual((second["rc"], second["ok"], second["paused"]), (0, True, False), second)
+            self.assertEqual((_status(queued), _open_holds(), len(_rows("resume_workstream"))), ("ready", [], 1))
+            with _board() as conn:  # one round per Build at its own head: no duplicate lane
+                bodies = [(c["title"].split()[0], kb.get_task(conn, c["id"]).body or "") for c in _verify_cards()]
+            self.assertEqual(sorted((lane, head in body, late_head in body) for lane, body in bodies), [
+                ("[verify:behavior]", False, True), ("[verify:behavior]", True, False),
+                ("[verify:code]", False, True), ("[verify:code]", True, False)])
+            self.assertEqual(sorted(s for _, s in _lanes()), ["ready"] * 4)
+
+
 class TestOneIncompleteResult(unittest.TestCase):
     """Finding 24: after the row commits every failure returns the same incomplete result: partial progress, the
     missing item, its cause and ``blocked_by: state_unknown`` when a store failed."""

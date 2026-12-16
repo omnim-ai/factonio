@@ -119,10 +119,9 @@ from .commands_workstreams import (
     build_countersign_parser,
     build_done_parser,
     build_land_change_parser,
-    build_pause_parser,
+    build_pause_resume_parser,
     build_publish_change_parser,
     build_restack_parser,
-    build_resume_parser,
     build_start_parser,
     build_status_parser,
     build_verify_parser,
@@ -465,7 +464,7 @@ def _parser_pause(sub: Any) -> Any:
         "pause",
         help="Owner-only: pause one Workstream at its next transition (running Cards finish, nothing new starts).",
     )
-    return build_pause_parser(p)
+    return build_pause_resume_parser(p, "Workstream to pause.")
 
 
 def _parser_resume(sub: Any) -> Any:
@@ -473,7 +472,7 @@ def _parser_resume(sub: Any) -> Any:
         "resume",
         help="Owner-only: resume a paused Workstream from its current state (approves nothing).",
     )
-    return build_resume_parser(p)
+    return build_pause_resume_parser(p, "Paused Workstream to resume.")
 
 
 def _parser_done(sub: Any) -> Any:

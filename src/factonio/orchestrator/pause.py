@@ -260,6 +260,7 @@ def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[
     `StateUnknown` when the state cannot be established or the Trail takes no write."""
     state = read_state(conn, workstream)
     require_writable(workstream)  # the Card's Trail rows must be recordable: a read-only or locked Trail is unknown
+    require_own_board(conn, workstream, state)  # one board per Workstream, paused or not
     row = state["decision"]
     if state["paused"]:
         if resume_of is not None and str(resume_of) == str(row["id"]):
@@ -267,7 +268,6 @@ def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[
         return pause_refusal(workstream, row["id"], "creating a Card")
     if resume_of is not None:
         return f"the resume {resume_of} of workstream {workstream!r} is no longer running: the workstream is not paused"
-    require_own_board(conn, workstream, state)
     return None
 
 

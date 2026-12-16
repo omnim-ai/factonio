@@ -433,8 +433,9 @@ def _reconcile(conn: sqlite3.Connection, workstream: str, pause_id: str, plan: M
 
 def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], first: Mapping[str, Any],
             outcomes: Mapping[str, Mapping[str, Any]], board: Optional[str]) -> dict[str, Any]:
-    """Under the board lock: recompute the plan, archive every unfinished Verify Card this run did not create,
-    reconcile this run's fresh rounds against the board (`_reconcile`) and release only when nothing is missing."""
+    """Under the board lock: recompute the plan (stopping, still paused, when any fact is now unknown), archive every
+    unfinished Verify Card this run did not create, reconcile this run's fresh rounds against the board
+    (`_reconcile`) and release only when nothing is missing."""
     pause_id = str(row["id"])
     archived: list[dict[str, Any]] = list(first["invalidated"])
     state = read_state(conn, workstream)
@@ -444,6 +445,9 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
                                   ["The pause changed while this resume ran"])
     own = {c["card_id"] for c in started_cards(workstream_tasks(conn, workstream), pause_id)}
     plan = _plan(conn, workstream, pause_id, board, own)
+    if plan["state_unknown"]:  # before any archive or release: a fact that became unknown keeps the hold open
+        return _incomplete_result(_final(conn, workstream, row, [first, plan], archived, board),
+                                  [str(u) for u in plan["unknown"]], store=True)
     unblocked: list[str] = []
     stage = "archiving the unfinished Verify Cards"
     try:

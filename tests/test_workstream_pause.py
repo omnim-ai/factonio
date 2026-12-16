@@ -1074,7 +1074,7 @@ class TestPauseIsBoardScoped(unittest.TestCase):
             with _board("other") as conn:
                 self.assertEqual(kb.get_task(conn, elsewhere).status, "ready")
             with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
-                    self.assertRaisesRegex(sk.CardCreationRefused, "is paused"):
+                    self.assertRaisesRegex(sk.WorkstreamOnOtherBoard, "lives on board"):  # paused or not
                 sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
             wrong = R.resume_workstream(WS, board="other")
             self.assertEqual((wrong["ok"], wrong["paused"], _rows("resume_workstream"), _status(held)),
@@ -1083,7 +1083,7 @@ class TestPauseIsBoardScoped(unittest.TestCase):
             with mock.patch.object(R, "release_holds", side_effect=OSError("disk I/O error")):
                 self.assertTrue(R.resume_workstream(WS)["resume_incomplete"])  # recorded, hold still open
             with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
-                    self.assertRaisesRegex(sk.CardCreationRefused, "is paused"):
+                    self.assertRaisesRegex(sk.WorkstreamOnOtherBoard, "lives on board"):  # paused or not
                 sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
             self.assertEqual(A.pause_workstream(WS, board="other")["decision_id"], paused["decision_id"])
             done = R.resume_workstream(WS)

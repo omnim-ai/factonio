@@ -163,6 +163,30 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             self.assertEqual(_rows("pause_workstream", ws), [])
             self.assertTrue(spawn_build_card(entry["slug"], ws, "u", "body")["ok"])  # its own board still works
 
+    def test_wrong_board_creation_names_both_boards_paused_or_not(self):
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio.config.config import kanban_spawn_lock
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator import pause_actions as A
+
+        with _started():
+            home_board = os.path.realpath(sk.resolve_kanban_db_path(None))
+            create_board("other")
+            other = os.path.realpath(sk.resolve_kanban_db_path("other"))
+            for paused in (False, True):
+                if paused:
+                    self.assertTrue(A.pause_workstream(WS)["ok"])
+                with self.subTest(paused=paused):
+                    with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
+                            self.assertRaises(sk.WorkstreamOnOtherBoard) as refused:
+                        sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
+                    self.assertEqual(refused.exception.blocked_by, "other_board")
+                    self.assertIn(home_board, str(refused.exception))
+                    self.assertIn(other, str(refused.exception))
+            with _board("other") as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
+
     def test_a_workstream_with_no_recorded_board_lives_on_the_unnamed_board(self):
         """The race the review reproduced (a pause on board A between board B's check and its insert) cannot
         happen: board B refuses before its check passes."""

@@ -748,14 +748,9 @@ def _print_strip(res: dict[str, Any]) -> None:
 # --- owner pause / resume ---------------------------------------------------------------------------------------
 
 
-def build_pause_parser(p: Any) -> Any:
-    p.add_argument("workstream", help="Workstream to pause.")
-    p.add_argument("--why", default=None, help="Optional rationale recorded in the Decision Trail.")
-    return p
-
-
-def build_resume_parser(p: Any) -> Any:
-    p.add_argument("workstream", help="Paused Workstream to resume.")
+def build_pause_resume_parser(p: Any, workstream_help: str) -> Any:
+    """The owner pause / resume arguments: one Workstream and an optional recorded rationale."""
+    p.add_argument("workstream", help=workstream_help)
     p.add_argument("--why", default=None, help="Optional rationale recorded in the Decision Trail.")
     return p
 
