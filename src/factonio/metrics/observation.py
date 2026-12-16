@@ -280,7 +280,7 @@ def admission_record(board: str, task_id: str, run_id: int, row: Optional[Mappin
         data = json.loads(payload)
     except (ValueError, RecursionError):
         return None
-    if event_id in (None, 0) or created_at is None or not isinstance(data, dict):
+    if not event_id or created_at is None or not isinstance(data, dict):
         return None
     session_id = opaque_id(data.get("session_id"))
     if session_id is None or data.get("request_id") != admission_request_id(board, task_id, run_id):
@@ -445,8 +445,8 @@ class RunSummary:
     """Compact per-run sufficient statistics (they outlive the per-call rows).
 
     ``duration_calls`` / ``output_calls`` count the calls carrying that measurement; ``ambiguous_output`` the calls
-    whose reported zero output cannot be told from a default; ``lost`` detectable evidence loss (full queue, failed
-    write, invalid event of the bound session); ``conflicts`` replays whose values disagree with the stored call.
+    whose reported zero output cannot be told from a default; ``lost`` detectable evidence loss of the primary loop
+    (full queue, unreadable board, failed write, invalid event, lost marker; `loss_applies`); ``conflicts`` replays whose values disagree with the stored call.
     """
 
     key: str
