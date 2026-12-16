@@ -110,8 +110,9 @@ function overServed(edit: ReviewerFields, base: ReviewerFields, served: Reviewer
 
 /**
  * The owner's explicit "Apply my changes to the current list": the draft rebased onto `served`. Only the fields the
- * owner changed move over; an edited reviewer the served list dropped comes back as a new one; removals of reviewers
- * already gone are dropped. `nextKey` names each re-added row.
+ * owner changed move over; an edited reviewer the served list dropped comes back as a new one unless the owner also
+ * removed it (a removal outranks the edit kept for Undo); removals of reviewers already gone are dropped. `nextKey`
+ * names each re-added row.
  */
 export function rebased(draft: Draft, served: Base, nextKey: () => string): Draft {
   const base = draft.base?.reviewers ?? []
@@ -120,7 +121,7 @@ export function rebased(draft: Draft, served: Base, nextKey: () => string): Draf
   for (const [id, edit] of Object.entries(draft.edits)) {
     const was = base.find(b => b.id === id)
     const now = served.reviewers.find(r => r.id === id)
-    if (now === undefined) { back.push({ key: nextKey(), fields: edit }); continue }
+    if (now === undefined) { if (!draft.removed.includes(id)) back.push({ key: nextKey(), fields: edit }); continue }
     const merged = was === undefined ? edit : overServed(edit, fieldsOf(was), fieldsOf(now))
     if (!sameBody(merged, fieldsOf(now))) edits[id] = merged
   }

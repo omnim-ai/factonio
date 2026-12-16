@@ -1064,6 +1064,51 @@ describe('Specialist reviewers (GET /v2/repos/{slug}, PATCH /repos/{slug})', () 
     expect([rvRows(tree).map(r => r[0]), savebar(tree), find(rvDrawer(tree), byAttr('data-conflict', 'true'))]).toEqual([['maintainability'], 'No changes yet Close Save reviewers', null])
   })
 
+  test('an edited then removed reviewer that another owner also removed stays removed on apply; other edits survive, a no-op sends nothing', async () => {
+    const editRemove = (m: ReturnType<typeof openReviewers>) => {
+      rvClick(m, 'edit-reviewer', t => rvRow(t, 'sdk-compat'))
+      rvType(m, 'brief', 'Owner unsaved brief')
+      rvClick(m, 'done-reviewer')
+      rvClick(m, 'remove-reviewer', t => rvRow(t, 'sdk-compat'))
+    }
+    const m = openReviewers(() => ({ ok: true }))
+    editRemove(m)
+    rvClick(m, 'edit-reviewer', t => rvRow(t, 'maintainability'))
+    rvType(m, 'name', 'Duplicates')
+    rvClick(m, 'done-reviewer')
+    answerReviewers({ policy_digest: 'pd-2', reviewers: [MAINT_R] })
+    expect(rvRows(m.render()).map(r => [r[0], r[1]])).toEqual([['maintainability', 'changed'], ['sdk-compat', 'removed']])
+    rvClick(m, 'apply-current')
+    let tree = m.render()
+    expect([rvRows(tree).map(r => [r[0], r[1]]), savebar(tree)]).toEqual([[['maintainability', 'changed']], '1 unsaved change Cancel Save reviewers'])
+    tree = await rvSubmit(m)
+    expect(findAll(get(rvDrawer(tree), byAttr('role', 'alertdialog')), n => n.type === 'li').map(h => normText(h.node))).toEqual(['Edit Duplicates · advisory'])
+    await rvSubmit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: {
+      specialist_reviewers: [{ ...MAINT_BODY, name: 'Duplicates' }], expected_specialist_policy_digest: 'pd-2', confirmed: true,
+    } }])
+    const m2 = openReviewers(() => ({ ok: true }))
+    editRemove(m2)
+    answerReviewers({ policy_digest: 'pd-2', reviewers: [MAINT_R] })
+    rvClick(m2, 'apply-current')
+    tree = m2.render()
+    expect([rvRows(tree).map(r => [r[0], r[1]]), savebar(tree), find(rvDrawer(tree), byAttr('data-conflict', 'true'))]).toEqual([[['maintainability', null]], 'No changes yet Close Save reviewers', null])
+    await rvSubmit(m2)
+    await rvSubmit(m2)
+    expect(m2.rests).toEqual([])
+  })
+
+  test('Undo of an edited then removed reviewer restores the edit before any refresh', () => {
+    const m = openReviewers()
+    rvClick(m, 'edit-reviewer', t => rvRow(t, 'sdk-compat'))
+    rvType(m, 'brief', 'Owner unsaved brief')
+    rvClick(m, 'done-reviewer')
+    rvClick(m, 'remove-reviewer', t => rvRow(t, 'sdk-compat'))
+    rvClick(m, 'undo-remove')
+    const tree = m.render()
+    expect([rvRows(tree)[0]?.[1], normText(get(rvRow(tree, 'sdk-compat'), hasCls('fc2-rv-brief')))]).toEqual(['changed', 'Owner unsaved brief'])
+  })
+
   test('after a 409 the draft is held in conflict: no further PATCH until the owner resolves it', async () => {
     const m = openReviewers(() => Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'The specialist policy changed since it was read.' } } }))
     rvClick(m, 'edit-reviewer', t => rvRow(t, 'maintainability'))

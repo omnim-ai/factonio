@@ -8058,7 +8058,8 @@ function rebased(draft, served, nextKey) {
     const was = base.find((b) => b.id === id);
     const now = served.reviewers.find((r) => r.id === id);
     if (now === undefined) {
-      back.push({ key: nextKey(), fields: edit });
+      if (!draft.removed.includes(id))
+        back.push({ key: nextKey(), fields: edit });
       continue;
     }
     const merged = was === undefined ? edit : overServed(edit, fieldsOf(was), fieldsOf(now));
