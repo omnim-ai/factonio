@@ -312,20 +312,9 @@ def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Seq
     health check of the board and the Decision Trail: it never creates, initializes, migrates, writes or changes the
     permissions of anything (``mode=rw`` open, a rolled-back ``BEGIN IMMEDIATE``). ``write_probe=False`` skips the
     lock probe, for a caller whose own open transaction holds that lock."""
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return "missing"
-    except OSError as exc:
-        return f"unreadable ({exc.strerror or exc})"
-    if not stat.S_ISREG(st.st_mode):
-        return "unreadable (not a regular file)"
-    if st.st_size == 0:
-        return "uninitialized (an empty file with no schema)"
-    sidecars = [path.with_name(path.name + end) for end in ("-wal", "-shm", "-journal")]
-    for item, mode in ((path.parent, _RW | os.X_OK), (path, _RW), *((s, _RW) for s in sidecars if s.exists())):
-        if not os.access(item, mode) and os.path.lexists(item):  # a sidecar SQLite just removed is no problem
-            return f"unreadable (read-only: {item.name} is not readable and writable)"
+    problem = _file_problem(path)
+    if problem is not None:
+        return problem
     try:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=busy_s)) as conn:
             names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -341,6 +330,40 @@ def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Seq
             return problem
     except sqlite3.Error as exc:
         return f"{sqlite_problem(exc)} ({exc})"
+
+
+def _file_problem(path: Path) -> Optional[str]:
+    """`store_health`'s file checks: a regular, non-empty file whose file, directory and sidecars are readable and
+    writable."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError as exc:
+        return f"unreadable ({exc.strerror or exc})"
+    if not stat.S_ISREG(st.st_mode):
+        return "unreadable (not a regular file)"
+    if st.st_size == 0:
+        return "uninitialized (an empty file with no schema)"
+    for item, mode in ((path.parent, _RW | os.X_OK), (path, _RW)):
+        if not os.access(item, mode):
+            return f"unreadable (read-only: {item.name} is not readable and writable)"
+    for sidecar in (path.with_name(path.name + end) for end in ("-wal", "-shm", "-journal")):
+        if _unwritable(sidecar):
+            return f"unreadable (read-only: {sidecar.name} is not readable and writable)"
+    return None
+
+
+def _unwritable(sidecar: Path) -> bool:
+    """Whether an existing SQLite sidecar refuses a read-write open (``O_RDWR``, never created): one that SQLite
+    removes or recreates meanwhile is no problem."""
+    try:
+        os.close(os.open(sidecar, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
 
 
 def board_health(path: Path) -> None:
