@@ -1611,7 +1611,7 @@ def _log(home: Path, ref: str) -> dict[str, Any]:
 
 def _failed(name: str, stdout: str = "o", stderr: str = "e", code: Optional[int] = 1) -> dict[str, Any]:
     attempt = {"exit_code": code, "timed_out": code is None, "stdout": stdout, "stderr": stderr}
-    return {"name": name, "optional": False, "command": f"run {name}", "attempts": [attempt]}
+    return {"name": name, "optional": False, "command": f"run {name}", "attempts": [attempt], "diagnostic": attempt}
 
 
 class TestMvExcerpt(unittest.TestCase):

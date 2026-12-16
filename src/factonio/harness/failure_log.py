@@ -68,21 +68,33 @@ def hook_capture() -> ContextManager[list[tuple[str, str]]]:
     return capture_full_streams()
 
 
-def hook_attempt(res: Mapping[str, Any], streams: Sequence[tuple[str, str]]) -> dict[str, Any]:
-    """One attempt of a hook: its actual exit code (``None`` without one), timeout flag and complete stdout / stderr
-    (the last captured command, else the result's own text when nothing was captured, e.g. a hook that never ran)."""
-    out, err = streams[-1] if streams else (str(res.get("stdout") or ""), str(res.get("stderr") or ""))
+def hook_attempt(res: Mapping[str, Any], report: Optional[Mapping[str, Any]],
+                 invocations: Sequence[Sequence[tuple[str, str]]]) -> dict[str, Any]:
+    """One attempt of a hook: whether its command actually ran (``invocations``: the `hook_capture` list of each
+    command run, empty when the attempt was refused before its command), whether it passed (the command, and
+    ``report`` when gated), its actual exit code (``None`` without one), timeout flag and the complete stdout / stderr
+    of its last captured command (``None`` when it ran but nothing was captured)."""
+    captured = invocations[-1] if invocations else ()
+    out, err = captured[-1] if captured else (None, None)
     code = res.get("exit_code")
-    return {"exit_code": code if type(code) is int else None, "timed_out": res.get("timed_out") is True,
+    return {"ran": bool(invocations), "ok": res.get("ok") is True and (report is None or report.get("ok") is True),
+            "exit_code": code if type(code) is int else None, "timed_out": res.get("timed_out") is True,
             "stdout": out, "stderr": err}
 
 
-def record_hook_run(hook: Mapping[str, Any], entry: Mapping[str, Any], attempts: Sequence[dict[str, Any]]) -> None:
-    """Record one finished hook (its ``attempts``, else its final ``entry``) in the open collector, if any."""
+def record_hook_run(hook: Mapping[str, Any], attempts: Sequence[dict[str, Any]]) -> None:
+    """Record one finished hook and every `hook_attempt` of it in the open collector, if any."""
     runs = _RUNS.get()
     if runs is not None:
         runs.add({"name": str(hook["name"]), "optional": hook.get("optional") is True, "command": hook.get("command"),
-                  "attempts": list(attempts) or [hook_attempt(entry, ())]})
+                  "attempts": list(attempts)})
+
+
+_LOGGED_KEYS = ("exit_code", "timed_out", "stdout", "stderr")
+
+
+def _logged(attempt: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: attempt[key] for key in _LOGGED_KEYS}
 
 
 def _failing_names(chk: Mapping[str, Any]) -> list[str]:
@@ -90,19 +102,38 @@ def _failing_names(chk: Mapping[str, Any]) -> list[str]:
     return [str(r["name"]) for r in results if isinstance(r, dict) and r.get("ok") is not True and r.get("name")]
 
 
+def _diagnostic_attempt(attempts: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    """The attempt evidencing a failed hook: its last attempt that ran and failed, else its last attempt when every
+    attempt ran (a hook failed only by the diverging outcomes of its flaky attempts); ``None`` when no command ran
+    and failed (refused before it: cache configuration, host lock or a preexisting report)."""
+    failing = [a for a in attempts if a["ran"] and a["ok"] is not True]
+    if failing:
+        return failing[-1]
+    return attempts[-1] if attempts and all(a["ran"] for a in attempts) else None
+
+
 def failed_hook_runs(runs: HookRuns, chk: Mapping[str, Any]) -> Optional[list[dict[str, Any]]]:
-    """The records of every executed hook `check_harness` reports failed (required or optional), in result order;
-    ``None`` when one of them was not captured (passing hooks contribute nothing)."""
-    names = _failing_names(chk)
-    if any(name not in runs.hooks for name in names):
-        return None
-    return [runs.hooks[name] for name in names]
+    """The private records ``{name, optional, command, attempts, diagnostic}`` of every hook `check_harness`
+    reports failed (required or optional) whose command actually ran and failed (`_diagnostic_attempt`), in result
+    order, ``attempts`` holding only the attempts that ran; ``None`` when an attempt ran without its output captured
+    (or the hook never reached the collector). Passing and never-run hooks contribute nothing."""
+    failed = []
+    for name in _failing_names(chk):
+        record = runs.hooks.get(name)
+        if record is None or any(a["ran"] and a["stdout"] is None for a in record["attempts"]):
+            return None
+        diagnostic = _diagnostic_attempt(record["attempts"])
+        if diagnostic is not None:
+            failed.append({**record, "attempts": [_logged(a) for a in record["attempts"] if a["ran"]],
+                           "diagnostic": _logged(diagnostic)})
+    return failed
 
 
 def with_full_streams(chk: dict[str, Any], failed: Optional[Sequence[Mapping[str, Any]]]) -> dict[str, Any]:
-    """``chk`` with each failed hook result's ``stdout`` / ``stderr`` replaced by its complete last attempt, so the
-    diagnostic is selected from the whole output rather than its tail (private: for selection only)."""
-    full = {r["name"]: r["attempts"][-1] for r in failed or ()}
+    """``chk`` with each failed hook result's ``stdout`` / ``stderr`` replaced by the complete streams of its
+    diagnostic attempt (`failed_hook_runs`), so the excerpt is selected from what actually failed, in full, rather
+    than from a tail or a later passing attempt (private: for selection only)."""
+    full = {r["name"]: r["diagnostic"] for r in failed or ()}
     if not full:
         return chk
     hooks = chk.get("hook_results") or {}
@@ -198,7 +229,7 @@ def _prune(store: int, keep: int, current: str) -> None:
 
 
 def _payload(ref: str, head_sha: str, failed: Sequence[Mapping[str, Any]]) -> bytes:
-    hooks = [{"name": r["name"], "optional": r["optional"], "command": r["command"], **r["attempts"][-1],
+    hooks = [{"name": r["name"], "optional": r["optional"], "command": r["command"], **r["diagnostic"],
               **({"attempts": r["attempts"]} if len(r["attempts"]) > 1 else {})} for r in failed]
     doc = {"schema_version": FAILURE_LOG_SCHEMA_VERSION, "failure_log_ref": ref, "head_sha": head_sha,
            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "hooks": hooks}
@@ -229,7 +260,7 @@ def publish_failure_log(head_sha: str, failed: Sequence[Mapping[str, Any]]) -> s
 
 
 def failure_log_fields(head_sha: str, failed: Optional[Sequence[Mapping[str, Any]]]) -> dict[str, str]:
-    """``{}`` when no executed hook failed, else ``{"failure_log_ref": ...}``: the published log's reference, or
+    """``{}`` when no hook ran and failed, else ``{"failure_log_ref": ...}``: the published log's reference, or
     `FAILURE_LOG_UNAVAILABLE` when a failure was not captured (``failed`` is ``None``) or could not be stored."""
     if failed is None:
         return {"failure_log_ref": FAILURE_LOG_UNAVAILABLE}

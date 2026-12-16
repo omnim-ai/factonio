@@ -644,14 +644,14 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   quarantined_tests: Optional[Sequence[str]] = None,
                   changed_files_file: Optional[str] = None,
                   journeys: Optional[Mapping[str, str]] = None,
-                  streams: Optional[list[tuple[str, str]]] = None) -> dict[str, Any]:
+                  invocations: Optional[list[list[tuple[str, str]]]] = None) -> dict[str, Any]:
     """The command result of ``hook`` run in ``session`` (`hook_env`, ``quarantined_tests``,
     ``changed_files_file``, `journey_env` ``journeys`` and the held `held_lock_env` exported) with its own
     throwaway `hook_cache_env` below
     ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
     ``(scratch_dir, cache_root, cache_env, slotted)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
-    that never ran when those cannot resolve. While a `failure_log` collector is open, ``streams`` receives the
-    command's complete output (`hook_capture`, scoped to the command alone)."""
+    that never ran when those cannot resolve. ``invocations`` receives the `hook_capture` of the command once it
+    actually ran (its complete output while a `failure_log` collector is open, scoped to the command alone)."""
     scratch_dir, cache_root, cache_env, slotted = caches
     with contextlib.ExitStack() as stack:
         try:
@@ -664,8 +664,8 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                                 **({} if HOST_LOCK_ENV in opt_outs else held_lock_env())}, opt_outs)
         with hook_capture() as captured:
             res = session_command(session, hook["command"], root, hook_timeout, env, opt_outs)
-        if streams is not None:
-            streams.extend(captured)
+        if invocations is not None:
+            invocations.append(captured)
         return res
 
 
@@ -698,17 +698,17 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
 
     def attempt() -> tuple[dict[str, Any], Optional[dict[str, Any]], Optional[str]]:
         blocked = check_preexisting_report(root, config) if config is not None else None
-        streams: list[tuple[str, str]] = []
+        invocations: list[list[tuple[str, str]]] = []
         res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
-                            opt_outs, quarantined, changed_files_file, journeys, streams) if blocked is None else {
+                            opt_outs, quarantined, changed_files_file, journeys, invocations) if blocked is None else {
             "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
-        attempts.append(hook_attempt(res, streams))
         meta: dict[str, Any] = {}
         report: Optional[dict[str, Any]] = None
         if config is not None:
             report = with_unevaluated_journeys(config, blocked, journey) if blocked is not None else gate_report(
                 root, config, timed_out=res["timed_out"] is True, base_ref=base_ref, as_of=as_of, outcome_meta=meta,
                 journey=journey)
+        attempts.append(hook_attempt(res, report, invocations))
         return res, report, meta.get("findings_digest")
 
     flake: Optional[dict[str, Any]] = None
@@ -732,7 +732,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     if flake is not None:  # a flaky hook fails even when its last attempt passed
         entry.update(ok=entry["ok"] is True and not flake["flaky"], flake_runs=flake)
     emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": entry["ok"] is True, "duration_s": duration})
-    record_hook_run(hook, entry, attempts)
+    record_hook_run(hook, attempts)
     return entry
 
 
