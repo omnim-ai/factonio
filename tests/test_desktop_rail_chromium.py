@@ -1,6 +1,6 @@
-"""The Desktop rail's pinned `Needs you` stack, laid out by headless Chromium with the host's real React reconciler:
-stuck right under the dynamically sized top bar while the pane scrolls, capped at half the pane with every action still
-reachable inside it, and `Show unit` landing below the whole pinned area, at a narrow and a wide pane."""
+"""The Desktop rail laid out by headless Chromium with the host's real React reconciler. The pinned `Needs you` stack
+sticks right under the dynamically sized top bar while the pane scrolls, is capped at half the pane with every action
+still reachable inside it, and `Show unit` lands below the whole pinned area, at a narrow and a wide pane."""
 
 from __future__ import annotations
 
