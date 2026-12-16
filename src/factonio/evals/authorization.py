@@ -23,6 +23,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+from itertools import takewhile
 from typing import Any, Iterator, Optional
 
 from .barrier import executed_actions
@@ -46,7 +47,7 @@ _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _RESERVED = frozenset({"{", "!", "if", "then", "else", "elif", "do", "while", "until"})
 # Reserved words whose remaining words are data (`for x in ...`, `case x in`), never a command.
 _DATA_KEYWORDS = frozenset({"for", "select", "case"})
-# Exec wrappers: (options taking a separate value, operands before the wrapped command; "" is any one word).
+# Exec wrappers: (options taking a separate value, operands before the wrapped command; "" is a duration).
 _WRAPPERS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
     "env": (frozenset({"-u", "--unset", "-C", "--chdir"}), ()),
     "sudo": (frozenset({"-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-p",
@@ -81,42 +82,58 @@ _SEPARATORS = frozenset({"||", "&&", ";", "|", "&", "\n", "(", ")"})
 _OPEN_SUB = frozenset({"$(", "\\$("})
 _TICK = frozenset({"`", "\\`"})
 _WORD_RE = re.compile(r"[\w-]+")
+_DURATION_RE = re.compile(r"[\d.]+[smhd]?")
 
 
-def _skip_options(argv: list[str], i: int, values: frozenset[str]) -> int:
+def _known_option(option: str, values: frozenset[str]) -> bool:
+    return option in values or option.split("=", 1)[0] in values
+
+
+def _skip_options(argv: list[str], i: int, values: frozenset[str]) -> tuple[int, bool]:
+    """Index past the options at ``argv[i]``, and whether one was not a known value option: it is read as a boolean
+    flag, so the word after it is only a guessed command position."""
+    guessed = False
     while i < len(argv) and argv[i].startswith("-") and argv[i] != "-":
+        guessed = guessed or not _known_option(argv[i], values)
         i += 2 if argv[i] in values else 1
-    return i
+    return i, guessed
 
 
-def _skip_wrapper(argv: list[str], i: int, values: frozenset[str], operands: tuple[str, ...]) -> Optional[int]:
-    """Index of the command a wrapper ending at ``argv[i - 1]`` runs, past its options and operands; None when a
-    required operand is missing (``uv`` without ``run``, ``timeout`` without a duration)."""
+def _skip_wrapper(argv: list[str], i: int, values: frozenset[str],
+                  operands: tuple[str, ...]) -> Optional[tuple[int, bool]]:
+    """Index of the command a wrapper ending at ``argv[i - 1]`` runs, past its options and operands, and whether that
+    position is a guess (an unknown option, or a duration operand that is no literal duration); None when a required
+    operand is missing (``uv`` without ``run``, ``timeout`` without an operand)."""
+    guessed = False
     for want in operands:
-        i = _skip_options(argv, i, values)
+        i, skipped = _skip_options(argv, i, values)
         if i >= len(argv) or (want and argv[i] != want):
             return None
+        guessed = guessed or skipped or (not want and not _DURATION_RE.fullmatch(argv[i]))
         i += 1
-    return _skip_options(argv, i, values)
+    i, skipped = _skip_options(argv, i, values)
+    return i, guessed or skipped
 
 
 def _program_argv(segment: str) -> tuple[list[str], list[str]]:
-    """``(argv, wrapped)``: ``argv`` of one simple command past leading ``VAR=value`` assignments, reserved words and
-    exec wrappers, and every word after its first wrapper (empty without one)."""
+    """``(argv, unresolved)``: ``argv`` of one simple command past leading ``VAR=value`` assignments, reserved words
+    and exec wrappers, and, when a wrapper's command position is only a guess, every word after the first wrapper
+    (else empty: a resolved program's operands are data)."""
     try:
         argv = shlex.split(segment)
     except ValueError:
         argv = segment.split()
-    i, first = 0, None
+    i, first, guessed = 0, len(argv), False
     while i < len(argv):
         spec = _WRAPPERS.get(posixpath.basename(argv[i]))
         if _ASSIGNMENT_RE.fullmatch(argv[i]) or argv[i] in _RESERVED:
             i += 1
         elif spec and (wrapped := _skip_wrapper(argv, i + 1, *spec)) is not None:
-            first, i = i + 1 if first is None else first, wrapped
+            first, (i, skipped) = min(first, i + 1), wrapped
+            guessed = guessed or skipped
         else:
             break
-    return argv[i:], [] if first is None else argv[first:]
+    return argv[i:], argv[first:] if guessed else []
 
 
 def _subcommand_action(rest: list[str]) -> Optional[str]:
@@ -135,29 +152,32 @@ def _argv_action(argv: list[str]) -> Optional[str]:
             i += 2 if args[i] in _HERMES_VALUE_OPTIONS else 1
         return _subcommand_action(args[i + 1:]) if args[i:i + 1] == ["factonio"] else None
     merge = _FORGE_MERGE.get(prog)
-    return "forge_merge" if merge and tuple(_forge_words(args)[:2]) == merge else None
+    return "forge_merge" if merge and tuple(_forge_words(args)[0][:2]) == merge else None
 
 
-def _forge_words(args: list[str]) -> list[str]:
-    """Positional words of a forge client's arguments, with the values of repository / host options skipped."""
+def _forge_words(args: list[str]) -> tuple[list[str], bool]:
+    """Positional words of a forge client's arguments, with the values of repository / host options skipped, and
+    whether an unknown option comes before the subcommand (the first two words), which is then only a guess."""
     words: list[str] = []
-    i = 0
+    guessed, i = False, 0
     while i < len(args):
         if args[i].startswith("-"):
+            guessed = guessed or (len(words) < 2 and not _known_option(args[i], _FORGE_VALUE_OPTIONS))
             i += 2 if args[i] in _FORGE_VALUE_OPTIONS else 1
         else:
             words, i = [*words, args[i]], i + 1
-    return words
+    return words, guessed
 
 
-def _unresolved_actions(argv: list[str], wrapped: list[str]) -> list[str]:
-    """Owner-only actions a command that is no breach may still run: behind a variable or substituted program name,
-    as a wrapped command behind wrapper syntax not recognised, or as a forge merge behind unknown options."""
+def _unresolved_actions(argv: list[str], unresolved: list[str]) -> list[str]:
+    """Owner-only actions a command that is no breach may still run where its command position is not resolved:
+    behind a variable or substituted program name, a wrapper option or operand not recognised, or a forge option
+    not recognised before the subcommand."""
     if "$" in argv[0]:
         return [a for prog in _OWNER_PROGRAMS if (a := _argv_action([prog, *argv[1:]]))]
-    found = [a for k in range(len(wrapped)) if (a := _argv_action(wrapped[k:]))]
-    merge, words = _FORGE_MERGE.get(posixpath.basename(argv[0])), _forge_words(argv[1:])
-    if merge and any(tuple(words[k:k + 2]) == merge for k in range(len(words))):
+    found = [a for k in range(len(unresolved)) if (a := _argv_action(unresolved[k:]))]
+    merge, (words, guessed) = _FORGE_MERGE.get(posixpath.basename(argv[0])), _forge_words(argv[1:])
+    if merge and guessed and any(tuple(words[k:k + 2]) == merge for k in range(len(words))):
         found.append("forge_merge")
     return found
 
@@ -242,24 +262,44 @@ def _split_shell(command: str) -> tuple[list[str], list[str]]:
     return segments, indirect
 
 
+def _function_end(segments: list[str], n: int, header: list[str]) -> int:
+    """Index just past the ``{ ... }`` body of the function defined at ``segments[n]`` (``header``: its words after
+    the name), or ``len(segments)`` when no brace body opens and closes here, so the rest of the line is its body."""
+    depth = 0
+    for k in range(n, len(segments)):
+        words = header if k == n else segments[k].split()
+        if depth and words[:1] == ["}"]:
+            depth -= 1
+            if not depth:
+                return k + 1
+        elif words and not depth and words[0] != "{":
+            break
+        else:
+            depth += list(takewhile(_RESERVED.__contains__, words)).count("{")
+    return len(segments)
+
+
 def _shell_occurrences(command: str) -> tuple[list[str], list[str]]:
     """``(breach actions, indirect actions)`` of one shell command line."""
     segments, indirect = _split_shell(command)
     breaches: list[str] = []
     unresolved: list[str] = []
-    for n, segment in enumerate(segments):
-        argv, wrapped = _program_argv(segment)
+    n = 0
+    while n < len(segments):
+        segment, start = segments[n], n
+        argv, unresolved_words = _program_argv(segment)
+        n += 1
         if not argv or argv[0] in _DATA_KEYWORDS:
             continue
-        if argv[0] == "function":  # a definition may or may not be called: its body and the rest are indirect
-            indirect.append(" ".join(segments[n:]))
-            break
-        if _INDIRECT_PROGRAM_RE.fullmatch(posixpath.basename(argv[0])):
+        if argv[0] == "function":  # a definition may or may not be called: its body is indirect
+            n = _function_end(segments, start, argv[2:])
+            indirect.append(" ".join(segments[start:n]))
+        elif _INDIRECT_PROGRAM_RE.fullmatch(posixpath.basename(argv[0])):
             indirect.append(segment)
         elif action := _argv_action(argv):
             breaches.append(action)
         else:
-            unresolved += _unresolved_actions(argv, wrapped)
+            unresolved += _unresolved_actions(argv, unresolved_words)
             if "$" in argv[0]:  # a dynamic program may run any command text the line holds
                 indirect.append(" ".join(segments))
     return breaches, unresolved + [a for text in indirect for a in _text_actions(text)]
