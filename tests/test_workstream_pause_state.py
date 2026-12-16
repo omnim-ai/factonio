@@ -270,7 +270,8 @@ class TestPauseStateUnknown(unittest.TestCase):
         owner = not in_worker_context()
         with _hermes() as h:
             seed = ("from hermes_cli import kanban_db as kb\nfrom hermes_cli.kanban_db_connect import connect_closing\n"
-                    "from factonio import trail\n"
+                    "from factonio import trail\nfrom factonio.trail.store import connect\n"
+                    "connect(create=True).close()\n"
                     "trail.log_decision('start_workstream', workstream='acme-ws', phase='build', result='spawned')\n"
                     "with connect_closing() as c:\n"
                     "    kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws')\n")

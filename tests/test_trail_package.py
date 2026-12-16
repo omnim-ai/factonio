@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -152,8 +152,8 @@ class TestSeamsResolveThroughFacade(unittest.TestCase):
     def test_patched_trail_db_path_reaches_every_reader_and_writer(self):
         from factonio import trail
 
-        with isolated_hermes_home() as home:
-            db = home / "elsewhere" / "trail.db"
+        with isolated_hermes_home(fresh=True) as home:
+            db = init_trail_store(home / "elsewhere" / "trail.db")
             with mock.patch("factonio.trail.trail_db_path", return_value=db):
                 row = trail.log_decision("seam_probe", workstream="t1", phase="verify", result="reject")
                 trail.record_metric_snapshot({"totals": {"cards": 3}}, source="manual")
@@ -171,13 +171,13 @@ class TestSeamsResolveThroughFacade(unittest.TestCase):
         from factonio.trail.store import TrailUnavailable
 
         with isolated_hermes_home() as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             real_open = trail._open
             opened = []
 
-            def spy(path):
+            def spy(path, **kw):
                 opened.append(path)
-                return real_open(path)
+                return real_open(path, **kw)
 
             with mock.patch("factonio.trail._open", side_effect=spy):
                 trail.log_decision("via_open", db_path=db)
@@ -197,7 +197,7 @@ class TestSeamsResolveThroughFacade(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home() as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             trail.log_decision("seed", db_path=db)
             with mock.patch("factonio.trail.log_decision", side_effect=RuntimeError("boom")), \
                     self.assertLogs("factonio.trail", level="WARNING"):
@@ -284,7 +284,7 @@ class TestStandaloneNoSite(unittest.TestCase):
         with isolated_hermes_home() as home:
             env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
             proc = subprocess.run(
-                [sys.executable, "-S", "-c", code, str(PLUGIN_ROOT / "src" / "factonio"), str(home / "trail.db")],
+                [sys.executable, "-S", "-c", code, str(PLUGIN_ROOT / "src" / "factonio"), str(init_trail_store(home / "trail.db"))],
                 capture_output=True, text=True, timeout=60, env=env,
             )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -295,6 +295,35 @@ class TestStandaloneNoSite(unittest.TestCase):
         self.assertTrue(out["root_home"])
         self.assertFalse(out["site"])
         self.assertEqual(out["hermes"], [])
+
+
+class TestAttribution(unittest.TestCase):
+    PATTERNS = ("show-me-your-work", "ketchup", "/correct", "worktree-audit.sh", "side-effect liveness")
+
+    def test_readme_credits_wave2_patterns_and_documents_trail(self):
+        readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+        ack = readme.split("## Acknowledgments", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("@poteto", ack)
+        self.assertIn("pstack", ack)
+        for pattern in self.PATTERNS:
+            self.assertIn(pattern, ack)
+        self.assertIn("](docs/cli-and-tools.md)", readme)
+        docs = readme + (PLUGIN_ROOT / "docs" / "cli-and-tools.md").read_text(encoding="utf-8")
+        self.assertIn("hermes factonio trail", docs)
+        self.assertIn("factonio_log_decision", docs)
+        self.assertIn("/api/plugins/factonio/trail", docs)
+
+    def test_notices_keep_full_mit_text_and_list_wave2_patterns(self):
+        notices = (PLUGIN_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        for pattern in self.PATTERNS:
+            self.assertIn(pattern, notices)
+        for clause in (
+            "Copyright (c) 2026 Lauren Tan",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            "The above copyright notice and this permission notice shall be included in all",
+            'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+        ):
+            self.assertIn(clause, notices)
 
 
 if __name__ == "__main__":

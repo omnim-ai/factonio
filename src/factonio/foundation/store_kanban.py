@@ -277,55 +277,144 @@ def created_in_this_hold() -> frozenset[str]:
     return frozenset(_thread_list(_CREATED))
 
 
-def _require_board(path: Path) -> None:
+_BOARD_TABLES = ("tasks", "task_links", "task_events", "task_runs", "task_comments")
+_BOARD_TASK_COLUMNS = ("id", "title", "status", "assignee", "created_by", "idempotency_key", KANBAN_WORKSTREAM_COLUMN)
+_RW = os.R_OK | os.W_OK
+
+
+class StoreProblem(sqlite3.OperationalError):
+    """A store that `store_health` found unusable; ``problem`` is its verdict (``"corrupt (…)"``, …)."""
+
+    def __init__(self, name: str, problem: str) -> None:
+        super().__init__(f"{name} is {problem}")
+        self.problem = problem
+
+
+def sqlite_problem(exc: BaseException) -> str:
+    """``missing``, ``uninitialized``, ``corrupt`` or ``unreadable`` (permissions, read-only, a lock that did not
+    clear), with `StoreProblem`'s own detail: what a store failure says about a SQLite file."""
+    if isinstance(exc, StoreProblem):
+        return exc.problem
+    if isinstance(exc, FileNotFoundError):
+        return "missing"
+    text = str(exc).lower()
+    if "is not initialized" in text:
+        return "uninitialized"
+    return "corrupt" if "not a database" in text or "malformed" in text else "unreadable"
+
+
+def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Sequence[str]],
+                 check: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None, busy_s: float,
+                 write_probe: bool = True) -> Optional[str]:
+    """What is wrong with the SQLite store at ``path`` (``"missing"``, ``"corrupt (…)"``, …), ``None`` when it is
+    healthy: a regular, non-empty file with every ``tables`` / ``columns`` (and ``check``'s verdict) whose file,
+    directory and sidecars are readable and writable and which takes a write lock within ``busy_s``. The one store
+    health check of the board and the Decision Trail: it never creates, initializes, migrates, writes or changes the
+    permissions of anything (``mode=rw`` open, a rolled-back ``BEGIN IMMEDIATE``). ``write_probe=False`` skips the
+    lock probe, for a caller whose own open transaction holds that lock."""
     try:
         st = os.stat(path)
     except FileNotFoundError:
-        raise BoardUnavailable(f"the board {path.name} is missing; Factonio never creates it "
-                               "(run `hermes kanban init` once on a new install)") from None
+        return "missing"
     except OSError as exc:
-        raise BoardUnavailable(f"the board {path.name} is unreadable ({exc})") from None
+        return f"unreadable ({exc.strerror or exc})"
     if not stat.S_ISREG(st.st_mode):
-        raise BoardUnavailable(f"the board {path.name} is unreadable: not a regular file")
+        return "unreadable (not a regular file)"
+    if st.st_size == 0:
+        return "uninitialized (an empty file with no schema)"
+    sidecars = [path.with_name(path.name + end) for end in ("-wal", "-shm", "-journal")]
+    for item, mode in ((path.parent, _RW | os.X_OK), (path, _RW), *((s, _RW) for s in sidecars if s.exists())):
+        if not os.access(item, mode) and os.path.lexists(item):  # a sidecar SQLite just removed is no problem
+            return f"unreadable (read-only: {item.name} is not readable and writable)"
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=busy_s)) as conn:
+            names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if not names & set(tables):
+                return "uninitialized (it holds none of its schema)"
+            gaps = [f"no {t} table" for t in tables if t not in names] + [
+                f"table {t} has no {c} column" for t, cols in columns.items() if t in names
+                for c in sorted(set(cols) - {r[1] for r in conn.execute(f'PRAGMA table_info("{t}")')})]
+            problem = f"incomplete ({'; '.join(gaps)})" if gaps else (check(conn) if check is not None else None)
+            if problem is None and write_probe:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.rollback()
+            return problem
+    except sqlite3.Error as exc:
+        return f"{sqlite_problem(exc)} ({exc})"
+
+
+def board_health(path: Path) -> None:
+    """`BoardUnavailable` unless the board at ``path`` passes `store_health` (never initialized or repaired: Hermes's
+    own open would create, initialize or ``chmod`` it). Its lock probe is skipped while this thread holds an open
+    transaction on that board (`open_board`), which already holds the lock."""
+    real = os.path.realpath(path)
+    in_txn = any(c.in_transaction and board_file(c) == real for c in _thread_list(_OPEN_BOARDS))
+    problem = store_health(path, tables=_BOARD_TABLES, columns={"tasks": _BOARD_TASK_COLUMNS},
+                           busy_s=_board_busy_s(), write_probe=not in_txn)
+    if problem == "missing":
+        raise BoardUnavailable(f"the board {path.name} is missing; Factonio never creates it "
+                               "(run `hermes kanban init` once on a new install)")
+    if problem is not None:
+        raise BoardUnavailable(f"the board {path.name} is {problem}")
+
+
+def _board_busy_s() -> float:
+    """Hermes's board busy timeout (``HERMES_KANBAN_BUSY_TIMEOUT_MS``, default 120 s): a lock held longer makes the
+    board unreadable."""
+    raw = os.environ.get("HERMES_KANBAN_BUSY_TIMEOUT_MS", "").strip()
+    return int(raw) / 1000 if raw.isdigit() and int(raw) > 0 else 120.0
 
 
 @contextmanager
 def open_board(board: Optional[str] = None) -> Iterator[Any]:
-    """Hermes's read-write connection to an existing `kanban.db`; raises `BoardUnavailable` instead of opening a
-    missing board. `create_workstream_task` accepts only a connection opened here."""
+    """Hermes's read-write connection to an existing, healthy `kanban.db` (`board_health` first, so Hermes never
+    initializes, repairs or re-permissions it); raises `BoardUnavailable` instead. `create_workstream_task` accepts
+    only a connection opened here."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     path = resolve_kanban_db_path(board)
     # Known limit (issue #532): Hermes's open can create the file, so a board removed after this check and before
     # the open may be re-created empty. Closing that window needs an open-without-create path in Hermes.
-    _require_board(path)
+    board_health(path)
     with ExitStack() as stack:
         try:
             conn = stack.enter_context(connect_closing(board=board))
-        except sqlite3.DatabaseError as exc:
-            raise BoardUnavailable(f"the board {path.name} is corrupt ({exc})") from None
-        _thread_list(_OPEN_BOARDS).append(id(conn))
+        except (sqlite3.Error, OSError) as exc:
+            raise BoardUnavailable(f"the board {path.name} is {sqlite_problem(exc)} ({exc})") from None
+        _thread_list(_OPEN_BOARDS).append(conn)
         try:
             yield conn
         finally:
-            _thread_list(_OPEN_BOARDS).remove(id(conn))
+            _thread_list(_OPEN_BOARDS).remove(conn)
 
 
 @contextmanager
 def open_board_ro(board: Optional[str] = None) -> Iterator[sqlite3.Connection]:
-    """A read-only ``sqlite3.Row`` connection to an existing `kanban.db`; `BoardUnavailable` when it is missing or
-    cannot be opened (never creates it)."""
+    """A read-only ``sqlite3.Row`` connection to an existing board that passes `board_health` (the same check as a
+    write, so a read never reports a board that refuses writes as healthy); `BoardUnavailable` otherwise."""
     path = resolve_kanban_db_path(board)
+    board_health(path)
     try:
         conn = open_kanban_ro(path, strict=True)
     except sqlite3.Error as exc:
         raise BoardUnavailable(f"the board {path.name} is unreadable ({exc})") from None
     if conn is None:
-        _require_board(path)  # missing: raises
-        raise BoardUnavailable(f"the board {path.name} is unreadable")
+        raise BoardUnavailable(f"the board {path.name} is missing")
     with closing(conn):
         conn.row_factory = sqlite3.Row
         yield conn
+
+
+@contextmanager
+def state_unknown_boundary(workstream: Any) -> Iterator[None]:
+    """Name ``workstream`` on every `StateUnknown` raised inside that names none (a store or lock failure found
+    before the Workstream was known to it), so each refusal carries ``{workstream, blocked_by, error}``."""
+    try:
+        yield
+    except StateUnknown as exc:
+        if exc.workstream is None and isinstance(workstream, str):
+            exc.workstream = workstream
+        raise
 
 
 def board_file(conn: Any) -> Optional[str]:
@@ -382,7 +471,7 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
     board = board_file(conn)
     if board is None or board not in _thread_list(_SPAWN_LOCKS):
         raise CardCreationRefused("a Factonio Card is created only while holding kanban_spawn_lock for its board")
-    if id(conn) not in _thread_list(_OPEN_BOARDS):
+    if not any(c is conn for c in _thread_list(_OPEN_BOARDS)):
         raise CardCreationRefused("a Factonio Card is created only on a board opened with open_board, which never "
                                   "creates a missing kanban.db")
     if pause_hold:
@@ -396,6 +485,13 @@ def check_card_creation(conn: Any, workstream: str) -> None:
     """`create_workstream_task`'s checks without creating a Card (raises `CardCreationRefused` or
     `CardStateUnknown`)."""
     _require_card_creation(conn, workstream)
+
+
+def preflight_card_creation(workstream: str, board: Optional[str] = None) -> None:
+    """`create_workstream_task`'s checks under the caller's `kanban_spawn_lock` before a spawn's first side effect
+    (guards that read the Trail, a seeded branch, a Trail row): `CardCreationRefused` or `CardStateUnknown`."""
+    with state_unknown_boundary(workstream), open_board(board) as conn:
+        check_card_creation(conn, workstream)
 
 
 def create_workstream_task(

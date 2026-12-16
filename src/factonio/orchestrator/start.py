@@ -28,7 +28,7 @@ from .. import trail
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
 from ..foundation.validators import make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
-from .pause import require_start_state
+from .pause import board_errors, start_bootstrap
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -317,8 +317,8 @@ def start_workstream(
     evidence = {"mode": canon_mode, "skill": skill_name, "issue_number": issue_number, "skip_define": bool(go_direct),
                 "read_only": read_only, "escaped_from": escaped_from, "completion_contract": contract,
                 "publish_policy": publish_policy, **unit_field(clean_unit)}
-    with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board(board) as conn:
-        require_start_state(conn, workstream)
+    with board_errors(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), \
+            open_board(board) as conn, start_bootstrap(conn, workstream):
         # The start row commits before the first Card does: the Card is created inside an open board transaction,
         # the row is written, then the Card commits. A Trail write that fails rolls the Card back, so a Workstream's
         # Cards always follow its Trail entry and a Trail missing later is lost state, never "never paused".

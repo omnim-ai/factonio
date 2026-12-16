@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -1520,7 +1520,7 @@ class TestTrailSchemaV3(unittest.TestCase):
         from factonio.trail.store import SNAPSHOT_LEGACY_COLUMNS
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             trail.record_metric_snapshot(self.METRICS, source="cli", db_path=db)
             _freeze_v2_store(db)
             before = (db.read_bytes(), self._columns(db))
@@ -1554,7 +1554,7 @@ class TestWorkstreamModeCanonical(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             rows = {"old": {"kind": " Bug "}, "new": {"mode": "perf"}, "both": {"mode": "quick", "kind": "bug"},
                     "inv": {"kind": "investigate"}, "bogus": {"mode": "chaos", "kind": "bug"},
                     "null": {"mode": None, "kind": "bug"}, "blank": {"mode": "", "kind": "bug"},
@@ -1657,7 +1657,7 @@ class TestTrailSchemaV4(unittest.TestCase):
         from factonio import trail
 
         trail.log_decision("start_workstream", workstream="ws-a", repo_slug="acme-api", phase="define",
-                           evidence={"mode": "bug"}, why="gateway flake", db_path=db)
+                           evidence={"mode": "bug"}, why="gateway flake", db_path=init_trail_store(db))
         trail.log_decision("note", workstream="ws-b", repo_slug="acme-api", phase="build", why="gateway retry",
                            result="blocked", db_path=db)
         trail.record_metric_snapshot({"cards_total": 2}, source="cli", workstream="ws-a", db_path=db)
@@ -1737,7 +1737,7 @@ class TestTrailSchemaV4(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             self._seed(db)
             _freeze_v4_store(db)
             before = (db.read_bytes(), self._schema(db))
@@ -1767,7 +1767,7 @@ class TestTrailSchemaV4(unittest.TestCase):
             raise sqlite3.OperationalError("disk I/O error")
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             self._seed(db)
             _freeze_pre_v4_store(db, "3")
             before = self._schema(db)
@@ -1799,7 +1799,7 @@ class TestRetiredTenantInputs(unittest.TestCase):
         from factonio import trail
 
         error = {"ok": False, "error": "tenant is no longer accepted: pass workstream."}
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             tools = _tools()
             for name, args in (("factonio_log_decision", {"decision": "note", "why": "w"}),
                                ("factonio_status", {}), ("factonio_evaluate_arena", {})):
@@ -1807,6 +1807,7 @@ class TestRetiredTenantInputs(unittest.TestCase):
                     with self.subTest(tool=name, legacy=legacy):
                         self.assertEqual(_call(tools, name, {**args, **legacy}), error)
             self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
+            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
             self.assertTrue(_call(tools, "factonio_log_decision", {"decision": "note", "why": "w",
                                                                    "workstream": "ws-a"})["ok"])
             self.assertEqual([r["workstream"] for r in trail.query_decisions()], ["ws-a"])
@@ -1814,7 +1815,7 @@ class TestRetiredTenantInputs(unittest.TestCase):
     def test_http_rejects_tenant_query_and_body_keys(self):
         from tests.test_trail import _api_client
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             client = _api_client("factonio_retired_tenant_api")
             for route in ("/cards", "/trail", "/trail/audit", "/metrics", "/metrics/history"):
                 for query in ("?tenant=ws-a", "?tenant=", "?workstream=ws-a&tenant=ws-a"):

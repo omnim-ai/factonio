@@ -344,6 +344,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             self.assertIn(res["task_id"], ev)
 
     def test_unreadable_kanban_db_fails_closed(self):
+        from factonio.foundation.store_kanban import BoardUnavailable
         from factonio.orchestrator import spawn_design_card, spawn_build_card
 
         with isolated_hermes_home(stores=True) as home:
@@ -351,7 +352,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             _board().write_bytes(b"garbage" * 200)
             for spawn in (lambda: spawn_build_card(REPO, WS, "A", "Do A", unit="api-guards"),
                           lambda: spawn_design_card(REPO, WS, allow_closed_workstream=True)):
-                with self.assertRaisesRegex(ValueError, "unreadable"):
+                with self.assertRaisesRegex(BoardUnavailable, "^state_unknown: the board kanban.db is corrupt"):
                     spawn()
             self.assertEqual(_rows("spawn_build") + _rows("spawn_design"), [])
 

@@ -16,14 +16,14 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS
+from ..config.config import StoreProblem
 from .store import (
-    busy_timeout_ms,
     query_trail_ro,
     read_trail_snapshot,
     resolve_db_path,
     row_to_dict,
     store_errors,
-    trail_db_exists,
+    trail_health,
     workstream_column,
 )
 
@@ -31,9 +31,13 @@ _LATEST_SQL = "SELECT * FROM decisions WHERE decision IN ({decisions}) AND {ws} 
 _CHUNK = 400  # well under SQLite's bound-variable limit
 
 
-def _require_store(path: Path) -> None:
-    if not trail_db_exists(path):
+def _require_store(path: Path, *, write_probe: bool = False) -> None:
+    """Inside `store_errors`: a `trail.db` that `trail_health` finds missing or unusable raises (never created)."""
+    problem = trail_health(path, write_probe=write_probe)
+    if problem == "missing":
         raise FileNotFoundError(f"no such file: {path.name}")
+    if problem is not None:
+        raise StoreProblem(path.name, problem)
 
 
 def _decision_params() -> tuple[str, list[str]]:
@@ -89,15 +93,7 @@ def decision_row(decision_id: str, workstream: str, *, db_path: Optional[Path] =
 
 
 def require_writable(workstream: Optional[str] = None, *, db_path: Optional[Path] = None) -> None:
-    """`TrailUnavailable` unless `trail.db` exists and takes a write within the busy timeout: a no-op ``DELETE`` in a
-    write transaction that is rolled back. Opens ``mode=rw``, so it never creates the store."""
-    path = resolve_db_path(db_path)
+    """`TrailUnavailable` unless `trail.db` passes `trail_health`: it exists with the complete current schema, is
+    readable and writable and takes a write lock within the busy timeout (rolled back; never creates the store)."""
     with store_errors(workstream):
-        _require_store(path)
-        uri = f"{path.resolve().as_uri()}?mode=rw"
-        with closing(sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms() / 1000)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute("DELETE FROM decisions WHERE 0")
-            finally:
-                conn.rollback()
+        _require_store(resolve_db_path(db_path), write_probe=True)

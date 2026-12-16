@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -423,7 +423,7 @@ class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
         from dashboard import plugin_api
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             store = home / "plugin-data" / "factonio" / "repos.json"
             store.parent.mkdir(parents=True)
             (home / "dev" / "sample" / ".git").mkdir(parents=True)
@@ -995,6 +995,9 @@ class TestSpecialistPolicyPatchRoute(unittest.TestCase):
             self.assertEqual(patch("/repos/acme-sample", json=clear).status_code, 503)
             self.assertEqual(store.read_bytes(), written)
             db.rmdir()
+            self.assertEqual(patch("/repos/acme-sample", json=clear).status_code, 503)  # a writer never recreates it
+            self.assertEqual((store.read_bytes(), db.exists()), (written, False))
+            init_trail_store()
             rows_before = rows()
             if os.name == "posix" and os.geteuid() != 0:
                 for mode in (0, 0o500):  # an inaccessible, then a readable but unwritable, registry directory

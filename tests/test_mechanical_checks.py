@@ -1804,7 +1804,7 @@ class TestMvLog(unittest.TestCase):
     def test_mv_log_is_private_to_the_owner(self):
         old = os.umask(0)  # the modes are explicit, never left to the umask
         try:
-            with isolated_hermes_home() as home:
+            with isolated_hermes_home(fresh=True) as home:
                 ref = self._publish()
                 self._assert_owner_only(home, ref)
         finally:
@@ -1821,7 +1821,7 @@ class TestMvLog(unittest.TestCase):
 
         for name, unsafe in (("symlinked", self._symlinked), ("group-writable", self._group_writable),
                              ("foreign lock", self._lock_symlink)):
-            with self.subTest(name), isolated_hermes_home() as home, tempfile.TemporaryDirectory() as elsewhere:
+            with self.subTest(name), isolated_hermes_home(fresh=True) as home, tempfile.TemporaryDirectory() as elsewhere:
                 unsafe(home, Path(elsewhere))
                 self.assertEqual(failure_log_fields("c" * 40, [_failed("lint")]), {"failure_log_ref": "unavailable"})
                 self.assertEqual(os.listdir(elsewhere), [] if name != "foreign lock" else ["x"])

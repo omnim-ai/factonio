@@ -57,6 +57,7 @@ from .store import (
     now_iso,
     query_trail_ro,
     read_trail_snapshot,
+    require_board_history,
     resolve_db_path,
     resolve_repo_slug,
     trail_db_exists,
@@ -128,20 +129,10 @@ def _check_supersedes_target(conn: sqlite3.Connection, sup: str, *, reject_reser
 
 
 def log_decision(
-    decision: str,
-    *,
-    workstream: Optional[str] = None,
-    repo_slug: Optional[str] = None,
-    phase: Optional[str] = None,
-    card_id: Optional[str] = None,
-    actor: Optional[str] = None,
-    why: Optional[str] = None,
-    evidence: Optional[Mapping[str, Any]] = None,
-    result: Optional[str] = None,
-    supersedes_id: Optional[str] = None,
-    db_path: Optional[Path] = None,
-    reject_reserved: bool = False,
-    idempotency_key: Optional[str] = None,
+    decision: str, *, workstream: Optional[str] = None, repo_slug: Optional[str] = None, phase: Optional[str] = None,
+    card_id: Optional[str] = None, actor: Optional[str] = None, why: Optional[str] = None,
+    evidence: Optional[Mapping[str, Any]] = None, result: Optional[str] = None, supersedes_id: Optional[str] = None,
+    db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Append one decision row and return it (enriched like `query_decisions`).
 
@@ -149,7 +140,9 @@ def log_decision(
     reference an existing row (`DecisionNotFoundError`), or (``reject_reserved``: user- and agent-facing surfaces) a
     reserved system decision either logged or targeted by ``supersedes_id``. Every free-text field (including
     ``repo_slug`` and ``phase``) and the evidence pass through `scrub_public` before they are persisted. With an
-    ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row).
+    ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row). Every writer appends only to
+    an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one): a missing
+    or damaged store is `TrailUnavailable` (``state_unknown``).
     """
     row, _ = _append_decision(
         decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,
@@ -187,8 +180,7 @@ def log_decision_once(
     ``evidence`` an optional ``late()`` returns then (what ``existing`` observed), else the given ones. The key's
     request fingerprint covers ``request_evidence`` (default: the evidence), so mutable observations can stay out of
     it. An exception from ``existing`` or ``late`` writes nothing.
-    ``row_id`` (a fresh `new_decision_id`) is the id a written row gets. ``create=False`` appends only to an existing
-    `trail.db` (never created; a missing one is `TrailUnavailable`).
+    ``row_id`` (a fresh `new_decision_id`) is the id a written row gets.
     """
     return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
 
@@ -243,25 +235,12 @@ def _sha256(text: str) -> str:
 
 
 def _append_decision(
-    decision: str,
-    *,
-    workstream: Optional[str] = None,
-    repo_slug: Optional[str] = None,
-    phase: Optional[str] = None,
-    card_id: Optional[str] = None,
-    actor: Optional[str] = None,
-    why: Optional[str] = None,
-    evidence: Optional[Mapping[str, Any]] = None,
-    result: Optional[str] = None,
-    supersedes_id: Optional[str] = None,
-    db_path: Optional[Path] = None,
-    reject_reserved: bool = False,
-    idempotency_key: Optional[str] = None,
+    decision: str, *, workstream: Optional[str] = None, repo_slug: Optional[str] = None, phase: Optional[str] = None,
+    card_id: Optional[str] = None, actor: Optional[str] = None, why: Optional[str] = None,
+    evidence: Optional[Mapping[str, Any]] = None, result: Optional[str] = None, supersedes_id: Optional[str] = None,
+    db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
     existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
-    request_evidence: Optional[Mapping[str, Any]] = None,
-    chain: Optional[Chain] = None,
-    create: bool = True,
-    late: Optional[Late] = None,
+    request_evidence: Optional[Mapping[str, Any]] = None, chain: Optional[Chain] = None, late: Optional[Late] = None,
     row_id: Optional[str] = None,
 ) -> tuple[dict[str, Any], str]:
     text = str(decision or "").strip()
@@ -291,7 +270,7 @@ def _append_decision(
     )
 
     def _append() -> tuple[dict[str, Any], str]:
-        with closing(facade()._connect(db_path, retry=False, create=create)) as conn:
+        with closing(facade()._connect(db_path, retry=False)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row_values = values if chain is None else _chain_head(conn, values, chain)
@@ -360,6 +339,8 @@ def _append_in_transaction(
             return str(known[1]), "written" if known[1] == row_id else "replayed"
     if sup is not None:
         _check_supersedes_target(conn, sup, reject_reserved=reject_reserved)
+    if reject_reserved and values[2]:  # a user or agent note never stands in for a Workstream's lost history
+        require_board_history(conn, str(values[2]))
     # Idempotent under retry: a commit that landed before a transient error is not duplicated.
     if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is not None:
         return str(row_id), "written"

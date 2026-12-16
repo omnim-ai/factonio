@@ -153,7 +153,7 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
 
     row, status = log_decision_once(
         decision, existing=existing, workstream=workstream, repo_slug=repo_slug(workstream), phase="gate",
-        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id, create=False)
+        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id)
     return row, status == "written"
 
 

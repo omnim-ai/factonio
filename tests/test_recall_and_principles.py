@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -111,7 +111,7 @@ class TestRecallReadOnly(unittest.TestCase):
     def test_absent_store_is_empty_and_never_created(self):
         from factonio import trail
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             res = trail.recall_decisions(repo="acme/sample", query="caching")
             self.assertEqual(set(res), self.KEYS)
             self.assertTrue(res["ok"])
@@ -138,7 +138,7 @@ class TestRecallReadOnly(unittest.TestCase):
             p.write_bytes(b"this is not a sqlite database" * 64)
 
         for label, make in (("directory", make_dir), ("dangling symlink", make_dangling), ("garbage", make_garbage)):
-            with self.subTest(label), isolated_hermes_home():
+            with self.subTest(label), isolated_hermes_home(fresh=True):
                 db = trail.trail_db_path()
                 make(db)
                 res = trail.recall_decisions(repo="acme-sample", query="caching")
@@ -392,13 +392,14 @@ class TestTrailRecallCli(unittest.TestCase):
     def test_recall_formats_limit_and_exit_codes(self):
         from factonio import trail
 
-        with isolated_hermes_home():
+        with isolated_hermes_home(fresh=True):
             run = _cli()
             code, out = run("trail", "--recall", "--repo", "acme-sample", "--json")
             self.assertEqual(code, 0, out)
             self.assertEqual(json.loads(out)["items"], [])
             self.assertFalse(os.path.lexists(trail.trail_db_path()))
 
+            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
             rows = _seed()
             code, out = run("trail", "--recall", "--repo", "acme-sample", "--query", "write-through caching", "--json")
             self.assertEqual(code, 0, out)
@@ -427,7 +428,7 @@ class TestTrailRecallCli(unittest.TestCase):
             code, out = run("trail", "--json")
             self.assertEqual(json.loads(out)["filters"]["limit"], 50)
 
-        with isolated_hermes_home():
+        with isolated_hermes_home(fresh=True):
             trail.trail_db_path().mkdir(parents=True)
             code, out = run("trail", "--recall", "--json")
             self.assertEqual(code, 1, out)

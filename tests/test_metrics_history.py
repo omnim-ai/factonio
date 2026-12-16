@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -379,10 +379,11 @@ class TestSnapshotStore(unittest.TestCase):
     def test_query_filters_since_limit_and_chronological_order(self):
         from factonio import trail
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             self.assertEqual(trail.query_metric_snapshots(), [])
             self.assertEqual(trail.summarize_metric_snapshots()["total"], 0)
             self.assertFalse(trail.trail_db_path().exists(), "queries must never create trail.db")
+            init_trail_store()  # a fresh install: Workstream start is the only creator of trail.db
 
             _register(home, "acme/api")
             now = time.time()
@@ -555,7 +556,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
         if hasattr(os, "mkfifo"):
             cases.append(("fifo", os.mkfifo, 503))
         for name, make, status in cases:
-            with self.subTest(name), isolated_hermes_home():
+            with self.subTest(name), isolated_hermes_home(fresh=True):
                 path = trail.trail_db_path()
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if make is not None:
@@ -965,7 +966,7 @@ class TestBestEffortLockBudget(unittest.TestCase):
         from factonio.repos import merge_pr
         from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
 
-        with isolated_hermes_home() as home, _no_worker_env():
+        with isolated_hermes_home(fresh=True) as home, _no_worker_env():
             (_register(home, "acme/sample") / ".git").rmdir()  # no readable checkout: the pinned formal_spec gate is skipped
             _seed_kanban_db(home / "kanban.db", time.time())
             db = trail.trail_db_path()
@@ -986,13 +987,14 @@ class TestBestEffortLockBudget(unittest.TestCase):
                 self.assertIn("refusing to land any Change until Factonio's trail.db is restored", res["error"])
                 self.assertFalse([c for c in merged.calls if c[:2] == ["pr", "merge"]])
 
-                # Durable writes still wait for the lock, but only up to a bounded deadline.
+                # Durable writes never create the store (only Workstream start does): they refuse at once.
                 with mock.patch.object(trail, "_DURABLE_DEADLINE_S", 0.3):
                     start = time.monotonic()
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "missing"):
                         trail.log_decision("durable_but_bounded", workstream="t1")
                     self.assertLess(time.monotonic() - start, 2.0)
 
+            init_trail_store()  # Workstream start creates the store on a fresh install
             self.assertIsNotNone(capture_metrics_snapshot(source="merge", workstream="t1"))
             # Once the store is initialized, a held init lock no longer matters at all.
             with _flock_held_by_child(db.with_name(db.name + ".lock")):
@@ -1005,17 +1007,17 @@ class TestBestEffortLockBudget(unittest.TestCase):
         """Regression for the CI flake: slow uncontended cold init must not read as lock contention.
 
         A spent best-effort budget (``lock_budget_s=0``) stands in for a slow CI disk eating 0.75 s
-        in the WAL switch + schema creation; the empty `trail.db` mirrors what earlier refused
-        attempts leave behind.
+        in the schema migration; an unmigrated v1 `trail.db` takes the init lock on its first write (writers
+        never create or initialize a store).
         """
         from factonio import trail
         from factonio.metrics import capture_metrics_snapshot
 
-        with isolated_hermes_home() as home, _no_worker_env():
+        with isolated_hermes_home(fresh=True) as home, _no_worker_env():
             _seed_kanban_db(home / "kanban.db", time.time())
             db = trail.trail_db_path()
             db.parent.mkdir(parents=True, exist_ok=True)
-            db.touch()
+            _make_rollback_v1_store(db)
             lock = db.with_name(db.name + ".lock")
             with _flock_held_by_child(lock), self.assertLogs("factonio.metrics", level="WARNING") as logs:
                 start = time.monotonic()
@@ -1034,7 +1036,7 @@ class TestBestEffortLockBudget(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _seed_kanban_db(home / "kanban.db", time.time())
             wal = home / "wal" / "trail.db"
-            trail.log_decision("seed", db_path=wal)
+            trail.log_decision("seed", db_path=init_trail_store(wal))
             rollback = home / "rollback" / "trail.db"
             _make_rollback_v1_store(rollback)
             for db in (wal, rollback):
@@ -1056,9 +1058,9 @@ class TestBestEffortLockBudget(unittest.TestCase):
             real_open = trail._open
             calls = []
 
-            def spy(path):
+            def spy(path, **kw):
                 calls.append(path)
-                return real_open(path)
+                return real_open(path, **kw)
 
             with _exclusive_txn(db), mock.patch.object(trail, "_BUSY_TIMEOUT_MS", 5), \
                     mock.patch.object(trail, "_open", side_effect=spy):

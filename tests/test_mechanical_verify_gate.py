@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -477,7 +477,7 @@ class TestHistoricalReceiptReadCompat(unittest.TestCase):
         mode = fv.derive_fast_path_from_receipt(r, rigor="standard")
         self.assertEqual((mode["diff_mode"], mode["exploratory_checks_required"]), ("fast_path", False))
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             _log(trail, db, r)
             [gate] = trail.mechanical_verify_from_trail(["t1"], db_path=db)["t1"]
         self.assertEqual((gate["status"], gate["ok"], gate["mechanical_checks"], gate["scenario_symptom_error_count"]),
@@ -510,7 +510,7 @@ class TestMechanicalChecksFailClosedPersisted(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             _log(trail, db, receipt)
             found = trail.find_mechanical_verify_receipt(workstream="t1", repo_slug="acme-sample", target_mode="pr",
                                                             head_sha=SHA, pr_number=pr_number, db_path=db)
@@ -557,7 +557,7 @@ class TestMechanicalChecksFailClosedPersisted(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             _log(trail, db, forged)
             found = trail.find_mechanical_verify_receipt(workstream="t1", repo_slug="acme-sample", target_mode="pr",
                                                             head_sha=SHA, pr_number=1, db_path=db)
@@ -698,7 +698,8 @@ def _log(trail: Any, db: Path, receipt: dict[str, Any], **kw: Any) -> dict[str, 
     kw.setdefault("repo_slug", "acme-sample")
     kw.setdefault("phase", "verify")
     kw.setdefault("why", "Mechanical Verification on the exact head")
-    return trail.log_decision("mechanical_verify", evidence=receipt, result=receipt["status"], db_path=db, **kw)
+    return trail.log_decision("mechanical_verify", evidence=receipt, result=receipt["status"], db_path=init_trail_store(db),
+                              **kw)
 
 
 class TestTrailReceipts(unittest.TestCase):
@@ -734,7 +735,7 @@ class TestTrailReceipts(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             find = dict(workstream="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db)
             legacy = _log(trail, db, _receipt())
             api = _log(trail, db, {**_receipt(), "unit": "api"})
@@ -759,7 +760,7 @@ class TestTrailReceipts(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             local = _receipt(target_mode="local", pr_number=None, branch="feat/x", base_branch="main",
                              ci_gate=_ci(mode="local"))
             row = _log(trail, db, local)
@@ -781,7 +782,7 @@ class TestTrailReceipts(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             row = _log(trail, db, _receipt(), repo_slug="acme/sample")
             self.assertEqual(row["repo_slug"], "acme-sample")
             for slug in ("acme-sample", "acme/sample"):
@@ -842,7 +843,7 @@ class TestTrailAuditSemantics(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             blocked = _log(trail, db, _receipt(gate_loosening={"checked": True, "loosened": True,
                                                                "findings": ["skip_test added"]}),
                            why="Mechanical Verification blocked the PR: gate_loosening / skip_test detected")
@@ -867,7 +868,7 @@ class TestTrailAuditSemantics(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             row = _log(trail, db, {**_receipt(public_errors=["x"]), "skip_gate": True})
             self.assertIn("gate_loosening", self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]))
 
@@ -875,7 +876,7 @@ class TestTrailAuditSemantics(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             row = trail.log_decision("verify_diff", workstream="t1", phase="verify", why="diff rejected",
                                      evidence={"pr_number": 5}, result="fail", db_path=db)
             self.assertIn("unclosed_escalation",
@@ -892,7 +893,7 @@ class TestTrailAuditGateLooseningOverrides(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             row = trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify",
                                      why="Mechanical Verification", evidence=receipt, result=result, db_path=db)
             audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
@@ -932,7 +933,7 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             row = _log(trail, db, failing)
             self.assertEqual(row["result"], "fail")
             kw: dict[str, Any] = {"workstream": "t1", "repo_slug": "acme-sample", "phase": "verify", "why": "resolved"}
@@ -962,7 +963,7 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             row = _log(trail, db, failing, card_id="c1")
             _log(trail, db, _receipt(pr_number=8), card_id="c1")
             kinds = [f["kind"] for f in trail.audit_trail_evidence(workstream="t1", db_path=db)["findings"]
@@ -982,7 +983,7 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            db = home / "trail.db"
+            db = init_trail_store(home / "trail.db")
             row = trail.log_decision("verify_diff", workstream="t1", repo_slug="acme-sample", phase="verify", why="x",
                                      evidence=failing, result="fail", card_id="c1", db_path=db)
             trail.log_decision("verify_diff", workstream="t1", repo_slug="acme-sample", phase="verify", why="y",

@@ -24,7 +24,7 @@ from types import ModuleType
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -917,10 +917,10 @@ class TestWorkstreamModes(unittest.TestCase):
     def test_trail_modes_newest_valid_row_and_read_only(self):
         from factonio import trail
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             db = trail.trail_db_path()
             self.assertEqual(trail.workstream_modes_from_trail(["ws"]), {})
-            self.assertFalse(db.exists())
+            init_trail_store(absent=True)  # the reads above created none: only Workstream start does
             trail.log_decision("start_workstream", workstream="ws", evidence={"mode": "perf"})
             trail.log_decision("start_workstream", workstream="ws", evidence={"mode": "bogus", "kind": "bug"})
             trail.log_decision("start_workstream", workstream="ws-inv", evidence={"mode": "investigate"})
@@ -1002,7 +1002,7 @@ class TestWorkstreamModes(unittest.TestCase):
     def test_cards_never_create_kanban_trail_or_runs(self):
         from factonio import metrics
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             data_dir = home / "plugin-data"
             client = _api()
             for url in ("/api/plugins/factonio/cards", "/api/plugins/factonio/cards?workstream=ws-x",
@@ -1080,10 +1080,10 @@ class TestWorkstreamEnrichment(unittest.TestCase):
     def test_workstream_repos_newest_public_slug_and_read_only(self):
         from factonio import trail
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             db = trail.trail_db_path()
             self.assertEqual(trail.workstream_repos_from_trail(["ws"]), {})
-            self.assertFalse(db.exists())
+            init_trail_store(absent=True)  # the reads above created none: only Workstream start does
             trail.log_decision("start_workstream", workstream="ws", repo_slug="acme-old")
             trail.log_decision("start_workstream", workstream="ws", repo_slug="acme-api")
             trail.log_decision("start_workstream", workstream="ws", repo_slug="")
@@ -1107,10 +1107,10 @@ class TestWorkstreamEnrichment(unittest.TestCase):
     def test_merged_prs_match_exclude_dedupe_sort_and_withhold_barrier(self):
         from factonio import trail
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             db = trail.trail_db_path()
             self.assertEqual(trail.merged_prs_from_trail(["ws-a"]), {})
-            self.assertFalse(db.exists())
+            init_trail_store(absent=True)  # the reads above created none: only Workstream start does
             self._merge(trail, 5, workstream="ws-a")                       # by workstream
             self._merge(trail, 5, workstream="ws-a")                       # duplicate
             self._merge(trail, 5, workstream="ws-a", repo="ACME/api")      # case-insensitive duplicate
@@ -1220,7 +1220,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self.assertEqual((ws["ws-web"]["max_retries"], ws["acme-api-i1"]["max_retries"]), (None, 5))
 
     def test_cards_api_fail_closed_on_corrupt_stores(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             _seed_pr_cards(home / "kanban.db", time.time(), [("t_api", "acme-api-i1",
                                                               {"repo": "acme/api", "pr_number": 7})])
             data_dir = home / "plugin-data" / "factonio"
@@ -2035,7 +2035,7 @@ class TestInvestigationReportApi(unittest.TestCase):
         import shutil
         from unittest import mock
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             client = _api()
             outside = home / "outside"
             (outside / "ws-a").mkdir(parents=True)
@@ -3081,7 +3081,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
         from factonio import metrics, trail
 
         now = time.time()
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             db = home / "kanban.db"
             _seed_unit_cards(db, [{"id": "t_1", "body": "legacy\n", "runs": [{}]}], now)
             before = db.read_bytes()
@@ -3462,12 +3462,12 @@ class TestDashboardRetryLimitsAndBuildPhase(unittest.TestCase):
 
         url = "/api/plugins/factonio/trail/decisions"
         ok = {"decision": "approve_build", "why": "Looks right", "confirmed": True}
-        with isolated_hermes_home():
+        with isolated_hermes_home(fresh=True):
             client = _api()
             for bad in ("BUILD", "Build", "bogus", "verify-code", " build", "implement"):
                 with self.subTest(phase=bad):
                     self.assertEqual(client.post(url, json={**ok, "phase": bad}).status_code, 422)
-            self.assertFalse(trail.trail_db_path().exists())
+            init_trail_store(absent=True)  # the reads above created none: only Workstream start does
             res = client.post(url, json={**ok, "phase": "build"})
             self.assertEqual(res.status_code, 201, res.text)
             self.assertEqual(res.json()["decision"]["phase"], "build")
