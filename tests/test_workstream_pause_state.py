@@ -1086,6 +1086,52 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                 A.pause_workstream(WS)
             self.assertEqual((_work_board(), _open_holds(), _rows("pause_workstream")), (before, [], []))
 
+    def _assert_refused_unchanged(self, pattern: str, **patches: Any) -> None:
+        """A first and a repeated pause each refuse with state_unknown matching ``pattern`` while ``patches``
+        (``target=side_effect``) apply: the first changes nothing, the repeated one keeps the recorded hold."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator import pause_actions as A
+
+        with isolated_hermes_home(stores=True):
+            with _board() as conn:
+                queued = _create(conn, "[build] queued")
+            for repeated in (False, True):
+                if repeated:
+                    A.pause_workstream(WS)
+                    with _board() as conn:
+                        late = _create(conn, "[build] created after the pause")
+                before, holds, rows = _work_board(), _open_holds(), len(_rows("pause_workstream"))
+                with self.subTest(repeated=repeated), contextlib.ExitStack() as stack:
+                    for target, effect in patches.items():
+                        owner = kb if target == "link_tasks" else A
+                        stack.enter_context(mock.patch.object(owner, target, side_effect=effect))
+                    with self.assertRaisesRegex(StateUnknown, pattern) as refused:
+                        A.pause_workstream(WS)
+                    self.assertEqual((refused.exception.blocked_by, refused.exception.workstream),
+                                     ("state_unknown", WS))
+                self.assertEqual((_work_board(), _open_holds(), len(_rows("pause_workstream"))),
+                                 (before, holds, rows))
+                self.assertEqual(_status(queued), "todo" if repeated else "ready")
+            self.assertEqual((_status(late), A.pause_workstream(WS)["held"]), ("ready", [queued, late]))
+
+    def test_an_unreadable_pending_decision_count_refuses_before_the_hold(self):
+        """Regression (Code Check reject t_2cec5840, spec pause step 1): pending decisions that cannot be read are
+        unknown pause evidence; pause refuses with state_unknown and changes nothing."""
+        for fault in (sqlite3.OperationalError("database is locked (pending decision read)"),
+                      OSError(5, "Input/output error")):
+            with self.subTest(fault=type(fault).__name__):
+                self._assert_refused_unchanged("state_unknown: .*pending decisions.*(database is locked|Input/out)",
+                                               needs_you_total=fault)
+
+    def test_a_board_error_while_holding_refuses_state_unknown_naming_the_board(self):
+        """Regression (Code Check reject t_2cec5840, spec pause steps 3 and 4): a store error while the hold is
+        applied is state_unknown naming kanban.db; a first pause undoes its hold, a repeated one keeps it."""
+        for fault in (sqlite3.OperationalError("database is locked (link)"), OSError(5, "Input/output error")):
+            with self.subTest(fault=type(fault).__name__):
+                self._assert_refused_unchanged("state_unknown: the board kanban.db is unreadable", link_tasks=fault)
+
     def test_an_uninitialized_trail_is_refused_and_never_initialized(self):
         """Regression (Code Check reject at 070423bd): pause and resume append only to an initialized Trail; an
         empty file or a schema-less SQLite file in its place is state_unknown, gets no schema, and pause's hold

@@ -84,12 +84,15 @@ def _epoch_iso(value: Any) -> Optional[str]:
     return iso(datetime.fromtimestamp(value, timezone.utc))
 
 
-def _pending_decisions(workstream: str) -> Optional[int]:
-    """The Workstream's needs-you count from the served read model, ``None`` when it cannot be read."""
+def _pending_decisions(workstream: str, *, strict: bool = False) -> Optional[int]:
+    """The Workstream's needs-you count from the served read model. When it cannot be read: `StateUnknown` if
+    ``strict`` (pause evidence), else ``None`` (resume refuses an unknown count in `resume_plan`)."""
     try:
         return needs_you_total(workstream)
-    except Exception:
-        return None
+    except Exception as exc:
+        if not strict:
+            return None
+        raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
 
 
 def _forge_rows(workstream: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -172,11 +175,12 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
         return _locked_pause(conn, workstream, clean_why, actor)
 
 
-def _pause_evidence(workstream: str, board: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
-    """What the pause reports from the Decision Trail, read before the hold so its failure changes nothing."""
+def _pause_evidence(workstream: str, board: Optional[str], tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the pause reports from the Decision Trail, read before the hold so its failure changes nothing: any
+    piece that cannot be read is `StateUnknown`."""
     with store_errors(workstream):
         forge = _forge_rows(workstream, tasks)
-    return {"workstream": workstream, "board": board, "pending_decisions": _pending_decisions(workstream),
+    return {"workstream": workstream, "board": board, "pending_decisions": _pending_decisions(workstream, strict=True),
             "forge_operations": forge}
 
 
@@ -199,9 +203,8 @@ def _held_now(conn: sqlite3.Connection, workstream: str, refused: Mapping[str, s
 def _paused_elsewhere(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any]) -> dict[str, Any]:
     """A pause another board holds: this board holds nothing for it."""
     tasks = workstream_tasks(conn, workstream)
-    return {"ok": True, "workstream": workstream, "paused": True, "already_paused": True, "decision_id": row["id"],
-            "board": row_board(row), "running": running_cards(tasks), "held": [],
-            "pending_decisions": _pending_decisions(workstream), "forge_operations": _forge_rows(workstream, tasks)}
+    return {"ok": True, "paused": True, "already_paused": True, "decision_id": row["id"],
+            **_pause_evidence(workstream, row_board(row), tasks), "running": running_cards(tasks), "held": []}
 
 
 def _undo_first_hold(conn: sqlite3.Connection, workstream: str, cause: str) -> None:
@@ -233,8 +236,13 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     evidence = _pause_evidence(workstream, board, tasks)  # every Trail read before the hold changes anything
     decision_id = str(row["id"]) if state["paused"] else new_decision_id()
     try:
-        refused = hold_cards(conn, workstream, decision_id)
-    except Exception as exc:
+        with board_errors(workstream):
+            refused = hold_cards(conn, workstream, decision_id)
+    except StateUnknown as exc:  # a store failed: a first pause undoes its hold, a recorded pause keeps it
+        if not state["paused"]:
+            _undo_first_hold(conn, workstream, str(exc))
+        raise
+    except Exception as exc:  # not a store failure (Hermes refused or crashed): a plain refusal
         if state["paused"]:  # the row stands, so the creation gate is closed; only the owner re-applies the hold
             return _refused(workstream, f"The pause {row['id']} is recorded, so Factonio creates no Card, but holding "
                             f"the queued Cards failed ({exc}); run `hermes factonio pause {workstream}` again.",
