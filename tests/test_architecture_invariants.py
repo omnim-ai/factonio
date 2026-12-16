@@ -434,6 +434,8 @@ class TestSingleSources(unittest.TestCase):
         self.assertEqual(callers("specialist_review"), ["repos.countersign", "repos.publish_change",
                                                          "repos.publish_merge", "repos.specialist_gate"])
         self.assertEqual(callers("specialist_status"), ["entrypoints.commands_specialists"])
+        # The `/v2` projection serves the same decision through the same reader (lent read snapshots).
+        self.assertEqual(callers("specialist_reviews"), ["projections.specialists"])
         self.assertEqual(callers("countersign_expectation"), ["repos.countersign", "repos.specialist_gate"])
         self.assertEqual(callers("covering_specialist_countersign_id"), ["repos.countersign",
                                                                           "repos.specialist_gate"])
@@ -791,6 +793,8 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "metrics.build_progress": frozenset(),
     "verification.land_gate": frozenset(),
     "verification.deferred_criteria": frozenset(),
+    "verification.findings_ledger": frozenset(),
+    "verification.rounds": frozenset(),
 }
 
 
@@ -1119,6 +1123,17 @@ class TestQualityFloor(unittest.TestCase):
                          "tools/mutation_check.py"} <= tools, tools)
         self.assertEqual(sorted(t for t in tools if t not in files and t.split("/")[0] not in files), [])
 
+    def test_full_verification_is_explicit_and_desktop_tests_stay_required(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.full_suite", ci)
+        self.assertIn('suite+=(--full)', ci)
+        self.assertIn('tools/run_tests.py "${suite[@]}"', ci)
+        self.assertIn('cold_sidebar_probe.py --scale proposal', ci)
+        self.assertIn('sidebar_history_probe.py measure --scale contract', ci)
+        hooks = json.loads((ROOT / ".factonio/harness.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertTrue(any(h["command"] == "bun run desktop:test" and not h["optional"] for h in hooks))
+        self.assertNotIn("run: bun run desktop:test", ci)
+
     def test_ci_and_required_harness_hooks_run_the_floor_without_extra_arguments(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for cmd in ("uvx ruff check .", "uvx mypy"):
@@ -1253,8 +1268,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
               "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "v2_taxonomy",
               "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
-              "v2_unit_rail", "projection_store"),
-    **_domain("desktop-ui", "desktop_plugin"),
+              "v2_unit_rail", "projection_store", "v2_specialists"),
+    **_domain("desktop-ui", "desktop_plugin", "desktop_rail_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
@@ -1265,26 +1280,29 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
-              "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env",
+              "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env", "mypy_cache_slots",
               "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache",
               "storage_diagnostics", "harness_schema_v4", "harness_schema_v4_core", "starter_helpers",
               "stateful_core_audit", "harness_gap_report", "feature_flags",
               "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening",
-              "harness_init_declared_starters", "host_contention"),
+              "harness_init_declared_starters", "host_contention", "mv_failure_evidence", "checked_directory"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding"),
-    **_domain("orchestrator", "define_executable_tests", "journey_receipts", "mechanical_verify_gate", "orchestrator_and_repos",
-              "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes", "workstream_done"),
+    **_domain("orchestrator", "define_executable_tests", "define_use_cases", "journey_receipts", "mechanical_verify_gate",
+              "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel",
+              "workstream_modes", "workstream_done", "findings_ledger", "verify_reports"),
     **_domain("plugin", "plugin_registration"),
-    **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood"),
+    **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy",
+              "owner_release_workflows"),
     **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
-              "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc"),
+              "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
+              "specialist_examples"),
     **_domain("setup", "profile_and_models", "specialist_reviewers"),
-    **_domain("skills", "skill_debias_behavior", "skill_debias_build_code"),
+    **_domain("skills", "skill_debias_behavior", "skill_debias_build_code", "skill_outcome_guidance"),
     **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),
 }
 # Legacy single-PR / regression files: new tests go into the owning domain suite, so these never grow.

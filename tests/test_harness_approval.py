@@ -215,13 +215,9 @@ class TestCommandDigest(unittest.TestCase):
         self.assertFalse(evaluate_approval_match(digest, record, required_commands=[["make", "arch"]])[0])
 
 
-# The live schema-v4 dogfood harness digest (its four report hooks included); update it only when `.factonio/`
+# The live schema-v4 dogfood harness digest (including report hooks); update it only when `.factonio/`
 # intentionally changes an auto-executed command or a hook `report`.
-DOGFOOD_DIGEST = "5815b84307cf6f71009c37ae5ba3d6b316733bf032f8c3859c1790009a638c2c"
-# The active cold sidebar journeys hook is the documented example verbatim (`tests/test_journey_dogfood.py` pins
-# live == example); the digest normalizes it to sorted journeys and empty thresholds.
-_COLD_SIDEBAR = json.loads((PLUGIN_ROOT / "docs" / "examples" / "journey-contracts" / "factonio-cold-sidebar.json")
-                           .read_text(encoding="utf-8"))
+DOGFOOD_DIGEST = "8a0039ae672a6b68b79075c9f80ba6773cc8a6b5b4c5e80234448350aabcd8aa"
 # The synthetic report-free `MANIFEST` digest, pinned so report support never moves report-free harnesses.
 REPORT_FREE_MANIFEST_DIGEST = "8a4810bb631642c3287bdd6658cdaea5d282353543b838dc0795582a5cd7b036"
 _SARIF_ZERO_ERRORS = {"max_error_count": 0.0, "max_note_count": None, "max_total_count": None, "max_warning_count": None}
@@ -237,10 +233,6 @@ DOGFOOD_HOOK_REPORTS = [
                 "thresholds": {"max_duration_ms": None, "max_error_spans": 0.0, "max_orphan_spans": 0.0,
                                "max_p95_duration_ms": None, "min_spans": 1.0},
                 "required_attributes": ["factonio.phase", "service.name"]}},
-    {"hook": "journeys-cold-sidebar",
-     "command": "python3 tools/journeys/cold_sidebar_probe.py --scale proposal --out build/factonio/journeys/cold-sidebar.json",
-     "report": {"parser": "journey_perf", "path": "build/factonio/journeys/cold-sidebar.json", "thresholds": {},
-                "journeys": sorted(_COLD_SIDEBAR["report"]["journeys"], key=lambda j: j["id"])}},
 ]
 REPORT = {"parser": "sarif", "path": "out/lint.sarif"}
 
@@ -1101,7 +1093,7 @@ class TestHardenedBoundaries(unittest.TestCase):
 
 
 def _worktree_harness(home: Path) -> tuple[Path, Path]:
-    """``(registered checkout, linked Worktree)``: a registered `acme/svc` with a v3 `node` harness
+    """``(registered checkout, linked Worktree)``: a registered `acme/svc` with a v3 `node` + `python` harness
     (``TURBO_CACHE_DIR`` opted out) whose one setup step drops ``setup-env.json`` (its environment) in the checkout."""
     from factonio.harness import bootstrap_verify_harness
     from factonio.harness.schema import migrate_manifest
@@ -1111,7 +1103,7 @@ def _worktree_harness(home: Path) -> tuple[Path, Path]:
     path = repo / ".factonio" / "harness.json"
     manifest = migrate_manifest(as_v2_manifest(json.loads(path.read_text(encoding="utf-8"))))
     dump = "import json, os; json.dump(dict(os.environ), open('setup-env.json', 'w'))"
-    manifest.update(stack=["node"], cache_env={"TURBO_CACHE_DIR": None},
+    manifest.update(stack=["node", "python"], cache_env={"TURBO_CACHE_DIR": None},
                     setup_steps=[{"cwd": ".", "argv": [sys.executable, "-c", dump]}])
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     _write(repo, ".gitignore", "setup-env.json\n")
@@ -1157,10 +1149,12 @@ class TestWorktreeHydration(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertEqual(set(env), {"ok", "repo", "approval_key", "cache_root", "env", "omitted", "warnings"})
             self.assertEqual((env["approval_key"], env["omitted"], env["warnings"]),
-                             ("repo:acme-svc", {"NPM_CONFIG_CACHE": "slotted", "TURBO_CACHE_DIR": "opt_out"}, []))
+                             ("repo:acme-svc", {"MYPY_CACHE_DIR": "slotted", "NPM_CONFIG_CACHE": "slotted",
+                                                "TURBO_CACHE_DIR": "opt_out"}, []))
             self.assertEqual(env["env"]["COREPACK_HOME"], os.path.join(env["cache_root"], "corepack"))
             self.assertTrue(Path(env["env"]["COREPACK_HOME"]).is_dir())
-            self.assertFalse({"NPM_CONFIG_CACHE", "TURBO_CACHE_DIR"} & set(env["env"]))
+            self.assertFalse({"MYPY_CACHE_DIR", "NPM_CONFIG_CACHE", "TURBO_CACHE_DIR"} & set(env["env"]))
+            self.assertEqual(env["env"]["RUFF_CACHE_DIR"], os.path.join(env["cache_root"], "ruff"))
             code, text, _ = run("harness", "env", str(wt))
             self.assertEqual(text.count("export "), len(env["env"]))
             shown = subprocess.run(["sh", "-c", 'eval "$1"; printf %s "$COREPACK_HOME"', "sh", text],
@@ -1173,6 +1167,8 @@ class TestWorktreeHydration(unittest.TestCase):
             seen = json.loads((wt / "setup-env.json").read_text(encoding="utf-8"))
             self.assertEqual(seen["COREPACK_HOME"], env["env"]["COREPACK_HOME"])
             self.assertEqual(seen["NPM_CONFIG_CACHE"], os.path.join(env["cache_root"], "npm", "slot-0"))
+            self.assertEqual(seen["MYPY_CACHE_DIR"], os.path.join(env["cache_root"], "mypy", "slot-0"))
+            self.assertEqual(seen["RUFF_CACHE_DIR"], env["env"]["RUFF_CACHE_DIR"])
             self.assertNotIn("TURBO_CACHE_DIR", seen)
             self.assertFalse((repo / "setup-env.json").exists())
 

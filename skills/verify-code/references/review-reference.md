@@ -58,7 +58,7 @@ A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) car
 - **Specification fidelity:** check every requirement and non-goal in `spec.md` against the diff. Flag missing requirements or unrequested scope creep.
 - **Correctness and edge cases:** trace boundary values, error paths, concurrency/race conditions, resource cleanup, and backwards compatibility.
 - **Security and hygiene:** check for secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, or bypassed validation.
-- **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths. Also flag test bloat:
+- **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths. Also note test bloat (non-blocking):
   - a gratuitous per-PR test file when an owning domain suite already covers the subsystem (unless `spec.md` names a new file for a new subsystem or a `repro/` destination);
   - duplicated fixtures or setup copied instead of reusing the Repository's shared fixtures;
   - cross-layer re-testing: the same pure-core rule asserted again through a thin shell (CLI, HTTP, UI) when the core already pins it; shell tests should prove wiring only.
@@ -92,7 +92,7 @@ For every defect, check whether it exists on the base branch: check out `origin/
 
 ### Comment-slop and lint-suppression audit
 
-Flag added comments that narrate code, retell debugging history, or describe removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a one-line justification.
+Flag added comments that narrate code, retell debugging history, or describe removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a justification.
 
 `MUST KILL` rule: a comment that explains a surprise in *our own* code, or claims `IMPORTANT` / `do not remove`, is a finding tagged `MUST KILL`. The fix is to reshape the code so the surprise disappears, or to encode the invariant structurally (a type, a test, or a lint rule that fails when it is broken) and only then delete the comment. Deleting the comment alone is not a fix. Keep only license headers, public API contracts, issue/RFC links, and external constraints we cannot reshape.
 
@@ -206,7 +206,7 @@ For example, a Python Repository (cite the Repository's own runner, such as `npm
 ```json
 {
   "phase": "verify-code",
-  "verdict": "pass",
+  "verdict": "reject",
   "repo": "owner/repo",
   "pr_number": 42,
   "head_sha": "<40-char commit sha>",
@@ -219,6 +219,8 @@ For example, a Python Repository (cite the Repository's own runner, such as `npm
   ],
   "findings": [
     {
+      "rule": "retries back off up to max_delay_seconds",
+      "kind": "code",
       "severity": "blocking",
       "location": "src/webhooks.py:84",
       "issue": "Retry delay overflows when attempt > 30.",
@@ -226,6 +228,10 @@ For example, a Python Repository (cite the Repository's own runner, such as `npm
       "attribution": "introduced by PR",
       "fix": "Cap backoff at max_delay_seconds before exponentiation."
     }
+  ],
+  "coverage": {"checked": ["backoff() for attempts 0-40", "send_webhook retry path"], "unchecked": ["live forge delivery"]},
+  "prior_findings": [
+    {"id": "t_a1b2c3#1", "status": "fixed", "evidence": "python3 -m pytest tests/test_webhooks.py -k timeout -q -> 3 passed"}
   ]
 }
 ```

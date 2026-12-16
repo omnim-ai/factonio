@@ -6,8 +6,8 @@ Drives the capture harness only with the browser's own key events (CDP `Input.di
 shim, the host's real React reconciler (`--react real`, after `bun install`), or both, and prints a JSON report:
 
 * `journeys`: the open Unit's keyboard-only verification flow at a narrow (320px) and a wide (560px) pane: Tab to the
-  AI Verification stage, Enter, Tab to `Earlier rounds`, Enter, Space, Space (never refocused), a data refresh plus
-  live-clock re-renders with the focus still visible on it, then Escape back to the stage row.
+  AI Verification stage, Enter, Space, Space (never refocused), a data refresh plus live-clock re-renders with the
+  focus still visible on it, Tab to its `AI Verification in dashboard` link, then Escape back to the stage row.
 * `controls`: a fixed fixture of the focus outcomes a reconciler decides: a re-rendered control keeps focus (also with
   changed props or a keyed sibling inserted before it); a removed, re-keyed or re-parented control, or a deliberate
   blur, leaves it on `BODY`; an effect's intentional move wins; a disabled control and a focused node outside the
@@ -283,8 +283,8 @@ def _is_stage(f: dict[str, Any]) -> bool:
     return f["action"] == "stage" and f["stage"] == "ai_verification"
 
 
-def _is_earlier(f: dict[str, Any]) -> bool:
-    return f["action"] == "earlier-rounds"
+def _is_detail_link(f: dict[str, Any]) -> bool:
+    return f["tag"] == "A" and f["peek"] == "ai_verification" and str(f["label"]).startswith("AI Verification in dashboard")
 
 
 def _visible(f: dict[str, Any]) -> bool:
@@ -322,19 +322,18 @@ def run_journey(page: CdpPipe, base: str, scene: str, pane: int) -> list[dict[st
             break
     record("Enter opens AI Verification", f, _is_stage(f) and f["expanded"] == "true" and f["peek"] == "ai_verification" and _visible(f),
            presses=presses)
-    tabs, f = _tab_until(page, _is_earlier, 40)
-    record("Tab to Earlier rounds", f, _is_earlier(f) and f["expanded"] == "false" and _visible(f), tabs=tabs)
-    for step, key, expanded in (("Enter opens Earlier rounds", "Enter", "true"), ("Space closes Earlier rounds", "Space", "false"),
-                                ("Space reopens Earlier rounds", "Space", "true")):
-        page.press(key)
+    for step, expanded in (("Space closes AI Verification", "false"), ("Space reopens AI Verification", "true")):
+        page.press("Space")
         f = page.focus()
-        record(step, f, _is_earlier(f) and f["expanded"] == expanded and _visible(f))
+        record(step, f, _is_stage(f) and f["expanded"] == expanded and _visible(f))
     calls = f["rest_calls"]
     page.settle(2300)
     page.evaluate(REFRESH_JS)
     f = page.focus()
     record("Focus stays visible through live ticks and a data refresh", f,
-           _is_earlier(f) and f["expanded"] == "true" and _visible(f) and f["rest_calls"] > calls, refetched=f["rest_calls"] - calls)
+           _is_stage(f) and f["expanded"] == "true" and _visible(f) and f["rest_calls"] > calls, refetched=f["rest_calls"] - calls)
+    tabs, f = _tab_until(page, _is_detail_link, 40)
+    record("Tab to AI Verification in dashboard", f, _is_detail_link(f) and _visible(f), tabs=tabs)
     page.press("Escape")
     f = page.focus()
     record("Escape returns to the AI Verification stage", f, _is_stage(f) and f["expanded"] == "false" and f["peek"] is None and _visible(f))
@@ -371,7 +370,7 @@ GEOMETRY_JS = r"""(() => {
   const peek = body?.querySelector('.fc2-sp-peek[data-stage="ai_verification"]') ?? null;
   const row = body?.querySelector('[data-action="stage"][data-stage="ai_verification"]') ?? null;
   const edge = rail.getBoundingClientRect();
-  const clipped = [...rail.querySelectorAll('button, a, .fc2-ln, .fc2-lanes-h, .fc2-sp-cells, .fc2-cell')].filter(el => {
+  const clipped = [...rail.querySelectorAll('button, a, .fc2-ln, .fc2-urow-sub, .fc2-sp-cells, .fc2-cell')].filter(el => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && (r.left < edge.left - 0.5 || r.right > edge.right + 0.5);
   }).map(el => el.dataset.action || el.className);
@@ -422,6 +421,152 @@ def run_clocks(page: CdpPipe, base: str, pane: int, wait_ms: int = 2200) -> dict
         page.settle(wait_ms)
         out[f"{where}@{wait_ms}"] = page.evaluate(f"{TIMERS_JS}({json.dumps(where)})")
     return out
+
+
+# The whole rail with every stage detail open: rendered strings (text, `title`, `aria-label`) holding a retired word,
+# each Unit's visible stock spinners (`[unit key, served state, spinners]`) and the overflow link's text.
+SWEEP_JS = r"""(async () => {
+  // The shim renderer rebuilds the DOM on each render: query the rail afresh after every click.
+  for (let i = 0; i < 40; i++) {
+    const shut = document.querySelector('.fc2-rail [data-action="stage"][aria-expanded="false"]');
+    if (!shut) break;
+    shut.click();
+    await new Promise(r => setTimeout(r, 60));
+  }
+  const rail = document.querySelector('.fc2-rail');
+  const said = [rail.innerText, ...[...rail.querySelectorAll('[title], [aria-label]')].flatMap(el => [el.getAttribute('title'), el.getAttribute('aria-label')])];
+  const shown = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  return { banned: said.filter(t => t && /Failed|Consensus Reject|Review rejection/.test(t)), more: rail.querySelector('.fc2-rail-more')?.textContent.trim() ?? null,
+    units: [...rail.querySelectorAll('li.fc2-u')].map(u => [u.dataset.unit, u.dataset.state, [...u.querySelectorAll('[data-glyph="spinner"]')].filter(shown).length]) };
+})()"""
+
+
+def run_sweep(page: CdpPipe, base: str, scene: str, pane: int) -> dict[str, Any]:
+    """`SWEEP_JS` over the sidebar `scene` (empty: the default sidebar) at `pane` px."""
+    page.goto(f"{base}/__harness/sidebar.html?pane={pane}" + (f"&scene={scene}" if scene else ""))
+    return {"scene": scene, "pane": pane, **page.evaluate(SWEEP_JS)}
+
+
+# The rail held to `height` px; with `grow`, every Needs you card and fold opened. Boxes of the bar, the stack and
+# the pane at the top and scrolled to the end; the stack's last action focused (kept inside the stack's own visible
+# box); then, from the end, `Show unit` and the box of the focused Unit toggle it reveals.
+PINNED_JS = r"""(async (height, grow) => {
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const q = s => document.querySelector(s);
+  const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
+  const read = () => { const rail = q('.fc2-rail'), needs = q('.fc2-needs');
+    return { scroll: rail.scrollTop, rail: box(rail), head: box(q('.fc2-rail-head')), needs: box(needs),
+      position: getComputedStyle(needs).position, inner: [needs.scrollHeight, needs.clientHeight] }; };
+  q('.fc2-rail').style.height = `${height}px`;
+  await wait(150);
+  // The shim renderer rebuilds the DOM on each render: query afresh after every click.
+  for (let i = 0; grow && i < 20; i++) {
+    const shut = q('.fc2-needs :is([data-action="toggle-item"], [data-action="fold-needs"])[aria-expanded="false"]');
+    if (!shut) break;
+    shut.click();
+    await wait(100);
+  }
+  const top = read();
+  q('.fc2-rail').scrollTop = 1e6;
+  await wait(150);
+  const end = read();
+  const actions = [...q('.fc2-needs').querySelectorAll('button, a[href]')];
+  actions[actions.length - 1].focus();
+  await wait(150);
+  const last = { focused: document.activeElement?.closest('.fc2-needs') !== null, box: box(document.activeElement), needs: box(q('.fc2-needs')) };
+  const show = q('.fc2-needs [data-action="show-unit"]');
+  if (!show) return { top, end, last, shown: null };
+  q('.fc2-rail').scrollTop = 1e6;
+  await wait(150);
+  show.click();
+  await wait(300);
+  const el = document.activeElement;
+  return { top, end, last, shown: { action: el?.dataset.action ?? null, box: box(el), needs: box(q('.fc2-needs')), rail: box(q('.fc2-rail')) } };
+})"""
+
+
+def run_pinned(page: CdpPipe, base: str, scene: str, pane: int, height: int, grow: bool = False) -> dict[str, Any]:
+    """`PINNED_JS` over the sidebar `scene` (empty: the default sidebar) at `pane` px wide and `height` px tall."""
+    page.goto(f"{base}/__harness/sidebar.html?pane={pane}" + (f"&scene={scene}" if scene else ""))
+    return {"scene": scene, "pane": pane, "height": height, **page.evaluate(f"{PINNED_JS}({height}, {json.dumps(grow)})")}
+
+
+# Counts each Escape keydown that reaches the document unhandled (neither stopped nor prevented): the host's share.
+HOST_ESCAPES_JS = r"""(() => { window.__fcHostEsc = 0;
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented) window.__fcHostEsc++; }); })()"""
+# The open units and workstreams (other levels Escape must leave alone) and the host's Escape count.
+LEVELS_JS = r"""({ units: document.querySelectorAll('[data-action="toggle-unit"][aria-expanded="true"]').length,
+  workstreams: document.querySelectorAll('[data-action="toggle-ws"][aria-expanded="true"]').length,
+  host: window.__fcHostEsc })"""
+
+
+def run_stage_escape(page: CdpPipe, base: str, scene: str, pane: int) -> dict[str, dict[str, Any]]:
+    """Real Escape on the open AI Verification stage: from its own row, then from its detail's link, then once more on
+    the closed row; each step's focus and the open levels / host Escape count around it."""
+    page.goto(f"{base}/__harness/sidebar.html?scene={scene}&pane={pane}")
+    page.evaluate(HOST_ESCAPES_JS)
+    _tab_until(page, _is_stage, 120)
+
+    def opened() -> None:
+        for _ in range(2):
+            if page.focus()["expanded"] == "true":
+                return
+            page.press("Enter")
+
+    def escape() -> dict[str, Any]:
+        was, before = page.focus(), page.evaluate(LEVELS_JS)
+        page.press("Escape")
+        return {"was": was, "focus": page.focus(), "before": before, "after": page.evaluate(LEVELS_JS)}
+
+    opened()
+    out = {"row": escape()}
+    opened()
+    _tab_until(page, _is_detail_link, 40)
+    out["detail"] = escape()
+    out["closed"] = escape()
+    return out
+
+
+# After each Tab that lands inside `Needs you`, a full (synchronous) re-render, then the focused control's box against
+# the stack's: at once (before any observer re-measures) and once settled.
+STACK_TAB_JS = r"""(async () => {
+  const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; };
+  const read = () => { const a = document.activeElement, needs = document.querySelector('.fc2-needs');
+    return { label: (a?.textContent ?? '').trim().slice(0, 40), inside: !!a?.closest('.fc2-needs'), box: box(a), needs: box(needs),
+      scroll: needs.scrollTop, capped: needs.scrollHeight > needs.clientHeight }; };
+  if (!document.activeElement?.closest('.fc2-needs')) return null;
+  (await import('react')).__rerender();
+  const now = read();
+  await new Promise(r => setTimeout(r, 150));
+  return [now, read()];
+})()"""
+OPEN_NEEDS_JS = r"""(async () => {
+  for (let i = 0; i < 20; i++) {
+    const shut = document.querySelector('.fc2-needs :is([data-action="toggle-item"], [data-action="fold-needs"])[aria-expanded="false"]');
+    if (!shut) break;
+    shut.click();
+    await new Promise(r => setTimeout(r, 100));
+  }
+  document.activeElement?.blur();
+})()"""
+
+
+def run_stack_tab(page: CdpPipe, base: str, pane: int, height: int, limit: int = 60) -> list[dict[str, Any]]:
+    """The default sidebar in a `height` px viewport, every Needs you item open, Tab-traversed: one `STACK_TAB_JS` row per
+    focused control inside the stack, read at once and settled after a re-render."""
+    page.send("Emulation.setDeviceMetricsOverride", {"width": 1200, "height": height, "deviceScaleFactor": 1, "mobile": False})
+    try:
+        page.goto(f"{base}/__harness/sidebar.html?pane={pane}")
+        page.evaluate(OPEN_NEEDS_JS)
+        rows = []
+        for _ in range(limit):
+            page.press("Tab", settle_ms=40)
+            pair = page.evaluate(STACK_TAB_JS)
+            if pair is not None:
+                rows.extend(pair)
+        return rows
+    finally:
+        page.send("Emulation.clearDeviceMetricsOverride")
 
 
 def probe(react: str, chrome: str) -> dict[str, Any]:

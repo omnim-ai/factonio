@@ -24,7 +24,7 @@ Define is done when Build can start without guessing product requirements and Co
 - **Evidence over ritual:** support each consequential decision with evidence; supplied evidence stands unless contradicted. A small change needs no invented alternative, probe or extra Unit.
 - **Boundary discipline:** each Unit owns its state behind a narrow interface; validate at the boundary.
 - **Smallest change, deletion bias:** reuse beats a parallel path; new abstractions need a second concrete caller.
-- **Build the Lever:** plan a recurring manual check as a test or Harness hook.
+- **Build the Lever:** a recurring manual check may earn a test or Harness hook.
 - **Idempotency:** every Unit is safe to re-run.
 - **Minimize Reader Load:** `spec.md` for a zero-context reader: short sections, concrete paths, each rule stated as its target behaviour (a prohibition only as a hard guardrail, paired with its target).
 - **"No is an acceptable answer":** for an unsafe, solved, contradicted or not-worth-its-cost request, say so with evidence and an alternative (`needs_input`).
@@ -44,7 +44,7 @@ Define is done when Build can start without guessing product requirements and Co
 
 State the proposed direction, its boundaries and each material trade-off; record a rejected alternative only when one exists.
 
-**API & client work:** when a Workstream adds or modifies an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, load [references/api-and-client-design.md](references/api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add `### API & Client Contract` to `spec.md` (behavior, failures, compatibility), and pair it with observable `acceptance.md` checks and prose edge-case Holdouts.
+**API & client work:** when a Workstream changes an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, load [references/api-and-client-design.md](references/api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add `### API & Client Contract` to `spec.md` (behavior, failures, compatibility), and pair it with observable `acceptance.md` checks and prose edge-case Holdouts.
 
 **Done when** `spec.md` (or the report) states the direction and each material trade-off.
 
@@ -59,7 +59,7 @@ State the proposed direction, its boundaries and each material trade-off; record
 
 ### 1d. Core vs. Shell and Verification Rung
 
-- **Core vs. Shell (Humble Object):** when a Unit adds or moves domain logic, name the **single** backend pure decision core (no I/O, deterministic) and the thin I/O shell that only gathers inputs, calls the core and renders; frontend helper dirs hold presentation formatting only, never a second domain core. **Deep-module guardrail:** reject ceremonial single-implementation interfaces, pass-through wrappers and micro-function splitting.
+- **Core vs. Shell (Humble Object):** when a Unit adds or moves domain logic, name the **single** backend pure decision core and the thin I/O shell that only gathers inputs, calls the core and renders; frontend helper dirs hold presentation formatting only, never a second domain core. **Deep-module guardrail:** reject ceremonial single-implementation interfaces, pass-through wrappers and micro-function splitting.
 - **Verification Rung:** assign each material invariant to the highest rung that can enforce it: `DB/Schema constraint -> Types -> Architecture -> Code Health -> Use-Case Property Test -> Formal Spec`, naming the hook or test.
 - **Executable checks over agent prose:** never plan new agent-facing prose (`AGENTS.md`, rules, skills, architecture markdown) restating code, types, or file layouts or covering a mechanically enforceable invariant; assign enforceable rules to executable rungs (types, lints, AST/architecture checks, tests, or `.factonio/` hooks) and delete superseded prose.
 
@@ -67,11 +67,11 @@ State the proposed direction, its boundaries and each material trade-off; record
 
 ### 2. Write `spec.md`
 
-Write `spec.md` at the Card's path with these sections, in order: `# <Title>`, `## Goals and acceptance criteria` (observable checkboxes), `## Non-goals`, `## Technical approach` (verified paths, owner decisions, Repository constraints, applicable §1d items), `## Verification commands`, and `## Task DAG` (numbered `` `<unit-slug>`: <deliverable> (depends on: ...) `` lines).
+Write `spec.md` at the Card's path, sections in order: `# <Title>`, `## Goals and acceptance criteria` (observable checkboxes; `### Use cases`: `- Starting state: ... Action: ... Expected: ...` edge cases; no fence/`<`/`&` until Goals ends), `## Non-goals`, `## Technical approach` (verified paths, owner decisions, constraints, §1d), `## Verification commands`, and `## Task DAG` (numbered `` `<unit-slug>`: <deliverable> (depends on: ...) `` lines).
 
 Never mention or leak `holdout/` scenarios inside `spec.md`.
 
-**Task DAG:** each Unit is an independently verifiable, mergeable delivery; `depends on` lists only real dependencies, so independent Units run in parallel. Sharing a file alone does not force a separate Unit; a small change is one Unit.
+**Task DAG:** each Unit is an independently verifiable, mergeable delivery; `depends on` lists only real dependencies, so independent Units run in parallel. Sharing a file alone does not force a separate Unit.
 
 **Rigor:** mark Units touching security, auth, data migrations, money movement, or a public API contract `rigor: high recommended`.
 
@@ -81,7 +81,7 @@ Never mention or leak `holdout/` scenarios inside `spec.md`.
 
 ### 2b. Write `acceptance.md`
 
-When the Card lists an `acceptance.md` path, write it beside `spec.md`; Behavior Check reads it instead; it contains ONLY:
+Write `acceptance.md` (when listed) beside `spec.md`; Behavior Check reads it instead, so it contains ONLY:
 
 - `## Goals and acceptance criteria` (copied from `spec.md`, observable outcomes only)
 - `## Non-goals`
@@ -93,7 +93,7 @@ Zero Technical approach, internal names, Task DAG, or `holdout/` content. Scope 
 
 ### 3. Author Hidden Holdout Checks
 
-Write 2-5 prose `.md` scenarios under `holdout/`, each with **Setup**, **Action**, **Expected result**, and **Failure signal**, on edge cases and seams.
+Write a few prose `.md` scenarios under `holdout/` on edge cases and seams, each stating setup, action, expected result and failure signal.
 
 - **Prose only, never executable:** never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh` scripts under `holdout/`; nothing there is ever executed. Executable `mode: bug` proof lives in `repro/`.
 - **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads and output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
@@ -112,7 +112,7 @@ When the Card says `Escaped from: <card>`, `spec.md` MUST carry, before the Task
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a 2-sentence `summary` and `metadata`: `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios"), never scrubbed to `[redacted]`.
+Call `kanban_complete` with a concise, complete `summary` and `metadata`: `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios"), never scrubbed to `[redacted]`.
 
 **Done when** `kanban_complete` succeeds; fix each check a refusal names, then retry.
 

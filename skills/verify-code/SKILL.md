@@ -9,8 +9,7 @@ license: MIT
 ## When to Use
 
 - Preloaded on `[verify:code]` (legacy `[verify:diff]`) Kanban Cards.
-- Runs beside `factonio:verify-behavior` on another model than Build.
-- Read-only: never edit source files, push commits, or merge.
+- Read-only: never edit, push, merge.
 - Details: [references/review-reference.md](references/review-reference.md) (`skill_view(name="factonio:verify-code", file_path="references/review-reference.md")`).
 
 ## Information Barrier
@@ -21,7 +20,7 @@ license: MIT
 
 ## Deterministic Rungs First
 
-The Repository's `.factonio/` hooks (`static_check`, `architecture`, `code_health`, `property_test`) enforce mechanical properties: read their result in CI or `hermes factonio harness check <repo> --run-hooks --json`, not by eye (a failing required hook alone is a `reject`); review Specification fidelity, semantics, blast radius and items 10, 12-14.
+The Repository's `.factonio/` hooks enforce mechanical properties: read their result (CI or `hermes factonio harness check <repo> --run-hooks --json`), not by eye (a failing required hook alone is a `reject`); review Specification fidelity, semantics, blast radius and items 10, 12-14.
 
 ### Mechanical Verification Receipt: No Duplicate Deterministic Work
 
@@ -44,18 +43,18 @@ A `[verify:code] <owner/repo>@<branch>` Card carries `branch`, `expected_head_sh
 
 **Brownfield/external Repositories:** judge the diff by the target Repository's own `AGENTS.md`, contributing guides and idioms; apply items 12-13 (DB-level constraints, Pure Core vs Thin Shell), git `-z` plumbing and `.factonio/` hooks (only if `.factonio/` exists) where relevant to the diff and stack, never rejecting idiomatic Rails, Django, React, Go, or Rust code for Factonio-internal conventions.
 
-1. **Exact HEAD check:** `factonio_change_gate(repo, change_id)`: confirm the live `head_sha` matches the Card's expected SHA (local: `rev-parse` above).
+1. **Exact HEAD check:** the live `head_sha` equals the Card's expected SHA (e.g. `factonio_change_gate(repo, change_id)`; local: `rev-parse`).
 2. **Specification fidelity:** every requirement and non-goal in `spec.md` vs the diff; flag gaps and scope creep.
 3. **Correctness and edge cases:** boundary values, error paths, races, resource cleanup, backwards compatibility.
 4. **Security and hygiene:** secret leaks, injection, unsafe shell/SQL, path traversal, bypassed validation.
-5. **Test substance:** tests verify real behavior (not mocked tautologies), happy and failure paths; flag gratuitous per-PR test files when an owning domain suite exists, duplicated fixtures, or cross-layer pure-core re-testing.
+5. **Test substance:** tests verify real behavior (not mocked tautologies), happy and failure paths; note (non-blocking) gratuitous per-PR test files when an owning domain suite exists, duplicated fixtures, or cross-layer pure-core re-testing.
 6. **Simplicity:** flag needless abstractions, dead code or indirection.
 7. **Blast-radius proof:** For each non-trivial change, name **the one fact it's safe because of** — beyond grepable callers: schemas/persisted data, wire formats/API keys, lifecycle/teardown, config defaults, downstream consumers. Prove it by running code or mark it `unproven`. Grade every `blast_radius` entry on the **Blast-Radius Certainty Ladder** as `level: 1..5`: 1. `asserted`, 2. `file:line`, 3. `traced impossible`, 4. `ran test/probe` (command + output in `proof`), 5. `reproduced in running app`. Level 1-2 entries on schemas, persisted data, wire formats or lifecycle/teardown stay `unproven` until level 4.
 8. **Base-vs-PR attribution:** rerun each repro on `origin/<default_branch>` in a scratch Worktree. Pre-existing base defects block only if the PR newly reaches or copies them.
-9. **Comment-slop and lint-suppression audit:** flag added comments narrating code, debugging history or removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a one-line justification.
+9. **Comment-slop and lint-suppression audit:** flag added comments narrating code, debugging history or removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a justification.
    - **`MUST KILL` rule:** a comment that explains a surprise in *our own* code, or claims `IMPORTANT` / `do not remove`, is a `MUST KILL` finding: reshape the code so the surprise disappears, or encode the invariant structurally (type, test, or lint rule) and only then delete the comment; deleting it alone is not a fix.
    - **Agent-facing prose audit:** flag added or bloated agent-facing prose (`AGENTS.md`, rules, skills, architecture markdown) restating code/types/file layouts or documenting a mechanically enforceable rule instead of encoding it in executable checks.
-10. **Gate-Integrity Audit (mandatory):** flag anything that makes a gate easier to pass: a weakened test assertion, a skipped/`xfail`/deleted test, a disabled or soft-failed CI check (`continue-on-error`, `|| true`, removed job), a loosened lint or typecheck rule, a raised budget/timeout/threshold, or a removed/downgraded `.factonio/` required hook. Each one is a blocking `reject` unless `spec.md` explicitly authorizes it **and** a countersign row exists via `factonio_log_decision` (check `hermes factonio trail --card <card> --json`). Record the outcome even when clean (`"gate_integrity": "clean"` or the loosened gates). Behavior-preserving test consolidation or fixture deduplication (every assertion kept) is not Gate Loosening.
+10. **Gate-Integrity Audit (mandatory):** flag anything that makes a gate easier to pass: a weakened test assertion, a skipped/`xfail`/deleted test, a disabled or soft-failed CI check (`continue-on-error`, `|| true`, removed job), a loosened lint or typecheck rule, a raised budget/timeout/threshold, or a removed/downgraded `.factonio/` required hook. Each one is a blocking `reject` unless `spec.md` explicitly authorizes it **and** a countersign row exists via `factonio_log_decision` (check `hermes factonio trail --card <card> --json`). Behavior-preserving test consolidation or fixture deduplication (every assertion kept) is not Gate Loosening.
    - **`.factonio/formal/` audit:** audit every edit under `.factonio/formal/` and every `formal_spec` hook in `.factonio/harness.json`: a weakened Quint/TLA+ invariant or loosened bound, a dropped `covers` glob, a weakened trace replay assertion, a weakened `mutation_proof` broken variant or `sensitivity_probes` negative control, or a `sync_commit` bump without matching re-proof is unauthorized gate loosening -> `verdict: "reject"` (same countersign rule).
    - **Journey probe fidelity:** a changed journey `probe`/`fixtures` must observe the real end boundary, label proxies honestly and use a realistic workload; weakening a contract is `reject` absent an owner `accepted_journey_loosening`.
 11. **Mode-specific checks (from the Card's `Mode:`):**
@@ -72,12 +71,12 @@ A `[verify:code] <owner/repo>@<branch>` Card carries `branch`, `expected_head_sh
 - Every **blocking** finding must be run-proven: include an executable repro or test command and its observed output (exit code, assertion, stderr). If it cannot run, give the exact trace.
 - Drop speculation and nits.
 - **`dropped` transparency:** every cleared hypothesis goes in `metadata.dropped` as `{"hypothesis": "...", "cleared_because": "..."}`.
+- **Complete report:** after the first confirmed failure, check the broken rule across the Change's other inputs, paths and surfaces; report every confirmed violation and what you checked and did not (`coverage`, never findings).
 
 ## Verdict Rules
 
-- Return `verdict: "pass"` with zero blocking findings.
 - A declared Merge Gate criterion is neither a finding nor a disclosed limit: the land gate enforces it.
-- Return `verdict: "reject"` for any run-proven correctness bug, security issue, missing Specification requirement, missing critical test coverage, or unauthorized Gate Loosening found by the Gate-Integrity Audit. Every blocking finding cites `file:line`, concrete impact, the repro (or trace) and a fix.
+- Return `verdict: "reject"` for any run-proven correctness bug, security issue, missing Specification requirement, missing critical test coverage, or unauthorized Gate Loosening found by the Gate-Integrity Audit.
 
 ## Error Handling
 
@@ -94,6 +93,7 @@ Complete with `kanban_complete`: a short `summary` and this `metadata`:
   "head_sha": "<40-char commit sha>", "gate_integrity": "clean", "mechanical_verify_receipt": "d_<id>",
   "blast_radius": [{"change": "...", "safe_because": "...", "proof": "<command -> output>", "level": 4}],
   "dropped": [{"hypothesis": "...", "cleared_because": "..."}],
-  "findings": [{"severity": "blocking", "location": "src/x.py:84", "issue": "...", "repro": "<command -> output>", "attribution": "introduced by PR", "fix": "..."}]
+  "findings": [{"rule": "...", "kind": "code", "severity": "blocking|non-blocking", "location": "src/x.py:84", "issue": "...", "repro": "<command -> output>", "attribution": "introduced by PR", "fix": "..."}],
+  "coverage": {"checked": [], "unchecked": []}, "prior_findings": [{"id": "t_x#1", "status": "fixed|open", "evidence": "..."}]
 }
 ```

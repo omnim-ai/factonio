@@ -82,6 +82,7 @@ def diff_card_body(
     unit_line: str = "",
     local_only: bool = False,
     diff_command: Optional[str] = None,
+    prior_line: str = "",
 ) -> str:
     # Code Check: sees spec + approved design (if any) + PR diff; NEVER given holdout_dir.
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
@@ -105,6 +106,7 @@ def diff_card_body(
             f"{sha_line}"
             f"- Workstream: `{workstream}`\n"
             f"{unit_line}"
+            f"{prior_line}"
             f"{panel_line}"
             f"- Specification: `{spec_path}`\n"
             f"{design_line}\n"
@@ -127,14 +129,16 @@ def diff_card_body(
         f"{sha_line}"
         f"- Workstream: `{workstream}`\n"
         f"{unit_line}"
+        f"{prior_line}"
         f"{panel_line}"
         f"- Specification: `{spec_path}`\n"
         f"{design_line}\n"
         f"## Information Barrier\n"
         f"Audit the Change diff (`{diff_command or f'git -C {shlex.quote(repo_path)} diff'}`) against `{spec_path}`"
         f"{design_note}. "
-        f"Do not inspect any `holdout/` directory. Return structured metadata with `verdict: pass|reject`, "
-        f"`pr_number: {pr_number}`, `repo: {full_repo}`, and `findings: [...]`.\n"
+        f"Do not inspect any `holdout/` directory. Return structured metadata with `verdict: pass|reject` (its "
+        f"reason in `summary`), `pr_number: {pr_number}`, `repo: {full_repo}`, the exact reviewed `head_sha`, and "
+        f"`findings: [...]`.\n"
     )
 
 
@@ -209,6 +213,7 @@ def blackbox_card_body(
     local: Optional[dict[str, str]] = None,
     acceptance_path: Optional[Path] = None,
     unit_line: str = "",
+    prior_line: str = "",
 ) -> str:
     # Behavior Check: sees acceptance criteria + approved design previews (if any) + holdout + built app;
     # FORBIDDEN from reading git diff or source files. A linked acceptance.md replaces spec.md entirely.
@@ -225,6 +230,7 @@ def blackbox_card_body(
             f"{sha_line}"
             f"- Workstream: `{workstream}`\n"
             f"{unit_line}"
+            f"{prior_line}"
             f"{panel_line}"
             f"{acceptance_line}"
             f"{design_line}"
@@ -249,6 +255,7 @@ def blackbox_card_body(
         f"{sha_line}"
         f"- Workstream: `{workstream}`\n"
         f"{unit_line}"
+        f"{prior_line}"
         f"{panel_line}"
         f"{acceptance_line}"
         f"{design_line}"
@@ -259,8 +266,9 @@ def blackbox_card_body(
         f"and executing the acceptance criteria plus every scenario under `{holdout_dir}`"
         f"{design_note}. "
         f"NEVER run `git diff`, NEVER inspect PR diffs, and NEVER read implementation source code. "
-        f"Return structured metadata with `verdict: pass|reject|inconclusive`, `pr_number: {pr_number}`, "
-        f"`repo: {full_repo}`, `scenarios_run`, and `findings: [...]`.\n"
+        f"Return structured metadata with `verdict: pass|reject|inconclusive` (its reason in `summary`), "
+        f"`pr_number: {pr_number}`, `repo: {full_repo}`, the exact verified `head_sha`, `scenarios_run`, and "
+        f"`findings: [...]`.\n"
     )
 
 

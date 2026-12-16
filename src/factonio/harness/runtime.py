@@ -13,6 +13,7 @@ It keeps the setup, hook and session orchestration that reads the names callers 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import json as json
 import logging
@@ -40,6 +41,7 @@ from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY
 from ..config.config import get_root_hermes_home_path
 from .approval import HarnessApprovalError, enforce_harness_approval, resolve_approval_key
+from .failure_log import hook_attempt, hook_capture, record_hook_run
 from .reports import (
     JourneyRun, active_quarantined_tests, check_preexisting_report, gate_report, report_config,
     with_unevaluated_journeys,
@@ -79,7 +81,10 @@ from .runtime_parts.hook_runs import (
     summarize_hook_results, CHANGED_FILES_FILE_ENV as CHANGED_FILES_FILE_ENV, HOOK_CACHE_ENV as HOOK_CACHE_ENV,
     HOOK_ENV_VARS as HOOK_ENV_VARS, attempt_outcome as attempt_outcome,
 )
-from .runtime_parts.host_lock import LOCK_UNAVAILABLE_PREFIX, HostLockUnavailable, held_lock_env, host_hook_lock
+from .runtime_parts.host_lock import (
+    HOST_LOCK_ENV, LOCK_UNAVAILABLE_PREFIX, HostLockUnavailable, held_lock_env, host_hook_lock, requires_host_lock,
+    unscheduled_hook,
+)
 from .runtime_parts.cache_env import (
     CACHE_ROOT_WARNING, DepCacheRequest, cache_root_path, effective_cache_env_opt_outs, effective_pack_dep_trees,
     effective_stack_metadata, hold_inuse_lock, owned_dir_chain, owned_private_dir, parallel_unsafe_cache_env_keys,
@@ -638,13 +643,15 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   session: Optional[EnvSession], opt_outs: Collection[str] = (),
                   quarantined_tests: Optional[Sequence[str]] = None,
                   changed_files_file: Optional[str] = None,
-                  journeys: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+                  journeys: Optional[Mapping[str, str]] = None,
+                  invocations: Optional[list[list[tuple[str, str]]]] = None) -> dict[str, Any]:
     """The command result of ``hook`` run in ``session`` (`hook_env`, ``quarantined_tests``,
     ``changed_files_file``, `journey_env` ``journeys`` and the held `held_lock_env` exported) with its own
     throwaway `hook_cache_env` below
     ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
     ``(scratch_dir, cache_root, cache_env, slotted)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
-    that never ran when those cannot resolve."""
+    that never ran when those cannot resolve. ``invocations`` receives the `hook_capture` of the command once it
+    actually ran (its complete output while a `failure_log` collector is open, scoped to the command alone)."""
     scratch_dir, cache_root, cache_env, slotted = caches
     with contextlib.ExitStack() as stack:
         try:
@@ -654,15 +661,20 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                     "stderr": f"hook did not run: {exc}"}
         scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
         env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests, changed_files_file, journeys), scratch), **cache_vars,
-                                **held_lock_env()}, opt_outs)
-        return session_command(session, hook["command"], root, hook_timeout, env, opt_outs)
+                                **({} if HOST_LOCK_ENV in opt_outs else held_lock_env())}, opt_outs)
+        with hook_capture() as captured:
+            res = session_command(session, hook["command"], root, hook_timeout, env, opt_outs)
+        if invocations is not None:
+            invocations.append(captured)
+        return res
 
 
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   cache_dirs: tuple[str, Optional[str]], progress_cb: Optional[ProgressCallback],
                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
                   opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
-                  as_of: Optional[date] = None, changed_files_file: Optional[str] = None) -> dict[str, Any]:
+                  as_of: Optional[date] = None, changed_files_file: Optional[str] = None, *,
+                  scheduled: bool = True) -> dict[str, Any]:
     """One hook's result (``changed_files_file``: `write_changed_files_file`). A hook declaring ``report`` is gated on the host around its command: an entry already at
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
     the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise). A
@@ -671,7 +683,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     runs `run_flake_attempts` (each attempt with the full ``hook_timeout``, report re-checked and consumed every
     time); it passes only when no attempt diverged and the attempts passed, and its result gains ``flake_runs``.
     A report declaring ``journeys`` gets `journey_env` (contracts and the checkout ``HEAD`` resolved once, read-only,
-    before any attempt) and is judged on that ``HEAD`` and ``as_of`` (`reports.JourneyRun`). The whole hook (every
+    before any attempt) and is judged on that ``HEAD`` and ``as_of`` (`reports.JourneyRun`). The whole scheduled hook (every
     attempt and its report gate) holds the `host_hook_lock` (exclusive for an ``exclusive`` hook, else shared); its
     facts land in ``host``, its wait never counts toward ``duration_s``, and a hook that cannot take it never runs."""
     public = hook_public(hook, hook_timeout)
@@ -682,11 +694,13 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     if config is not None and config.journeys:
         journey = JourneyRun(hook["name"], as_of or datetime.now(timezone.utc).date(), head_commit(root))
     journeys = None if config is None or journey is None else journey_env(config, journey.head_sha)
+    attempts: list[dict[str, Any]] = []  # private complete streams of each attempt (`failure_log`)
 
     def attempt() -> tuple[dict[str, Any], Optional[dict[str, Any]], Optional[str]]:
         blocked = check_preexisting_report(root, config) if config is not None else None
+        invocations: list[list[tuple[str, str]]] = []
         res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
-                            opt_outs, quarantined, changed_files_file, journeys) if blocked is None else {
+                            opt_outs, quarantined, changed_files_file, journeys, invocations) if blocked is None else {
             "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
         meta: dict[str, Any] = {}
         report: Optional[dict[str, Any]] = None
@@ -694,12 +708,14 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
             report = with_unevaluated_journeys(config, blocked, journey) if blocked is not None else gate_report(
                 root, config, timed_out=res["timed_out"] is True, base_ref=base_ref, as_of=as_of, outcome_meta=meta,
                 journey=journey)
+        attempts.append(hook_attempt(res, report, invocations))
         return res, report, meta.get("findings_digest")
 
     flake: Optional[dict[str, Any]] = None
     report: Optional[dict[str, Any]] = None
     try:
-        with host_hook_lock(hook.get("exclusive") is True) as host:
+        scope = host_hook_lock(hook.get("exclusive") is True) if scheduled else unscheduled_hook()
+        with scope as host:
             started = time.monotonic()
             if "flake_runs" in hook:
                 res, report, flake = run_flake_attempts(attempt, int(hook["flake_runs"]))
@@ -716,6 +732,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     if flake is not None:  # a flaky hook fails even when its last attempt passed
         entry.update(ok=entry["ok"] is True and not flake["flaky"], flake_runs=flake)
     emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": entry["ok"] is True, "duration_s": duration})
+    record_hook_run(hook, attempts)
     return entry
 
 
@@ -773,6 +790,9 @@ def run_harness_hooks(
     opt_outs = effective_cache_env_opt_outs(manifest) if cache_env_opt_outs is None else cache_env_opt_outs
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
                                        **execution_approval_kwargs(manifest, []))
+    scheduled = requires_host_lock(verdict.get("approval_key"), manifest, hook_list)
+    if not scheduled:
+        opt_outs = (*opt_outs, HOST_LOCK_ENV)
     planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]
     emit_progress(progress_cb, {"event": "hooks_planned", "hooks": [hook_public(h, t) for h, t in planned]})
     parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1
@@ -795,7 +815,8 @@ def run_harness_hooks(
                 try:
                     entry = _execute_hook(hook, root, hook_timeout, base_ref,
                                           (os.path.join(caches, str(index)), shared_root), progress_cb,
-                                          cache_env, session, opt_outs, slotted_cache_env, as_of, changed_list)
+                                          cache_env, session, opt_outs, slotted_cache_env, as_of, changed_list,
+                                          scheduled=scheduled)
                 except EnvRunnerError:
                     aborted.set()
                     raise
@@ -807,8 +828,10 @@ def run_harness_hooks(
                     run((batch[0], planned[batch[0]]))
                     continue
                 workers = max(1, min(len(batch), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
+                # each hook thread runs in its own copy of this context, so a `failure_log` collector sees it
+                contexts = [contextvars.copy_context() for _ in batch]
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    list(pool.map(run, [(index, planned[index]) for index in batch]))
+                    list(pool.map(lambda ctx, index: ctx.run(run, (index, planned[index])), contexts, batch))
     except EnvRunnerError as exc:
         done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
         return {**done, "ok": False, "error": owned_session_failure(exc, runner_session)}

@@ -3,7 +3,7 @@
 // capability gate, the session taxonomy cache and the throttled `POST /v2/refresh`.
 import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-sdk'
 import type {
-  EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoHarnessV2, RepoV2, ReposResponse,
+  EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoDetailV2, RepoHarnessV2, ReposResponse,
   StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
 
@@ -55,11 +55,13 @@ function fromBody(status: number, body: unknown): V2ClientError {
 }
 
 const HOST_MESSAGE_RE = /^(\d{3}):\s?([\s\S]*)$/
+/** Electron's prefix on an error rethrown across IPC, as the Desktop renderer strips it before matching. */
+const IPC_PREFIX_RE = /^Error invoking remote method '[^']+': (?:Error:\s*)?/
 
 /**
- * The one parser for a rejected request: the host `ctx.rest` `Error` (`.statusCode` + `"<status>: <body>"`)
- * and the `{status, body}` rejection of the capture and Bun render harnesses. Anything without an HTTP
- * status is a network failure (`status: null`).
+ * The one parser for a rejected request: the host `ctx.rest` `Error` (a `"<status>: <body>"` message, and
+ * `.statusCode` only where it isn't lost across Desktop IPC) and the `{status, body}` rejection of the capture
+ * and Bun render harnesses. Anything without an HTTP status is a network failure (`status: null`).
  */
 export function parseV2Error(err: unknown): V2ClientError {
   if (!isRecord(err)) return NETWORK
@@ -72,9 +74,13 @@ function harnessRejection(status: number, raw: unknown): V2ClientError {
   return fromBody(status, isRecord(body) ? body : { detail: body })
 }
 
-/** The host `Error`: `.statusCode` and/or a `"<status>: <body text>"` message; neither means a network failure. */
+/**
+ * The host `Error`. In the Desktop, Electron sends only `error.toString()` across IPC, so `.statusCode` never
+ * arrives and the status comes from the `"<status>: <body text>"` message after the IPC prefix. With neither, it
+ * is a network failure.
+ */
 function hostError(err: Record<string, unknown>): V2ClientError {
-  const match = typeof err['message'] === 'string' ? HOST_MESSAGE_RE.exec(err['message']) : null
+  const match = typeof err['message'] === 'string' ? HOST_MESSAGE_RE.exec(err['message'].replace(IPC_PREFIX_RE, '')) : null
   const fromMessage = match ? Number(match[1]) : null
   const status = isHttpStatus(err['statusCode']) ? err['statusCode'] : fromMessage
   if (!isHttpStatus(status)) return NETWORK
@@ -167,7 +173,7 @@ export interface ReportResponse {
 }
 export const getReport = (ctx: Rest, workstream: string) => ctx.rest<ReportResponse>(`/workstreams/${seg(workstream)}/report`)
 export const getRepos = (ctx: Rest) => ctx.rest<ReposResponse>('/v2/repos')
-export const getRepo = (ctx: Rest, slug: string) => ctx.rest<RepoV2>(`/v2/repos/${seg(slug)}`)
+export const getRepo = (ctx: Rest, slug: string) => ctx.rest<RepoDetailV2>(`/v2/repos/${seg(slug)}`)
 export const getRepoHarness = (ctx: Rest, slug: string) => ctx.rest<RepoHarnessV2>(`/v2/repos/${seg(slug)}/harness`)
 export const getPolicy = (ctx: Rest) => ctx.rest<PolicyResponse>('/v2/policy')
 export const getInsights = (ctx: Rest, query?: InsightsQuery) => ctx.rest<InsightsResponse>(withQuery('/v2/insights', QUERY_PARAMS.insights, query))
@@ -202,7 +208,7 @@ export function taxonomyOnce(ctx: Rest): Promise<TaxonomyResponse> {
   return p
 }
 
-export type TaxonomyGroup = 'decision_types' | 'results' | 'categories' | 'stages' | 'workstream_statuses' | 'inbox_kinds' | 'intervention_types' | 'phases'
+export type TaxonomyGroup = 'decision_types' | 'results' | 'categories' | 'stages' | 'workstream_statuses' | 'inbox_kinds' | 'merge_states' | 'intervention_types' | 'phases'
 
 /** The served label of `code` in `group`; an unknown code (or no taxonomy yet) renders the raw code. */
 export function taxonomyLabel(taxonomy: TaxonomyResponse | null | undefined, group: TaxonomyGroup, code: string): string {

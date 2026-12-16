@@ -233,7 +233,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
                 res = spawn_build_card(REPO, WS, "Unit A", "Do A")
             self.assertIn("- Max retries: `5`\n", _tasks()[res["task_id"]]["body"])
             with mock.patch("factonio.orchestrator.get_repo", return_value={**repo, "max_retries": None}):
-                res = spawn_build_card(REPO, WS, "Unit B", "Do B")
+                res = spawn_build_card(REPO, f"{WS}-b", "Unit B", "Do B")  # a first Build: no Retry budget needed
             self.assertIn("- Max retries: `3`\n", _tasks()[res["task_id"]]["body"])
 
     def test_invalid_inputs_fail_closed_before_side_effects(self):
@@ -298,6 +298,24 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             spawn_build_card(REPO, WS, "A retry", "Retry A", unit="api-guards")
             with self.assertRaisesRegex(ValueError, "Retry budget exhausted"):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
+
+    def test_known_interruptions_spend_no_retry_but_unknown_crashes_do(self):
+        from factonio.orchestrator import spawn_build_card
+        from tests.test_glossary_read_compat import EXEMPT_RUNS, insert_task_runs
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            _seed([("t_a", "[implement] A", WS, "done", {}), ("t_b", "[implement] A", WS, "blocked", None)],
+                  body=UNIT_STAMP)
+            insert_task_runs(_board(), "t_b", EXEMPT_RUNS)
+            retry = spawn_build_card(REPO, WS, "A retry", "Retry A", unit="api-guards")
+            self.assertNotIn("retry_overflow_override",
+                             {r["card_id"]: r["evidence"] for r in _rows("spawn_build")}[retry["task_id"]])
+            insert_task_runs(_board(), retry["task_id"], [{"outcome": "crashed", "error": "pid 9 exited with code 1"},
+                                                          EXEMPT_RUNS[2]])
+            with self.assertRaisesRegex(ValueError, r"Retry budget exhausted: 1 of 1 retries used"):
+                spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
+            self.assertEqual(len(_tasks()), 3)
 
     def test_closed_workstream_refused_unless_overridden(self):
         from factonio.config.config import get_root_hermes_home_path

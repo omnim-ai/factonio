@@ -15,7 +15,6 @@ import os
 import re
 import stat
 import threading
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -26,13 +25,14 @@ from ..foundation.git_cli import clean_git_env, parse_status_z, run_git_ro
 from ..foundation.store_kanban import (
     get_hermes_home_path,
     get_root_hermes_home_path,
-    open_kanban_ro,
+    read_task_row,
     resolve_kanban_db_path,
     task_workstream,
 )
 from ..foundation.vocabulary import contains_holdout_reference
 from ..verification.panel import classify_phase, parse_arena_tag, parse_workstream_mode
 from ..verification.panel_parts.stamps import card_header_block, parse_json_list
+from ..verification.use_cases import USE_CASE_SHAPE, has_use_cases
 
 SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")
 INVESTIGATE_MODE = "investigate"
@@ -98,7 +98,7 @@ class HandoffState:
     ``file`` (non-empty regular), ``empty`` (empty regular) or ``other`` (symlink, device, fifo, socket)."""
 
     spec_text: Optional[str]
-    acceptance_ok: bool
+    acceptance_text: Optional[str]
     report_ok: bool
     scenario_entries: tuple[tuple[str, str], ...]
 
@@ -148,16 +148,10 @@ def load_define_card(card_id: str) -> Optional[DefineCard]:
 
 @functools.lru_cache(maxsize=64)
 def _cached_define_card(db_path: str, hermes_home: str, card_id: str) -> Optional[DefineCard]:
-    conn = open_kanban_ro(db_path, strict=True)
-    if conn is None:
-        return None
-    with closing(conn):
-        row = conn.execute(
-            "SELECT id, title, body, skills, tenant AS workstream, workspace_path FROM tasks WHERE id = ?", (card_id,),
-        ).fetchone()
+    row = read_task_row(db_path, card_id, "id, title, body, skills, tenant AS workstream, workspace_path")
     if row is None:
         return None
-    return define_card_from_row(dict(row), scratch_root=Path(hermes_home) / "cache" / "scratch")
+    return define_card_from_row(row, scratch_root=Path(hermes_home) / "cache" / "scratch")
 
 
 clear_define_card_cache = _cached_define_card.cache_clear
@@ -213,6 +207,35 @@ def _not_prose_line(bad: list[tuple[str, str]]) -> str:
     return f"scenarios_not_prose: {len(bad)} {verb} not a prose .md file ({shown})."
 
 
+def _use_cases_line(name: str) -> str:
+    return (f"use_cases_missing: {name} needs `## Goals and acceptance criteria` as plain text with a `### Use cases` "
+            f"heading followed by at least one complete one-line entry like `{USE_CASE_SHAPE}` (each label once, in "
+            "this case and order, each value with a letter or digit). From the top of the file to the end of that "
+            "section, write no code fences, HTML or entities: no ``` or ~~~, `<` or `&`.")
+
+
+def _use_case_failures(name: str, text: str) -> list[str]:
+    try:
+        complete = has_use_cases(text)
+    except ImportError as exc:  # fail closed: without the CommonMark parser no heading can be trusted
+        return [f"use_cases_unverifiable: {name} cannot be checked because the Python module "
+                f"`{exc.name or 'markdown_it'}` (markdown-it-py) cannot be imported in the Hermes environment."]
+    return [] if complete else [_use_cases_line(name)]
+
+
+def _spec_failures(scenario_dir: Path, state: HandoffState) -> list[str]:
+    spec = state.spec_text
+    if spec is None:
+        return ["spec_missing: spec.md is missing or empty at the Specification output path."]
+    failures = []
+    if not _has_task_dag(spec):
+        failures.append("spec_task_dag_missing: spec.md has no `## Task DAG` section with a Unit line.")
+    if _references_scenarios(spec, scenario_dir, state.scenario_entries):
+        failures.append("spec_references_hidden_scenarios: spec.md names the hidden scenario directory or one of "
+                        "its files; describe the behaviour instead.")
+    return failures + _use_case_failures("spec.md", spec)
+
+
 def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str, ...]:
     """The failed check lines (``<check>: <detail>``, empty when the handoff is complete). Lines carry check names,
     counts and extensions only, never a path or file name."""
@@ -224,18 +247,11 @@ def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str,
         return () if state.report_ok else (
             "report_missing: the investigation report is missing or empty at the Investigation report path.",)
     assert card.scenario_dir is not None  # narrowed by _undeclared
-    failures: list[str] = []
-    spec = state.spec_text
-    if spec is None:
-        failures.append("spec_missing: spec.md is missing or empty at the Specification output path.")
-    else:
-        if not _has_task_dag(spec):
-            failures.append("spec_task_dag_missing: spec.md has no `## Task DAG` section with a Unit line.")
-        if _references_scenarios(spec, card.scenario_dir, state.scenario_entries):
-            failures.append("spec_references_hidden_scenarios: spec.md names the hidden scenario directory or one of "
-                            "its files; describe the behaviour instead.")
-    if not state.acceptance_ok:
+    failures = _spec_failures(card.scenario_dir, state)
+    if state.acceptance_text is None:
         failures.append("acceptance_missing: acceptance.md is missing or empty at the Acceptance Contract output path.")
+    else:
+        failures += _use_case_failures("acceptance.md", state.acceptance_text)
     if not any(kind == "file" and rel.endswith(".md") for rel, kind in state.scenario_entries):
         failures.append("scenarios_missing: the hidden scenario directory holds no non-empty prose .md file.")
     bad = [(rel, kind) for rel, kind in state.scenario_entries if kind != "dir" and not _is_prose(rel, kind)]
@@ -272,7 +288,7 @@ def _nonempty_readable(path: Optional[Path]) -> bool:
         return bool(fh.read(1))
 
 
-def _read_spec(path: Optional[Path]) -> Optional[str]:
+def _read_text(path: Optional[Path]) -> Optional[str]:
     if _regular_stat(path) is None:
         return None
     assert path is not None
@@ -317,8 +333,8 @@ def _walk_entries(root: Path) -> list[tuple[str, str]]:
 def read_handoff_state(card: DefineCard) -> HandoffState:
     """Read the Card's declared outputs: a missing file is state, any other `OSError` propagates."""
     return HandoffState(
-        spec_text=_read_spec(card.spec_path),
-        acceptance_ok=_nonempty_readable(card.acceptance_path),
+        spec_text=_read_text(card.spec_path),
+        acceptance_text=_read_text(card.acceptance_path),
         report_ok=_nonempty_readable(card.report_path),
         scenario_entries=_scan_scenarios(card.scenario_dir),
     )
