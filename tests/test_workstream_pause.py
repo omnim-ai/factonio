@@ -685,31 +685,50 @@ class TestOneCardCreationPoint(unittest.TestCase):
             self.assertEqual(_count(), 2)
 
     def test_only_the_hold_and_the_owners_resume_of_that_pause_are_exempt(self):
+        """Review finding 12: the hold exemption is the owner's own hold operation, and the resume exemption needs
+        the owner's running resume of that pause (its row recorded, the hold still open), a Verification Card and
+        that pause's open hold Card as parent."""
         from factonio.config.config import kanban_spawn_lock
         from factonio.foundation import store_kanban as sk
         from factonio.foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX
         from factonio.orchestrator import pause_actions as A
 
-        hold = {"title": "[pause] x", "initial_status": "blocked", "idempotency_key": f"{PAUSE_HOLD_KEY_PREFIX}d_x:9"}
         with isolated_hermes_home(stores=True):
             with _board() as conn:
                 seed = _create(conn, "[build] seed")
+                done = _create(conn, "[define] done", skill="factonio:define")
             decision = A.pause_workstream(WS)["decision_id"]
             [hold_id] = _open_holds()
+            hold = {"title": "[pause] x", "initial_status": "blocked",
+                    "idempotency_key": f"{PAUSE_HOLD_KEY_PREFIX}{decision}:9"}
             before = _count()
-            card = {"workstream": WS, "title": "[verify:code] x", "assignee": "factonio"}
-            with kanban_spawn_lock(sk.resolve_kanban_db_path(None)), sk.open_board() as conn:
+            card = {"workstream": WS, "title": "[verify:code] x", "assignee": "factonio", "parents": [hold_id]}
+            lock = partial(kanban_spawn_lock, sk.resolve_kanban_db_path(None))
+            with lock(), sk.open_board() as conn:
                 for kw, error in (({}, f"paused \\(decision {decision}\\)"),
-                                  ({"resume_of": "d_other", "parents": [hold_id]}, "paused"),
-                                  ({"resume_of": decision}, "child of the pause hold")):
+                                  ({"resume_of": decision}, "owner's own resume"),
+                                  ({"resume_of": decision, "parents": []}, "child of the pause hold")):
                     with self.subTest(kw=kw), self.assertRaisesRegex(sk.CardCreationRefused, error):
-                        sk.create_workstream_task(conn, **card, **kw)
-                for bad in ({"assignee": "factonio"}, {"initial_status": "ready"}, {"idempotency_key": "other"}):
-                    with self.subTest(bad=bad), self.assertRaisesRegex(sk.CardCreationRefused, "hold exemption"):
+                        sk.create_workstream_task(conn, **{**card, **kw})
+                for bad, error in (({"assignee": "factonio"}, "hold exemption"), ({"initial_status": "ready"}, "hold"),
+                                   ({"idempotency_key": "other"}, "hold exemption"), ({}, "owner's own pause")):
+                    with self.subTest(bad=bad), self.assertRaisesRegex(sk.CardCreationRefused, error):
                         sk.create_workstream_task(conn, workstream=WS, pause_hold=True, **{**hold, **bad})
+                with sk.owner_action(WS, decision):
+                    with self.assertRaisesRegex(sk.CardCreationRefused, f"no resume of pause {decision}"):
+                        sk.create_workstream_task(conn, **card, resume_of=decision)  # no resume is running
+                    self.assertTrue(sk.create_workstream_task(conn, workstream=WS, pause_hold=True, **hold))
+                    with sk.owner_action(WS, "d_other"), self.assertRaisesRegex(sk.CardCreationRefused, "paused"):
+                        sk.create_workstream_task(conn, **card, resume_of="d_other")
                 self.assertEqual(_count(), before)
-                self.assertTrue(sk.create_workstream_task(conn, workstream=WS, pause_hold=True, **hold))
-                resumed = sk.create_workstream_task(conn, **card, resume_of=decision, parents=[hold_id])
+            A.record_pause_once("resume_workstream", workstream=WS, actor="cli", why="resume", result="resumed",
+                                evidence={"pause_decision_id": decision}, repo="")
+            with lock(), sk.open_board() as conn, sk.owner_action(WS, decision):
+                for kw, error in (({"title": "[build] x", "skills": ["factonio:build"]}, "only Verification Cards"),
+                                  ({"parents": [done]}, "child of that pause's open hold Card")):
+                    with self.subTest(kw=kw), self.assertRaisesRegex(sk.CardCreationRefused, error):
+                        sk.create_workstream_task(conn, **{**card, **kw}, resume_of=decision)
+                resumed = sk.create_workstream_task(conn, **card, resume_of=decision)
                 for gate, error in (([], "no pause gate"), ([mock.Mock(side_effect=OSError("disk"))], "cannot be read")):
                     with self.subTest(error=error), mock.patch.object(sk, "_CARD_GATE", gate), \
                             self.assertRaisesRegex(sk.CardStateUnknown, error):
@@ -985,21 +1004,24 @@ class TestResumeIsIdempotent(unittest.TestCase):
                              ([c["id"] for c in second_round], 2, []))
 
     def test_a_hold_crash_records_no_pause_and_on_a_paused_workstream_keeps_the_gate_closed(self):
-        """Pause holds before it records: a first pause whose hold crashes undoes the hold and records nothing; a
+        """Pause holds before it records: a first pause whose hold crashes undoes the hold, records nothing and
+        refuses with ``state_unknown`` naming the board (review finding 16); a
         repeat pause whose hold crashes keeps the recorded pause (the creation gate stays closed) until the owner
         pauses again."""
         from hermes_cli import kanban_db as kb
 
+        from factonio.foundation.store_kanban import CardStateUnknown
         from factonio.orchestrator import pause_actions as A
 
         with isolated_hermes_home(stores=True):
             with _board() as conn:
                 queued = _create(conn, "[build] queued")
-            with mock.patch.object(kb, "link_tasks", side_effect=RuntimeError("crash")):
-                first = A.pause_workstream(WS)
-            self.assertEqual((first["ok"], first["paused"], _status(queued), _open_holds(), _rows("pause_workstream")),
-                             (False, False, "ready", [], []))
-            self.assertIn("nothing was recorded", first["error"])
+            with mock.patch.object(kb, "link_tasks", side_effect=RuntimeError("crash")), \
+                    self.assertRaises(CardStateUnknown) as first:  # one rollback path: undone, then state_unknown
+                A.pause_workstream(WS)
+            self.assertEqual((first.exception.workstream, _status(queued), _open_holds(), _rows("pause_workstream")),
+                             (WS, "ready", [], []))
+            self.assertIn("holding the queued Cards on the board kanban.db failed (crash)", str(first.exception))
             paused = A.pause_workstream(WS)
             with _board() as conn:
                 late = _create(conn, "[build] queued after the pause")
@@ -1056,10 +1078,10 @@ class TestPauseIsBoardScoped(unittest.TestCase):
             done = A.resume_workstream(WS)
             self.assertEqual((done["ok"], _status(held)), (True, "ready"))
             self.assertEqual(_rows("resume_workstream")[0]["evidence"]["board"], row["evidence"]["board"])
-            moved = A.pause_workstream(WS, board="other")  # after a finished resume any board may pause anew
-            [row] = [r for r in _rows("pause_workstream") if r["id"] == moved["decision_id"]]
-            self.assertEqual((moved["already_paused"], row["evidence"]["board"]),
-                             (False, os.path.realpath(sk.resolve_kanban_db_path("other"))))
+            # One board per Workstream (owner decision d_26a3bed82418): the resume entry keeps it on its board.
+            moved = A.pause_workstream(WS, board="other")
+            self.assertEqual((moved["ok"], moved["blocked_by"], moved["workstream_board"], len(_rows("pause_workstream"))),
+                             (False, "other_board", row["evidence"]["board"], 1))
             self.assertEqual(_status(held), "ready")
 
 

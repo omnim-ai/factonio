@@ -680,11 +680,19 @@ class TestResumeIncomplete(unittest.TestCase):
 
         from factonio import orchestrator
 
+        from factonio.foundation.store_kanban import owner_action
+        from factonio.orchestrator import pause_actions as A
+
         with _paused_finished_feature() as ctx:
+            # A resume of the pause is running: its row is recorded and the pause's hold Card is still open.
+            A.record_pause_once("resume_workstream", workstream=WS, actor="cli", why="resume", result="resumed",
+                                evidence={"pause_decision_id": ctx["decision"]}, repo=ctx["entry"]["slug"])
+
             def spawn() -> list[str]:
-                res = orchestrator.spawn_verification_pair(
-                    ctx["entry"]["slug"], WS, branch="feat", head_sha=ctx["head"], base_branch="main", rigor="high",
-                    panel_models=PANEL, impl_card_id=ctx["build"], resume_of=ctx["decision"])
+                with owner_action(WS, ctx["decision"]):
+                    res = orchestrator.spawn_verification_pair(
+                        ctx["entry"]["slug"], WS, branch="feat", head_sha=ctx["head"], base_branch="main",
+                        rigor="high", panel_models=PANEL, impl_card_id=ctx["build"], resume_of=ctx["decision"])
                 return [lane[k] for lane in res["panel"]["lanes"] for k in ("verify_code_task_id",
                                                                              "verify_behavior_task_id")]
 
@@ -975,7 +983,7 @@ class TestPauseHoldsBeforeItRecords(unittest.TestCase):
                 kb.block_task(conn, blocked, reason="ask", kind="needs_input")
             before = _work_board()
             for failure, message in ((_trail_refuses(), "the Decision Trail trail.db is unreadable"),
-                                     (ValueError("bad row"), "the pause could not be recorded \\(bad row\\)")):
+                                     (ValueError("bad row"), "recording the pause in the Decision Trail trail.db failed \\(bad row\\)")):
                 with self.subTest(failure=failure), mock.patch.object(A, "record_pause_once", side_effect=failure), \
                         self.assertRaisesRegex(StateUnknown, f"state_unknown: {message}") as refused:
                     A.pause_workstream(WS)

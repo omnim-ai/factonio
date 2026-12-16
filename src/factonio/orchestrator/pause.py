@@ -13,6 +13,7 @@ write the board, through public `hermes_cli.kanban_db` functions.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -22,6 +23,7 @@ from ..config.config import PLUGIN_ID, WORKER_PROFILE, kanban_spawn_lock
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     BoardUnavailable,
+    CardOnOtherBoard,
     CardStateUnknown,
     board_file,
     check_card_creation,
@@ -168,14 +170,16 @@ def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any
 
 
 def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
-    """``{paused, decision}`` of ``workstream`` from its newest pause / resume row, checked against board ``conn``;
-    `StateUnknown` when it cannot be established. Cards this very spawn created under its lock hold are not the
-    Workstream's history. While a resume that recorded its row has not finished (`pause_state`), ``decision`` is the
-    pause it resumes and ``resuming`` its resume row."""
+    """``{paused, decision, board}`` of ``workstream`` from its newest pause / resume row, checked against board
+    ``conn``; `StateUnknown` when it cannot be established. Cards this very spawn created under its lock hold are not
+    the Workstream's history. While a resume that recorded its row has not finished (`pause_state`), ``decision`` is
+    the pause it resumes and ``resuming`` its resume row. ``board`` is the board the Workstream lives on
+    (`recorded_board`), ``None`` for a Workstream the Trail has never seen."""
     tasks = _read_board(conn, workstream)
-    row, known = pause_row(workstream)
+    row, known, start_board = pause_row(workstream)
     if not known and set(_every_card_id(conn, workstream)) - created_in_this_hold():
         raise CardStateUnknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
+    board = recorded_board(row, start_board, known)
     resumed = resumed_pause_id(row) if row is not None else None
     state = pause_state([row] if row is not None else [], _holds_of(conn, row, tasks) if row and resumed else ())
     if state.get("resuming") and row is not None:
@@ -183,11 +187,29 @@ def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
         if pause is None or pause["decision"] != PAUSE_WORKSTREAM_DECISION:
             raise CardStateUnknown(f"the resume {row['id']} of workstream {workstream!r} names pause {resumed}, which "
                                    "the Decision Trail does not hold", workstream)
-        return {"paused": True, "decision": pause, "resuming": row}
+        return {"paused": True, "decision": pause, "resuming": row, "board": board}
     if not state["paused"] and open_holds(tasks):
         raise CardStateUnknown(f"workstream {workstream!r} has an open pause hold Card but the Decision Trail records "
                                "no pause for it", workstream)
-    return state
+    return {**state, "board": board}
+
+
+def recorded_board(row: Optional[Mapping[str, Any]], start_board: Optional[str], known: bool) -> Optional[str]:
+    """The board a Workstream's Cards live on (owner decision d_26a3bed82418): the one its newest pause / resume row
+    recorded, else its start entry's. shortcut: a Workstream whose entries predate recorded boards lives on the board
+    Factonio uses when none is named; upgrade when every live Workstream's start entry records its board."""
+    board = row_board(row) or start_board
+    if board is None and known:
+        board = os.path.realpath(resolve_kanban_db_path(None))
+    return board
+
+
+def require_own_board(conn: sqlite3.Connection, workstream: str, state: Mapping[str, Any],
+                      action: str = "creating a Card") -> None:
+    """`CardOnOtherBoard` unless ``conn`` is the board the Workstream lives on (any board for a new Workstream)."""
+    here = board_file(conn)
+    if state.get("board") is not None and here != state["board"]:
+        raise CardOnOtherBoard(workstream, str(state["board"]), here, action)
 
 
 def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict[str, Any]]) -> set[str]:
@@ -198,19 +220,42 @@ def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict
         return open_hold_pauses(_read_board(held_on, str(row["workstream"])))
 
 
-def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str]) -> Optional[str]:
+def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str],
+                 card: Optional[Mapping[str, Any]] = None) -> Optional[str]:
     """The pause gate of the single Card creation point, run under `kanban_spawn_lock` on every board: refuses while
-    the Workstream is paused, except a Card of the owner's resume of that very pause (``resume_of``); raises
+    the Workstream is paused, except a Verification Card of the owner's running resume of that very pause
+    (``resume_of``, `resume_card_refusal`); raises `CardOnOtherBoard` on a board the Workstream does not live on, and
     `StateUnknown` when the state cannot be established or the Trail takes no write."""
     state = read_state(conn, workstream)
     require_writable(workstream)  # the Card's Trail rows must be recordable: a read-only or locked Trail is unknown
     row = state["decision"]
-    if not state["paused"]:
-        return None if resume_of is None else (f"the resume {resume_of} of workstream {workstream!r} is no longer "
-                                               "running: the workstream is not paused")
-    if resume_of is not None and str(resume_of) == str(row["id"]):
-        return None
-    return pause_refusal(workstream, row["id"], "creating a Card")
+    if state["paused"]:
+        if resume_of is not None and str(resume_of) == str(row["id"]):
+            return resume_card_refusal(conn, workstream, state, card or {})
+        return pause_refusal(workstream, row["id"], "creating a Card")
+    if resume_of is not None:
+        return f"the resume {resume_of} of workstream {workstream!r} is no longer running: the workstream is not paused"
+    require_own_board(conn, workstream, state)
+    return None
+
+
+def resume_card_refusal(conn: sqlite3.Connection, workstream: str, state: Mapping[str, Any],
+                        card: Mapping[str, Any]) -> Optional[str]:
+    """Why a Card the owner's resume of the paused ``state`` asks for is refused, ``None`` when it may exist: the
+    resume must have recorded its row and still hold the pause open, on the pause's own board, and the Card must be a
+    Verification Card created under that pause's open hold Card."""
+    row = state["decision"]
+    if state.get("resuming") is None:
+        return f"no resume of pause {row['id']} of workstream {workstream!r} is running"
+    if not on_pause_board(conn, row):
+        raise CardOnOtherBoard(workstream, str(row_board(row)), board_file(conn), "a resume's Card")
+    if classify_phase(dict(card)) not in VERIFY_CARD_PHASES:
+        return f"the resume of pause {row['id']} creates only Verification Cards"
+    holds = {str(t["id"]) for t in workstream_tasks(conn, workstream)
+             if open_hold_pauses([t]) == {str(row["id"])}}
+    if not holds & set(card.get("parents") or ()):
+        return f"a Card of the resume of pause {row['id']} is created only as a child of that pause's open hold Card"
+    return None
 
 
 @contextmanager
@@ -297,13 +342,41 @@ def unheld_cards(held: Iterable[str], tasks: list[dict[str, Any]]) -> list[str]:
 
 
 def undo_hold(conn: sqlite3.Connection, holds: Iterable[str]) -> None:
-    """Unlink every Card under each of ``holds`` (Hermes re-gates them), then archive the hold Card."""
+    """Unlink every Card under each of ``holds`` (Hermes re-gates them), then archive the hold Card; raises
+    ``RuntimeError`` unless the board then shows each hold archived with no Card under it."""
     from hermes_cli import kanban_db
 
     for hold_id in holds:
         for child in kanban_db.child_ids(conn, hold_id):
             kanban_db.unlink_tasks(conn, hold_id, child)
         kanban_db.archive_task(conn, hold_id)
+        task = kanban_db.get_task(conn, hold_id)
+        left = kanban_db.child_ids(conn, hold_id)
+        if task is None or task.status != "archived" or left:
+            raise RuntimeError(f"hold Card {hold_id} is {task.status if task else 'missing'} with "
+                               f"{len(left)} Card(s) still under it")
+
+
+def undo_first_hold(conn: sqlite3.Connection, workstream: str, decision_id: str, hold: Optional[str],
+                     cause: Optional[StateUnknown]) -> None:
+    """The one rollback of a first pause that recorded no row: undo its hold Card (``hold``, else the open hold
+    Cards keyed to ``decision_id``), check the board shows it undone, then raise ``cause`` (``state_unknown``, naming
+    the store that failed). When the undo fails, `StateUnknown` names the hold left open: with no pause row, every
+    state read fails closed on it until the owner archives it."""
+    holds: list[str] = [hold] if hold else []
+    try:
+        if not holds:
+            holds = [str(t["id"]) for t in workstream_tasks(conn, workstream) if open_hold_pauses([t]) == {decision_id}]
+        undo_hold(conn, holds)
+    except Exception as exc:
+        named = ", ".join(holds) or f"keyed to pause {decision_id}"
+        raise CardStateUnknown(f"{cause or 'the pause was not recorded'}, and undoing the hold failed ({exc}): hold "
+                               f"Card {named} stays open with no pause recorded; the owner must archive it",
+                               workstream) from None
+    if cause is not None:
+        if cause.workstream is None:
+            cause.workstream = workstream
+        raise cause
 
 
 def release_holds(conn: sqlite3.Connection, workstream: str, unblock: Iterable[str], *, summary: str) -> list[str]:

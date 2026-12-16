@@ -236,14 +236,27 @@ class BoardUnavailable(CardStateUnknown):
     """``state_unknown``: `kanban.db` is missing or not a regular file."""
 
 
-# ``(conn, workstream, resume_of) -> refusal or None``: the pause gate, installed once by the package
-# (`register_card_gate`); Foundation cannot import the Decision Trail it reads. It raises when the Workstream's state
-# cannot be established.
-CardGate = Callable[[Any, str, Optional[str]], Optional[str]]
+class CardOnOtherBoard(CardCreationRefused):
+    """``other_board``: the Workstream's Cards live on the board its start or pause entry recorded (owner decision
+    d_26a3bed82418), and this is another board; the error names both. Nothing was created or decided."""
+
+    blocked_by = "other_board"
+
+    def __init__(self, workstream: str, recorded: str, here: Optional[str], action: str = "creating a Card") -> None:
+        super().__init__(f"Workstream {workstream!r} lives on board {recorded}, which its start or pause entry "
+                         f"recorded: {action} on board {here or '?'} is refused; use board {recorded}.")
+        self.workstream: Optional[str] = workstream
+
+
+# ``(conn, workstream, resume_of, card {title, skills, body, parents}) -> refusal or None``: the pause gate, installed
+# once by the package (`register_card_gate`; Foundation cannot import the Trail it reads). It raises `StateUnknown`
+# when the state cannot be established, and `CardOnOtherBoard` on a board the Workstream does not live on.
+CardGate = Callable[[Any, str, Optional[str], Mapping[str, Any]], Optional[str]]
 _CARD_GATE: list[CardGate] = []
 _SPAWN_LOCKS = threading.local()
 _OPEN_BOARDS = threading.local()
 _CREATED = threading.local()  # Cards this thread created under its current `kanban_spawn_lock` holds
+_OWNER_ACTIONS = threading.local()  # ``(workstream, pause decision id)`` of each owner pause / resume this thread runs
 
 
 def register_card_gate(gate: CardGate) -> None:
@@ -269,6 +282,17 @@ def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
     finally:
         _thread_list(_SPAWN_LOCKS).remove(key)
         del _thread_list(_CREATED)[created:]
+
+
+@contextmanager
+def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
+    """Mark this thread as running the owner's pause or resume of ``workstream`` under pause ``decision_id``: only
+    inside it may a Card use that pause's hold (``pause_hold``) or resume (``resume_of``) exemption."""
+    _thread_list(_OWNER_ACTIONS).append(item := (workstream, str(decision_id)))
+    try:
+        yield
+    finally:
+        _thread_list(_OWNER_ACTIONS).remove(item)
 
 
 def created_in_this_hold() -> frozenset[str]:
@@ -449,23 +473,35 @@ def board_file(conn: Any) -> Optional[str]:
     return next((os.path.realpath(row[2]) for row in rows if row[1] == "main" and row[2]), None)
 
 
-def _require_exemption_shape(kwargs: Mapping[str, Any], *, pause_hold: bool, resume_of: Optional[str]) -> None:
-    if pause_hold and (not str(kwargs.get("idempotency_key") or "").startswith(PAUSE_HOLD_KEY_PREFIX)
-                       or kwargs.get("assignee") or kwargs.get("initial_status") != "blocked"):
+def _require_exemption_shape(workstream: str, kwargs: Mapping[str, Any], *, pause_hold: bool,
+                             resume_of: Optional[str]) -> None:
+    """Both exemptions are the owner's own (`owner_action`): the hold Card of the pause the owner's pause or resume
+    runs, and a child Card of the owner's resume of that pause (whose gate then checks the resume and the hold)."""
+    actions = _thread_list(_OWNER_ACTIONS)
+    key = str(kwargs.get("idempotency_key") or "")
+    if pause_hold and (not key.startswith(PAUSE_HOLD_KEY_PREFIX) or kwargs.get("assignee")
+                       or kwargs.get("initial_status") != "blocked"):
         raise CardCreationRefused("the pause hold exemption covers only an unassigned, blocked hold Card keyed "
                                   f"{PAUSE_HOLD_KEY_PREFIX}<pause decision id>")
+    if pause_hold and (workstream, key[len(PAUSE_HOLD_KEY_PREFIX):].split(":", 1)[0]) not in actions:
+        raise CardCreationRefused("the pause hold exemption covers only the hold Card of the owner's own pause or "
+                                  "resume of that pause")
     if resume_of is not None and not list(kwargs.get("parents") or ()):
         raise CardCreationRefused("a resume's Card is created only as a child of the pause hold Card")
+    if resume_of is not None and (workstream, str(resume_of)) not in actions:
+        raise CardCreationRefused(f"the resume exemption covers only the owner's own resume of pause {resume_of}")
 
 
-def gate_state(conn: Any, workstream: str, resume_of: Optional[str] = None) -> Optional[str]:
+def gate_state(conn: Any, workstream: str, resume_of: Optional[str] = None,
+               card: Optional[Mapping[str, Any]] = None) -> Optional[str]:
     """The registered pause gate's verdict for ``workstream`` on board ``conn``: its refusal, or ``None``. Raises
-    `CardStateUnknown` when the state cannot be established (any gate error counts)."""
+    `CardStateUnknown` when the state cannot be established (any gate error counts) and `CardCreationRefused`
+    (`CardOnOtherBoard`) when the gate refuses with a structured error."""
     if not _CARD_GATE:
         raise CardStateUnknown("no pause gate is registered, so the pause state cannot be checked", workstream)
     try:
-        return _CARD_GATE[0](conn, workstream, resume_of)
-    except CardStateUnknown:
+        return _CARD_GATE[0](conn, workstream, resume_of, card or {})
+    except (CardStateUnknown, CardCreationRefused):
         raise
     except StateUnknown as exc:  # a store's own failure (the Trail's `TrailUnavailable`) refuses the Card as is
         raise CardStateUnknown(str(exc), workstream) from exc
@@ -487,7 +523,7 @@ def require_known_state(workstream: str, board: Optional[str] = None) -> None:
 
 
 def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[str] = None,
-                          pause_hold: bool = False) -> None:
+                          pause_hold: bool = False, card: Optional[Mapping[str, Any]] = None) -> None:
     """Raise `CardCreationRefused` (or `CardStateUnknown`) unless this thread holds `kanban_spawn_lock` for ``conn``'s board and the pause
     gate, reading the Workstream's governing pause / resume row under that lock, allows a Card. ``resume_of`` (the
     owner's resume of that pause) and ``pause_hold`` (the hold Card itself) are the two exemptions."""
@@ -499,7 +535,7 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
                                   "creates a missing kanban.db")
     if pause_hold:
         return
-    refusal = gate_state(conn, workstream, resume_of)
+    refusal = gate_state(conn, workstream, resume_of, card)
     if refusal is not None:
         raise CardCreationRefused(refusal)
 
@@ -532,12 +568,13 @@ def create_workstream_task(
     """
     from hermes_cli import kanban_db as kb
 
-    _require_exemption_shape(kwargs, pause_hold=pause_hold, resume_of=resume_of)
+    _require_exemption_shape(workstream, kwargs, pause_hold=pause_hold, resume_of=resume_of)
     effort = normalize_reasoning_effort(reasoning_effort)
     if effort is not None:
         require_reasoning_effort_support([effort])
         kwargs["reasoning_effort"] = effort
-    _require_card_creation(conn, workstream, resume_of=resume_of, pause_hold=pause_hold)
+    card = {**{k: kwargs.get(k) for k in ("title", "skills", "body")}, "parents": list(kwargs.get("parents") or ())}
+    _require_card_creation(conn, workstream, resume_of=resume_of, pause_hold=pause_hold, card=card)
     task_id = kb.create_task(conn, tenant=workstream, **kwargs)
     _thread_list(_CREATED).append(str(task_id))
     return task_id

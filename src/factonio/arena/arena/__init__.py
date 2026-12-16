@@ -26,9 +26,11 @@ from ...foundation.store_kanban import (
     auto_subscribe_task,
     create_workstream_task,
     open_board,
+    preflight_card_creation,
     require_known_state,
     resolve_calling_session_id,
     resolve_kanban_db_path,
+    state_unknown_boundary,
 )
 from ...trail import record_transition
 from ...foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
@@ -708,6 +710,9 @@ def evaluate_arena(
     aid = str(manifest["arena_id"])
     target = str(manifest.get("target") or "define")
     arena_workstream = str(manifest.get("workstream") or "")
+    if spawn_judge:  # creating the judge: the manifest's Workstream passes the creation gate before any shortcut
+        with state_unknown_boundary(arena_workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
+            preflight_card_creation(validate_workstream_slug(arena_workstream), board)
     cand_meta = manifest_candidates(manifest)
     ids = [str(c["task_id"]) for c in cand_meta if c.get("task_id")]
     db_path = resolve_kanban_db_path(board)

@@ -13,7 +13,7 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, TypeVar
 
 from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS
 from ..config.config import StoreProblem
@@ -29,6 +29,7 @@ from .store import (
 
 _LATEST_SQL = "SELECT * FROM decisions WHERE decision IN ({decisions}) AND {ws} IN ({names}) ORDER BY ts DESC, rowid DESC"
 _CHUNK = 400  # well under SQLite's bound-variable limit
+T = TypeVar("T")
 
 
 def _require_store(path: Path, *, write_probe: bool = False) -> None:
@@ -71,15 +72,22 @@ def latest_pause_rows(workstreams: Iterable[Any], *, db_path: Optional[Path] = N
             return latest_on(own, names)
 
 
-def pause_row(workstream: str, *, db_path: Optional[Path] = None) -> tuple[Optional[dict[str, Any]], bool]:
-    """``(newest pause / resume row or None, whether the Trail has any row of workstream)`` from one snapshot."""
+def pause_row(workstream: str, *, db_path: Optional[Path] = None
+              ) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
+    """``(newest pause / resume row or None, whether the Trail has any row of workstream, the board its newest
+    ``start_workstream`` row recorded or None)`` from one snapshot."""
     path = resolve_db_path(db_path)
     with store_errors(workstream):
         _require_store(path)
         with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
             col = workstream_column(conn, "decisions")
             known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
-            return latest_on(conn, [workstream]).get(workstream), known is not None
+            start = conn.execute(f"SELECT * FROM decisions WHERE decision = 'start_workstream' AND {col} = ? "
+                                 "ORDER BY ts DESC, rowid DESC LIMIT 1", (workstream,)).fetchone()
+            evidence = row_to_dict(start).get("evidence") if start is not None else None
+            board = evidence.get("board") if isinstance(evidence, dict) else None
+            return (latest_on(conn, [workstream]).get(workstream), known is not None,
+                    board if isinstance(board, str) and board else None)
 
 
 def decision_row(decision_id: str, workstream: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
@@ -90,6 +98,16 @@ def decision_row(decision_id: str, workstream: str, *, db_path: Optional[Path] =
         with closing(query_trail_ro(path)) as conn:
             row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
             return row_to_dict(row) if row is not None else None
+
+
+def read_known(workstream: str, read: Callable[[sqlite3.Connection], T], *, db_path: Optional[Path] = None) -> T:
+    """``read`` over one read-only snapshot of a healthy `trail.db` (never created); a Trail that cannot be read, or
+    a read that fails, raises `TrailUnavailable` instead of reading as nothing."""
+    path = resolve_db_path(db_path)
+    with store_errors(workstream):
+        _require_store(path)
+        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+            return read(conn)
 
 
 def require_writable(workstream: Optional[str] = None, *, db_path: Optional[Path] = None) -> None:
