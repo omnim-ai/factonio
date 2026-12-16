@@ -236,14 +236,20 @@ class TestObservationPublicHook(_HookCase):
     def test_observation_invalid_event_of_the_primary_loop_is_loss_not_a_sample(self):
         self.turn()
         self.fire(_call("ok", ago=900, now=self.now))
-        for bad in ({"api_duration": float("nan")}, {"api_duration": True}, {"usage": {"output_tokens": -1}},
-                    {"usage": {"output_tokens": 1.5}}, {"started_at": "1800000000"}, {"api_request_id": "x" * 513}):
-            self.fire({**_call("bad", ago=900, now=self.now), **bad})
+        for i, bad in enumerate(({"api_duration": float("nan")}, {"api_duration": True}, {"usage": {"output_tokens": -1}},
+                                 {"usage": {"output_tokens": 1.5}}, {"started_at": "1800000000"})):
+            self.fire({**_call(f"bad{i}", ago=900, now=self.now), **bad})
+        self.fire({**_call("bad0", ago=900, now=self.now), "api_duration": -1})  # the same request again: once
+        self.fire({**_call("anon", ago=900, now=self.now), "api_request_id": "x" * 513})  # no request id: uncertain
         self.fire({**_call("child-bad", session=CHILD, now=self.now), "api_duration": -1})
         self.fire({**_call("fork-bad", turn="fork-turn", now=self.now), "api_duration": -1})
+        # CodeRabbit FDDhN: valid timing survives another field's failure, so a late reply (run 1 ended 600 s ago)
+        # with malformed usage stays outside its run like the same reply with valid usage.
+        self.fire({**_call("late-bad", ago=1, now=self.now), "usage": {"output_tokens": -1}})
+        self.fire(_call("late-ok", ago=1, now=self.now))
         self.settle()
         run = _by_run(self.home)[1]
-        self.assertEqual((run.calls, run.lost, run.complete), (1, 6, False))
+        self.assertEqual((run.calls, run.lost, run.unclassified, run.complete), (1, 5, 1, False))
 
     def test_observation_overflowing_or_hostile_numbers_of_the_primary_loop_are_loss_not_silence(self):
         """Code Check control: 10**400 timing (float() overflows) is loss, never a dropped event and a complete run."""
@@ -263,9 +269,9 @@ class TestObservationPublicHook(_HookCase):
             def get(self, *args: Any) -> Any:
                 raise RuntimeError("hostile usage")
 
-        for bad in ({"started_at": -10**400}, {"api_duration": Hostile(2)}, {"usage": Exploding()},
-                    {"usage": {"output_tokens": 10**400}}):
-            self.fire({**_call("bad", ago=900, now=self.now), **bad})
+        for i, bad in enumerate(({"started_at": -10**400}, {"api_duration": Hostile(2)}, {"usage": Exploding()},
+                                 {"usage": {"output_tokens": 10**400}})):
+            self.fire({**_call(f"bad{i}", ago=900, now=self.now), **bad})
         self.fire({**_call("child-big", session=CHILD, now=self.now), "api_duration": 10**400})  # not this loop
         self.fire({**_call("fork-big", turn="fork-turn", now=self.now), "started_at": 10**400})
         self.settle()
@@ -343,7 +349,8 @@ class TestObservationBoundedFailure(unittest.TestCase):
             fire(_call(f"c{i}", session=CHILD, turn="child-turn", ago=400, now=self.now))
         self.assertLess(time.monotonic() - started, 2.0)
         with observer.lock:
-            self.assertGreater(sum(sum(p.counts.values()) for p in observer.pending.values()), 0)
+            held = [*observer.pending.values(), *(ledger for _, ledger in observer.owed.values())]
+            self.assertGreater(sum(len(ledger) for ledger in held), 0)
         gate.set()
         observer.flush(10.0)
         run = next(iter(_by_run(self.home).values()))
@@ -397,7 +404,7 @@ class TestObservationBoundedFailure(unittest.TestCase):
                         (self.binding, _fact("a", self.now)), (self.binding, _fact("b", self.now)),
                         (self.binding, _fact("child", self.now, session=CHILD, turn="ct"))])
         self.assertEqual(_all_keys(self.home), [])  # never attributed: nothing claims coverage
-        self.assertEqual(sum(observer.pending[self.binding].counts.values()), 3)
+        self.assertEqual(len(observer.pending[self.binding]), 3)  # candidates: both turns have markers
         down = False
         observer.drain([(self.binding, _fact("c", self.now))])
         run = _by_run(self.home)[1]
@@ -423,52 +430,61 @@ class TestObservationBoundedFailure(unittest.TestCase):
             writer.join(5.0)  # exits on its own once idle: no flush, no later traffic
         run = _by_run(self.home)[1]
         self.assertEqual((failures, run.calls, run.lost, run.complete), ([], 0, 1, False))
-        self.assertEqual(observer.carried, {})
-        down = wo.Observer(write=mock.Mock(side_effect=sqlite3.OperationalError("locked")), idle_exit_s=0.05)
-        self._hooks(down)(_call("never", ago=900, now=self.now))
+        self.assertEqual(observer.owed, {})
+        # CodeRabbit FDDhr: a store that never recovers, reached by a real primary call (its turn marker first),
+        # still lets the writer exit within its deadline.
+        locked = mock.Mock(side_effect=sqlite3.OperationalError("locked"))
+        down = wo.Observer(write=locked, idle_exit_s=0.05)
+        fire = self._hooks(down)
+        fire(_turn(), "pre_llm_call")
+        fire(_call("never", ago=900, now=self.now))
         started = time.monotonic()
-        down.flush(5.0)  # a store that never recovers still lets the writer exit within its deadline
+        down.flush(5.0)
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertIsNone(down.thread)
+        self.assertGreaterEqual(locked.call_count, 2)  # the call's write, then its loss kept for the same run
+        self.assertEqual(locked.call_args_list[0].args[1][0].request_id, f"{MAIN}-req-never")
+        self.assertEqual([e.request_id for e in locked.call_args_list[1].kwargs["lost"]], [f"{MAIN}-req-never"])
 
-    def test_observation_pending_restore_after_a_failed_lookup_stays_within_pending_max(self):
-        # Lost primary markers (loss once the run is proven) and child markers (never), each from distinct sessions
-        # so that merging cannot keep them all: the excess is unclassifiable, hence carried as loss.
-        primary = [(obs.LostEvent(MAIN, f"t{i}", marker=True), 1) for i in range(wo.PENDING_MAX)]
-        children = [(obs.LostEvent(f"child-{i}", None, marker=True), 1) for i in range(wo.PENDING_MAX)]
+    def test_observation_pending_before_proof_stays_bounded_and_its_overflow_is_never_primary_loss(self):
+        """An unreadable board from the start: calls of turns with a marker stay candidates within PENDING_MAX, fork
+        calls are dropped at once, and candidates that do not fit are unclassified coverage, never primary loss."""
         down = True
 
         def board(binding: obs.WorkerBinding) -> Any:
-            if down:  # hooks defer a full bound of new evidence while the writer's lookup is in flight
-                with observer.lock:
-                    observer._defer_locked(binding, primary)
+            if down:
                 raise sqlite3.OperationalError("database is locked")
             return wo._board_attribution(binding)
 
         observer = wo.Observer(attribution=board, write=self._writer())
-        with observer.lock:
-            observer._defer_locked(self.binding, children)
-        for _ in range(3):
-            observer._settle_pending()
-            self.assertLessEqual(len(observer.pending[self.binding].counts), wo.PENDING_MAX)
-        pending = observer.pending[self.binding].counts
-        self.assertEqual(sum(pending.values()) + observer.carried[self.binding], 4 * wo.PENDING_MAX)
-        # Older entries keep their place: primary evidence past PENDING_MAX distinct child sessions is unclassifiable.
-        self.assertEqual(observer.carried[self.binding], 3 * wo.PENDING_MAX)
+        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, obs.TurnMarker(CHILD, "ct"))])
+        primary = [_fact(f"p{i}", self.now) for i in range(20)]
+        forks = [_fact(f"f{i}", self.now, turn=f"fork-{i}") for i in range(3 * wo.PENDING_MAX)]
+        children = [_fact(f"c{i}", self.now, session=CHILD, turn="ct") for i in range(wo.PENDING_MAX)]
+        for _ in range(3):  # repeated traffic: each request is kept once
+            observer.drain([(self.binding, p) for p in (*primary, *forks, *children, *primary)])
+            self.assertLessEqual(len(observer.pending[self.binding]), wo.PENDING_MAX)
+        self.assertEqual(_all_keys(self.home), [])
         down = False
-        observer._settle_pending()
-        self.assertEqual(_by_run(self.home)[1].lost, 3 * wo.PENDING_MAX)  # each primary event counted once
+        observer.drain([(self.binding, _fact("after", self.now))])
+        run = _by_run(self.home)[1]
+        self.assertEqual((run.calls, run.lost, run.unclassified, run.complete), (1, 20, 60, False))
+        self.assertEqual((observer.pending, observer.owed), ({}, {}))
 
-    def _saturated(self, flood: list[Any]) -> obs.RunSummary:
+    def _saturated(self, flood: list[Any], after: tuple[Any, ...] = (), failures: int = 0) -> obs.RunSummary:
         """Hold the real writer in its store write on a second primary call, offer ``flood`` past the queue and the
-        pending bound, release it and flush (Code Check saturation fixture)."""
+        pending bound, release it (failing the next ``failures`` writes), offer ``after`` and flush (Code Check
+        saturation fixture)."""
         observer = wo.Observer(attribution=_boards({BOARD: self.home / "kanban.db"}), write=self._writer())
         observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("main", self.now))])
-        entered, release, write = threading.Event(), threading.Event(), observer.write
+        entered, release, write, failing = threading.Event(), threading.Event(), observer.write, [failures]
 
         def held(*args: Any, **kwargs: Any) -> Any:
             entered.set()
             release.wait(5)
+            if failing[0]:
+                failing[0] -= 1
+                raise sqlite3.OperationalError("database is locked")
             return write(*args, **kwargs)
 
         observer.write = held
@@ -479,6 +495,8 @@ class TestObservationBoundedFailure(unittest.TestCase):
                 observer.offer((self.binding, payload))
         finally:
             release.set()
+        for payload in after:
+            observer.offer((self.binding, payload))
         observer.flush(5.0)
         return _by_run(self.home)[1]
 
@@ -488,6 +506,13 @@ class TestObservationBoundedFailure(unittest.TestCase):
             "child": [obs.TurnMarker(CHILD, "ct")] + [_fact(f"c{i}", self.now, session=CHILD, turn="ct",
                                                             ago=300 - i * 0.01) for i in range(n)],
             "fork": [_fact(f"f{i}", self.now, turn="fork-turn", ago=300 - i * 0.01) for i in range(n)],
+            # Code Check t_bf1844cc: distinct fork turns of the admitted session (no marker for any of them).
+            "distinct fork turns": [_fact(f"df{i}", self.now, turn=f"fork-turn-{i}", ago=300 - i * 0.01)
+                                    for i in range(n)],
+            # Behavior Check t_29648f1c: distinct child sessions, with and without their own turn markers.
+            "distinct child sessions": [p for i in range(n) for p in (
+                *((obs.TurnMarker(f"kid-{i}", f"kt-{i}"),) if i % 2 else ()),
+                _fact(f"dc{i}", self.now, session=f"kid-{i}", turn=f"kt-{i}", ago=300 - i * 0.01))],
             "many children": [p for i in range(n) for p in (
                 obs.TurnMarker(f"child-{i % 40}", f"ct-{i}"),
                 _fact(f"m{i}", self.now, session=f"child-{i % 40}", turn=f"ct-{i}", ago=300 - i * 0.01))],
@@ -495,7 +520,7 @@ class TestObservationBoundedFailure(unittest.TestCase):
         for name, flood in floods.items():
             with self.subTest(name):
                 run = self._saturated(flood)  # replays of "main"/"main2" count once across subtests
-                self.assertEqual((run.calls, run.lost, run.complete), (2, 0, True))
+                self.assertEqual((run.calls, run.lost, run.unclassified, run.complete), (2, 0, 0, True))
 
     def test_observation_primary_loss_under_pressure_is_counted_beside_unrelated_overload(self):
         flood: list[Any] = [obs.TurnMarker(CHILD, "ct")]
@@ -510,7 +535,59 @@ class TestObservationBoundedFailure(unittest.TestCase):
         self.assertEqual(run.calls + run.lost, 2 + primary)  # every primary call stored or lost, no child counted
         self.assertFalse(run.complete)
 
-    def test_observation_unreadable_board_overflow_recovers_with_only_primary_loss(self):
+    def test_observation_primary_calls_plus_loss_never_exceed_distinct_primary_completions(self):
+        """Distinct child sessions and distinct fork turns past both bounds, interleaved genuine primary drops and
+        their replays, transient store failures and a compaction rotation: every distinct primary completion is
+        either stored or lost, exactly once, and nothing else is counted."""
+        flood: list[Any] = []
+        distinct = {"main", "main2"}
+        for i in range(wo.QUEUE_MAX + wo.PENDING_MAX + 300):
+            flood += [obs.TurnMarker(f"kid-{i}", f"kt-{i}"),
+                      _fact(f"k{i}", self.now, session=f"kid-{i}", turn=f"kt-{i}", ago=300 - i * 0.01),
+                      _fact(f"fk{i}", self.now, turn=f"fork-{i}", ago=300 - i * 0.01)]
+            if i % 8 == 0:
+                primary = _fact(f"p{i}", self.now, ago=300 - i * 0.01)
+                flood += [primary, primary]  # a replay of the same request
+                distinct.add(f"p{i}")
+        final = _fact("final", self.now, session=ROTATED, turn=TURN2, ago=10)
+        after = (obs.Rotation(MAIN, ROTATED), obs.TurnMarker(ROTATED, TURN2), final, final,
+                 _fact("p0", self.now, ago=300), _fact("main", self.now))
+        run = self._saturated(flood, after, failures=2)
+        distinct.add("final")
+        self.assertEqual(run.unclassified, 0)
+        self.assertGreater(run.lost, 0)
+        self.assertEqual(run.calls + run.lost, len(distinct))
+        self.assertFalse(run.complete)
+
+    def test_observation_failed_write_loss_stays_with_its_proven_run_after_board_replacement(self):
+        """CodeRabbit FDDhg: loss of a failed write is written to the run it was proven for, never to the run the
+        same binding resolves to after the board is replaced."""
+        failures = [sqlite3.OperationalError("database is locked")] * 2
+
+        def flaky(*args: Any, **kwargs: Any) -> Any:
+            if failures:
+                raise failures.pop()
+            return store.record_calls(*args, db_path=self.db, **kwargs)
+
+        live = self.home / "kanban.db"
+        observer = wo.Observer(attribution=_boards({BOARD: live}), write=flaky)
+        failures.clear()
+        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
+        first = observer.contexts[self.binding]
+        failures.extend([sqlite3.OperationalError("database is locked")] * 2)
+        observer.drain([(self.binding, _fact("b", self.now))])  # the write and its loss-only retry both fail
+        self.assertEqual(list(observer.owed), [first.key])
+        replacement = self.home / "kanban-restored.db"
+        _seed(replacement, self.now)  # identical rows restored over the same path: a new board generation
+        os.replace(replacement, live)
+        observer.drain([(self.binding, _fact("c", self.now))])
+        second = observer.contexts[self.binding]
+        self.assertNotEqual(first.key, second.key)
+        found = _summaries(self.home)
+        self.assertEqual((found[first.key].calls, found[first.key].lost), (1, 1))
+        self.assertEqual((found[second.key].calls, found[second.key].lost, found[second.key].complete), (1, 0, True))
+
+    def test_observation_unreadable_board_overflow_is_uncertain_coverage_never_primary_loss(self):
         down = True
 
         def board(binding: obs.WorkerBinding) -> Any:
@@ -521,28 +598,30 @@ class TestObservationBoundedFailure(unittest.TestCase):
         observer = wo.Observer(attribution=board, write=self._writer())
         batch: list[Any] = [obs.TurnMarker(MAIN, TURN), obs.TurnMarker(CHILD, "ct")]
         batch += [_fact(f"c{i}", self.now, session=CHILD, turn="ct", ago=300 - i * 0.01) for i in range(600)]
-        batch += [_fact(f"f{i}", self.now, turn="fork-turn", ago=200 - i * 0.01) for i in range(300)]
+        batch += [_fact(f"f{i}", self.now, turn=f"fork-{i}", ago=200 - i * 0.01) for i in range(300)]
         batch += [_fact(f"p{i}", self.now, ago=100 - i * 0.01) for i in range(20)]
         observer.drain([(self.binding, p) for p in batch])
-        self.assertEqual((observer.carried.get(self.binding, 0), _all_keys(self.home)), (0, []))
-        self.assertLessEqual(len(observer.pending[self.binding].counts), wo.PENDING_MAX)
+        self.assertEqual((observer.owed, _all_keys(self.home)), ({}, []))
+        self.assertLessEqual(len(observer.pending[self.binding]), wo.PENDING_MAX)
         down = False
         observer.drain([(self.binding, _fact("after", self.now))])
         run = _by_run(self.home)[1]
-        self.assertEqual((run.calls, run.lost, run.complete), (1, 20, False))
+        # The bound filled with child candidates before the primary calls: they are unclassified, not lost.
+        self.assertEqual((run.calls, run.lost, run.unclassified, run.complete), (1, 0, 600 + 20 - wo.PENDING_MAX,
+                                                                                  False))
 
-    def test_observation_lost_markers_mark_only_their_own_lineage_incomplete(self):
-        observer = wo.Observer(write=self._writer())
-        with observer.lock:
-            observer._defer_locked(self.binding, [(obs.as_lost(obs.TurnMarker(CHILD, "ct")), 1),
-                                                  (obs.as_lost(obs.Rotation(CHILD, "x")), 1)])
-        observer.drain([(self.binding, obs.TurnMarker(MAIN, TURN)), (self.binding, _fact("a", self.now))])
-        self.assertTrue(_by_run(self.home)[1].complete)
-        with observer.lock:
-            observer._defer_locked(self.binding, [(obs.as_lost(obs.Rotation(MAIN, ROTATED)), 1)])
-        observer.drain([(self.binding, _fact("b", self.now))])
-        run = _by_run(self.home)[1]
-        self.assertEqual((run.calls, run.lost), (2, 1))
+    def test_observation_markers_apply_at_once_and_never_wait_for_a_full_queue(self):
+        observer = wo.Observer(attribution=_boards({BOARD: self.home / "kanban.db"}), write=self._writer())
+        observer.thread = mock.Mock(is_alive=lambda: True)  # no writer drains: the queue stays full
+        for i in range(wo.QUEUE_MAX):
+            observer.offer((self.binding, _fact(f"q{i}", self.now, turn="unmarked")))
+        observer.offer((self.binding, obs.TurnMarker(MAIN, TURN2)))
+        observer.offer((self.binding, obs.Rotation(MAIN, ROTATED)))
+        observer.offer((self.binding, _fact("dropped-unmarked", self.now, turn="unmarked")))
+        self.assertEqual((observer.queue.qsize(), observer.pending, observer.owed), (wo.QUEUE_MAX, {}, {}))
+        lineage = observer.lineages[self.binding]
+        lineage.admit(MAIN)
+        self.assertTrue(lineage.is_main(ROTATED, TURN2))
 
     def test_observation_locked_or_damaged_store_and_board_never_reach_the_hook(self):
         observer = wo.Observer(write=self._writer(), idle_exit_s=0.05)
@@ -728,6 +807,53 @@ class TestObservationRetention(unittest.TestCase):
             store.record_calls(self.ctx, [], now=self.now, db_path=self.db)
         self.assertEqual(store.read_run_summaries(["k"], db_path=self.db)[0], "unavailable")
 
+    def test_observation_lost_requests_count_once_and_never_beside_a_stored_call(self):
+        ctx = self.ctx
+        lost = {r: obs.LostEvent(MAIN, TURN, r) for r in ("r1", "r2", "sess-main-1-req-x")}
+        store.record_calls(ctx, [], now=self.now, lost=[lost["r1"], lost["r1"], lost["r2"]], unclassified=1,
+                           db_path=self.db)
+        summary = store.record_calls(ctx, [self._fact("x", 10)], now=self.now, lost=[lost["r2"]], db_path=self.db)
+        self.assertEqual((summary.lost, summary.unclassified, summary.complete), (2, 1, False))
+        replay = obs.CallFact(**{**self._fact("x", 10).__dict__, "request_id": "r1"})  # lost, then stored after all
+        summary = store.record_calls(ctx, [replay], now=self.now, lost=[lost["r1"], lost["sess-main-1-req-x"]],
+                                     db_path=self.db)
+        self.assertEqual((summary.calls, summary.lost), (2, 1))
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM lost_calls").fetchone()[0], 1)
+        store.record_calls(ctx, [], now=self.now + 31 * DAY, db_path=self.db)  # per-request keys expire too
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM lost_calls").fetchone()[0], 0)
+        kept = store.read_run_summaries([ctx.key], db_path=self.db)[1][ctx.key]
+        self.assertEqual((kept.calls, kept.lost, kept.unclassified), (2, 1, 1))
+
+    def test_observation_writer_preflight_keeps_this_process_sqlite_locks(self):
+        """CodeRabbit FDDhD: checking and tightening the store and its sidecars never opens and closes them, which
+        would drop the POSIX locks a same-process reader holds (here: a WAL snapshot a checkpoint must wait for)."""
+        store.record_calls(self.ctx, [self._fact("a", 10)], now=self.now, db_path=self.db)
+        keeper = sqlite3.connect(self.db, isolation_level=None)  # keeps the WAL alive between writes
+        self.addCleanup(keeper.close)
+        keeper.execute("PRAGMA journal_mode=WAL")
+        keeper.execute("CREATE TABLE probe (x)")  # frames in the WAL before the reader's snapshot
+        reader = sqlite3.connect(self.db, isolation_level=None)
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM calls").fetchone()
+        keeper.execute("INSERT INTO probe VALUES (1)")  # a WAL frame past the reader's snapshot
+        probe = ("import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=0); "
+                 "print(c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0])")
+
+        def checkpoint_blocked() -> bool:
+            done = subprocess.run([sys.executable, "-c", probe, str(self.db)], capture_output=True, text=True,
+                                  timeout=60)
+            return done.stdout.strip() == "1"
+
+        self.assertTrue(checkpoint_blocked())
+        for sidecar in ("-wal", "-shm"):
+            Path(f"{self.db}{sidecar}").chmod(0o644)  # broad sidecars are tightened by path, not by descriptor
+        store.record_calls(self.ctx, [self._fact("b", 10)], now=self.now, db_path=self.db)
+        self.assertTrue(checkpoint_blocked())
+        self.assertEqual([Path(f"{self.db}{s}").stat().st_mode & 0o777 for s in ("", "-wal", "-shm")], [0o600] * 3)
+
     def test_observation_existing_store_is_made_owner_private_before_use(self):
         store.record_calls(self.ctx, [self._fact("a", 10)], now=self.now, db_path=self.db)
         wal = Path(f"{self.db}-wal")
@@ -887,36 +1013,31 @@ class TestObservationPureRules(unittest.TestCase):
         lineage.note(obs.TurnMarker(MAIN, TURN))
         lineage.admit(MAIN)
         for event, applies in ((obs.LostEvent(MAIN, TURN), True), (obs.LostEvent(MAIN, "fork"), False),
-                               (obs.LostEvent(CHILD, TURN), False), (obs.LostEvent(MAIN, TURN, 1.8e9 + 1, 1.8e9 + 2), True),
-                               (obs.LostEvent(MAIN, TURN, 1.8e9 + 200, 1.8e9 + 202), False),
-                               (obs.LostEvent(MAIN, None, marker=True), True),
-                               (obs.LostEvent(CHILD, "ct", marker=True), False)):
+                               (obs.LostEvent(MAIN, None), False), (obs.LostEvent(CHILD, TURN), False),
+                               (obs.LostEvent(MAIN, TURN, "r", 1.8e9 + 1, 1.8e9 + 2), True),
+                               (obs.LostEvent(MAIN, TURN, "r", 1.8e9 + 200, 1.8e9 + 202), False)):
             self.assertEqual(obs.loss_applies(lineage, ctx, event), applies, event)
 
-    def test_observation_pending_loss_merges_identity_before_discarding_it(self):
+    def test_observation_loss_ledger_keeps_identity_once_per_request_and_never_promotes_overflow(self):
         lineage, ctx = obs.MainLineage(), obs.RunContext("k", BOARD, TASK, 1, WS, "build", 1.8e9, 1.8e9 + 100)
         lineage.note(obs.TurnMarker(MAIN, TURN))
+        lineage.note(obs.TurnMarker(CHILD, "ct"))
         lineage.admit(MAIN)
-        pending = obs.PendingLoss(3)
-        for i in range(4):  # distinct timings of one primary turn merge into one entry
-            self.assertEqual(pending.add(obs.LostEvent(MAIN, TURN, 1.8e9 + i, 1.8e9 + i + 1)), 0)
-        self.assertEqual((pending.level, pending.counts), (1, {obs.LostEvent(MAIN, TURN): 4}))
-        for turn in ("fork", "c1", "c2"):  # a fork turn of the primary session, then a child's turns
-            self.assertEqual(pending.add(obs.LostEvent(MAIN if turn == "fork" else CHILD, turn), 2), 0)
-        self.assertEqual(pending.level, 2)
-        self.assertEqual(pending.counts, {obs.LostEvent(MAIN, None, marker=True): 6,
-                                          obs.LostEvent(CHILD, None, marker=True): 4})
-        self.assertEqual(pending.add(obs.LostEvent("other", "x")), 0)
-        self.assertEqual(pending.add(obs.LostEvent("fourth", "y"), 5), 5)  # beyond 3 sessions: unclassifiable
-        self.assertEqual(pending.lost(lineage, ctx), 6)  # the merged fork is overcounted, never a child
-        late = obs.LostEvent(MAIN, TURN, 1.8e9 + 200, 1.8e9 + 202)
-        for event in (late, obs.LostEvent(MAIN, TURN), obs.LostEvent(MAIN, "fork"), obs.LostEvent(CHILD, TURN),
-                      obs.LostEvent(CHILD, "c", marker=True), obs.LostEvent(MAIN, None, marker=True)):
-            for level in (0, 1, 2):
-                coarse = obs.coarsen(event, level)
-                self.assertLessEqual(obs.loss_applies(lineage, ctx, event), obs.loss_applies(lineage, ctx, coarse))
-                if event.session_id == CHILD:
-                    self.assertFalse(obs.loss_applies(lineage, ctx, coarse))
+        ledger = obs.LossLedger(4)
+        for event in (obs.LostEvent(MAIN, TURN, "r1"), obs.LostEvent(MAIN, TURN, "r1"),  # repeated: once
+                      obs.LostEvent(CHILD, "ct", "c1"), obs.LostEvent(MAIN, TURN), obs.LostEvent(MAIN, "fork", "f1"),
+                      obs.LostEvent(MAIN, TURN, "r2"), obs.LostEvent(MAIN, TURN, "r3")):
+            ledger.add(event)
+        self.assertEqual((len(ledger), ledger.unclassified, [e.request_id for e in ledger.counted()]),
+                         (4, 2, ["r1", "c1", "f1"]))
+        own = ledger.classify(lineage, ctx)  # the child and the fork drop; nothing is merged or promoted
+        self.assertEqual(([e.request_id for e in own.counted()], own.uncertain()), (["r1"], 3))
+        other = obs.LossLedger(4)
+        other.add(obs.LostEvent(MAIN, TURN, "r1"))
+        other.unclassified = 1
+        own.merge(other)
+        self.assertEqual(([e.request_id for e in own.counted()], own.uncertain()), (["r1"], 4))
+        self.assertFalse(obs.LossLedger(1))
 
     def test_observation_phase_comes_from_skills_only(self):
         self.assertEqual(obs.observed_phase('["factonio:implement"]'), "build")

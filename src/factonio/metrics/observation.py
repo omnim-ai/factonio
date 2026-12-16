@@ -17,8 +17,9 @@ are thin shells around these rules:
   event, so ID collisions between boards or after a board replacement never join; `request_digest` keeps raw request
   and session ids out of storage.
 - `fold_call` reduces calls into compact per-run sufficient statistics that outlive the 30-day per-call retention
-  (`call_expired`); `loss_applies` decides which lost evidence marks a run incomplete; `call_detail_state` never
-  presents a partially expired, damaged or lossy distribution as complete.
+  (`call_expired`); `loss_applies` decides which lost evidence is the run's own primary loss and `LossLedger` keeps it
+  bounded and once per request, apart from unclassified coverage; `call_detail_state` never presents a partially
+  expired, damaged or lossy distribution as complete.
 """
 
 from __future__ import annotations
@@ -156,21 +157,26 @@ class CallFact:
 
 @dataclass(frozen=True)
 class LostEvent:
-    """Evidence that never became a stored call. Only its session, turn and (for a valid call) timing are kept, so it
-    counts as loss only once `loss_applies` classifies it as the run's own; ``marker`` is a lost turn or compaction
-    marker, which breaks the primary lineage of its session."""
+    """A completed request that never became a stored call: its session, turn and request id (compared or digested
+    only) and, when valid, its timing. It counts as loss only once `loss_applies` classifies it as the run's own."""
 
     session_id: str
     turn_id: Optional[str]
+    request_id: Optional[str] = None
     started_at: Optional[float] = None
     ended_at: Optional[float] = None
-    marker: bool = False
 
 
 def lost_event(kwargs: Mapping[str, Any]) -> Optional[LostEvent]:
-    """An invalid ``post_api_request`` event reduced to its session and turn (``None`` without a session)."""
+    """An invalid ``post_api_request`` event reduced to its session, turn, request id and valid timing (so a late reply
+    stays outside its run whatever else is malformed); ``None`` without a session."""
     session_id = opaque_id(kwargs.get("session_id"))
-    return None if session_id is None else LostEvent(session_id, opaque_id(kwargs.get("turn_id")))
+    if session_id is None:
+        return None
+    timing = _timing(kwargs)
+    started, ended = (timing[0], timing[1]) if timing else (None, None)
+    return LostEvent(session_id, opaque_id(kwargs.get("turn_id")), opaque_id(kwargs.get("api_request_id")),
+                     started, ended)
 
 
 @dataclass(frozen=True)
@@ -203,15 +209,11 @@ def rotation(kwargs: Mapping[str, Any]) -> Optional[Rotation]:
 Marker = Union[TurnMarker, Rotation]
 
 
-def as_lost(payload: Union[CallFact, LostEvent, Marker]) -> LostEvent:
-    """What survives of a payload that could not be stored (a full queue, an unreadable board, a failed write)."""
+def as_lost(payload: Union[CallFact, LostEvent]) -> LostEvent:
+    """What survives of a call that could not be stored (a full queue, an unreadable board, a failed write)."""
     if isinstance(payload, LostEvent):
         return payload
-    if isinstance(payload, TurnMarker):
-        return LostEvent(payload.session_id, payload.turn_id, marker=True)
-    if isinstance(payload, Rotation):
-        return LostEvent(payload.old_session_id, None, marker=True)
-    return LostEvent(payload.session_id, payload.turn_id, payload.started_at, payload.ended_at)
+    return LostEvent(payload.session_id, payload.turn_id, payload.request_id, payload.started_at, payload.ended_at)
 
 
 def _timing(kwargs: Mapping[str, Any]) -> Optional[tuple[float, float, float]]:
@@ -262,7 +264,12 @@ def call_or_lost(kwargs: Mapping[str, Any]) -> Optional[Union[CallFact, LostEven
         fact = call_fact(kwargs)
     except Exception:
         fact = None
-    return fact or lost_event(kwargs)
+    if fact is not None:
+        return fact
+    try:
+        return lost_event(kwargs)
+    except Exception:
+        return None
 
 
 # --- board attribution ------------------------------------------------------------------------------------------
@@ -389,8 +396,9 @@ class MainLineage:
 
     The root is the run's admitted session; committed compaction rotations extend it; a turn is primary when its
     ``pre_llm_call`` fired in a lineage session. Markers may arrive before the root is known. Bounded: a marker past
-    `MAX_TURNS` / `MAX_ROTATIONS` is not kept and counts once as loss (`take_overflow`), unless the known lineage
-    already excludes its session (a child's marker: a session joins the lineage only by a later rotation into it).
+    `MAX_TURNS` / `MAX_ROTATIONS` is not kept and counts once as unclassified coverage (`take_overflow`: its calls can
+    no longer be classified), unless the known lineage already excludes its session (a child's marker: a session joins
+    the lineage only by a later rotation into it).
     """
 
     def __init__(self) -> None:
@@ -434,16 +442,18 @@ class MainLineage:
         return (session_id in sessions and turn_id is not None
                 and turn_id in self.turns and self.turns[turn_id] in sessions)
 
+    def maybe_main(self, turn_id: Optional[str]) -> bool:
+        """Whether a call of ``turn_id`` can still prove primary once the root is known (its turn has a marker)."""
+        return turn_id is not None and turn_id in self.turns
+
     def take_overflow(self) -> int:
         count, self.overflow = self.overflow, 0
         return count
 
 
 def loss_applies(lineage: MainLineage, ctx: RunContext, event: LostEvent) -> bool:
-    """Lost evidence marks the run incomplete only when it was the run's own: a primary-loop call inside the run
-    window (or an invalid primary event), or a lost marker of a lineage session. Unrelated work never counts."""
-    if event.marker:
-        return event.session_id in lineage.sessions()
+    """Lost evidence is the run's own primary loss only when it was a primary-loop call (`MainLineage.is_main`) inside
+    the run window, or an invalid primary event without valid timing. Unrelated work never counts."""
     if not lineage.is_main(event.session_id, event.turn_id):
         return False
     if event.started_at is None or event.ended_at is None:
@@ -451,40 +461,56 @@ def loss_applies(lineage: MainLineage, ctx: RunContext, event: LostEvent) -> boo
     return _in_run(ctx, event.started_at, event.ended_at)
 
 
-def coarsen(event: LostEvent, level: int) -> LostEvent:
-    """``event`` with less identity, never less loss: `loss_applies` to the result whenever it applies to ``event``.
-    Level 1 drops a call's timing (counted whatever its window); level 2 also drops the turn (counted as any lost
-    evidence of a lineage session, like a lost marker)."""
-    if level >= 2:
-        return LostEvent(event.session_id, None, marker=True)
-    return LostEvent(event.session_id, event.turn_id, marker=event.marker) if level == 1 else event
-
-
-class PendingLoss:
-    """Lost evidence awaiting classification: at most ``limit`` distinct entries, each with a count. When full, every
-    entry is coarsened one level (`coarsen`), so identities merge instead of being discarded and unrelated traffic
-    stays unrelated. `add` returns the count that still does not fit (beyond ``limit`` distinct sessions): the caller
-    counts it as loss, since unclassifiable evidence must not read as complete coverage."""
+class LossLedger:
+    """Lost evidence awaiting its store write: at most ``limit`` events, each kept with its own identity (never
+    coarsened or merged into another). An event with a request id is kept once per request, so a repeated request
+    counts once (the store also skips one it holds or later receives). Evidence that does not fit is
+    ``unclassified``: incomplete coverage, never a primary-loss count."""
 
     def __init__(self, limit: int) -> None:
-        self.limit, self.level = limit, 0
-        self.counts: dict[LostEvent, int] = {}
+        self.limit = limit
+        self.events: dict[str, LostEvent] = {}
+        self.anonymous: list[LostEvent] = []
+        self.unclassified = 0
 
-    def add(self, event: LostEvent, count: int = 1) -> int:
-        key = coarsen(event, self.level)
-        while key not in self.counts and len(self.counts) >= self.limit and self.level < 2:
-            self.level += 1
-            merged: dict[LostEvent, int] = {}
-            for old, n in self.counts.items():
-                merged[coarsen(old, self.level)] = merged.get(coarsen(old, self.level), 0) + n
-            self.counts, key = merged, coarsen(key, self.level)
-        if key not in self.counts and len(self.counts) >= self.limit:
-            return count
-        self.counts[key] = self.counts.get(key, 0) + count
-        return 0
+    def __len__(self) -> int:
+        return len(self.events) + len(self.anonymous)
 
-    def lost(self, lineage: MainLineage, ctx: RunContext) -> int:
-        return sum(n for event, n in self.counts.items() if loss_applies(lineage, ctx, event))
+    def __bool__(self) -> bool:
+        return len(self) > 0 or self.unclassified > 0
+
+    def add(self, event: LostEvent) -> None:
+        if event.request_id is not None and event.request_id in self.events:
+            return
+        if len(self) >= self.limit:
+            self.unclassified += 1
+        elif event.request_id is None:
+            self.anonymous.append(event)
+        else:
+            self.events[event.request_id] = event
+
+    def merge(self, other: LossLedger) -> None:
+        for event in (*other.events.values(), *other.anonymous):
+            self.add(event)
+        self.unclassified += other.unclassified
+
+    def classify(self, lineage: MainLineage, ctx: RunContext) -> LossLedger:
+        """The run's own part (`loss_applies`) of evidence lost before its run was proven; unrelated work drops."""
+        own = LossLedger(self.limit)
+        for event in (*self.events.values(), *self.anonymous):
+            if loss_applies(lineage, ctx, event):
+                own.add(event)
+        own.unclassified += self.unclassified
+        return own
+
+    def counted(self) -> list[LostEvent]:
+        """The run's own lost calls with a request id: primary loss once the store skips the ones it holds."""
+        return list(self.events.values())
+
+    def uncertain(self) -> int:
+        """Unclassified coverage of the run's own evidence: what did not fit, plus events without a request id
+        (which a repeat could not be told apart from)."""
+        return self.unclassified + len(self.anonymous)
 
 
 def call_expired(ended_at: float, now: float) -> bool:
@@ -499,8 +525,12 @@ class RunSummary:
     """Compact per-run sufficient statistics (they outlive the per-call rows).
 
     ``duration_calls`` / ``output_calls`` count the calls carrying that measurement; ``ambiguous_output`` the calls
-    whose reported zero output cannot be told from a default; ``lost`` detectable evidence loss of the primary loop
-    (full queue, unreadable board, failed write, invalid event, lost marker; `loss_applies`); ``conflicts`` replays whose values disagree with the stored call.
+    whose reported zero output cannot be told from a default; ``lost`` distinct primary-loop requests completed but
+    never stored (full queue, unreadable board, failed write, invalid event; `loss_applies`), so ``calls + lost`` never
+    exceeds the distinct primary requests completed; ``unclassified`` evidence that could not be kept with its identity
+    within the bounds (not classifiable as the run's own, or past the per-request bound so a repeat could not be told
+    apart): incomplete coverage, never a primary-loss count; ``conflicts`` replays whose values disagree with the
+    stored call.
     """
 
     key: str
@@ -518,19 +548,20 @@ class RunSummary:
     output_sum: int
     ambiguous_output: int
     lost: int
+    unclassified: int
     conflicts: int
     first_call_ended: Optional[float]
     last_call_ended: Optional[float]
 
     @property
     def complete(self) -> bool:
-        """No detected loss or conflict: the observed calls may still not be a census of the run."""
-        return self.lost == 0 and self.conflicts == 0
+        """No detected loss, unclassified evidence or conflict: the observed calls may still not be a census."""
+        return self.lost == 0 and self.unclassified == 0 and self.conflicts == 0
 
 
 def empty_summary(ctx: RunContext) -> RunSummary:
     return RunSummary(ctx.key, ctx.board, ctx.task_id, ctx.run_id, ctx.workstream, ctx.phase, UNKNOWN, UNKNOWN,
-                      0, 0, 0.0, 0, 0, 0, 0, 0, None, None)
+                      0, 0, 0.0, 0, 0, 0, 0, 0, 0, None, None)
 
 
 def _merge_label(current: str, new: str, first: bool) -> str:
@@ -546,18 +577,20 @@ def fold_call(summary: RunSummary, fact: CallFact) -> RunSummary:
         _merge_label(summary.route, fact.provider, first), _merge_label(summary.model, fact.model, first),
         summary.calls + 1, summary.duration_calls + 1, summary.duration_sum + fact.duration,
         summary.output_calls + int(measured), summary.output_sum + (fact.output_tokens or 0),
-        summary.ambiguous_output + int(fact.output_ambiguous), summary.lost, summary.conflicts,
+        summary.ambiguous_output + int(fact.output_ambiguous), summary.lost, summary.unclassified, summary.conflicts,
         fact.ended_at if first else min(summary.first_call_ended or fact.ended_at, fact.ended_at),
         fact.ended_at if first else max(summary.last_call_ended or fact.ended_at, fact.ended_at),
     )
 
 
-def with_anomalies(summary: RunSummary, *, lost: int = 0, conflicts: int = 0) -> RunSummary:
-    fields = {**summary.__dict__, "lost": summary.lost + lost, "conflicts": summary.conflicts + conflicts}
+def with_anomalies(summary: RunSummary, *, lost: int = 0, unclassified: int = 0, conflicts: int = 0) -> RunSummary:
+    fields = {**summary.__dict__, "lost": summary.lost + lost, "unclassified": summary.unclassified + unclassified,
+              "conflicts": summary.conflicts + conflicts}
     return RunSummary(**fields)
 
 
-_SUMMARY_COUNTS = ("calls", "duration_calls", "output_calls", "output_sum", "ambiguous_output", "lost", "conflicts")
+_SUMMARY_COUNTS = ("calls", "duration_calls", "output_calls", "output_sum", "ambiguous_output", "lost", "unclassified",
+                   "conflicts")
 
 
 def _summary_counts_valid(row: Mapping[str, Any]) -> bool:

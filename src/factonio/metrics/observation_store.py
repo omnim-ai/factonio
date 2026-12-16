@@ -4,7 +4,8 @@ Lives at `<root HERMES_HOME>/plugin-data/factonio/observations.db` (file ``0600`
 independent of `kanban.db`, `trail.db`, session logs and OTLP. Only the bounded observation writer
 (`metrics/worker_observation.py`) writes, with short lock budgets and no retries: each `record_calls` is one
 ``BEGIN IMMEDIATE`` transaction on the WAL database that inserts distinct calls idempotently (``PRIMARY KEY (run_key,
-request_digest)``), folds them into the compact ``runs`` summary and prunes a bounded batch of expired call rows.
+request_digest)``), folds them into the compact ``runs`` summary, counts each lost request once unless it is (or
+later becomes) a stored call (``lost_calls``) and prunes a bounded batch of expired per-call rows.
 Readers (`read_run_summaries`, `read_run_calls`) open it ``mode=ro`` (never creating it), read every result from one
 snapshot (`store_kanban.read_snapshot`), so a concurrent commit never pairs one revision's summary with another's
 calls, revalidate every row and deny call detail past the retention boundary even before it is physically pruned.
@@ -25,6 +26,7 @@ from .observation import (
     RETENTION_S,
     CallFact,
     CallRow,
+    LostEvent,
     RunContext,
     RunSummary,
     call_detail_state,
@@ -59,6 +61,7 @@ CREATE TABLE IF NOT EXISTS runs (
     output_sum INTEGER NOT NULL CHECK (output_sum >= 0),
     ambiguous_output INTEGER NOT NULL CHECK (ambiguous_output >= 0),
     lost INTEGER NOT NULL CHECK (lost >= 0),
+    unclassified INTEGER NOT NULL CHECK (unclassified >= 0),
     conflicts INTEGER NOT NULL CHECK (conflicts >= 0),
     first_call_ended REAL,
     last_call_ended REAL
@@ -75,11 +78,18 @@ CREATE TABLE IF NOT EXISTS calls (
     PRIMARY KEY (run_key, request_digest)
 );
 CREATE INDEX IF NOT EXISTS idx_calls_ended ON calls(ended_at);
+CREATE TABLE IF NOT EXISTS lost_calls (
+    run_key TEXT NOT NULL REFERENCES runs(run_key),
+    request_digest TEXT NOT NULL,
+    ended_at REAL NOT NULL,
+    PRIMARY KEY (run_key, request_digest)
+);
+CREATE INDEX IF NOT EXISTS idx_lost_ended ON lost_calls(ended_at);
 """
 
 _RUN_COLUMNS = ("run_key", "board", "task_id", "run_id", "workstream", "phase", "route", "model", "calls",
-                "duration_calls", "duration_sum", "output_calls", "output_sum", "ambiguous_output", "lost", "conflicts",
-                "first_call_ended", "last_call_ended")
+                "duration_calls", "duration_sum", "output_calls", "output_sum", "ambiguous_output", "lost",
+                "unclassified", "conflicts", "first_call_ended", "last_call_ended")
 
 
 def observations_db_path() -> Path:
@@ -89,31 +99,41 @@ def observations_db_path() -> Path:
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
-def _owner_private(path: Path, flags: int) -> None:
-    """Make ``path`` an owner-private (``0600``) regular file of this user before SQLite opens it: a symlink, a
+def _owner_private(path: Path) -> None:
+    """Make an existing ``path`` an owner-private (``0600``) regular file of this user without opening it: closing any
+    descriptor of the store would release the POSIX locks this process's SQLite connections hold on it. A symlink, a
     non-regular file or another user's file raises `OSError`; broader permissions (a restored ``0644`` copy) are
-    tightened through the open descriptor."""
-    fd = os.open(path, os.O_RDWR | flags | _NOFOLLOW, 0o600)
+    tightened before SQLite opens it."""
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("observations store is not a regular file")
+    if info.st_uid != os.geteuid():
+        raise OSError("observations store is not owned by this user")
+    if info.st_mode & 0o077:
+        os.chmod(path, 0o600)
+        after = os.lstat(path)
+        if after.st_ino != info.st_ino or not stat.S_ISREG(after.st_mode) or after.st_mode & 0o077:
+            raise OSError("observations store changed while it was made private")
+
+
+def _create_private(path: Path) -> None:
+    """Create ``path`` as an empty ``0600`` file when absent (nothing can hold a lock on a file this call creates)."""
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError("observations store is not a regular file")
-        if info.st_uid != os.geteuid():
-            raise OSError("observations store is not owned by this user")
-        if info.st_mode & 0o077:
-            os.fchmod(fd, 0o600)
-    finally:
-        os.close(fd)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    except FileExistsError:
+        return
+    os.close(fd)
 
 
 def _open_rw(path: Path) -> sqlite3.Connection:
     """Writable connection to an owner-private store (`_owner_private`, existing WAL sidecars included), creating it
     ``0600``; anything else raises `OSError`."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _owner_private(path, os.O_CREAT)
+    _create_private(path)
+    _owner_private(path)
     for sidecar in (Path(f"{path}-wal"), Path(f"{path}-shm")):
         try:
-            _owner_private(sidecar, 0)
+            _owner_private(sidecar)
         except FileNotFoundError:
             pass  # SQLite creates it with the (now private) store's mode
     conn = sqlite3.connect(str(path), timeout=WRITE_TIMEOUT_S, isolation_level=None)
@@ -161,29 +181,50 @@ def _fold_facts(conn: sqlite3.Connection, ctx: RunContext, facts: Iterable[CallF
         outcome = _insert_call(conn, ctx, fact)
         if outcome == "inserted":
             summary = fold_call(summary, fact)
+            recovered = conn.execute("DELETE FROM lost_calls WHERE run_key = ? AND request_digest = ?",
+                                     (ctx.key, request_digest(ctx.key, fact.request_id))).rowcount
+            summary = with_anomalies(summary, lost=-recovered)  # counted lost earlier, stored now: no longer lost
         elif outcome == "conflict":
             summary = with_anomalies(summary, conflicts=1)
     return summary
 
 
+def _note_lost(conn: sqlite3.Connection, ctx: RunContext, lost: Iterable[LostEvent], now: float) -> int:
+    """How many ``lost`` requests are newly lost: neither stored nor already counted lost for this run (each key is
+    dated by its call's end when known, so it expires with the call)."""
+    newly = 0
+    for event in lost:
+        if event.request_id is None:
+            continue
+        digest = request_digest(ctx.key, event.request_id)
+        if conn.execute("SELECT 1 FROM calls WHERE run_key = ? AND request_digest = ?", (ctx.key, digest)).fetchone():
+            continue
+        ended = now if event.ended_at is None else event.ended_at
+        newly += conn.execute("INSERT OR IGNORE INTO lost_calls VALUES (?, ?, ?)", (ctx.key, digest, ended)).rowcount
+    return newly
+
+
 def prune_expired(conn: sqlite3.Connection, now: float, limit: int = PRUNE_BATCH) -> int:
-    """Delete at most ``limit`` call rows past retention (run summaries are kept)."""
+    """Delete at most ``limit`` call rows and ``limit`` lost-request keys past retention (run summaries are kept)."""
     cur = conn.execute("DELETE FROM calls WHERE rowid IN (SELECT rowid FROM calls WHERE ended_at <= ? LIMIT ?)",
                        (now - RETENTION_S, limit))
+    conn.execute("DELETE FROM lost_calls WHERE rowid IN (SELECT rowid FROM lost_calls WHERE ended_at <= ? LIMIT ?)",
+                 (now - RETENTION_S, limit))
     return cur.rowcount
 
 
-def record_calls(ctx: RunContext, facts: Iterable[CallFact], *, now: float, lost: int = 0,
-                 db_path: Optional[Path] = None) -> RunSummary:
-    """Store ``facts`` for one attributed run and fold them into its summary in one transaction; raises
-    `sqlite3.Error` / `OSError` on a locked, damaged or unwritable store (the caller counts the loss)."""
+def record_calls(ctx: RunContext, facts: Iterable[CallFact], *, now: float, lost: Iterable[LostEvent] = (),
+                 unclassified: int = 0, db_path: Optional[Path] = None) -> RunSummary:
+    """Store ``facts`` for one attributed run, its ``lost`` primary calls (each request counted once, and
+    only while it is not a stored call) and its ``unclassified`` evidence, folded into its summary in one transaction;
+    raises `sqlite3.Error` / `OSError` on a locked, damaged or unwritable store (the caller keeps the loss)."""
     with closing(_open_rw(Path(db_path) if db_path is not None else observations_db_path())) as conn:
         conn.execute("PRAGMA journal_mode=WAL")  # readers keep their snapshot while the writer commits
         conn.executescript(SCHEMA_SQL)
         conn.execute("BEGIN IMMEDIATE")
         try:
             summary = _fold_facts(conn, ctx, facts, now, _load_summary(conn, ctx))
-            summary = with_anomalies(summary, lost=lost)
+            summary = with_anomalies(summary, lost=_note_lost(conn, ctx, lost, now), unclassified=unclassified)
             conn.execute(f"INSERT OR REPLACE INTO runs ({', '.join(_RUN_COLUMNS)}) "
                          f"VALUES ({', '.join('?' for _ in _RUN_COLUMNS)})", _summary_row(summary))
             prune_expired(conn, now)
