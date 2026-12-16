@@ -80,9 +80,8 @@ def unit_cards(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
 
 
 def has_build_card(tasks: Any, unit: Optional[str]) -> bool:
-    """Does ``unit`` already have a non-archived Build Card, whatever Retry budget its runs spent?"""
-    return any(c["phase"] == "build" and str(c.get("status") or "").strip().lower() != "archived"
-               for c in unit_cards(tasks, unit))
+    """Does ``unit`` already have a Build Card (archived or not), whatever Retry budget its runs spent?"""
+    return any(c["phase"] == "build" for c in unit_cards(tasks, unit))
 
 
 def unfinished_verify_cards(tasks: Any, unit: Optional[str]) -> list[str]:

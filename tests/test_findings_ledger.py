@@ -703,10 +703,11 @@ UNBUDGETED_RUNS = {
 
 
 class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
-    """The guarantees hold whenever the Unit has an earlier non-archived Build Card, whatever Retry budget it spent."""
+    """The guarantees hold whenever the Unit has an earlier Build Card (archived or not), whatever Retry budget it spent."""
 
-    def _earlier_build(self, outcome: str, verify_status: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        tasks = [card("t_b1", "build", 0, status="ready"), card("t_c", "code", 1, status=verify_status)]
+    def _earlier_build(self, outcome: str, verify_status: str,
+                       build_status: str = "ready") -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        tasks = [card("t_b1", "build", 0, status=build_status), card("t_c", "code", 1, status=verify_status)]
         runs = {"t_b1": [UNBUDGETED_RUNS[outcome]],
                 **({"t_c": [run("reject", ["broken"])]} if verify_status == "done" else {})}
         return tasks, runs
@@ -718,7 +719,7 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
                 entry = summarize_unit_retries(tasks, runs, implicit_unit=True)["by_unit"]["u1"]
                 self.assertEqual(entry["executions"], 0)  # Retry budget accounting is unchanged
                 self.assertTrue(fl.has_build_card(tasks, "u1"))
-        self.assertFalse(fl.has_build_card([card("t_b1", "build", 0, status="archived")], "u1"))
+        self.assertTrue(fl.has_build_card([card("t_b1", "build", 0, status="archived")], "u1"))
         self.assertFalse(fl.has_build_card([card("t_b1", "build", 0, unit="u2")], "u1"))
         self.assertFalse(fl.has_build_card([card("t_c", "code", 0)], "u1"))
         self.assertTrue(fl.has_build_card([card("t_b1", "build", 0, status="cancelled")], "u1"))
@@ -748,6 +749,34 @@ class TestRetryGuaranteesWithoutBudgetedRuns(unittest.TestCase):
                 ledger = body[body.index(fl.LEDGER_HEADING):]
                 self.assertIn("open code 1, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
                 self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
+
+    def test_with_every_earlier_build_archived_a_running_verify_still_refuses_another_build(self):
+        from factonio.orchestrator import spawn_build_card
+
+        for outcome in UNBUDGETED_RUNS:
+            with self.subTest(outcome=outcome), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                _seed(*self._earlier_build(outcome, "running", build_status="archived"))
+                before = set(_bodies())
+                with self.assertRaisesRegex(ValueError, r"still unfinished: t_c\.$"):
+                    spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")
+                self.assertEqual(set(_bodies()), before)
+                self.assertEqual(_spawn_rows(), [])
+
+    def test_with_every_earlier_build_archived_and_verify_done_the_new_build_carries_the_ledger(self):
+        from factonio.orchestrator import spawn_build_card
+
+        for outcome in UNBUDGETED_RUNS:
+            with self.subTest(outcome=outcome), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                _seed(*self._earlier_build(outcome, "done", build_status="archived"))
+                task_id = spawn_build_card(REPO, WS, "Unit", "Fix", unit="u1")["task_id"]
+                body = _bodies()[task_id]
+                self.assertIn(fl.LEDGER_HEADING, body)
+                ledger = body[body.index(fl.LEDGER_HEADING):]
+                self.assertIn("open code 1, open non-code 0, fixed 0; this is Retry 0 of max_retries 3", ledger)
+                self.assertIn("`t_c#1` (lane `code`, round 1", ledger)
+                self.assertIn(fl.NO_UNREQUESTED_SURFACE, body)
 
 
 

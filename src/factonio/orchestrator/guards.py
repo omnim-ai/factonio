@@ -208,7 +208,7 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
                           runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int]) -> str:
     """The generated ``## Findings Ledger`` of a Retry Build Card, read-only; ``""`` for the Unit's first Build.
 
-    A Retry is any Build after an earlier non-archived Build Card of the Unit, whatever Retry budget that Card's runs
+    A Retry is any Build after an earlier Build Card of the Unit (archived or not), whatever Retry budget that Card's runs
     spent. Refuses (``ValueError``) while any Verify Card of the Unit is unfinished, so a Retry starts from complete
     rounds.
     """
