@@ -1,6 +1,7 @@
 // The rail's Signal Spine: an open unit's need line, its four served stage rows (state word, chips, cells, a live
 // strip while running, in trouble or holding undecided panel lanes) with flat stage details under their rows and the
-// `Unit in dashboard ↗` link, in one column at every width. Renders served fields and served actions only (no client
+// `Unit in dashboard ↗` link, in one column at every width. Running stages, checks and lanes carry the still running
+// mark: the unit's one spinner is on its header or line 2. Renders served fields and served actions only (no client
 // tally); round history, models and the panel re-check stay in the Inspector.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
@@ -50,7 +51,7 @@ function CheckList({ ctx, checks }: { ctx: PluginContext; checks: readonly Check
   if (checks.length === 0) return null
   return <ul className="fc2-ck-list">
     {checks.map(c => <li key={`${c.group}/${c.name}`} className="fc2-ck" data-state={c.state} data-name={c.name}>
-      <StateGlyph key="g" state={c.state} label={`${c.name} ${stageStateWord(c.state)}`} />
+      <StateGlyph key="g" state={c.state} label={`${c.name} ${stageStateWord(c.state)}`} still />
       <code key="n" className="fc2-mono">{c.name}</code>
       <span key="x" className="fc2-ck-x">
         {c.duration_seconds == null ? null : <span key="d">{fmtDur(c.duration_seconds)}</span>}
@@ -127,7 +128,7 @@ function stateView(unit: UnitDetailV2, s: StageV2, taxonomy: Tax): StateView {
     return { glyph: <span className="fc2-spine-step" data-tone="muted" data-state="pending"><Glyph kind={waiting ? 'half' : 'ring'} label={name(word)} /></span>, word, tone: waiting ? 'hold' : 'idle' }
   }
   const word = say(WORDS[s.status] ?? stageStateWord(s.status))
-  return { glyph: <StateGlyph state={s.status} label={name(word)} />, word, tone: s.status }
+  return { glyph: <StateGlyph state={s.status} label={name(word)} still />, word, tone: s.status }
 }
 
 /** Harness: one summary cell (glyph, `<passed>/<total>`); then each Formal outcome. */
@@ -138,8 +139,8 @@ function MechCells({ unit }: { unit: UnitDetailV2 }) {
   const harness = checksOf(unit, 'harness')
   const state = harnessState(harness)
   return [
-    harness.length > 0 ? <Cell key="h" glyph={<StateGlyph state={state} label={`Harness ${stageStateWord(state)}`} />} label="Harness" value={`${harness.filter(isPass).length}/${harness.length}`} /> : null,
-    ...checksOf(unit, 'formal').map(c => <Cell key={`f/${c.name}`} glyph={<StateGlyph state={c.state} />} label={c.name} value={stageStateWord(c.state)} />),
+    harness.length > 0 ? <Cell key="h" glyph={<StateGlyph state={state} label={`Harness ${stageStateWord(state)}`} still />} label="Harness" value={`${harness.filter(isPass).length}/${harness.length}`} /> : null,
+    ...checksOf(unit, 'formal').map(c => <Cell key={`f/${c.name}`} glyph={<StateGlyph state={c.state} still />} label={c.name} value={stageStateWord(c.state)} />),
   ]
 }
 

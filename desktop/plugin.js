@@ -1646,6 +1646,16 @@ var SHAPES = {
     cy: 5.5,
     r: 3.6
   }),
+  run: [/* @__PURE__ */ jsx("circle", {
+    className: "fc2-g-s",
+    cx: 5.5,
+    cy: 5.5,
+    r: 3.6
+  }, "c"), /* @__PURE__ */ jsx("circle", {
+    cx: 5.5,
+    cy: 5.5,
+    r: 1.5
+  }, "d")],
   dot: /* @__PURE__ */ jsx("circle", {
     cx: 5.5,
     cy: 5.5,
@@ -1971,19 +1981,19 @@ function FramingGlyph({ status, label }) {
     })
   });
 }
-function StateGlyph({ state, label }) {
+function StateGlyph({ state, label, still = false }) {
   const v = STATE_VIEW[state] ?? STATE_VIEW.pending;
   return /* @__PURE__ */ jsx5("span", {
     className: "fc2-spine-step",
     "data-tone": v.tone,
     "data-state": state,
     children: /* @__PURE__ */ jsx5(Glyph, {
-      kind: v.glyph,
+      kind: still && v.glyph === "spin" ? "run" : v.glyph,
       label
     })
   });
 }
-function Spine({ states, labels }) {
+function Spine({ states, labels, still = false }) {
   const views = states.map((s) => STATE_VIEW[s] ?? STATE_VIEW.pending);
   const name = views.map((v, i) => `${labels[i] ?? `Stage ${i + 1}`} ${v.word}`).join(", ");
   return /* @__PURE__ */ jsx5("span", {
@@ -1991,7 +2001,8 @@ function Spine({ states, labels }) {
     role: "img",
     "aria-label": name,
     children: states.map((s, i) => /* @__PURE__ */ jsx5(StateGlyph, {
-      state: s
+      state: s,
+      still
     }, String(i)))
   });
 }
@@ -9239,7 +9250,7 @@ function LaneGlyph2({ lane, taxonomy, check }) {
       className: "fc2-tone",
       "data-tone": "info",
       children: /* @__PURE__ */ jsx39(Glyph, {
-        kind: "spin",
+        kind: "run",
         label: null
       })
     });
@@ -9351,7 +9362,8 @@ function CheckList({ ctx, checks }) {
       children: [
         /* @__PURE__ */ jsx40(StateGlyph, {
           state: c.state,
-          label: `${c.name} ${stageStateWord(c.state)}`
+          label: `${c.name} ${stageStateWord(c.state)}`,
+          still: true
         }, "g"),
         /* @__PURE__ */ jsx40("code", {
           className: "fc2-mono",
@@ -9448,7 +9460,8 @@ function stateView(unit, s, taxonomy) {
   const word = say(WORDS[s.status] ?? stageStateWord(s.status));
   return { glyph: /* @__PURE__ */ jsx40(StateGlyph, {
     state: s.status,
-    label: name(word)
+    label: name(word),
+    still: true
   }), word, tone: s.status };
 }
 var HARNESS_ORDER = ["fail", "running", "warn", "pending"];
@@ -9460,14 +9473,16 @@ function MechCells({ unit }) {
     harness.length > 0 ? /* @__PURE__ */ jsx40(Cell, {
       glyph: /* @__PURE__ */ jsx40(StateGlyph, {
         state,
-        label: `Harness ${stageStateWord(state)}`
+        label: `Harness ${stageStateWord(state)}`,
+        still: true
       }),
       label: "Harness",
       value: `${harness.filter(isPass).length}/${harness.length}`
     }, "h") : null,
     ...checksOf(unit, "formal").map((c) => /* @__PURE__ */ jsx40(Cell, {
       glyph: /* @__PURE__ */ jsx40(StateGlyph, {
-        state: c.state
+        state: c.state,
+        still: true
       }),
       label: c.name,
       value: stageStateWord(c.state)
@@ -11905,7 +11920,8 @@ function Line2({ ctx, unit, taxonomy }) {
     children: [
       /* @__PURE__ */ jsx49(Spine, {
         states: unit.spine,
-        labels: stageLabels(taxonomy)
+        labels: stageLabels(taxonomy),
+        still: unit.state === "running"
       }, "s"),
       badge === "" ? null : /* @__PURE__ */ jsx49("span", {
         className: "fc2-urow-badge",

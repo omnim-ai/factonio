@@ -577,7 +577,7 @@ export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: 
   ] };
 export const RAIL_TRAIL_PATH = `/v2/trail?workstream=${RW_UI}&preset=human&limit=5`;
 /** `ctx.storage` `rail.disclosure` overrides that open `[workstream, unit summary]` pairs at their served activity. */
-export const railOpened = (pairs) => pairs.map(([ws, u]) => ({ id: `${ws}\u0000${u.key}`, open: true, status_at_toggle: servedUnit(u).activity }));
+export const railOpened = (pairs) => pairs.map(([ws, u]) => ({ id: `${ws}\u0000${u.key}`, open: true, status_at_toggle: servedUnit(u).activity ?? '' }));
 /** The sidebar scene's stored overrides: none, so every workstream, unit and stage shows its served default. */
 export const RAIL_OPEN = [];
 /** The inbox items the sidebar scene opens in its stack (`ctx.storage` `rail.items`): the worker's decision. */
@@ -705,7 +705,8 @@ export function laneScene(scene, surface) {
 // ===== v2 served unit truth (fixtures only) =====
 // The served `merge_state`, `activity`, closed `badge` vocabulary, `change.merged_ms` and inbox `reason` a fixture
 // omits, derived from its state and spine the way `projections/workstream_units.py` serves them: the fourth dot and
-// the Merge Gate read `pass` only once merged. A fixture that sets `merge_state` is served as written.
+// the Merge Gate read `pass` only once merged. A fixture that sets `merge_state` is served as written; one marked
+// `older_backend` is served without `merge_state` and `activity`, as a backend before them serves it.
 const SERVED_BADGES = new Set(['Queued', 'Building', 'Verifying', 'Rejected', 'Inconclusive', 'Blocked', 'Needs reply', 'Ready to publish',
   'Checking', 'Held', 'Ready to merge']);
 const STATE_BADGE = { attention: 'Rejected', needs_input: 'Needs reply', human: 'Ready to publish', queued: 'Queued', gate_wait: 'Checking' };
@@ -720,7 +721,8 @@ const fixtureMergeState = (u, merged, change) => merged ? 'merged' : !change ? '
   : u.spine[3] === 'running' ? 'checking' : fixtureLandable(u) ? 'ready' : 'held';
 const servedUnit = (fixture) => {
   if ('merge_state' in fixture) return fixture;
-  const { landable: _landable, ...u } = fixture;
+  const { landable: _landable, older_backend: older, ...u } = fixture;
+  if (older) return u;
   const merged = u.state === 'merged' || u.change?.state === 'merged';
   const base = u.change ?? (merged ? { forge: 'github', change_id: Number(String(u.key).split(':')[1]) || 1, url: null, head_sha: null } : null);
   const change = base && { merged_ms: null, ...base, ...(merged ? { state: 'merged' } : {}) };

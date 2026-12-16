@@ -131,7 +131,7 @@ describe('rail verification clarity', () => {
     }
   })
 
-  test('states: spinners only on served running items; waiting full-strength vs not started muted; red only for a newest-round failure', () => {
+  test('states: still running marks on served running items (the unit header holds the one spinner); waiting full-strength vs not started muted; red only for a newest-round failure', () => {
     const running = lanes(card('cb', 'verify-code', 'ready', null, 'grok', 900), card('db', 'verify-behavior', 'running', null, 'grok', 0, NOW - 37_000))
     const live = detailUnit({ state: 'running', panel: panelOf(running, 'pending'), rounds: [...EARLIER, round(5, [build('b5'), ...running], null)], stage_flow: flow('running', 'pass') })
     const plain = detailUnit({ panel: null, merge_gate: null, actions: [], checks: CHECKS.filter(c => c.group !== 'ci'), stage_flow: flow('pending', 'pending'),
@@ -143,7 +143,9 @@ describe('rail verification clarity', () => {
       expect(find(stageLi(before, 'ai_verification'), n => n.props['data-tone'] === 'bad' || n.props['data-tone'] === 'warn')).toBeNull()
       const m = open(live, width)
       const ai = stageLi(m, 'ai_verification')
-      expect([spinners(get(ai, hasCls('fc2-sp-row'))), spinners(get(ai, hasCls('fc2-sp-live'))), spinners(body(m))]).toEqual([1, 1, 2])
+      const marks = (n: unknown) => findAll(n, byAttr('data-glyph', 'run')).length
+      expect([spinners(body(m)), marks(get(ai, hasCls('fc2-sp-row'))), marks(get(ai, hasCls('fc2-sp-live'))), marks(body(m))]).toEqual([0, 1, 1, 2])
+      expect(spinners(get(m.render(), hasCls('fc2-u')))).toBe(1)
       // The queued lane has a recorded duration but neither a spinner nor a ticking timer.
       const queued = get(ai, n => n.props['data-id'] === 'cb')
       expect([spinners(queued), get(queued, hasCls('fc2-timer')).props['data-live'], normText(queued)]).toEqual([0, 'false', 'Code Check Queued 15m 0s'])
@@ -204,7 +206,7 @@ describe('rail verification clarity', () => {
 
   test('Merge Gate evidence: each word carries its served cell tone; only an ok word is green (failed/running CI, blocked reviews, conflicts stay neutral)', () => {
     const cell = (key: string, label: string, state: string, value: string) => ({ key, label, state, value })
-    const cases = [[cell('ci', 'CI', 'bad', 'Failed'), cell('reviews', 'Reviews', 'bad', 'Changes requested'), cell('branch', 'Branch', 'bad', 'Conflicts')],
+    const cases = [[cell('ci', 'CI', 'bad', 'Rejected'), cell('reviews', 'Reviews', 'bad', 'Changes requested'), cell('branch', 'Branch', 'bad', 'Conflicts')],
       [cell('ci', 'CI', 'info', 'Running'), cell('reviews', 'Reviews', 'warn', 'Pending'), cell('branch', 'Branch', 'warn', 'Behind')], GATE.cells]
     for (const width of WIDTHS) {
       for (const cells of cases) {
@@ -247,6 +249,29 @@ describe('rail verification clarity', () => {
       expect([width, hrefs(m)]).toEqual([width, []])
       toggleUnit(m)
       expect([width, hrefs(m)]).toEqual([width, [UNIT]])
+    }
+  })
+
+  test('sweep: no Failed, Consensus Reject or Review rejection in any text, title or aria-label; one spinner per running unit', () => {
+    const BANNED = /Failed|Consensus Reject|Review rejection/u
+    const verifying = lanes(card('cb', 'verify-code', 'running', null, 'grok', 0, NOW - 9_000), card('db', 'verify-behavior', 'running', null, 'grok', 0, NOW - 37_000))
+    const runningChecks = CHECKS.map(c => (c.group === 'harness' ? { ...c, state: 'running' } : c))
+    const failingCi = { ...GATE, state: 'fail', cells: [{ key: 'ci', label: 'CI', state: 'bad', value: 'Rejected' }, ...GATE.cells.slice(1)] }
+    const scenes: Record<string, Rec> = {
+      verifying: detailUnit({ state: 'running', panel: panelOf(verifying, 'pending'), rounds: [...EARLIER, round(5, [build('b5'), ...verifying], null)], stage_flow: flow('running', 'running'), checks: [...CHECKS, { ...check('ci', 'e2e'), state: 'running' }], live_anchors_ms: [NOW - 9_000] }),
+      building: detailUnit({ state: 'running', spine: ['running', 'running', 'pending', 'pending'], panel: null, merge_gate: null, checks: runningChecks, live_anchors_ms: [NOW - 9_000],
+        rounds: [round(1, [{ ...card('b1', 'build', 'running', null, 'sonnet', 0, NOW - 9_000), panel_id: null }], null)], stage_flow: [stage('build', 'Build', 'running'), stage('mechanical_verification', 'Mechanical Verification', 'running'), ...flow('pending', 'pending').slice(2)] }),
+      rejected: detailUnit({ state: 'attention', badge: 'Rejected', status_line: 'Rejected · a lane disagrees', panel: panelOf(QUEUED, 'reject', { has_disagreement: true }), stage_flow: flow('fail', 'pass') }),
+      failingCi: detailUnit({ merge_state: 'held', merge_gate: failingCi, checks: [...CHECKS, { ...check('ci', 'e2e'), state: 'fail' }], stage_flow: flow('pass', 'fail') }),
+    }
+    for (const [name, u] of Object.entries(scenes)) {
+      const m = open(u, 320)
+      for (const code of ['build', 'mechanical_verification', 'ai_verification', 'merge_gate']) openStage(m, code)
+      const tree = m.render()
+      const said = findAll(tree, () => true).flatMap(h => [h.node.props['title'], h.node.props['aria-label']]).filter(v => typeof v === 'string')
+      expect([name, [normText(tree), ...said].filter(t => BANNED.test(String(t)))]).toEqual([name, []])
+      const units = findAll(tree, hasCls('fc2-u'))
+      expect([name, units.map(h => [h.node.props['data-state'], spinners(h.node)])]).toEqual([name, [[u['state'], u['state'] === 'running' ? 1 : 0]]])
     }
   })
 

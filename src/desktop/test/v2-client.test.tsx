@@ -479,6 +479,7 @@ describe('/factonio URL scheme', () => {
     env.navigations.length = 0
     navigatePage({ tab: 'insights', range: '7d', repo: 'acme' })
     expect(env.navigations).toEqual(['/factonio?tab=insights&repo=acme&range=7d'])
+    env.navigations.length = 0
   })
 
   test('inbox items navigate from their fields: Inspector, harness drawer, flagged Ledger, else the gate in Work', () => {

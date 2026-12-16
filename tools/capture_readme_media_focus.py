@@ -423,6 +423,30 @@ def run_clocks(page: CdpPipe, base: str, pane: int, wait_ms: int = 2200) -> dict
     return out
 
 
+# The whole rail with every stage detail open: rendered strings (text, `title`, `aria-label`) holding a retired word,
+# each Unit's visible stock spinners (`[unit key, served state, spinners]`) and the overflow link's text.
+SWEEP_JS = r"""(async () => {
+  // The shim renderer rebuilds the DOM on each render: query the rail afresh after every click.
+  for (let i = 0; i < 40; i++) {
+    const shut = document.querySelector('.fc2-rail [data-action="stage"][aria-expanded="false"]');
+    if (!shut) break;
+    shut.click();
+    await new Promise(r => setTimeout(r, 60));
+  }
+  const rail = document.querySelector('.fc2-rail');
+  const said = [rail.innerText, ...[...rail.querySelectorAll('[title], [aria-label]')].flatMap(el => [el.getAttribute('title'), el.getAttribute('aria-label')])];
+  const shown = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  return { banned: said.filter(t => t && /Failed|Consensus Reject|Review rejection/.test(t)), more: rail.querySelector('.fc2-rail-more')?.textContent.trim() ?? null,
+    units: [...rail.querySelectorAll('li.fc2-u')].map(u => [u.dataset.unit, u.dataset.state, [...u.querySelectorAll('[data-glyph="spinner"]')].filter(shown).length]) };
+})()"""
+
+
+def run_sweep(page: CdpPipe, base: str, scene: str, pane: int) -> dict[str, Any]:
+    """`SWEEP_JS` over the sidebar `scene` (empty: the default sidebar) at `pane` px."""
+    page.goto(f"{base}/__harness/sidebar.html?pane={pane}" + (f"&scene={scene}" if scene else ""))
+    return {"scene": scene, "pane": pane, **page.evaluate(SWEEP_JS)}
+
+
 def probe(react: str, chrome: str) -> dict[str, Any]:
     """One renderer's journeys (per pane) and controls."""
     routes = media.harness_handler(react).routes

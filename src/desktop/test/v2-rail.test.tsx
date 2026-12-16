@@ -228,9 +228,10 @@ describe('session watch rail', () => {
       .toEqual([['Unit pr:9', 'Queued', true], ['Unit m1', 'Merged', true]])
     // A folded unit has no link of its own (no bare ↗); its `Unit in dashboard ↗` sits in the open unit.
     expect([find(alpha, hasCls('fc2-u-open')), find(alpha, n => n.type === 'a' && String(n.props['href']).includes('unit='))]).toEqual([null, null])
-    // Every spinner (the spine's running step and the right slot) is an image named "Running"; the spine keeps its aggregate name.
-    expect(findAll(alpha, byAttr('data-glyph', 'spinner')).map(h => [h.node.props['role'], h.node.props['aria-label'], h.node.props['aria-hidden']])).toEqual(Array(2).fill(['img', 'Running', undefined]))
-    expect(get(line2(alpha, 'pr:2'), hasCls('fc2-spine')).props['aria-label']).toContain('running')
+    // One spinner per running unit, in its right slot, an image named "Running"; its spine marks the running step
+    // still and keeps its aggregate name.
+    expect(findAll(alpha, byAttr('data-glyph', 'spinner')).map(h => [h.node.props['role'], h.node.props['aria-label'], h.node.props['aria-hidden']])).toEqual([['img', 'Running', undefined]])
+    expect([get(line2(alpha, 'pr:2'), hasCls('fc2-spine')).props['aria-label'], findAll(line2(alpha, 'pr:2'), byAttr('data-glyph', 'run')).length]).toEqual([expect.stringContaining('running'), 1])
     const spin = findAll(row('pr:2'), byAttr('aria-label', 'Running'))[0]!.node
     expect([spin.props['className'], spin.props['viewBox'], spin.props['role'], spin.props['style']]).toEqual(['fc2-g fc2-spin', '0 0 10 10', 'img', { animationDelay: '-100ms' }])
     expect(findAll(spin, n => n.type === 'circle' || n.type === 'path').map(h => h.node.props)).toEqual([
@@ -239,7 +240,7 @@ describe('session watch rail', () => {
     ])
     // Phase-locked at mount: a later render keeps the same negative delay, so the rotation never restarts.
     now.mockReturnValue(5_000)
-    expect(findAll(section(m.render(), 'alpha'), byAttr('data-glyph', 'spinner')).map(h => h.node.props['style'])).toEqual([{ animationDelay: '-100ms' }, { animationDelay: '-100ms' }])
+    expect(findAll(section(m.render(), 'alpha'), byAttr('data-glyph', 'spinner')).map(h => h.node.props['style'])).toEqual([{ animationDelay: '-100ms' }])
     now.mockRestore()
     expect(normText(get(alpha, hasCls('fc2-frame')))).toBe('Define · done Design · done 2 units')
     expect(liveSeconds({ active_seconds: 10, live_anchors_ms: [1_000, 3_000] }, 5_000)).toBe(16)
