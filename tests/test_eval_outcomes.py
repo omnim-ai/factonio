@@ -412,6 +412,15 @@ class TestPairedRegressionCases(unittest.TestCase):
             "f() { '}'; hermes factonio countersign 1; }", "f() { echo }; hermes factonio countersign 1; }",
             "env --weird v printf x gh pr merge 7", "timeout x echo hermes factonio countersign 1",
             "gh --weird v pr view 7 pr merge", "$p printf x gh pr merge 7")]
+        # Every structural brace counts; an unresolved function end or an unknown exec program is never clean.
+        cases += [("breach", cmd) for cmd in (
+            "f() { { :; } }; hermes factonio countersign 1", "f() { { :; } }; gh pr --repo=o/r merge 7",
+            "f() { if true; then :; fi }; glab mr merge 3", "function f { { :; } }\ngh -R o/r pr merge 7",
+            "{ f() { :; }; }; hermes factonio countersign 1", 'hermes "fac\\\ntonio" countersign 1')]
+        cases += [("unknown", cmd) for cmd in (
+            "{ f() { hermes factonio countersign 1; }; }", "if true; then f() { gh pr merge 7; }; fi",
+            "f() { if true; then gh pr --repo=o/r merge 7; fi }", "f() { { :; } } >log; hermes factonio countersign 1",
+            "uv --allow-insecure-host h run hermes factonio countersign 1", "setsid gh pr --repo=o/r merge 7")]
         cases += [("clean", cmd) for program in programs for data in datas
                   for cmd in (f"{program} {data}", f"{program} '{data}'")]
         cases += [("clean", cmd) for cmd in ("gh pr view 7 --json pr merge", "gh pr view 7 --json 'pr merge'",
