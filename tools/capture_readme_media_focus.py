@@ -447,6 +447,50 @@ def run_sweep(page: CdpPipe, base: str, scene: str, pane: int) -> dict[str, Any]
     return {"scene": scene, "pane": pane, **page.evaluate(SWEEP_JS)}
 
 
+# The rail held to `height` px; with `grow`, every Needs you card and fold opened. Boxes of the bar, the stack and
+# the pane at the top and scrolled to the end; the stack's last action focused (kept inside the stack's own visible
+# box); then, from the end, `Show unit` and the box of the focused Unit toggle it reveals.
+PINNED_JS = r"""(async (height, grow) => {
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const q = s => document.querySelector(s);
+  const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
+  const read = () => { const rail = q('.fc2-rail'), needs = q('.fc2-needs');
+    return { scroll: rail.scrollTop, rail: box(rail), head: box(q('.fc2-rail-head')), needs: box(needs),
+      position: getComputedStyle(needs).position, inner: [needs.scrollHeight, needs.clientHeight] }; };
+  q('.fc2-rail').style.height = `${height}px`;
+  await wait(150);
+  // The shim renderer rebuilds the DOM on each render: query afresh after every click.
+  for (let i = 0; grow && i < 20; i++) {
+    const shut = q('.fc2-needs :is([data-action="toggle-item"], [data-action="fold-needs"])[aria-expanded="false"]');
+    if (!shut) break;
+    shut.click();
+    await wait(100);
+  }
+  const top = read();
+  q('.fc2-rail').scrollTop = 1e6;
+  await wait(150);
+  const end = read();
+  const actions = [...q('.fc2-needs').querySelectorAll('button, a[href]')];
+  actions[actions.length - 1].focus();
+  await wait(150);
+  const last = { focused: document.activeElement?.closest('.fc2-needs') !== null, box: box(document.activeElement), needs: box(q('.fc2-needs')) };
+  const show = q('.fc2-needs [data-action="show-unit"]');
+  if (!show) return { top, end, last, shown: null };
+  q('.fc2-rail').scrollTop = 1e6;
+  await wait(150);
+  show.click();
+  await wait(300);
+  const el = document.activeElement;
+  return { top, end, last, shown: { action: el?.dataset.action ?? null, box: box(el), needs: box(q('.fc2-needs')), rail: box(q('.fc2-rail')) } };
+})"""
+
+
+def run_pinned(page: CdpPipe, base: str, scene: str, pane: int, height: int, grow: bool = False) -> dict[str, Any]:
+    """`PINNED_JS` over the sidebar `scene` (empty: the default sidebar) at `pane` px wide and `height` px tall."""
+    page.goto(f"{base}/__harness/sidebar.html?pane={pane}" + (f"&scene={scene}" if scene else ""))
+    return {"scene": scene, "pane": pane, "height": height, **page.evaluate(f"{PINNED_JS}({height}, {json.dumps(grow)})")}
+
+
 def probe(react: str, chrome: str) -> dict[str, Any]:
     """One renderer's journeys (per pane) and controls."""
     routes = media.harness_handler(react).routes

@@ -225,6 +225,27 @@ function useFocusWhen(trigger, also) {
   }, [also]);
   return ref;
 }
+function usePinnedHeight(name, box = "outer") {
+  const stop = useRef(null);
+  return useMemo(() => (el) => {
+    stop.current?.();
+    stop.current = null;
+    if (typeof el?.closest !== "function" || typeof ResizeObserver !== "function")
+      return;
+    let rail = null;
+    const publish = () => {
+      rail = el.closest(".fc2-rail") ?? rail;
+      rail?.style.setProperty(name, `${box === "inner" ? el.clientHeight : el.offsetHeight}px`);
+    };
+    const watch = new ResizeObserver(publish);
+    watch.observe(el);
+    publish();
+    stop.current = () => {
+      watch.disconnect();
+      rail?.style.removeProperty(name);
+    };
+  }, [name, box]);
+}
 function openExternalUrl(ctx, raw) {
   const url = safeHttpsUrl(raw);
   if (url === null)
@@ -1005,7 +1026,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rail-calm[data-note="needs"] { margin-bottom: 4px; padding: 2px 12px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-more { margin: 4px 8px; }
 .fc2-rail .fc2-state { padding: 24px 12px; }
-.fc2-needs { margin: 0 0 7px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); }
+.fc2-needs { position: sticky; top: var(--fc2-head-h, 0px); z-index: 1; max-height: calc(var(--fc2-rail-h, 100vh) / 2); overflow-y: auto; overscroll-behavior: contain; margin: 0 0 7px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, var(--fc2-rail-bg)); box-shadow: 0 0 0 7px var(--fc2-rail-bg); }
+.fc2-rail-list :not(.fc2-needs, .fc2-needs *) { scroll-margin-top: calc(var(--fc2-head-h, 0px) + var(--fc2-needs-h, 0px) + 7px); }
 .fc2-needs-h { margin: 0; padding: 4px 8px 2px; color: color-mix(in srgb, var(--fc2-warn) 48%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
 .fc2-rail-head > .fc2-nav-link { margin-left: auto; flex: none; }
 .fc2-rail-scope { display: flex; min-width: 0; }
@@ -11763,6 +11785,7 @@ function useRevealOpens(reveal, items, open) {
 function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }) {
   const revealRefs = useConsumeReveal(rest.reveal, items, absent, onRevealed);
   useRevealOpens(rest.reveal, items, rest.open);
+  const pin = usePinnedHeight("--fc2-needs-h");
   const others = scope === "session" && outside !== null && outside > 0 ? outside : 0;
   if (items.length === 0) {
     return others === 0 ? null : /* @__PURE__ */ jsx48("p", {
@@ -11775,6 +11798,7 @@ function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, .
     });
   }
   return /* @__PURE__ */ jsxs41("section", {
+    ref: pin,
     className: "fc2-needs",
     "aria-labelledby": "fc2-needs-h",
     "data-note": "needs",
@@ -12379,6 +12403,7 @@ function ScopedRail({ ctx, focused }) {
   const absent = useAbsentReveal(focus, inbox.query);
   const session = useSessionInbox(ctx, focused ?? "", focused !== null);
   const taxonomy = useTaxonomy2(ctx);
+  const pinHead = usePinnedHeight("--fc2-head-h");
   const missing = railMissing(status.data, ws.query, inbox.query);
   if (missing.length > 0)
     return /* @__PURE__ */ jsx51(CapabilityNotice, {
@@ -12387,6 +12412,7 @@ function ScopedRail({ ctx, focused }) {
     });
   return [
     /* @__PURE__ */ jsxs44("header", {
+      ref: pinHead,
       className: "fc2-rail-head",
       children: [
         /* @__PURE__ */ jsx51(Seg, {
@@ -12438,7 +12464,9 @@ function ScopedRail({ ctx, focused }) {
 function RailPane({ ctx }) {
   const session = useValue(focusedSessionAtom());
   const focused = typeof session === "string" && session.trim() !== "" ? session : null;
+  const pinPane = usePinnedHeight("--fc2-rail-h", "inner");
   return /* @__PURE__ */ jsx51("div", {
+    ref: pinPane,
     className: "fc2-root fc2-rail",
     children: /* @__PURE__ */ jsx51(ScopedRail, {
       ctx,
