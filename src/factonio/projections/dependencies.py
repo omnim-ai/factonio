@@ -15,7 +15,8 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import UNIT_SLUG_RE
 from ..foundation.vocabulary import contains_holdout_reference
-from ..metrics.workstream_summary import chrono_key, norm_phase
+from ..metrics.workstream_summary import norm_phase
+from ..verification.rounds import card_age_key
 
 Card = Mapping[str, Any]
 
@@ -208,7 +209,7 @@ def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, in
             keys: Sequence[str]) -> dict[str, Any]:
     """The first proven wait of the Queued Unit ``index`` (`queue_reasons`)."""
     newest = rounds[-1] if rounds else ()
-    current = max(newest, key=chrono_key, default=None)
+    current = max(newest, key=lambda c: (card_age_key(c), str(c.get("id"))), default=None)  # unit_rounds order
     raw = current.get("parents") if current is not None and current.get("status") == "todo" else None
     waits = sorted({owner[p] for p in map(str, raw if isinstance(raw, list) else ())
                     if owner.get(p, index) != index and by_id[p].get("status") != "done"})

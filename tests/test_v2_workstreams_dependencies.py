@@ -260,6 +260,14 @@ class TestQueueReasons(unittest.TestCase):
         self.assertEqual(_units(_detail(cards))["t_b1"]["queue_reason"],  # any Verify Card counts, not yet running
                          {"kind": "unknown", "sentence": UNKNOWN, "on": []})
 
+    def test_the_current_card_of_a_same_second_round_is_the_last_inserted(self):
+        cards = [_card("t_up", "build", "running", T0 - 1, seq=1, unit="up", pr=_pr(2)),
+                 _card("t_zbuild", "build", "done", T0, seq=2, unit="child", pr=_pr(1)),
+                 _card("t_averify", "verify-code", "todo", T0, seq=3, pr=_pr(1), parents=["t_zbuild", "t_up"])]
+        unit = next(u for u in _detail(cards)["units"] if u["key"] == "pr:acme/api#1")
+        self.assertEqual((unit["badge"], unit["queue_reason"]),
+                         ("Queued", {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#2"]}))
+
     def test_sentences_are_literal(self):
         for reason in (r for r in _reasons(_detail(_four())).values() if r is not None):
             self.assertIn(reason["sentence"], (ONE, MANY, VERIFY, UNKNOWN))
