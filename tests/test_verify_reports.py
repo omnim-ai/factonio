@@ -543,9 +543,9 @@ class TestAdvisoryFlowPublicationAndLanding(unittest.TestCase):
         return {"verify_code_task_id": code, "verify_behavior_task_id": behavior}
 
     def _refused(self, res: dict[str, Any], gh: Any, needle: str) -> None:
-        self.assertEqual((res["merged"], res.get("refused")), (False, True), res)
-        self.assertIn(needle, res["error"])
-        self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]])
+        from tests.test_merge_method_and_ask_defaults import assert_merge_refused
+
+        assert_merge_refused(self, res, gh, needle)
 
     def test_advisory_flow_an_exact_head_pass_with_an_open_advisory_lands(self):
         from tests.test_merge_method_and_ask_defaults import SHA, _spawn_row

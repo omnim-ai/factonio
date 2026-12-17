@@ -412,6 +412,13 @@ def _spawn_row(workstream: str = "t-m", repo_slug: str = "acme-sample", **eviden
                        evidence={"pr_number": 21, **evidence}, result="spawned")
 
 
+def assert_merge_refused(case: unittest.TestCase, res: dict[str, Any], gh: FakeGh, needle: str) -> None:
+    """``merge_pr`` refused with ``needle`` in its error and never ran ``gh pr merge``."""
+    case.assertEqual((res["ok"], res["merged"], res.get("refused")), (False, False, True), res)
+    case.assertIn(needle, res["error"])
+    case.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]], gh.calls)
+
+
 SPELLINGS = ("https://github.com/acme/sample", "acme/sample.git", "git@github.com:acme/sample.git", "ACME/Sample")
 
 
@@ -422,9 +429,7 @@ class TestMergePrHardening(unittest.TestCase):
     _merge = TestMergePrMethod._merge
 
     def _refused(self, res: dict[str, Any], gh: FakeGh, needle: str) -> None:
-        self.assertEqual((res["ok"], res["merged"], res.get("refused")), (False, False, True), res)
-        self.assertIn(needle, res["error"])
-        self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]], gh.calls)
+        assert_merge_refused(self, res, gh, needle)
 
     def test_strict_pr_number_and_expected_head_sha(self):
         from factonio.repos import merge_pr

@@ -1364,5 +1364,84 @@ class TestAdvisoryStatusHardening(unittest.TestCase):
         self.assertFalse(fl.ledger_groups({"entries": [{**ledger["entries"][1], "lane": "specialist:sec"}]})[
             fl.GROUP_OPEN_ADVISORY])
 
+
+def _fix(fid: str, evidence: Any = "ran the repro", value: str = "fixed") -> dict[str, Any]:
+    return {"id": fid, "status": value, **({} if evidence is None else {"evidence": evidence})}
+
+
+ADVISORY_RESOLUTIONS = {  # reported prior_findings for the advisory t_x1#1 -> its status (stamped and legacy alike)
+    "omitted": ([], "open"), "missing_evidence": ([_fix("t_x1#1", None)], "open"),
+    "blank_evidence": ([_fix("t_x1#1", " \t")], "open"), "non_text_evidence": ([_fix("t_x1#1", 7)], "open"),
+    "duplicate_fixed": ([_fix("t_x1#1"), _fix("t_x1#1")], "open"),
+    "contradictory": ([_fix("t_x1#1"), _fix("t_x1#1", value="open")], "open"),
+    "valid_open": ([_fix("t_x1#1", value="open")], "open"), "valid_fixed": ([_fix("t_x1#1")], "fixed")}
+
+
+class TestLegacyAdvisoryResolution(unittest.TestCase):
+    """Only one evidenced ``fixed`` status closes an advisory, whether or not the deciding Card is stamped, in both
+    built-in lanes, for single Verdicts and panels; the open advisory keeps its original id on the next Card."""
+
+    def _ledger(self, lane: str, later: list[tuple[dict[str, Any], dict[str, Any]]]) -> tuple[dict[str, str], list]:
+        tasks = [card("t_b1", "build", 0), card("t_x1", lane, 1)]
+        runs = {"t_x1": [run("reject", [ADVICE, CODE])]}
+        for task, run_ in later:
+            tasks.append(task)
+            runs[task["id"]] = [run_]
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        nxt = fl.prior_findings(ledger, lane, fl.recorded_findings(tasks, runs, unit="u1"))
+        return {e["id"]: e["status"] for e in ledger["entries"]}, [e["id"] for e in nxt]
+
+    @staticmethod
+    def _decider(lane: str, cid: str, n: int, stamp: bool, header: str = "") -> dict[str, Any]:
+        return card(cid, lane, n, header=header + ("- Prior findings: `t_x1#1`=code/non-blocking\n" if stamp else ""))
+
+    def test_one_evidenced_fixed_status_is_the_only_closure_stamped_or_legacy(self):
+        for lane in ("code", "behavior"):
+            for stamp in (False, True):
+                for case, (reported, expected) in ADVISORY_RESOLUTIONS.items():
+                    with self.subTest(lane=lane, stamped=stamp, case=case):
+                        got, nxt = self._ledger(lane, [(self._decider(lane, "t_x2", 2, stamp),
+                                                        run("pass", [], prior_findings=reported))])
+                        self.assertEqual(got["t_x1#1"], expected)
+                        self.assertEqual("t_x1#1" in nxt, expected == "open")
+                        # the blocker beside it keeps its pre-existing rule: a legacy pass closes it, a stamp
+                        # not listing it decides nothing
+                        self.assertEqual(got["t_x1#2"], "open" if stamp else "fixed")
+
+    def test_legacy_non_advisory_marks_keep_their_recorded_meaning(self):
+        for lane in ("code", "behavior"):
+            for reported, expected in (([_fix("t_x1#2", None)], "fixed"), ([_fix("t_x1#2"), _fix("t_x1#2")], "fixed"),
+                                       ([_fix("t_x1#2", value="open")], "open")):
+                with self.subTest(lane=lane, reported=reported):
+                    got, _ = self._ledger(lane, [(card("t_x2", lane, 2), run("reject", [CODE],
+                                                                              prior_findings=reported))])
+                    self.assertEqual(got["t_x1#2"], expected)
+
+    def test_a_panel_closes_an_advisory_only_when_every_lane_reports_an_evidenced_fix(self):
+        tag = "- Verification panel: `vp_q` (rigor=`high`, vendor=`{}`, model=`m`)\n"
+        for lane in ("code", "behavior"):
+            for stamp in (False, True):
+                for other, expected in (([_fix("t_x1#1")], "fixed"), ([_fix("t_x1#1", " ")], "open"),
+                                        ([_fix("t_x1#1"), _fix("t_x1#1")], "open"), ([], "open")):
+                    with self.subTest(lane=lane, stamped=stamp, other=other):
+                        got, nxt = self._ledger(lane, [
+                            (self._decider(lane, "t_p1", 2, stamp, tag.format("a")),
+                             run("pass", [], prior_findings=[_fix("t_x1#1")])),
+                            (self._decider(lane, "t_p2", 3, stamp, tag.format("b")),
+                             run("pass", [], prior_findings=other))])
+                        self.assertEqual((got["t_x1#1"], "t_x1#1" in nxt), (expected, expected == "open"))
+
+    def test_an_already_resolved_advisory_stays_fixed_until_a_later_open_mark(self):
+        for lane in ("code", "behavior"):
+            fixed = (self._decider(lane, "t_x2", 2, True), run("pass", [], prior_findings=[_fix("t_x1#1")]))
+            for later, expected in (((card("t_x3", lane, 3), run("pass", [])), "fixed"),
+                                    ((card("t_x3", lane, 3, header="- Prior findings: none\n"), run("pass", [])),
+                                     "fixed"),
+                                    ((card("t_x3", lane, 3), run("pass", [], prior_findings=[_fix("t_x1#1", value="open")])),
+                                     "open")):
+                with self.subTest(lane=lane, later=later[0]["body"]):
+                    got, nxt = self._ledger(lane, [fixed, later])
+                    self.assertEqual((got["t_x1#1"], "t_x1#1" in nxt), (expected, expected == "open"))
+
 if __name__ == "__main__":
     unittest.main()

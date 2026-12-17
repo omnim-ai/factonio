@@ -16,7 +16,8 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   specialist's finding follows the same Card-order rule per reviewer, ``fixed`` only by that reviewer's ``pass``. A
   Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence; a stamped
   Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass`` without
-  a status fixes every finding but an **advisory** (`is_advisory`): a pass is never itself a fix.
+  a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only that one
+  evidenced ``fixed`` status fixes: a pass is never itself a fix.
 - **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``. It may
   stay ``open`` beside a ``pass``, is listed apart from the repairs a Retry owes and never counts toward them.
 - **Barrier:** a Behavior Check entry carries only ``rule``, ``input``, ``observed`` and ``expected``; any of them that
@@ -188,13 +189,14 @@ def _member_decision(finding_id: str, verdict: Mapping[str, Any], advisory: bool
     """One Verdict's word on a finding: ``open``, ``fixed`` or ``None`` (it decides nothing)."""
     mark = _prior_mark(verdict["meta"], finding_id)
     prior = verdict["prior"]
-    if prior is None:  # an unstamped legacy Card: its marks as recorded; a pass closes all but an advisory
-        if mark is not None:
-            return mark
-        return "open" if verdict["verdict"] != "pass" else None if advisory else "fixed"
     if mark == "open":
         return "open"
-    if prior == _MALFORMED or finding_id not in prior:
+    if prior is None:  # an unstamped legacy Card: a pass closes all but an advisory; a fixed mark closes all
+        if mark is None:  # but an advisory, which needs the evidenced fix a stamped Card needs
+            return "open" if verdict["verdict"] != "pass" else None if advisory else "fixed"
+        if not advisory:
+            return "fixed"
+    elif prior == _MALFORMED or finding_id not in prior:
         return None
     return "fixed" if _evidenced_fix(verdict["meta"], finding_id) else "open"
 
