@@ -812,9 +812,12 @@ const V2_ROUTES = {
   [`/v2/workstreams/${V2_WS_RATE}`]: () => V2_WORKSTREAM_DETAIL_RATE, '/v2/trail': () => V2_TRAIL,
   '/v2/insights': v2Insights, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
 };
-/** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store). */
+/** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store)
+ * unless the scene answers it. */
 export function v2Fixture(path) {
   const [route, query = ''] = String(path).split('?');
+  const scene = route === '/v2/events' && typeof globalThis.__fcV2Scene === 'function' ? globalThis.__fcV2Scene(route, query) : undefined;
+  if (scene !== undefined) return scene;
   if (route === '/v2/events') return query.includes('since=') ? new Promise(() => {}) : V2_EVENTS_FIRST;
   const draft = new URLSearchParams(query).get('draft');
   if (V2_DRAFT_STATES.includes(draft) && V2_DRAFT_ROUTES[route]) return servedPayload(v2DraftScene(draft)(route));

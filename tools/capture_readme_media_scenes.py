@@ -61,8 +61,9 @@ DASHBOARD_HTML = f"""<!doctype html>
     // the first one selected (`interventionScene`; `&check=present|unavailable` on `recovery`, `&tab=work&item=<id>`).
     const qs = new URLSearchParams(location.search);
     const cards = interventionScene(qs.get('scene'), 'dashboard', qs.get('check') ?? undefined);
-    // `?tab=insights&scene=insights-legacy|loading|empty|calls-unavailable|error`: Insights from an older backend, a pending,
-    // empty, call-less or failing (retryable) performance answer (`insightsScene`). Requests: `window.__harnessRequests`.
+    // `?tab=insights&scene=insights-legacy|loading|empty|calls-unavailable|error|refresh-error`: Insights from an older backend,
+    // a pending, empty, call-less or failing (retryable) performance answer, or a live refresh that fails over loaded plots
+    // (`insightsScene`). Requests: `window.__harnessRequests`.
     const lanes = cards?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene'));
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
@@ -108,6 +109,10 @@ DASHBOARD_HTML = f"""<!doctype html>
       if (!document.querySelector('.fc2-work-detail .fc2-iv')) found.push('fc2-iv:missing');
       document.body.dataset.qaOverflow = found.join(',');
     }} else if (qs.get('tab') === 'insights') {{
+      // `refresh-error`: ready once the failed refresh's note shows over the loaded plots (at most 5 s).
+      for (let i = 0; qs.get('scene') === 'insights-refresh-error' && i < 50 && !document.querySelector('.fc2-ins .fc2-content > .fc2-note'); i++) {{
+        await new Promise(r => setTimeout(r, 100));
+      }}
       // Insights: controls clipped by the view and a horizontally scrolling view or page (`fc2-ins:missing`: not rendered).
       const found = await qaOverflow(['.fc2-ins'], () => new Promise(r => setTimeout(r, 80)));
       if (!document.querySelector('.fc2-ins')) found.push('fc2-ins:missing');

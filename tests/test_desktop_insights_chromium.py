@@ -18,6 +18,7 @@ STATE_JS = """(() => {
   return { state: ins?.querySelector('[data-state]')?.dataset.state ?? null, alert: ins?.querySelector('[role=alert]')?.innerText ?? null,
     rows: Object.fromEntries([...document.querySelectorAll('.fc2-ins-prow')].map(r => [r.dataset.metric, r.dataset.state])),
     none: [...document.querySelectorAll('[data-field=none]')].map(n => n.innerText), notes: [...document.querySelectorAll('[data-field=perf-note], [data-field=state]')].map(n => n.innerText),
+    stale: ins?.querySelector('.fc2-content > .fc2-note')?.innerText ?? null, plots: document.querySelectorAll('.fc2-ins-prow').length,
     retry: !!document.querySelector('[data-action=retry]'), sent: window.__harnessRequests.map(r => r.path).filter(p => p.startsWith('/v2/insights')) };
 })()"""
 # Picks the `select[name=<name>]` option `<value>` the way a user does (a native `change` event React listens to).
@@ -71,6 +72,7 @@ def _run_scenes() -> dict[str, Any]:
             out["empty"] = visit("insights-empty")
             out["calls-unavailable"] = visit("insights-calls-unavailable")
             out["error"] = visit("insights-error", "document.querySelector('[data-action=retry]').click()")
+            out["refresh-error"] = visit("insights-refresh-error")
         finally:
             page.close()
     finally:
@@ -120,6 +122,13 @@ class TestInsightsScenesInChromium(unittest.TestCase):
         self.assertEqual((failed["state"], failed["alert"], failed["retry"]), ("error", "The Insights store is temporarily unavailable; retry.", True))
         self.assertEqual((retried["state"], retried["retry"]), ("content", False))
         self.assertEqual(retried["sent"], ["/v2/insights?range=30d&performance=1"] * 2)
+
+    def test_a_failed_live_refresh_of_the_same_scope_keeps_the_plots_with_the_stale_content_note(self):
+        (run,) = self.runs["refresh-error"]
+        self.assertEqual((run["state"], run["alert"], run["retry"]), ("content", None, False))
+        self.assertEqual(run["stale"], "Live updates paused · retrying")
+        self.assertEqual(run["plots"], 7)
+        self.assertEqual(run["sent"], ["/v2/insights?range=30d&performance=1"] * 2)
 
     def test_every_insights_scene_reads_clean_in_the_qa_overflow_report(self):
         self.assertEqual(self.runs["qa"], {name: "" for name, *_ in _media().media.INSIGHTS_QA["dashboard"]})

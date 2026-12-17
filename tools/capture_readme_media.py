@@ -411,7 +411,8 @@ INTERVENTION_QA = {
     + tuple((f"dashboard-missing-{name}.png", f"dashboard.html?scene=missing&tab=work&item={item}", 1440, 1600) for name, item in MISSING_ITEMS),
 }
 # The Insights scenes: Performance wide and dark, narrow and light, then each `?scene=insights-<name>` (an older
-# backend's legacy Insights, pending, empty, call data unavailable, a retryable failure); also read for `data-qa-overflow`.
+# backend's legacy Insights, pending, empty, call data unavailable, a retryable failure, a failed live refresh over
+# loaded plots); also read for `data-qa-overflow`.
 INSIGHTS_QA = {
     "dashboard": (("dashboard-insights.png", "dashboard.html?tab=insights", 1440, 2200),
                   ("dashboard-insights-390-light.png", "dashboard.html?tab=insights&theme=light", 390, 3600),

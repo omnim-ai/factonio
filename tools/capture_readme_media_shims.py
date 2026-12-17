@@ -411,14 +411,11 @@ export function useQueryClient() {
       cache.set(key, { data: next, version: state.__version, isLoading: false, isError: false, updated: Date.now() });
       __rerender();
     },
+    // Like the host's: matching queries refetch on their next render and keep their cached data meanwhile.
     invalidateQueries({ queryKey } = {}) {
-      if (!queryKey) {
-        cache.clear();
-      } else {
-        const prefix = JSON.stringify(queryKey).slice(0, -1);
-        for (const k of [...cache.keys()]) {
-          if (k.startsWith(prefix)) cache.delete(k);
-        }
+      const prefix = queryKey ? JSON.stringify(queryKey).slice(0, -1) : '';
+      for (const [k, hit] of [...cache.entries()]) {
+        if (k.startsWith(prefix)) cache.set(k, { ...hit, version: -1 });
       }
       __rerender();
       return Promise.resolve();

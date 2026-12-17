@@ -14,8 +14,11 @@ import json
 # `loading` the `performance=1` request never settles; `empty` no samples or quality activity in any range;
 # `calls-unavailable` the per-call series are `unavailable` and `step_seconds` is `partial`;
 # `error` each scope's first `performance=1` request fails as a retryable `503 store_unavailable` (its retry and any
-# request without `performance=1` answer normally).
-INSIGHTS_SCENES = ("legacy", "loading", "empty", "calls-unavailable", "error")
+# request without `performance=1` answer normally);
+# `refresh-error` each scope loads, then the live feed's long poll reports an `insights` change (about 1 s after that
+# first answer) and the page's own refresh of the same scope fails as a retryable `503`: the earlier plots stay, with
+# the stale-content note (every later request of a loaded scope fails too).
+INSIGHTS_SCENES = ("legacy", "loading", "empty", "calls-unavailable", "error", "refresh-error")
 
 INSIGHTS_SCENES_JS = f"\nexport const INSIGHTS_SCENES = {json.dumps([f'insights-{s}' for s in INSIGHTS_SCENES])};" + r"""
 // ===== v2 fixtures: `?scene=insights-<name>` (Insights states) =====
@@ -44,10 +47,34 @@ function insightsCallsUnavailable(query) {
     : s.metric === 'step_seconds' ? perfPartial(s) : s));
   return { ...full, performance: { ...full.performance, series } };
 }
+/** The `refresh-error` long-poll page: one change to Insights (the feed invalidates every Insights query). */
+export const INSIGHTS_REFRESH_EVENTS = { cursor: 'c2', reset: false, events: [{ seq: 2, entity: 'insights', id: '*', version: 'v2' }] };
+const storeUnavailable = () => Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'The Insights store is temporarily unavailable; retry.' } } });
+/** `?scene=insights-refresh-error`: each scope's first answer is served, every later one fails; the first long poll
+ * answers `INSIGHTS_REFRESH_EVENTS` 1 s after the first served answer, later long polls never settle. */
+function insightsRefreshError() {
+  const served = new Set();
+  let loaded;
+  const changed = new Promise(resolve => { loaded = resolve; });
+  let polled = false;
+  return (route, query = '') => {
+    if (route === '/v2/events' && query.includes('since=')) {
+      if (polled) return new Promise(() => {});
+      polled = true;
+      return changed.then(() => INSIGHTS_REFRESH_EVENTS);
+    }
+    if (route !== '/v2/insights') return undefined;
+    if (served.has(query)) return storeUnavailable();
+    served.add(query);
+    setTimeout(loaded, 1000);
+    return undefined;
+  };
+}
 const isPerf = (query) => new URLSearchParams(query ?? '').get('performance') === '1';
 /** The `__fcV2Scene` answer of `?scene=insights-<name>` (a fresh one per page load); undefined for any other scene. */
 export function insightsScene(scene) {
   if (!INSIGHTS_SCENES.includes(scene)) return undefined;
+  if (scene === 'insights-refresh-error') return insightsRefreshError();
   const failed = new Set();
   return (route, query = '') => {
     if (scene === 'insights-legacy' && route === '/status') return { ...V2_STATUS, capabilities: V2_CAPABILITIES.filter(c => c !== 'v2_insights_performance') };
@@ -59,12 +86,13 @@ export function insightsScene(scene) {
     if (scene === 'insights-loading') return new Promise(() => {});
     if (failed.has(query)) return undefined;
     failed.add(query);
-    return Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'The Insights store is temporarily unavailable; retry.' } } });
+    return storeUnavailable();
   };
 }
 /** `[<scene> <path>, [model, payload]]` for the served (settled, successful) Insights scene answers (validated like `V2_SCHEMAS`). */
 export const insightsSceneFixtures = () => [['insights-legacy', 'range=30d', 'InsightsResponse'], ['insights-empty', 'range=30d', 'InsightsResponse'],
   ['insights-empty', 'range=30d&performance=1', 'InsightsPerformanceResponse'], ['insights-empty', 'range=24h&performance=1&day=2026-12-01', 'InsightsPerformanceResponse'],
   ['insights-calls-unavailable', 'range=7d&performance=1', 'InsightsPerformanceResponse'], ['insights-calls-unavailable', 'range=all&performance=1&phase=build', 'InsightsPerformanceResponse']]
-  .map(([scene, query, model]) => [`${scene} /v2/insights?${query}`, [model, insightsScene(scene)('/v2/insights', query)]]);
+  .map(([scene, query, model]) => [`${scene} /v2/insights?${query}`, [model, insightsScene(scene)('/v2/insights', query)]])
+  .concat([['insights-refresh-error /v2/events?since=c1', ['EventsResponse', INSIGHTS_REFRESH_EVENTS]]]);
 """
