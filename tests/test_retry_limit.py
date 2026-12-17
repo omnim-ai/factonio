@@ -362,6 +362,24 @@ class TestLimitSpawnsOneAssessment(unittest.TestCase):
             self.assertIn(line, row["body"])
         self.assertEqual(ra.ledger_open_code_ids(row["body"]), ["t_c1#1", "t_c1#2", "t_c2#1"])
 
+    def test_a_paused_workstream_gets_no_assessment_card(self):
+        from factonio import trail
+        from factonio.orchestrator.pause_actions import pause_workstream
+
+        tools = _tools()
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, max_retries=1)
+            at_limit()
+            trail.log_decision("start_workstream", workstream=WS, phase="define", result="spawned")
+            self.assertIs(pause_workstream(WS, why="hold")["ok"], True)
+            before = set(_cards())
+            out = _spawn(tools)
+            self.assertIs(out["ok"], False, out)
+            self.assertNotIn("retry_limit", out)
+            self.assertIn("pause", out["error"])
+            self.assertEqual(set(_cards()), before)
+            self.assertEqual((_rows("spawn_assessment"), _rows("spawn_build")), ([], []))
+
     def test_nothing_to_assess_creates_nothing_and_awaits_verify(self):
         tools = _tools()
         for newest, verify in (("running", "done"), ("done", "running")):
@@ -736,6 +754,18 @@ class TestAssessmentCompletionGate(unittest.TestCase):
                             self.assertIn("metadata.recommendation", (out or {}).get("message", ""))
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_b2"}):
                 self.assertIsNone(hook(tool_name="kanban_complete", args={"summary": "s", "metadata": {}}))
+
+    def test_assessment_and_verify_handoff_gates_share_one_metadata_parser(self):
+        from factonio.entrypoints import agent_tools_retry, agent_tools_verify_handoff
+        from factonio.entrypoints.agent_tools_common import completion_metadata
+
+        for module in (agent_tools_retry, agent_tools_verify_handoff):
+            self.assertIs(module.completion_metadata, completion_metadata)
+            self.assertNotIn("json.loads", inspect.getsource(module))
+        for args, expected in (({"metadata": '{"a": 1}'}, {"a": 1}), ({"metadata": {"a": 1}}, {"a": 1}),
+                               ({"metadata": "not json"}, None), ({}, None), ("metadata", None)):
+            with self.subTest(args=args):
+                self.assertEqual(completion_metadata(args), expected)
 
 
 class TestGuidance(unittest.TestCase):

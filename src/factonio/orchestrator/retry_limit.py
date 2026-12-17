@@ -9,8 +9,8 @@ from typing import Any, Mapping, Optional
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, in_worker_context, resolve_repo_max_retries, spec_file_path
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import (
-    create_workstream_task, find_idempotent_task, query_workstream_cards, read_task_row, resolve_calling_session_id,
-    resolve_kanban_db_path,
+    create_workstream_task, find_idempotent_task, open_board, query_workstream_cards, read_task_row,
+    resolve_calling_session_id, resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE
@@ -127,8 +127,6 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
 def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       builds: list[dict[str, Any]], runs: Mapping[str, Any], ledger: str, key: str,
                       payload: Mapping[str, Any]) -> str:
-    from hermes_cli.kanban_db_connect import connect_closing
-
     slug, newest = str(repo["slug"]), builds[-1]
     pr, local = card_targets(newest, list(runs.get(newest["id"]) or []))
     header = {
@@ -144,7 +142,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
     title = f"[assess] Retry limit: {unit or workstream}"[:120]
     model = phase_model_kwargs("define", slug)
     session_id = resolve_calling_session_id(None)
-    with connect_closing(board=board) as conn:
+    with open_board(board) as conn:
         task_id = create_workstream_task(
             conn, title=title, body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, workspace_kind="scratch",
             project_id="", workstream=workstream, idempotency_key=key, skills=[ASSESS_SKILL],

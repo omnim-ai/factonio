@@ -4,7 +4,6 @@ and `orchestrator.retry_limit`; this module only binds arguments and renders dir
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
@@ -14,7 +13,7 @@ from ..orchestrator.retry_limit import (
     OWNER_SURFACES, load_assessment_card, record_retry_decision, validate_retry_decision,
 )
 from ..verification.retry_assessment import OUTCOMES, assessment_handoff_failures, ledger_open_code_ids
-from .agent_tools_common import UNIT_SCHEMA
+from .agent_tools_common import completion_metadata, UNIT_SCHEMA
 from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
 
 RECORD_RETRY_DECISION = "factonio_record_retry_decision"
@@ -105,16 +104,6 @@ def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any,
                                  args["choice"], args["why"], actor="human")
 
 
-def _completion_metadata(args: Any) -> Any:
-    meta = args.get("metadata") if isinstance(args, Mapping) else None
-    if isinstance(meta, str):
-        try:
-            return json.loads(meta)
-        except ValueError:
-            return None
-    return meta
-
-
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own assessment Card: block until its
     metadata holds a valid outcome (`retry_assessment.assessment_handoff_failures`); ``None`` for any other Card."""
@@ -122,7 +111,7 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     card = load_assessment_card(card_id) if card_id else None
     if card is None:
         return None
-    failures = assessment_handoff_failures(_completion_metadata(args), ledger_open_code_ids(card.get("body")))
+    failures = assessment_handoff_failures(completion_metadata(args), ledger_open_code_ids(card.get("body")))
     if not failures:
         return None
     return {"action": "block", "message": (
