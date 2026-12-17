@@ -37,6 +37,14 @@ def _calls(*pairs: tuple[Optional[float], Optional[int]]) -> list[obs.CallRow]:
     return [obs.CallRow(1.0 + i, d, o, "anthropic", "m", o is None, False) for i, (d, o) in enumerate(pairs)]
 
 
+def _numbers(value: Any) -> list[float]:
+    if isinstance(value, dict):
+        return [x for v in value.values() for x in _numbers(v)]
+    if isinstance(value, list):
+        return [x for v in value for x in _numbers(v)]
+    return [value] if isinstance(value, (int, float)) and not isinstance(value, bool) else []
+
+
 class TestPerformanceDetailCore(unittest.TestCase):
     def test_performance_detail_request_tokens_are_strict(self):
         token = "p2.1000." + "a" * 32 + "." + "c" * 16
@@ -381,7 +389,7 @@ class TestPerformanceDetailRoute(unittest.TestCase):
                 if row["card_id"] == "t2":
                     self.assertEqual([h["name"] for h in one["hooks"]], ["f1"] if metric == "formal_seconds"
                                      else ["arch", "props", "f1"])
-        self.assertNotIn("999", json.dumps([wall, formal]))
+        self.assertNotIn(999, _numbers([wall, formal]))  # values only: random hex keys may contain "999"
 
     def test_performance_detail_invalid_requests_are_422(self):
         snap = self._summary()["performance"]["snapshot"]
