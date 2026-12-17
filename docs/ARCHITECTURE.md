@@ -199,10 +199,12 @@ contract: every label, state, eligibility and change notification a `/v2` client
   slice of the memoized detail (keyed by each
   [Workstream](https://factonio.omnim.ai/docs/reference/glossary/#term-workstream)'s watermark version), so list and
   detail always agree.
-- `workstream_pause.py` serves `paused` on both reads, `null` when the pause state cannot be established. One chunked
-  Trail query and one hold Card query inside the same read snapshots feed `verification.pause.settled_state`, the
-  rule the Card creation gate and the owner's pause and resume read. A paused Workstream shows `Paused` in the status
-  label slot. Its detail `pause` summary is `orchestrator.pause.governed_pause_snapshot`.
+- `workstream_pause.py` serves `paused` on both reads, `null` when the pause state cannot be established. It is read
+  per request, outside every memo, by `orchestrator.listed_pause_fields`. After owner status's store checks, one
+  chunked Trail query and one hold Card query feed `verification.pause.settled_state`, the rule the Card creation gate
+  and the owner's pause and resume read. A paused or unsettled Workstream is read by `governed_pause_snapshot`, which
+  also gives the detail's `pause` summary. A Trail that cannot be read leaves both reads `200` with `paused: null`. A
+  paused Workstream shows `Paused` in the status label slot.
 - `inbox.py` (`GET /v2/inbox`, `GET /status` `attention`) turns those same memoized Workstream views, the `repos.py`
   harness snapshot and the `trail --audit` flagged rows into attention items. A Workstream's `needs_you_count` is its
   needs-you item count and `/status.attention` is the global inbox `summary`.
