@@ -1074,7 +1074,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
                     "repo_settings", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
                     "v2_refresh", "v2_repos", "v2_trail", "v2_trail_decisions", "v2_workstreams",
-                    "workstream_archive", "workstream_done", "workstream_report")
+                    "workstream_archive", "workstream_done", "workstream_pause", "workstream_report", "workstream_resume")
 
     def _client(self):
         from fastapi import FastAPI
@@ -1267,13 +1267,20 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
             self.assertIs(sys.modules[fresh._schemas.__name__], fresh._schemas)
             self.assertEqual(Path(fresh._schemas.__file__).resolve(), schemas_path)
             self.assertEqual(fresh._schemas.API_VERSION, 1)
-        def roots(path: Path) -> set[str]:
-            return {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
-                    for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-                    if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
-
-        self.assertEqual(roots(schemas_path), {"typing", "pydantic", "importlib", "pathlib", "sys"})
-        self.assertEqual(roots(schemas_path.with_name("schemas_insights.py")), {"typing", "pydantic"})
+        history_path = schemas_path.with_name("schemas_history.py")
+        self.assertEqual(fresh._schemas.MechanicalRoundV2.__module__, fresh._schemas.__name__)  # run in its namespace
+        self.assertTrue(fresh._schemas.__doc__.startswith("Pydantic wire schemas"))  # the sibling keeps its docstring
+        for path, typing_only, allowed in (
+                (schemas_path, ["dashboard.schemas_history"], {"importlib", "pathlib", "sys"}),
+                (history_path, ["dashboard.schemas"], set()), (schemas_path.with_name("schemas_insights.py"), [], set())):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            guarded = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING"]
+            self.assertEqual([(n.body[0].module, n.orelse) for n in guarded if isinstance(n.body[0], ast.ImportFrom)
+                              and len(n.body) == 1], [(m, []) for m in typing_only], path)  # mypy-only sibling names
+            roots = {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
+                     for n in ast.walk(ast.Module(body=[n for n in tree.body if n not in guarded], type_ignores=[]))
+                     if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+            self.assertEqual(roots, {"typing", "pydantic", *allowed}, path)
 
 
 class TestRepoViewsConfigReads(unittest.TestCase):
