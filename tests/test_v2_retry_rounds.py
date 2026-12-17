@@ -371,8 +371,10 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                                            history=[{**a_round, "reviewers": [_reviewer("sec", "required", "pass")]}])
                 before = _unit(cards[:4], receipts=receipts[:2], specialist_reviews={"pr:acme/api#7": before_rev})
                 after = _unit(cards, receipts=receipts, specialist_reviews={"pr:acme/api#7": after_rev})
-                self.assertEqual(before["retry_summary"]["rounds"], ["pass", "warn"])
-                self.assertEqual(after["retry_summary"]["rounds"], ["pass", "warn", "pass"])
+                # A's pass recorded inside B's Build window belongs to no round: it never clears A.
+                first = "pass" if a_offset == 150 else "warn"
+                self.assertEqual(before["retry_summary"]["rounds"], [first, "warn"])
+                self.assertEqual(after["retry_summary"]["rounds"], [first, "warn", "pass"])
 
     def test_historical_countersign_avoids_per_card_supersession_scans_as_same_round_reruns_grow(self):
         from datetime import datetime, timezone
@@ -494,8 +496,8 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 before = _unit(cards[:2], receipts=recs[:2], specialist_reviews={key: before_rev})
                 after = _unit(cards, receipts=recs, specialist_reviews={key: after_rev})
                 self.assertEqual(before["retry_summary"]["rounds"], ["warn"])
-                self.assertEqual(after["retry_summary"]["rounds"],
-                                 ["warn", "warn"] if variant == "review-base-missing" else ["warn", "pass"])
+                # The earlier round never clears; the current one reads its cleared live gate.
+                self.assertEqual(after["retry_summary"]["rounds"], ["warn", "pass"])
 
     def test_recorded_base_stale_review_never_repaints_earlier_round(self):
         from datetime import datetime, timezone
@@ -537,6 +539,27 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 # Base-less PR Cards: the live-only staleness was never recorded, so the round shows its recorded pass.
                 self.assertEqual(after["retry_summary"]["rounds"],
                                  ["pass", "pass"] if variant == "unknown-pr-base" else ["warn", "pass"])
+
+    def test_only_a_review_attributed_to_a_rounds_own_window_clears_it(self):
+        from datetime import datetime, timezone
+
+        def iso(t: float) -> str:
+            return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+        cards = [_card("t_b0", "build", "done", T0, pr=_pr()),
+                 _card("t_b1", "build", "done", T0 + 1000, pr=_pr(head=OTHER_SHA))]
+        plan = _plan([cards[:1], cards[1:]])
+        own_b = {"head_sha": OTHER_SHA, "ts": iso(T0 + 1100), "index": 2, "reviewers": [_reviewer("sec", "required", "pass")]}
+        # Round A's pass is before its Build, untimed, malformed, or recorded inside B's window: it never clears A.
+        for ts in (iso(T0 - 10), None, "not a time", iso(T0 + 1050)):
+            with self.subTest(ts=ts):
+                a = {"head_sha": SHA, "ts": ts, "index": 1, "reviewers": [_reviewer("sec", "required", "pass")]}
+                review = {"state": "pass", "round": own_b, "reviewers": own_b["reviewers"], "history": [a, own_b]}
+                self.assertEqual(uh.specialist_marks(review, plan), ["warn", None])
+        # Required reviewers that never recorded a round: a Build retry never clears the earlier round.
+        unstarted = {"state": "blocked", "round": None, "history": [], "reviewers": [_reviewer("sec", "required", "not_started")]}
+        self.assertEqual(uh.specialist_marks(unstarted, _plan([cards[:1]])), ["warn"])
+        self.assertEqual(uh.specialist_marks(unstarted, plan), ["warn", "warn"])
 
     def test_a_later_round_on_another_base_never_changes_an_earlier_recorded_pass(self):
         from datetime import datetime, timezone

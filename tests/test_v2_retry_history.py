@@ -378,7 +378,8 @@ class TestSpecialistHold(unittest.TestCase):
         self.assertEqual(unit["retry_summary"]["rounds"][-1], "warn")
         unpinned = {"state": "blocked", "round": None, "reviewers": [_reviewer("sec", "required", "missing")],
                     "history": []}
-        self.assertEqual(uh.specialist_marks(unpinned, _plan([cards[:1], cards[1:]])), [None, "warn"])
+        # Required reviewers with no recorded round: no round has a review of its own, so none reads cleared.
+        self.assertEqual(uh.specialist_marks(unpinned, _plan([cards[:1], cards[1:]])), ["warn", "warn"])
 
 
     def test_a_same_head_build_never_takes_the_earlier_rounds_required_rejection(self):

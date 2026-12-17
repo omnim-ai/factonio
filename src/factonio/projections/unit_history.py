@@ -160,84 +160,79 @@ def _start_index(plan: Sequence[RoundPlan], idxs: Iterable[int]) -> tuple[list[f
 
 
 def _head_windows(plan: Sequence[RoundPlan]
-                  ) -> tuple[dict[str, list[int]], dict[str, tuple[list[float], list[int]]], list[Optional[str]]]:
-    """Per governing head its round indexes and ``(sorted starts, prefix max index)``, plus per-round bases."""
+                  ) -> tuple[dict[str, list[int]], tuple[list[float], list[int]], list[tuple[Optional[str], Optional[str]]]]:
+    """Per governing head its round indexes, every round's ``(sorted starts, prefix max index)`` (a review's Build
+    window is found among all rounds, never only among those at its revision) and each round's ``(head, base)``."""
     by_head: dict[str, list[int]] = {}
-    bases: list[Optional[str]] = []
+    keys: list[tuple[Optional[str], Optional[str]]] = []
     for i, rnd in enumerate(plan):
-        bases.append(rnd.base)
+        keys.append((rnd.head, rnd.base))
         if rnd.head is not None:
             by_head.setdefault(rnd.head, []).append(i)
-    windows = {head: _start_index(plan, idxs) for head, idxs in by_head.items()}
-    return by_head, windows, bases
+    return by_head, _start_index(plan, range(len(plan))), keys
 
 
-def _place_recorded(records: Sequence[Recorded], by_head: Mapping[str, list[int]],
-                    windows: Mapping[str, tuple[list[float], list[int]]], bases: Sequence[Optional[str]]
+def _place_recorded(records: Sequence[Recorded], keys: Sequence[tuple[Optional[str], Optional[str]]],
+                    by_head: Mapping[str, list[int]], windows: tuple[list[float], list[int]]
                     ) -> tuple[dict[int, list[Optional[str]]], dict[str, Optional[str]],
-                               dict[str, tuple[list[int], list[Optional[str]]]], bool]:
+                               dict[str, tuple[list[int], list[Optional[str]]]]]:
+    """``(placed, unattributed, later_hold)``: each recorded review lands in the round whose Build window holds its
+    time only when that round's governing revision and base (``keys``) match it; otherwise (outside every window,
+    untimed, another round's revision or base) it is unattributed and may only hold rounds at its revision."""
     placed: dict[int, list[Optional[str]]] = {}
-    unplaced: dict[str, Optional[str]] = {}
+    unattributed: dict[str, Optional[str]] = {}
     later_hold: dict[str, tuple[list[int], list[Optional[str]]]] = {}
-    has_placed_req = False
-    for sha, ts, mark, has_req, rev_base in records:
+    starts, max_idx = windows
+    for sha, ts, mark, _, rev_base in records:
         head, at = str(sha or "").lower(), ts_seconds(ts)
-        if head not in by_head:
-            if has_req and at is not None:
-                has_placed_req = True
-            continue
-        pos = bisect_right(windows[head][0], at) - 1 if at is not None else -1
-        if pos >= 0:
-            ridx = windows[head][1][pos]
-            if has_req:
-                has_placed_req = True
-            if _base_ok(bases[ridx], rev_base):
-                placed.setdefault(ridx, []).append(mark)
-                if mark is not None:
-                    js, marks = later_hold.setdefault(head, ([], []))
-                    js.append(ridx)
-                    marks.append(mark)
-        else:
-            unplaced[head] = _worst(unplaced.get(head), mark)
+        pos = bisect_right(starts, at) - 1 if at is not None else -1
+        ridx = max_idx[pos] if pos >= 0 else -1
+        if ridx >= 0 and keys[ridx][0] == head and _base_ok(keys[ridx][1], rev_base):
+            placed.setdefault(ridx, []).append(mark)
+            if mark is not None:
+                js, marks = later_hold.setdefault(head, ([], []))
+                js.append(ridx)
+                marks.append(mark)
+        elif head in by_head:
+            unattributed[head] = _worst(unattributed.get(head), mark)
     for head, (js, marks) in later_hold.items():
         if len(js) > 1:
             pairs = sorted(zip(js, marks, strict=True), key=lambda p: p[0])
             later_hold[head] = ([p[0] for p in pairs], [p[1] for p in pairs])
-    return placed, unplaced, later_hold, has_placed_req
+    return placed, unattributed, later_hold
 
 
 def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPlan], signed: Sequence[str] = ()
                      ) -> list[Optional[str]]:
     """Per Build round its required specialist result (``None``: none), decided from that round's own Cards and the
-    specialist rounds recorded in its Build window. A specialist round lands only in the round whose Build window holds
-    its time and whose governing revision matches its head (and base per `_base_ok`), each round keeping its newest;
-    an untimed round may only hold rounds at its head. A later same-head review may hold an earlier unreviewed round
-    (never clear it), and whenever any timed required specialist review exists on the Unit, a round without a matching
-    review of its own reads ``warn`` — never ``pass``. The live gate (never persisted) caps only the current round:
-    uncleared, it never reads as passed."""
+    specialist rounds recorded in its Build window (`_place_recorded`). Unattributed reviews and later same-head
+    reviews may hold a round, never clear it. Whenever required specialists apply (a recorded required review or a
+    required reviewer on the live roster), a round without an attributed review of its own reads ``warn``, never
+    ``pass``; a cleared live gate is the current round's own review. The live gate (never persisted) caps only the
+    current round: uncleared, it never reads as passed."""
     out: list[Optional[str]] = [None] * len(plan)
     if not review or not plan:
         return out
-    by_head, windows, bases = _head_windows(plan)
-    placed, unplaced, later_hold, has_placed_req = _place_recorded(
-        recorded_rounds(review, signed), by_head, windows, bases)
-    covered_unplaced: set[int] = set()
-    for head, mark in unplaced.items():
+    records = recorded_rounds(review, signed)
+    by_head, windows, keys = _head_windows(plan)
+    placed, unattributed, later_hold = _place_recorded(records, keys, by_head, windows)
+    required = any(has_req for _, _, _, has_req, _ in records) or any(
+        isinstance(r, Mapping) and r.get("role") == "required" for r in review.get("reviewers") or ())
+    last, cleared = len(plan) - 1, review.get("state") in SPECIALIST_CLEAR_STATES
+    for head, mark in unattributed.items():
         for i in by_head[head]:
-            covered_unplaced.add(i)
             out[i] = _worst(out[i], mark)
-    for i, rnd in enumerate(plan):
+    for i, (rhead, _) in enumerate(keys):
         if own := placed.get(i):
             out[i] = _worst(out[i], own[-1])
             continue
-        if rnd.head is not None and (entry := later_hold.get(rnd.head)) is not None:
+        if rhead is not None and (entry := later_hold.get(rhead)) is not None:
             pos = bisect_right(entry[0], i)
             if pos < len(entry[0]):
                 out[i] = _worst(out[i], entry[1][pos])
-        if has_placed_req and i not in covered_unplaced and out[i] is None:
+        if required and out[i] is None and not (cleared and i == last):
             out[i] = "warn"
-    last = len(plan) - 1
-    if review.get("state") not in SPECIALIST_CLEAR_STATES:
+    if not cleared:
         live = _review_mark(review.get("reviewers")) or "warn"
         out[last] = _worst(out[last], live if last in placed or live != "fail" else "warn")
     return out
