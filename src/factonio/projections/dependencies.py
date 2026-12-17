@@ -2,9 +2,9 @@
 
 The plan is the intent the Workstream `spec.md` ``## Task DAG`` declares, matched to served Units only through the
 trusted Build header ``- Unit:`` slug (`metrics.cards` ``unit``): any doubt serves no plan (``None``), never a partial
-one. The parsed node count must equal the Workstream's served ``planned_units`` (the Define handoff contract): that
-backstops any entry the parser would drop. A Queued Unit's reason is the first wait one snapshot proves, independent
-of the plan: a plan edge is never the cause of a wait.
+one. Every non-blank line of the section must be a node, so no entry is ever dropped; a Define ``planned_units``
+count is never read. A Queued Unit's reason is the first wait one snapshot proves, independent of the plan: a plan
+edge is never the cause of a wait.
 """
 
 from __future__ import annotations
@@ -29,8 +29,7 @@ MAX_NODES = 200  # a larger Task DAG serves no plan (never a clipped prefix)
 _FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
 _DAG_HEADING_RE = re.compile(r" {0,3}##[ \t]+Task DAG\b")
-_ITEM_RE = re.compile(r"([ \t]*)(?:([1-9][0-9]{0,5})\.|[-*])[ \t]+`([^`]*)`:(.*)")
-_MARKER_RE = re.compile(r"[ \t]*(?:[0-9]+[.)]|[-*+])")  # a line that begins with a list marker
+_ITEM_RE = re.compile(r"([ \t]*)(?:([1-9][0-9]{0,5})\.|[-*+])[ \t]+`([^`]*)`:(.*)")
 _CLAUSE_RE = re.compile(r"(.*?)\(depends on:([^()]*)\)[ \t]*", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"[1-9][0-9]{0,5}")
 _VERIFY_PHASES = frozenset({"verify-code", "verify-behavior"})
@@ -90,22 +89,17 @@ def _item(match: re.Match[str]) -> Optional[_Item]:
 
 
 def _items(lines: Sequence[str]) -> Optional[list[_Item]]:
-    """The section's top-level list items: only blank lines and plain prose continuations (indented past the first
-    item's column to at least the previous item's content column, not starting with a list marker) are skipped;
-    any other line (leading prose, an indented list line, a broken or mis-indented item) rejects the whole list."""
+    """The section's entries: every non-blank line must be a valid entry at the first entry's indentation; any other
+    line (prose at any indentation, a sub-bullet, an unmarked, malformed or mis-indented entry) rejects the list."""
     indent: Optional[int] = None
-    content = 0  # the previous item's content column: a continuation must be indented at least this far
     items: list[_Item] = []
-    for line in lines:
-        expanded = line.expandtabs(4)
-        width = len(expanded) - len(expanded.lstrip(" "))
-        if not line.strip() or (indent is not None and width >= content and not _MARKER_RE.match(line)):
-            continue
+    for line in filter(str.strip, lines):
         match = _ITEM_RE.fullmatch(line)
+        width = len(match.group(1).expandtabs(4)) if match is not None else None
         item = _item(match) if match is not None and indent in (None, width) else None
-        if match is None or item is None:
+        if item is None:
             return None
-        indent, content = width, len(match.string[:match.start(3) - 1].expandtabs(4))
+        indent = width
         items.append(item)
     return items
 
@@ -142,9 +136,10 @@ def _acyclic(parents: Sequence[Sequence[int]]) -> bool:
 
 def parse_task_dag(text: Any) -> Optional[list[tuple[int, str, list[int]]]]:
     """``(number, slug, direct parent numbers)`` of each Task DAG node in specification order, else ``None``: no
-    usable section, an unparsable node or reference, mixed or duplicate numbering, a duplicate slug, a dangling,
-    ambiguous or self reference, a cycle or more than `MAX_NODES` nodes. Numbered items keep their explicit
-    number, bullets their one-based position; references name a number or a (backticked) slug."""
+    usable section, a non-blank line that is not a node (`_items`), an unparsable reference, numbers mixed with
+    bullets, duplicate numbering, a duplicate slug, a dangling, ambiguous or self reference, a cycle or more than
+    `MAX_NODES` nodes. Numbered items keep their explicit number, bullets (``-``, ``*`` or ``+``, mixed freely)
+    their one-based position; references name a number or a (backticked) slug."""
     lines = _section(text) if isinstance(text, str) and "\0" not in text else None
     items = _items(lines) if lines is not None else None
     if not items or len(items) > MAX_NODES or len({item.number is None for item in items}) != 1:
@@ -178,15 +173,14 @@ def _build_slugs(units: Sequence[Sequence[Card]]) -> Optional[tuple[dict[str, in
     return owner, unstamped
 
 
-def dependency_plan(spec_text: Any, keys: Sequence[str], titles: Sequence[str], units: Sequence[Sequence[Card]],
-                    planned: Any) -> Optional[dict[str, Any]]:
+def dependency_plan(spec_text: Any, keys: Sequence[str], titles: Sequence[str],
+                    units: Sequence[Sequence[Card]]) -> Optional[dict[str, Any]]:
     """``{nodes, outside_unit_keys}`` of the served Units (``keys`` / ``titles`` as served, ``units`` their cards):
     a node matched by its Build slug carries that Unit's key and title, an unmatched one ``unit_key: None`` and its
     slug in sentence case; every other Unit is outside the plan, in served order. ``None`` when `parse_task_dag`
-    is, its node count is not the served ``planned`` Unit count (absent, invalid or different), the served keys are
-    not distinct, `_build_slugs` is ambiguous, or a node is unmatched while an unstamped Build exists."""
+    is, the served keys are not distinct, `_build_slugs` is ambiguous, or a node is unmatched while an unstamped
+    Build exists. It never reads a Define ``planned_units`` count."""
     nodes = parse_task_dag(spec_text)
-    nodes = nodes if nodes is not None and type(planned) is int and len(nodes) == planned else None
     slugs = _build_slugs(units) if nodes is not None and len(set(keys)) == len(keys) else None
     if nodes is None or slugs is None:
         return None
@@ -239,11 +233,11 @@ def queue_reasons(keys: Sequence[str], badges: Sequence[str], units: Sequence[Se
 
 def attach(detail: Mapping[str, Any], spec_text: Any, units: Sequence[Sequence[Card]],
            rounds: Sequence[Sequence[Sequence[Card]]]) -> dict[str, Any]:
-    """The workstream ``detail`` with its ``dependency_plan`` (checked against its served ``planned_units``) and
-    each served unit's ``queue_reason`` (``units``: each served unit's cards, ``rounds``: its `unit_rounds`), both
-    decided from this one snapshot; the reasons never read the plan."""
+    """The workstream ``detail`` with its ``dependency_plan`` and each served unit's ``queue_reason`` (``units``: each
+    served unit's cards, ``rounds``: its `unit_rounds`), both decided from this one snapshot; the reasons never read
+    the plan."""
     served = detail["units"]
     keys, titles = [u["key"] for u in served], [u["title"] for u in served]
     reasons = queue_reasons(keys, [u["badge"] for u in served], units, rounds)
     return {**detail, "units": [{**u, "queue_reason": r} for u, r in zip(served, reasons, strict=True)],
-            "dependency_plan": dependency_plan(spec_text, keys, titles, units, detail["planned_units"])}
+            "dependency_plan": dependency_plan(spec_text, keys, titles, units)}

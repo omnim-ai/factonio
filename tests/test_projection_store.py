@@ -224,8 +224,6 @@ class TestRestart(unittest.TestCase):
     def test_a_spec_only_change_re_projects_only_its_workstream_after_a_restart(self):
         with _home() as home:
             enrichment = _seed(home)
-            with _kanban(home) as conn, conn:  # the Define handoff plans the two-node DAG below
-                conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_def'", ('{"planned_units": 2}',))
             spec = home / "plugin-data" / "factonio" / "runs" / enrichment.WORKSTREAM / "spec.md"
             spec.parent.mkdir(parents=True)
             spec.write_text("## Task DAG\n1. `ghost`: never spawned (depends on: none)\n", encoding="utf-8")
