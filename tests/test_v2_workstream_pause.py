@@ -307,6 +307,105 @@ class TestPausedReadModels(unittest.TestCase):
             self.assertTrue(all(f[:-4] in files for f in now if f not in files), now)
 
 
+@contextlib.contextmanager
+def _counted() -> Iterator[dict[str, int]]:
+    """Every SQLite connection opened in the block, by store file name."""
+    real, counts = sqlite3.connect, {"kanban.db": 0, "trail.db": 0}
+
+    def connect(database: Any, *args: Any, **kwargs: Any) -> Any:
+        name = str(database).split("?")[0].rsplit("/", 1)[-1]
+        if name in counts:
+            counts[name] += 1
+        return real(database, *args, **kwargs)
+
+    with mock.patch("sqlite3.connect", side_effect=connect):
+        yield counts
+
+
+class TestPausedListReadsInOneBatch(unittest.TestCase):
+    """The list's pause flag comes from one batched read per page (store checks once, one hold Card query, one Trail
+    query), never one read per paused Workstream; the detail alone builds the pause summary."""
+
+    def _warm_reads(self, paused: int, limit: int) -> tuple[dict[str, int], dict[str, Any]]:
+        from factonio import orchestrator
+
+        with _home():
+            names = [f"ws-batch-{i}" for i in range(paused)]
+            for name in names:
+                with _board() as conn:
+                    _create(conn, "[build] queued", ws=name)
+                self.assertTrue(orchestrator.pause_workstream(name)["ok"])
+            client = _client()
+            client.get(f"{API}/v2/workstreams", params={"limit": limit})  # warm: the read model's views memoized
+            with _counted() as counts:
+                res = client.get(f"{API}/v2/workstreams", params={"limit": limit})
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            nxt = client.get(f"{API}/v2/workstreams", params={"limit": limit, "before": body["next_cursor"]}).json()
+            self.assertEqual([w["paused"] for w in body["workstreams"] + nxt["workstreams"]], [True] * 2 * limit)
+            return dict(counts), body
+
+    def test_connections_do_not_grow_with_paused_workstreams_and_the_page_is_honoured(self):
+        few, few_body = self._warm_reads(2, 1)
+        many, many_body = self._warm_reads(8, 1)
+        self.assertEqual(many, few)
+        self.assertLessEqual(many["trail.db"], 3, many)  # the store check and one page read, never one per Workstream
+        for body, total in ((few_body, 2), (many_body, 8)):
+            self.assertEqual((len(body["workstreams"]), body["has_more"], body["total_count"]), (1, True, total))
+            self.assertEqual((body["workstreams"][0]["status_label"], body["workstreams"][0]["paused"]), ("Paused", True))
+
+    def test_a_pause_recorded_on_another_board_reads_like_owner_status_there(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio import orchestrator
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        with _queued() as (_, client, _card):
+            _post(client, "pause")
+            default = Path(resolve_kanban_db_path(None))
+            create_board("other")
+            other = {"HERMES_KANBAN_BOARD": "other", "HERMES_KANBAN_DB": str(resolve_kanban_db_path("other"))}
+            with mock.patch.dict(os.environ, other):
+                with _board("other") as conn:  # a Card on a board the pause did not record
+                    kb.create_task(conn, title="[build] stray", assignee="factonio", tenant=WS, skills=["factonio:build"])
+                memo.clear()
+                self.assertEqual((_listed(client)["paused"], _detail(client)["paused"]), (True, True))
+                self.assertTrue(orchestrator.workstream_status(workstream=WS)["paused"])
+                default.rename(default.with_name("kanban.db.away"))  # the pause's board unreadable: unknown everywhere
+                try:
+                    self.assertEqual((_listed(client)["paused"], _detail(client)["paused"]), (None, None))
+                    self.assertIsNone(orchestrator.workstream_status(workstream=WS)["paused"])
+                finally:
+                    default.with_name("kanban.db.away").rename(default)
+
+
+class TestPauseResponsesRedactHostPaths(unittest.TestCase):
+    def test_a_running_card_titled_with_the_hermes_home_leaves_neither_the_pause_response_nor_the_detail(self):
+        from hermes_cli import kanban_db as kb
+
+        with _home() as home:
+            secret = f"{os.path.realpath(home)}/private-project"
+            with _board() as conn:
+                card = _create(conn, f"[build] {secret}\x1b[31m")
+                self.assertTrue(kb.claim_task(conn, card))
+            client = _client()
+            res = _post(client, "pause", {"confirmed": True, "why": f"see {home}/notes"})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual([c["card_id"] for c in res.json()["running"]], [card])
+            detail = client.get(f"{API}/v2/workstreams/{WS}")
+            self.assertEqual((detail.status_code, detail.json()["pause"]["running"][0]["card_id"]), (200, card))
+            for text, view in ((res.text, res.json()["running"][0]), (detail.text, detail.json()["pause"]["running"][0])):
+                _assert_no_home_path(self, home, text)
+                self.assertIn("[path]", view["title"])
+                self.assertNotIn("\x1b", view["title"])
+            self.assertNotIn(str(home), detail.json()["pause"]["why"])
+            self.assertEqual(_post(client, "pause").json()["already_paused"], True)
+            resumed = _post(client, "resume", {"confirmed": True, "why": f"done in {home}"})
+            self.assertEqual(resumed.status_code, 200, resumed.text)
+            _assert_no_home_path(self, home, resumed.text)
+
+
 TRAIL_FAULTS = ("read-only", "unreadable", "corrupt", "missing", "uninitialized", "empty", "locked")
 BOARD_FAULTS = ("read-only", "locked")  # a board the list cannot read has no Workstream to serve
 

@@ -132,6 +132,24 @@ def settled_state(workstream: str, row: Optional[Mapping[str, Any]], holds: tupl
     return state
 
 
+def listed_state(workstream: str, row: Optional[Mapping[str, Any]], known: bool, own: Sequence[Mapping[str, Any]],
+                 held_on: Optional[Sequence[Mapping[str, Any]]], pause_of: Callable[[str], Optional[Mapping[str, Any]]]
+                 ) -> Optional[bool]:
+    """`orchestrator.pause.governed_pause_snapshot`'s answer from a `/v2` list page's batched rows: ``row`` the newest
+    pause / resume row, ``known`` whether the Trail has any row of the Workstream, ``own`` its hold Cards on the board
+    read, ``held_on`` those on the board its pause recorded (``None`` when unreadable: a resume's holds and a pause's
+    summary are read there) and ``pause_of`` a Trail row by id. ``True`` paused (a resume whose hold is still open
+    included), ``False`` not, ``None`` unknown (Cards but no Trail row, or `settled_state` cannot establish it)."""
+    resumed = row is not None and bool(resumed_pause_id(row))
+    if not known or (resumed and held_on is None):
+        return None
+    holds = (open_hold_pauses(held_on or ()), released_pauses(held_on or ())) if resumed else (set(), set())
+    state = settled_state(workstream, row, holds, pause_of, open_holds(own))
+    if "unknown" in state or (state["paused"] and held_on is None):
+        return None
+    return bool(state["paused"])
+
+
 def pause_refusal(workstream: str, decision_id: Any, action: str) -> str:
     """The refusal every gated action returns while ``workstream`` is paused (names the pause decision)."""
     return (f"Workstream {workstream!r} is paused (decision {decision_id}): {action} is refused until the owner "

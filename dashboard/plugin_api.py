@@ -827,22 +827,29 @@ def v2_workstreams(request: Request):
     read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id, focus_session=parsed.focus_session,
                                                                 unreadable_trail_absent=True))
     roots = _projection_workstreams.host_roots(registry)
-    # Read per request, outside every memo: the pause state follows store health, which no view version keys.
-    paused = {ws: f["paused"] for ws, f in
-              _orchestrator.listed_pause_fields([view[0]["workstream"] for view in read.views]).items()}
 
-    def page() -> dict[str, Any]:
+    def rows() -> dict[str, Any]:
         summaries = []
         for view in read.views:
             detail, refs = _v2_attention_view(view, roots)
             member = None if read.focus is None else detail["workstream"] in read.focus.names
-            summary = _projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member)
-            summaries.append(_projection_workstream_pause.with_pause(summary, paused.get(detail["workstream"])))
-        return _v2_public(_schemas.WorkstreamListResponse, _projection_workstreams.page_summaries(summaries, parsed))
+            summaries.append(_projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member))
+        return _projection_workstreams.page_summaries(summaries, parsed)
+
+    # Equal view versions name the very same memoized views: one page build serves them all.
+    unpaused = rows() if read.focus is not None else \
+        _projection_memo.get_or_compute(("v2_workstreams_rows", parsed, roots), read.versions, rows)
+    # Read per request for the page's rows only, outside every memo: the pause state follows store health, which no
+    # view version keys.
+    paused = _orchestrator.listed_paused([s["workstream"] for s in unpaused["workstreams"]])
+
+    def page() -> dict[str, Any]:
+        listed = [_projection_workstream_pause.with_pause(s, paused.get(s["workstream"])) for s in unpaused["workstreams"]]
+        return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed})
 
     if read.focus is not None:
         return page()
-    # Equal view versions and pause states name the very same page: one build and one rendered body serve them all.
+    # Equal view versions and pause states name the very same page: one rendered body serves them all.
     return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
                                                     read.versions, lambda: JSONResponse(page()).body),
                     media_type="application/json")
@@ -957,6 +964,6 @@ def v2_workstream_detail(workstream: str, request: Request):
         raise _v2_error(404, "not_found", "No live workstream with that name.")
     roots = _projection_workstreams.host_roots(_v2_registry())
     detail = _v2_attention_view(found[0], roots)[0]
-    pause = _orchestrator.listed_pause_fields([workstream])[workstream]  # owner status's answer, per request
-    return _v2_public(_schemas.WorkstreamDetailResponse,
-                      _projection_workstream_pause.with_pause(detail, pause.get("paused"), pause.get("pause")))
+    pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
+    return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
+        detail, pause.get("paused"), _control_actions.served_pause(pause.get("pause"))))

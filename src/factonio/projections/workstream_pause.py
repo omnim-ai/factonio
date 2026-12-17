@@ -4,8 +4,8 @@ Pure core: `with_pause` serves the ``paused`` flag (``None`` when the state cann
 ``Paused`` as the sole status label in the existing status slot; `pause_result` and `resume_result` cut the owner
 actions' results to the public contract; `refusal_status` maps an action's outcome to its HTTP status;
 `other_board_error` words a cross-board refusal by board name, never by path. The routes read ``paused`` per
-request through the owner status readers: `orchestrator.listed_pause_fields` for a list, `orchestrator.pause_fields`
-(``paused`` and the ``pause`` summary) for a detail.
+request through the owner status readers: `orchestrator.listed_paused` (one batched read per page) for a list,
+`orchestrator.pause_fields` (``paused`` and the ``pause`` summary) for a detail.
 """
 
 from __future__ import annotations

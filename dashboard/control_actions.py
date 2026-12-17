@@ -108,7 +108,7 @@ def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dic
         res = {"ok": False, "workstream": workstream, "blocked_by": exc.blocked_by, "error": str(exc)}
     code, blocked_by = _workstream_pause.refusal_status(res)
     if code == 200:
-        return validation.scrub_public(public(res))
+        return served_pause(public(res))
     error = str(res.get("error") or f"The {verb} was refused.")
     if blocked_by == "other_board":
         error = _workstream_pause.other_board_error(workstream, verb, _pause_owner.board_label(res.get("workstream_board")),
@@ -117,17 +117,18 @@ def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dic
                               "blocked_by": blocked_by, "error": error, "message": error}
     if blocked_by == "resume_incomplete":
         detail = {**public(res), **detail}
-    raise HTTPException(status_code=code, detail=validation.scrub_public(_without_host_paths(detail)))
+    raise HTTPException(status_code=code, detail=served_pause(detail))
 
 
-def _without_host_paths(detail: dict[str, Any]) -> Any:
-    """``detail`` with every Hermes home and registered checkout path (and any other host path) redacted: a store
-    refusal names its file, never where it lives."""
+def served_pause(body: Any) -> Any:
+    """Every pause / resume response body, success or refusal, and the `/v2` detail's ``pause`` summary: terminal
+    controls stripped, every Hermes home and registered checkout path (and any other host path) redacted, then
+    barrier-scrubbed. Running Card titles, the pause's why, warnings and store refusals never say where they live."""
     try:
         registry = _config.list_repos()
     except ValueError:
         registry = {}
-    return _projection_ledger.redact_host_paths(detail, _watermark.host_roots(registry))
+    return validation.scrub_public(_projection_ledger.redact_host_paths(body, _watermark.host_roots(registry)))
 
 
 def pause_workstream(workstream: str, payload: Any) -> Any:

@@ -1608,7 +1608,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             if holder is not None:
                 holder.execute("SELECT count(*) FROM tasks").fetchone()
             with mock.patch.object(ws.metrics, "thread_cards", side_effect=write_then_read), \
-                    mock.patch.object(api._orchestrator, "listed_pause_fields", side_effect=lambda n: {w: {} for w in n}), \
+                    mock.patch.object(api._orchestrator, "detail_pause_fields", return_value={}), \
                     mock.patch("sqlite3.connect", side_effect=counting):  # the read model's own reads (not owner status's)
                 during = self._get(client, path).json()
         after = self._get(client, path).json()

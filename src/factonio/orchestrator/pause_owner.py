@@ -8,12 +8,14 @@ import contextlib
 import os
 import re
 import sqlite3
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import in_worker_context
-from ..foundation.store_kanban import CardStateUnknown, resolve_kanban_db_path
+from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, StoreChangedError, board_file,
+                                       chunked_in_query, guarded_ro, open_kanban_ro, resolve_kanban_db_path)
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints
+from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX, WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints
 from ..trail import log_decision_once
 from ..trail.decisions import workstream_repos_on_conn
 from ..trail.pause import latest_on, read_known
@@ -152,3 +154,22 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
         decision, existing=existing, workstream=workstream, repo_slug=repo, phase="gate",
         actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id, idempotency_key=idempotency_key)
     return row, status == "written"
+
+
+def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[dict[str, list[dict[str, Any]]]]]:
+    """``(board file, {workstream: its hold Cards})`` at ``path``; ``None`` holds for a missing or unreadable board."""
+    try:
+        with guarded_ro(path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
+            if conn is None:
+                return None, None
+            out: dict[str, list[dict[str, Any]]] = {}
+            for r in chunked_in_query(conn, f"SELECT id, idempotency_key, assignee, status, result, completed_at, "
+                                      f"{KANBAN_WORKSTREAM_COLUMN} AS workstream FROM tasks WHERE idempotency_key LIKE ? "
+                                      f"AND {KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}})", names,
+                                      prefix_params=(f"{PAUSE_HOLD_KEY_PREFIX}%",)):
+                out.setdefault(str(r["workstream"]), []).append(dict(r))
+            return board_file(conn), out
+    except StoreChangedError:
+        raise
+    except (sqlite3.Error, OSError):
+        return None, None

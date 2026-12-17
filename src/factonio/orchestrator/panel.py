@@ -243,16 +243,21 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     return {"paused": summary is not None, "pause": summary}
 
 
-def listed_pause_fields(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, dict[str, Any]]:
-    """`pause_fields` of each of ``workstreams`` for the `/v2` reads (``paused: None`` for every one while a store fails
-    its checks): one health-checked batch read (`pause.listed_states`) settles each Workstream it reads as not paused
-    or unknown by `read_state`'s rules, and `pause_fields` reads every other one (paused, with its summary), so list,
-    detail and status agree. Reads only; never raises."""
+def listed_paused(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:
+    """``{workstream: paused}`` of a `/v2` list page as `pause_fields` reads each (``None`` for every one while a store
+    fails its checks), from one health-checked batch read (`pause.listed_states`) whatever the number of paused
+    Workstreams: no per-Workstream read and no pause summary. Reads only; never raises."""
     names = list(dict.fromkeys(workstreams))
     listed = _listed_states(names, board)
-    if listed is None:
-        return {ws: {"paused": None, "pause": None} for ws in names}
-    return {ws: pause_fields(ws, board) if listed.get(ws) else {"paused": listed.get(ws), "pause": None} for ws in names}
+    return {ws: None if listed is None else listed.get(ws) for ws in names}
+
+
+def detail_pause_fields(workstream: str, board: Optional[str] = None) -> dict[str, Any]:
+    """`pause_fields` of the `/v2` detail's Workstream: the list's read first (`listed_paused`: like every `/v2` read it
+    leaves no sidecar file), and the full read with its ``pause`` summary only when that reads paused, so list, detail
+    and status agree. Reads only; never raises."""
+    paused = listed_paused([workstream], board)[workstream]
+    return pause_fields(workstream, board) if paused else {"paused": paused, "pause": None}
 
 
 def _listed_states(names: list[str], board: Optional[str]) -> Optional[dict[str, Optional[bool]]]:

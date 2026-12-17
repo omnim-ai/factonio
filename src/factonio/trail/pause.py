@@ -3,7 +3,8 @@
 `latest_pause_rows` reads, in one chunked query, each Workstream's newest ``pause_workstream`` /
 ``resume_workstream`` row; `verification.pause.pause_state` decides what it means. `latest_on` reads the same on a
 caller's connection (the owner writers check it inside their append transaction). `pause_row` adds whether the
-Workstream has any Trail row at all; `histories_on` reads both for a whole `/v2` list page in one chunked query.
+Workstream has any Trail row at all; `histories_on` reads both for a whole `/v2` list page in one chunked query
+(`rows_by_id_on`: the pauses its resumes name outside it).
 `require_writable` proves the store takes a write now, appending nothing. None ever creates `trail.db`: a missing,
 unreadable, read-only, locked or corrupt one raises `TrailUnavailable` (``state_unknown``), so every caller fails
 closed.
@@ -93,6 +94,17 @@ def histories_on(conn: sqlite3.Connection, names: list[str]) -> tuple[dict[str, 
             if item["decision"] in params:
                 rows.setdefault(str(item["workstream"]), []).append(item)
     return rows, known
+
+
+def rows_by_id_on(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """`decision_row` of each of ``ids`` on an open ``conn``, in one chunked query (an absent id is left out)."""
+    wanted, out = sorted(set(ids)), dict[str, dict[str, Any]]()
+    for start in range(0, len(wanted), _CHUNK):
+        chunk = wanted[start:start + _CHUNK]
+        for row in conn.execute(f"SELECT * FROM decisions WHERE id IN ({', '.join('?' for _ in chunk)})", chunk):
+            item = row_to_dict(row)
+            out[str(item["id"])] = item
+    return out
 
 
 def pause_row(workstream: str, *, db_path: Optional[Path] = None
