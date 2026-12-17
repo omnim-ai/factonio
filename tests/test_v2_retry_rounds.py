@@ -533,8 +533,41 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 after_rev["review"]["history"] = [old]
                 before = _unit(cards[:2], receipts=recs[:2], specialist_reviews={key: before_rev})
                 after = _unit(cards, receipts=recs, specialist_reviews={key: after_rev})
-                self.assertEqual(before["retry_summary"]["rounds"], ["warn"])
-                self.assertEqual(after["retry_summary"]["rounds"], ["warn", "pass"])
+                self.assertEqual(before["retry_summary"]["rounds"], ["warn"])  # the live gate caps the current round
+                # Base-less PR Cards: the live-only staleness was never recorded, so the round shows its recorded pass.
+                self.assertEqual(after["retry_summary"]["rounds"],
+                                 ["pass", "pass"] if variant == "unknown-pr-base" else ["warn", "pass"])
+
+    def test_a_later_round_on_another_base_never_changes_an_earlier_recorded_pass(self):
+        from datetime import datetime, timezone
+
+        def iso(t: float) -> str:
+            return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+        for same_head in (True, False):
+            with self.subTest(same_head=same_head):
+                head1 = SHA if same_head else OTHER_SHA
+                cards = [_card("t_b0", "build", "done", T0, pr=_pr()),
+                         _card("t_c0", "verify-code", "done", T0 + 100, parents=["t_b0"], verdict="pass", pr=_pr()),
+                         _card("t_b1", "build", "done", T0 + 1000, pr=_pr(head=head1)),
+                         _card("t_c1", "verify-code", "done", T0 + 1100, parents=["t_b1"], verdict="pass",
+                               pr=_pr(head=head1))]
+                recs = [_receipt(T0 + 140, decision="d_0"), {**_receipt(T0 + 1160, decision="d_1"), "head_sha": head1}]
+                old = {"id": "d_r1", "index": 1, "head_sha": SHA, "policy_revision": "e" * 64, "pr_number": 7,
+                       "base_branch": "main", "ts": iso(T0 + 150), "reviewers": [_reviewer("sec", "required", "pass")]}
+                before_rev = _decided("pass", [_reviewer("sec", "required", "pass")])
+                before_rev["review"].update(round=old, history=[old])
+                after_rev = _decided("pass", [_reviewer("sec", "required", "pass")])
+                after_rev["live_head"] = head1
+                after_rev["review"].update(history=[old], round={**old, "id": "d_r2", "index": 2, "head_sha": head1,
+                                                                 "base_branch": "release", "ts": iso(T0 + 1150)})
+                before = _unit(cards[:2], receipts=recs[:1], specialist_reviews={"pr:acme/api#7": before_rev})
+                after = _unit(cards, receipts=recs, specialist_reviews={"pr:acme/api#7": after_rev})
+                self.assertEqual(before["retry_summary"], None)  # one clean round: no retry history to show
+                self.assertEqual(after["retry_summary"]["rounds"], ["pass", "pass"])
+                plan = _plan([cards[:2], cards[2:]])
+                self.assertEqual(uh.specialist_marks(before_rev["review"], _plan([cards[:2]]))[0],
+                                 uh.specialist_marks(after_rev["review"], plan)[0])
 
 
 class TestBudget(unittest.TestCase):
