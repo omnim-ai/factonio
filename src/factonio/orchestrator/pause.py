@@ -583,7 +583,7 @@ def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None) ->
             holds.setdefault(str(r["workstream"]), []).append(dict(r))
     with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as trail_conn, \
             read_trail_snapshot(trail_conn):
-        histories, known = histories_on(trail_conn, names)
+        histories, known = histories_on(trail_conn, names) if trail_conn is not None else ({}, set())  # unknown
     return {ws: _listed(ws, histories.get(ws, []), ws in known, holds.get(ws, []), here) for ws in names}
 
 
