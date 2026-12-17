@@ -4,7 +4,8 @@
 Usage: ``python3 tools/check_hermes_security_scan.py [--repo-dir DIR] [--hermes-dir DIR] [--json]``.
 
 Only the ``git archive HEAD`` snapshot is scanned (staged, local and cached files are invisible), staged in a
-temporary directory removed on every exit. Hermes owns classification: ``scan_plugin`` runs without reviewed
+temporary directory removed on every exit. ``--repo-dir`` alone selects the repository: inherited ``GIT_*``
+variables, global/system Git config and attributes and the checkout's ``info/attributes`` cannot change it. Hermes owns classification: ``scan_plugin`` runs without reviewed
 exceptions and only ``verdict == "safe"`` passes. Exit 0 safe, 1 any other verdict, 2 the scanner, archive or
 scan failed. ``--hermes-dir`` imports the scanner from that checkout only; without it the Python environment's
 ``hermes_cli`` is used. Stdlib only.
@@ -16,6 +17,7 @@ import argparse
 import importlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -57,7 +59,7 @@ def project(scanner_version: object, result: Any) -> tuple[dict[str, Any], bool]
     blocking = []
     for f in findings:
         severity = getattr(f, "severity", None)
-        if severity not in counts:
+        if not isinstance(severity, str) or severity not in counts:
             raise ScanError(f"scanner returned an unknown severity {_clean(severity, 40)!r}")
         counts[severity] += 1
         line = getattr(f, "line", None)
@@ -101,22 +103,39 @@ def load_scanner(hermes_dir: Path | None) -> tuple[str, Any]:
     return version, scan
 
 
-def _git(repo: Path, *args: str) -> bytes:
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, stdin=subprocess.DEVNULL,
-                          timeout=300, check=False)
+def _git(where: tuple[str, ...], *args: str) -> bytes:
+    """``git <where> *args`` (``where`` is ``-C <dir>`` or ``--git-dir=<dir>``) with every inherited ``GIT_*``
+    variable dropped and no global/system config or attributes, so only the argv selects the repository."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
+    proc = subprocess.run(["git", *where, "-c", f"core.attributesFile={os.devnull}", *args], capture_output=True,
+                          stdin=subprocess.DEVNULL, env=env, timeout=300, check=False)
     if proc.returncode:
         detail = proc.stderr.decode("utf-8", "replace").strip()
-        raise ScanError(f"git {args[0]} failed in {_clean(repo, 240)}: {_clean(detail, 400)}")
+        raise ScanError(f"git {args[0]} failed in {_clean(where[-1], 240)}: {_clean(detail, 400)}")
     return proc.stdout
 
 
 def stage_head(repo: Path, dest: Path) -> Path:
-    """Extract the committed ``HEAD`` tree of the repository containing ``repo`` into ``dest/<repo name>``;
-    `ScanError` on no repository, no ``HEAD`` or any entry escaping ``dest`` (``tarfile`` ``data`` filter)."""
-    top = Path(_git(repo, "rev-parse", "--show-toplevel").decode("utf-8", "surrogateescape").rstrip("\n"))
-    archive = _git(top, "archive", "--format=tar", "HEAD")
-    target = dest / (top.name or "repo")
-    target.mkdir()
+    """Extract the committed ``HEAD`` tree of the repository containing ``repo`` into ``dest/tree/<repo name>``;
+    `ScanError` on no repository, no ``HEAD`` or any entry escaping the target (``tarfile`` ``data`` filter).
+
+    ``git archive`` runs in an empty bare repository borrowing only the selected object store (``alternates``):
+    committed ``.gitattributes`` keep their archive meaning, the checkout's ``info/attributes``, config and
+    replace refs cannot hide or rewrite committed files."""
+    here = ("-C", str(repo))
+    out = _git(here, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects",
+               "--verify", "HEAD^{commit}").decode("utf-8", "surrogateescape").split("\n")
+    if len(out) != 4 or out[3]:  # a path holding a newline cannot be named in alternates: refuse it
+        raise ScanError(f"git rev-parse returned an unexpected answer in {_clean(repo, 240)}")
+    top, objects, commit = Path(out[0]), out[1], out[2]
+    isolated = dest / "git"
+    _git(("-C", str(dest)), "init", "-q", "--bare", "--template=", str(isolated))
+    (isolated / "objects" / "info").mkdir(parents=True, exist_ok=True)
+    (isolated / "objects" / "info" / "alternates").write_text(objects + "\n", "utf-8", "surrogateescape")
+    archive = _git((f"--git-dir={isolated}",), "archive", "--format=tar", commit)
+    target = dest / "tree" / (top.name or "repo")
+    target.mkdir(parents=True)
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
             tar.extractall(target, filter="data")

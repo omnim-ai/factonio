@@ -1153,10 +1153,10 @@ class TestHermesSecurityScan(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", "c")
 
-    def scan(self, *args: str, hermes: Path | None = None) -> tuple[int, str, str]:
+    def scan(self, *args: str, hermes: Path | None = None, env: dict | None = None) -> tuple[int, str, str]:
         proc = subprocess.run([sys.executable, "-B", str(SCAN_TOOL), "--repo-dir", str(self.repo), "--hermes-dir",
-                               str(hermes or self.hermes), *args], env=self.env, capture_output=True, text=True,
-                              timeout=120)
+                               str(hermes or self.hermes), *args], env=env or self.env, capture_output=True,
+                              text=True, timeout=120)
         return proc.returncode, proc.stdout, proc.stderr
 
     def both(self) -> tuple[int, str, dict]:
@@ -1208,10 +1208,12 @@ class TestHermesSecurityScan(unittest.TestCase):
         self.commit("weird", [])
         code, _, report = self.both()
         self.assertEqual((code, report["verdict"]), (1, "weird"))
-        for spec, needle in ((dict(crash="boom"), "scan failed: RuntimeError: boom"),
-                             (dict(), "unknown severity 'bogus'")):
+        for spec, findings, needle in ((dict(crash="boom"), [], "scan failed: RuntimeError: boom"),
+                                       ({}, [_finding("bogus", "a", 1)], "unknown severity 'bogus'"),
+                                       ({}, [{**_finding("high", "a", 1), "severity": ["high"]}],
+                                        "unknown severity \"['high']\"")):
             with self.subTest(needle=needle):
-                self.commit("safe", [_finding("bogus", "a", 1)] if not spec else [], **spec)
+                self.commit("safe", findings, **spec)
                 for args in ((), ("--json",)):
                     code, out, err = self.scan(*args)
                     self.assertEqual((code, out), (2, ""))
@@ -1221,7 +1223,7 @@ class TestHermesSecurityScan(unittest.TestCase):
     def test_missing_head_repo_or_scanner_checkout_is_an_error(self) -> None:
         code, out, err = self.scan("--json")
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("error: git archive failed", err)
+        self.assertIn("error: git rev-parse failed", err)
         self.commit("safe", [])
         code, out, err = self.scan(hermes=self.tmp / "absent")
         self.assertEqual((code, out), (2, ""))
@@ -1239,6 +1241,35 @@ class TestHermesSecurityScan(unittest.TestCase):
         self.assertIn("cannot stage the HEAD archive", err)
         self.assertFalse(self.seen.exists())
         self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith("hermes-scan-")], [])
+
+    def test_checkout_local_and_global_attributes_cannot_alter_the_committed_snapshot(self) -> None:
+        (self.repo / "hidden.py").write_text("x")
+        (self.repo / "meta.txt").write_text("x")
+        (self.repo / ".gitattributes").write_text("meta.txt export-ignore\n")
+        self.commit("$Format:safe$", [])
+        (self.repo / ".git" / "info" / "attributes").write_text("hidden.py export-ignore\nscan.json export-subst\n")
+        (self.tmp / "attrs").write_text("hidden.py export-ignore\n*.json export-subst\n")
+        (self.tmp / "gitconfig").write_text(f"[core]\n\tattributesFile = {self.tmp / 'attrs'}\n")
+        for env in (self.env, {**self.env, "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig")}):
+            code, out, err = self.scan("--json", env=env)
+            self.assertEqual((code, json.loads(out)["verdict"], err), (1, "$Format:safe$", ""))
+            self.assertEqual(json.loads(self.seen.read_text())["files"], [".gitattributes", "hidden.py", "scan.json"])
+            self.assert_cleaned()
+
+    def test_inherited_git_environment_cannot_redirect_repo_dir(self) -> None:
+        self.commit("dangerous", [_finding("critical", "k.py", 1)])
+        other = self.tmp / "other"
+        subprocess.run(["git", "init", "-q", str(other)], env=self.env, check=True, capture_output=True)
+        (other / "scan.json").write_text(json.dumps({"verdict": "safe", "findings": []}))
+        for args in (("add", "scan.json"), ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "c")):
+            subprocess.run(["git", "-C", str(other), *args], env=self.env, check=True, capture_output=True)
+        git_dir = other / ".git"
+        env = {**self.env, "GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(other), "GIT_COMMON_DIR": str(git_dir),
+               "GIT_INDEX_FILE": str(git_dir / "index"), "GIT_OBJECT_DIRECTORY": str(git_dir / "objects"),
+               "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile", "GIT_CONFIG_VALUE_0": "/x"}
+        code, out, err = self.scan("--json", env=env)
+        report = json.loads(out)
+        self.assertEqual((code, report["verdict"], report["counts"]["critical"], err), (1, "dangerous", 1, ""))
 
     def test_prose_code_span_pattern_is_unchanged(self) -> None:
         tick = "\x60"
