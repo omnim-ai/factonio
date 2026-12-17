@@ -197,6 +197,45 @@ describe('one row grammar for Build, Mechanical Verification and AI Verification
     expect(normText(li(m))).not.toMatch(/gpt|openai/u)
   })
 
+  test('AI Verification: a Card restarted in place folds its served earlier runs; a replaced Card keeps its own, oldest first', () => {
+    const blocked = [{ label: 'Blocked', tone: 'bad', active_seconds: 10 }]
+    for (const [phase, name] of [['verify-code', 'Code Check'], ['verify-behavior', 'Behavior Check']]) {
+      const c = (o: Rec) => card(phase as string, 'done', 'pass', 30, o)
+      const at = (cards: Rec[]) => {
+        const m = mount(unit({ stage_flow: flow('pass', 'pass', 'pass'), rounds: [round(1, [build('done', 600), ...cards], mech(7, 7, 78))] }))
+        openStage(m, 'ai_verification')
+        return rows(peek(m, 'ai_verification'))
+      }
+      // A restarted current Card: one row, its earlier attempt folded under it.
+      expect(at([c({ earlier_runs: blocked })])).toEqual([`${name} Pass 30s Rerun 1 · after Blocked 10s`])
+      // A replaced Card with its own restart, then a restarted current one: one fold, oldest first, no duplicate rows.
+      expect(at([c({ ...OLD, verdict: 'reject', earlier_runs: blocked }), c({ earlier_runs: [{ label: 'Crashed', tone: 'bad', active_seconds: 5 }] })]))
+        .toEqual([`${name} Pass 30s Rerun 3 · after Blocked 10s Rejected 30s Crashed 5s`])
+    }
+  })
+
+  test('Harness reads its own counts: a receipt failing only on Formal keeps Harness green and the failure on Formal', () => {
+    const failing = (passed: number, total: number, formal: string | null) => ({ ...run(passed, total, 40, formal), state: 'fail' })
+    const u = unit({ spine: ['pass', 'fail', 'pending', 'pending'], stage_flow: flow('pass', 'fail', 'pending'),
+      rounds: [round(1, [build('done', 600)], failing(1, 1, 'fail')), round(2, [build('done', 300)], { ...failing(1, 1, 'fail'), earlier_runs: [failing(2, 2, 'fail'), failing(1, 2, null)] })] })
+    const m = mount(u)
+    const p = peek(m, 'mechanical_verification')
+    const state = (name: string) => get(get(p, n => n.props['data-name'] === name), hasCls('fc2-spine-step')).props['data-state']
+    expect([get(get(p, n => n.props['data-name'] === 'Harness'), byAttr('role', 'img')).props['aria-label'], state('Harness'), state('Formal')]).toEqual(['Harness passed', 'pass', 'fail'])
+    expect(findAll(get(p, hasCls('fc2-ln-sub')), hasCls('fc2-was')).map(h => get(h.node, hasCls('fc2-spine-step')).props['data-state'])).toEqual(['pass', 'fail'])
+    const hist = get(p, hasCls('fc2-hist'))
+    const cells = findAll(get(hist, n => n.type === 'tbody'), hasCls('fc2-hc')).map(h => get(h.node, hasCls('fc2-spine-step')).props['data-state'])
+    expect([table(hist), cells]).toEqual([[['Round', 'Harness', 'Formal'], ['1', '1/1', 'Rejected']], ['pass', 'fail']])
+  })
+
+  test('AI earlier rounds always show Round | Code Check | Behavior Check; a check a round did not run is unclaimed', () => {
+    for (const [cards, want] of [[[code('done', 'reject', 60)], ['1', 'Rejected', '—']], [[beh('done', 'reject', 60)], ['1', '—', 'Rejected']]] as [Rec[], string[]][]) {
+      const m = mount(unit({ rounds: [round(1, [build('done', 600), ...cards], mech(7, 7, 78)), round(2, [build('done', 300), code('done', 'pass', 30), beh('running', null, 10)], mech(7, 7, 70))] }))
+      openStage(m, 'ai_verification')
+      expect(table(get(peek(m, 'ai_verification'), hasCls('fc2-hist')))).toEqual([['Round', 'Code Check', 'Behavior Check'], want])
+    }
+  })
+
   test('earlier rounds: one hairline, the three newest with evidence ascending and the rest counted above; Formal or Time; unclaimed —', () => {
     const r = (i: number, cards: Rec[], m: Rec | null) => round(i, cards, m)
     const rounds = [r(1, [build('done', 1862), code('done', 'reject', 191), beh('done', 'reject', 580)], mech(8, 8, 80, 'pass')), r(2, [build('done', 764), code('done', 'pass', 140), beh('done', 'inconclusive', 485)], mech(8, 8, 84, 'skipped')),
@@ -290,6 +329,15 @@ describe('Specialist reviews: an independent disclosure', () => {
     // Use case: only an advisory reviewer objects; closed, the amber finding stays visible without the passing reviewer.
     expect([rows(live(adv, 'specialist_reviews')), get(r, byAttr('data-glyph', 'dia')) !== null, get(r, hasCls('fc2-ln-word')).props['data-tone']])
       .toEqual([['Maintainability Rejected Duplicated lookup'], true, 'warn'])
+  })
+
+  test('closed, a countersigned review keeps its green word and still shows its non-green reviewers with their first finding', () => {
+    const rv = review('countersigned', [reviewer(SEC, 'required', 'reject', ['Unsafe shell interpolation']), reviewer(MAINT, 'advisory', 'pass')])
+    const m = mount(unit({ specialist_review: rv }))
+    expect([stageBtn(m, 'specialist_reviews').props['aria-expanded'], word(m), rows(live(m, 'specialist_reviews'))])
+      .toEqual(['false', ['Countersigned', 'pass'], ['Security Rejected Unsafe shell interpolation']])
+    // All green: nothing under the closed row.
+    expect(find(stageLi(mount(unit({ specialist_review: review('pass', [reviewer(SEC, 'required', 'pass')]) })), 'specialist_reviews'), hasCls('fc2-sp-live'))).toBeNull()
   })
 
   test('the history caps at three earlier rounds by served index, ascending, with the pass fraction or a dash', () => {

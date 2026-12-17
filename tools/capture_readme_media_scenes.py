@@ -200,7 +200,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     // `?scene=verify-<name>` serves one Workstream whose Unit opens on its verification state (`verifyScene`);
     // `?scene=cards` serves the Workstream and Unit card states the default sidebar never shows together (`cardsScene`);
     // `?scene=retry-1`…`retry-7` serve the approved retry / rerun / Specialist reviews cases, `retry-all` all seven and
-    // `retry-fallback` Cases 1, 3 and 6 as an older backend serves them (`retryScene`);
+    // `retry-fallback` Cases 1, 3 and 6 as an older backend serves them, `retry-reruns` Case 1 with Behavior Check run
+    // three times (`retryScene`);
     // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
     // (`interventionScene`; `&check=present|unavailable` on `recovery`);
     // `?scene=mark-done` advertises `workstream_done`: the workstream menu offers `Mark Done`, whose POST succeeds, or

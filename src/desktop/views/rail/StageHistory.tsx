@@ -9,7 +9,7 @@ import { fmtDur, plural } from '../../pure/formatters'
 import type { CardV2, MechanicalRunV2, RoundV2, UnitDetailV2 } from '../../types/api.generated'
 import { EarlierGlyph, cardLane, isBuild, isVerify, laneWord, phaseName, phaseOrder, verdictLabel, verdictTone } from './SpineLanes'
 import type { Tax } from './SpineLanes'
-import { stateWord } from './StageRows'
+import { harnessRunState, stateWord } from './StageRows'
 
 const ROUNDS_MAX = 3
 const DASH = '\u2014'
@@ -65,7 +65,7 @@ export function MechHistory({ unit }: { unit: UnitDetailV2 }) {
   const rows = rounds.map(r => {
     const m = r.mechanical
     const last = !formal ? secs(m.duration_seconds) : m.formal === null ? DASH : <Cell key="f" glyph={<StateGlyph state={m.formal} still />} word={stateWord(m.formal)} />
-    return rowOf(r, [<Cell key="h" glyph={<StateGlyph state={m.state} still />} word={ratio(m)} />, last])
+    return rowOf(r, [<Cell key="h" glyph={<StateGlyph state={harnessRunState(m)} still />} word={ratio(m)} />, last])
   })
   return <History cols={[{ label: 'Harness' }, formal ? { label: 'Formal' } : { label: 'Time', kind: 'time' }]} rows={rows} />
 }
@@ -80,8 +80,11 @@ function checkCell(r: RoundV2, phase: string, taxonomy: Tax): ReactNode {
   return <Cell key={phase} glyph={<EarlierGlyph lane={lane} taxonomy={taxonomy} />} word={laneWord(lane, taxonomy, true)} />
 }
 
+/** Both built-in checks always head the table (a check a round did not run reads `—`), then any other served phase. */
+const CHECK_COLS: readonly string[] = ['verify-code', 'verify-behavior']
+
 export function AiHistory({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax }) {
   const rounds = earlier(unit).filter(r => r.cards.some(isVerify))
-  const phases = phaseOrder(rounds.slice(-ROUNDS_MAX).flatMap(r => r.cards.filter(isVerify).map(c => c.phase ?? '')))
+  const phases = phaseOrder([...CHECK_COLS, ...rounds.slice(-ROUNDS_MAX).flatMap(r => r.cards.filter(isVerify).map(c => c.phase ?? ''))])
   return <History cols={phases.map(p => ({ label: phaseName(taxonomy, p) }))} rows={rounds.map(r => rowOf(r, phases.map(p => checkCell(r, p, taxonomy))))} />
 }

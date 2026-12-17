@@ -21,7 +21,7 @@ import { GATE_SETTLED, StateGlyph, gateIdle, stageStateWord } from '../../compon
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CheckV2, InboxItemV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
 import { DashLink, NavLink } from './NavLink'
-import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, specialistView } from './Specialists'
+import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasNonGreen, specialistView } from './Specialists'
 import { LaneRow, aiLanes, cardLane, isBuild, isVerify, newestCards } from './SpineLanes'
 import type { Tax } from './SpineLanes'
 import { AiHistory, BuildHistory, MechHistory } from './StageHistory'
@@ -285,12 +285,13 @@ function StageRow({ workstream, ...p }: RowProps) {
 
 type SpecialistProps = Wiring & { workstream: string; unit: UnitDetailV2; review: SpecialistReviewV2 }
 
-/** `Specialist reviews`: closed, only the reviewers that are not green; open, every reviewer and earlier rounds. */
+/** `Specialist reviews`: closed, only the reviewers that are not green (a countersigned review keeps its rejecting
+ * reviewers); open, every reviewer and earlier rounds. */
 function SpecialistStage({ workstream, unit, review, ...p }: SpecialistProps) {
   const v = specialistView(review)
   const published = typeof unit.change?.change_id === 'number'
   const glyph = <StateGlyph state={v.status} label={`${SPECIALISTS_LABEL} ${v.word.toLowerCase()}`} still />
-  const live = LIVE.has(v.status) ? <SpecialistRows review={review} all={false} published={published} /> : null
+  const live = hasNonGreen(review) ? <SpecialistRows review={review} all={false} published={published} /> : null
   const detail = [<SpecialistRows key="r" review={review} all published={published} />, <SpecialistHistory key="h" history={review.history} />]
   return <StageShell {...p} code={SPECIALISTS} label={SPECIALISTS_LABEL} status={v.status} view={{ glyph, word: v.word, tone: v.status === 'pending' ? 'idle' : v.status }}
     chips={[]} href={specialistsHref(workstream, unit.key)} live={live} detail={detail} />

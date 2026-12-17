@@ -4,14 +4,16 @@ Specialist reviews cases.
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers). `retry-1` … `retry-7` each serve one
 Workstream holding the approved Design's numbered case (served `retry_summary`, Card `superseded` / `earlier_runs`,
 round `mechanical` receipts and `specialist_review`); `retry-all` serves all seven in the preview's two Workstreams;
-`retry-fallback` serves Cases 1, 3 and 6 as an older backend does (none of those additions). Not a production route
+`retry-fallback` serves Cases 1, 3 and 6 as an older backend does (none of those additions); `retry-reruns` serves Case 1
+with a second earlier Behavior Check (`reruns: 4`, the preview's `scene=reruns`). Not a production route
 and not a README capture.
 """
 
 from __future__ import annotations
 
-# The scene names (`?scene=retry-<name>`): the seven numbered cases, all of them together, and the older backend.
-RETRY_SCENES = ("1", "2", "3", "4", "5", "6", "7", "all", "fallback")
+# The scene names (`?scene=retry-<name>`): the seven numbered cases, all of them together, the older backend, and Case
+# 1 with Behavior Check run three times (`reruns`, the preview's `scene=reruns`).
+RETRY_SCENES = ("1", "2", "3", "4", "5", "6", "7", "all", "fallback", "reruns")
 
 RETRY_SCENES_JS = r"""
 // ===== v2 fixtures: `?scene=retry-<n>` (sidebar retries, reruns and Specialist reviews) =====
@@ -55,13 +57,15 @@ const LAND_ID = `land_change:${V2_REPO}:521`;
 
 /** The seven approved cases: each its unit summary fields and its served detail fields. */
 const RETRY_CASES = {
-  // 1 · one round, no Build retry: Mechanical Verification rerun once, Code Check once and Behavior Check twice.
-  1: () => {
+  // 1 · one round, no Build retry: Mechanical Verification, Code Check and Behavior Check each rerun once (`reruns2`:
+  // the `retry-reruns` variant, where Behavior Check ran three times).
+  1: (reruns2 = false) => {
     const m = rtMech(7, 7, rtSecs(1, 18), null, [rtRun(6, 7, rtSecs(1, 4))]);
+    const second = reruns2 ? [rtBeh('done', 'reject', rtSecs(4, 2), OLD)] : [];
     return { key: 'local:landing-copy', title: '4 Landing copy: apply the plain-language deck', state: 'running', spine: ['pass', 'pass', 'running', 'pending'],
       unit: { badge: 'Verifying', live: rtSecs(5, 46), change: { forge: 'local', change_id: 'omnim-ai-factonio-site/t_20ca2454-build-4-landing-copy-apply-the-plain-lan', url: null, head_sha: V2_HEAD, state: 'open', merged_ms: null },
-        retry_summary: { used: 0, limit: 3, rounds: ['running'], reruns: 4 } },
-      rounds: [rtRound(1, [rtBuild('done', rtSecs(22, 10)), rtCode('done', 'reject', rtSecs(3, 25), OLD), rtBeh('done', 'reject', rtSecs(4, 2), OLD), rtBeh('done', 'inconclusive', rtSecs(7, 51), OLD),
+        retry_summary: { used: 0, limit: 3, rounds: ['running'], reruns: reruns2 ? 4 : 3 } },
+      rounds: [rtRound(1, [rtBuild('done', rtSecs(22, 10)), rtCode('done', 'reject', rtSecs(3, 25), OLD), ...second, rtBeh('done', 'inconclusive', rtSecs(7, 51), OLD),
         rtCode('done', 'pass', rtSecs(1, 54)), rtBeh('running', null, rtSecs(5, 46))], m, { 'verify-code': 'pass' })], mech: m };
   },
   // 2 · round 4 of the limit, verifying: three advisory specialists, one with a finding.
@@ -157,12 +161,14 @@ const RETRY_LAYOUT = {
     n === 5 || n === 7 ? 'needs_you' : 'in_progress', [n]]]])),
   all: [[RT_LANDING, '4 Landing copy plain language', 'in_progress', [1, 6]], [RT_LIMITS, 'Retry limit decisions', 'needs_you', [4, 5, 7, 2, 3]]],
   fallback: [[RT_LANDING, '4 Landing copy plain language', 'in_progress', [1, 6, 3]]],
+  reruns: [[RT_LANDING, '4 Landing copy plain language', 'in_progress', [1]]],
 };
 
 function retryState(name) {
   rtId = 0;
   const legacy = name === 'fallback';
-  const cases = Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map(n => [n, legacy ? rtLegacy(RETRY_CASES[n]()) : RETRY_CASES[n]()]));
+  const made = (n) => (n === 1 ? RETRY_CASES[1](name === 'reruns') : RETRY_CASES[n]());
+  const cases = Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map(n => [n, legacy ? rtLegacy(made(n)) : made(n)]));
   const items = [];
   const wss = RETRY_LAYOUT[name].map(([ws, title, status, ns]) => {
     const units = ns.map(n => rtUnit(cases[n]));

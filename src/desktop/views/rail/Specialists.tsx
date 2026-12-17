@@ -71,6 +71,9 @@ function ReviewerRow({ r }: { r: SpecialistReviewerV2 }) {
   </li>
 }
 
+/** Whether any reviewer is not green: what the closed disclosure still shows, whatever the review's own word. */
+export const hasNonGreen = (review: SpecialistReviewV2) => review.reviewers.some(r => !green(r))
+
 const ROLES = [['required', 'Required'], ['advisory', 'Advisory']] as const
 
 /** Reviewers under `Required` and `Advisory` (`all`: every one, else only those not green); a blocking required group
