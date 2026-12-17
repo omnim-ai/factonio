@@ -188,6 +188,14 @@ def chunked_in_query(
     return rows
 
 
+def with_board_seq(conn: sqlite3.Connection, cards: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Copies of ``cards`` each stamped ``seq``: its ``tasks`` rowid (the board's insertion order, which breaks a
+    same-second ``created_at`` tie), ``None`` for an id the board lacks."""
+    seqs = {str(r[0]): r[1] for r in chunked_in_query(
+        conn, "SELECT id, rowid FROM tasks WHERE id IN ({placeholders})", sorted({str(c.get("id")) for c in cards}))}
+    return [{**c, "seq": seqs.get(str(c.get("id")))} for c in cards]
+
+
 @contextmanager
 def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
     """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.

@@ -30,7 +30,7 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     chunked_in_query,
     read_snapshot,
-    resolve_kanban_db_path,
+    resolve_kanban_db_path, with_board_seq,
 )
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
@@ -745,7 +745,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
                                   live_checks=live, gate_targets=gates, summary_keys=keys, status_shares=shares)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
-    cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
+    cards = with_board_seq(kconn, [c for c in result.get("cards") or () if isinstance(c, dict)])
     by_ws: dict[Any, list[dict[str, Any]]] = {}
     for card in cards:
         by_ws.setdefault(card.get("workstream"), []).append(card)

@@ -26,8 +26,12 @@ from tests.test_v2_workstreams import (  # noqa: E402
 )
 
 DAG = ("# T\n## Goals\n- [ ] x\n## Task DAG\n1. `core`: the core (depends on: none)\n"
-       "2. `cli`: the CLI; rigor: high recommended (depends on: 1)\n   - a subordinate note\n\n"
+       "2. `cli`: the CLI; rigor: high recommended (depends on: 1)\n   a subordinate note\n\n"
        "3. `docs`: the docs (depends on: `core`)\n4. `later`: never spawned (depends on: 2, docs)\n## After\nprose\n")
+# The reviewer's malformed entries: each, appended to `DAG`'s four nodes, leaves four parsable nodes.
+MALFORMED_FIFTH = ("   5. extra: missing backticks and dependency clause", "   - extra: missing backticks and dependency clause",
+                   "   5. `extra` missing colon and dependency clause",
+                   "   5. extra: broken dependency clause (depends on 1)")
 ONE, MANY = "Waiting for this Unit to finish its Build:", "Waiting for these Units to finish their Build:"
 VERIFY, UNKNOWN = "Its Build passed. Verify hasn't started yet.", "We don't know why this Unit is queued."
 
@@ -61,7 +65,7 @@ class TestTaskDag(unittest.TestCase):
     def test_numbered_bullets_refs_notes_and_fences(self):
         self.assertEqual(deps.parse_task_dag(DAG), [(1, "core", []), (2, "cli", [1]), (3, "docs", [1]),
                                                     (4, "later", [2, 3])])
-        bullets = _dag("- `a`: x (depends on: none)", "  * not a sibling: a subordinate note",
+        bullets = _dag("- `a`: x (depends on: none)", "  not a sibling: a subordinate note",
                        "```", "1. `fenced`: not the plan (depends on: none)", "```",
                        "- `b`: y (Depends on: `a`, 1, a)", "  ### an indented note")
         self.assertEqual(deps.parse_task_dag(bullets), [(1, "a", []), (2, "b", [1])])
@@ -72,8 +76,8 @@ class TestTaskDag(unittest.TestCase):
         fenced_heading = "```\n## Task DAG\n- `z`: q (depends on: none)\n```\n" + _dag("- `a`: x (depends on: none)")
         self.assertEqual(deps.parse_task_dag(fenced_heading), [(1, "a", [])])
         self.assertEqual(deps.parse_task_dag(DAG.replace("\n", "\r\n")), deps.parse_task_dag(DAG))
-        notes = _dag("1. `a`: x (depends on: none)", "   1. a numbered note", "\t- a tabbed note",
-                     "10. `b`: y (depends on: 1)", "    - `a` is reused here")
+        notes = _dag("1. `a`: x (depends on: none)", "   a note (depends on: 1)", "\ta tabbed note",
+                     "10. `b`: y (depends on: 1)", "    `a` is reused here")
         self.assertEqual(deps.parse_task_dag(notes), [(1, "a", []), (10, "b", [1])])
 
     def test_any_doubt_rejects_the_whole_plan(self):
@@ -97,6 +101,12 @@ class TestTaskDag(unittest.TestCase):
             "nested valid entry": _dag(ok, "   2. `b`: y (depends on: 1)"),
             "nested entry shape": _dag(ok, "   - `b`: y"),
             "nested clause": _dag(ok, "   - a note (depends on: 1)"),
+            "indented sub-bullet": _dag(ok, "   - a sub-bullet", "2. `b`: y (depends on: 1)"),
+            "indented star and plus": _dag(ok, "   * a note", "   + a note"),
+            "indented numbered note": _dag(ok, "   1) a numbered note"),
+            "tabbed bullet": _dag(ok, "\t- a tabbed note"),
+            **{f"malformed fifth item: {tail}": DAG.replace("## After\n", f"{tail}\n## After\n")
+               for tail in MALFORMED_FIFTH},
             "note short of the content column": _dag(ok, "  a lazy note", "2. `b`: y (depends on: 1)"),
             "duplicate number": _dag(ok, "1. `b`: y (depends on: none)"),
             "leading zero": _dag(ok, "02. `b`: y (depends on: 1)"),
@@ -268,6 +278,14 @@ class TestQueueReasons(unittest.TestCase):
         self.assertEqual((unit["badge"], unit["queue_reason"]),
                          ("Queued", {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#2"]}))
 
+    def test_a_same_second_tie_without_insertion_order_proves_no_wait(self):
+        cards = [_card("t_up", "build", "running", T0 - 1, unit="up", pr=_pr(2)),
+                 _card("t_abuild", "build", "done", T0, unit="child", pr=_pr(1)),  # an ID order is no proof
+                 _card("t_zverify", "verify-code", "todo", T0, pr=_pr(1), parents=["t_abuild", "t_up"])]
+        for order in (cards, cards[::-1]):
+            unit = next(u for u in _detail(order)["units"] if u["key"] == "pr:acme/api#1")
+            self.assertEqual(unit["queue_reason"], {"kind": "unknown", "sentence": UNKNOWN, "on": []})
+
     def test_sentences_are_literal(self):
         for reason in (r for r in _reasons(_detail(_four())).values() if r is not None):
             self.assertIn(reason["sentence"], (ONE, MANY, VERIFY, UNKNOWN))
@@ -403,6 +421,34 @@ class TestRoutes(unittest.TestCase):
             self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
             path.write_text(DAG, encoding="utf-8")
             self.assertEqual(len(_both(client)[0]["dependency_plan"]["nodes"]), 4)
+
+    def test_the_strict_list_rule_through_both_reads(self):
+        with _seeded() as (home, client):
+            path = _spec_path(home, "ws-dag")
+            for tail in (*MALFORMED_FIFTH, "   - a sub-bullet under the last item"):
+                with self.subTest(tail):
+                    path.write_text(DAG.replace("## After\n", f"{tail}\n## After\n"), encoding="utf-8")
+                    summary, detail = _both(client)  # four nodes survive, four planned: the rule alone rejects
+                    self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
+            path.write_text(DAG.replace("## After\n", "   plain prose under the last item\n## After\n"),
+                            encoding="utf-8")
+            summary, detail = _both(client)
+            _agree(self, summary, detail)
+            self.assertEqual(len(detail["dependency_plan"]["nodes"]), 4)
+
+    def test_a_same_second_current_card_follows_insertion_order_not_ids(self):
+        for build, verify in (("t_zzzz", "t_aaaa"), ("t_aaaa", "t_zzzz")):
+            with self.subTest(build=build, verify=verify), _home() as home:
+                _fixtures()[1]._insert_cards(home / "kanban.db", "ws-q", [
+                    _build("t_up", "up", "running", 0, repo="acme/api", pr_number=2),
+                    _build(build, "child", "done", 5, repo="acme/api", pr_number=1),  # inserted first, same second
+                    {"id": verify, "title": "[verify:code] acme/api#1", "status": "todo",
+                     "skill": "factonio:verify-code", "offset": 5}], links=[(build, verify), ("t_up", verify)])
+                summary, detail = _both(_client()[1], "ws-q")
+                _agree(self, summary, detail)
+                self.assertEqual({u["key"]: u["queue_reason"] for u in detail["units"]},
+                                 {"pr:acme/api#1": {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#2"]},
+                                  "pr:acme/api#2": None})
 
     def test_unsafe_inputs_are_absent(self):
         with _seeded() as (home, client):

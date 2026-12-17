@@ -30,7 +30,7 @@ _FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
 _DAG_HEADING_RE = re.compile(r" {0,3}##[ \t]+Task DAG\b")
 _ITEM_RE = re.compile(r"([ \t]*)(?:([1-9][0-9]{0,5})\.|[-*])[ \t]+`([^`]*)`:(.*)")
-_NODE_LIKE_RE = re.compile(r"[ \t]*(?:[0-9]+[.)]|[-*+])[ \t]+`[^`]*`:|.*\(depends on:", re.IGNORECASE)
+_MARKER_RE = re.compile(r"[ \t]*(?:[0-9]+[.)]|[-*+])")  # a line that begins with a list marker
 _CLAUSE_RE = re.compile(r"(.*?)\(depends on:([^()]*)\)[ \t]*", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"[1-9][0-9]{0,5}")
 _VERIFY_PHASES = frozenset({"verify-code", "verify-behavior"})
@@ -90,16 +90,16 @@ def _item(match: re.Match[str]) -> Optional[_Item]:
 
 
 def _items(lines: Sequence[str]) -> Optional[list[_Item]]:
-    """The section's top-level list items: blank lines and clearly subordinate notes (indented to the previous
-    item's content column and not shaped like an entry) are skipped; any other line (prose, a broken, node-looking
-    or mis-indented item) rejects the whole list."""
+    """The section's top-level list items: only blank lines and plain prose continuations (indented past the first
+    item's column to at least the previous item's content column, not starting with a list marker) are skipped;
+    any other line (leading prose, an indented list line, a broken or mis-indented item) rejects the whole list."""
     indent: Optional[int] = None
-    content = 0  # the previous item's content column: a note must be indented at least this far
+    content = 0  # the previous item's content column: a continuation must be indented at least this far
     items: list[_Item] = []
     for line in lines:
         expanded = line.expandtabs(4)
         width = len(expanded) - len(expanded.lstrip(" "))
-        if not line.strip() or (indent is not None and width >= content and not _NODE_LIKE_RE.match(line)):
+        if not line.strip() or (indent is not None and width >= content and not _MARKER_RE.match(line)):
             continue
         match = _ITEM_RE.fullmatch(line)
         item = _item(match) if match is not None and indent in (None, width) else None
@@ -209,7 +209,9 @@ def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, in
             keys: Sequence[str]) -> dict[str, Any]:
     """The first proven wait of the Queued Unit ``index`` (`queue_reasons`)."""
     newest = rounds[-1] if rounds else ()
-    current = max(newest, key=lambda c: (card_age_key(c), str(c.get("id"))), default=None)  # unit_rounds order
+    ages = sorted(card_age_key(c) for c in newest)
+    # The latest Card by `card_age_key` (unit_rounds order); none when a tie leaves the insertion order unproven.
+    current = max(newest, key=card_age_key) if ages and ages.count(ages[-1]) == 1 else None
     raw = current.get("parents") if current is not None and current.get("status") == "todo" else None
     waits = sorted({owner[p] for p in map(str, raw if isinstance(raw, list) else ())
                     if owner.get(p, index) != index and by_id[p].get("status") != "done"})
