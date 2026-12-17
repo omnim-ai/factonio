@@ -445,6 +445,17 @@ class TestPauseCore(unittest.TestCase):
             {"card_id": "t_1", "kind": "publish_change", "url": "https://x/pull/1", "head_sha": SHA_A},
             {"card_id": None, "kind": "land_change", "url": None, "head_sha": None}])
 
+    def test_only_a_finished_resume_starts_the_forge_window(self):
+        from factonio.verification.pause import forge_window_start
+
+        def resume(ts: str, pause: str) -> dict[str, Any]:
+            return {"decision": "resume_workstream", "ts": ts, "evidence": {"pause_decision_id": pause}}
+
+        rows = [resume("2026-01-01", "d_p1"), resume("2026-01-03", "d_p2")]
+        self.assertEqual((forge_window_start(rows, None), forge_window_start(rows, "d_p2"),
+                          forge_window_start(rows[1:], "d_p2"), forge_window_start([], None)),
+                         ("2026-01-03", "2026-01-01", "", ""))
+
 
 class TestPauseDecisionsReserved(unittest.TestCase):
     def test_names_are_reserved_and_classified(self):

@@ -297,6 +297,7 @@ def _superseded(facts: Mapping[str, Any], plan: Mapping[str, Any]) -> list[dict[
     return list({o["card_id"]: o for o in out}.values())
 
 
+NO_LONGER_DUE = "Its Build is no longer due (a newer Build, a land record or a completed round settled it)."
 SUPERSEDED_REASON = ("Resume starts a fresh full Verification round for this Card's Unit and head; this Card belongs "
                      "to an earlier round that never completed.")
 
@@ -350,6 +351,14 @@ def _pending(pending: Any, plan: dict[str, Any]) -> int:
     return pending
 
 
+def forge_window_start(resumes: Sequence[Mapping[str, Any]], active_pause: Optional[str]) -> str:
+    """Where the sent-forge window of a pause starts (ISO-8601; ``""``: the Workstream's whole history): the newest
+    finished resume. Only the row plus a completed hold is a finished resume, so while pause ``active_pause`` is in
+    force (`pause_state`, which reads the holds) its own ``resume_workstream`` row is intent and ends nothing."""
+    return max((str(r.get("ts") or "") for r in resumes
+                if active_pause is None or resumed_pause_id(r) != str(active_pause)), default="")
+
+
 def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict[str, Any]]:
     """Forge writes the Trail recorded at or after ``since`` (ISO-8601; ``""``: all), newest first, as
     ``{card_id, kind, url, head_sha}``; refused or failed attempts and dry runs sent nothing and are skipped."""
@@ -369,10 +378,50 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
     return out
 
 
+def build_handoff(handoffs: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """The newest of a Build's run handoffs (oldest first) that names a branch, a Change or a head."""
+    return next((m for m in reversed(handoffs) if m.get("branch") or m.get("head_sha") or m.get("pr_number")), {})
+
+
+def round_ids_of(res: Mapping[str, Any]) -> Optional[list[str]]:
+    """Every Card the round a successful `spawn_verification_pair` reports requires (`round_card_ids`)."""
+    panel = res.get("panel")
+    lanes = {"panel_lanes": panel.get("lanes"), "rigor": "high"} if isinstance(panel, Mapping) else {}
+    return round_card_ids({**res, **lanes})
+
+
+def missing_reviewers(res: Mapping[str, Any]) -> list[str]:
+    raw = res.get("specialists")
+    roster: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    return [f"{r.get('id')} ({r.get('start_error') or 'not created'})" for r in roster.get("reviewers") or []
+            if isinstance(r, Mapping) and r.get("role") == "required" and not r.get("card_id")]
+
+
+def incomplete_result(result: Mapping[str, Any], incomplete: list[str], *, store: bool = False) -> dict[str, Any]:
+    """``resume_incomplete``: still paused (the hold stays open), every Card this run created held; ``blocked_by:
+    state_unknown`` when a store failed."""
+    workstream = result["workstream"]
+    return {"ok": False, "paused": True, "already_resumed": False, "resume_incomplete": True,
+            "incomplete": incomplete, "released": [], "unblocked": [], **result,
+            **({"blocked_by": "state_unknown"} if store else {}),
+            "error": f"Resume incomplete; the workstream stays paused: {'; '.join(incomplete)}. Run "
+                     f"`hermes factonio resume {workstream}` again."}
+
+
+def unknown_result(result: Mapping[str, Any], why: str) -> dict[str, Any]:
+    """The hold completion failed and its durable state cannot be read: neither paused nor resumed is promised."""
+    workstream = result["workstream"]
+    return {"ok": False, "paused": None, "already_resumed": False, "resume_incomplete": True, "incomplete": [why],
+            "released": [], "unblocked": [], **result, "blocked_by": "state_unknown",
+            "error": f"Resume outcome unknown: {why}. Run `hermes factonio status --workstream {workstream}`, then "
+                     f"`hermes factonio resume {workstream}` again if it still reads paused."}
+
+
 __all__ = [
-    "FORGE_DECISIONS", "HOLD_RELEASED_RESULT", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
-    "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_target", "card_phase",
-    "forge_operations", "invalidated_reason", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
+    "FORGE_DECISIONS", "HOLD_RELEASED_RESULT", "NO_LONGER_DUE", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
+    "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_handoff", "build_target", "card_phase", "forge_window_start",
+    "forge_operations", "incomplete_result", "invalidated_reason", "missing_reviewers", "unknown_result",
+    "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key",
 ]

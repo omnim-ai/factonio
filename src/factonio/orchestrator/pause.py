@@ -60,6 +60,7 @@ from ..verification.pause import (
     VERIFY_CARD_PHASES,
     card_phase,
     forge_operations,
+    forge_window_start,
     pause_refusal,
     pause_state,
     resumed_pause_id,
@@ -518,12 +519,13 @@ def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> dict
             "head_sha": str(head).lower() if is_full_sha(head) else None, "pr_number": (pr or {}).get("number")}
 
 
-def forge_rows(workstream: str) -> list[dict[str, Any]]:
-    """Every forge write the Trail records as sent for ``workstream`` since its latest resume (all of them when it
-    was never resumed), whether or not a Card is running now: what a pause cannot recall. Dry runs and refused or
-    failed attempts sent nothing and are left out."""
+def forge_rows(workstream: str, active_pause: Optional[str]) -> list[dict[str, Any]]:
+    """Every forge write the Trail records as sent for ``workstream`` since its latest finished resume
+    (`forge_window_start`; all of them when it never finished one), whether or not a Card is running now: what a
+    pause cannot recall. ``active_pause``: the pause in force (`read_state`), ``None`` when not paused. Dry runs and
+    refused or failed attempts sent nothing and are left out."""
     resumes = query_decisions_by_name(RESUME_WORKSTREAM_DECISION, workstream=workstream)
-    since = max((str(r.get("ts") or "") for r in resumes), default="")
+    since = forge_window_start(resumes, active_pause)
     rows = [r for name in FORGE_DECISIONS for r in query_decisions_by_name(name, workstream=workstream)]
     return forge_operations(rows, since)
 
@@ -570,7 +572,7 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
             running = running_cards(held_on, tasks)
         governing = row_board(row) or board_file(conn)
         with store_errors(workstream):
-            forge = forge_rows(workstream)  # read now: a send reported after the pause is listed too
+            forge = forge_rows(workstream, str(row["id"]))  # read now: a send reported after the pause is listed too
     return {"decision_id": row["id"], "paused_at_ms": int(parse_iso(str(row["ts"])).timestamp() * 1000),
             "actor": row.get("actor"), "why": row.get("why"), "running": running, "held": held,
             "forge_operations": forge, "review_href": f"/v2/workstreams/{workstream}"}, governing

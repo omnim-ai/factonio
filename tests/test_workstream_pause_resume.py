@@ -200,6 +200,88 @@ class TestTheHoldCompletionIsTheCommitBoundary(unittest.TestCase):
                                                            *(c["card_id"] for c in res["started"])]))
 
 
+class TestResumeHasOneCommitPoint(unittest.TestCase):
+    """Code Check t_e1acf149 findings 1 and 2: the durable completion of the hold Card is resume's one commit point.
+    Hermes's ``complete_task`` commits the hold, then clears failure counters, recomputes readiness, cleans up and
+    re-reads the Card; a failure in that post-commit work is read back from the hold Card and reported as the
+    committed resume with a warning, never as paused. The summary is read after the under-hold unblocks."""
+
+    def test_a_hermes_failure_after_the_hold_commits_reports_the_committed_resume(self):
+        for stage in (None, "get_task", "_clear_failure_counter", "recompute_ready", "_cleanup_workspace"):
+            with self.subTest(stage=stage):
+                self._fault_inside_completion(stage)
+
+    def _fault_inside_completion(self, stage: Any) -> None:
+        from hermes_cli import kanban_db as kb
+
+        with _paused() as ctx:
+            [hold] = _open_holds()
+            faults: list[str] = []
+            with contextlib.ExitStack() as stack:
+                if stage is not None:
+                    real = getattr(kb, stage)
+
+                    def fail(conn: Any, *args: Any, **kw: Any) -> Any:
+                        done = conn.execute("SELECT status FROM tasks WHERE id = ?", (hold,)).fetchone()[0] == "done"
+                        if done and not faults:
+                            faults.append(stage)
+                            raise sqlite3.OperationalError(f"disk I/O error (Hermes post-commit {stage})")
+                        return real(conn, *args, **kw)
+
+                    stack.enter_context(mock.patch.object(kb, stage, side_effect=fail))
+                res = _cli("resume", WS)
+            self.assertEqual(faults, [stage] if stage else [])
+            self.assertEqual((res["rc"], res["ok"], res["paused"], res["resume_incomplete"], res.get("blocked_by")),
+                             (0, True, False, False, None), res)
+            self.assertEqual((res["released"], res["unblocked"], len(res["started"])),
+                             ([ctx["queued"]], [ctx["stopped"]], 2), res)
+            self.assertEqual([w["read"] for w in res["warnings"]],
+                             [f"Hermes's completion of the hold Card {hold}"] if stage else [], res)
+            self.assertEqual((_paused_status(), _open_holds()), (False, []))
+            again = _cli("resume", WS)
+            self.assertEqual((again["rc"], again["already_resumed"]), (0, True), again)
+            self.assertEqual(sorted(_dispatch(3)), sorted([ctx["queued"], ctx["stopped"],
+                                                           *(c["card_id"] for c in res["started"])]))
+
+    def test_a_completion_that_did_not_commit_stays_paused_and_an_unreadable_one_promises_neither(self):
+        from hermes_cli import kanban_db as kb
+
+        from factonio.orchestrator import pause_resume as R
+
+        real = kb.complete_task
+        with _paused() as ctx:
+            [hold] = _open_holds()
+
+            def raises(conn: Any, task_id: str, **kw: Any) -> bool:
+                if task_id == hold:
+                    raise sqlite3.OperationalError("database is locked")
+                return real(conn, task_id, **kw)
+
+            with mock.patch.object(kb, "complete_task", side_effect=raises):
+                held = _cli("resume", WS)
+                with mock.patch.object(R, "released_hold_pauses", side_effect=sqlite3.OperationalError("disk I/O")):
+                    unknown = _cli("resume", WS)
+            self.assertEqual((held["rc"], held["ok"], held["paused"], held["resume_incomplete"], held["blocked_by"]),
+                             (1, False, True, True, "state_unknown"), held)
+            self.assertIn("database is locked", held["error"])
+            self.assertEqual((unknown["rc"], unknown["ok"], unknown["paused"], unknown["blocked_by"]),
+                             (1, False, None, "state_unknown"), unknown)
+            self.assertIn("whether it committed cannot be read", unknown["error"])
+            self.assertEqual((_paused_status(), _open_holds(), _dispatch(3)), (True, [hold], []))
+            done = _cli("resume", WS)
+            self.assertEqual((done["ok"], done["paused"], _status(ctx["stopped"])), (True, False, "ready"), done)
+
+    def test_the_summary_is_read_after_the_cards_the_resume_unblocked(self):
+        from factonio.orchestrator.pause_owner import pending_decisions
+
+        with _paused() as ctx:
+            self.assertEqual(pending_decisions(WS, None), 1)  # the Card the pause stopped, blocked needs_input
+            res = _cli("resume", WS)
+            self.assertEqual((res["ok"], res["unblocked"]), (True, [ctx["stopped"]]), res)
+            self.assertEqual((res["pending_decisions"], pending_decisions(WS, None)), (0, 0), res)
+            self.assertFalse([s for s in res["next_steps"] if "owner decision(s)" in s], res)
+
+
 class TestTheHoldMarksAFinishedResume(unittest.TestCase):
     """Finding 18: no replacement hold outlives a refused resume row; a hold archived by hand never finishes a
     recorded resume."""
@@ -675,6 +757,30 @@ class TestPauseEvidenceListsSentOperations(unittest.TestCase):
                                evidence={"url": "https://example.test/pull/1"})
             status = workstream_status(workstream=WS)["pause"]
             self.assertEqual([op["kind"] for op in status["forge_operations"]], ["land_change", "publish_change"])
+
+
+    def test_an_unfinished_resume_keeps_the_active_pause_forge_window(self):
+        """Evidence-integrity t_00173687: a resume row is intent until its hold is completed, so while the same
+        pause stays in force its sent forge operations stay listed; a finished resume ends the window."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio import trail
+        from factonio.orchestrator.pause import pause_snapshot
+
+        sent = [{"card_id": None, "kind": "publish_change", "url": "https://example.test/pull/7", "head_sha": SHA_B}]
+        real = kb.complete_task
+        with _paused():
+            [hold] = _open_holds()
+            trail.log_decision("publish_change", workstream=WS, result="published",
+                               evidence={"url": "https://example.test/pull/7", "head_sha": SHA_B})
+            with mock.patch.object(kb, "complete_task",
+                                   side_effect=lambda c, t, **kw: False if t == hold else real(c, t, **kw)):
+                self.assertTrue(_cli("resume", WS)["resume_incomplete"])
+            self.assertEqual(len(_rows("resume_workstream")), 1)
+            self.assertEqual((pause_snapshot(WS) or {}).get("forge_operations"), sent)
+            self.assertEqual(_cli("pause", WS)["forge_operations"], sent)
+            self.assertTrue(_cli("resume", WS)["ok"])
+            self.assertEqual(_cli("pause", WS)["forge_operations"], [])
 
 
 if __name__ == "__main__":

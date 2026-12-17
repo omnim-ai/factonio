@@ -55,13 +55,14 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
         return _locked_pause(conn, workstream, clean_why, actor)
 
 
-def _pause_evidence(workstream: str, board: Optional[str], *, strict: bool = True) -> tuple[dict[str, Any], str]:
+def _pause_evidence(workstream: str, board: Optional[str], active_pause: Optional[str], *, strict: bool = True
+                    ) -> tuple[dict[str, Any], str]:
     """``(what the pause reports, the Workstream's repository)`` from the Decision Trail and ``board`` (the real path
     of the board that holds the pause, where its pending decisions are counted), read before the hold so its failure
     changes nothing: any piece that cannot be read is `StateUnknown` (a count that cannot be read is ``None``
     unless ``strict``)."""
     with store_errors(workstream):
-        forge = forge_rows(workstream)
+        forge = forge_rows(workstream, active_pause)
         repo = repo_slug(workstream)
     return {"workstream": workstream, "board": board, "forge_operations": forge,
             "pending_decisions": pending_on_board(workstream, board, strict=strict)}, repo
@@ -87,7 +88,7 @@ def _paused_elsewhere(conn: sqlite3.Connection, workstream: str, row: Mapping[st
     """A pause another board holds: this board holds nothing for it. Its pending decisions are counted on that board
     (``None`` when they cannot be: the pause stands either way)."""
     tasks = workstream_tasks(conn, workstream)
-    evidence, _repo = _pause_evidence(workstream, row_board(row), strict=False)
+    evidence, _repo = _pause_evidence(workstream, row_board(row), str(row["id"]), strict=False)
     return {"ok": True, "paused": True, "already_paused": True, "decision_id": row["id"], **evidence,
             "running": running_cards(conn, tasks), "held": []}
 
@@ -111,7 +112,8 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
                         workstream_board=state["board"])
     if not state["paused"] and not work_cards(tasks):
         return refused(workstream, f"unknown workstream {workstream!r}: it has no Cards")
-    evidence, repo = _pause_evidence(workstream, board)  # every Trail read before the hold changes anything
+    active = str(row["id"]) if state["paused"] else None
+    evidence, repo = _pause_evidence(workstream, board, active)  # every Trail read before the hold changes anything
     if not state["paused"]:
         return _first_pause(conn, workstream, why, actor, new_decision_id(), evidence, repo)
     try:
