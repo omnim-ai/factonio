@@ -715,9 +715,11 @@ def _non_code_findings(verdicts: Sequence[Mapping[str, Any]]) -> list[tuple[Mapp
 
 def non_code_recurrences(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[str]:
     """Every ``F@C`` token of ``unit``: a non-code finding ``F`` listed ``open`` in the ``prior_findings`` of a later
-    Verdict ``C`` of the same lane (Card order, outside ``F``'s panel). A first occurrence is never a token."""
+    completed (``done`` / ``archived``) Verdict ``C`` of the same lane (Card order, outside ``F``'s panel), the same
+    deciders `_verify_status` counts; a reopened Card counts again once it completes. A first occurrence is never a
+    token."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
-    verdicts = _verdicts(cards, runs, rounds)
+    verdicts = [v for v in _verdicts(cards, runs, rounds) if v["completed"]]
     return [f"{fid}@{later['card_id']}" for source, fid in _non_code_findings(verdicts) for later in verdicts
             if _decides_after(later, source) and _prior_mark(later["meta"], fid) == "open"]
 

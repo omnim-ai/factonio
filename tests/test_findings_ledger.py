@@ -1262,6 +1262,15 @@ class TestRecurrences(unittest.TestCase):
         self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
         self.assertEqual(fl.non_code_recurrences(*nc_reverified("open"), unit="u2"), [])
 
+    def test_only_a_completed_later_verdict_makes_a_recurrence(self):
+        tasks, runs = nc_reverified("open")
+        for state in ("running", "blocked", "ready", "cancelled"):
+            tasks[-1] = {**tasks[-1], "status": state}
+            with self.subTest(state=state):
+                self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+        tasks[-1] = {**tasks[-1], "status": "archived"}
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), ["t_b1#1@t_b2"])
+
     def test_a_same_panel_sibling_never_makes_a_recurrence(self):
         tasks, runs = nc_first_round()
         panel = "- Verification panel: `vp_a` (rigor=`high`, vendor=`{}`, model=`m`)\n"
