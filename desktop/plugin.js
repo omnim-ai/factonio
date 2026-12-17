@@ -951,7 +951,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-trace[data-trace="median"] { --fc2-ins-c: var(--fc2-fg-0); }
 .fc2-ins-trace[data-trace="p90"], .fc2-ins-p90 { --fc2-ins-c: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
 .fc2-ins-period { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; }
-.fc2-ins-selbar .fc2-btn, .fc2-ins-period .fc2-btn { white-space: normal; text-align: left; }
+.fc2-ins-selbar .fc2-btn { white-space: normal; text-align: left; }
 .fc2-ins-selbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px; border-radius: var(--fc2-r2); background: var(--fc2-sel); font-size: var(--fc2-t12); }
 .fc2-ins-prow { display: grid; grid-template-columns: minmax(180px, 230px) minmax(0, 1fr); align-items: start; gap: 4px 16px; padding: 10px 0; border-top: 1px solid var(--fc2-line); }
 .fc2-ins-pstat { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -4868,23 +4868,11 @@ function Legend() {
     ]
   });
 }
-function Period({ grain, buckets, back, zoomable }) {
-  const day = back !== null && buckets.length > 0 ? ` · ${isoDay(buckets[0].start_ms)}` : "";
-  return /* @__PURE__ */ jsxs16("p", {
+function Period({ grain, day, zoomable }) {
+  return /* @__PURE__ */ jsx20("p", {
     className: "fc2-help fc2-ins-period",
     "data-field": "period",
-    children: [
-      back === null ? null : /* @__PURE__ */ jsx20("button", {
-        type: "button",
-        className: "fc2-btn fc2-btn--sm",
-        "data-action": "zoom-back",
-        onClick: back.onBack,
-        children: `← Back to ${back.label}`
-      }, "b"),
-      /* @__PURE__ */ jsx20("span", {
-        children: `${GRAIN_TEXT[grain]}${day} · UTC · Median change against the previous period.${zoomable ? " Select a period to view it hourly." : ""}`
-      }, "t")
-    ]
+    children: `${GRAIN_TEXT[grain]}${day === null ? "" : ` · ${day}`} · UTC · Median change against the previous period.${zoomable ? " Select a period to view it hourly." : ""}`
   });
 }
 function Choice({ name, label, all, value, choices, onChange }) {
@@ -5276,8 +5264,7 @@ function Performance(props) {
       }, "h"),
       /* @__PURE__ */ jsx20(Period, {
         grain: grainOf(buckets[0]),
-        buckets,
-        back: props.back,
+        day: props.day,
         zoomable: onZoom !== null
       }, "p"),
       at === null ? null : /* @__PURE__ */ jsx20(Selection, {
@@ -5742,12 +5729,23 @@ function PerfSection({ data, state, scope }) {
     filters: state.filters,
     onFilters: state.setFilters,
     onZoom: zoom === null && scope.range !== "24h" ? state.zoomTo : null,
-    back: zoom === null ? null : { label: rangeLabel(zoom.origin.range), onBack: state.back }
+    day: zoom === null ? null : zoom.day
   });
 }
 function scopeTitle(scope, zoom) {
   const window = zoom !== null ? `${zoom.day} · hourly` : scope.range === "all" ? "All time" : `Last ${rangeLabel(scope.range)}`;
   return `${window} · ${scope.repo || "All repositories"}`;
+}
+function ZoomBack({ zoom, onBack }) {
+  if (zoom === null)
+    return null;
+  return /* @__PURE__ */ jsx21("button", {
+    type: "button",
+    className: "fc2-btn fc2-btn--sm",
+    "data-action": "zoom-back",
+    onClick: onBack,
+    children: `← Back to ${rangeLabel(zoom.origin.range)}`
+  });
 }
 function Retry({ query }) {
   const refetch = query.refetch;
@@ -5837,6 +5835,10 @@ function InsightsSurface({ ctx, status }) {
             "data-field": "range-note",
             children: UNSUPPORTED_NOTE
           }, "n") : null,
+          /* @__PURE__ */ jsx21(ZoomBack, {
+            zoom,
+            onBack: state.back
+          }, "z"),
           /* @__PURE__ */ jsx21(ScreenState, {
             query: insights.query,
             paused: insights.paused,

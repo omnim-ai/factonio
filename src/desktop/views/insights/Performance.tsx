@@ -3,7 +3,7 @@ import { useState } from '../../api/runtime'
 import type { InsightsBucket, InsightsPerformance, InsightsPerformancePoint } from '../../types/api.generated'
 import type { Grain, MetricRow, PerfSection, Trace } from './perf'
 import {
-  PLOT, bucketX, changeText, countText, daysIn, grainOf, isoDay, periodLabel, perfValue, plotTop, rowsOf, tickIndexes, tickLabel,
+  PLOT, bucketX, changeText, countText, daysIn, grainOf, periodLabel, perfValue, plotTop, rowsOf, tickIndexes, tickLabel,
   tracePath, tracePoints,
 } from './perf'
 
@@ -20,8 +20,8 @@ export interface PerformanceProps {
   readonly onFilters: (next: PerfFilters) => void
   /** Open the hourly view of one UTC day (`YYYY-MM-DD`); absent while already hourly. */
   readonly onZoom: ((day: string) => void) | null
-  /** Back to the window the hourly view was opened from (its label), or null when not zoomed. */
-  readonly back: { readonly label: string; readonly onBack: () => void } | null
+  /** The UTC day of the hourly view (its Back lives with the page scope), or null when not zoomed. */
+  readonly day: string | null
 }
 
 const GRAIN_TEXT: Readonly<Record<Grain, string>> = { hourly: 'Hourly', daily: 'Daily', wide: 'Multi-day buckets' }
@@ -47,11 +47,9 @@ function Legend() {
   </p>
 }
 
-function Period({ grain, buckets, back, zoomable }: { grain: Grain; buckets: readonly InsightsBucket[]; back: PerformanceProps['back']; zoomable: boolean }) {
-  const day = back !== null && buckets.length > 0 ? ` · ${isoDay((buckets[0] as InsightsBucket).start_ms)}` : ''
+function Period({ grain, day, zoomable }: { grain: Grain; day: string | null; zoomable: boolean }) {
   return <p className="fc2-help fc2-ins-period" data-field="period">
-    {back === null ? null : <button key="b" type="button" className="fc2-btn fc2-btn--sm" data-action="zoom-back" onClick={back.onBack}>{`← Back to ${back.label}`}</button>}
-    <span key="t">{`${GRAIN_TEXT[grain]}${day} · UTC · Median change against the previous period.${zoomable ? ' Select a period to view it hourly.' : ''}`}</span>
+    {`${GRAIN_TEXT[grain]}${day === null ? '' : ` · ${day}`} · UTC · Median change against the previous period.${zoomable ? ' Select a period to view it hourly.' : ''}`}
   </p>
 }
 
@@ -223,7 +221,7 @@ export function Performance(props: PerformanceProps) {
   const checks = rowsOf(perf, 'checks')
   return <section className="fc2-ins-perf" aria-labelledby="fc2-ins-perf-h" data-grain={grainOf(buckets[0])}>
     <div key="h" className="fc2-ins-pgroup-head"><h3 key="h" id="fc2-ins-perf-h" className="fc2-ins-h">{'Performance'}</h3><Legend key="l" /></div>
-    <Period key="p" grain={grainOf(buckets[0])} buckets={buckets} back={props.back} zoomable={onZoom !== null} />
+    <Period key="p" grain={grainOf(buckets[0])} day={props.day} zoomable={onZoom !== null} />
     {at === null ? null : <Selection key="s" bucket={buckets[at] as InsightsBucket} nowMs={nowMs} onZoom={onZoom} onClear={() => setSel(null)} />}
     <div key="w" className="fc2-ins-pgroup" data-section="workers">
       <WorkerHead key="h" perf={perf} filters={props.filters} onFilters={props.onFilters} />

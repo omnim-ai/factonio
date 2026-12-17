@@ -19,11 +19,16 @@ STATE_JS = """(() => {
     rows: Object.fromEntries([...document.querySelectorAll('.fc2-ins-prow')].map(r => [r.dataset.metric, r.dataset.state])),
     none: [...document.querySelectorAll('[data-field=none]')].map(n => n.innerText), notes: [...document.querySelectorAll('[data-field=perf-note], [data-field=state]')].map(n => n.innerText),
     stale: ins?.querySelector('.fc2-content > .fc2-note')?.innerText ?? null, plots: document.querySelectorAll('.fc2-ins-prow').length,
-    retry: !!document.querySelector('[data-action=retry]'), sent: window.__harnessRequests.map(r => r.path).filter(p => p.startsWith('/v2/insights')) };
+    retry: !!document.querySelector('[data-action=retry]'), back: !!document.querySelector('[data-action=zoom-back]'),
+    title: document.querySelector('#fc2-ins-scope-h')?.innerText ?? null, phase: document.querySelector('.fc2-ins select[name=phase]')?.value ?? null, sent: window.__harnessRequests.map(r => r.path).filter(p => p.startsWith('/v2/insights')) };
 })()"""
 # Picks the `select[name=<name>]` option `<value>` the way a user does (a native `change` event React listens to).
 SELECT_JS = """(() => {{ const s = document.querySelector('.fc2-ins select[name={name}]');
   Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, {value}); s.dispatchEvent(new Event('change', {{ bubbles: true }})) }})()"""
+# Fails every hourly (`day=`) Insights request with a retryable 503, then selects the first plotted period.
+FAIL_HOURLY_JS = """window.__fcV2Scene = (route, query = '') => route === '/v2/insights' && new URLSearchParams(query).get('day')
+  ? Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'Hourly data unavailable' } } }) : undefined;
+document.querySelector('.fc2-ins-hit').dispatchEvent(new MouseEvent('click', { bubbles: true }))"""
 RANGE_JS = "[...document.querySelectorAll('.fc2-ins button')].find(b => b.innerText.trim() === {label}).click()"
 
 
@@ -73,6 +78,8 @@ def _run_scenes() -> dict[str, Any]:
             out["calls-unavailable"] = visit("insights-calls-unavailable")
             out["error"] = visit("insights-error", "document.querySelector('[data-action=retry]').click()")
             out["refresh-error"] = visit("insights-refresh-error")
+            out["zoom-error"] = visit("", _range("7 days"), _pick("phase", "build"), FAIL_HOURLY_JS,
+                                      "document.querySelector('[data-action=view-hourly]').click()", "document.querySelector('[data-action=zoom-back]')?.click()")
         finally:
             page.close()
     finally:
@@ -129,6 +136,17 @@ class TestInsightsScenesInChromium(unittest.TestCase):
         self.assertEqual(run["stale"], "Live updates paused · retrying")
         self.assertEqual(run["plots"], 7)
         self.assertEqual(run["sent"], ["/v2/insights?range=30d&performance=1"] * 2)
+
+    def test_back_survives_a_failed_hourly_request_and_restores_the_window_and_filters_without_retrying_the_day(self):
+        *_, failed, back = self.runs["zoom-error"]
+        day = failed["sent"][-1]
+        self.assertRegex(day, r"^/v2/insights\?range=24h&performance=1&day=\d{4}-\d{2}-\d{2}&phase=build$")
+        self.assertEqual((failed["state"], failed["alert"], failed["retry"], failed["back"], failed["plots"]), ("error", "Hourly data unavailable", True, True, 0))
+        self.assertRegex(failed["title"], r"^\d{4}-\d{2}-\d{2} · hourly · All repositories$")
+        self.assertEqual((back["state"], back["back"], back["title"], back["phase"]), ("content", False, "Last 7 days · All repositories", "build"))
+        self.assertIn("/v2/insights?range=7d&performance=1&phase=build", failed["sent"])
+        self.assertEqual(back["sent"][: len(failed["sent"])], failed["sent"])
+        self.assertEqual([p for p in back["sent"] if "day=" in p], [day])
 
     def test_every_insights_scene_reads_clean_in_the_qa_overflow_report(self):
         self.assertEqual(self.runs["qa"], {name: "" for name, *_ in _media().media.INSIGHTS_QA["dashboard"]})

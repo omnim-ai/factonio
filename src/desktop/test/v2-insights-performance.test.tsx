@@ -175,7 +175,8 @@ describe('Insights Performance section', () => {
     tree = m.at()
     expect(await request(m)).toBe('/v2/insights?range=24h&performance=1&day=2026-12-03&phase=build')
     expect(normText(get(tree, byAttr('id', 'fc2-ins-scope-h')))).toBe('2026-12-03 · hourly · All repositories')
-    expect(field(tree as HostNode, 'period')).toBe('← Back to 7 days Hourly · 2026-12-03 · UTC · Median change against the previous period.')
+    expect(field(tree as HostNode, 'period')).toBe('Hourly · 2026-12-03 · UTC · Median change against the previous period.')
+    expect(normText(get(tree, byAttr('data-action', 'zoom-back')))).toBe('← Back to 7 days')
     expect(find(tree, byAttr('data-action', 'view-hourly'))).toBeNull()
     change(get(tree, byAttr('name', 'phase')), 'verify:code')
     tree = m.at()
@@ -186,6 +187,28 @@ describe('Insights Performance section', () => {
     click(get(tree, byAttr('data-action', 'clear-selection')))
     expect(find(m.at(), byAttr('data-field', 'selection'))).toBeNull()
     expect(env.navigations).toEqual([])
+  })
+
+  test('Back stays while the hourly reply loads, fails, is empty or has no performance, and restores without retrying the day', async () => {
+    let retried = 0
+    const failed: QueryResult = { data: undefined, isError: true, error: new Error('503: {"detail":{"code":"store_unavailable","message":"Hourly data unavailable"}}'), refetch: () => { retried++; return Promise.resolve() } }
+    const replies: [string, QueryResult][] = [['loading', LOADING], ['error', failed], ['empty', ok({ ...HOURLY, tiles: [] })], ['no performance', ok({ ...LEGACY, range: '24h', buckets: HOURLY.buckets })]]
+    for (const [name, hourly] of replies) {
+      v2Env(CAPS, q => (q['day'] ? hourly : ok(PERF)))
+      const m = mountInsights('&range=7d')
+      change(get(m.at(), byAttr('name', 'phase')), 'build')
+      click(must(hits(row(m.at(), 'run_seconds'))[2]))
+      click(get(m.at(), byAttr('data-action', 'view-hourly')))
+      const tree = m.at()
+      expect([name, await request(m)]).toEqual([name, '/v2/insights?range=24h&performance=1&day=2026-12-03&phase=build'])
+      expect([name, find(tree, hasCls('fc2-ins-perf')), normText(get(tree, byAttr('id', 'fc2-ins-scope-h')))]).toEqual([name, null, '2026-12-03 · hourly · All repositories'])
+      click(get(tree, byAttr('data-action', 'zoom-back')))
+      const back = m.at()
+      expect([name, await request(m), get(back, byAttr('name', 'phase')).props['value'], find(back, byAttr('data-action', 'zoom-back'))])
+        .toEqual([name, '/v2/insights?range=7d&performance=1&phase=build', 'build', null])
+      expect([name, normText(get(back, byAttr('id', 'fc2-ins-scope-h'))), lastInsights().key[3]]).toEqual([name, 'Last 7 days · All repositories', { range: '7d', repo: '', performance: '1', phase: 'build', route: '' }])
+    }
+    expect([retried, env.navigations]).toEqual([0, []])
   })
 
   test('a shared range or repository choice leaves the hourly view; returning to the origin never revives it', async () => {

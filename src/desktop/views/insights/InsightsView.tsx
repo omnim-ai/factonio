@@ -184,12 +184,18 @@ function PerfSection({ data, state, scope }: { data: InsightsResponse; state: Pe
   const zoom = state.zoom
   return <Performance scope={JSON.stringify(insightsQuery(scope, state))} perf={perf} buckets={data.buckets} nowMs={data.generated_ms}
     filters={state.filters} onFilters={state.setFilters} onZoom={zoom === null && scope.range !== '24h' ? state.zoomTo : null}
-    back={zoom === null ? null : { label: rangeLabel(zoom.origin.range), onBack: state.back }} />
+    day={zoom === null ? null : zoom.day} />
 }
 
 function scopeTitle(scope: Scope, zoom: Zoom | null): string {
   const window = zoom !== null ? `${zoom.day} · hourly` : scope.range === 'all' ? 'All time' : `Last ${rangeLabel(scope.range)}`
   return `${window} · ${scope.repo || 'All repositories'}`
+}
+
+/** Back from the hourly view, drawn from the saved zoom so loading, failed, empty or performance-less replies keep it. */
+function ZoomBack({ zoom, onBack }: { zoom: Zoom | null; onBack: () => void }) {
+  if (zoom === null) return null
+  return <button type="button" className="fc2-btn fc2-btn--sm" data-action="zoom-back" onClick={onBack}>{`← Back to ${rangeLabel(zoom.origin.range)}`}</button>
 }
 
 function Retry({ query }: { query: { readonly isError: boolean; readonly data: unknown; readonly refetch?: () => Promise<unknown> } }) {
@@ -233,6 +239,7 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
       </div>
       {capable ? null : <p key="l" className="fc2-note" role="status" data-field="perf-note">{LEGACY_NOTE}</p>}
       {unsupported ? <p key="n" className="fc2-note" role="status" data-field="range-note">{UNSUPPORTED_NOTE}</p> : null}
+      <ZoomBack key="z" zoom={zoom} onBack={state.back} />
       <ScreenState key="c" query={insights.query} paused={insights.paused} isEmpty={(d: InsightsResponse) => d.tiles.length === 0} empty="No factory activity in this range yet.">
         {(data: InsightsResponse) => <InsightsContent data={data} period={period} perf={<PerfSection key="perf" data={data} state={perf} scope={scope} />} />}
       </ScreenState>
