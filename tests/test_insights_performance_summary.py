@@ -227,6 +227,29 @@ class TestPerformanceSummaryCore(unittest.TestCase):
         self.assertEqual(sum(b["code_check"]["total"] for b in payload["buckets"]), 8)
         self.assertEqual([t["previous"] for t in payload["tiles"]], [t["value"] for t in earlier["tiles"]])
 
+    def test_performance_summary_quality_sections_share_the_time_cut(self):
+        now = 20_796 * DAY_MS + 13 * HOUR_MS + 5 * 60_000
+        late = [insights.Fact("code", now + 1, "ws", 1.0), insights.Fact("phase:build", now + 60_000, "ws", 9.0)]
+        for key in ("24h", "7d", "30d", "all"):
+            edges = insights.bucket_edges(key, now, None)
+            span = edges[-1][1] - edges[0][0]
+            shifted = [(s - span, e - span) for s, e in edges]
+            facts = [insights.Fact("code", now, "ws", 1.0), insights.Fact("behavior", edges[0][0], "ws", 0.0),
+                     insights.Fact("phase:build", now - 1, "ws", 30.0), insights.Fact("code", now - span, "ws", 0.0),
+                     insights.Fact("escape", now - span - 1, "ws", 1.0)]
+            with self.subTest(range=key):
+                # without future facts every section is the uncut fold (the legacy payload)
+                payload = insights.project(facts, range_key=key, repo=None, now_ms=now, edges=edges)
+                buckets = insights.fold_buckets(facts, edges)
+                prior = None if key == "all" else insights.fold_buckets(facts, shifted)
+                self.assertEqual((payload["buckets"], payload["tiles"], payload["phase_durations"]),
+                                 (buckets, insights.fold_tiles(buckets, prior),
+                                  insights.phase_durations(facts, edges[0][0], edges[-1][1])))
+                # samples after the cut (and the previous window's tail after the shifted cut) contribute nothing
+                tail = [] if key == "all" else [insights.Fact("code", now - span + 1, "ws", 1.0)]
+                cut = insights.project([*facts, *late, *tail], range_key=key, repo=None, now_ms=now, edges=edges)
+                self.assertEqual(cut, payload)
+
     def test_performance_summary_change_pct_uses_unrounded_sample_medians(self):
         def change(current: float, prior: float) -> dict[str, Any]:
             seen = [pf.Observation("call_seconds", 150, current, "c"), pf.Observation("call_seconds", 50, prior, "p")]
@@ -443,6 +466,32 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         text = json.dumps(perf)
         for word in ('"t1', '"t2', "sess-", '"f1', "hook", "card", "req", BARRIER, str(self.home)):
             self.assertFalse(word in text, word)
+
+    def test_performance_summary_future_facts_in_the_current_hour_count_nowhere(self):
+        hour = (self.now // 3600) * 3600
+        self.clock = hour + 1800  # pinned mid-hour so the future facts below fall inside the current bucket
+        before = self._perf()
+        future = int(hour + 2400)
+        _seed_card(self.db, "f1", "ws-api", "acme/api", "factonio:verify-code", [(9, self.base + 100, future, False)])
+        _seed_card(self.db, "f2", "ws-api", "acme/api", "factonio:design", [(10, self.base + 200, future, False)])
+        with _kanban_conn(self.db) as conn:
+            conn.execute("UPDATE tasks SET completed_at = ? WHERE id IN ('f1', 'f2')", (future,))
+        memo.clear()
+        after = self._perf()
+        self.assertEqual(after["buckets"][-1]["start_ms"], int(hour * 1000))
+        self.assertEqual(sum(b["code_check"]["total"] for b in after["buckets"]),
+                         sum(b["code_check"]["total"] for b in before["buckets"]))
+        for key in ("buckets", "tiles", "phase_durations"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertEqual(after["performance"]["series"], before["performance"]["series"])
+        self.clock = future + 1  # the same cards count once their dates are no longer future
+        memo.clear()
+        later = self._perf()
+        self.assertEqual(sum(b["code_check"]["total"] for b in later["buckets"]),
+                         sum(b["code_check"]["total"] for b in before["buckets"]) + 1)
+        self.assertNotEqual(later["phase_durations"], before["phase_durations"])
+        self.assertEqual(_series(later["performance"], "run_seconds")["count"],
+                         _series(before["performance"], "run_seconds")["count"] + 2)
 
     def test_performance_summary_legacy_shape_default_and_capability(self):
         for query in ("", "?range=7d", "?range=all", "?range=24h", "?repo=acme-api"):

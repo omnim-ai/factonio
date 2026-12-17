@@ -286,15 +286,18 @@ def first_ms(facts: Iterable[Fact]) -> Optional[int]:
 def project(facts: Sequence[Fact], *, range_key: str, repo: Optional[str], now_ms: int,
             edges: Optional[Sequence[tuple[int, int]]] = None) -> dict[str, Any]:
     """The `/v2/insights` payload of already repo-filtered ``facts``; ``repo`` is echoed (a registered slug).
-    ``edges`` (default `bucket_edges` of ``range_key``) are the shared buckets."""
+    ``edges`` (default `bucket_edges` of ``range_key``) are the shared buckets. Every section shares the time cut
+    of `performance.Window`: no fact after ``now_ms``, and the previous window (shifted back by the full span)
+    stops at ``now_ms`` shifted back by that span."""
     edges = edges or bucket_edges(range_key, now_ms, first_ms(facts))
-    buckets = fold_buckets(facts, edges)
+    current = [f for f in facts if f.ts_ms <= now_ms]
+    buckets = fold_buckets(current, edges)
     previous = None
     if range_key != "all":
         span = edges[-1][1] - edges[0][0]
-        previous = fold_buckets(facts, [(s - span, e - span) for s, e in edges])
+        previous = fold_buckets([f for f in facts if f.ts_ms <= now_ms - span], [(s - span, e - span) for s, e in edges])
     return {"range": range_key, "repo": repo, "buckets": buckets, "tiles": fold_tiles(buckets, previous),
-            "phase_durations": phase_durations(facts, edges[0][0], edges[-1][1]), "generated_ms": now_ms}
+            "phase_durations": phase_durations(current, edges[0][0], edges[-1][1]), "generated_ms": now_ms}
 
 
 QUERY_PARAMS: tuple[str, ...] = ("range", "repo", "performance", "day", "phase", "route")
