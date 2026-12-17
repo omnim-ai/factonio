@@ -39,12 +39,15 @@ def _calls(*pairs: tuple[Optional[float], Optional[int]]) -> list[obs.CallRow]:
 
 class TestPerformanceDetailCore(unittest.TestCase):
     def test_performance_detail_request_tokens_are_strict(self):
-        token = "p1.1000." + "a" * 32
-        self.assertEqual(pf.snapshot_cut(token, 1000), 1000)
-        for bad in ("", "p1.1000", "p2.1000." + "a" * 32, "p1.01000." + "a" * 32, "p1.1000." + "A" * 32,
-                    "p1.-1." + "a" * 32, " " + token, token + "\n", "p1.1001." + "a" * 32):
+        token = "p2.1000." + "a" * 32 + "." + "c" * 16
+        self.assertEqual((pf.snapshot_cut(token, 1000), pf.snapshot_scope(token)), (1000, "c" * 16))
+        malformed = ("", "p2.1000", "p1.1000." + "a" * 32, "p2.1000." + "a" * 32, "p3" + token[2:],
+                     "p2.01000." + "a" * 32 + "." + "c" * 16, token.upper(), token + "c", token[:-1],
+                     "p2.-1." + "a" * 32 + "." + "c" * 16, " " + token, token + "\n")
+        for bad in (*malformed, token.replace("1000", "1001")):  # and a future cut
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 pf.snapshot_cut(bad, 1000)
+        self.assertEqual([pf.snapshot_scope(bad) for bad in malformed], [None] * len(malformed))
         self.assertEqual((pf.start_ms("0"), pf.start_ms("1796810400000")), (0, 1_796_810_400_000))
         for bad in ("", "01", "-1", "+1", "1.0", " 1", "1e3", "１", "0x10", "9" * 17):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -386,12 +389,14 @@ class TestPerformanceDetailRoute(unittest.TestCase):
         ok = {"range": "24h", "repo": "acme-api", "snapshot": snap, "metric": "run_seconds", "start_ms": start}
         key = self._detail("run_seconds")["contributors"][0]["key"]
         cases = [{k: v for k, v in ok.items() if k != "snapshot"}, {**ok, "snapshot": ""}, {**ok, "snapshot": "x"},
-                 {**ok, "snapshot": f"p1.{int(time.time() * 1000) + 60_000}.{snap.rsplit('.', 1)[1]}"},
+                 {**ok, "snapshot": f"p2.{int(time.time() * 1000) + 60_000}.{snap.split('.', 2)[2]}"},
                  {**ok, "metric": "tokens"}, {k: v for k, v in ok.items() if k != "metric"},
                  {**ok, "start_ms": start + 1}, {**ok, "start_ms": f"0{start}"}, {**ok, "start_ms": ""},
                  {k: v for k, v in ok.items() if k != "start_ms"}, {**ok, "performance": "1"}, {**ok, "cursor": ""},
                  {**ok, "cursor": "20." + "0" * 24}, {**ok, "cursor": "x", "key": key}, {**ok, "key": "t1"},
                  {**ok, "key": ""}, {**ok, "repo": "unknown"}, {**ok, "phase": "design"}, {**ok, "day": "2999-01-01"},
+                 {**ok, "phase": "design", "key": key}, {**ok, "route": "nope"}, {**ok, "route": "nope", "key": key},
+                 {**ok, "cursor": "21." + "0" * 24},
                  {**ok, "range": "1d"}, {**ok, "extra": "1"}]
         for params in cases:
             with self.subTest(params=params):
@@ -410,10 +415,12 @@ class TestPerformanceDetailRoute(unittest.TestCase):
         _observe(self.db, "w1", 4, "ws-web", [(self.base + 600, 1.0, 10)], self.now)  # another repository
         _log(_formal_receipt(mechanical=1.0, repo="acme/web"), repo_slug="acme-web", ws="ws-web")
         self.assertEqual(self._get(**params).status_code, 200)
+        self.assertEqual(self._get(**{**params, "phase": "design"}).status_code, 422)  # still a current snapshot
         self.assertEqual(self._get(**{**params, "repo": "acme-web"}).status_code, 409)  # scope is pinned
         _observe(self.db, "t1", 1, "ws-api", [(self.base + 400, 4.0, 300)], self.now)  # late arrival in scope
-        res = self._get(**params)
-        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "stale_snapshot"))
+        for extra in ({}, {"phase": "design"}):  # superseded before any choice membership
+            res = self._get(**params, **extra)
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "stale_snapshot"))
         self.assertEqual(self._get(**{**params, "snapshot": self._summary()["performance"]["snapshot"]}).status_code,
                          200)
 
@@ -463,6 +470,51 @@ class TestPerformanceDetailRoute(unittest.TestCase):
                 self.assertEqual(new["series"], old["series"])  # no observed value changed
                 after = self._get(**{**params, "snapshot": new["snapshot"]}).json()
                 self.assertNotEqual(shown(after), shown(before))
+
+    def _vanished_choice(self, dimension: str, choice: str) -> None:
+        """Every acme/api run of ``choice`` (t1 and 21 observed `many` runs, so its point has a second page) leaves
+        it after a served page: old-snapshot page, continuation and key reads are 409, malformed ones still 422, and
+        the current snapshot makes it an unknown choice (422)."""
+        _seed_card(self.db, "many", "ws-api", "acme/api", "factonio:build",
+                   [(10 + i, self.base + 100, self.base + 160 + i, True) for i in range(21)])
+        for i in range(21):
+            _observe(self.db, "many", 10 + i, "ws-api", [(self.base + 150, 3.0, 50)], self.now)
+        scope = {"range": "24h", "repo": "acme-api", dimension: choice}
+        params = {**scope, "snapshot": self._summary(urlencode(scope))["performance"]["snapshot"],
+                  "metric": "run_seconds", "start_ms": int(self.base * 1000)}
+        first = self._get(**params).json()
+        reads = [{}, {"cursor": first["next_cursor"]}, {"key": first["contributors"][0]["key"]}]
+        self.assertEqual([self._get(**params, **extra).status_code for extra in reads], [200] * 3)
+        if dimension == "phase":
+            with _kanban_conn(self.db) as conn:
+                conn.execute("UPDATE tasks SET skills = ? WHERE id IN ('t1', 'many')", (json.dumps(["factonio:design"]),))
+                conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t1', 'updated', ?)",
+                             (int(self.now),))
+        else:
+            self._sql(store.observations_db_path(), "UPDATE runs SET route = 'openai' WHERE task_id IN ('t1', 'many')")
+        current = self._summary("range=24h&repo=acme-api")["performance"]
+        self.assertNotIn(choice, current[f"{dimension}s"])
+        for extra in reads:
+            with self.subTest(extra=extra):
+                res = self._get(**params, **extra)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "stale_snapshot"))
+                self.assertNotIn("contributor", res.text)
+        malformed = ({"cursor": "x"}, {"cursor": "21." + "0" * 24}, {"key": "t1"}, {"start_ms": "01"},
+                     {"metric": "tokens"}, {**reads[1], **reads[2]}, {"performance": "1"})
+        for extra in malformed:
+            with self.subTest(extra=extra):
+                res = self._get(**{**params, **extra})
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+        for extra in reads:
+            with self.subTest(extra=extra, snapshot="current"):
+                res = self._get(**{**params, "snapshot": current["snapshot"]}, **extra)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+
+    def test_performance_detail_vanished_phase_is_409_before_choice_membership(self):
+        self._vanished_choice("phase", "build")
+
+    def test_performance_detail_vanished_route_is_409_before_choice_membership(self):
+        self._vanished_choice("route", "anthropic")
 
     def _card_ids(self, scope: dict[str, str]) -> set[Any]:
         """Every ``card_id`` of every page and single-contributor response of ``scope``, plus the raw JSON text."""

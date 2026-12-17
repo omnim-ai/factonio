@@ -522,16 +522,15 @@ class Cohort(NamedTuple):
 
 
 def cohort(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[str, Any], q: Query,
-           now_ms: int) -> Cohort:
-    """The `Cohort` of ``q`` at the time cut ``now_ms``: summary and drill-down share this one selection."""
+           now_ms: int, served: Optional[str] = None) -> Cohort:
+    """The `Cohort` of ``q`` at the time cut ``now_ms``: summary and drill-down share this one selection. With the
+    ``served`` snapshot of a detail read, a ``phase`` / ``route`` that is not a choice is `StaleSnapshotError` when
+    the scope at the cut changed since (e.g. the choice vanished), else `InvalidSelectionError` (never offered)."""
     runs, status = _scoped_runs(inputs, registry, q.repo)
     labelled = [(run, summary, performance.run_route(summary)) for run, summary in runs]
     phases = sorted({run.phase for run, _, _ in labelled})
     routes = sorted({route for _, _, route in labelled})
-    phase, route = _choice(q.phase, phases, "phase"), _choice(q.route, routes, "route")
-    selected = [(run, summary, label) for run, summary, label in labelled
-                if phase in (None, run.phase) and route in (None, label)]
-    worker = [o for run, summary, _ in selected for o in performance.run_observations(run, summary)]
+    observed = {run.identity: performance.run_observations(run, summary) for run, summary, _ in labelled}
     join = performance.ReceiptJoin({slug: e.get("repo") for slug, e in registry.items()}, inputs.run_repos,
                                    inputs.card_workstreams)
     receipts = performance.scoped_receipts(inputs.receipts, q.repo, join)
@@ -541,11 +540,22 @@ def cohort(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[s
     edges = bucket_edges(q.range_key, now_ms, history, q.day_ms)
     window = performance.Window(edges, now_ms, None if q.range_key == "all" else edges[-1][1] - edges[0][0])
     board = performance.card_board(inputs.cards, inputs.run_repos, q.repo)
-    facets = {**{run.identity: performance.worker_facet(run, summary, label) for run, summary, label in selected},
+    facets = {**{run.identity: performance.worker_facet(run, summary, label) for run, summary, label in labelled},
               **{r.identity: performance.receipt_facet(r, board) for r in receipts}}
+    scope = [q.range_key, q.day_ms, q.repo]
+    scoped = performance.scope_digest(scope, window, [*(o for os in observed.values() for o in os), *verify], facets,
+                                      [(run.phase, label) for run, _, label in labelled
+                                       if int(run.ended_s * 1000) <= now_ms], status)
+    if served is not None and (q.phase not in (None, *phases) or q.route not in (None, *routes)) \
+            and performance.snapshot_scope(served) != scoped:
+        raise StaleSnapshotError("the scope changed since the snapshot")
+    phase, route = _choice(q.phase, phases, "phase"), _choice(q.route, routes, "route")
+    selected = [(run, summary, label) for run, summary, label in labelled
+                if phase in (None, run.phase) and route in (None, label)]
+    worker = [o for run, _, _ in selected for o in observed[run.identity]]
     perf = performance.project_performance(
-        [*worker, *verify], window, calls_unavailable=status == "unavailable", scope=[q.range_key, q.day_ms, q.repo],
-        phase=phase, route=route, phases=phases, routes=routes, facets=facets)
+        [*worker, *verify], window, calls_unavailable=status == "unavailable", scope=scope, phase=phase, route=route,
+        phases=phases, routes=routes, facets=facets, scoped=scoped)
     return Cohort(edges, window, selected, receipts, board, perf)
 
 
@@ -611,7 +621,9 @@ def insights(range_key: str, repo_slug: Optional[str], now_ms: int, *, query: Op
 # --- drill-down: `GET /v2/insights/detail` -------------------------------------------------------------------------
 # Every request re-resolves the repository scope and re-builds the `cohort` at the snapshot's time cut from the
 # summary's `_paired` read (one transaction per store, the same bounded retry and 503); a snapshot whose digest (every
-# scoped observation with its detail-visible facets) no longer matches is stale. Call detail is read only for the one
+# scoped observation with its detail-visible facets) no longer matches is stale. Precedence: malformed tokens (422),
+# then supersession (409, also for a choice that vanished: its choices digest moved), then choice membership,
+# point and cursor binding (422) and contributor membership (404). Call detail is read only for the one
 # selected, scoped run (`read_run_calls`, retention checked against the real clock) and must pair with the summary
 # the snapshot was built from.
 
@@ -657,6 +669,8 @@ def parse_detail_query(query: Mapping[str, str], now_ms: int) -> DetailQuery:
     cursor, key = query.get("cursor"), query.get("key")
     if cursor is not None and key is not None:
         raise ValueError("cursor and key cannot be combined.")
+    if cursor is not None and not performance.valid_cursor(cursor):
+        raise ValueError("cursor must be a next_cursor served for this snapshot, metric and start_ms.")
     if key is not None and not performance.valid_key(key):
         raise ValueError("key must be a contributor key served by this detail.")
     return DetailQuery(base, snapshot, cut, metric, start, cursor, key)
@@ -714,4 +728,4 @@ def detail(q: DetailQuery, now_ms: int) -> dict[str, Any]:
     `InvalidDetailError`, `UnknownRepoError` / `InvalidSelectionError`, or `StoreUnavailableError` for an unreadable
     or still-moving store."""
     return _paired(q.scope.repo, lambda facts, inputs, registry: _detail_of(
-        cohort(facts, inputs, registry, q.scope, q.cut_ms), q, now_ms))
+        cohort(facts, inputs, registry, q.scope, q.cut_ms, q.snapshot), q, now_ms))

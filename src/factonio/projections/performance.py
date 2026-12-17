@@ -59,7 +59,7 @@ _CALL_IDS = frozenset(m for m, _ in CALL_METRICS)
 METRIC_IDS: tuple[str, ...] = tuple(m for m, _ in METRICS)
 WORKER_IDS = frozenset(m for m, _ in WORKER_METRICS)
 FORMAL_KIND = "formal_spec"
-SNAPSHOT_VERSION = "p1"
+SNAPSHOT_VERSION = "p2"
 MAX_HOOK_NAME = 128
 _FORMAL_TOLERANCE_S = 0.0005 + 1e-9  # the receipt rounds its Formal total to milliseconds
 
@@ -492,29 +492,46 @@ def series(metric: str, unit: str, observations: Sequence[Observation], window: 
             "points": points}
 
 
-def snapshot(scope: Sequence[Any], window: Window, observations: Iterable[Observation], states: Sequence[str],
-             facets: Optional[Mapping[str, Any]] = None) -> str:
-    """An opaque token pinning the time cut and a digest of the scoped selection and every observation a series
-    reads, each with its identity's detail-visible ``facets`` (`worker_facet`, `receipt_facet`; identities and
-    facets only enter the digest): unrelated writes, and samples past the time cut or outside the comparison, leave
-    the digest unchanged; a late arrival, an expiry, a store state change or a changed facet does not."""
-    start, end = window.edges[0][0], window.edges[-1][1]
-    facets = facets or {}
-    rows = sorted((o.metric, o.ts_ms, o.identity, o.value, json.dumps(facets.get(o.identity))) for o in observations
+def _digest_rows(window: Window, observations: Iterable[Observation],
+                 facets: Mapping[str, Any]) -> list[tuple[Any, ...]]:
+    return sorted((o.metric, o.ts_ms, o.identity, o.value, json.dumps(facets.get(o.identity))) for o in observations
                   if _current(o, window) or _prior(o, window))
+
+
+def scope_digest(scope: Sequence[Any], window: Window, observations: Iterable[Observation],
+                 facets: Mapping[str, Any], choices: Sequence[tuple[str, str]], calls_status: str) -> str:
+    """The filter-independent freshness of a repository ``scope`` at the time cut: every scoped observation (worker
+    runs of every phase and route, and receipts) with its facets, the ``(phase, route)`` choices of the runs ended by
+    the cut and the call store status. A `snapshot` carries it so a detail read can tell a choice that vanished or a
+    superseded scope (stale) from a choice the current scope never offered."""
+    raw = json.dumps([list(scope), window.edges[0][0], window.edges[-1][1], sorted({p for p, _ in choices}), sorted({r for _, r in choices}), calls_status,
+                      _digest_rows(window, observations, facets)], separators=(",", ":"))
+    return hashlib.sha256(f"insights-scope\0{raw}".encode()).hexdigest()[:16]
+
+
+def snapshot(scope: Sequence[Any], window: Window, observations: Iterable[Observation], states: Sequence[str],
+             facets: Optional[Mapping[str, Any]] = None, scoped: str = "") -> str:
+    """An opaque token pinning the time cut, a digest of the scoped selection and every observation a series
+    reads, each with its identity's detail-visible ``facets`` (`worker_facet`, `receipt_facet`; identities and
+    facets only enter the digest), then the filter-independent ``scoped`` `scope_digest`: unrelated writes, and
+    samples past the time cut or outside the comparison, leave the digest unchanged; a late arrival, an expiry, a
+    store state change or a changed facet does not."""
+    start, end = window.edges[0][0], window.edges[-1][1]
+    rows = _digest_rows(window, observations, facets or {})
     raw = json.dumps([list(scope), start, end, list(states), rows], separators=(",", ":"))
-    return f"{SNAPSHOT_VERSION}.{window.now_ms}.{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}"
+    return f"{SNAPSHOT_VERSION}.{window.now_ms}.{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}.{scoped}"
 
 
 def project_performance(observations: Sequence[Observation], window: Window, *, calls_unavailable: bool,
                         scope: Sequence[Any], phase: Optional[str], route: Optional[str], phases: Sequence[str],
-                        routes: Sequence[str], facets: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+                        routes: Sequence[str], facets: Optional[Mapping[str, Any]] = None,
+                        scoped: str = "") -> dict[str, Any]:
     """The ``performance`` object: worker ``observations`` already narrowed by ``phase`` / ``route``, verification
     ones by repository only; the choices are the distinct worker labels of the repository scope; ``facets`` (per
     identity) only enter the snapshot."""
     out = [series(metric, unit, observations, window, calls_unavailable and metric in _CALL_IDS)
            for metric, unit in METRICS]
-    token = snapshot([*scope, phase, route], window, observations, [s["state"] for s in out], facets)
+    token = snapshot([*scope, phase, route], window, observations, [s["state"] for s in out], facets, scoped)
     return {"snapshot": token, "phase": phase, "route": route, "phases": list(phases), "routes": list(routes),
             "series": out}
 
@@ -526,7 +543,7 @@ def project_performance(observations: Sequence[Observation], window: Window, *, 
 # checked against on every request.
 
 PAGE_SIZE = 20
-_SNAPSHOT_RE = re.compile(r"p1\.(0|[1-9][0-9]{0,15})\.[0-9a-f]{32}")
+_SNAPSHOT_RE = re.compile(r"p2\.(0|[1-9][0-9]{0,15})\.[0-9a-f]{32}\.([0-9a-f]{16})")
 _START_RE = re.compile(r"0|[1-9][0-9]{0,15}")
 _CURSOR_RE = re.compile(r"([1-9][0-9]{0,8})\.([0-9a-f]{24})")
 _KEY_RE = re.compile(r"k[0-9a-f]{32}")
@@ -566,6 +583,12 @@ def snapshot_cut(token: str, now_ms: int) -> int:
     return int(match.group(1))
 
 
+def snapshot_scope(token: str) -> Optional[str]:
+    """The `scope_digest` part of a snapshot token (``None`` when malformed)."""
+    match = _SNAPSHOT_RE.fullmatch(token)
+    return match.group(2) if match is not None else None
+
+
 def start_ms(raw: str) -> int:
     if _START_RE.fullmatch(raw) is None:
         raise ValueError("start_ms must be an unsigned decimal bucket start in milliseconds.")
@@ -591,11 +614,15 @@ def _cursor(binding: Sequence[Any], contributors: Sequence[Contributor], offset:
     return f"{offset}.{_cursor_digest(binding, offset, contributors[offset - 1].key)}"
 
 
+def valid_cursor(raw: str) -> bool:
+    match = _CURSOR_RE.fullmatch(raw)
+    return match is not None and int(match.group(1)) % PAGE_SIZE == 0
+
+
 def cursor_offset(cursor: str, binding: Sequence[Any], contributors: Sequence[Contributor]) -> int:
     """The page start of a cursor this exact selection emitted (a boundary with remaining rows); ``ValueError``."""
-    match = _CURSOR_RE.fullmatch(cursor)
-    offset = int(match.group(1)) if match is not None else 0
-    if match is None or offset % PAGE_SIZE or _cursor(binding, contributors, offset) != cursor:
+    offset = int(cursor.split(".", 1)[0]) if valid_cursor(cursor) else 0
+    if not offset or _cursor(binding, contributors, offset) != cursor:
         raise ValueError("cursor must be a next_cursor served for this snapshot, metric and start_ms.")
     return offset
 
