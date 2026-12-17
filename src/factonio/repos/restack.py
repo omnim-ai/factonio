@@ -37,6 +37,7 @@ from .git_ops import (
     verify_commit,
 )
 from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, is_github, repo_forge, repo_identity
+from .pause_gate import forge_pause_refusal
 from .pr_gate import fetch_head_branch_quietly, inspect_pr_gate
 from .registry import registered_checkout
 
@@ -202,7 +203,9 @@ def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optio
                     card_id: Optional[str], actor: Optional[str]) -> None:
     from ..trail import record_transition
 
-    if result.get("conflict"):
+    if result.get("refused"):
+        outcome = "refused"
+    elif result.get("conflict"):
         outcome = "conflict"
     elif not result.get("ok"):
         outcome = "error"
@@ -513,6 +516,25 @@ def _cleanup_restack_worktree(cwd: Path, tmp_root: Path, wt: Path) -> None:
     _facade._run_git(["worktree", "prune"], cwd=cwd)
 
 
+def _paused_restack(repo_spec: str, pr_number: int, dry_run: bool, *, workstream: Optional[str],
+                    card_id: Optional[str], actor: Optional[str]) -> Optional[dict[str, Any]]:
+    """A restack refused by the pause gate (`forge_pause_refusal`) before any Git or forge call, with its refused
+    ``restack_change`` row against the paused Workstream; ``None`` when the restack may proceed."""
+    entry = get_repo(repo_spec)
+    try:
+        full_repo, slug = (str(entry["repo"]), str(entry.get("slug") or "")) if entry else normalize_repo(repo_spec)
+    except ValueError:  # an unparseable spec: no Build Card can have recorded it, and the forge read refuses it
+        full_repo, slug = str(repo_spec), str(repo_spec)
+    paused = forge_pause_refusal(workstream, full_repo, pr_number, "restacking")
+    if paused is None:
+        return None
+    result = {**_initial_restack_result({}, full_repo, pr_number, dry_run), "refused": True, "error": paused["error"],
+              "workstream": paused["workstream"], **({"blocked_by": paused["blocked_by"]} if "blocked_by" in paused
+                                                     else {})}
+    _record_restack(result, repo_slug=slug, workstream=paused["workstream"], card_id=card_id, actor=actor)
+    return result
+
+
 def restack_pr(
     repo_spec: str,
     pr_number: int,
@@ -542,10 +564,16 @@ def restack_pr(
     A conflict aborts cleanly unless every conflicting file is generated and the operator configured a
     ``generated_rebuild_command`` for the repo; then the command rebuilds them under fail-closed guards
     (see `repos.generated`) and the rebase continues, always forcing re-verification.
+
+    While the Workstream (``workstream``, else each one whose Build Card recorded the Change) is paused, or its state
+    is unknown, it refuses before any Git or forge call (``refused: True``; ``blocked_by: state_unknown`` when unknown).
     """
     pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha = _validate_restack_args(
         pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha,
     )
+    paused = _paused_restack(repo_spec, pr_number, dry_run, workstream=workstream, card_id=card_id, actor=actor)
+    if paused is not None:
+        return paused
 
     gate = inspect_pr_gate(repo_spec, pr_number, check_trunk_drift=False, record_trail=False)
     entry, cwd = registered_checkout(repo_spec)
