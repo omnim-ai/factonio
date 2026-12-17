@@ -343,7 +343,8 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
     projection's `unit_history.shared`)."""
     if (change := change_view(unit, facts)) is None and unit["merged"]:
         unit = {**unit, "merged": False}  # no servable Change to rest it on: never claim merged (fail closed)
-    gate, rounds = unit_gate_snapshot(unit, facts.meta.get("change_gates")), unit_rounds(unit["cards"]) if rounds is None else rounds
+    gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
+    rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
     flow, roots = stage_flow(unit, gate, facts.attempts, rounds), facts.host_roots
     history = unit_history.unit_history(
         unit, rounds, flow, runs=facts.runs, review=unit["specialist_review"], max_retries=facts.meta.get("max_retries"),
@@ -442,7 +443,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     rounds = [unit_rounds(u["cards"]) for u in units]  # each unit's rounds, read by its actions and its detail
     reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts)} for u in units]  # holds its land action
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r)} for u, r in zip(reviewed, rounds, strict=True)]
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r)}
+        for u, r in zip(reviewed, rounds, strict=True)]
     closed = summary["closed"] is True
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
@@ -457,7 +459,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status], "framing": summary["framing"],
-        "units": [_unit_detail(lifecycle_unit(u, facts), facts, panels, r, index) for u, r in zip(unit_rows, rounds, strict=True)],
+        "units": [_unit_detail(lifecycle_unit(u, facts), facts, panels, r, index)
+                  for u, r in zip(unit_rows, rounds, strict=True)],
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),

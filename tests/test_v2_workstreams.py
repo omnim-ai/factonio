@@ -1338,8 +1338,9 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             for name, summary in names.items():
                 with self.subTest(name=name):
                     # Marks only: no Card, round, receipt or reviewer history outside `retry_summary.rounds`.
-                    marks = [u.pop("retry_summary") for u in summary["units"]]
-                    self.assertNotIn("rounds", json.dumps(summary))
+                    marks = [u["retry_summary"] for u in summary["units"]]
+                    self.assertNotIn("rounds", json.dumps({**summary, "units": [
+                        {k: v for k, v in u.items() if k != "retry_summary"} for u in summary["units"]]}))
                     self.assertTrue(all(m is None or set(m) == {"used", "limit", "rounds", "reruns"} for m in marks))
                     detail = self._get(client, f"/v2/workstreams/{name}").json()
                     for key in ("status", "title", "version", "framing_steps", "human_decision_count"):

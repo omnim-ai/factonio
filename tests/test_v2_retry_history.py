@@ -11,12 +11,14 @@ import time
 import unittest
 from datetime import datetime, timezone
 from typing import Any, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.projections import memo  # noqa: E402
 from factonio.projections import unit_history as uh  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 from factonio.projections.workstream_reads import load_runs  # noqa: E402
@@ -335,9 +337,10 @@ class TestStoreBackedRoutes(unittest.TestCase):
             body = ("- Repository: `acme/sample`\n- Unit: `u-1`\n## Unit\nSee https://github.com/acme/sample/pull/7 "
                     "and acme/sample#7.\n")
             with connect_closing(db_path=home / "kanban.db") as conn:
-                conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at, body) "
-                             "VALUES ('t_b', '[build] u-1', 'factonio', 'done', 'ws-r', ?, ?, ?)",
-                             (json.dumps(["factonio:build"]), int(now - 900), body))
+                for tid, ws_name in (("t_b", "ws-r"), ("t_s", "ws-s")):
+                    conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at, body) "
+                                 "VALUES (?, '[build] u-1', 'factonio', 'done', ?, ?, ?, ?)",
+                                 (tid, ws_name, json.dumps(["factonio:build"]), int(now - 900), body))
                 meta = json.dumps({"repo": "acme/sample", "pr_number": 7, "head_sha": SHA})
                 for start, outcome in ((now - 800, "crashed"), (now - 600, "completed")):
                     conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, "
@@ -348,6 +351,13 @@ class TestStoreBackedRoutes(unittest.TestCase):
                              _evidence()):
                 _log_receipt(trail, evidence, workstream="ws-r")
             _, client = _client()
+            memo.clear()
+            with mock.patch.object(ws, "_runs", wraps=ws._runs) as runs, \
+                    mock.patch.object(ws, "receipt_history_from_trail", wraps=receipt_history_from_trail) as history:
+                self.assertEqual(client.get(f"{API}/v2/workstreams").status_code, 200)
+            # One batched read each for every Workstream of the cold projection: never per Unit or per Workstream.
+            self.assertEqual((runs.call_count, history.call_count), (1, 1))
+            self.assertEqual(sorted(history.call_args.args[0]), ["ws-r", "ws-s"])
             for _ in range(2):  # repeated reads are stable
                 listing = client.get(f"{API}/v2/workstreams").json()
                 detail = client.get(f"{API}/v2/workstreams/ws-r").json()
