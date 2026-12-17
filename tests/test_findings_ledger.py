@@ -1,6 +1,7 @@
 """Unit `findings-ledger`: the pure-core ledger (ids, lanes, rounds, kinds, statuses, the Behavior barrier), the generated
 `## Findings Ledger` on every Retry Build Card, the complete-round precondition, the implicit Unit's Retry budget, and
-the Verify handoff rules (`complete-verify-reports`; its Card and hook shell is tests/test_verify_reports.py)."""
+the Verify handoff rules (`complete-verify-reports`; its Card and hook shell is tests/test_verify_reports.py), and the
+non-code-only and recurrence rules (`non-code-findings`; shells in tests/test_non_code_findings.py)."""
 
 from __future__ import annotations
 
@@ -397,6 +398,34 @@ class TestImplicitUnitRetrySummary(unittest.TestCase):
         self.assertEqual(implicit["by_unit"][None]["unit"], None)
         self.assertEqual(summarize_unit_retries(tasks, runs, max_retries=3, implicit_unit=1)["by_unit"].keys(),
                          legacy["by_unit"].keys())
+
+
+class TestNewestRoundEvidence(unittest.TestCase):
+    """What the Retry limit may assess: the Unit's Build Cards and whether its newest round has any evidence."""
+
+    def test_unit_builds_are_the_units_build_cards_in_card_order_archived_too(self):
+        tasks = [card("t_b2", "build", 3, status="archived"), card("t_b1", "build", 0), card("t_c", "code", 1),
+                 card("t_x", "build", 2, unit="other"), card("t_n", "build", 4, unit=None)]
+        self.assertEqual([c["id"] for c in fl.unit_builds(tasks, "u1")], ["t_b1", "t_b2"])
+        self.assertEqual([c["id"] for c in fl.unit_builds(tasks, None)], ["t_n"])
+        self.assertEqual(fl.unit_builds(None, "u1"), [])
+
+    def test_only_a_completed_verdict_or_receipt_of_the_newest_round_counts(self):
+        tasks, runs = round_one()
+        self.assertTrue(fl.newest_round_has_evidence(tasks, runs, [], unit="u1"))
+        self.assertFalse(fl.newest_round_has_evidence(tasks, runs, [], unit="other"))
+        running = [{**t, "status": "running"} if t["id"] != "t_b1" else t for t in tasks]
+        self.assertFalse(fl.newest_round_has_evidence(running, runs, [], unit="u1"))
+        newer = [*tasks, card("t_b2", "build", 3)]
+        self.assertFalse(fl.newest_round_has_evidence(newer, runs, [], unit="u1"))
+        self.assertTrue(fl.newest_round_has_evidence(newer, runs, [receipt("d_1", "fail", ["x"], card_id="t_b2", head=SHA2)],
+                                                     unit="u1"))
+        for other in (receipt("d_2", "fail", ["x"], card_id="t_b1"), receipt("d_3", "fail", ["x"], card_id="t_b2",
+                                                                              unit="other")):
+            with self.subTest(receipt=other["id"]):
+                self.assertFalse(fl.newest_round_has_evidence(newer, runs, [other], unit="u1"))
+        self.assertFalse(fl.newest_round_has_evidence(tasks[1:], runs, [], unit="u1"))  # no Build: nothing to assess
+        self.assertFalse(fl.newest_round_has_evidence(tasks, None, None, unit="u1"))
 
 
 def tied(cid: str, kind: str, seq: Optional[int], *, header: str = "", parents: tuple[str, ...] = ()) -> dict[str, Any]:
@@ -1162,6 +1191,111 @@ class TestPriorFindingsSection(unittest.TestCase):
         self.assertEqual([line for line in section.splitlines() if line.startswith("`")],
                          [fl.render_prior_line(entry), fl.render_prior_line(bare)])
         self.assertTrue(fl.render_prior_findings([]).endswith("\n\nnone\n"))
+
+
+# --- Non-code findings: never a Build Retry; recurrences and their fix records (shells: test_non_code_findings) ---
+
+NC_SCENARIO = {"rule": "r", "kind": "scenario", "severity": "blocking", "input": "i", "observed": "o", "expected": "e"}
+NC_CODE = {"rule": "c", "kind": "code", "severity": "blocking", "input": "i", "observed": "o", "expected": "e"}
+
+
+def nc_first_round(finding: dict[str, Any] = NC_SCENARIO, verdict: str = "inconclusive"
+                   ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Round 1: Code Check `pass`, Behavior Check `t_b1` with one finding."""
+    tasks = [card("t_i1", "build", 0), card("t_c1", "code", 1), card("t_b1", "behavior", 2)]
+    return tasks, {"t_c1": [run("pass", [])], "t_b1": [run(verdict, [finding])]}
+
+
+def nc_reverified(*marks: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Round 1 plus one re-verifying Behavior Check `t_b<n>` per mark, each reporting `t_b1#1` with that status."""
+    tasks, runs = nc_first_round()
+    for n, mark in enumerate(marks, start=2):
+        tasks.append(card(f"t_b{n}", "behavior", n + 1))
+        runs[f"t_b{n}"] = [run("inconclusive" if mark == "open" else "pass", [], prior_findings=[status("t_b1#1", mark)])]
+    return tasks, runs
+
+
+def nc_fix_row(*tokens: Any, unit: Optional[str] = "u1", fix: Any = "rewrote the scenario", **over: Any) -> dict[str, Any]:
+    evidence = {**({"unit": unit} if unit is not None else {}), "resolves": list(tokens), "fix": fix}
+    return {"id": "d_fix", "decision": "verification_fix", "evidence": {**evidence, **over}}
+
+
+class TestNonCodeOnly(unittest.TestCase):
+    def test_open_non_code_findings_without_open_code_are_listed(self):
+        ledger = fl.build_findings_ledger(*nc_first_round(), [], unit="u1")
+        self.assertEqual(fl.open_non_code_only(ledger), ["t_b1#1"])
+
+    def test_an_open_code_finding_lets_the_build_carry_both_groups(self):
+        tasks, runs = nc_first_round()
+        runs["t_c1"] = [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])]
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        self.assertEqual(fl.open_non_code_only(ledger), [])
+        groups = fl.ledger_groups(ledger)
+        self.assertEqual(([e["id"] for e in groups[fl.GROUP_OPEN_CODE]], [e["id"] for e in groups[fl.GROUP_OPEN_NON_CODE]]),
+                         (["t_c1#1"], ["t_b1#1"]))
+
+    def test_fixed_or_code_kind_findings_are_not_non_code_only(self):
+        self.assertEqual(fl.open_non_code_only(fl.build_findings_ledger(*nc_reverified("fixed"), [], unit="u1")), [])
+        legacy = fl.build_findings_ledger(*nc_first_round({"rule": "r", "kind": "bogus"}, "reject"), [], unit="u1")
+        self.assertEqual(fl.open_non_code_only(legacy), [])  # an invalid kind reads as code (fail closed)
+        self.assertEqual(fl.open_non_code_only({"entries": []}), [])
+
+
+class TestRecurrences(unittest.TestCase):
+    def test_a_first_occurrence_is_never_a_recurrence(self):
+        self.assertEqual(fl.non_code_recurrences(*nc_first_round(), unit="u1"), [])
+
+    def test_each_later_same_lane_verdict_listing_it_open_is_one_token(self):
+        self.assertEqual(fl.non_code_recurrences(*nc_reverified("open"), unit="u1"), ["t_b1#1@t_b2"])
+        self.assertEqual(fl.non_code_recurrences(*nc_reverified("open", "fixed", "open"), unit="u1"),
+                         ["t_b1#1@t_b2", "t_b1#1@t_b4"])
+        self.assertEqual(fl.non_code_recurrences(*nc_reverified("fixed"), unit="u1"), [])
+
+    def test_code_findings_other_lanes_and_other_units_never_recur(self):
+        tasks, runs = nc_first_round(NC_CODE, "reject")
+        tasks.append(card("t_b2", "behavior", 3))
+        runs["t_b2"] = [run("reject", [], prior_findings=[status("t_b1#1", "open")])]
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+        tasks, runs = nc_first_round()
+        tasks.append(card("t_c2", "code", 3))
+        runs["t_c2"] = [run("reject", [], prior_findings=[status("t_b1#1", "open")])]
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+        self.assertEqual(fl.non_code_recurrences(*nc_reverified("open"), unit="u2"), [])
+
+    def test_only_a_completed_later_verdict_makes_a_recurrence(self):
+        tasks, runs = nc_reverified("open")
+        for state in ("running", "blocked", "ready", "cancelled"):
+            tasks[-1] = {**tasks[-1], "status": state}
+            with self.subTest(state=state):
+                self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+        tasks[-1] = {**tasks[-1], "status": "archived"}
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), ["t_b1#1@t_b2"])
+
+    def test_a_same_panel_sibling_never_makes_a_recurrence(self):
+        tasks, runs = nc_first_round()
+        panel = "- Verification panel: `vp_a` (rigor=`high`, vendor=`{}`, model=`m`)\n"
+        tasks[2] = card("t_b1", "behavior", 2, header=panel.format("x"))
+        tasks.append(card("t_b2", "behavior", 3, header=panel.format("y")))
+        runs["t_b2"] = [run("inconclusive", [], prior_findings=[status("t_b1#1", "open")])]
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+
+
+class TestFixRecords(unittest.TestCase):
+    def test_only_exact_tokens_with_a_non_blank_fix_of_the_same_unit_resolve(self):
+        self.assertEqual(fl.resolved_recurrences([nc_fix_row("t_b1#1@t_b2", "t_b1#1@t_b3 ")], "u1"),
+                         {"t_b1#1@t_b2", "t_b1#1@t_b3 "})
+        for row in (nc_fix_row("t_b1#1@t_b2", fix=" "), nc_fix_row("t_b1#1@t_b2", fix=None),
+                    nc_fix_row("t_b1#1@t_b2", unit="u2"), nc_fix_row("t_b1#1@t_b2", unit=None),
+                    nc_fix_row(resolves="t_b1#1@t_b2"), {**nc_fix_row("t_b1#1@t_b2"), "decision": "note"},
+                    {"decision": "verification_fix", "evidence": "{}"}, "row"):
+            with self.subTest(row=row):
+                self.assertEqual(fl.resolved_recurrences([row], "u1"), frozenset())
+        self.assertEqual(fl.resolved_recurrences([nc_fix_row("x", 3, None)], "u1"), {"x"})
+        self.assertEqual(fl.resolved_recurrences(None, "u1"), frozenset())
+
+    def test_an_omitted_unit_resolves_for_the_implicit_unit(self):
+        self.assertEqual(fl.resolved_recurrences([nc_fix_row("t_b1#1@t_b2", unit=None)], None), {"t_b1#1@t_b2"})
+        self.assertEqual(fl.resolved_recurrences([nc_fix_row("t_b1#1@t_b2")], None), frozenset())
 
 
 if __name__ == "__main__":

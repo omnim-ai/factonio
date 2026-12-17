@@ -846,8 +846,7 @@ class TestServedUnitTruth(unittest.TestCase):
 
     def test_live_running_and_gate_wait_activity_outrank_a_closed_change(self):
         closed = {"change_gates": [_gate() | {"state": "closed"}]}
-        pending = {"repo": "acme/api", "target_mode": "pr", "pr_number": 7, "status": "pending", "ts": T0 + 100,
-                   "head_sha": SHA}  # every recorded receipt names its exact head (`live_progress.public_gate`)
+        pending = {"repo": "acme/api", "target_mode": "pr", "pr_number": 7, "status": "pending", "ts": T0 + 100, "head_sha": SHA}
         for state, cards, meta, want in (
                 ("running", [_card("t_b1", "build", "running", T0, pr=_pr())], closed, "running"),
                 ("gate_wait", _verified_pr_unit(), {**closed, "mechanical_verifications": [pending]}, "running"),
@@ -1338,10 +1337,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(names[enrichment.OTHER]["status"], "waiting")
             for name, summary in names.items():
                 with self.subTest(name=name):
-                    marks = [u["retry_summary"] for u in summary["units"]]
-                    bare = [{k: v for k, v in u.items() if k != "retry_summary"} for u in summary["units"]]
-                    self.assertNotIn("rounds", json.dumps({**summary, "units": bare}))
-                    self.assertTrue(all(m is None or set(m) == {"used", "limit", "rounds", "reruns"} for m in marks))
+                    self.assertNotIn("rounds", json.dumps({**summary, "units": [{k: v for k, v in u.items() if k != "retry_summary"} for u in summary["units"]]}))
+                    self.assertTrue(all(u["retry_summary"] is None or set(u["retry_summary"]) == {"used", "limit", "rounds", "reruns"} for u in summary["units"]))
                     detail = self._get(client, f"/v2/workstreams/{name}").json()
                     for key in ("status", "title", "version", "framing_steps", "human_decision_count"):
                         self.assertEqual(detail[key], summary[key])
@@ -1447,7 +1444,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}", limit="1")
             self.assertEqual(res.status_code, 422)
 
-    def test_unreadable_stores_fail_closed_with_503(self):
+    def test_unreadable_stores_fail_closed_with_503_and_an_unreadable_trail_reads_paused_null(self):
         for store in ("kanban", "trail", "repos"):
             with self.subTest(store=store), _home() as home:
                 enrichment = _seed(home)
@@ -1464,7 +1461,11 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     path.write_text("{not json", encoding="utf-8")
                 for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}"):
                     res = client.get(f"{API}{route}")
-                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                    if store == "trail":  # no readable Decision Trail: the Workstream renders, its pause state unknown
+                        view = res.json()["workstreams"][0] if route == "/v2/workstreams" else res.json()
+                        self.assertEqual((res.status_code, view["workstream"], view["paused"]), (200, enrichment.WORKSTREAM, None))
+                    else:
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                     self.assertNotIn(str(home), res.text)
 
     def test_barrier_terms_and_host_paths_never_leave(self):
@@ -1584,7 +1585,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         enrichment = _seed(home)
         trail.log_decision("start_workstream", workstream=enrichment.OTHER, why="Other work plan",
                            evidence={"spec": "spec.md"})  # audit-clean: no audit finding turns it needs_you
-        _, client = _client()
+        api, client = _client()
         path = f"/v2/workstreams/{enrichment.OTHER}"
         before = self._get(client, path).json()
         memo.clear()
@@ -1608,7 +1609,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             if holder is not None:
                 holder.execute("SELECT count(*) FROM tasks").fetchone()
             with mock.patch.object(ws.metrics, "thread_cards", side_effect=write_then_read), \
-                    mock.patch("sqlite3.connect", side_effect=counting):
+                    mock.patch.object(api._orchestrator, "detail_pause_fields", return_value={}), \
+                    mock.patch("sqlite3.connect", side_effect=counting):  # the read model's own reads (not owner status's)
                 during = self._get(client, path).json()
         after = self._get(client, path).json()
         self.assertNotEqual(after["version"], before["version"])
@@ -1991,8 +1993,7 @@ def enrichment_snapshot(home: Any) -> dict[str, bytes]:
 
 
 def _changed(before: dict[str, bytes], after: dict[str, bytes], ignore: tuple[str, ...] = ()) -> set[str]:
-    return {k for k in set(before) | set(after) if before.get(k) != after.get(k)
-            and not k.endswith(("-wal", "-shm")) and k not in ignore}
+    return {k for k in set(before) | set(after) if before.get(k) != after.get(k) and not k.endswith(("-wal", "-shm")) and k not in ignore}
 
 
 if __name__ == "__main__":

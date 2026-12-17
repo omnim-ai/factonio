@@ -355,6 +355,14 @@ def _receipt_entries(receipts: Sequence[Mapping[str, Any]], cards: Sequence[Mapp
 # --- Assembly and rendering --------------------------------------------------------------------------------------
 
 
+def _unit_rounds(tasks: Any, runs_by_task: Any, unit: Optional[str]
+                 ) -> tuple[Mapping[Any, Any], list[dict[str, Any]], dict[str, int]]:
+    """The runs, the Unit's Cards in Kanban Card order and each Card's round number."""
+    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
+    cards = board_order(unit_cards(tasks, unit))
+    return runs, cards, _round_numbers(cards)
+
+
 def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str],
                           restricted_names: Optional[Sequence[str]] = ()) -> dict[str, Any]:
     """``{unit, entries}``: one entry ``{id, lane, round, head_sha, kind, rule, status, details}`` per finding.
@@ -363,13 +371,28 @@ def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit:
     oldest first, ``restricted_names`` the basenames of its hidden scenario files (``None``: unknown). Entries list
     Verify Card findings in card order, then receipt findings in receipt order.
     """
-    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
-    cards = board_order(unit_cards(tasks, unit))
-    rounds = _round_numbers(cards)
+    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
     verdicts = _verdicts(cards, runs, rounds)
     entries = [e for source in verdicts for e in _card_entries(source, verdicts, rounds, restricted_names)]
     entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, rounds)
     return {"unit": unit, "entries": entries}
+
+
+def unit_builds(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
+    """The Unit's Build Cards (archived too), oldest first in Kanban Card order (`board_order`)."""
+    return [c for c in board_order(unit_cards(tasks, unit)) if c["phase"] == "build"]
+
+
+def newest_round_has_evidence(tasks: Any, runs_by_task: Any, receipts: Any, *, unit: Optional[str]) -> bool:
+    """Does the round of the Unit's newest Build hold a completed Verdict or a Mechanical Verification receipt?"""
+    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
+    newest = max((rounds[str(c["id"])] for c in cards if c["phase"] == "build"), default=None)
+    if newest is None:
+        return False
+    if any(v["completed"] and v["round"] == newest for v in _verdicts(cards, runs, rounds)):
+        return True
+    heads = _build_heads(cards, runs, rounds)
+    return any(_receipt_round(r, cards, rounds, heads) == newest for r in unit_receipts(receipts, unit))
 
 
 def ledger_groups(ledger: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -671,3 +694,44 @@ def verify_handoff_message(failures: Sequence[str]) -> str:
     lines = "\n".join(f"- {line}" for line in failures)
     return (f"{VERIFY_HANDOFF_PREFIX} {len(failures)} check(s) failed.\n{lines}\n"
             "Fix each one in the kanban_complete metadata, then call kanban_complete again.")
+
+
+# --- Non-code findings: never a Build Retry; a recurrence blocks Verify until its fix record -----------------------
+
+VERIFICATION_FIX = "verification_fix"
+
+
+def open_non_code_only(ledger: Mapping[str, Any]) -> list[str]:
+    """Ids of the ledger's open ``scenario`` / ``verification`` findings when it has no open ``code`` finding (a Build
+    cannot fix them), else ``[]``."""
+    groups = ledger_groups(ledger)
+    return [] if groups[GROUP_OPEN_CODE] else [e["id"] for e in groups[GROUP_OPEN_NON_CODE]]
+
+
+def _non_code_findings(verdicts: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], str]]:
+    return [(v, f"{v['card_id']}#{n}") for v in verdicts for n, item in enumerate(_findings(v["meta"]), start=1)
+            if _kind(item) != "code"]
+
+
+def non_code_recurrences(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[str]:
+    """Every ``F@C`` token of ``unit``: a non-code finding ``F`` listed ``open`` in the ``prior_findings`` of a later
+    completed (``done`` / ``archived``) Verdict ``C`` of the same lane (Card order, outside ``F``'s panel), the same
+    deciders `_verify_status` counts; a reopened Card counts again once it completes. A first occurrence is never a
+    token."""
+    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
+    verdicts = [v for v in _verdicts(cards, runs, rounds) if v["completed"]]
+    return [f"{fid}@{later['card_id']}" for source, fid in _non_code_findings(verdicts) for later in verdicts
+            if _decides_after(later, source) and _prior_mark(later["meta"], fid) == "open"]
+
+
+def resolved_recurrences(rows: Any, unit: Optional[str]) -> frozenset[str]:
+    """The ``F@C`` tokens resolved by ``unit``'s ``verification_fix`` rows: each row resolves exactly the string tokens
+    in its evidence ``resolves`` list, only with a non-blank ``fix`` (evidence ``unit`` omitted: the implicit Unit)."""
+    resolved: set[str] = set()
+    for row in (r for r in (rows if isinstance(rows, (list, tuple)) else []) if isinstance(r, Mapping)):
+        evidence = _receipt_evidence(row)
+        tokens = evidence.get("resolves")
+        if row.get("decision") == VERIFICATION_FIX and evidence.get("unit") == unit \
+                and _nonblank(evidence.get("fix")) and isinstance(tokens, list):
+            resolved.update(t for t in tokens if isinstance(t, str))
+    return frozenset(resolved)
