@@ -729,7 +729,8 @@ class _WorkstreamFieldsV2(_Wire):
     version: str
     human_decision_count: Optional[int] = Field(ge=0)  # unsuperseded `GET /v2/trail?preset=human` rows of the ws
     framing_steps: list[FramingStepV2]  # exactly Define, then Design
-    dependency_plan: Optional[DependencyPlanV2] = None  # null: no usable Task DAG; absent from an older backend
+    # null: no usable Task DAG or its node count is not planned_units; absent from an older backend
+    dependency_plan: Optional[DependencyPlanV2] = None
 
     @model_validator(mode="after")
     def _workstream_consistent(self) -> "_WorkstreamFieldsV2":
