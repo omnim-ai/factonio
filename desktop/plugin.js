@@ -12716,7 +12716,7 @@ function Summary({ ctx, detail, pause, panel, offered, taxonomy }) {
       /* @__PURE__ */ jsx48("div", {
         className: "fc2-pause-foot",
         children: /* @__PURE__ */ jsx48(NavLink, {
-          href: pageHref({ tab: "ledger", workstream: detail.workstream }),
+          href: pause.review_href,
           children: "Open the full review"
         })
       }, "f")
@@ -12744,7 +12744,6 @@ function ResumeGroups({ detail, r, taxonomy }) {
     }, "u") : null,
     r.invalidated.length > 0 ? /* @__PURE__ */ jsx48(Group, {
       title: `Out of date · ${r.invalidated.length}`,
-      note: "Not run: the commit it was held for is no longer the branch head.",
       children: /* @__PURE__ */ jsx48("ul", {
         className: "fc2-cards",
         children: r.invalidated.map((i) => /* @__PURE__ */ jsxs42("li", {

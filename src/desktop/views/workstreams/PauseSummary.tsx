@@ -140,7 +140,7 @@ function Summary({ ctx, detail, pause, panel, offered, taxonomy }: SummaryProps)
     {panel.confirm === 'resume' ? <PauseConfirm key="c" action={resume} title={detail.title} eligible={offered === 'resume'} onDone={panel.done} onCancel={panel.cancel} /> : null}
     <p key="s">{'No new card starts, and Factonio publishes and lands nothing, until you resume.'}</p>
     <PauseGroups key="g" ctx={ctx} pause={pause} titles={cardTitles(detail)} taxonomy={taxonomy} />
-    <div key="f" className="fc2-pause-foot"><NavLink href={pageHref({ tab: 'ledger', workstream: detail.workstream })}>{'Open the full review'}</NavLink></div>
+    <div key="f" className="fc2-pause-foot"><NavLink href={pause.review_href}>{'Open the full review'}</NavLink></div>
   </section>
 }
 
@@ -151,7 +151,7 @@ function ResumeGroups({ detail, r, taxonomy }: Omit<ResultProps, 'onClose'>) {
   const groups = [
     r.released.length > 0 ? <Group key="r" title={`Released \u00b7 ${r.released.length}`} note="Held during the pause; starting now."><TitledRows ids={r.released} titles={titles} /></Group> : null,
     r.unblocked.length > 0 ? <Group key="u" title={`Unblocked \u00b7 ${r.unblocked.length}`} note="Stopped by the pause; ready to run again."><TitledRows ids={r.unblocked} titles={titles} /></Group> : null,
-    r.invalidated.length > 0 ? <Group key="o" title={`Out of date \u00b7 ${r.invalidated.length}`} note="Not run: the commit it was held for is no longer the branch head.">
+    r.invalidated.length > 0 ? <Group key="o" title={`Out of date \u00b7 ${r.invalidated.length}`}>
       <ul className="fc2-cards">{r.invalidated.map(i => <li key={i.card_id} className="fc2-card" data-id={i.card_id}>
         {titles.has(i.card_id) ? <span key="t" className="fc2-card-title">{titles.get(i.card_id)}</span> : null}
         <span key="r" className="fc2-pause-reason">{i.reason}</span>

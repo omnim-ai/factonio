@@ -826,7 +826,7 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
   const PAUSE_CAPS = [...CAPS, 'workstream_pause', 'workstream_resume']
   const TAX = { ...TAXONOMY, decision_types: [{ code: 'publish_change', label: 'Change published' }], card_phases: [{ code: 'verify-code', label: 'Code Check' }] }
   const PAUSE = {
-    decision_id: 'd_p1', paused_at_ms: NOW - 12 * 60_000, actor: 'tozes', why: null, pending_decisions: 2, review_href: `/v2/workstreams/${WS}`,
+    decision_id: 'd_p1', paused_at_ms: NOW - 12 * 60_000, actor: 'tozes', why: null, pending_decisions: 2, review_href: `/factonio?tab=ledger&preset=flagged&workstream=${WS}`,
     running: [{ card_id: 't_build2', phase: 'build', title: 'Build round 2', branch: 'feat/retry-budget', head_sha: '5b7d3f0123456789' }],
     held: ['t_code1', 't_gone1', 't_gone2'],
     forge_operations: [{ card_id: 't_build1', kind: 'publish_change', url: 'https://forge.example/acme/api/pull/42', head_sha: 'abcdef0123456789' },
@@ -911,7 +911,8 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
     expect(findAll(sum, byAttr('data-action', 'open-forge')).length).toBe(1)
     fire(act(sum, 'open-forge'))
     const review = get(get(sum, hasCls('fc2-pause-foot')), n => n.type === 'a')
-    expect([normText(review), review.props['href']]).toEqual(['Open the full review ↗', `/factonio?tab=ledger&workstream=${WS}`])
+    // Exactly the served route, filters included: the Desktop builds no review URL of its own.
+    expect([normText(review), review.props['href']]).toEqual(['Open the full review ↗', PAUSE.review_href])
     // The menu offers Resume, not Pause.
     fire(act(head(m), 'ws-menu'))
     expect(findAll(head(m), byAttr('role', 'menuitem')).map(h => normText(h.node))).toEqual(['Resume', 'Archive'])
@@ -945,11 +946,22 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
     expect(result.props['role']).toBe('status')
     expect(normText(result)).toBe('Resumed Close No approval was given. 2 decisions are still waiting in Needs you.'
       + ' Released · 2 [verify-code] t_code1 and 1 other card Held during the pause; starting now.'
-      + ' Out of date · 1 [build] t_build1 The branch head moved from abcdef0 to 9f8e7d6. Not run: the commit it was held for is no longer the branch head.'
+      + ' Out of date · 1 [build] t_build1 The branch head moved from abcdef0 to 9f8e7d6.'
       + ' Started · 1 Code Check Verification for the current branch head. Next steps Land change 42 when its checks pass. All in Ledger ↗')
     expect(get(result, n => n.type === 'a').props['href']).toBe(`/factonio?tab=ledger&workstream=${WS}`)
     fire(act(result, 'close-result'))
     expect(find(at(m, INSPECT), byAttr('data-state', 'resumed'))).toBeNull()
+  })
+
+  test('an out-of-date check at an unchanged head shows its served reason, never a branch-head claim', async () => {
+    const reason = "Resume starts a fresh full Verification round for this Card's Unit and head; this Card belongs to an earlier round that never completed."
+    envP(PAUSED)
+    const m = mountArea('page', { rest: owner(() => ({ ...RESUMED, released: [], started: [], invalidated: [{ card_id: 't_build1', reason }] })) })
+    fire(act(summaryOf(at(m, INSPECT)), 'resume'))
+    fire(act(at(m, INSPECT), 'confirm-resume'))
+    await tick()
+    const group = get(get(at(m, INSPECT), byAttr('data-state', 'resumed')), hasCls('fc2-stage-group'))
+    expect(normText(group)).toBe(`Out of date · 1 [build] t_build1 ${reason}`)
   })
 
   test('a repeated or empty resume says so, without groups', async () => {
