@@ -13,18 +13,18 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import duration_or_none
-from ..metrics.workstream_summary import chrono_key, norm_phase, ts_seconds, verdict_tone
+from ..metrics.workstream_summary import card_target_heads, chrono_key, norm_phase, ts_seconds, verdict_tone
 from ..metrics.workstream_summary.core import num_or_zero
 from ..metrics.workstream_summary.holds import receipt_status, unit_checks, unit_receipts
 from ..verification.panel import summarize_unit_retries
-from .workstream_units import CARD_STAGE, CHECK_STAGE, QUEUED, Card, fold_verify, mv_receipt, round_verdicts
+from .workstream_units import (
+    CARD_STAGE, CHECK_STAGE, QUEUED, Card, fold_verify, governing_checks, mv_receipt, round_verdicts, superseded_ids,
+)
 
 Run = Mapping[str, Any]  # one kanban run of a Card: ``started_at``, ``ended_at``, ``outcome`` (+ budget evidence)
 Runs = Mapping[str, Sequence[Run]]  # card id -> its runs, oldest first
 
-BUILTIN_CHECKS: tuple[str, ...] = ("verify-code", "verify-behavior")
 # Served ``(label, tone)`` of an earlier run by its recorded kanban outcome (never its error text).
 RUN_WORDS: dict[str, tuple[str, str]] = {
     "completed": ("Done", "ok"), "blocked": ("Blocked", "bad"), "crashed": ("Crashed", "bad"),
@@ -62,20 +62,6 @@ def earlier_runs(runs: Sequence[Run], status: Any) -> list[dict[str, Any]]:
     return out
 
 
-def superseded_ids(rnd: Sequence[Card]) -> frozenset[str]:
-    """Ids of the round's non-Panel built-in check Cards replaced by a later non-Panel Card of the same check in the
-    same round (``rnd`` oldest first, as `unit_rounds` orders it); Panel lanes never replace or are replaced."""
-    later: set[str] = set()
-    out: set[str] = set()
-    for card in reversed(rnd):
-        phase = norm_phase(card)
-        if phase in BUILTIN_CHECKS and not card.get("panel_id"):
-            if phase in later:
-                out.add(str(card.get("id")))
-            later.add(str(phase))
-    return frozenset(out)
-
-
 # --- Mechanical Verification receipts per round -----------------------------------------------------------------
 
 
@@ -93,14 +79,8 @@ def mechanical_run(receipt: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def card_heads(cards: Sequence[Card]) -> frozenset[str]:
-    """Every full head SHA the cards' ``pr`` / ``local_target`` record (lowercase)."""
-    heads = set()
-    for card in cards:
-        for target in (card.get("pr"), card.get("local_target")):
-            sha = target.get("head_sha") if isinstance(target, Mapping) else None
-            if isinstance(sha, str) and FULL_SHA_RE.fullmatch(sha.lower()):
-                heads.add(sha.lower())
-    return frozenset(heads)
+    """Every full head SHA the cards' ``pr`` / ``local_target`` record (lowercase, `card_target_heads`)."""
+    return frozenset().union(*(card_target_heads(c) for c in cards))
 
 
 def _round_starts(rounds: Sequence[Sequence[Card]]) -> list[float]:
@@ -182,10 +162,10 @@ def fold_marks(states: Sequence[Optional[str]]) -> str:
     return "pass" if "pass" in present and set(present) <= {"pass", "skipped"} else "pending"
 
 
-def verify_state(rnd: Sequence[Card], superseded: frozenset[str]) -> str:
-    """AI Verification of one settled earlier round from its governing (unsuperseded) check Cards, fail closed per
-    phase (`round_verdicts`)."""
-    verify = [c for c in rnd if norm_phase(c) != "build" and str(c.get("id")) not in superseded]
+def verify_state(rnd: Sequence[Card]) -> str:
+    """AI Verification of one settled earlier round from its `governing_checks` (the selection the current round's
+    `stage_flow` folds), fail closed per phase (`round_verdicts`)."""
+    verify = governing_checks(rnd)
     if not verify:
         return "pending"
     tones = {verdict_tone(v) for v in round_verdicts(verify, rnd).values()}
@@ -229,8 +209,7 @@ def specialist_marks(review: Optional[Mapping[str, Any]], rounds: Sequence[Seque
 
 
 def round_marks(rounds: Sequence[Sequence[Card]], flow: Sequence[Mapping[str, Any]],
-                mechanical: Sequence[Optional[Mapping[str, Any]]], review: Optional[Mapping[str, Any]],
-                superseded: Sequence[frozenset[str]]) -> list[str]:
+                mechanical: Sequence[Optional[Mapping[str, Any]]], review: Optional[Mapping[str, Any]]) -> list[str]:
     """One governing mark per Build round, oldest first: the current round folds its served Build, Mechanical and AI
     Verification stages (`stage_flow`), an earlier round its own Build Card, governing receipt and check Cards;
     each with its required specialist result (`specialist_marks`)."""
@@ -243,7 +222,7 @@ def round_marks(rounds: Sequence[Sequence[Card]], flow: Sequence[Mapping[str, An
             build = rnd[0] if rnd and norm_phase(rnd[0]) == "build" else None
             mech = mechanical[index]
             states = [CARD_STAGE.get(str(build.get("status")), "pending") if build is not None else None,
-                      str(mech["state"]) if mech else "pending", verify_state(rnd, superseded[index])]
+                      str(mech["state"]) if mech else "pending", verify_state(rnd)]
         out.append(fold_marks([*states, specialist[index]]))
     return out
 
@@ -319,5 +298,5 @@ def unit_history(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], flow
     used = retry_used(rounds, runs, index.stamped)
     summary = None if used == 0 and reruns == 0 else {
         "used": used, "limit": max_retries if type(max_retries) is int and max_retries >= 0 else None,
-        "rounds": round_marks(rounds, flow, mechanical, review, superseded), "reruns": reruns}
+        "rounds": round_marks(rounds, flow, mechanical, review), "reruns": reruns}
     return UnitHistory(cards, mechanical, summary)

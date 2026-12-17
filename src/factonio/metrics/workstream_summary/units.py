@@ -229,7 +229,7 @@ def _panel_hold(panel_ids: Sequence[str], panels: Panels) -> Optional[str]:
 # --- Owner countersigns (desktop `countersign.ts` + `workstreams.ts` `countersignCoverage`) ---------------------
 
 
-def _card_heads(card: Card) -> set[str]:
+def card_target_heads(card: Card) -> set[str]:
     """The lowercase full head SHAs ``card``'s ``pr`` / ``local_target`` name (abbreviated or absent heads: none)."""
     heads = set()
     for field in ("pr", "local_target"):
@@ -285,7 +285,7 @@ def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[st
     if change is None or failing is None:
         return None
     card_ids, panel, covered = failing
-    heads = set().union(*(_card_heads(c) for c in covered))
+    heads = set().union(*(card_target_heads(c) for c in covered))
     if len(heads) > 1:
         return None
 
@@ -306,7 +306,7 @@ def countersign_target(key: str, cards: Sequence[Card], panels: Panels) -> Optio
     if change is None or failing is None:
         return None
     card_ids, panel, covered = failing
-    heads = set().union(*(_card_heads(c) for c in covered))
+    heads = set().union(*(card_target_heads(c) for c in covered))
     if len(heads) != 1:
         return None
     return {"repo": change[0], "change_id": change[1], "head_sha": heads.pop(), "verify_card_ids": card_ids,

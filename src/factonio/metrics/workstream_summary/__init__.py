@@ -53,6 +53,7 @@ from .units import (
     Scope as Scope,
     build_unit,
     card_needs_attention,
+    card_target_heads as card_target_heads,
     countersign_target as countersign_target,
     countersigned_card_ids,
     is_superseded_block,

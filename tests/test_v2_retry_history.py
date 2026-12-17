@@ -145,6 +145,22 @@ class TestRetrySummary(unittest.TestCase):
         self.assertEqual(unit["retry_summary"], {"used": 1, "limit": 3, "rounds": ["fail", "running"], "reruns": 1})
         self.assertEqual(unit["rounds"][0]["verdicts"], {"verify-code": "pass", "verify-behavior": "reject"})
 
+    def test_a_blocked_check_replaced_by_a_pass_never_governs_and_a_new_build_keeps_the_round_mark(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(), parents=["t_b1"], verdict="pass")]
+        receipt = _receipt(T0 + 50, decision="d1")
+        unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt]})
+        self.assertEqual(unit["spine"][:3], ["pass", "pass", "pass"])
+        self.assertEqual(unit["stage_flow"][2]["status"], "pass")
+        self.assertEqual(unit["retry_summary"], {"used": 0, "limit": 3, "rounds": ["pass"], "reruns": 1})
+        self.assertEqual({c["id"]: c["superseded"] for c in unit["rounds"][0]["cards"]},
+                         {"t_b1": False, "t_c1": True, "t_c2": False})
+        # The same round, once a new Build starts, keeps its mark: current and history fold one selection.
+        retried = [*cards, _card("t_b2", "build", "running", T0 + 1000, pr=_pr(head=OTHER_SHA), completed_at=None)]
+        summary = _unit(retried, receipts=[receipt], meta={"mechanical_verifications": [receipt]})["retry_summary"]
+        self.assertEqual(summary["rounds"], ["pass", "running"])
+
     def test_earlier_runs_are_safe_words_oldest_first_and_invalid_spans_are_null(self):
         runs = [_run(T0, T0 + 30, "blocked", error="/home/alice/secret traceback"), _run(T0 + 40, T0 + 20, "crashed"),
                 _run("x", T0 + 50, "spawn_failed"), _run(T0 + 60, None, None), _run(T0 + 70, T0 + 75, "mystery")]

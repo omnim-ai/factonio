@@ -220,6 +220,30 @@ def fold_verify(verify: Sequence[Card], tones: AbstractSet[Optional[str]], hold:
     return "pass" if all(c.get("status") == "done" for c in verify) and not hold else "pending"
 
 
+BUILTIN_CHECKS: tuple[str, ...] = ("verify-code", "verify-behavior")
+
+
+def superseded_ids(rnd: Sequence[Card]) -> frozenset[str]:
+    """Ids of the round's non-Panel built-in check Cards replaced by a later non-Panel Card of the same check in the
+    same round (``rnd`` oldest first, as `unit_rounds` orders it); Panel lanes never replace or are replaced."""
+    later: set[str] = set()
+    out: set[str] = set()
+    for card in reversed(rnd):
+        phase = norm_phase(card)
+        if phase in BUILTIN_CHECKS and not card.get("panel_id"):
+            if phase in later:
+                out.add(str(card.get("id")))
+            later.add(str(phase))
+    return frozenset(out)
+
+
+def governing_checks(rnd: Sequence[Card]) -> list[Card]:
+    """The round's check Cards whose status and verdict govern its AI Verification: every non-Build Card except the
+    `superseded_ids` (every Panel lane stays); the one selection the current and the historical folds share."""
+    gone = superseded_ids(rnd)
+    return [c for c in rnd if norm_phase(c) != "build" and str(c.get("id")) not in gone]
+
+
 def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
     tones = {verdict_tone(c.get("verdict")) for c in verify if not is_superseded_verdict(c, unit["cards"])}
     status = fold_verify(verify, tones, unit["panel_hold"])
@@ -228,8 +252,9 @@ def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
 
 def _ai_stage(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], attempts: Mapping[str, Attempt]
               ) -> tuple[str, Optional[int], Optional[int]]:
-    """The newest round's verify status, timed by the current attempts of its lanes in the `current_iteration`."""
-    verify = [c for c in rounds[-1] if norm_phase(c) != "build"] if rounds else []
+    """The newest round's verify status from its `governing_checks`, timed by the current attempts of its lanes in the
+    `current_iteration`."""
+    verify = governing_checks(rounds[-1]) if rounds else []
     if not verify:
         return ("skipped" if unit["merged"] else "pending"), None, None
     status = _verify_status(unit, verify)
