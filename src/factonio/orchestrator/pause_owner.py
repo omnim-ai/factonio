@@ -78,6 +78,11 @@ def refused(workstream: Any, error: str, **extra: Any) -> dict[str, Any]:
     return {"ok": False, "workstream": workstream if isinstance(workstream, str) else None, "error": error, **extra}
 
 
+def unknown_workstream(workstream: str) -> dict[str, Any]:
+    """The refusal for a Workstream with no live Card (``not_found``: the routes answer ``404``)."""
+    return refused(workstream, f"unknown workstream {workstream!r}: it has no Cards", not_found=True)
+
+
 def _clean_why(why: Any) -> Optional[str]:
     if why is None:
         return None
