@@ -4,7 +4,7 @@ Stdlib + Pydantic only (no `factonio`, no `fastapi`): `dashboard/plugin_api.py` 
 both load this file by path. Regenerate the TypeScript after any edit: `python3 tools/generate_api_types.py`.
 """
 
-from typing import Any, Final, Literal, Optional
+from typing import TYPE_CHECKING, Any, Final, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
@@ -46,12 +46,6 @@ def _non_blank(value: Optional[str], field: str) -> None:
         raise ValueError(f"{field} must be a non-blank string")
     if any(ord(ch) < 32 or ord(ch) == 0x7F for ch in value):
         raise ValueError(f"{field} must not contain NUL or control characters")
-
-
-def _ensure(model: Any, ok: bool, message: str) -> Any:  # `model_validator` tail: ``model``, else ValueError
-    if not ok:
-        raise ValueError(message)
-    return model
 
 
 def _non_blank_text(value: str, info: ValidationInfo) -> str:
@@ -484,7 +478,7 @@ class EvidenceDraftResponse(_Wire):
 
 # --- /v2 insights -----------------------------------------------------------------------------------------------
 
-_FINITE_WIRE = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+_FINITE_WIRE: ConfigDict = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
 class InsightsPassTally(_Wire):
@@ -559,19 +553,26 @@ UnitBadgeV2 = Literal["Queued", "Building", "Verifying", "Rejected", "Inconclusi
 _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_gate")
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
+if TYPE_CHECKING: from dashboard.schemas_history import EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetrySummaryV2
+with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
+
 
 def _non_negative(value: Optional[int], field: str) -> None:
     if value is not None and value < 0:
         raise ValueError(f"{field} must be a non-negative integer")
 
+
 class FramingV2(_Wire): define: Optional[str]; design: Optional[str]
+
 
 class ChangeV2(_Wire):
     forge: Optional[str]; change_id: int | str; url: Optional[str]; head_sha: Optional[str]
     state: Literal["open", "merged", "closed", "unknown"]  # as last confirmed (stored Merge Gate state or landing)
     merged_ms: Optional[int]  # the recorded landing (its governing merged `land_change` row) of a merged Change
 
+
 STATUS_LINE_MAX: Final = 80
+
 
 class UnitNeedRefV2(_Wire):
     """A needs-you `GET /v2/inbox` item a unit or a workstream's framing links to: ``item_id`` is that item's ``id``."""
@@ -579,6 +580,7 @@ class UnitNeedRefV2(_Wire):
     item_id: str; kind: InboxKindV2
 
     _text = field_validator("item_id")(staticmethod(_non_blank_text))
+
 
 class FramingActiveV2(_Wire):
     """The running Define or Design card of a workstream (live seconds = ``active_seconds + (now - anchor) / 1000``)."""
@@ -590,6 +592,7 @@ class FramingActiveV2(_Wire):
     active_seconds: Optional[int] = Field(ge=0)  # null: no recorded current attempt (no clock, never a zero)
     anchor_epoch_ms: Optional[int]
 
+
 class FramingLatestV2(_Wire):
     """The newest card of a framing step; live seconds = ``active_seconds + (now - anchor) / 1000``."""
 
@@ -600,6 +603,7 @@ class FramingLatestV2(_Wire):
     model_short: Optional[str]
     active_seconds: Optional[int] = Field(ge=0)  # null: no recorded current attempt (no clock, never a zero)
     anchor_epoch_ms: Optional[int]
+
 
 class FramingStepV2(_Wire):
     """The Define or Design stage of a workstream: ``latest`` is its newest card (live seconds as `CardV2`) and
@@ -616,10 +620,12 @@ class FramingStepV2(_Wire):
     need: Optional[UnitNeedRefV2]
     arena_count: int = Field(ge=0)
 
+
 def _check_focus(scope: str, marks: list[Optional[bool]]) -> None:
     """``in_session`` marks: all ``null`` (no ``focus_session``; always in ``session`` scope) or all set."""
     if (scope == "session" or None in marks) and any(m is not None for m in marks):
         raise ValueError("in_session is set on every row with focus_session (scope=global only), else null")
+
 
 def _check_unit_line(status_line: str, active_seconds: Optional[int], live_anchors_ms: list[int]) -> None:
     _non_blank(status_line, "status_line")
@@ -629,12 +635,6 @@ def _check_unit_line(status_line: str, active_seconds: Optional[int], live_ancho
     if live_anchors_ms != sorted(live_anchors_ms) or (active_seconds is None and live_anchors_ms):
         raise ValueError("live_anchors_ms must ascend, and be empty while active_seconds is null (no clock)")
 
-class RetrySummaryV2(_Wire):  # Build retries ``used`` of the effective ``limit`` (null: unknown, never max rounds), one mark per round, same-round ``reruns``
-    used: int = Field(ge=0); limit: Optional[int] = Field(ge=0); rounds: list[StageStatusV2] = Field(min_length=1); reruns: int = Field(ge=0)
-
-    @model_validator(mode="after")
-    def _counted(self) -> "RetrySummaryV2":
-        return _ensure(self, self.used + self.reruns > 0, "retry_summary is null when used and reruns are both zero")
 
 class _UnitFieldsV2(_Wire):
     """The leading fields a unit summary row and a unit detail share, in wire order (merged iff the Change merged)."""
@@ -648,8 +648,7 @@ class _UnitFieldsV2(_Wire):
     change: Optional[ChangeV2]
     featured_stage: UnitStageV2
     merge_state: MergeStateV2
-    activity: UnitActivityV2
-    retry_summary: Optional[RetrySummaryV2] = None  # summary and detail alike; absent from an older backend
+    activity: UnitActivityV2; retry_summary: Optional[RetrySummaryV2] = None  # summary and detail alike; absent from an older backend
 
     @model_validator(mode="after")
     def _merge_truth(self) -> "_UnitFieldsV2":
@@ -660,6 +659,7 @@ class _UnitFieldsV2(_Wire):
             raise ValueError("merge_state / activity merged, spine[3] pass, badge Merged and tone ok iff the Change "
                              "merged; merged_ms only on a merged Change")
         return self
+
 
 class UnitSummaryV2(_UnitFieldsV2):
     """A workstream summary's unit row: ``spine`` = its 4 stage statuses (Build .. Merge Gate); the rest as detail."""
@@ -674,6 +674,7 @@ class UnitSummaryV2(_UnitFieldsV2):
         _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)
         return self
 
+
 def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...], reason: Optional[str]) -> None:
     if _STATUS_TONE[status] != tone:
         raise ValueError("tone must be the status tone")
@@ -681,6 +682,7 @@ def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...],
         raise ValueError("status_reason must be one line of text, set only on a waiting workstream")
     for value in counts:
         _non_negative(value, "counts and timestamps")
+
 
 class _WorkstreamFieldsV2(_Wire):
     """The summary fields a `GET /v2/workstreams` item and `GET /v2/workstreams/{workstream}` share, in wire order."""
@@ -715,6 +717,7 @@ class _WorkstreamFieldsV2(_Wire):
             raise ValueError("framing_steps must be the define and design steps, in order")
         return self
 
+
 class WorkstreamNeedV2(_Wire):
     """One needs-you gate of a workstream summary; ``item_id`` is the ``id`` of the same `GET /v2/inbox` item."""
 
@@ -724,6 +727,7 @@ class WorkstreamNeedV2(_Wire):
     unit_key: Optional[str]
 
     _text = field_validator("item_id", "title")(staticmethod(_non_blank_text))
+
 
 class WorkstreamSummaryV2(_WorkstreamFieldsV2):
     """`GET /v2/workstreams` item: a workstream summary (no cards, no rounds)."""
@@ -739,6 +743,7 @@ class WorkstreamSummaryV2(_WorkstreamFieldsV2):
         if len(self.needs) != min(self.needs_you_count, WORKSTREAM_NEEDS_MAX):
             raise ValueError(f"needs holds the first min(needs_you_count, {WORKSTREAM_NEEDS_MAX}) needs-you items")
         return self
+
 
 class WorkstreamListResponse(_Wire):
     """`GET /v2/workstreams`: one keyset page, newest first by creation time."""
@@ -759,6 +764,7 @@ class WorkstreamListResponse(_Wire):
         _check_focus(self.scope, [w.in_session for w in self.workstreams])
         return self
 
+
 class StageV2(_Wire):
     stage: UnitStageV2; label: str; status: StageStatusV2; started_ms: Optional[int]; ended_ms: Optional[int]
 
@@ -767,6 +773,7 @@ class StageV2(_Wire):
         if self.started_ms is not None and self.ended_ms is not None and self.ended_ms < self.started_ms:
             raise ValueError("ended_ms must not precede started_ms")
         return self
+
 
 class CheckV2(_Wire):
     group: str; name: str; state: StageStatusV2
@@ -781,15 +788,13 @@ class CheckV2(_Wire):
             raise ValueError("url must be an https: link")
         return value
 
+
 class MergeGateCellV2(_Wire): key: str; label: str; state: ToneV2; value: Optional[str]  # the cell's word ("Approved", ...)
 class MergeGateV2(_Wire):
     state: StageStatusV2; method: Optional[str]; head_sha: Optional[str]; cells: list[MergeGateCellV2]
     snapshot_ms: Optional[int]; stale: bool
     ready_to_land: Optional[bool] = None  # merged, or exactly the land precondition (a green state is evidence only)
 
-class EarlierRunV2(_Wire):  # one earlier execution of a Card, oldest first: a short outcome word (never an error), its span
-    label: str = Field(max_length=40); tone: ToneV2; active_seconds: Optional[int] = Field(ge=0)
-    _text = field_validator("label")(staticmethod(_non_blank_text))
 
 class CardV2(_Wire):
     """One card of a round: server-inferred ``vendor`` / ``model_short`` and integer timers (``anchor_epoch_ms``:
@@ -797,24 +802,16 @@ class CardV2(_Wire):
 
     id: str; phase: Optional[str]; title: str; status: str; verdict: Optional[str]; vendor: Optional[str]
     model_short: Optional[str]; active_seconds: Optional[int]; anchor_epoch_ms: Optional[int]; panel_id: Optional[str]
-    superseded: bool = False  # replaced by a later non-Panel Card of the same built-in check in its round
-    earlier_runs: list[EarlierRunV2] = Field(default_factory=list)  # oldest first; absent from an older backend
+    superseded: bool = False; earlier_runs: list[EarlierRunV2] = Field(default_factory=list)  # replaced by a later non-Panel Card of the same built-in check in its round; oldest first, absent from an older backend
 
-class MechanicalRunV2(_Wire):  # one receipt: Harness hooks (never Formal or CI), Formal (null: not run), wall time (null: unknown)
-    model_config = _FINITE_WIRE
-    state: StageStatusV2; harness_passed: int = Field(ge=0); harness_total: int = Field(ge=0)
-    formal: Optional[Literal["pass", "fail", "skipped"]]; duration_seconds: Optional[float] = Field(ge=0)
 
-    @model_validator(mode="after")
-    def _counts(self) -> "MechanicalRunV2":
-        return _ensure(self, self.harness_passed <= self.harness_total, "harness_passed must not exceed harness_total")
-class MechanicalRoundV2(MechanicalRunV2): earlier_runs: list[MechanicalRunV2]  # replaced same-round receipts, oldest first
 class RoundV2(_Wire):
     index: int; started_ms: Optional[int]; ended_ms: Optional[int]; duration_seconds: Optional[int]
-    verdicts: dict[str, str]; cards: list[CardV2]
-    mechanical: Optional[MechanicalRoundV2] = None  # the round's governing receipt; absent from an older backend
+    verdicts: dict[str, str]; cards: list[CardV2]; mechanical: Optional[MechanicalRoundV2] = None  # the round's governing receipt; absent from an older backend
+
 
 class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]
+
 
 class PanelV2(_Wire):
     id: str; consensus: str; has_disagreement: bool; dissent_lead: Optional[str]; lanes: list[PanelLaneV2]
@@ -827,6 +824,7 @@ class PanelV2(_Wire):
                 len(self.lanes) > self.expected_lanes or (self.decided_lanes or 0) > self.expected_lanes):
             raise ValueError("decided_lanes <= expected_lanes >= the served lanes, served together")
         return self
+
 
 class CountersignV2(_Wire): id: str; panel_id: Optional[str]
 # A Unit's specialist review (#471): server-decided states, labels, tones and `ActionV2` pins; open enums for clients.
@@ -842,6 +840,7 @@ class SpecialistReviewV2(_Wire):
     round: Optional[SpecialistRoundV2]; countersignable: bool; failing_reviewer_ids: list[str]; countersign_id: Optional[str]
     reviewers: list[SpecialistReviewerV2]; history: list[SpecialistHistoryV2]; actions: list[ActionV2]
 class RetryV2(_Wire): round: int = Field(ge=1); max_rounds: Optional[int] = Field(ge=1)  # a queued or running Build retry (null max: unconfigured)
+
 
 class UnitDetailV2(_UnitFieldsV2):
     """One delivery unit of `GET /v2/workstreams/{workstream}` (unclipped: every round and card). Timers are
@@ -867,6 +866,7 @@ class UnitDetailV2(_UnitFieldsV2):
             raise ValueError("merge_gate.state is pass exactly when merge_state is merged")
         _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)  # ascending anchors, seconds >= 0
         return self
+
 
 class ArenaV2(_Wire): arena_id: str; title: Optional[str]; status: str; target: str; created_ms: Optional[int]; candidate_count: int
 
