@@ -188,8 +188,8 @@ class TestCaptureStaticTargets(unittest.TestCase):
 
     def test_intervention_scenes_render_their_cards_with_an_empty_qa_overflow_in_chromium(self):
         mod, pages = _capture_module("capture_readme_media_qa"), [f"{t}-{w}{n}.png" for n in IV_SHOTS for t, w in (("sidebar", "320-"), ("sidebar", "260-"), ("dashboard", ""))]
-        try:  # `None`: a page set no `data-qa-overflow` (it rendered no intervention card)
-            found = mod.qa_overflow(mod.find_chrome(), [v for t in ("sidebar", "dashboard") for v in mod.INTERVENTION_QA[t]])
+        try:  # `None`: a page set no `data-qa-overflow` (it rendered no card); dependency pages include a 24 px one-character link
+            found = mod.qa_overflow(mod.find_chrome(), [*(v for t in ("sidebar", "dashboard") for v in mod.INTERVENTION_QA[t]), *mod.DEPENDENCIES_QA["sidebar"]])
         except FileNotFoundError as exc:
             raise unittest.SkipTest(str(exc)) from exc
         self.assertEqual(found, dict.fromkeys([*found, *pages], ""))

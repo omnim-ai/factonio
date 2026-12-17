@@ -867,7 +867,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-dep-why { color: var(--fc2-fg-0); }
 .fc2-dep-note { padding: 3px 0 1px; }
 .fc2-dep-ref { max-width: 100%; padding: 3px 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
-.fc2-rail .fc2-link.fc2-dep-ref { min-height: 24px; font-weight: 400; text-decoration-color: var(--fc2-edge); }
+.fc2-rail .fc2-link.fc2-dep-ref { min-width: 24px; min-height: 24px; font-weight: 400; text-decoration-color: var(--fc2-edge); }
 .fc2-rail .fc2-link.fc2-dep-ref:hover { text-decoration-color: currentColor; }
 .fc2-dep-planned { margin: 9px 0 1px; padding: 7px 7px 3px 25px; border-top: 1px dashed var(--fc2-edge); }
 .fc2-dep-nodes { margin: 0; padding: 0; list-style: none; }

@@ -1,10 +1,10 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { useCardClock } from '../../api/clock'
-import { openExternalUrl, useFocusWhen } from '../../api/host'
+import { openExternalUrl, useFocusWhen, useRevealWhen } from '../../api/host'
 import type { Disclosure } from '../../api/host'
 import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
-import { useEffect, useRef, useState } from '../../api/runtime'
+import { useState } from '../../api/runtime'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
 import { ScreenState } from '../../components/ScreenState'
@@ -149,16 +149,6 @@ const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageD
   }
 }
 
-/** A ref whose element scrolls into view (without taking focus) each time `trigger` changes to a truthy value. */
-function useScrollWhen<T extends { scrollIntoView?: (o?: ScrollIntoViewOptions) => void }>(trigger: unknown) {
-  const ref = useRef<T | null>(null)
-  useEffect(() => {
-    if (!trigger) return
-    try { ref.current?.scrollIntoView?.({ block: 'nearest' }) } catch { /* scrolling is best-effort */ }
-  }, [trigger])
-  return ref
-}
-
 /** The card's `Why?`: with no `Dependencies` row to open, it shows or hides the reason inline (this card only). */
 function useWhy(p: UnitRowProps): WhyProps | null {
   const [shown, setShown] = useState(false)
@@ -175,7 +165,7 @@ function useWhy(p: UnitRowProps): WhyProps | null {
 export function UnitRow(p: UnitRowProps) {
   const route = useRoute()
   const ref = useFocusWhen<HTMLButtonElement>(p.focus, p.jump)
-  const card = useScrollWhen<HTMLLIElement>(p.lit)
+  const card = useRevealWhen<HTMLLIElement>(p.lit, { focus: false })
   const why = useWhy(p)
   const key = p.unit.key
   const bodyId = domId('ub', p.workstream, key)

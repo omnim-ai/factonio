@@ -218,7 +218,7 @@ describe('rail Unit dependencies', () => {
   test('styles: wrapped full text, 24 px controls, a visible highlight, dashed planned frame', () => {
     const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
     expect(rule('.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-why')).toMatch(/min-width: 24px; min-height: 24px;/)
-    expect(rule('.fc2-rail .fc2-link.fc2-dep-ref')).toContain('min-height: 24px;')
+    expect(rule('.fc2-rail .fc2-link.fc2-dep-ref')).toMatch(/min-width: 24px; min-height: 24px;/)
     expect(rule('.fc2-dep-ref')).toContain('overflow-wrap: anywhere;')
     expect(rule('.fc2-dep-planned')).toContain('1px dashed')
     expect(rule('.fc2-rws-units > .fc2-u[data-lit="true"]')).toContain('box-shadow: inset 3px 0 0')

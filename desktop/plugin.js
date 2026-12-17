@@ -207,24 +207,26 @@ function revealItem(ctx, itemId, scope) {
   host.revealPane(PANE_ID);
   return "revealed";
 }
-function useFocusWhen(trigger, also) {
+var reveal = (el, on, focus) => {
+  if (!on)
+    return;
+  try {
+    el?.scrollIntoView?.({ block: "nearest" });
+    if (focus)
+      el?.focus?.();
+  } catch {}
+};
+function useRevealWhen(trigger, { also, focus = true } = {}) {
   const ref = useRef(null);
-  const take = (on) => {
-    if (!on)
-      return;
-    try {
-      ref.current?.scrollIntoView?.({ block: "nearest" });
-      ref.current?.focus?.();
-    } catch {}
-  };
   useEffect(() => {
-    take(trigger);
-  }, [trigger]);
+    reveal(ref.current, trigger, focus);
+  }, [trigger, focus]);
   useEffect(() => {
-    take(also);
-  }, [also]);
+    reveal(ref.current, also, focus);
+  }, [also, focus]);
   return ref;
 }
+var useFocusWhen = (trigger, also) => useRevealWhen(trigger, { also });
 function usePinnedHeight(name, box = "outer") {
   const stop = useRef(null);
   return useMemo(() => (el) => {
@@ -1320,7 +1322,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-dep-why { color: var(--fc2-fg-0); }
 .fc2-dep-note { padding: 3px 0 1px; }
 .fc2-dep-ref { max-width: 100%; padding: 3px 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
-.fc2-rail .fc2-link.fc2-dep-ref { min-height: 24px; font-weight: 400; text-decoration-color: var(--fc2-edge); }
+.fc2-rail .fc2-link.fc2-dep-ref { min-width: 24px; min-height: 24px; font-weight: 400; text-decoration-color: var(--fc2-edge); }
 .fc2-rail .fc2-link.fc2-dep-ref:hover { text-decoration-color: currentColor; }
 .fc2-dep-planned { margin: 9px 0 1px; padding: 7px 7px 3px 25px; border-top: 1px dashed var(--fc2-edge); }
 .fc2-dep-nodes { margin: 0; padding: 0; list-style: none; }
@@ -17897,17 +17899,6 @@ var stageDisclosure = (d, id, unit) => {
     set: (code, status, open) => d.set(...rule(code, status), open)
   };
 };
-function useScrollWhen(trigger) {
-  const ref = useRef(null);
-  useEffect(() => {
-    if (!trigger)
-      return;
-    try {
-      ref.current?.scrollIntoView?.({ block: "nearest" });
-    } catch {}
-  }, [trigger]);
-  return ref;
-}
 function useWhy(p) {
   const [shown, setShown] = useState(false);
   if (p.why === null)
@@ -17917,7 +17908,7 @@ function useWhy(p) {
 function UnitRow2(p) {
   const route = useRoute();
   const ref = useFocusWhen(p.focus, p.jump);
-  const card = useScrollWhen(p.lit);
+  const card = useRevealWhen(p.lit, { focus: false });
   const why = useWhy(p);
   const key = p.unit.key;
   const bodyId = domId2("ub", p.workstream, key);

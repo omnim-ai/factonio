@@ -4,7 +4,8 @@ Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
 served Unit order differs from its plan order, with a Queued Unit waiting on another Unit, a Queued Unit whose Build
 passed, a matched root, an unspawned node and a Unit outside the plan, beside a Workstream with neither addition.
 `dependencies-open` starts its sidebar disclosure open; `dependencies-no-plan` serves Queued reasons with a null plan;
-`dependencies-stress` twelve nodes with long titles, several parents and a reference to a planned node;
+`dependencies-stress` thirteen nodes with long titles, a one-character title (`A`: its link still 24 by 24 px), several
+parents and a reference to a planned node;
 `dependencies-legacy` the `dependencies` data with both additions omitted (an older backend). Every list and detail
 payload validates against `dashboard/schemas.py` (`tests/test_desktop_plugin.py`). Not a production route.
 """
@@ -58,16 +59,16 @@ const DS = ['Site foundation: shared layout, navigation and the design tokens ev
   'Desktop guide covering the sidebar, the dashboard Work tab, Insights and the Ledger', 'Pricing and plans with the comparison table and frequently asked questions',
   'Examples gallery of real Workstreams with their specifications and merged Changes', 'Media refresh: every README screenshot, GIF and architecture diagram for the new site',
   'Agent Markdown: the llms.txt index and Markdown twins of every documentation page', 'Release hardening: link checks, accessibility audit, redirects and the launch checklist'];
-const DEP_SITE_PLAN = { nodes: [depNode(1, DS[0], 'pr:604'), depNode(2, DS[1], 'pr:605', [1]), depNode(3, DS[2], 'pr:606', [2]), depNode(4, DS[3], 'pr:607', [2]),
+const DEP_SITE_PLAN = { nodes: [depNode(1, DS[0], 'pr:604'), depNode(2, DS[1], 'pr:605', [1, 13]), depNode(3, DS[2], 'pr:606', [2]), depNode(4, DS[3], 'pr:607', [2]),
   depNode(5, DS[4], 'pr:608', [2]), depNode(6, DS[5], 'pr:609', [2]), depNode(7, DS[6], 'pr:610', [2]), depNode(8, DS[7], 'pr:611', [2]),
   depNode(9, DS[8], 'pr:612', [6]), depNode(10, DS[9], 'unit:media-refresh', [3, 7]), depNode(11, DS[10], null, [5, 8]),
-  depNode(12, DS[11], null, [9, 10, 11])], outside_unit_keys: [] };
+  depNode(12, DS[11], null, [9, 10, 11]), depNode(13, 'A', 'pr:603')], outside_unit_keys: [] };
 const depSite = () => railWs(DW_SITE, 'Production site launch', 'in_progress', [
   depQueued('unit:media-refresh', DS[9], depWaits('pr:610', 'pr:606')),
   depQueued('pr:612', DS[8], DEP_VERIFY, { built: true, n: 612 }),
   depMerged('pr:611', DS[7]), depBuilding('pr:610', DS[6], 610), depBuilding('pr:609', DS[5], 609),
-  depMerged('pr:608', DS[4]), depMerged('pr:607', DS[3]), depBuilding('pr:606', DS[2], 606), depMerged('pr:605', DS[1], 2), depMerged('pr:604', DS[0], 3),
-], { framing_steps: depSteps(), planned_units: 12, human_decision_count: 2, dependency_plan: DEP_SITE_PLAN });
+  depMerged('pr:608', DS[4]), depMerged('pr:607', DS[3]), depBuilding('pr:606', DS[2], 606), depMerged('pr:605', DS[1], 2), depMerged('pr:604', DS[0], 3), depMerged('pr:603', 'A', 4),
+], { framing_steps: depSteps(), planned_units: 13, human_decision_count: 2, dependency_plan: DEP_SITE_PLAN });
 const depSolo = () => railWs(DW_SOLO, 'Retry failed uploads', 'in_progress', [
   depQueued('pr:514', 'Retry on timeout', DEP_VERIFY, { built: true, n: 514 }), depQueued('pr:515', 'Back off between retries', DEP_UNKNOWN)],
   { mode: 'quick', framing: { define: 'skipped', design: 'skipped' }, framing_steps: [frameStep('define', 'skipped', []), frameStep('design', 'skipped', [])],

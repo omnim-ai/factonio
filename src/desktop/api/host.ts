@@ -116,20 +116,27 @@ export function revealItem(ctx: PluginContext, itemId: string, scope: RailScope)
   return 'revealed'
 }
 
-/** A ref whose element scrolls into view and takes focus each time `trigger` (or `also`) changes to a truthy value. */
-export function useFocusWhen<T extends { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOptions) => void }>(trigger: unknown, also?: unknown) {
+type Revealable = { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOptions) => void }
+
+const reveal = (el: Revealable | null, on: unknown, focus: boolean) => {
+  if (!on) return
+  try {
+    el?.scrollIntoView?.({ block: 'nearest' })
+    if (focus) el?.focus?.()
+  } catch { /* focus is best-effort */ }
+}
+
+/** A ref whose element scrolls into view, and takes focus unless `focus` is false, each time `trigger` (or `also`)
+ * changes to a truthy value. */
+export function useRevealWhen<T extends Revealable>(trigger: unknown, { also, focus = true }: { also?: unknown; focus?: boolean } = {}) {
   const ref = useRef<T | null>(null)
-  const take = (on: unknown) => {
-    if (!on) return
-    try {
-      ref.current?.scrollIntoView?.({ block: 'nearest' })
-      ref.current?.focus?.()
-    } catch { /* focus is best-effort */ }
-  }
-  useEffect(() => { take(trigger) }, [trigger])
-  useEffect(() => { take(also) }, [also])
+  useEffect(() => { reveal(ref.current, trigger, focus) }, [trigger, focus])
+  useEffect(() => { reveal(ref.current, also, focus) }, [also, focus])
   return ref
 }
+
+/** `useRevealWhen` that also takes focus. */
+export const useFocusWhen = <T extends Revealable>(trigger: unknown, also?: unknown) => useRevealWhen<T>(trigger, { also })
 
 /**
  * A callback ref that publishes its element's rendered height (`offsetHeight`, or `clientHeight` for `inner`) as the
