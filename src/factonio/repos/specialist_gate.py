@@ -626,17 +626,23 @@ def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) 
     error, _, rounds, cards, countersigns = gathered
     if error is not None or not countersigns:
         return []
+    by_round: dict[str, list[Mapping[str, Any]]] = {}
+    for cs in countersigns:
+        ev = cs.get("evidence")
+        if isinstance(ev, Mapping) and isinstance(rid := ev.get("round_id"), str):
+            by_round.setdefault(rid, []).append(cs)
     repo, out = str(entry.get("repo") or ""), []
     for i, (row, roster) in enumerate(rounds):
-        if roster is None:
+        bucket = by_round.get(rid := str(row["id"]))
+        if roster is None or not bucket:
             continue
         shown, decision = _recorded_decision(repo, (row, roster, len(rounds) - i), cards)
         recorded = {"countersignable": decision.countersignable, "round": shown, "reviewers": shown["reviewers"],
                     "failing_reviewer_ids": list(decision.failing), "policy_revision": shown["policy_revision"]}
         expected = countersign_expectation(entry, target, recorded, live_head=shown["head_sha"],
                                            target_base=shown["base_branch"])
-        if expected is not None and covering_specialist_countersign_id(countersigns, expected) is not None:
-            out.append(str(row["id"]))
+        if expected is not None and covering_specialist_countersign_id(bucket, expected) is not None:
+            out.append(rid)
     return out
 
 

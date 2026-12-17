@@ -970,6 +970,25 @@ class TestRetryHistorySpecialist(_Home):
         unit = self._unit()
         self.assertEqual((unit["specialist_review"]["state"], unit["retry_summary"]["rounds"][0]), ("pass", "warn"))
 
+    def test_signed_rounds_scales_linearly_for_open_and_landed_countersigned_histories(self):
+        from factonio.projections import memo
+        from factonio.trail import countersign as tc
+
+        for _ in range(16):
+            lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
+            self._sign()
+        memo.clear()
+        with mock.patch.object(tc, "specialist_countersign_covers", wraps=tc.specialist_countersign_covers) as covers:
+            unit = self._unit()
+        self.assertEqual(unit["specialist_review"]["state"], "countersigned")
+        self.assertLessEqual(covers.call_count, 20, f"quadratic detail scan: {covers.call_count}")
+        lg._finish(TestLandedReview._verified_round(self)["sdk"], "pass", "sdk")
+        TestLandedReview._land(self)
+        with mock.patch.object(tc, "specialist_countersign_covers", wraps=tc.specialist_countersign_covers) as covers:
+            landed = self._unit()
+        self.assertEqual(landed["specialist_review"]["state"], "pass")
+        self.assertLessEqual(covers.call_count, 20, f"quadratic landed scan: {covers.call_count}")
+
 
 if __name__ == "__main__":
     unittest.main()
