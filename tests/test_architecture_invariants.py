@@ -625,12 +625,12 @@ def _uses(source: str, name: str) -> list[int]:
 
 
 # The pause state is read in one place (#476): only the gate's module and the owner actions read the Trail's pause rows,
-# only these modules reach the gate's state read (Card creation, owner pause / resume, status), the /v2 read model
-# reads the same rows for a whole page (`projections.workstream_pause`), and no hook
-# `register()` installs is a pause callback, so nothing on a tick, claim or completion reads or acts on it.
+# only these modules reach the gate's state read (Card creation, owner pause / resume, status and the /v2 reads through
+# status's readers), and no hook `register()` installs is a pause callback, so nothing on a tick, claim or completion
+# reads or acts on it.
 PAUSE_STATE_READERS: dict[str, frozenset[str]] = {
     "trail.pause": frozenset({"orchestrator.pause", "orchestrator.pause_actions", "orchestrator.pause_owner",
-                              "orchestrator.pause_resume", "projections.workstream_pause"}),
+                              "orchestrator.pause_resume"}),
     "orchestrator.pause": frozenset({"", "orchestrator.pause_actions", "orchestrator.pause_resume", "orchestrator.panel",
                                      "orchestrator.start", "orchestrator.verify"}),
 }

@@ -2,23 +2,15 @@
 
 Pure core: `with_pause` serves the ``paused`` flag (``None`` when the state cannot be established) and, while paused,
 ``Paused`` as the sole status label in the existing status slot; `pause_result` and `resume_result` cut the owner
-actions' results to the public contract; `refusal_status` maps an action's outcome to its HTTP status.
-`listed_pause_states` is the list's read: inside `workstreams.load_scope`'s two read snapshots, one chunked Trail
-query (`trail.pause.histories_on`) and one hold Card query decide every Workstream of a batch by
-`verification.pause.settled_state`, the rule the owner actions and the Card creation gate read
-(`orchestrator.pause.read_state`). A detail's ``pause`` summary is `orchestrator.pause.governed_pause_snapshot`
-(`orchestrator.pause_fields`), read by the route.
+actions' results to the public contract; `refusal_status` maps an action's outcome to its HTTP status;
+`other_board_error` words a cross-board refusal by board name, never by path. The routes read ``paused`` per
+request through the owner status readers: `orchestrator.listed_pause_fields` for a list, `orchestrator.pause_fields`
+(``paused`` and the ``pause`` summary) for a detail.
 """
 
 from __future__ import annotations
 
-import sqlite3
-from typing import Any, Mapping, Optional, Sequence
-
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, board_file, chunked_in_query
-from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX
-from ..trail.pause import histories_on
-from ..verification.pause import open_hold_pauses, open_holds, released_pauses, resumed_pause_id, settled_state
+from typing import Any, Mapping, Optional
 
 PAUSED_LABEL = "Paused"
 PAUSED_TONE = "muted"
@@ -80,38 +72,8 @@ def refusal_status(res: Mapping[str, Any]) -> tuple[int, Optional[str]]:
     return 409, str(res.get("blocked_by") or "") or None
 
 
-_HOLDS_SQL = (f"SELECT id, idempotency_key, assignee, status, result, completed_at, {KANBAN_WORKSTREAM_COLUMN} AS "
-              f"workstream FROM tasks WHERE idempotency_key LIKE ? AND {KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}})")
-
-
-def listed_pause_states(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection],
-                        names: Sequence[str]) -> dict[str, Optional[bool]]:
-    """``{workstream: paused}`` of ``names`` over the request's open board ``kconn`` and Trail ``tconn`` (each inside
-    its read snapshot). ``None`` when the state cannot be established: a store that cannot be read, Cards with no
-    Trail row, an open hold Card with no pause, a resume naming a pause the Trail lacks, or a running resume whose
-    hold lives on another board. An open hold with a ``resuming`` row is paused. Never fails the page."""
-    if not names:
-        return {}
-    if kconn is None or tconn is None:
-        return dict.fromkeys(names)
-    try:
-        histories, known = histories_on(tconn, list(names))
-        holds: dict[str, list[dict[str, Any]]] = {}
-        for r in chunked_in_query(kconn, _HOLDS_SQL, names, prefix_params=(f"{PAUSE_HOLD_KEY_PREFIX}%",)):
-            holds.setdefault(str(r["workstream"]), []).append(dict(r))
-        here = board_file(kconn)
-    except sqlite3.Error:
-        return dict.fromkeys(names)
-    return {ws: _listed(ws, histories.get(ws, []), ws in known, holds.get(ws, []), here) for ws in names}
-
-
-def _listed(workstream: str, rows: list[dict[str, Any]], known: bool, holds: list[dict[str, Any]],
-            here: Optional[str]) -> Optional[bool]:
-    row = rows[0] if rows else None
-    board = (row.get("evidence") or {}).get("board") if row is not None and resumed_pause_id(row) else None
-    if not known or (board and board != here):
-        return None
-    pauses = {str(r["id"]): r for r in rows}
-    state = settled_state(workstream, row, (open_hold_pauses(holds), released_pauses(holds)), pauses.get,
-                          open_holds(holds))
-    return None if "unknown" in state else bool(state["paused"])
+def other_board_error(workstream: str, verb: str, recorded: str, here: str) -> str:
+    """The public ``other_board`` refusal of a pause or resume, naming both boards as `pause_owner.board_label` does
+    (never by path)."""
+    return (f"Workstream {workstream!r} lives on {recorded}, which its start or pause entry recorded: the {verb} on "
+            f"{here} is refused; run it on {recorded}.")

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
@@ -19,6 +20,7 @@ from ..trail.pause import latest_on, read_known
 from .common import facade
 
 WHY_MAX_CHARS = 4000
+_BOARD_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")  # Hermes board slugs
 OWNER_ONLY = ("`hermes factonio {action}` is owner-only: run it outside the factonio worker profile and outside any "
               "Kanban worker run (HERMES_KANBAN_TASK).")
 
@@ -53,6 +55,22 @@ def _board_slug(db_path: str) -> Optional[str]:
 
     slugs = (str(meta.get("slug") or "") for meta in list_boards())
     return next((s for s in slugs if s and os.path.realpath(kanban_db_path(board=s)) == db_path), None)
+
+
+def board_label(db_path: Any) -> str:
+    """How a refusal names the board whose `kanban.db` is ``db_path`` without its path: ``board 'default'`` for the
+    root board, ``board '<slug>'`` for a named Hermes board, else ``an unnamed board``."""
+    from hermes_cli.kanban_db import DEFAULT_BOARD, boards_root, kanban_home
+
+    if not isinstance(db_path, str) or not db_path:
+        return "an unnamed board"
+    real = os.path.realpath(db_path)
+    if real == os.path.realpath(kanban_home() / "kanban.db"):
+        return f"board {DEFAULT_BOARD!r}"
+    parent = os.path.dirname(real)
+    slug = os.path.basename(parent)
+    named = os.path.basename(real) == "kanban.db" and os.path.dirname(parent) == os.path.realpath(boards_root())
+    return f"board {slug!r}" if named and _BOARD_SLUG.fullmatch(slug) else "an unnamed board"
 
 
 def pending_on_board(workstream: str, db_path: Optional[str], *, strict: bool = False) -> Optional[int]:

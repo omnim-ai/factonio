@@ -1443,7 +1443,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}", limit="1")
             self.assertEqual(res.status_code, 422)
 
-    def test_unreadable_stores_fail_closed_with_503(self):
+    def test_unreadable_stores_fail_closed_with_503_and_an_unreadable_trail_reads_paused_null(self):
         for store in ("kanban", "trail", "repos"):
             with self.subTest(store=store), _home() as home:
                 enrichment = _seed(home)
@@ -1460,7 +1460,11 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     path.write_text("{not json", encoding="utf-8")
                 for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}"):
                     res = client.get(f"{API}{route}")
-                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                    if store == "trail":  # no readable Decision Trail: the Workstream renders, its pause state unknown
+                        view = res.json()["workstreams"][0] if route == "/v2/workstreams" else res.json()
+                        self.assertEqual((res.status_code, view["workstream"], view["paused"]), (200, enrichment.WORKSTREAM, None))
+                    else:
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                     self.assertNotIn(str(home), res.text)
 
     def test_barrier_terms_and_host_paths_never_leave(self):

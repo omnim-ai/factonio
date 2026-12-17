@@ -139,7 +139,7 @@ from .common import (
 from .contracts import IMPL_PREFLIGHT_COMMANDS, FormalContractEntry
 from .design import spawn_design_card
 from .guards import workstream_closure_status
-from .panel import evaluate_verification_panel, pause_fields, workstream_status
+from .panel import evaluate_verification_panel, listed_pause_fields, pause_fields, workstream_status
 from .pause_actions import pause_workstream
 from .pause_resume import resume_workstream
 from .mechanical_verify import run_mechanical_verify
@@ -155,6 +155,7 @@ __all__ = [
     "IMPL_PREFLIGHT_COMMANDS",
     "RECALL_SECTION_MAX_CHARS",
     "evaluate_verification_panel",
+    "listed_pause_fields",
     "local_only_delivery_section",
     "logger",
     "mode_contract_section",

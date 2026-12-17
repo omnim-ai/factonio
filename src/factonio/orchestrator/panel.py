@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.config import (
     load_settings,
@@ -241,6 +241,21 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     if summary is not None:  # an unreadable store is an unknown count, never zero
         summary["pending_decisions"] = pending_on_board(workstream, governing)
     return {"paused": summary is not None, "pause": summary}
+
+
+def listed_pause_fields(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:
+    """``{workstream: paused}`` for the `/v2` list, each the ``paused`` of `pause_fields` (``None``: unknown, and every
+    one while a store fails its checks): one health-checked batch read (`pause.listed_states`) settles each Workstream
+    it reads as plainly not paused, and `pause_fields` reads every other one, so list, detail and status agree.
+    Reads only; never raises."""
+    from .pause import listed_states
+
+    names = list(dict.fromkeys(workstreams))
+    try:
+        listed = listed_states(names, board=board) if names else {}
+    except (StateUnknown, ValueError, sqlite3.Error, OSError):
+        return dict.fromkeys(names)
+    return {ws: False if listed.get(ws) is False else pause_fields(ws, board).get("paused") for ws in names}
 
 
 def workstream_status(

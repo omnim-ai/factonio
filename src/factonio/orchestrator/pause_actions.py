@@ -149,7 +149,8 @@ def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], 
             claim=lambda trail: claimed_board(trail, workstream, evidence["board"]))
     except WorkstreamOnOtherBoard as other:  # a first Card on another board claimed the Workstream meanwhile
         undo_first_hold(conn, workstream, decision_id, hold, None)
-        return refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=evidence["board"])
+        return refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=evidence["board"],
+                       workstream_board=other.recorded)
     except Exception as exc:
         undo_first_hold(conn, workstream, decision_id, hold, exc if isinstance(exc, StateUnknown)
                          else CardStateUnknown(f"{stage} failed ({exc})", workstream))

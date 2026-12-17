@@ -816,9 +816,11 @@ def v2_workstreams(request: Request):
         parsed = _projection_workstreams.parse_list_query(query, registry)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id,
-                                                                focus_session=parsed.focus_session))
+    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id, focus_session=parsed.focus_session,
+                                                                unreadable_trail_absent=True))
     roots = _projection_workstreams.host_roots(registry)
+    # Read per request, outside every memo: the pause state follows store health, which no view version keys.
+    paused = _orchestrator.listed_pause_fields([view[0]["workstream"] for view in read.views])
 
     def page() -> dict[str, Any]:
         summaries = []
@@ -826,14 +828,15 @@ def v2_workstreams(request: Request):
             detail, refs = _v2_attention_view(view, roots)
             member = None if read.focus is None else detail["workstream"] in read.focus.names
             summary = _projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member)
-            summaries.append(_projection_workstream_pause.with_pause(summary, summary["paused"]))
+            summaries.append(_projection_workstream_pause.with_pause(summary, paused.get(detail["workstream"])))
         return _v2_public(_schemas.WorkstreamListResponse, _projection_workstreams.page_summaries(summaries, parsed))
 
     if read.focus is not None:
         return page()
-    # Equal view versions name the very same memoized views: one page build and one rendered body serve them all.
-    return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots), read.versions,
-                                                    lambda: JSONResponse(page()).body), media_type="application/json")
+    # Equal view versions and pause states name the very same page: one build and one rendered body serve them all.
+    return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
+                                                    read.versions, lambda: JSONResponse(page()).body),
+                    media_type="application/json")
 
 
 @router.get("/v2/inbox")
@@ -940,12 +943,11 @@ def v2_workstream_detail(workstream: str, request: Request):
         _validators.validate_workstream_slug(workstream)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
+    found = _v2_store(lambda: _projection_workstreams.load_scope(only=workstream, unreadable_trail_absent=True).views)
     if not found:
         raise _v2_error(404, "not_found", "No live workstream with that name.")
     roots = _projection_workstreams.host_roots(_v2_registry())
     detail = _v2_attention_view(found[0], roots)[0]
-    # Paused on the list's read: the pause snapshot serves the summary and the flag (reads only that Workstream again).
-    pause = _orchestrator.pause_fields(workstream, None) if detail["paused"] else {"paused": detail["paused"], "pause": None}
+    pause = _orchestrator.pause_fields(workstream, None)  # owner status's reader, per request (never memoized)
     return _v2_public(_schemas.WorkstreamDetailResponse,
-                      _projection_workstream_pause.with_pause(detail, pause["paused"], pause["pause"]))
+                      _projection_workstream_pause.with_pause(detail, pause.get("paused"), pause.get("pause")))

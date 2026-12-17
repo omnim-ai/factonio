@@ -34,6 +34,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
     StoreChangedError as StoreChangedError,
     guarded_ro,
+    sqlite_idle,
 )
 from ..foundation.validators import no_duplicate_keys
 from ..harness.approval import APPROVALS_FILE
@@ -127,11 +128,28 @@ def open_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connecti
                       lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable))
 
 
-def open_trail() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+def open_trail(unreadable_absent: bool = False) -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
     """`trail.db` opened ``mode=ro`` (`guarded_ro`; ``None`` when absent; ``OSError`` / ``sqlite3.Error`` when
-    unusable or changed under the read)."""
-    return guarded_ro(trail.trail_db_path(),
-                      lambda p, immutable: query_trail_ro(p, immutable=immutable) if trail_db_exists(p) else None)
+    unusable or changed under the read). ``unreadable_absent`` (the `/v2` Workstream reads, which then serve
+    ``paused: null``) also reads a `trail.db` holding no readable Decision Trail as absent (`readable_trail`)."""
+    path = trail.trail_db_path()
+    if unreadable_absent and not readable_trail(path):
+        return contextlib.nullcontext(None)
+    return guarded_ro(path, lambda p, immutable: query_trail_ro(p, immutable=immutable) if trail_db_exists(p) else None)
+
+
+def readable_trail(path: Path) -> bool:
+    """Whether `trail.db` at ``path`` is absent or opens ``mode=ro`` as a SQLite database with a ``decisions`` table:
+    ``False`` when it cannot be opened, is not a database (corrupt) or holds no Trail (uninitialized or empty). Opened
+    ``immutable=1`` only while idle (`sqlite_idle`), so it takes no lock and leaves no sidecar. A path that is not a
+    regular file raises ``OSError`` (`trail_db_exists`)."""
+    if not trail_db_exists(path):
+        return True
+    try:
+        with contextlib.closing(query_trail_ro(path, immutable=sqlite_idle(path))) as conn:
+            return has_table(conn, "decisions")
+    except (sqlite3.Error, PermissionError):
+        return False
 
 
 def host_roots(registry: Mapping[str, Any]) -> tuple[str, ...]:

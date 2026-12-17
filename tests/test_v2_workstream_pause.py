@@ -165,24 +165,54 @@ class TestPauseRoutes(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertEqual((_open_holds(), _status(card)), ([], "ready"))
 
-    def test_another_board_is_409_other_board_naming_both(self):
+    def test_another_board_is_409_other_board_naming_both_by_name_never_by_path(self):
         from hermes_cli.kanban_db_boards import create_board
 
         from factonio.foundation.store_kanban import resolve_kanban_db_path
 
         from factonio import trail
 
-        with _queued() as (_, client, card):
+        with _queued() as (home, client, card):
             here = os.path.realpath(resolve_kanban_db_path(None))
             trail.log_decision("start_workstream", workstream=WS, why="seed", evidence={"board": here})
             create_board("other")
-            with mock.patch.dict(os.environ, {"HERMES_KANBAN_BOARD": "other",
-                                              "HERMES_KANBAN_DB": str(resolve_kanban_db_path("other"))}):
-                res = _post(client, "pause")
-            detail = res.json()["detail"]
-            self.assertEqual((res.status_code, detail["blocked_by"]), (409, "other_board"), res.text)
-            self.assertIn(here, detail["message"])
+            other = {"HERMES_KANBAN_BOARD": "other", "HERMES_KANBAN_DB": str(resolve_kanban_db_path("other"))}
+            with mock.patch.dict(os.environ, other):
+                refused = [_post(client, "pause")]
             self.assertEqual((_rows("pause_workstream"), _status(card)), ([], "ready"))
+            paused = _post(client, "pause").json()["decision_id"]
+            with mock.patch.dict(os.environ, other):
+                refused.append(_post(client, "resume"))
+            for res, verb in zip(refused, ("pause", "resume"), strict=True):
+                detail = res.json()["detail"]
+                self.assertEqual((res.status_code, detail["blocked_by"]), (409, "other_board"), res.text)
+                self.assertEqual(detail["message"], f"Workstream {WS!r} lives on board 'default', which its start or "
+                                 f"pause entry recorded: the {verb} on board 'other' is refused; run it on board "
+                                 "'default'.")
+                _assert_no_home_path(self, home, res.text)
+            self.assertEqual((_rows("resume_workstream"), _detail(client)["pause"]["decision_id"]), ([], paused))
+
+    def test_no_refusal_carries_a_hermes_home_path(self):
+        from dashboard import control_actions
+
+        from factonio.foundation.store_kanban import CardStateUnknown
+
+        with _queued() as (home, client, _card):
+            real = os.path.realpath(home)
+            raised = CardStateUnknown(f"the board kanban.db is unreadable (cannot open {real}/kanban.db)", WS)
+            incomplete = {"ok": False, "workstream": WS, "paused": True, "already_resumed": False,
+                          "resume_incomplete": True, "decision_id": "d_000000000001", "pending_decisions": None,
+                          "error": f"Resume incomplete: {home}/x failed", "incomplete": [f"build at {real}/wt failed"],
+                          "warnings": [{"read": f"the board {home}/kanban.db", "error": "locked"}]}
+            for action, name, effect in (("pause", "pause_workstream", {"side_effect": raised}),
+                                         ("resume", "resume_workstream", {"side_effect": raised}),
+                                         ("resume", "resume_workstream", {"return_value": incomplete})):
+                with self.subTest(action=action, effect=effect), \
+                        mock.patch.object(control_actions._orchestrator, name, **effect):
+                    res = _post(client, action)
+                self.assertEqual(res.status_code, 409, res.text)
+                self.assertIn("<path>", res.json()["detail"]["message"])
+                _assert_no_home_path(self, home, res.text)
 
     def test_an_incomplete_resume_is_409_with_the_full_result_and_stays_paused(self):
         with _paused_finished_feature() as ctx:
@@ -249,8 +279,10 @@ class TestPausedReadModels(unittest.TestCase):
             self.assertEqual(_listed(client)["paused"], None)
 
     def test_a_broken_trail_query_reads_every_listed_workstream_as_unknown(self):
+        from factonio.orchestrator import pause
+
         with _queued() as (_, client, _card):
-            with mock.patch.object(wp, "histories_on", side_effect=sqlite3.OperationalError("database is locked")):
+            with mock.patch.object(pause, "histories_on", side_effect=sqlite3.OperationalError("database is locked")):
                 self.assertIsNone(_listed(client)["paused"])
 
     def test_reads_of_a_paused_workstream_change_no_store(self):
@@ -273,6 +305,73 @@ class TestPausedReadModels(unittest.TestCase):
             now = sorted(str(p.relative_to(home)) for p in home.rglob("*") if "projections" not in str(p))
             self.assertEqual([f for f in now if not f.endswith(("-wal", "-shm"))], files)
             self.assertTrue(all(f[:-4] in files for f in now if f not in files), now)
+
+
+TRAIL_FAULTS = ("read-only", "unreadable", "corrupt", "missing", "uninitialized", "empty", "locked")
+BOARD_FAULTS = ("read-only", "locked")  # a board the list cannot read has no Workstream to serve
+
+
+@contextlib.contextmanager
+def _fault(path: Path, fault: str) -> Iterator[None]:
+    """``fault`` applied to the SQLite store at ``path`` for the block (a lock released, permissions restored); store
+    busy waits are cut to 100 ms so a held lock reads as unreadable at once."""
+    from factonio import trail
+
+    lock, waits = None, contextlib.ExitStack()
+    waits.enter_context(mock.patch.dict(os.environ, {"HERMES_KANBAN_BUSY_TIMEOUT_MS": "100"}))
+    waits.enter_context(mock.patch.multiple(trail, _BUSY_TIMEOUT_MS=100, _RETRY_ATTEMPTS=1, _DURABLE_DEADLINE_S=0.5))
+    if fault in ("missing", "uninitialized"):
+        path.unlink()
+        if fault == "uninitialized":
+            sqlite3.connect(path).close()
+    elif fault in ("corrupt", "empty"):
+        path.write_bytes(b"not a SQLite store" * 64 if fault == "corrupt" else b"")
+    elif fault == "locked":
+        lock = sqlite3.connect(path, isolation_level=None)
+        lock.execute("BEGIN EXCLUSIVE")
+    else:
+        path.chmod(0o444 if fault == "read-only" else 0)
+    try:
+        with waits:
+            yield
+    finally:
+        if lock is not None:
+            lock.rollback()
+            lock.close()
+        if path.exists():
+            path.chmod(0o600)
+
+
+def _assert_no_home_path(case: unittest.TestCase, home: Path, text: str) -> None:
+    for root in {str(home), os.path.realpath(home)}:
+        case.assertNotIn(root, text)
+
+
+class TestPauseStoreFaults(unittest.TestCase):
+    """Any fault of the Decision Trail, or of a board the list still reads, serves ``paused: null`` with ``200`` on
+    the list and the detail, as owner status reports it, whether or not the Workstream was paused and however warm
+    the read model's memo is."""
+
+    def test_every_store_fault_reads_null_on_the_list_the_detail_and_status(self):
+        from factonio import orchestrator, trail
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        root = hasattr(os, "geteuid") and os.geteuid() == 0  # root ignores permission bits
+        cases = [(s, f) for s, faults in (("trail", TRAIL_FAULTS), ("board", BOARD_FAULTS)) for f in faults
+                 if not (root and f in ("read-only", "unreadable"))]
+        for (store, fault), paused in ((case, p) for case in cases for p in (False, True)):
+            with self.subTest(store=store, fault=fault, paused=paused), _queued() as (home, client, _card):
+                if paused:
+                    _post(client, "pause")
+                self.assertEqual((_listed(client)["paused"], _detail(client)["paused"]), (paused, paused))
+                path = Path(trail.trail_db_path() if store == "trail" else resolve_kanban_db_path(None))
+                with _fault(path, fault):
+                    for _ in range(2):  # warm or cold, every read is the owner status read
+                        listed, detail = _listed(client), _detail(client)
+                        self.assertEqual((listed["paused"], detail["paused"], detail["pause"]), (None, None, None))
+                        self.assertNotIn("Paused", (listed["status_label"], detail["status_label"]))
+                    self.assertIsNone(orchestrator.workstream_status(workstream=WS)["paused"])
+                    _assert_no_home_path(self, home, client.get(f"{API}/v2/workstreams").text)
 
 
 class TestPausePureCore(unittest.TestCase):
