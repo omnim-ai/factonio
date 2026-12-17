@@ -1879,8 +1879,9 @@ function spinPhase() {
 function lockPhase(el) {
   for (const anim of el?.getAnimations?.() ?? []) {
     const now = anim.timeline?.currentTime;
+    const delay = anim.effect?.getTiming().delay ?? 0;
     if (typeof now === "number")
-      anim.startTime = now - now % SPIN_PERIOD_MS - (anim.effect?.getTiming().delay ?? 0);
+      anim.startTime = now - ((now + delay) % SPIN_PERIOD_MS + SPIN_PERIOD_MS) % SPIN_PERIOD_MS;
   }
 }
 function Spinner({ label }) {
@@ -11451,6 +11452,14 @@ function ToneGlyph({ tone, label }) {
     })
   });
 }
+var RunningGlyph = () => /* @__PURE__ */ jsx45("span", {
+  className: "fc2-tone",
+  "data-tone": "info",
+  children: /* @__PURE__ */ jsx45(Glyph, {
+    kind: "spin",
+    label: null
+  })
+});
 function Cell({ glyph, label, value, tone }) {
   return /* @__PURE__ */ jsxs38("span", {
     className: "fc2-cell",
@@ -11511,14 +11520,7 @@ var phaseOrder = (phases) => {
 var byModel = (lanes) => [...lanes].sort((a, b) => a.model.localeCompare(b.model));
 function LaneGlyph2({ lane, taxonomy, check }) {
   if (lane.status === "running")
-    return /* @__PURE__ */ jsx46("span", {
-      className: "fc2-tone",
-      "data-tone": "info",
-      children: /* @__PURE__ */ jsx46(Glyph, {
-        kind: "spin",
-        label: null
-      })
-    });
+    return /* @__PURE__ */ jsx46(RunningGlyph, {});
   if (lane.verdict)
     return /* @__PURE__ */ jsx46(ToneGlyph, {
       tone: verdictTone(taxonomy, lane.verdict)
@@ -11757,10 +11759,15 @@ function CheckCells({ unit, taxonomy }) {
     const v = verdicts[phase];
     const last = lanes.filter((l) => l.phase === phase).at(-1);
     const word = v !== undefined ? verdictLabel(taxonomy, v) : last ? laneWord(last, taxonomy, true) : null;
+    const glyph = v === undefined && last ? /* @__PURE__ */ jsx47(LaneGlyph2, {
+      lane: last,
+      taxonomy,
+      check: true
+    }) : /* @__PURE__ */ jsx47(ToneGlyph, {
+      tone: v === undefined ? "muted" : verdictTone(taxonomy, v)
+    });
     return /* @__PURE__ */ jsx47(Cell, {
-      glyph: /* @__PURE__ */ jsx47(ToneGlyph, {
-        tone: v === undefined ? "muted" : verdictTone(taxonomy, v)
-      }),
+      glyph,
       label: phaseName(taxonomy, phase),
       value: word
     }, phase);
@@ -11795,7 +11802,7 @@ function PanelSummary({ unit, taxonomy }) {
 }
 function GateCells({ unit }) {
   return (unit.merge_gate?.cells ?? []).map((c) => /* @__PURE__ */ jsx47(Cell, {
-    glyph: /* @__PURE__ */ jsx47(ToneGlyph, {
+    glyph: c.state === "info" ? /* @__PURE__ */ jsx47(RunningGlyph, {}) : /* @__PURE__ */ jsx47(ToneGlyph, {
       tone: c.state
     }),
     label: c.label,
