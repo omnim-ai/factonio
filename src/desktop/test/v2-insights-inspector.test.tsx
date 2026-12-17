@@ -253,12 +253,43 @@ describe('Insights inline comparison', () => {
     expect([findAll(tree, hasCls('fc2-ins-crow')).length, find(tree, byAttr('data-field', 'detail-summary')), get(tree, byAttr('data-state', 'stale')).props['role']]).toEqual([0, null, 'status'])
     click(act(tree, 'detail-refresh'))
     tree = m.at()
-    expect([refetches, sent('cursor')]).toEqual([1, [undefined]])
+    expect([refetches, detailQueries()]).toEqual([1, []])
     snapshot = 'p1.b'
     tree = m.at()
     expect(detailQueries().map(q => [(q.key[3] as Q)['snapshot'], (q.key[3] as Q)['cursor']])).toEqual([['p1.b', undefined]])
     expect([normText(get(tree, byAttr('data-field', 'page'))), refetches]).toEqual(['Contributing Cards 1–20 of 21 · highest first', 1])
   })
+
+  for (const [mode, failed] of [['cursor', false], ['cursor', true], ['contributor', false], ['contributor', true], ['first page', true]] as const) {
+    test(`after a ${mode} 409 the superseded snapshot stays quarantined until a new summary (${failed ? 'failed' : 'pending'} refresh)`, () => {
+      let snapshot = 'p1.a'
+      let summaryFailed = false
+      v2Env(q => (q['snapshot'] === 'p1.a' && (mode === 'first page' || q['cursor'] === 'c1' || q['key'] === 'k00') ? fail(409, 'stale_snapshot', 'stale', PAGE1) : served(q)),
+        { summary: () => (summaryFailed ? fail(503, 'store_unavailable', 'Summary refresh failed', summary(snapshot)) : ok(summary(snapshot))) })
+      const m = mount()
+      click(hit(m.at(), 'output_tokens_per_call', 2))
+      if (mode === 'cursor') click(act(m.at(), 'detail-next'))
+      if (mode === 'contributor') click(get(crow(m.at(), 'k00'), n => n.type === 'button'))
+      click(act(m.at(), 'detail-refresh'))
+      summaryFailed = failed
+      const quarantined = () => {
+        const tree = m.at()
+        return [findAll(tree, hasCls('fc2-ins-crow')).length, find(tree, hasCls('fc2-ins-kept')), get(panel(tree), byAttr('data-state', 'stale')).props['role'], detailQueries()]
+      }
+      expect(quarantined()).toEqual([0, null, 'status', []])
+      // Reopening the point or picking another one of the same snapshot reads and shows nothing of it either.
+      click(act(m.at(), 'clear-selection'))
+      click(hit(m.at(), 'output_tokens_per_call', 2))
+      expect(quarantined()).toEqual([0, null, 'status', []])
+      click(act(m.at(), 'detail-refresh'))
+      expect([refetches, quarantined()]).toEqual([2, [0, null, 'status', []]])
+      summaryFailed = false
+      snapshot = 'p1.b'
+      const tree = m.at()
+      expect(detailQueries().map(q => [(q.key[3] as Q)['snapshot'], (q.key[3] as Q)['cursor'], (q.key[3] as Q)['key']])).toEqual([['p1.b', undefined, undefined]])
+      expect([normText(get(tree, byAttr('data-field', 'page'))), find(tree, byAttr('data-state', 'stale')), refetches]).toEqual(['Contributing Cards 1–20 of 21 · highest first', null, 2])
+    })
+  }
 
   test('late replies never replace a newer selection or scope: each read is keyed by scope, snapshot, metric and point', () => {
     v2Env(q => (q['start_ms'] === DAILY[3]!.start_ms ? LOADING : served(q)))

@@ -221,10 +221,15 @@ function ClearFilters({ query, state }: { query: { readonly isError: boolean; re
   return <button type="button" className="fc2-btn fc2-btn--sm" data-action="clear-filters" onClick={() => state.setFilters(ALL)}>{'Show all phases and routes'}</button>
 }
 
-/** Bucket details when advertised: the page's `ctx` and the summary's one refresh (a stale detail snapshot asks for it). */
-function detailOf(ctx: PluginContext, status: StatusResponse, query: { readonly refetch?: () => Promise<unknown> }): Omit<DetailApi, 'query'> | null {
+/** Bucket details when advertised: the page's `ctx`, the quarantined snapshot and the summary's one refresh (a stale
+ * detail snapshot asks for it). The quarantine lives here, outside every comparison and its fetched navigation. */
+function useDetailApi(ctx: PluginContext, status: StatusResponse, query: { readonly refetch?: () => Promise<unknown> }): Omit<DetailApi, 'query'> | null {
+  const [superseded, setSuperseded] = useState<string | null>(null)
   if (!hasCapability(status, 'v2_insights_detail')) return null
-  return { ctx, refresh: () => { if (typeof query.refetch === 'function') query.refetch().catch(() => undefined) } }
+  return {
+    ctx, superseded,
+    refresh: snapshot => { setSuperseded(snapshot); if (typeof query.refetch === 'function') query.refetch().catch(() => undefined) },
+  }
 }
 
 /** The route scope as this backend serves it: an older one has no 24 hours, so a deep link to it shows the default. */
@@ -248,7 +253,7 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
   const repos = useV2Query<ReposResponse>(ctx, { queryKey: v2Key('repos'), queryFn: () => getRepos(ctx), enabled: hasCapability(status, 'v2_repos') })
   const zoom = perf === null ? null : perf.zoom
   const period = zoom === null ? rangeLabel(scope.range) : 'day'
-  const detail = detailOf(ctx, status, insights.query)
+  const detail = useDetailApi(ctx, status, insights.query)
   return <div className="fc2-ins">
     <header key="h" className="fc2-ins-head">
       <h2 key="t" className="fc2-ins-title">{'Insights'}</h2>

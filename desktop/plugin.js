@@ -5458,14 +5458,14 @@ function opened(q, t, source) {
     units: source.units
   }, "c")];
 }
-var isStale = ({ pageQ, keyQ, nav }) => failure(pageQ)?.status === 409 || nav.cur.open !== null && failure(keyQ)?.status === 409;
+var isStale = ({ pageQ, keyQ, nav }, source) => source.superseded === source.snapshot || failure(pageQ)?.status === 409 || nav.cur.open !== null && failure(keyQ)?.status === 409;
 function loadedBody(loaded, t, source) {
   const { pageQ, keyQ, nav } = loaded;
-  if (isStale(loaded))
+  if (isStale(loaded, source))
     return /* @__PURE__ */ jsx21(Stale, {
       onRefresh: () => {
         nav.reset();
-        source.refresh();
+        source.refresh(source.snapshot);
       }
     });
   const err = failure(pageQ);
@@ -5493,8 +5493,9 @@ function loadedBody(loaded, t, source) {
 function DetailBody({ source, ...t }) {
   const nav = useNav(`${source.snapshot}\x00${t.view.id}\x00${t.bucket.start_ms}`);
   const base = { ...source.query, snapshot: source.snapshot, metric: t.view.id, start_ms: t.bucket.start_ms };
-  const pageQ = useDetail(source, nav.page === null ? base : { ...base, cursor: nav.page.cursor }, true);
-  const keyQ = useDetail(source, { ...base, key: nav.cur.open ?? "" }, nav.cur.open !== null);
+  const live = source.superseded !== source.snapshot;
+  const pageQ = useDetail(source, nav.page === null ? base : { ...base, cursor: nav.page.cursor }, live);
+  const keyQ = useDetail(source, { ...base, key: nav.cur.open ?? "" }, live && nav.cur.open !== null);
   return loadedBody({ pageQ, keyQ, nav }, t, source);
 }
 function Inspect({ source, focusToken, zoom, onClose, ...t }) {
@@ -6555,15 +6556,21 @@ function ClearFilters({ query, state }) {
     children: "Show all phases and routes"
   });
 }
-function detailOf(ctx, status, query) {
+function useDetailApi(ctx, status, query) {
+  const [superseded, setSuperseded] = useState(null);
   if (!hasCapability(status, "v2_insights_detail"))
     return null;
-  return { ctx, refresh: () => {
-    if (typeof query.refetch === "function")
-      query.refetch().catch(() => {
-        return;
-      });
-  } };
+  return {
+    ctx,
+    superseded,
+    refresh: (snapshot) => {
+      setSuperseded(snapshot);
+      if (typeof query.refetch === "function")
+        query.refetch().catch(() => {
+          return;
+        });
+    }
+  };
 }
 function useServedScope(status) {
   const [route, apply] = useScope();
@@ -6583,7 +6590,7 @@ function InsightsSurface({ ctx, status }) {
   const repos = useV2Query(ctx, { queryKey: v2Key("repos"), queryFn: () => getRepos(ctx), enabled: hasCapability(status, "v2_repos") });
   const zoom = perf === null ? null : perf.zoom;
   const period = zoom === null ? rangeLabel(scope.range) : "day";
-  const detail = detailOf(ctx, status, insights.query);
+  const detail = useDetailApi(ctx, status, insights.query);
   return /* @__PURE__ */ jsxs18("div", {
     className: "fc2-ins",
     children: [
