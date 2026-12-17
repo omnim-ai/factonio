@@ -266,6 +266,67 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
                 spawn_build_card(entry["slug"], fresh, "u3", "body")
             self.assertEqual(len(_rows("workstream_board", fresh)), 1)
 
+    def test_two_boards_racing_for_a_first_card_leave_it_on_one_board(self):
+        """Code Check t_3eb4b813 finding 2: two board-local locks both pass the gate before either records the
+        board. The Trail-side compare-and-set lets one board win; the other raises `WorkstreamOnOtherBoard` and its
+        Card rolls back, so after pausing on the winning board real dispatcher ticks start nothing anywhere."""
+        import threading
+
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio import trail
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator.pause import board_lock
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from tests.test_workstream_pause import _dispatch
+
+        ws = "acme-origin-race"
+        with isolated_hermes_home(stores=True):
+            create_board("other")
+            other = os.path.realpath(sk.resolve_kanban_db_path("other"))
+            trail.log_decision("note", workstream=ws, why="Workstream with no start entry")
+            waiting, finished = threading.Event(), threading.Event()
+            real = kb.create_task
+            errors: list[BaseException] = []
+
+            def scheduled_create(conn: Any, **kw: Any) -> Any:
+                if kw.get("title") == "[build] A":  # A passed its gate; B creates and records before A goes on
+                    waiting.set()
+                    assert finished.wait(20), "board other did not finish"
+                return real(conn, **kw)
+
+            def spawn(board: Any, name: str) -> None:
+                try:
+                    with board_lock(board), sk.open_board(board) as conn:
+                        sk.create_workstream_task(conn, workstream=ws, title=f"[build] {name}", assignee="factonio",
+                                                  skills=["factonio:build"])
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    if name == "B":
+                        finished.set()
+
+            with mock.patch.object(kb, "create_task", side_effect=scheduled_create):
+                a = threading.Thread(target=spawn, args=(None, "A"))
+                a.start()
+                self.assertTrue(waiting.wait(20))
+                b = threading.Thread(target=spawn, args=("other", "B"))
+                b.start()
+                b.join(25)
+                a.join(25)
+            self.assertEqual([type(e) for e in errors], [sk.WorkstreamOnOtherBoard], errors)
+            self.assertIn(other, str(errors[0]))
+            cards = {}
+            for board in (None, "other"):
+                with _board(board) as conn:
+                    cards[board] = [r[0] for r in conn.execute("SELECT title FROM tasks WHERE tenant = ?", (ws,))]
+            self.assertEqual(cards, {None: [], "other": ["[build] B"]})
+            self.assertEqual([r["evidence"]["board"] for r in _rows("workstream_board", ws)], [other])
+            paused = pause_workstream(ws, board="other")
+            self.assertEqual((paused["ok"], paused["paused"]), (True, True), paused)
+            self.assertEqual(_dispatch(3), [])
+
     def test_the_pause_summary_counts_pending_decisions_on_the_governing_board(self):
         """Code Check t_64027d25: status of a Workstream on another board (any caller board, the public CLI) and a
         repeated pause from another board count its pending owner decisions on the board its held Cards are read

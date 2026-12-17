@@ -52,7 +52,7 @@ from .verify_cards import (
     verify_task_ids,
 )
 from .contracts import format_journey_section
-from .pause import board_lock, open_holds, workstream_tasks
+from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .verify_prior import lane_body, verify_round_inputs
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_specialists
@@ -114,12 +114,18 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
         raise
 
 
+def _resume_link(ctx: Mapping[str, Any], body: str) -> str:
+    """``body`` of a Card the owner's resume creates, linked to the resume decision that created it."""
+    decision = ctx.get("resume_decision")
+    return f"{body.rstrip()}\n- Resume decision: `{decision}`\n" if decision else body
+
+
 def _create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
                         model: dict[str, Any], lane: str) -> str:
     return create_workstream_task(
         conn,
         title=title,
-        body=body,
+        body=_resume_link(ctx, body),
         assignee=WORKER_PROFILE,
         created_by=PLUGIN_ID,
         workspace_kind="scratch",
@@ -563,6 +569,7 @@ def spawn_verification_pair(
                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
                          unit=clean_unit)
     ctx["resume_of"], ctx["resume_nonce"] = resume_of, uuid.uuid4().hex[:12]
+    ctx["resume_decision"] = resume_decision_id(workstream, resume_of) if resume_of is not None else None
     plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
     with board_lock(board):
         if panel is not None:

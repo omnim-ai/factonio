@@ -96,11 +96,12 @@ def repo_slug(workstream: str) -> str:
 
 
 def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
-                      result: str, repo: str, row_id: Optional[str] = None) -> tuple[dict[str, Any], bool]:
+                      result: str, repo: str, row_id: Optional[str] = None,
+                      idempotency_key: Optional[str] = None) -> tuple[dict[str, Any], bool]:
     """Append one ``decision`` row unless the Workstream's newest pause / resume row already is one, checked inside
     the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged. A
-    written row gets ``row_id`` when given. The row goes only to an existing `trail.db` (only Workstream start creates
-    it); a missing one, or any other Trail store error, is `TrailUnavailable` (``state_unknown``)."""
+    written row gets ``row_id`` and ``idempotency_key`` when given. The row goes only to an existing `trail.db` (only
+    Workstream start creates it); a missing one, or any other Trail store error, is `TrailUnavailable` (``state_unknown``)."""
     if decision not in WORKSTREAM_PAUSE_DECISIONS:
         raise ValueError(f"decision must be one of {', '.join(WORKSTREAM_PAUSE_DECISIONS)}")
 
@@ -110,5 +111,5 @@ def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, e
 
     row, status = log_decision_once(
         decision, existing=existing, workstream=workstream, repo_slug=repo, phase="gate",
-        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id)
+        actor=actor, why=why, evidence=dict(evidence), result=result, row_id=row_id, idempotency_key=idempotency_key)
     return row, status == "written"

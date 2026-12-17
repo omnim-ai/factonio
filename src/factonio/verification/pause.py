@@ -36,6 +36,9 @@ FORGE_DECISIONS: Mapping[str, frozenset[str]] = {
 TERMINAL_STATUSES = frozenset({"done", "archived"})
 # The result the owner's resume completes a pause's hold Card with: only such a hold marks that resume finished.
 HOLD_RELEASED_RESULT = "resumed"
+# The result of the one ``resume_workstream`` row, written first as intent (owner decision d_0c058598037f): only the
+# row plus a hold Card completed with `HOLD_RELEASED_RESULT` is a finished resume.
+RESUMING_RESULT = "resuming"
 FORMAL_SKILL, FORMAL_TITLE = "factonio:verify-formal", "[verify:formal]"
 
 
@@ -229,7 +232,7 @@ def needs_live_head(build: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
 
 
 def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: frozenset[tuple[Any, ...]],
-                 failed: frozenset[tuple[Any, Any]]) -> tuple[str, Optional[str]]:
+                 failed: frozenset[tuple[Any, ...]]) -> tuple[str, Optional[str]]:
     """``(start | skip | failed | unknown, head or reason)`` for the newest done Build of one Unit; a Build whose
     target (branch or Change) is unknown cannot be verified, so it refuses rather than being skipped."""
     if _target(build) is None:
@@ -241,9 +244,10 @@ def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any], completed: 
     if head is None:
         return "unknown", (f"build {build.get('card_id')} recorded no head and its branch cannot be resolved; "
                            "restore the branch, then resume again")
-    if verification_key(build, head) in completed:
+    key = verification_key(build, head)
+    if key in completed:
         return "skip", None
-    return ("failed", head) if (head, build.get("unit")) in failed else ("start", head)
+    return ("failed", head) if key in failed else ("start", head)
 
 
 def _round_keys(facts: Mapping[str, Any]) -> frozenset[tuple[Any, ...]]:
@@ -251,9 +255,21 @@ def _round_keys(facts: Mapping[str, Any]) -> frozenset[tuple[Any, ...]]:
     return frozenset(k for k in keys if k is not None)
 
 
+def mv_failed_keys(results: Sequence[Mapping[str, Any]]) -> frozenset[tuple[Any, ...]]:
+    """The `verification_key` of every target, head and Unit whose newest Mechanical Verification result
+    (``results`` oldest first: ``repo``, ``branch`` / ``pr_number``, ``unit``, ``head_sha``, ``result``) is ``fail``:
+    a later pass or pending result at the same identity supersedes an earlier failure."""
+    newest: dict[tuple[Any, ...], Any] = {}
+    for result in results:
+        key = verification_key(result, result.get("head_sha"))
+        if key is not None:
+            newest[key] = result.get("result")
+    return frozenset(k for k, outcome in newest.items() if outcome == "fail")
+
+
 def _plan_builds(facts: Mapping[str, Any], plan: dict[str, Any]) -> None:
     completed = _round_keys(facts)
-    failed = frozenset((_head(f.get("head_sha")), f.get("unit")) for f in facts.get("mv_failed") or ())
+    failed = mv_failed_keys(facts.get("mv_results") or ())
     for build in facts.get("builds") or ():
         verdict, value = _due_verdict(build, facts, completed, failed)
         if verdict == "unknown":
@@ -295,9 +311,9 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     ``unit``, ``recorded_head``, ``completed_at`` and, only when `needs_live_head`, ``live_head``); ``completed``
     (``repo``, target, ``unit``, ``head_sha`` of each round whose `round_card_ids` are all ``done``); ``rounds``
     (every recorded round's identity and ``card_ids``) with ``done_verify`` (ids of the ``done`` Verify Cards);
-    ``landed``; ``restacks``; ``mv_failed`` (``head_sha``, ``unit``); ``pending_decisions``. A Unit is due at its
-    recorded head unless it landed or a completed round exists there. ``failed`` lists the Builds a recorded
-    Mechanical Verification failure keeps from a round. Resume approves nothing: pending decisions are only reported.
+    ``landed``; ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
+    ``pending_decisions``. A Unit is due at its recorded head unless it landed or a completed round exists there.
+    ``failed`` lists the Builds whose newest Mechanical Verification result at that identity is a failure. Resume approves nothing: pending decisions are only reported.
     """
     own, reason = set(facts.get("own") or ()), invalidated_reason(facts.get("pause_id"))
     stopped = [c["card_id"] for c in facts.get("blocked") or ()
@@ -355,8 +371,8 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
 
 __all__ = [
     "FORGE_DECISIONS", "HOLD_RELEASED_RESULT", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
-    "RESUME_WORKSTREAM_DECISION", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_target", "card_phase",
-    "forge_operations", "invalidated_reason", "is_landed", "needs_live_head", "newest_builds", "pause_refusal",
+    "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_target", "card_phase",
+    "forge_operations", "invalidated_reason", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key",
 ]

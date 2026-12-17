@@ -367,12 +367,28 @@ class TestPauseCore(unittest.TestCase):
         from factonio.verification.pause import resume_plan
 
         build = {"card_id": "t_a", "repo": "r", "branch": "f", "unit": "u", "recorded_head": SHA_A}
-        failed = resume_plan({"pending_decisions": 0, "builds": [build], "mv_failed": [{"head_sha": SHA_A, "unit": "u"}]})
+        fail = {"repo": "r", "branch": "f", "head_sha": SHA_A, "unit": "u", "result": "fail"}
+        failed = resume_plan({"pending_decisions": 0, "builds": [build], "mv_results": [fail]})
         self.assertEqual((failed["start"], failed["state_unknown"]), ([], False))
         self.assertTrue(any("Mechanical Verification failed" in s for s in failed["next_steps"]))
-        for other in ({"head_sha": SHA_B, "unit": "u"}, {"head_sha": SHA_A, "unit": "v"}):
-            self.assertEqual(len(resume_plan({"pending_decisions": 0, "builds": [build], "mv_failed": [other]})["start"]),
-                             1)
+        others = ({"head_sha": SHA_B}, {"unit": "v"}, {"branch": "g"}, {"repo": "other"}, {"pr_number": 7})
+        for other in others:
+            plan = resume_plan({"pending_decisions": 0, "builds": [build], "mv_results": [{**fail, **other}]})
+            self.assertEqual(len(plan["start"]), 1, other)
+
+    def test_only_the_newest_mechanical_verification_result_of_an_identity_counts(self):
+        """A later pass (or pending run) at the same target, head and Unit supersedes an earlier failure, and a
+        later failure supersedes an earlier pass (advisory evidence-integrity finding, t_72020144)."""
+        from factonio.verification.pause import resume_plan
+
+        build = {"card_id": "t_a", "repo": "r", "branch": "f", "unit": "u", "recorded_head": SHA_A}
+        mv = {"repo": "r", "branch": "f", "head_sha": SHA_A, "unit": "u"}
+        for results, started in ((["fail", "pass"], 1), (["fail", "pending"], 1), (["pass", "fail"], 0),
+                                 (["fail", "pass", "fail"], 0)):
+            plan = resume_plan({"pending_decisions": 0, "builds": [build],
+                                "mv_results": [{**mv, "result": r} for r in results]})
+            self.assertEqual((len(plan["start"]), plan["failed"] == ["t_a"]), (started, not started), results)
+            self.assertEqual(any("Mechanical Verification failed" in s for s in plan["next_steps"]), not started)
 
     def test_a_round_counts_only_with_every_required_card(self):
         from factonio.verification.pause import round_card_ids

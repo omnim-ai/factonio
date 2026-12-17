@@ -670,11 +670,29 @@ class TestResumeIncomplete(unittest.TestCase):
 
         with _paused_finished_feature() as ctx:
             trail.record_transition("mechanical_verify", workstream=WS, phase="verify", result="fail",
-                                    evidence={"head_sha": ctx["head"], "unit": None})
+                                    evidence={"repo": ctx["entry"]["repo"], "branch": "feat", "head_sha": ctx["head"],
+                                              "unit": None})
             with mock.patch("factonio.orchestrator.spawn_verification_pair") as spawn:
                 res = R.resume_workstream(WS)
             self.assertEqual((res["ok"], spawn.call_count, _verify_cards()), (True, 0, []))
             self.assertTrue(any("Mechanical Verification failed" in s for s in res["next_steps"]), res)
+
+    def test_a_later_pass_at_the_same_identity_supersedes_an_earlier_failure(self):
+        """Advisory evidence-integrity finding (t_72020144): Mechanical Verification fails, then passes for the same
+        target, head and Unit; resume uses the newest result and starts the due round."""
+        from factonio import trail
+        from factonio.orchestrator import pause_resume as R
+
+        with _paused_finished_feature() as ctx:
+            receipt = {"repo": ctx["entry"]["repo"], "branch": "feat", "head_sha": ctx["head"], "unit": None}
+            for result in ("fail", "pass"):
+                trail.record_transition("mechanical_verify", workstream=WS, repo_slug=ctx["entry"]["slug"],
+                                        phase="verify", result=result, evidence=receipt)
+            res = R.resume_workstream(WS)
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(any("Mechanical Verification failed" in s for s in res["next_steps"]), res)
+            self.assertEqual(sorted(c["title"].split()[0] for c in _verify_cards()),
+                             ["[verify:behavior]", "[verify:code]"])
 
 
     def test_fresh_round_keys_are_unique_to_each_run_and_never_return_an_earlier_card(self):

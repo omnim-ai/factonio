@@ -238,21 +238,34 @@ def recorded_board(row: Optional[Mapping[str, Any]], origin_board: Optional[str]
 
 
 def record_board(conn: sqlite3.Connection, workstream: str) -> None:
-    """The creation point's origin recorder, run after the gate passed and before the Card commits: a Workstream
-    whose Trail names no board yet (no origin or pause row; Arena, Build, Design or Verify creating its first Card)
-    records ``conn``'s board in a `WORKSTREAM_BOARD_DECISION` row, once. Workstream start records it in its own entry."""
+    """The creation point's origin recorder, run after the gate passed and before the Card commits: the Trail-side
+    compare-and-set of a Workstream's board. A Workstream whose Trail names no board yet (no origin or pause row;
+    Arena, Build, Design or Verify creating its first Card) records ``conn``'s board in a `WORKSTREAM_BOARD_DECISION`
+    row, once, inside the Trail's own append transaction. Whichever board that row (or an earlier origin or pause
+    row) names is then checked against ``conn``: two boards that both passed the gate before either recorded race
+    here, and the loser raises `WorkstreamOnOtherBoard`, which rolls its Card back. Workstream start records its
+    board in its own entry."""
     if workstream in getattr(_STARTING, "names", ()):
         return
-    row, _, _, has_origin = pause_row(workstream)
-    if has_origin or row_board(row) is not None:
-        return
+    row, _, origin_board, has_origin = pause_row(workstream)
+    if not (has_origin or row_board(row) is not None):
 
-    def existing(trail_conn: sqlite3.Connection) -> Optional[str]:
-        found = origin_on(trail_conn, workstream) or latest_on(trail_conn, [workstream]).get(workstream)
-        return str(found["id"]) if found is not None else None
+        def existing(trail_conn: sqlite3.Connection) -> Optional[str]:
+            found = origin_on(trail_conn, workstream) or latest_on(trail_conn, [workstream]).get(workstream)
+            return str(found["id"]) if found is not None else None
 
-    log_decision_once(WORKSTREAM_BOARD_DECISION, existing=existing, workstream=workstream, phase="start",
-                      why="Board of the Workstream's first Card", evidence={"board": board_file(conn)}, result="recorded")
+        log_decision_once(WORKSTREAM_BOARD_DECISION, existing=existing, workstream=workstream, phase="start",
+                          why="Board of the Workstream's first Card", evidence={"board": board_file(conn)},
+                          result="recorded")
+        row, _, origin_board, has_origin = pause_row(workstream)
+    require_own_board(conn, workstream, {"board": recorded_board(row, origin_board, has_origin)})
+
+
+def resume_decision_id(workstream: str, pause_id: str) -> Optional[str]:
+    """The id of the running resume of pause ``pause_id``: the Workstream's newest pause / resume row when it is the
+    ``resume_workstream`` row of that pause, else ``None``. Every Card that resume creates is linked to it."""
+    row, _, _, _ = pause_row(workstream)
+    return str(row["id"]) if row is not None and resumed_pause_id(row) == str(pause_id) else None
 
 
 def require_own_board(conn: sqlite3.Connection, workstream: str, state: Mapping[str, Any],

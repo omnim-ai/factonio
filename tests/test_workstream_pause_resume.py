@@ -518,6 +518,79 @@ class TestPendingDecisionsOnTheGoverningBoard(unittest.TestCase):
             self.assertIn(f"Verify Card {waiting} was blocked waiting for the owner", steps)
 
 
+class TestResumeRecordsFirstAsIntent(unittest.TestCase):
+    """Owner decision d_0c058598037f (Code Check t_3eb4b813 finding 1; issue #562 item 2): resume writes one
+    ``resume_workstream`` row, result ``resuming`` and its evidence the plan as intent, before any effect. While the
+    hold Card is open the Workstream reads paused; a re-run finishes under that same row, never rewritten, and every
+    Card a run creates is linked to the resume decision."""
+
+    def _faults(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        from hermes_cli import kanban_db as kb
+
+        from factonio.config.config import list_repos, save_repos_store
+        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.orchestrator import verify as V
+
+        real_create, real_complete, holds = V._create_verify_card, kb.complete_task, set(_open_holds())
+
+        def lane(c: Any, conn: Any, **kw: Any) -> str:
+            if kw["skill"] == "factonio:verify-behavior":
+                raise CardStateUnknown("kanban.db locked", WS)
+            return real_create(c, conn, **kw)
+
+        def hold(conn: Any, task_id: str, **kw: Any) -> bool:
+            return False if task_id in holds else real_complete(conn, task_id, **kw)
+
+        @contextlib.contextmanager
+        def reviewer() -> Iterator[None]:
+            repos = list_repos()
+            repos[ctx["entry"]["slug"]]["specialist_reviewers"] = [
+                {"id": "maint", "name": "Maint", "role": "required", "brief": "Flag duplication.", "model": None}]
+            save_repos_store(repos)
+            with _failing("factonio:verify-specialist", RuntimeError("reviewer quota exhausted")):
+                yield
+
+        with _board() as conn:  # an earlier unfinished Verify Card, held like every queued Card, for resume to archive
+            kb.link_tasks(conn, next(iter(holds)), _verify_card(conn, ctx["entry"], "feat", ctx["head"]))
+        return {"archive": mock.patch.object(kb, "archive_task", side_effect=sqlite3.OperationalError("disk I/O")),
+                "lane": mock.patch.object(V, "_create_verify_card", side_effect=lane), "reviewer": reviewer(),
+                "release": mock.patch.object(kb, "complete_task", side_effect=hold)}
+
+    def _linked(self, decision: str) -> list[str]:
+        """The unarchived Verify Cards whose body links resume decision ``decision``."""
+        with _board() as conn:
+            bodies = dict(conn.execute("SELECT id, body FROM tasks WHERE status != 'archived'").fetchall())
+        return [c["id"] for c in _verify_cards() if f"- Resume decision: `{decision}`" in (bodies.get(c["id"]) or "")]
+
+    def test_every_incomplete_run_leaves_one_resuming_row_paused_and_a_rerun_finishes(self):
+        from factonio.orchestrator.pause import pause_snapshot
+
+        for fault in ("archive", "lane", "reviewer", "release"):
+            with self.subTest(fault=fault), _paused() as ctx:
+                with self._faults(ctx)[fault]:
+                    first = _cli("resume", WS)
+                self.assertEqual((first["rc"], first["ok"], first["paused"], first["resume_incomplete"]),
+                                 (1, False, True, True), first)
+                [row] = _rows("resume_workstream")
+                self.assertEqual((row["result"], row["evidence"]["pause_decision_id"]), ("resuming", ctx["decision"]))
+                self.assertFalse({"released", "invalidated", "started", "unblocked"} & set(row["evidence"]))
+                self.assertEqual(sorted(row["evidence"]["intent"]), ["archive", "release", "start", "unblock"])
+                self.assertEqual(first["resume_decision_id"], row["id"])
+                self.assertEqual([s["card_id"] for s in row["evidence"]["intent"]["start"]], [ctx["build"]])
+                snapshot = pause_snapshot(WS) or {}
+                self.assertEqual((_paused_status(), snapshot.get("decision_id"), _dispatch(3)),
+                                 (True, ctx["decision"], []))
+                self.assertEqual(self._linked(row["id"]), [c["card_id"] for c in first["started"]])
+                second = _cli("resume", WS)
+                self.assertEqual((second["rc"], second["ok"], second["paused"], second["decision_id"],
+                                  second["resume_decision_id"]), (0, True, False, row["id"], row["id"]), second)
+                self.assertEqual(_rows("resume_workstream"), [row])  # the same row, never rewritten
+                self.assertEqual((_paused_status(), pause_snapshot(WS), _status(ctx["queued"])),
+                                 (False, None, "ready"))
+                self.assertEqual(sorted(self._linked(row["id"])), sorted(c["card_id"] for c in second["started"]))
+                self.assertTrue(second["started"])
+
+
 class TestPauseEvidenceListsSentOperations(unittest.TestCase):
     """Finding 26: pause lists every sent forge operation whether or not a Card runs, never a dry run, status lists a
     send reported later, and running Cards carry their stamped branch and head."""

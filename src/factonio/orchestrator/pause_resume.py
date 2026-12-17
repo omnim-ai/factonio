@@ -2,7 +2,8 @@
 
 Resume runs only when the owner asks; nothing finishes, retries or repairs it in the background. It recomputes
 everything from the live board and the Decision Trail every time it runs and never reads a stored plan. It records its
-``resume_workstream`` row first (owner decision d_a94f36af5537), then (re)creates the pause's hold Card if it is
+one ``resume_workstream`` row first, result ``resuming`` and the plan as intent (owner decisions d_a94f36af5537,
+d_0c058598037f), then (re)creates the pause's hold Card if it is
 missing, archives every unfinished Verify Card created before it, and starts one fresh full round per due Unit (from
 recorded Build heads and targets, completed rounds and land records) as children of the hold Card, verifying each
 Unit's exact recorded commit. It finishes only when a final board read shows every fresh round whole under the hold:
@@ -28,13 +29,14 @@ from ..foundation.store_kanban import (
     owner_action,
     resolve_kanban_db_path,
 )
-from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, StateUnknown
-from ..trail import query_decisions_by_name
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, RESUME_WORKSTREAM_DECISION, StateUnknown
+from ..trail import query_decisions_by_name, query_decisions_in_append_order
 from ..trail.pause import require_writable
 from ..trail.store import iso, store_errors
 from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug
 from ..verification.pause import (
     FORGE_DECISIONS,
+    RESUMING_RESULT,
     VERIFY_CARD_PHASES,
     build_target,
     card_phase,
@@ -171,10 +173,14 @@ def _restacks(repo: str) -> list[dict[str, Any]]:
     return [_change_fact(r, repo, _evidence(r).get("new_head_sha")) for r in rows]
 
 
-def _mv_failed(workstream: str) -> list[dict[str, Any]]:
-    rows = query_decisions_by_name("mechanical_verify", workstream=workstream)
-    return [{"head_sha": _evidence(r).get("head_sha"), "unit": _evidence(r).get("unit")}
-            for r in rows if r.get("result") == "fail"]
+def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
+    """Every Mechanical Verification result of ``workstream`` in Decision Trail append order (oldest first), with the
+    target, head and Unit it checked (`mv_failed_keys` keeps the newest per identity)."""
+    rows = query_decisions_in_append_order((MECHANICAL_VERIFY_DECISION,), workstream=workstream)
+    return [{"repo": _canonical_repo(_evidence(r).get("repo") or r.get("repo_slug"), repo),
+             "branch": _evidence(r).get("branch"), "pr_number": _evidence(r).get("pr_number"),
+             "unit": _evidence(r).get("unit"), "head_sha": _evidence(r).get("head_sha"), "result": r.get("result")}
+            for r in rows]
 
 
 def _builds(conn: sqlite3.Connection, tasks: list[dict[str, Any]], repo: str, facts: Mapping[str, Any]
@@ -210,7 +216,7 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
     with store_errors(workstream):
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
-        facts.update(landed=_landed(repo), restacks=_restacks(repo), mv_failed=_mv_failed(workstream))
+        facts.update(landed=_landed(repo), restacks=_restacks(repo), mv_results=_mv_results(workstream, repo))
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts
@@ -306,9 +312,9 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", b
     """Resume one paused Workstream from the state it is in now (owner-only, exactly once).
 
     Reads the board and the Decision Trail afresh and raises `StateUnknown` (still paused, nothing changed) when
-    any fact cannot be read. Records its one ``resume_workstream`` row first, committed to the existing Trail, before
-    it creates, archives or releases anything (a Trail that refuses the row raises `StateUnknown` with nothing
-    changed). Then it (re)creates the pause's hold Card, archives every unfinished Verify Card created before it and
+    any fact cannot be read. Records its one ``resume_workstream`` row first (`_record_resume`: ``resuming``, the plan
+    as intent), committed to the existing Trail, before it creates, archives or releases anything (a Trail that
+    refuses the row raises `StateUnknown` with nothing changed). Then it (re)creates the pause's hold Card, archives every unfinished Verify Card created before it and
     every done Card of a round it replaces, starts one fresh full round per due Unit at its recorded head under the
     hold Card and, only when a final board read shows each round whole, links and unblocks the Cards the pause
     stopped under the hold and completes it. Until then the Workstream reads paused: an unfinished run returns
@@ -360,13 +366,7 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
     plan = _plan(conn, workstream, str(row["id"]), board)
     if plan["state_unknown"]:
         raise CardStateUnknown("; ".join(plan["unknown"]), workstream)
-    evidence = {"pause_decision_id": row["id"], "board": row_board(row) or board_file(conn),
-                "released": list(plan["released"]), "invalidated": list(plan["invalidated"]),
-                "started": [{k: s.get(k) for k in ("card_id", "unit", "head_sha")} for s in plan["start"]],
-                "unblocked": list(plan["unblock"]), "pending_decisions": plan["pending_decisions"],
-                "next_steps": list(plan["next_steps"])}
-    record_pause_once(RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor, repo=repo_slug(workstream),
-                      why=decision_why(f"Resumed workstream {workstream}", why), evidence=evidence, result="resumed")
+    resuming = state.get("resuming") or _record_resume(workstream, row, plan, why, actor, board_file(conn))
     archived: list[dict[str, Any]] = []
     stage = "re-creating the pause hold Card"
     try:
@@ -376,14 +376,34 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
             stage = "archiving the unfinished Verify Cards"
             _archive(conn, plan["invalidated"], archived)
     except Exception as exc:  # the row is recorded: report the partial progress, never a bare refusal
-        result = {**_summary(workstream, row, plan), "invalidated": archived}
+        result = {**_summary(workstream, row, {**plan, "resume_decision_id": str(resuming["id"])}),
+                  "invalidated": archived}
         return _incomplete_result(result, [f"The resume is recorded, but {stage} failed: {exc}"],
                                   store=_store_failure(exc)), None, None
-    return None, row, {**plan, "invalidated": archived}
+    return None, row, {**plan, "invalidated": archived, "resume_decision_id": str(resuming["id"])}
+
+
+def _record_resume(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any], why: Optional[str], actor: str,
+                   board: Optional[str]) -> Mapping[str, Any]:
+    """Commit the one ``resume_workstream`` row of pause ``row`` (owner decision d_0c058598037f), result
+    ``resuming`` and keyed ``resume:<pause decision id>``, before anything is archived, created, released or
+    unblocked. Its evidence is the plan as intent, never what was done: the outcome is the run's Cards, each linked
+    to this decision, and the hold Card the finished resume completes. A re-run finds the row and never rewrites it."""
+    pause_id = str(row["id"])
+    intent = {"release": list(plan["released"]), "archive": [dict(i) for i in plan["invalidated"]],
+              "start": [{k: s.get(k) for k in ("card_id", "unit", "head_sha")} for s in plan["start"]],
+              "unblock": list(plan["unblock"])}
+    evidence = {"pause_decision_id": pause_id, "board": row_board(row) or board, "intent": intent,
+                "pending_decisions": plan["pending_decisions"], "next_steps": list(plan["next_steps"])}
+    resume, _ = record_pause_once(RESUME_WORKSTREAM_DECISION, workstream=workstream, actor=actor,
+                                  repo=repo_slug(workstream), why=decision_why(f"Resuming workstream {workstream}", why),
+                                  evidence=evidence, result=RESUMING_RESULT, idempotency_key=f"resume:{pause_id}")
+    return resume
 
 
 def _summary(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any]) -> dict[str, Any]:
-    return {"workstream": workstream, "decision_id": row["id"], "invalidated": list(plan["invalidated"]),
+    return {"workstream": workstream, "decision_id": row["id"], "resume_decision_id": plan.get("resume_decision_id"),
+            "invalidated": list(plan["invalidated"]),
             "started": [], "pending_decisions": plan["pending_decisions"], "next_steps": list(plan["next_steps"])}
 
 
@@ -478,7 +498,8 @@ def _final(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], pl
     stale = {pending_step(p["pending_decisions"]) for p in plans}
     steps = list(dict.fromkeys(s for p in plans for s in p["next_steps"] if s not in stale))
     step = pending_step(count)
-    return {"workstream": workstream, "decision_id": row["id"], "invalidated": archived, "started": started,
+    return {"workstream": workstream, "decision_id": row["id"], "resume_decision_id": plans[0].get("resume_decision_id"),
+            "invalidated": archived, "started": started,
             "pending_decisions": count, "next_steps": [*steps, *([step] if step else [])]}
 
 
