@@ -248,14 +248,40 @@ def unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | st
     return (local_repo, key[len("local:"):]) if local_repo else None
 
 
-def _failing_set(cards: Sequence[Card], panels: Panels) -> Optional[tuple[list[str], Optional[str], list[Card]]]:
+def _round_superseded_verdicts(cards: Sequence[Card]) -> set[str]:
+    """Ids of cards in one round (`RoundPlan.cards`: at most one Build) whose open verdict a strictly newer
+    same-phase card in that round (outside its own Panel) supersedes, in O(len(cards))."""
+    top: dict[str, tuple[tuple[float, float, str], Any]] = {}
+    for c in cards:
+        phase, ck = norm_phase(c), chrono_key(c)
+        if phase not in top or ck > top[phase][0]:
+            top[phase] = (ck, c.get("panel_id"))
+    alt: dict[str, tuple[float, float, str]] = {}
+    for c in cards:
+        phase, ck = norm_phase(c), chrono_key(c)
+        if c.get("panel_id") != top[phase][1] and (phase not in alt or ck > alt[phase]):
+            alt[phase] = ck
+    out: set[str] = set()
+    for c in cards:
+        if c.get("verdict") not in OPEN_VERDICTS:
+            continue
+        phase, ck, pid = norm_phase(c), chrono_key(c), c.get("panel_id")
+        top_ck, top_pid = top[phase]
+        other_ck = top_ck if pid is None or pid != top_pid else alt.get(phase)
+        if other_ck is not None and other_ck > ck:
+            out.add(str(c.get("id")))
+    return out
+
+
+def _failing_set(cards: Sequence[Card], panels: Panels, *, single_round: bool = False
+                 ) -> Optional[tuple[list[str], Optional[str], list[Card]]]:
     """``(failing card ids, failing panel id, covered cards)`` of a unit's current round, else ``None``.
 
     Only a settled round has one: every current-round verify card ``done``, no pending panel and at most one
     rejecting / inconclusive panel. Failing cards are the unsuperseded reject / inconclusive verdicts outside that
     panel; the covered cards add the panel's lanes. An empty failing set is ``None``.
     """
-    verify = _last_round_verify(cards)
+    verify = [c for c in cards if norm_phase(c) != "build"] if single_round else _last_round_verify(cards)
     if any(c.get("status") != "done" for c in verify):
         return None
     holds = {pid: _panel_hold([pid], panels) for pid in _active_panel_ids(verify)}
@@ -264,8 +290,11 @@ def _failing_set(cards: Sequence[Card], panels: Panels) -> Optional[tuple[list[s
         return None
     panel = failing_panels[0] if failing_panels else None
     lanes = [c for c in cards if panel is not None and c.get("panel_id") == panel]
+    superseded = _round_superseded_verdicts(cards) if single_round else None
     failing = [c for c in cards if not (panel is not None and c.get("panel_id") == panel)
-               and verdict_tone(c.get("verdict")) in ("reject", "warn") and not is_superseded_verdict(c, cards)]
+               and verdict_tone(c.get("verdict")) in ("reject", "warn")
+               and (str(c.get("id")) not in superseded if superseded is not None
+                    else not is_superseded_verdict(c, cards))]
     if not failing and panel is None:
         return None
     return sorted(str(c.get("id")) for c in failing), panel, failing + lanes
@@ -338,7 +367,7 @@ def countersigned_rounds(key: str, plan: Sequence[Any], governing_rows: Any, pan
         for card in rnd.cards:
             if isinstance(pid := card.get("panel_id"), str):
                 panel_lanes.setdefault(pid, []).append(card)
-        if change is None or (failing := _failing_set(rnd.cards, panels)) is None:
+        if change is None or (failing := _failing_set(rnd.cards, panels, single_round=True)) is None:
             continue
         card_ids, panel, covered = failing
         if panel is not None and len(panel_lanes.get(panel, ())) > len(covered):

@@ -374,6 +374,49 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 self.assertEqual(before["retry_summary"]["rounds"], ["pass", "warn"])
                 self.assertEqual(after["retry_summary"]["rounds"], ["pass", "warn", "pass"])
 
+    def test_historical_countersign_avoids_per_card_supersession_scans_as_same_round_reruns_grow(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+        from factonio.metrics.workstream_summary import units as mu
+        from factonio.projections import unit_history as uh, workstreams as ws
+        from tests.test_v2_workstreams import _facts
+
+        for phase, verdict in (("verify-code", "reject"), ("verify-behavior", "inconclusive")):
+            with self.subTest(phase=phase, verdict=verdict):
+                n = 64
+                cards = [_card("t_b", "build", "done", T0, pr=_pr())]
+                for i in range(n):
+                    cards.append(_card(f"t_c{i}", phase, "done", T0 + 10 + i, pr=_pr(), parents=["t_b"],
+                                       verdict=verdict))
+                cards.extend([_card("t_pass", phase, "done", T0 + n + 20, pr=_pr(), parents=["t_b"], verdict="pass"),
+                              _card("t_next", "build", "ready", T0 + n + 30, pr=_pr())])
+                rows = [{"id": "d_cs0", "decision": "countersign_rejection", "actor": "cli",
+                         "result": "countersigned", "is_superseded": False,
+                         "ts": datetime.fromtimestamp(T0 + 15, timezone.utc).isoformat(),
+                         "evidence": {"schema_version": 1, "repo": "acme/api", "change_id": 7,
+                                      "head_sha": SHA, "verify_card_ids": ["t_c0"], "panel_id": None}}]
+                state = [False, 0]
+                orig_sup = mu._is_superseded_in_unit
+                orig_hist = uh.countersigned_rounds
+
+                def spy_sup(card, unit_cards, _orig=orig_sup, _state=state):
+                    if _state[0]:
+                        _state[1] += 1
+                    return _orig(card, unit_cards)
+
+                def spy_hist(*a, _orig=orig_hist, _state=state, **kw):
+                    _state[0] = True
+                    try:
+                        return _orig(*a, **kw)
+                    finally:
+                        _state[0] = False
+
+                with mock.patch.object(mu, "_is_superseded_in_unit", side_effect=spy_sup), \
+                        mock.patch.object(uh, "countersigned_rounds", side_effect=spy_hist):
+                    detail = ws.project_workstream(_facts(cards, meta={"governing_trail": rows}))
+                self.assertEqual(state[1], 0)
+                self.assertEqual(detail["units"][0]["retry_summary"]["reruns"], n)
+
 
 class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):
