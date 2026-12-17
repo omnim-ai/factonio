@@ -28,6 +28,7 @@ _FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
 _DAG_HEADING_RE = re.compile(r" {0,3}##[ \t]+Task DAG\b")
 _ITEM_RE = re.compile(r"([ \t]*)(?:([1-9][0-9]{0,5})\.|[-*])[ \t]+`([^`]*)`:(.*)")
+_NODE_LIKE_RE = re.compile(r"[ \t]*(?:[0-9]+[.)]|[-*+])[ \t]+`[^`]*`:|.*\(depends on:", re.IGNORECASE)
 _CLAUSE_RE = re.compile(r"(.*?)\(depends on:([^()]*)\)[ \t]*", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"[1-9][0-9]{0,5}")
 _VERIFY_PHASES = frozenset({"verify-code", "verify-behavior"})
@@ -87,19 +88,22 @@ def _item(match: re.Match[str]) -> Optional[_Item]:
 
 
 def _items(lines: Sequence[str]) -> Optional[list[_Item]]:
-    """The section's top-level list items: blank lines and lines indented past the list (subordinate notes) are
-    skipped; any other line (prose, a broken or mis-indented item) rejects the whole list."""
+    """The section's top-level list items: blank lines and clearly subordinate notes (indented to the previous
+    item's content column and not shaped like an entry) are skipped; any other line (prose, a broken, node-looking
+    or mis-indented item) rejects the whole list."""
     indent: Optional[int] = None
+    content = 0  # the previous item's content column: a note must be indented at least this far
     items: list[_Item] = []
     for line in lines:
-        width = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip(" "))
-        if not line.strip() or (indent is not None and width > indent):
+        expanded = line.expandtabs(4)
+        width = len(expanded) - len(expanded.lstrip(" "))
+        if not line.strip() or (indent is not None and width >= content and not _NODE_LIKE_RE.match(line)):
             continue
         match = _ITEM_RE.fullmatch(line)
         item = _item(match) if match is not None and indent in (None, width) else None
-        if item is None:
+        if match is None or item is None:
             return None
-        indent = width
+        indent, content = width, len(match.string[:match.start(3) - 1].expandtabs(4))
         items.append(item)
     return items
 

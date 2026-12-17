@@ -72,6 +72,9 @@ class TestTaskDag(unittest.TestCase):
         fenced_heading = "```\n## Task DAG\n- `z`: q (depends on: none)\n```\n" + _dag("- `a`: x (depends on: none)")
         self.assertEqual(deps.parse_task_dag(fenced_heading), [(1, "a", [])])
         self.assertEqual(deps.parse_task_dag(DAG.replace("\n", "\r\n")), deps.parse_task_dag(DAG))
+        notes = _dag("1. `a`: x (depends on: none)", "   1. a numbered note", "\t- a tabbed note",
+                     "10. `b`: y (depends on: 1)", "    - `a` is reused here")
+        self.assertEqual(deps.parse_task_dag(notes), [(1, "a", []), (10, "b", [1])])
 
     def test_any_doubt_rejects_the_whole_plan(self):
         ok = "1. `a`: x (depends on: none)"
@@ -89,6 +92,12 @@ class TestTaskDag(unittest.TestCase):
             "unquoted slug": _dag(ok, "2. b: y (depends on: 1)"),
             "mixed markers": _dag(ok, "- `b`: y (depends on: 1)"),
             "dedented item": _dag("  " + ok, "2. `b`: y (depends on: 1)"),
+            "indented broken entry": _dag(ok, " 2. `b`: y (depends on: missing)"),
+            "indented valid entry": _dag(ok, " 2. `b`: y (depends on: 1)"),
+            "nested valid entry": _dag(ok, "   2. `b`: y (depends on: 1)"),
+            "nested entry shape": _dag(ok, "   - `b`: y"),
+            "nested clause": _dag(ok, "   - a note (depends on: 1)"),
+            "note short of the content column": _dag(ok, "  a lazy note", "2. `b`: y (depends on: 1)"),
             "duplicate number": _dag(ok, "1. `b`: y (depends on: none)"),
             "leading zero": _dag(ok, "02. `b`: y (depends on: 1)"),
             "duplicate slug": _dag(ok, "2. `a`: y (depends on: none)"),
@@ -387,6 +396,22 @@ class TestRoutes(unittest.TestCase):
             elsewhere.mkdir()
             (elsewhere / "spec.md").write_text(DAG, encoding="utf-8")
             os.symlink(elsewhere, folder)
+            self.assertIsNone(_both(client)[1]["dependency_plan"])
+            folder.unlink()
+            elsewhere.rename(folder)
+            self.assertIsNotNone(_both(client)[1]["dependency_plan"])
+            runs = folder.parent
+            outside = home / "external-runs"
+            runs.rename(outside)
+            os.symlink(outside, runs)
+            summary, detail = _both(client)
+            self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
+            runs.unlink()
+            outside.rename(runs)
+            self.assertIsNotNone(_both(client)[1]["dependency_plan"])
+            plugin_data, data = home / "plugin-data", home / "plugin-data-elsewhere"
+            plugin_data.rename(data)
+            os.symlink(data, plugin_data)
             self.assertIsNone(_both(client)[1]["dependency_plan"])
 
     def test_repeated_reads_write_nothing(self):
