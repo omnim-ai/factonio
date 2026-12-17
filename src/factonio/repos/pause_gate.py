@@ -25,7 +25,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
 from ..trail.audit import ACTIVE_DV_SQL
-from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists
+from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_health
 from ..verification.panel import card_targets, parse_json_dict
 from ..verification.pause import build_handoff, build_target, card_phase
 
@@ -49,21 +49,17 @@ def _records(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: Optional
 
 
 def _publish_rows(repo: str) -> list[dict[str, Any]]:
-    """Every active ``publish_change`` row of ``repo`` (any spelling its rows carry); ``[]`` without a `trail.db` or
-    its schema. Other read errors propagate."""
+    """Every active ``publish_change`` row of ``repo`` (any spelling its rows carry); `CardStateUnknown` when
+    `trail.db` is missing or unhealthy (`trail_health`: a row there may link the Change). Never creates it."""
     entry = get_repo(repo)
     spellings = sorted({str((entry or {}).get("slug") or ""), repo, repo.lower()} - {""})
     path = resolve_db_path(None)
-    if not trail_db_exists(path):
-        return []
+    problem = trail_health(path, write_probe=False)
+    if problem is not None:
+        raise CardStateUnknown(f"the Decision Trail {path.name} is {problem}")
     sql = ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.repo_slug IN ({', '.join('?' * len(spellings))})")
-    try:
-        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-            return [row_to_dict(r) for r in conn.execute(sql, ["publish_change", *spellings])]
-    except sqlite3.OperationalError as exc:
-        if str(exc) == "no such table: decisions":
-            return []
-        raise
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        return [row_to_dict(r) for r in conn.execute(sql, ["publish_change", *spellings])]
 
 
 def _published(repo: Optional[str], change: Any) -> tuple[set[str], set[str]]:
