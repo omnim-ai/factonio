@@ -310,6 +310,70 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
         self.assertEqual(unit["retry_summary"]["rounds"], ["warn"] * n)
         self.assertLessEqual(_Counted.eqs, 2 * n)
 
+    def test_builtin_countersign_index_is_built_once_per_workstream(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+        from factonio.metrics.workstream_summary import units as mu
+        from factonio.projections import workstreams as ws
+        from tests.test_v2_workstreams import _facts
+
+        n = 32
+        cards, rows = [], []
+        for i in range(n):
+            pr = _pr(number=7 + i)
+            bid, cid, nxt = f"t_b{i}", f"t_c{i}", f"t_n{i}"
+            cards.extend([_card(bid, "build", "done", T0, pr=pr),
+                          _card(cid, "verify-code", "done", T0 + 10, pr=pr, parents=[bid], verdict="reject"),
+                          _card(nxt, "build", "running", T0 + 1000, pr=pr)])
+            rows.append({"id": f"d_cs{i}", "decision": "countersign_rejection", "actor": "cli",
+                         "result": "countersigned", "is_superseded": False,
+                         "ts": datetime.fromtimestamp(T0 + 20, timezone.utc).isoformat(),
+                         "evidence": {"schema_version": 1, "repo": "acme/api", "change_id": 7 + i,
+                                      "head_sha": SHA, "verify_card_ids": [cid], "panel_id": None}})
+        visits: list[int] = []
+        orig = mu._index_countersigns
+
+        def spy(items):
+            visits.append(len(items))
+            return orig(items)
+
+        with mock.patch.object(mu, "_index_countersigns", side_effect=spy):
+            detail = ws.project_workstream(_facts(cards, meta={"governing_trail": rows}))
+        self.assertEqual(len(detail["units"]), n)
+        self.assertTrue(all(u["retry_summary"]["rounds"] == ["warn", "running"] for u in detail["units"]))
+        self.assertEqual(visits, [n])
+
+    def test_unreviewed_middle_round_between_required_specialist_passes_stays_warn(self):
+        from datetime import datetime, timezone
+
+        third = "c" * 40
+        cards, receipts = [], []
+        for i, head in enumerate((SHA, OTHER_SHA, third)):
+            bid = f"t_b{i}"
+            cards.extend([_card(bid, "build", "done", T0 + i * 1000, pr=_pr(head=head)),
+                          _card(f"t_c{i}", "verify-code", "done", T0 + i * 1000 + 100, pr=_pr(head=head),
+                                parents=[bid], verdict="pass")])
+            receipts.append(_receipt(T0 + i * 1000 + 120, decision=f"d_m{i}", head=head))
+        for a_offset in (150, 1050):
+            with self.subTest(a_offset=a_offset):
+                a_round = {"id": "d_a", "index": 1, "head_sha": SHA, "base_branch": "main",
+                           "policy_revision": "e" * 64, "pr_number": 7, "rostered": True,
+                           "ts": datetime.fromtimestamp(T0 + a_offset, timezone.utc).isoformat()}
+                c_round = {**a_round, "id": "d_c", "index": 2, "head_sha": third,
+                           "ts": datetime.fromtimestamp(T0 + 2050, timezone.utc).isoformat()}
+                before_rev = _decided("blocked", [{**_reviewer("sec", "required", "stale"), "head_sha": SHA}])
+                before_rev["live_head"] = OTHER_SHA
+                before_rev["review"].update(round=a_round,
+                                            history=[{**a_round, "reviewers": [_reviewer("sec", "required", "pass")]}])
+                after_rev = _decided("pass", [{**_reviewer("sec", "required", "pass"), "head_sha": third}])
+                after_rev["live_head"] = third
+                after_rev["review"].update(round=c_round,
+                                           history=[{**a_round, "reviewers": [_reviewer("sec", "required", "pass")]}])
+                before = _unit(cards[:4], receipts=receipts[:2], specialist_reviews={"pr:acme/api#7": before_rev})
+                after = _unit(cards, receipts=receipts, specialist_reviews={"pr:acme/api#7": after_rev})
+                self.assertEqual(before["retry_summary"]["rounds"], ["pass", "warn"])
+                self.assertEqual(after["retry_summary"]["rounds"], ["pass", "warn", "pass"])
+
 
 class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):

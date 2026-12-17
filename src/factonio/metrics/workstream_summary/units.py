@@ -312,13 +312,24 @@ def _index_countersigns(rows: Sequence[Mapping[str, Any]]
     return by_panel, by_card
 
 
-def countersigned_rounds(key: str, plan: Sequence[Any], governing_rows: Any, panels: Panels) -> set[int]:
-    """Indexes of earlier rounds in ``plan`` (``plan[:-1]``) whose settled failing set an owner countersign covers,
-    computed in one O(cards + countersigns) pass without copying prefixes."""
+CountersignIndex = tuple[dict[str, list[Mapping[str, Any]]], dict[str, list[Mapping[str, Any]]]]
+
+
+def index_countersigns(governing_rows: Any) -> CountersignIndex:
+    """Index active built-in ``countersign_rejection`` rows once per Workstream by panel id and failing card id."""
     rows = [r for r in governing_rows or () if isinstance(r, Mapping) and r.get("decision") == COUNTERSIGN_DECISION]
-    if not rows or len(plan) < 2:
+    return _index_countersigns(rows) if rows else ({}, {})
+
+
+def countersigned_rounds(key: str, plan: Sequence[Any], governing_rows: Any, panels: Panels, *,
+                         indexed: Optional[CountersignIndex] = None) -> set[int]:
+    """Indexes of earlier rounds in ``plan`` (``plan[:-1]``) whose settled failing set an owner countersign covers,
+    computed in one O(cards + countersigns) pass without copying prefixes or rebuilding a shared Workstream index."""
+    if len(plan) < 2:
         return set()
-    by_panel_row, by_card_row = _index_countersigns(rows)
+    by_panel_row, by_card_row = index_countersigns(governing_rows) if indexed is None else indexed
+    if not by_panel_row and not by_card_row:
+        return set()
     out: set[int] = set()
     change: Optional[tuple[str, int | str]] = None
     panel_lanes: dict[str, list[Card]] = {}

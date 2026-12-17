@@ -20,7 +20,12 @@ from ..metrics.workstream_summary import ts_seconds, verdict_tone
 from ..metrics.workstream_summary.core import Panels
 from ..metrics.workstream_summary.evidence import RoundPlan, RoundReceipts, attribute
 from ..metrics.workstream_summary.holds import receipt_status
-from ..metrics.workstream_summary.units import countersigned_rounds, verify_panel_hold
+from ..metrics.workstream_summary.units import (
+    CountersignIndex,
+    countersigned_rounds,
+    index_countersigns as index_countersigns,
+    verify_panel_hold,
+)
 from ..repos.specialist_gate import SIGNED_ROUNDS
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.panel import summarize_unit_retries
@@ -180,48 +185,57 @@ def _first_later(i: int, head: Optional[str],
 def _place_recorded(records: Sequence[Recorded], by_head: Mapping[str, list[int]],
                     windows: Mapping[str, tuple[list[float], list[int]]], all_idx: tuple[list[float], list[int]],
                     plan: Sequence[RoundPlan]
-                    ) -> tuple[dict[int, list[tuple[str, Optional[str]]]], dict[str, Optional[str]], set[int]]:
+                    ) -> tuple[dict[int, list[tuple[str, Optional[str]]]], dict[str, Optional[str]], set[int], list[int]]:
     placed: dict[int, list[tuple[str, Optional[str]]]] = {}
     unplaced: dict[str, Optional[str]] = {}
     stale_window: set[int] = set()
+    req_rounds: list[int] = []
     all_starts, all_max = all_idx
     for sha, ts, mark, has_req in records:
         head, at = str(sha or "").lower(), ts_seconds(ts)
         pos = bisect_right(windows[head][0], at) - 1 if head in by_head and at is not None else -1
         if pos >= 0:
-            placed.setdefault(windows[head][1][pos], []).append((head, mark))
+            ridx = windows[head][1][pos]
+            placed.setdefault(ridx, []).append((head, mark))
+            if has_req:
+                req_rounds.append(ridx)
             continue
         if head in by_head:
             unplaced[head] = _worst(unplaced.get(head), mark)
         if has_req and at is not None and (gpos := bisect_right(all_starts, at) - 1) >= 0:
             if plan[ridx := all_max[gpos]].head != head:
                 stale_window.add(ridx)
-    return placed, unplaced, stale_window
+    return placed, unplaced, stale_window, req_rounds
 
 
 def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPlan], signed: Sequence[str] = ()
                      ) -> list[Optional[str]]:
     """Per Build round its required specialist result (``None``: none). A specialist round lands in the round whose
     Build window holds its time among those whose governing revision equals its head (each round keeps its newest);
-    one it cannot place exactly may only hold those rounds, and a required review of another revision inside a round's
-    window marks that unreviewed round stale (``warn``) rather than letting a superseded revision clear it. A round
-    reviewed by none takes the first such result of a later round at its governing head, never a later rerun's. The
-    live gate caps the current round: uncleared, it never reads as passed."""
+    one it cannot place exactly may only hold those rounds, and an unreviewed round inside a required-specialist span
+    or with a mismatched required review in its window reads stale (``warn``) rather than passed. A round reviewed by
+    none takes the first such result of a later round at its governing head, never a later rerun's. The live gate caps
+    the current round: uncleared, it never reads as passed."""
     out: list[Optional[str]] = [None] * len(plan)
     if not review or not plan:
         return out
     by_head, windows, all_idx = _head_windows(plan)
-    placed, unplaced, stale_window = _place_recorded(recorded_rounds(review, signed), by_head, windows, all_idx, plan)
+    placed, unplaced, stale_window, req_rounds = _place_recorded(
+        recorded_rounds(review, signed), by_head, windows, all_idx, plan)
     for head, mark in unplaced.items():
         for i in by_head[head]:
             out[i] = _worst(out[i], mark)
     later = _later_by_head(placed)
+    live_req = any(isinstance(r, Mapping) and r.get("role") == "required" for r in review.get("reviewers") or ())
+    first_req = min(req_rounds) if req_rounds else None
+    last_req = (len(plan) - 1) if live_req else (max(req_rounds) if req_rounds else None)
     for i, rnd in enumerate(plan):
         if own := placed.get(i):
             pick = own[-1][1]
         else:
             found, mark = _first_later(i, rnd.head, later)
-            pick = mark if found else ("warn" if i in stale_window else None)
+            in_req_span = first_req is not None and last_req is not None and first_req < i <= last_req
+            pick = mark if found else ("warn" if i in stale_window or in_req_span else None)
         out[i] = _worst(out[i], pick)
     last = len(plan) - 1
     if review.get("state") not in SPECIALIST_CLEAR_STATES:
@@ -250,13 +264,15 @@ class UnitHistory(NamedTuple):
 
 
 def _round_marks(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels, plan: Sequence[RoundPlan],
-                 mechanical: Sequence[Optional[Mapping[str, Any]]]) -> list[str]:
+                 mechanical: Sequence[Optional[Mapping[str, Any]]], *,
+                 countersigns: Optional[CountersignIndex] = None) -> list[str]:
     """One governing mark per round from its own Build, receipt, AI Verification (its own Panel hold and countersign;
     the current round's exactly as `stage_flow` folds it) and required specialist result."""
     decided = facts.specialist_reviews.get(str(unit["key"])) or {}
     specialist = specialist_marks(unit.get("specialist_review"), plan,
                                   (decided.get("review") or {}).get(SIGNED_ROUNDS) or ())
-    signed_ai = countersigned_rounds(str(unit["key"]), plan, facts.meta.get("governing_trail"), panels)
+    signed_ai = countersigned_rounds(str(unit["key"]), plan, facts.meta.get("governing_trail"), panels,
+                                     indexed=countersigns)
     marks = []
     for i, (rnd, mech, spec) in enumerate(zip(plan, mechanical, specialist, strict=True)):
         current = i == len(plan) - 1
@@ -267,7 +283,8 @@ def _round_marks(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     return marks
 
 
-def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels) -> UnitHistory:
+def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels, *,
+                 countersigns: Optional[CountersignIndex] = None) -> UnitHistory:
     """The Unit's display history. ``retry_summary`` is ``None`` when it used no Build retry and replaced nothing;
     ``reruns`` counts exactly the earlier runs of its Build Cards, the replaced receipts and the superseded built-in
     check Cards over every round (never Panel lanes, specialists or new rounds); ``limit`` is the effective
@@ -286,4 +303,4 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     max_retries = facts.meta.get("max_retries")
     return UnitHistory(cards, mechanical, {
         "used": used, "limit": max_retries if type(max_retries) is int and max_retries >= 0 else None,
-        "rounds": _round_marks(unit, facts, panels, plan, mechanical), "reruns": reruns})
+        "rounds": _round_marks(unit, facts, panels, plan, mechanical, countersigns=countersigns), "reruns": reruns})
