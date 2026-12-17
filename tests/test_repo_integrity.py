@@ -540,7 +540,7 @@ class TestCheckRepoProse(_TmpRepo):
         self.assertNotIn("Missing prose-checked doc", err.getvalue())
 
 
-API_TYPES_FILES = (*apitypes.SCHEMA_RELS, apitypes.GENERATOR_REL, apitypes.OUTPUT_REL)
+API_TYPES_FILES = (*apitypes.INPUTS_REL, apitypes.OUTPUT_REL)
 
 
 class TestGeneratedApiTypes(_TmpRepo):
@@ -625,7 +625,8 @@ class TestGeneratedApiTypes(_TmpRepo):
 
     def test_digest_check_passes_on_fresh_copy(self) -> None:
         self.assertEqual(self.run_check(), [])
-        self.assertEqual(integrity.API_TYPES_INPUTS, (*apitypes.SCHEMA_RELS, apitypes.GENERATOR_REL))
+        self.assertEqual(integrity.API_TYPES_INPUTS, apitypes.INPUTS_REL)
+        self.assertEqual(apitypes.INPUTS_REL, (*apitypes.SCHEMA_RELS, apitypes.GENERATOR_REL))
 
     def test_digest_check_fails_on_missing_hand_edited_or_stale_file(self) -> None:
         original = self.out.read_bytes()
@@ -646,13 +647,14 @@ class TestGeneratedApiTypes(_TmpRepo):
                 self.assertIn("run python3 tools/generate_api_types.py", errors[0])
                 self.out.write_bytes(original)
                 (self.root / apitypes.SCHEMAS_REL).write_bytes((PLUGIN_ROOT / apitypes.SCHEMAS_REL).read_bytes())
-        history = self.root / apitypes.SCHEMA_RELS[1]  # the sibling `dashboard/schemas.py` runs is an input too
-        history.write_bytes(history.read_bytes() + b"# changed\n")
-        errors = self.run_check()
-        self.assertEqual(len(errors), 1, errors)
-        self.assertIn("inputs-sha256 does not match", errors[0])
-        history.write_bytes((PLUGIN_ROOT / apitypes.SCHEMA_RELS[1]).read_bytes())
-        self.assertEqual(self.run_check(), [])
+        for rel in apitypes.SCHEMA_RELS[1:]:  # each sibling `dashboard/schemas.py` runs or loads is an input too
+            sibling = self.root / rel
+            sibling.write_bytes(sibling.read_bytes() + b"# changed\n")
+            errors = self.run_check()
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("inputs-sha256 does not match", errors[0])
+            sibling.write_bytes((PLUGIN_ROOT / rel).read_bytes())
+            self.assertEqual(self.run_check(), [])
         (self.root / apitypes.GENERATOR_REL).unlink()
         self.assertIn("cannot read", self.run_check()[0])
 

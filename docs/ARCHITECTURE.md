@@ -192,6 +192,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   worker runs from `task_runs` with their scoped `observations.db` summaries (read per request) and successful
   Mechanical Verification receipts from `trail.db`. The quality inputs share their one transaction per store, retried
   boundedly while the watermark moves. No other read model opens `observations.db`.
+  `GET /v2/insights/detail` re-derives that selection from the same paired read at the snapshot's time cut (`409`
+  when it changed, `503` while the stores keep moving) and pages one point's contributors and breakdowns. Only one
+  selected run's call rows are read.
 - `workstreams.py` (`GET /v2/workstreams`, `GET /v2/workstreams/{workstream}`) folds the `metrics.workstream_summary`
   unit facts into the 5-state status, titles, vendors, integer timers and unit `actions[]`. `done` comes only from
   `metrics.workstream_closure`. An all-merged Workstream it does not close is `waiting` with `status_reason`
@@ -237,7 +240,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
   tones and the pinned `countersign_specialists` / `revoke_countersign` actions. `GET /status` advertises
   `specialist_reviewers`.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
-  FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
+  FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`, with its by-path Insights part
+  `schemas_insights.py`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`. It computes pure Repository > global > default inheritance
   with an explicit `source` per setting, and approval policies fail closed to `ask`. It derives harness trust from
   direct `.factonio/` and approval store reads, and builds a Doctor summary that spawns nothing. A corrupt

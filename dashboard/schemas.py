@@ -1,9 +1,12 @@
 """Pydantic wire schemas of the dashboard API, the single source of `src/desktop/types/api.generated.ts`.
 
 Stdlib + Pydantic only (no `factonio`, no `fastapi`): `dashboard/plugin_api.py` and `tools/generate_api_types.py`
-both load this file by path. Regenerate the TypeScript after any edit: `python3 tools/generate_api_types.py`.
+both load this file by path; it loads its Insights part `schemas_insights.py` the same way. Regenerate the TypeScript after any edit: `python3 tools/generate_api_types.py`.
 """
 
+import importlib.util
+import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
@@ -17,7 +20,9 @@ __all__ = [
     "DoctorSummaryV2", "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
     "InsightsPhaseDuration", "InsightsResponse", "InsightsPerformancePoint", "InsightsPerformanceSeries",
-    "InsightsPerformance", "InsightsPerformanceResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
+    "InsightsPerformance", "InsightsPerformanceResponse", "InsightsDetailGroup", "InsightsDetailContributor",
+    "InsightsDetailResponse", "InsightsCallDistribution", "InsightsHookTiming", "InsightsContributorResponse",
+    "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
     "CountersignV2", "EarlierRunV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
@@ -167,7 +172,10 @@ class ActionV2(_Wire):
         return self
 
 
-class V2ErrorDetail(_Wire): code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable", "busy", "not_recheckable"]; message: str
+class V2ErrorDetail(_Wire):
+    code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable", "busy", "not_recheckable",
+                  "stale_snapshot"]
+    message: str
 
 
 class V2Error(_Wire):
@@ -428,68 +436,34 @@ class EvidenceDraftResponse(_Wire):
     unverified: list[UnverifiedClaimV2]; sources: list[DraftSourceV2]; model: Optional[DraftModelV2]
 
 
-# --- /v2 insights -----------------------------------------------------------------------------------------------
+# --- /v2 insights (`dashboard/schemas_insights.py`) ---------------------------------------------------------------
 
-_FINITE_WIRE: ConfigDict = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-
-
-class InsightsPassTally(_Wire):
-    """``pass`` of ``total`` verdicts in one bucket; `pass` is a keyword, so fields use `__annotations__` (no alias)."""
-    __annotations__ = {"pass": int, "total": int}
-class InsightsEscapes(_Wire): escaped: int; verified: int
-class InsightsRetries(_Wire): retries: int; units: int
-class InsightsBucket(_Wire):
-    start_ms: int; end_ms: int; code_check: InsightsPassTally; behavior_check: InsightsPassTally
-    escapes: InsightsEscapes; retries: InsightsRetries; workstreams_started: int
-class InsightsTile(_Wire):
-    """A KPI folded from the bucket series: ``value = numerator / denominator`` (null when it is 0)."""
-    model_config = _FINITE_WIRE
-    key: str  # open enum: code_check_pass_rate | behavior_check_pass_rate | escape_rate | avg_retries | workstreams_count
-    label: str; value: Optional[float]; previous: Optional[float]; delta: Optional[float]; numerator: int; denominator: int
-class InsightsPhaseDuration(_Wire):
-    model_config = _FINITE_WIRE
-    phase: str; label: str; median_seconds: Optional[float]; p90_seconds: Optional[float]; count: int
-class InsightsResponse(_Wire):
-    """`GET /v2/insights`: contiguous equal-width buckets (oldest first), tiles folded from them, phase durations."""
-    range: Literal["24h", "7d", "30d", "all"]; repo: Optional[str]; buckets: list[InsightsBucket]
-    tiles: list[InsightsTile]; phase_durations: list[InsightsPhaseDuration]; generated_ms: int
-    @model_validator(mode="after")
-    def _contiguous(self) -> "InsightsResponse":
-        spans = [(b.start_ms, b.end_ms) for b in self.buckets]
-        widths = {end - start for start, end in spans}
-        if not spans or len(widths) != 1 or min(widths) <= 0:
-            raise ValueError("buckets must be non-empty and of one positive width")
-        if any(b[0] != a[1] for a, b in zip(spans, spans[1:], strict=False)):
-            raise ValueError("buckets must be contiguous, oldest first")
-        return self
+_FINITE_WIRE: ConfigDict = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)  # also `schemas_history.py`'s
 
 
-PerformanceState = Literal["ok", "partial", "empty", "unavailable"]
-class _PerformanceStats(_Wire):
-    model_config = _FINITE_WIRE
-    count: int; median: Optional[float]; p90: Optional[float]
-    @model_validator(mode="after")
-    def _null_exactly_when_empty(self) -> "_PerformanceStats":
-        if self.count < 0 or any((v is None) != (self.count == 0) for v in (self.median, self.p90)):
-            raise ValueError("statistics must be null exactly when count is 0")
-        return self
-class InsightsPerformancePoint(_PerformanceStats): start_ms: int; end_ms: int; state: PerformanceState
-class InsightsPerformanceSeries(_PerformanceStats):  # metric: open enum (`projections.performance.METRICS` ids)
-    metric: str; unit: Literal["seconds", "tokens", "calls"]; state: PerformanceState; previous_median: Optional[float]
-    change_pct: Optional[float]; points: list[InsightsPerformancePoint]
-class InsightsPerformance(_Wire):
-    """Opaque ``snapshot``, selected worker ``phase`` / ``route`` (null = all), their choices; no Cards or calls."""
-    snapshot: str; phase: Optional[str]; route: Optional[str]; phases: list[str]; routes: list[str]
-    series: list[InsightsPerformanceSeries]
-class InsightsPerformanceResponse(InsightsResponse):
-    """`GET /v2/insights?performance=1`: the legacy payload plus ``performance`` over the same buckets."""
-    performance: InsightsPerformance
-    @model_validator(mode="after")
-    def _aligned(self) -> "InsightsPerformanceResponse":
-        spans = [(b.start_ms, b.end_ms) for b in self.buckets]
-        if any([(p.start_ms, p.end_ms) for p in s.points] != spans for s in self.performance.series):
-            raise ValueError("performance points must share the quality bucket bounds")
-        return self
+def _load_part(stem: str) -> Any:
+    """The sibling ``<stem>.py`` schema part, loaded by path under this module's own (checkout-unique) name."""
+    path = Path(__file__).with_name(f"{stem}.py")
+    spec = importlib.util.spec_from_file_location(f"{__name__}__{stem}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_insights = _load_part("schemas_insights")
+InsightsPassTally, InsightsEscapes, InsightsRetries = (
+    _insights.InsightsPassTally, _insights.InsightsEscapes, _insights.InsightsRetries)
+InsightsBucket, InsightsTile, InsightsPhaseDuration = (
+    _insights.InsightsBucket, _insights.InsightsTile, _insights.InsightsPhaseDuration)
+InsightsResponse, InsightsPerformancePoint = _insights.InsightsResponse, _insights.InsightsPerformancePoint
+InsightsPerformanceSeries, InsightsPerformance = _insights.InsightsPerformanceSeries, _insights.InsightsPerformance
+InsightsPerformanceResponse, InsightsDetailGroup = _insights.InsightsPerformanceResponse, _insights.InsightsDetailGroup
+InsightsDetailContributor, InsightsDetailResponse = _insights.InsightsDetailContributor, _insights.InsightsDetailResponse
+InsightsCallDistribution, InsightsHookTiming = _insights.InsightsCallDistribution, _insights.InsightsHookTiming
+InsightsContributorResponse = _insights.InsightsContributorResponse
 
 
 # --- /v2 workstreams ------------------------------------------------------------------------------------------
