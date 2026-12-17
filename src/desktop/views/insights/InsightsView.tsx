@@ -11,6 +11,7 @@ import { Seg } from '../../components/Seg'
 import { SPARK, fmtDur, sparkPath, sparkPoints } from '../../pure/formatters'
 import type { InsightsBucket, InsightsPhaseDuration, InsightsResponse, InsightsTile, ReposResponse, StatusResponse } from '../../types/api.generated'
 import { NavLink } from '../rail/NavLink'
+import type { DetailApi } from './Inspect'
 import { Performance } from './Performance'
 import type { PerfFilters } from './Performance'
 import { performanceOf } from './perf'
@@ -177,14 +178,23 @@ function RepoSelect({ value, repos, onChange }: { value: string; repos: readonly
   </select>
 }
 
+interface PerfSectionProps {
+  readonly data: InsightsResponse
+  readonly state: PerfState | null
+  readonly scope: Scope
+  /** Bucket details: the page's `ctx` and the summary refresh, or null without `v2_insights_detail`. */
+  readonly detail: Omit<DetailApi, 'query'> | null
+}
+
 /** The Performance section of a served response, or null when it has none (legacy Insights stays as it is). */
-function PerfSection({ data, state, scope }: { data: InsightsResponse; state: PerfState | null; scope: Scope }) {
+function PerfSection({ data, state, scope, detail }: PerfSectionProps) {
   const perf = state === null ? null : performanceOf(data)
   if (state === null || perf === null || data.buckets.length === 0) return null
   const zoom = state.zoom
-  return <Performance scope={JSON.stringify(insightsQuery(scope, state))} perf={perf} buckets={data.buckets} nowMs={data.generated_ms}
+  const { performance: _, ...query } = insightsQuery(scope, state)
+  return <Performance scope={JSON.stringify(query)} perf={perf} buckets={data.buckets} nowMs={data.generated_ms}
     filters={state.filters} onFilters={state.setFilters} onZoom={zoom === null && scope.range !== '24h' ? state.zoomTo : null}
-    day={zoom === null ? null : zoom.day} />
+    day={zoom === null ? null : zoom.day} detail={detail === null ? null : { ...detail, query }} />
 }
 
 function scopeTitle(scope: Scope, zoom: Zoom | null): string {
@@ -202,6 +212,19 @@ function Retry({ query }: { query: { readonly isError: boolean; readonly data: u
   const refetch = query.refetch
   if (!query.isError || query.data !== undefined || typeof refetch !== 'function') return null
   return <button type="button" className="fc2-btn fc2-btn--sm" data-action="retry" onClick={() => { refetch().catch(() => undefined) }}>{'Retry'}</button>
+}
+
+/** A failed summary narrowed by a worker phase or route (one that may have vanished): its filters hide with the plots,
+ * so this clears them instead of leaving only a retry of the same choice. */
+function ClearFilters({ query, state }: { query: { readonly isError: boolean; readonly data: unknown }; state: PerfState | null }) {
+  if (!query.isError || query.data !== undefined || state === null || (state.filters.phase === '' && state.filters.route === '')) return null
+  return <button type="button" className="fc2-btn fc2-btn--sm" data-action="clear-filters" onClick={() => state.setFilters(ALL)}>{'Show all phases and routes'}</button>
+}
+
+/** Bucket details when advertised: the page's `ctx` and the summary's one refresh (a stale detail snapshot asks for it). */
+function detailOf(ctx: PluginContext, status: StatusResponse, query: { readonly refetch?: () => Promise<unknown> }): Omit<DetailApi, 'query'> | null {
+  if (!hasCapability(status, 'v2_insights_detail')) return null
+  return { ctx, refresh: () => { if (typeof query.refetch === 'function') query.refetch().catch(() => undefined) } }
 }
 
 /** The route scope as this backend serves it: an older one has no 24 hours, so a deep link to it shows the default. */
@@ -225,6 +248,7 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
   const repos = useV2Query<ReposResponse>(ctx, { queryKey: v2Key('repos'), queryFn: () => getRepos(ctx), enabled: hasCapability(status, 'v2_repos') })
   const zoom = perf === null ? null : perf.zoom
   const period = zoom === null ? rangeLabel(scope.range) : 'day'
+  const detail = detailOf(ctx, status, insights.query)
   return <div className="fc2-ins">
     <header key="h" className="fc2-ins-head">
       <h2 key="t" className="fc2-ins-title">{'Insights'}</h2>
@@ -241,9 +265,10 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
       {unsupported ? <p key="n" className="fc2-note" role="status" data-field="range-note">{UNSUPPORTED_NOTE}</p> : null}
       <ZoomBack key="z" zoom={zoom} onBack={state.back} />
       <ScreenState key="c" query={insights.query} paused={insights.paused} isEmpty={(d: InsightsResponse) => d.tiles.length === 0} empty="No factory activity in this range yet.">
-        {(data: InsightsResponse) => <InsightsContent data={data} period={period} perf={<PerfSection key="perf" data={data} state={perf} scope={scope} />} />}
+        {(data: InsightsResponse) => <InsightsContent data={data} period={period} perf={<PerfSection key="perf" data={data} state={perf} scope={scope} detail={detail} />} />}
       </ScreenState>
       <Retry key="x" query={insights.query} />
+      <ClearFilters key="f" query={insights.query} state={perf} />
     </section>
   </div>
 }

@@ -30,6 +30,40 @@ FAIL_HOURLY_JS = """window.__fcV2Scene = (route, query = '') => route === '/v2/i
   ? Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'Hourly data unavailable' } } }) : undefined;
 document.querySelector('.fc2-ins-hit').dispatchEvent(new MouseEvent('click', { bubbles: true }))"""
 RANGE_JS = "[...document.querySelectorAll('.fc2-ins button')].find(b => b.innerText.trim() === {label}).click()"
+# The inline comparison: its heading and served text, the focused control and the detail requests sent.
+DETAIL_JS = """(() => {
+  const d = document.querySelector('.fc2-ins-detail'), q = (s) => d?.querySelector(s)?.innerText ?? null;
+  return { metric: d?.dataset.metric ?? null, head: q('h5'), summary: q('[data-field=detail-summary]'), page: q('[data-field=page]'),
+    rows: d ? d.querySelectorAll('.fc2-ins-crow').length : 0, hook: q('.fc2-ins-groups[data-by=hook] tbody th'), unlinked: q('[data-field=unlinked]'),
+    open: q('.fc2-ins-cbody'), stale: q('[data-state=stale]'), unsupported: q('[data-field=detail-unsupported]'),
+    bands: document.querySelectorAll('.fc2-ins-selband').length, focus: document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.id ?? null,
+    sent: window.__harnessRequests.map(r => r.path).filter(p => p.startsWith('/v2/insights')) };
+})()"""
+# Selects the newest point of `metric` from the keyboard (focus its plot, then End).
+KEY_JS = """(() => {{ const s = document.querySelector('.fc2-ins-prow[data-metric={metric}] .fc2-ins-plot'); s.focus();
+  s.dispatchEvent(new KeyboardEvent('keydown', {{ key: {key}, bubbles: true }})) }})()"""
+HIT_JS = "[...document.querySelectorAll('.fc2-ins-prow[data-metric={metric}] .fc2-ins-hit')].at({i}).dispatchEvent(new MouseEvent('click', {{ bubbles: true }}))"
+ESC_JS = "document.querySelector('.fc2-ins-detail').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))"
+TABLE_JS = """[...document.querySelectorAll('[data-action=inspect][aria-label^="Compare Mechanical wall time"]')].at(-1).click()"""
+# Holds the first detail read until `window.__release()` (then it answers as served), so it settles after a newer selection.
+LATE_JS = """window.__held = []; window.__release = () => window.__held.splice(0).forEach(f => f());
+window.__fcV2Scene = (route, query = '') => {
+  if (route !== '/v2/insights/detail' || window.__heldOnce) return undefined;
+  window.__heldOnce = true;
+  return import('/__harness/mock-data.js').then(m => new Promise(resolve => window.__held.push(() => resolve(m.v2InsightsDetail(query)))));
+};"""
+
+
+def _key(metric: str, key: str = "End") -> str:
+    return KEY_JS.format(metric=metric, key=json.dumps(key))
+
+
+def _hit(metric: str, i: int) -> str:
+    return HIT_JS.format(metric=metric, i=i)
+
+
+def _click(action: str) -> str:
+    return f"document.querySelector('.fc2-ins [data-action={action}]').click()"
 
 
 def _pick(name: str, value: str) -> str:
@@ -61,14 +95,14 @@ def _run_scenes() -> dict[str, Any]:
         try:
             page.open_page()
 
-            def visit(scene: str, *acts: str) -> list[dict[str, Any]]:
+            def visit(scene: str, *acts: str, probe: str = STATE_JS) -> list[dict[str, Any]]:
                 page.goto(f"{base}/__harness/dashboard.html?tab=insights" + (f"&scene={scene}" if scene else ""))
                 page.settle(300)
-                steps = [page.evaluate(STATE_JS)]
+                steps = [page.evaluate(probe)]
                 for js in acts:
                     page.evaluate(js)
                     page.settle(300)
-                    steps.append(page.evaluate(STATE_JS))
+                    steps.append(page.evaluate(probe))
                 return steps
 
             out["default"] = visit("", _range("7 days"), _pick("repo", "platform-web"), _pick("phase", "build"))
@@ -80,6 +114,12 @@ def _run_scenes() -> dict[str, Any]:
             out["refresh-error"] = visit("insights-refresh-error")
             out["zoom-error"] = visit("", _range("7 days"), _pick("phase", "build"), FAIL_HOURLY_JS,
                                       "document.querySelector('[data-action=view-hourly]').click()", "document.querySelector('[data-action=zoom-back]')?.click()")
+            out["inspect"] = visit("", _key("output_tokens_per_call"), _click("detail-next"), _click("detail-prev"), _click("open-contributor"), ESC_JS, probe=DETAIL_JS)
+            out["hook"] = visit("", _hit("mechanical_seconds", -1), _click("open-contributor"), probe=DETAIL_JS)
+            out["table"] = visit("", _click("toggle-perf-table"), TABLE_JS, _click("clear-selection"), probe=DETAIL_JS)
+            out["late"] = visit("", LATE_JS, _hit("output_tokens_per_call", -2), _hit("output_tokens_per_call", -1), "window.__release()", probe=DETAIL_JS)
+            out["stale"] = visit("insights-stale", _key("output_tokens_per_call"), _click("detail-refresh"), probe=DETAIL_JS)
+            out["plots-only"] = visit("insights-plots-only", _key("output_tokens_per_call"), probe=DETAIL_JS)
         finally:
             page.close()
     finally:
@@ -147,6 +187,49 @@ class TestInsightsScenesInChromium(unittest.TestCase):
         self.assertIn("/v2/insights?range=7d&performance=1&phase=build", failed["sent"])
         self.assertEqual(back["sent"][: len(failed["sent"])], failed["sent"])
         self.assertEqual([p for p in back["sent"] if "day=" in p], [day])
+
+    def test_a_keyboard_selection_opens_the_comparison_with_every_page_one_contributor_in_place_and_escape_restores_focus(self):
+        _, opened, second, first, contributor, closed = self.runs["inspect"]
+        newest = opened["sent"][-1]
+        self.assertRegex(newest, r"^/v2/insights/detail\?range=30d&snapshot=[^&]+&metric=output_tokens_per_call&start_ms=\d+$")
+        self.assertEqual((opened["metric"], opened["bands"], opened["rows"], opened["page"]), ("output_tokens_per_call", 7, 20, "Contributing Cards 1–20 of 26 · highest first"))
+        self.assertEqual((second["sent"][-1], second["rows"], second["page"]), (f"{newest}&cursor=c20", 6, "Contributing Cards 21–26 of 26 · highest first"))
+        self.assertEqual((first["rows"], first["summary"]), (20, opened["summary"]))
+        self.assertRegex(contributor["sent"][-1], rf"^{newest.replace('?', '[?]')}&key=k[0-9a-f]+$")
+        self.assertRegex(contributor["open"], r"Throughput\s+\d+(\.\d)? output tokens per measured second")
+        self.assertEqual((closed["metric"], closed["bands"], closed["focus"]), (None, 0, "Output tokens per call per period"))
+        self.assertEqual(len([p for p in closed["sent"] if p.startswith("/v2/insights?")]), 1)
+
+    def test_a_pointer_selection_on_verification_names_the_slow_check_and_a_receipt_lists_each_check_time(self):
+        _, opened, receipt = self.runs["hook"]
+        self.assertEqual((opened["metric"], opened["hook"]), ("mechanical_seconds", "property-tests · property_test"))
+        self.assertIn("property-tests", receipt["open"])
+        self.assertIn("publish-merge-formal", receipt["open"])
+
+    def test_a_table_median_opens_the_comparison_focusing_its_heading_and_close_focuses_that_cell(self):
+        _, _, opened, closed = self.runs["table"]
+        self.assertEqual((opened["metric"], opened["focus"]), ("mechanical_seconds", "fc2-ins-detail-mechanical_seconds"))
+        self.assertEqual(closed["metric"], None)
+        self.assertRegex(closed["focus"], r"^Compare Mechanical wall time, \d{4}-\d{2}-\d{2}$")
+
+    def test_a_late_reply_for_an_older_selection_never_replaces_the_newer_one(self):
+        *_, held, released = self.runs["late"]
+        self.assertEqual(held["head"], released["head"])
+        self.assertEqual((released["rows"], released["page"]), (20, "Contributing Cards 1–20 of 26 · highest first"))
+        self.assertEqual(len([p for p in released["sent"] if p.startswith("/v2/insights/detail")]), 2)
+
+    def test_a_stale_snapshot_offers_one_refresh_and_restarts_at_page_one_of_the_new_snapshot(self):
+        _, stale, refreshed = self.runs["stale"]
+        self.assertEqual((stale["rows"], stale["stale"] is not None), (0, True))
+        summaries = [p for p in refreshed["sent"] if p.startswith("/v2/insights?")]
+        self.assertEqual(summaries, ["/v2/insights?range=30d&performance=1"] * 2)
+        self.assertRegex(refreshed["sent"][-1], r"snapshot=[^&]+\.2&metric=output_tokens_per_call&start_ms=\d+$")
+        self.assertEqual((refreshed["stale"], refreshed["rows"]), (None, 20))
+
+    def test_without_detail_support_a_selection_marks_the_period_and_reads_no_detail(self):
+        _, run = self.runs["plots-only"]
+        self.assertEqual((run["bands"], run["unsupported"]), (7, "Comparing the samples of a period needs a newer Factonio backend."))
+        self.assertEqual([p for p in run["sent"] if "detail" in p], [])
 
     def test_every_insights_scene_reads_clean_in_the_qa_overflow_report(self):
         self.assertEqual(self.runs["qa"], {name: "" for name, *_ in _media().media.INSIGHTS_QA["dashboard"]})

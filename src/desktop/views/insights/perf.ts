@@ -6,17 +6,18 @@ import type { InsightsPerformance, InsightsPerformancePoint, InsightsPerformance
 
 export type PerfSection = 'workers' | 'checks'
 
-export interface MetricView { readonly id: string; readonly section: PerfSection; readonly label: string; readonly help: string }
+/** `unit` reads a value where no served series names one (a contributor's statistics of an unplotted metric). */
+export interface MetricView { readonly id: string; readonly section: PerfSection; readonly label: string; readonly unit: string; readonly help: string }
 
 /** The metrics drawn, in display order; any other served metric is ignored (additive rollout). */
 export const METRIC_VIEWS: readonly MetricView[] = [
-  { id: 'run_seconds', section: 'workers', label: 'Run duration', help: 'Wall time from start to end, including tools.' },
-  { id: 'step_seconds', section: 'workers', label: 'Time per step', help: 'Run wall time including tools, divided by its model calls.' },
-  { id: 'call_seconds', section: 'workers', label: 'Model call duration', help: 'Measured request time of the model calls alone, without tools.' },
-  { id: 'output_tokens_per_call', section: 'workers', label: 'Output tokens per call', help: 'Reported output tokens, averaged within each run.' },
-  { id: 'calls_per_run', section: 'workers', label: 'Calls per run', help: 'Completed model calls of each run.' },
-  { id: 'mechanical_seconds', section: 'checks', label: 'Mechanical wall time', help: 'Local Mechanical Checks wall time, excluding CI.' },
-  { id: 'formal_seconds', section: 'checks', label: 'Formal hook time · sum', help: 'Measured Formal hook times added up; hooks overlap, so the sum can exceed the wall time it is part of.' },
+  { id: 'run_seconds', section: 'workers', label: 'Run duration', unit: 'seconds', help: 'Wall time from start to end, including tools.' },
+  { id: 'step_seconds', section: 'workers', label: 'Time per step', unit: 'seconds', help: 'Run wall time including tools, divided by its model calls.' },
+  { id: 'call_seconds', section: 'workers', label: 'Model call duration', unit: 'seconds', help: 'Measured request time of the model calls alone, without tools.' },
+  { id: 'output_tokens_per_call', section: 'workers', label: 'Output tokens per call', unit: 'tokens', help: 'Reported output tokens, averaged within each run.' },
+  { id: 'calls_per_run', section: 'workers', label: 'Calls per run', unit: 'calls', help: 'Completed model calls of each run.' },
+  { id: 'mechanical_seconds', section: 'checks', label: 'Mechanical wall time', unit: 'seconds', help: 'Local Mechanical Checks wall time, excluding CI.' },
+  { id: 'formal_seconds', section: 'checks', label: 'Formal hook time · sum', unit: 'seconds', help: 'Measured Formal hook times added up; hooks overlap, so the sum can exceed the wall time it is part of.' },
 ]
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
