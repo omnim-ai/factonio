@@ -23,18 +23,16 @@ OWNER_ONLY = ("`hermes factonio {action}` is owner-only: run it outside the fact
               "Kanban worker run (HERMES_KANBAN_TASK).")
 
 
-def pending_decisions(workstream: str, board: Optional[str], *, strict: bool = False) -> Optional[int]:
+def pending_decisions(workstream: str, board: Optional[str]) -> int:
     """The Workstream's needs-you count from the served read model, read on ``board`` (the board the Workstream
-    lives on, which the action runs on). When it cannot be read: `StateUnknown` if ``strict`` (pause evidence),
-    else ``None`` (resume refuses an unknown count in `resume_plan`)."""
+    lives on, which the action runs on). A count that cannot be read raises `CardStateUnknown` naming this read and
+    its error, never a fallback: pause evidence and resume decide work from it."""
     from hermes_cli.kanban_db import scoped_current_board
 
     try:
         with scoped_current_board(board) if board else contextlib.nullcontext():
             return int(facade().needs_you_total(workstream))
     except Exception as exc:
-        if not strict:
-            return None
         raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
 
 
@@ -50,17 +48,21 @@ def _board_slug(db_path: str) -> Optional[str]:
 
 def pending_on_board(workstream: str, db_path: Optional[str], *, strict: bool = False) -> Optional[int]:
     """`pending_decisions` on the board whose `kanban.db` is ``db_path`` (the board a pause entry recorded, where its
-    held Cards are read), whichever board the caller runs on; a board no slug resolves to is an unknown count."""
+    held Cards are read), whichever board the caller runs on; a board no slug resolves to is an unknown count. An
+    unknown count raises `CardStateUnknown` if ``strict`` (pause evidence), else it is ``None`` (only shown, never
+    decided on: status and the pause summary)."""
     try:
         here = db_path is None or db_path == os.path.realpath(resolve_kanban_db_path(None))
         slug = None if here else _board_slug(str(db_path))
         if not here and slug is None:
             raise LookupError(f"no board resolves to {db_path}")
+        return pending_decisions(workstream, slug)
     except Exception as exc:
         if not strict:
             return None
+        if isinstance(exc, CardStateUnknown):
+            raise
         raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
-    return pending_decisions(workstream, slug, strict=strict)
 
 
 def refused(workstream: Any, error: str, **extra: Any) -> dict[str, Any]:

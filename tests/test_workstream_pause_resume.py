@@ -282,6 +282,58 @@ class TestResumeHasOneCommitPoint(unittest.TestCase):
             self.assertFalse([s for s in res["next_steps"] if "owner decision(s)" in s], res)
 
 
+class TestTheFinalPendingCountIsReadBeforeTheCommit(unittest.TestCase):
+    """Code Check t_488ab8b4 finding 1: the pending owner decisions read after the under-hold unblocks is a fallible
+    read before the hold completes. When it fails the hold stays open (``state_unknown`` naming that read) and no
+    earlier count is ever reported; a re-run finishes with the count read then."""
+
+    def test_a_final_count_read_failure_keeps_the_hold_open_until_a_rerun(self):
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                self._final_count_fails(persistent)
+
+    def _final_count_fails(self, persistent: bool) -> None:
+        from factonio.orchestrator.common import facade
+
+        with _paused() as ctx:
+            [hold] = _open_holds()
+            real, faults = facade().needs_you_total, []
+
+            def count(*args: Any, **kw: Any) -> Any:
+                if _status(ctx["stopped"]) == "todo" and (persistent or not faults):  # after the under-hold unblock
+                    faults.append("needs_you_total")
+                    raise sqlite3.OperationalError("database is locked (pending owner decisions)")
+                return real(*args, **kw)
+
+            with mock.patch.object(facade(), "needs_you_total", side_effect=count):
+                res = _cli("resume", WS)
+            self.assertTrue(faults)
+            self.assertEqual((res["rc"], res["ok"], res["paused"], res["resume_incomplete"], res.get("blocked_by")),
+                             (1, False, True, True, "state_unknown"), res)
+            self.assertIn("the pending decisions cannot be read (database is locked (pending owner decisions))",
+                          res["error"])
+            self.assertEqual(res["pending_decisions"], None if persistent else 0, res)
+            self.assertFalse([s for s in res["next_steps"] if "owner decision(s)" in s], res)
+            self.assertEqual((_paused_status(), _open_holds(), _dispatch(3)), (True, [hold], []))
+            done = _cli("resume", WS)
+            self.assertEqual((done["rc"], done["ok"], done["paused"], done["pending_decisions"]), (0, True, False, 0),
+                             done)
+            self.assertEqual((_paused_status(), _open_holds(), _status(ctx["stopped"])), (False, [], "ready"))
+
+    def test_an_unreadable_initial_count_refuses_and_a_readable_one_releases(self):
+        from factonio.orchestrator.common import facade
+
+        with _paused() as ctx:
+            [hold] = _open_holds()
+            with mock.patch.object(facade(), "needs_you_total", side_effect=sqlite3.OperationalError("disk I/O")):
+                refused = _cli("resume", WS)
+            self.assertEqual((refused["rc"], refused["ok"], refused.get("blocked_by")), (1, False, "state_unknown"))
+            self.assertIn("the pending decisions cannot be read (disk I/O)", refused["error"])
+            self.assertEqual((_paused_status(), _open_holds(), _status(ctx["stopped"])), (True, [hold], "blocked"))
+            res = _cli("resume", WS)
+            self.assertEqual((res["ok"], res["paused"], res["pending_decisions"], res["warnings"]), (True, False, 0, []))
+
+
 class TestTheHoldMarksAFinishedResume(unittest.TestCase):
     """Finding 18: no replacement hold outlives a refused resume row; a hold archived by hand never finishes a
     recorded resume."""

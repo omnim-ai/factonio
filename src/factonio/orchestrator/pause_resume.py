@@ -76,8 +76,25 @@ from .pause import (
 )
 from .pause_owner import decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug
 
-def _pending_decisions(workstream: str, board: Optional[str]) -> Optional[int]:
+def _pending_decisions(workstream: str, board: Optional[str]) -> int:
+    """The count resume decides on: raises `CardStateUnknown` naming the read when it cannot be read."""
     return pending_decisions(workstream, board)
+
+
+def _reported_pending(workstream: str, board: Optional[str]) -> Optional[int]:
+    """The count a result that decides nothing reports: read now, ``None`` when unknown (never an earlier count)."""
+    try:
+        return _pending_decisions(workstream, board)
+    except StateUnknown:
+        return None
+
+
+def _counted(plans: list[Mapping[str, Any]], pending: Optional[int]) -> dict[str, Any]:
+    """``pending_decisions`` and ``next_steps`` from ``pending`` read now; the other steps of ``plans`` kept."""
+    stale = {pending_step(p["pending_decisions"]) for p in plans}
+    steps = list(dict.fromkeys(s for p in plans for s in p["next_steps"] if s not in stale))
+    step = pending_step(pending) if pending else None
+    return {"pending_decisions": pending, "next_steps": [*steps, *([step] if step else [])]}
 
 
 # --- facts -----------------------------------------------------------------------------------------------------------
@@ -446,7 +463,7 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
             stage = "archiving the unfinished Verify Cards"
             _archive(conn, plan["invalidated"], archived)
     except Exception as exc:  # the row is recorded: report the partial progress, never a bare refusal
-        result = {**_summary(workstream, row, {**plan, "resume_decision_id": str(resuming["id"])}),
+        result = {**_summary(workstream, row, {**plan, "resume_decision_id": str(resuming["id"])}, board),
                   "invalidated": archived}
         return incomplete_result(result, [f"The resume is recorded, but {stage} failed: {exc}"],
                                   store=_store_failure(exc)), None, None
@@ -471,10 +488,12 @@ def _record_resume(workstream: str, row: Mapping[str, Any], plan: Mapping[str, A
     return resume
 
 
-def _summary(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any]) -> dict[str, Any]:
+def _summary(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any], board: Optional[str]
+             ) -> dict[str, Any]:
+    """An unfinished run's report; its pending owner decisions are read again now (`_reported_pending`)."""
     return {"workstream": workstream, "decision_id": row["id"], "resume_decision_id": plan.get("resume_decision_id"),
-            "invalidated": list(plan["invalidated"]),
-            "started": [], "pending_decisions": plan["pending_decisions"], "next_steps": list(plan["next_steps"])}
+            "invalidated": list(plan["invalidated"]), "started": [],
+            **_counted([plan], _reported_pending(workstream, board))}
 
 
 def _reconcile(conn: sqlite3.Connection, workstream: str, pause_id: str, plan: Mapping[str, Any],
@@ -531,7 +550,7 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
     state = read_state(conn, workstream)
     resuming = state.get("resuming") is not None and str(state["decision"]["id"]) == pause_id
     if not resuming:
-        return incomplete_result({**_summary(workstream, row, first), "invalidated": archived},
+        return incomplete_result({**_summary(workstream, row, first, board), "invalidated": archived},
                                   ["The pause changed while this resume ran"])
     own = {c["card_id"] for c in started_cards(workstream_tasks(conn, workstream), pause_id)}
     plan = _plan(conn, workstream, pause_id, board, own)
@@ -546,7 +565,7 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
             stage, releasing = "unblocking the Cards the pause stopped under the hold", True
             unblocked = unblock_under_hold(conn, workstream, pause_id, plan["unblock"])
             stage, releasing = "reading what the resume reports", False  # after the unblocks: no longer pending
-            result = _final(conn, workstream, row, [first, plan], archived, board)
+            result = _final(conn, workstream, row, [first, plan], archived, board, decides=True)
             stage, releasing = "releasing the hold", True  # whatever stopped it, the board is part-way through
             warnings = release_holds(conn, workstream, pause_id,
                                      summary=f"Workstream {workstream} resumed (pause {pause_id})")
@@ -564,18 +583,15 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
 
 
 def _final(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], plans: list[Mapping[str, Any]],
-           archived: list[dict[str, Any]], board: Optional[str]) -> dict[str, Any]:
+           archived: list[dict[str, Any]], board: Optional[str], *, decides: bool = False) -> dict[str, Any]:
     """The reported state from one final read: the fresh Cards on the board now, and the pending owner decisions
-    with the ``next_steps`` line derived from that same count (the other steps of this run's ``plans`` kept)."""
+    with the ``next_steps`` line derived from that same count (the other steps of this run's ``plans`` kept). Read
+    before the hold completes (``decides``), a count that cannot be read raises `CardStateUnknown` and the hold stays
+    open; an unfinished run reports it as ``None``. An earlier plan's count is never substituted."""
     started = started_cards(workstream_tasks(conn, workstream), str(row["id"]))
-    pending = _pending_decisions(workstream, board)
-    count = pending if pending is not None else plans[-1]["pending_decisions"]
-    stale = {pending_step(p["pending_decisions"]) for p in plans}
-    steps = list(dict.fromkeys(s for p in plans for s in p["next_steps"] if s not in stale))
-    step = pending_step(count)
+    pending = _pending_decisions(workstream, board) if decides else _reported_pending(workstream, board)
     return {"workstream": workstream, "decision_id": row["id"], "resume_decision_id": plans[0].get("resume_decision_id"),
-            "invalidated": archived, "started": started,
-            "pending_decisions": count, "next_steps": [*steps, *([step] if step else [])]}
+            "invalidated": archived, "started": started, **_counted(plans, pending)}
 
 
 def _partial(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any], board: Optional[str]
@@ -587,7 +603,7 @@ def _partial(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any], b
             started = started_cards(workstream_tasks(conn, workstream), str(row["id"]))
     except (CardStateUnknown, sqlite3.Error, OSError):
         started = []
-    return {**_summary(workstream, row, plan), "started": started}
+    return {**_summary(workstream, row, plan, board), "started": started}
 
 
 def _already_resumed(workstream: str, row: Optional[Mapping[str, Any]], board: Optional[str]) -> dict[str, Any]:
@@ -595,5 +611,5 @@ def _already_resumed(workstream: str, row: Optional[Mapping[str, Any]], board: O
     read from that decision's evidence and nothing changes."""
     return {"ok": True, "workstream": workstream, "paused": False, "already_resumed": True, "resume_incomplete": False,
             "decision_id": row.get("id") if row is not None else None, "released": [], "invalidated": [],
-            "started": [], "unblocked": [], "incomplete": [], "pending_decisions": _pending_decisions(workstream, board),
+            "started": [], "unblocked": [], "incomplete": [], "pending_decisions": _reported_pending(workstream, board),
             "next_steps": []}
