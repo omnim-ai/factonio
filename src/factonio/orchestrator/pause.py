@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Optional
@@ -36,10 +37,11 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
-from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, StateUnknown
+from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, WORKSTREAM_BOARD_DECISION
+from ..foundation.vocabulary import StateUnknown
 from ..metrics.kpi import card_expected_head
-from ..trail import query_decisions_by_name
-from ..trail.pause import decision_row, pause_row, require_writable
+from ..trail import log_decision_once, query_decisions_by_name
+from ..trail.pause import decision_row, latest_on, origin_on, pause_row, require_writable
 from ..trail.store import (
     bootstrap_store,
     discard_bootstrap,
@@ -205,10 +207,10 @@ def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
     the pause it resumes and ``resuming`` its resume row. ``board`` is the board the Workstream lives on
     (`recorded_board`), ``None`` for a Workstream the Trail has never seen."""
     tasks = _read_board(conn, workstream)
-    row, known, start_board = pause_row(workstream)
+    row, known, origin_board, has_origin = pause_row(workstream)
     if not known and set(_every_card_id(conn, workstream)) - created_in_this_hold():
         raise CardStateUnknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
-    board = recorded_board(row, start_board, known)
+    board = recorded_board(row, origin_board, has_origin)
     resumed = resumed_pause_id(row) if row is not None else None
     holds = _holds_of(conn, row, tasks) if row is not None and resumed else (set(), set())
     state = pause_state([row] if row is not None else [], *holds)
@@ -224,14 +226,33 @@ def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
     return {**state, "board": board}
 
 
-def recorded_board(row: Optional[Mapping[str, Any]], start_board: Optional[str], known: bool) -> Optional[str]:
+def recorded_board(row: Optional[Mapping[str, Any]], origin_board: Optional[str], has_origin: bool) -> Optional[str]:
     """The board a Workstream's Cards live on (owner decision d_26a3bed82418): the one its newest pause / resume row
-    recorded, else its start entry's. shortcut: a Workstream whose entries predate recorded boards lives on the board
-    Factonio uses when none is named; upgrade when every live Workstream's start entry records its board."""
-    board = row_board(row) or start_board
-    if board is None and known:
+    recorded, else its origin row's (its start entry, or the board its first Card recorded, `record_board`); ``None``
+    while no row names one, so its first Card may be on any board. shortcut: a start entry that predates recorded
+    boards means the board Factonio uses when none is named; upgrade when every live start entry records its board."""
+    board = row_board(row) or origin_board
+    if board is None and has_origin:
         board = os.path.realpath(resolve_kanban_db_path(None))
     return board
+
+
+def record_board(conn: sqlite3.Connection, workstream: str) -> None:
+    """The creation point's origin recorder, run after the gate passed and before the Card commits: a Workstream
+    whose Trail names no board yet (no origin or pause row; Arena, Build, Design or Verify creating its first Card)
+    records ``conn``'s board in a `WORKSTREAM_BOARD_DECISION` row, once. Workstream start records it in its own entry."""
+    if workstream in getattr(_STARTING, "names", ()):
+        return
+    row, _, _, has_origin = pause_row(workstream)
+    if has_origin or row_board(row) is not None:
+        return
+
+    def existing(trail_conn: sqlite3.Connection) -> Optional[str]:
+        found = origin_on(trail_conn, workstream) or latest_on(trail_conn, [workstream]).get(workstream)
+        return str(found["id"]) if found is not None else None
+
+    log_decision_once(WORKSTREAM_BOARD_DECISION, existing=existing, workstream=workstream, phase="start",
+                      why="Board of the Workstream's first Card", evidence={"board": board_file(conn)}, result="recorded")
 
 
 def require_own_board(conn: sqlite3.Connection, workstream: str, state: Mapping[str, Any],
@@ -290,6 +311,19 @@ def resume_card_refusal(conn: sqlite3.Connection, workstream: str, state: Mappin
     return None
 
 
+_STARTING = threading.local()  # ``names``: the Workstreams whose start this thread runs (`start_bootstrap`)
+
+
+@contextmanager
+def _starting(workstream: str) -> Iterator[None]:
+    names = _STARTING.__dict__.setdefault("names", [])
+    names.append(workstream)
+    try:
+        yield
+    finally:
+        names.remove(workstream)
+
+
 @contextmanager
 def start_bootstrap(conn: sqlite3.Connection, workstream: str) -> Iterator[None]:
     """Workstream start's state check around its first Card and Trail entry, and the only creator of `trail.db`:
@@ -301,7 +335,8 @@ def start_bootstrap(conn: sqlite3.Connection, workstream: str) -> Iterator[None]
         present = trail_db_exists(resolve_db_path(None))
     if present:
         check_card_creation(conn, workstream)
-        yield
+        with _starting(workstream):
+            yield
         return
     with board_errors(workstream):
         lost = conn.execute(f"SELECT 1 FROM tasks WHERE created_by = ? OR assignee = ? OR {KANBAN_WORKSTREAM_COLUMN} = ? "
@@ -317,7 +352,8 @@ def start_bootstrap(conn: sqlite3.Connection, workstream: str) -> Iterator[None]
                                    "start again", workstream) from None
     try:
         check_card_creation(conn, workstream)
-        yield
+        with _starting(workstream):
+            yield
     except BaseException:
         discard_bootstrap(identity)
         raise

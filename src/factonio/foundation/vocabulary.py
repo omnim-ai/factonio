@@ -65,6 +65,10 @@ JOURNEY_ACCEPTANCE_SCHEMA_VERSION = 1
 PAUSE_WORKSTREAM_DECISION = "pause_workstream"
 RESUME_WORKSTREAM_DECISION = "resume_workstream"
 WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME_WORKSTREAM_DECISION)
+# `trail.db` decision name of the board a Workstream's first Card was created on, when no start entry recorded one
+# (reserved); with ``start_workstream`` these are the origin rows naming the one board a Workstream lives on.
+WORKSTREAM_BOARD_DECISION = "workstream_board"
+ORIGIN_DECISIONS: tuple[str, ...] = ("start_workstream", WORKSTREAM_BOARD_DECISION)
 # Idempotency-key prefix of a pause's unassigned hold Card.
 PAUSE_HOLD_KEY_PREFIX = "factonio-pause:"
 # Idempotency-key prefix of a Verify Card the owner's resume creates: ``<prefix><pause id>:<run nonce>:...``.

@@ -28,6 +28,7 @@ from ..foundation.vocabulary import (
     JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
     TRAIL_SIGNALS,
+    WORKSTREAM_BOARD_DECISION,
     WORKSTREAM_PAUSE_DECISIONS,
     canonical_or_legacy,
     contains_holdout_reference,
@@ -97,6 +98,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     "intervention_request", "blocker_recheck",
     # Owner-only: written by `hermes factonio pause` / `resume` (`orchestrator.pause`); the newest decides the pause.
     *WORKSTREAM_PAUSE_DECISIONS,
+    # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
+    WORKSTREAM_BOARD_DECISION,
 })
 
 

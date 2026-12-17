@@ -162,6 +162,7 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
                              (False, "other_board", other, home_board))
             self.assertEqual(_rows("pause_workstream", ws), [])
             self.assertTrue(spawn_build_card(entry["slug"], ws, "u", "body")["ok"])  # its own board still works
+            self.assertEqual(_rows("workstream_board", ws), [])  # the start entry records the board
 
     def test_wrong_board_creation_names_both_boards_paused_or_not(self):
         from hermes_cli.kanban_db_boards import create_board
@@ -200,6 +201,70 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             with kanban_spawn_lock(sk.resolve_kanban_db_path("other")), sk.open_board("other") as conn, \
                     self.assertRaisesRegex(sk.WorkstreamOnOtherBoard, "lives on board"):
                 sk.create_workstream_task(conn, workstream=WS, title="[build] late", assignee="factonio")
+
+    def test_an_arena_that_starts_a_workstream_on_a_named_board_keeps_it_there(self):
+        """Code Check t_d64fffe8: a standalone Arena on board ``other`` records that board with its first Card, so
+        its deferred judge, pause and resume work there, and creation on the unnamed board still refuses."""
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio.arena.arena import evaluate_arena
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator import pause_actions as A, pause_resume as R, spawn_build_card
+        from tests.test_arena import _spawn
+        from tests.test_verify_panel import _register
+
+        with isolated_hermes_home(stores=True) as home:
+            _register(home)
+            create_board("other")
+            other = os.path.realpath(sk.resolve_kanban_db_path("other"))
+            home_board = os.path.realpath(sk.resolve_kanban_db_path(None))
+            spawned = _spawn(workstream=None, auto_judge=False, board="other")
+            ws = spawned["workstream"]
+            self.assertEqual([r["evidence"]["board"] for r in _rows("workstream_board", ws)], [other])
+            judged = evaluate_arena(arena_id=spawned["arena_id"], workstream=ws, spawn_judge=True, board="other")
+            self.assertEqual((judged["ok"], judged["spawned_judge"]), (True, True), judged)
+            with _board("other") as conn:
+                self.assertEqual(conn.execute("SELECT status FROM tasks WHERE id = ?",
+                                              (judged["judge"]["task_id"],)).fetchone()[0], "todo")
+            paused = A.pause_workstream(ws, board="other")
+            self.assertEqual((paused["ok"], paused["paused"], paused["board"]), (True, True, other), paused)
+            resumed = R.resume_workstream(ws, board="other")
+            self.assertEqual((resumed["ok"], resumed["paused"]), (True, False), resumed)
+            with self.assertRaises(sk.WorkstreamOnOtherBoard) as refused:
+                spawn_build_card("acme/svc", ws, "u", "body")
+            self.assertEqual(refused.exception.blocked_by, "other_board")
+            self.assertIn(other, str(refused.exception))
+            self.assertIn(home_board, str(refused.exception))
+            with _board() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
+            self.assertEqual(len(_rows("workstream_board", ws)), 1)
+
+    def test_a_first_card_after_trail_only_history_records_its_board(self):
+        """The class of t_d64fffe8: a Workstream the Trail knows only from a row with no Card (Design skipped) gets
+        its board from its first Card (a Build here), not the unnamed board; a failed board record leaves no Card."""
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator import pause as P, spawn_build_card, spawn_design_card
+
+        with isolated_hermes_home(stores=True) as home:
+            _, entry = _register_repo(home)
+            create_board("other")
+            other = os.path.realpath(sk.resolve_kanban_db_path("other"))
+            fresh = "fresh-ws"
+            self.assertTrue(spawn_design_card(entry["slug"], fresh, provider="off", board="other")["skipped"])
+            with mock.patch.object(P, "log_decision_once", side_effect=sqlite3.OperationalError("disk I/O error")), \
+                    self.assertRaises(sqlite3.OperationalError):
+                spawn_build_card(entry["slug"], fresh, "u", "body", board="other")
+            with _board("other") as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
+            self.assertEqual(_rows("workstream_board", fresh), [])
+            self.assertTrue(spawn_build_card(entry["slug"], fresh, "u", "body", board="other")["ok"])
+            self.assertEqual([r["evidence"]["board"] for r in _rows("workstream_board", fresh)], [other])
+            self.assertTrue(spawn_build_card(entry["slug"], fresh, "u2", "body", board="other")["ok"])
+            with self.assertRaises(sk.WorkstreamOnOtherBoard):
+                spawn_build_card(entry["slug"], fresh, "u3", "body")
+            self.assertEqual(len(_rows("workstream_board", fresh)), 1)
 
     def test_the_pause_summary_counts_pending_decisions_on_the_governing_board(self):
         """Code Check t_64027d25: status of a Workstream on another board (any caller board, the public CLI) and a

@@ -15,7 +15,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, TypeVar
 
-from ..foundation.vocabulary import WORKSTREAM_PAUSE_DECISIONS
+from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
 from ..config.config import StoreProblem
 from .store import (
     query_trail_ro,
@@ -73,21 +73,27 @@ def latest_pause_rows(workstreams: Iterable[Any], *, db_path: Optional[Path] = N
 
 
 def pause_row(workstream: str, *, db_path: Optional[Path] = None
-              ) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
-    """``(newest pause / resume row or None, whether the Trail has any row of workstream, the board its newest
-    ``start_workstream`` row recorded or None)`` from one snapshot."""
+              ) -> tuple[Optional[dict[str, Any]], bool, Optional[str], bool]:
+    """``(newest pause / resume row or None, whether the Trail has any row of workstream, the board its newest origin
+    row (`ORIGIN_DECISIONS`) recorded or None, whether it has an origin row at all)`` from one snapshot."""
     path = resolve_db_path(db_path)
     with store_errors(workstream):
         _require_store(path)
         with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
             col = workstream_column(conn, "decisions")
             known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
-            start = conn.execute(f"SELECT * FROM decisions WHERE decision = 'start_workstream' AND {col} = ? "
-                                 "ORDER BY ts DESC, rowid DESC LIMIT 1", (workstream,)).fetchone()
-            evidence = row_to_dict(start).get("evidence") if start is not None else None
+            origin = origin_on(conn, workstream)
+            evidence = row_to_dict(origin).get("evidence") if origin is not None else None
             board = evidence.get("board") if isinstance(evidence, dict) else None
             return (latest_on(conn, [workstream]).get(workstream), known is not None,
-                    board if isinstance(board, str) and board else None)
+                    board if isinstance(board, str) and board else None, origin is not None)
+
+
+def origin_on(conn: sqlite3.Connection, workstream: str) -> Optional[sqlite3.Row]:
+    """The Workstream's newest origin row (its start entry, or the board its first Card recorded) on ``conn``."""
+    col = workstream_column(conn, "decisions")
+    return conn.execute(f"SELECT * FROM decisions WHERE decision IN (?, ?) AND {col} = ? ORDER BY ts DESC, rowid DESC "
+                        "LIMIT 1", (*ORIGIN_DECISIONS, workstream)).fetchone()
 
 
 def decision_row(decision_id: str, workstream: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:

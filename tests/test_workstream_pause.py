@@ -687,11 +687,17 @@ class TestOneCardCreationPoint(unittest.TestCase):
             with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board() as conn:
                 create_workstream_task(conn, workstream=WS, title="[build] locked", assignee="factonio")
                 create_workstream_task(conn, workstream=WS, title="[build] same spawn", assignee="factonio")
-            self.assertEqual(_count(), 2)  # one spawn's own Cards are not a lost history; a later spawn's are
+            self.assertEqual(_count(), 2)  # one spawn's own Cards are not a lost history
+            self.assertEqual(len(_rows("workstream_board")), 1)  # its first Card recorded the board in the Trail
+            from hermes_cli import kanban_db as kb
+
+            with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board() as conn:
+                create_workstream_task(conn, workstream=WS, title="[build] later", assignee="factonio")
+                kb.create_task(conn, title="[build] lost", assignee="factonio", tenant="lost-ws")  # no Trail entry
             with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board() as conn, \
                     self.assertRaisesRegex(CardStateUnknown, "has Cards but no Decision Trail entries"):
-                create_workstream_task(conn, workstream=WS, title="[build] later", assignee="factonio")
-            self.assertEqual(_count(), 2)
+                create_workstream_task(conn, workstream="lost-ws", title="[build] after", assignee="factonio")
+            self.assertEqual(_count(), 4)
 
     def test_only_the_hold_and_the_owners_resume_of_that_pause_are_exempt(self):
         """Review finding 12: the hold exemption is the owner's own hold operation, and the resume exemption needs

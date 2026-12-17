@@ -296,15 +296,21 @@ class WorkstreamOnOtherBoard(CardCreationRefused):
 # when the state cannot be established, and `WorkstreamOnOtherBoard` on a board the Workstream does not live on.
 CardGate = Callable[[Any, str, Optional[str], Mapping[str, Any]], Optional[str]]
 _CARD_GATE: list[CardGate] = []
+# ``(conn, workstream)``: records, before the Card's board transaction commits, the board of a Workstream whose
+# Trail names none yet (`register_card_gate`), so the gate reads the board the Workstream's first Card is on.
+CardOrigin = Callable[[Any, str], None]
+_CARD_ORIGIN: list[CardOrigin] = []
 _SPAWN_LOCKS = threading.local()
 _OPEN_BOARDS = threading.local()
 _CREATED = threading.local()  # Cards this thread created under its current `kanban_spawn_lock` holds
 _OWNER_ACTIONS = threading.local()  # ``(workstream, pause decision id)`` of each owner pause / resume this thread runs
 
 
-def register_card_gate(gate: CardGate) -> None:
-    """Install the pause gate every `create_workstream_task` consults; a re-registration replaces it."""
+def register_card_gate(gate: CardGate, origin: CardOrigin) -> None:
+    """Install the pause gate every `create_workstream_task` consults and the recorder of a Workstream's board it
+    runs inside the Card's transaction; a re-registration replaces both."""
     _CARD_GATE[:] = [gate]
+    _CARD_ORIGIN[:] = [origin]
 
 
 def _thread_list(store: threading.local) -> list[Any]:
@@ -340,7 +346,7 @@ def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
 
 def created_in_this_hold() -> frozenset[str]:
     """The Cards this thread created under the `kanban_spawn_lock` hold it is in: one spawn's own earlier Cards,
-    which are not a Workstream's history (a multi-Card spawn of a new Workstream records its Trail row last)."""
+    which are not a Workstream's history."""
     return frozenset(_thread_list(_CREATED))
 
 
@@ -618,7 +624,16 @@ def create_workstream_task(
         kwargs["reasoning_effort"] = effort
     card = {**{k: kwargs.get(k) for k in ("title", "skills", "body")}, "parents": list(kwargs.get("parents") or ())}
     _require_card_creation(conn, workstream, resume_of=resume_of, pause_hold=pause_hold, card=card)
-    task_id = kb.create_task(conn, tenant=workstream, **kwargs)
+    if pause_hold or resume_of is not None or not _CARD_ORIGIN:  # both exemptions act on a recorded pause's board
+        task_id = kb.create_task(conn, tenant=workstream, **kwargs)
+    else:
+        from hermes_cli.kanban_db_connect import write_txn
+
+        # The board is recorded before the Card commits: a failed record rolls the Card back (Workstream start's
+        # order), so no Card of a Workstream is ever visible without the board it lives on.
+        with write_txn(conn, allow_nested=True):
+            task_id = kb.create_task(conn, tenant=workstream, **kwargs)
+            _CARD_ORIGIN[0](conn, workstream)
     _thread_list(_CREATED).append(str(task_id))
     return task_id
 

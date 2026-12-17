@@ -45,7 +45,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .foundation.store_kanban import register_card_gate
 
     register_builtin_adapters()
-    register_card_gate(workstream_pause.card_refusal)
+    register_card_gate(workstream_pause.card_refusal, workstream_pause.record_board)
 
     PLUGIN_DIR = Path(__file__).resolve().parents[2]
 
