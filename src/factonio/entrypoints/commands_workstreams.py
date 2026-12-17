@@ -787,6 +787,8 @@ def _print_resume(res: dict[str, Any]) -> None:
     print(f"  waiting for your decision: {_count(res.get('pending_decisions'))}")
     for step in res.get("next_steps") or []:
         print(f"  next: {step}")
+    for warning in res.get("warnings") or []:
+        print(f"  warning: after the release, {warning.get('read')} failed: {warning.get('error')}")
 
 
 def _emit(res: dict[str, Any], as_json: bool, printer: Any) -> None:

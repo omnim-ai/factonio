@@ -18,7 +18,7 @@ import sqlite3
 import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, kanban_spawn_lock
 from ..foundation.store_kanban import (
@@ -41,7 +41,7 @@ from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DE
 from ..foundation.vocabulary import StateUnknown
 from ..metrics.kpi import card_expected_head
 from ..trail import log_decision_once, query_decisions_by_name
-from ..trail.pause import decision_row, latest_on, origin_on, pause_row, require_writable
+from ..trail.pause import decision_row, latest_on, origin_board_on, origin_on, pause_row, require_writable
 from ..trail.store import (
     bootstrap_store,
     discard_bootstrap,
@@ -238,27 +238,46 @@ def recorded_board(row: Optional[Mapping[str, Any]], origin_board: Optional[str]
 
 
 def record_board(conn: sqlite3.Connection, workstream: str) -> None:
-    """The creation point's origin recorder, run after the gate passed and before the Card commits: the Trail-side
-    compare-and-set of a Workstream's board. A Workstream whose Trail names no board yet (no origin or pause row;
-    Arena, Build, Design or Verify creating its first Card) records ``conn``'s board in a `WORKSTREAM_BOARD_DECISION`
-    row, once, inside the Trail's own append transaction. Whichever board that row (or an earlier origin or pause
-    row) names is then checked against ``conn``: two boards that both passed the gate before either recorded race
-    here, and the loser raises `WorkstreamOnOtherBoard`, which rolls its Card back. Workstream start records its
-    board in its own entry."""
-    if workstream in getattr(_STARTING, "names", ()):
-        return
+    """The creation point's origin recorder, run after the gate passed and before the Card commits. A Workstream
+    whose Trail names no board yet (no origin or pause row; Arena, Build, Design or Verify creating its first Card)
+    records ``conn``'s board in a `WORKSTREAM_BOARD_DECISION` row, once, through the Trail-side compare-and-set
+    `claimed_board`: two boards that both passed the gate before either recorded race there, and the loser raises
+    `WorkstreamOnOtherBoard`, which rolls its Card back. Any other Card, a start's included, is checked against the
+    board the Trail names now; Workstream start then claims its board through the same compare-and-set when it
+    appends its own entry (`start_board_claim`)."""
     row, _, origin_board, has_origin = pause_row(workstream)
-    if not (has_origin or row_board(row) is not None):
+    if has_origin or row_board(row) is not None or workstream in getattr(_STARTING, "names", ()):
+        require_own_board(conn, workstream, {"board": recorded_board(row, origin_board, has_origin)})
+        return
+    here = board_file(conn)
+    log_decision_once(WORKSTREAM_BOARD_DECISION, existing=lambda trail: claimed_board(trail, workstream, here),
+                      workstream=workstream, phase="start", why="Board of the Workstream's first Card",
+                      evidence={"board": here}, result="recorded")
 
-        def existing(trail_conn: sqlite3.Connection) -> Optional[str]:
-            found = origin_on(trail_conn, workstream) or latest_on(trail_conn, [workstream]).get(workstream)
-            return str(found["id"]) if found is not None else None
 
-        log_decision_once(WORKSTREAM_BOARD_DECISION, existing=existing, workstream=workstream, phase="start",
-                          why="Board of the Workstream's first Card", evidence={"board": board_file(conn)},
-                          result="recorded")
-        row, _, origin_board, has_origin = pause_row(workstream)
-    require_own_board(conn, workstream, {"board": recorded_board(row, origin_board, has_origin)})
+def claimed_board(trail_conn: sqlite3.Connection, workstream: str, here: Optional[str]) -> Optional[str]:
+    """The compare-and-set of a Workstream's board, run inside the Trail append's own ``BEGIN IMMEDIATE`` transaction
+    (`log_decision_once`'s ``existing``): `WorkstreamOnOtherBoard` naming both boards when the Trail already records
+    a board other than ``here`` (nothing is appended and the caller's Card rolls back), else the id of the origin or
+    pause row that already records the Workstream (``None`` when there is none)."""
+    row = latest_on(trail_conn, [workstream]).get(workstream)
+    origin_board, has_origin = origin_board_on(trail_conn, workstream)
+    board = recorded_board(row, origin_board, has_origin)
+    if board is not None and board != here:
+        raise WorkstreamOnOtherBoard(workstream, board, here)
+    found = origin_on(trail_conn, workstream) or row
+    return str(found["id"]) if found is not None else None
+
+
+def start_board_claim(conn: sqlite3.Connection, workstream: str) -> Callable[[sqlite3.Connection], None]:
+    """The ``existing`` of Workstream start's own entry: `claimed_board` for ``conn``'s board, appending the entry
+    whenever the claim holds (a start always records its entry)."""
+    here = board_file(conn)
+
+    def claim(trail_conn: sqlite3.Connection) -> None:
+        claimed_board(trail_conn, workstream, here)
+
+    return claim
 
 
 def resume_decision_id(workstream: str, pause_id: str) -> Optional[str]:
@@ -324,7 +343,7 @@ def resume_card_refusal(conn: sqlite3.Connection, workstream: str, state: Mappin
     return None
 
 
-_STARTING = threading.local()  # ``names``: the Workstreams whose start this thread runs (`start_bootstrap`)
+_STARTING = threading.local()  # ``names``: Workstreams whose start this thread runs; start claims its own board
 
 
 @contextmanager
@@ -458,36 +477,6 @@ def undo_first_hold(conn: sqlite3.Connection, workstream: str, decision_id: str,
         if cause.workstream is None:
             cause.workstream = workstream
         raise cause
-
-
-def release_holds(conn: sqlite3.Connection, workstream: str, pause_id: str, unblock: Iterable[str], *,
-                  summary: str) -> list[str]:
-    """Release pause ``pause_id`` in one step (owner decision d_26a3bed82418): link each ``unblock`` Card (stopped
-    with a ``workstream_paused:`` reason, `resume_plan`) under the pause's open hold Card and unblock it there, where
-    it stays unstarted; then complete every open hold Card with `HOLD_RELEASED_RESULT`, which Hermes's
-    compare-and-set turns into one release of every Card under it. A Card that was running at pause therefore never
-    runs while the hold is open or after a failed completion. Every board operation's result is checked and the
-    board must then show no open hold: ``RuntimeError`` names the first that failed. Returns the unblocked Cards."""
-    from hermes_cli import kanban_db
-
-    tasks = workstream_tasks(conn, workstream)
-    mine = pause_holds(tasks, pause_id)
-    if not mine:
-        raise RuntimeError(f"the hold Card of pause {pause_id} is missing")
-    unblocked = []
-    for card in unblock:
-        if card not in kanban_db.child_ids(conn, mine[0]):
-            kanban_db.link_tasks(conn, mine[0], card)
-        if not kanban_db.unblock_task(conn, card):
-            raise RuntimeError(f"unblocking Card {card} under the hold Card {mine[0]} failed")
-        unblocked.append(card)
-    for hold_id in open_holds(tasks):
-        if not kanban_db.complete_task(conn, hold_id, result=HOLD_RELEASED_RESULT, summary=summary):
-            raise RuntimeError(f"completing the hold Card {hold_id} failed")
-    left = open_holds(workstream_tasks(conn, workstream))
-    if left or pause_id not in released_hold_pauses(conn, workstream):
-        raise RuntimeError(f"after the release the board still shows hold Card {', '.join(left) or mine[0]} unreleased")
-    return unblocked
 
 
 # --- read-only status ------------------------------------------------------------------------------------------------

@@ -17,7 +17,7 @@ cannot be read before its row.
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, kanban_spawn_lock
 from ..foundation.store_kanban import (
@@ -36,6 +36,7 @@ from ..trail.store import iso, store_errors
 from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug
 from ..verification.pause import (
     FORGE_DECISIONS,
+    HOLD_RELEASED_RESULT,
     RESUMING_RESULT,
     VERIFY_CARD_PHASES,
     build_target,
@@ -56,10 +57,11 @@ from .pause import (
     held_ids,
     is_verify_card,
     on_pause_board,
+    open_holds,
     pause_holds,
     read_state,
     recorded_target,
-    release_holds,
+    released_hold_pauses,
     row_board,
     started_cards,
     unfinished_verify_cards,
@@ -304,6 +306,60 @@ def _start(workstream: str, pause_id: str, item: Mapping[str, Any], board: Optio
     return {"cards": ids or [], "note": note, "store": False}
 
 
+# --- the release -----------------------------------------------------------------------------------------------------
+
+
+def release_holds(conn: sqlite3.Connection, workstream: str, pause_id: str, unblock: Iterable[str], *,
+                  summary: str) -> tuple[list[str], list[dict[str, str]]]:
+    """Release pause ``pause_id`` in one step (owner decision d_26a3bed82418): link each ``unblock`` Card (stopped
+    with a ``workstream_paused:`` reason, `resume_plan`) under the pause's open hold Card and unblock it there, where
+    it stays unstarted; complete every other open hold Card, then the pause's own with `HOLD_RELEASED_RESULT`, which
+    Hermes's compare-and-set turns into one release of every Card under it. A Card that was running at pause
+    therefore never runs while the hold is open or after a failed completion. Until that completion every board
+    operation's result is checked and ``RuntimeError`` names the first that failed: the Workstream stays paused.
+    The completion is the commit boundary: the Workstream reads resumed and its Cards may run, so nothing after it
+    raises. Returns ``(unblocked Cards, warnings)``: each warning (`_after_release`) names a read after the commit
+    that failed."""
+    from hermes_cli import kanban_db
+
+    tasks = workstream_tasks(conn, workstream)
+    mine = pause_holds(tasks, pause_id)
+    if not mine:
+        raise RuntimeError(f"the hold Card of pause {pause_id} is missing")
+    unblocked = []
+    for card in unblock:
+        if card not in kanban_db.child_ids(conn, mine[0]):
+            kanban_db.link_tasks(conn, mine[0], card)
+        if not kanban_db.unblock_task(conn, card):
+            raise RuntimeError(f"unblocking Card {card} under the hold Card {mine[0]} failed")
+        unblocked.append(card)
+    for hold_id in [*(h for h in open_holds(tasks) if h not in mine), mine[0]]:
+        if not kanban_db.complete_task(conn, hold_id, result=HOLD_RELEASED_RESULT, summary=summary):
+            raise RuntimeError(f"completing the hold Card {hold_id} failed")
+    return unblocked, _after_release(conn, workstream, pause_id, mine[1:], summary)
+
+
+def _after_release(conn: sqlite3.Connection, workstream: str, pause_id: str, rest: list[str], summary: str
+                   ) -> list[dict[str, str]]:
+    """What follows the commit boundary of `release_holds`: complete the pause's other open hold Cards (``rest``)
+    and read the board back. Never raises: a read that fails is one ``{read, error}`` warning, and a board that
+    still shows a hold Card open names it. Only a board read showing the pause itself unreleased raises
+    ``RuntimeError``: then the Workstream truly reads paused."""
+    from hermes_cli import kanban_db
+
+    try:
+        for hold_id in rest:
+            kanban_db.complete_task(conn, hold_id, result=HOLD_RELEASED_RESULT, summary=summary)
+        left = open_holds(workstream_tasks(conn, workstream))
+        released = pause_id in released_hold_pauses(conn, workstream)
+    except Exception as exc:
+        return [{"read": "the board kanban.db after the release", "error": str(exc)}]
+    if not released:
+        raise RuntimeError(f"after the release the board still shows the hold Card of pause {pause_id} unreleased")
+    return [{"read": "the board kanban.db after the release", "error": f"hold Card {', '.join(left)} is still open"}
+            ] if left else []
+
+
 # --- resume ----------------------------------------------------------------------------------------------------------
 
 
@@ -320,8 +376,10 @@ def resume_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", b
     stopped under the hold and completes it. Until then the Workstream reads paused: an unfinished run returns
     ``ok: false``, ``paused: true``, ``resume_incomplete: true``, ``incomplete`` (each missing item, its build or
     lane and the cause), what it archived and created so far, and ``blocked_by: state_unknown`` when a store failed;
-    only the owner's next resume continues it, writing no second row. Approves nothing. A repeat returns
-    ``already_resumed: true`` with the same decision."""
+    only the owner's next resume continues it, writing no second row. The hold completion is the commit boundary:
+    everything the result reports is read before it, and a read after it that fails never turns the released
+    Workstream back into ``paused``; it is one ``warnings`` entry (``{read, error}``) of the ``ok`` result. Approves
+    nothing. A repeat returns ``already_resumed: true`` with the same decision."""
     refusal, clean_why = preflight(workstream, why, "resume")
     if refusal is not None:
         return refusal
@@ -468,24 +526,25 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
     if plan["state_unknown"]:  # before any archive or release: a fact that became unknown keeps the hold open
         return _incomplete_result(_final(conn, workstream, row, [first, plan], archived, board),
                                   [str(u) for u in plan["unknown"]], store=True)
-    unblocked: list[str] = []
     stage = "archiving the unfinished Verify Cards"
     try:
         _archive(conn, plan["invalidated"], archived)
         missing, store = _reconcile(conn, workstream, pause_id, plan, first, outcomes, archived)
         if not missing:
+            stage = "reading what the resume reports"  # every fallible read before the release commits
+            result = _final(conn, workstream, row, [first, plan], archived, board)
             stage = "releasing the hold"  # whatever stopped it, the board is part-way through the release
-            unblocked = release_holds(conn, workstream, pause_id, plan["unblock"],
-                                      summary=f"Workstream {workstream} resumed (pause {pause_id})")
+            unblocked, warnings = release_holds(conn, workstream, pause_id, plan["unblock"],
+                                                summary=f"Workstream {workstream} resumed (pause {pause_id})")
     except Exception as exc:  # the hold is open (or never completed): the resume stays incomplete
         missing = [f"The resume is recorded, but {stage} failed: {exc}"]
-        store, unblocked = _store_failure(exc) or stage == "releasing the hold", []
-    result = _final(conn, workstream, row, [first, plan], archived, board)
+        store = _store_failure(exc) or stage == "releasing the hold"
     if missing:
-        return _incomplete_result(result, missing, store=store)
+        return _incomplete_result(_final(conn, workstream, row, [first, plan], archived, board), missing, store=store)
+    # The hold completion committed the release: what the result reports was read before it, never re-read.
     return {"ok": True, "paused": False, "already_resumed": False, "resume_incomplete": False, "incomplete": [],
             "released": list(plan["released"]), "unblocked": unblocked, **result,
-            "decision_id": state["resuming"]["id"]}
+            "decision_id": state["resuming"]["id"], "warnings": warnings}
 
 
 def _final(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], plans: list[Mapping[str, Any]],

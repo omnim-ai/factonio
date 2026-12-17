@@ -7,7 +7,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import in_worker_context
 from ..foundation.store_kanban import CardStateUnknown, resolve_kanban_db_path
@@ -97,15 +97,20 @@ def repo_slug(workstream: str) -> str:
 
 def record_pause_once(decision: str, *, workstream: str, actor: str, why: str, evidence: Mapping[str, Any],
                       result: str, repo: str, row_id: Optional[str] = None,
-                      idempotency_key: Optional[str] = None) -> tuple[dict[str, Any], bool]:
+                      idempotency_key: Optional[str] = None,
+                      claim: Optional[Callable[[sqlite3.Connection], Any]] = None
+                      ) -> tuple[dict[str, Any], bool]:
     """Append one ``decision`` row unless the Workstream's newest pause / resume row already is one, checked inside
     the append's own ``BEGIN IMMEDIATE`` transaction: ``(row, written)``; an existing row is returned unchanged. A
-    written row gets ``row_id`` and ``idempotency_key`` when given. The row goes only to an existing `trail.db` (only
+    written row gets ``row_id`` and ``idempotency_key`` when given. A ``claim`` (a first pause's board,
+    `orchestrator.pause.claimed_board`) runs first in the same transaction; what it raises appends nothing. The row goes only to an existing `trail.db` (only
     Workstream start creates it); a missing one, or any other Trail store error, is `TrailUnavailable` (``state_unknown``)."""
     if decision not in WORKSTREAM_PAUSE_DECISIONS:
         raise ValueError(f"decision must be one of {', '.join(WORKSTREAM_PAUSE_DECISIONS)}")
 
     def existing(conn: sqlite3.Connection) -> Optional[str]:
+        if claim is not None:
+            claim(conn)
         latest = latest_on(conn, [workstream]).get(workstream)
         return str(latest["id"]) if latest is not None and latest["decision"] == decision else None
 

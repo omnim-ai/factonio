@@ -869,14 +869,14 @@ class TestOneCardCreationPoint(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             entry = _register_repo(home)[1]
-            real, seen = trail.log_decision, []
+            real, seen = trail.log_decision_once, []
 
             def log(*args: Any, **kwargs: Any) -> Any:
                 with _board() as other:  # what any other reader of the board sees while the row is written
                     seen.append(other.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
                 return real(*args, **kwargs)
 
-            with mock.patch("factonio.trail.log_decision", side_effect=log):
+            with mock.patch("factonio.trail.log_decision_once", side_effect=log):
                 started = start_workstream(entry["slug"], "Ordered", mode="quick")
             [row] = _rows("start_workstream", started["workstream"])
             self.assertEqual((seen, _count(), row["card_id"]), ([0], 1, started["task_id"]))

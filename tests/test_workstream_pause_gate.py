@@ -53,6 +53,64 @@ def _started() -> Iterator[dict[str, Any]]:
         yield {"home": home, "repo": repo, "slug": entry["slug"], "head": head, "queued": queued}
 
 
+def _race_a_start(slug: str, ws: str, mode: str, point: str, rival: str) -> list[BaseException]:
+    """Thread A runs a public start on the unnamed board and, once past its gate, waits at ``point`` (``card``:
+    inside its Card insert; ``entry``: before its start entry's append) while thread B (``rival``: a public start, or
+    a first Card through the creation point) commits on board ``other``; returns the errors either raised."""
+    import threading
+
+    from hermes_cli import kanban_db as kb
+
+    from factonio import trail
+    from factonio.foundation import store_kanban as sk
+    from factonio.orchestrator import start_workstream
+    from factonio.orchestrator.pause import board_lock
+
+    waiting, finished = threading.Event(), threading.Event()
+    real_create, real_log, real_once = kb.create_task, trail.log_decision, trail.log_decision_once
+    errors: list[BaseException] = []
+
+    def hold_a(at: str) -> None:
+        if threading.current_thread().name == "A" and at == point:
+            waiting.set()
+            assert finished.wait(30), "the rival on board other did not finish"
+
+    def create(conn: Any, **kw: Any) -> Any:
+        hold_a("card")
+        return real_create(conn, **kw)
+
+    def log(decision: str, **kw: Any) -> Any:
+        if decision == "start_workstream":
+            hold_a("entry")
+        return (real_once if "existing" in kw else real_log)(decision, **kw)
+
+    def run(board: Any) -> None:
+        try:
+            if board is None or rival == "start":
+                start_workstream(slug, "Concurrent origin", mode=mode, board=board)
+            else:
+                with board_lock(board), sk.open_board(board) as conn:
+                    sk.create_workstream_task(conn, workstream=ws, title="[build] B", assignee="factonio",
+                                              skills=["factonio:build"])
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if board is not None:
+                finished.set()
+
+    with mock.patch.object(kb, "create_task", side_effect=create), \
+            mock.patch.object(trail, "log_decision", side_effect=log), \
+            mock.patch.object(trail, "log_decision_once", side_effect=log):
+        a = threading.Thread(target=run, args=(None,), name="A")
+        a.start()
+        assert waiting.wait(30), "start A never passed its gate"
+        b = threading.Thread(target=run, args=("other",), name="B")
+        b.start()
+        b.join(40)
+        a.join(40)
+    return errors
+
+
 class TestEarlyReturnsPassTheGate(unittest.TestCase):
     """Findings 5, 6 and 11: start creates no run directory before its state check; a deferred Arena judge checks
     the manifest's Workstream before any shortcut; Verify that stops after Mechanical Verification names the pause."""
@@ -326,6 +384,86 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             paused = pause_workstream(ws, board="other")
             self.assertEqual((paused["ok"], paused["paused"]), (True, True), paused)
             self.assertEqual(_dispatch(3), [])
+
+    def test_a_start_racing_another_board_claims_the_origin_or_rolls_back(self):
+        """Code Check t_81cadf4c finding 1: a public start on the unnamed board passes its gate, then waits (inside
+        its Card insert, or before its start entry's append) while a start or a first Card on board ``other``
+        commits. The waiting start checks the board on its Card and claims it with its entry's compare-and-set, so it
+        raises `WorkstreamOnOtherBoard` naming both boards and leaves no Card; after a pause on ``other`` real
+        dispatcher ticks start nothing on the unnamed board."""
+        for mode, point, rival in (("quick", "card", "start"), ("quick", "entry", "start"),
+                                   ("feature", "card", "start"), ("feature", "entry", "start"),
+                                   ("quick", "card", "card"), ("quick", "entry", "card")):
+            with self.subTest(mode=mode, point=point, rival=rival):
+                self._start_race(mode, point, rival)
+
+    def _start_race(self, mode: str, point: str, rival: str) -> None:
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio.foundation import store_kanban as sk
+        from factonio.foundation.validators import make_workstream
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from tests.test_workstream_pause import _dispatch
+
+        with isolated_hermes_home(stores=True) as home:
+            _, entry = _register_repo(home)
+            create_board("other")
+            other = os.path.realpath(sk.resolve_kanban_db_path("other"))
+            home_board = os.path.realpath(sk.resolve_kanban_db_path(None))
+            ws = make_workstream(entry["slug"], label="Concurrent origin")
+            errors = _race_a_start(entry["slug"], ws, mode, point, rival)
+            self.assertEqual([type(e) for e in errors], [sk.WorkstreamOnOtherBoard], errors)
+            self.assertEqual(getattr(errors[0], "blocked_by", None), "other_board")
+            self.assertIn(other, str(errors[0]))
+            self.assertIn(home_board, str(errors[0]))
+            cards = {}
+            for board in (None, "other"):
+                with _board(board) as conn:
+                    cards[board] = len(conn.execute("SELECT id FROM tasks WHERE tenant = ?", (ws,)).fetchall())
+            self.assertEqual(cards, {None: 0, "other": 1})
+            origins = [r["evidence"]["board"] for name in ("start_workstream", "workstream_board")
+                       for r in _rows(name, ws)]
+            self.assertEqual(origins, [other])
+            paused = pause_workstream(ws, board="other")
+            self.assertEqual((paused["ok"], paused["paused"], len(paused["held"])), (True, True, 1), paused)
+            self.assertEqual(_dispatch(3), [])
+
+    def test_a_first_pause_racing_a_first_card_on_another_board_is_refused(self):
+        """The first pause's row claims its board with the same compare-and-set: a Workstream whose Trail named no
+        board yet (a Card from before recorded boards) gets a first Card on board ``other`` between the pause's
+        read and its row. The pause refuses ``other_board`` naming both boards, records nothing and undoes its
+        hold, so it never claims to hold a Workstream that runs elsewhere."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio import trail
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator import pause_actions as A
+        from factonio.orchestrator.pause import board_lock
+
+        ws = "acme-legacy-pause"
+        with isolated_hermes_home(stores=True):
+            create_board("other")
+            other = os.path.realpath(sk.resolve_kanban_db_path("other"))
+            home_board = os.path.realpath(sk.resolve_kanban_db_path(None))
+            trail.log_decision("note", workstream=ws, why="Workstream from before recorded boards")
+            with _board() as conn:
+                legacy = kb.create_task(conn, title="[build] legacy", assignee="factonio", tenant=ws)
+            real = A.record_pause_once
+
+            def rival_first(*args: Any, **kw: Any) -> Any:
+                with board_lock("other"), sk.open_board("other") as conn:
+                    sk.create_workstream_task(conn, workstream=ws, title="[build] B", assignee="factonio")
+                return real(*args, **kw)
+
+            with mock.patch.object(A, "record_pause_once", side_effect=rival_first):
+                paused = A.pause_workstream(ws)
+            self.assertEqual((paused["ok"], paused.get("blocked_by"), paused.get("paused")),
+                             (False, "other_board", False), paused)
+            self.assertIn(other, paused["error"])
+            self.assertIn(home_board, paused["error"])
+            self.assertEqual((_rows("pause_workstream", ws), _open_holds(), _status(legacy)), ([], [], "ready"))
+            self.assertEqual([r["evidence"]["board"] for r in _rows("workstream_board", ws)], [other])
 
     def test_the_pause_summary_counts_pending_decisions_on_the_governing_board(self):
         """Code Check t_64027d25: status of a Workstream on another board (any caller board, the public CLI) and a

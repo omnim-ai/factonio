@@ -147,6 +147,59 @@ class TestReleaseOnlyWithTheHold(unittest.TestCase):
         self.assertIn("unblock_task", (PLUGIN_ROOT / "docs" / "cli-and-tools.md").read_text(encoding="utf-8"))
 
 
+class TestTheHoldCompletionIsTheCommitBoundary(unittest.TestCase):
+    """Code Check t_81cadf4c finding 2: the hold completion commits the release, so a read that fails after it (the
+    board's release check, the hold or summary read) never reports the released Workstream paused or its Cards held:
+    resume returns ``ok`` with the committed release and unblock evidence and names the failed read in ``warnings``;
+    the Workstream runs and a repeat finds it resumed. A failure before the completion stays an incomplete resume."""
+
+    def test_a_read_failing_after_the_release_reports_the_committed_resume(self):
+        from factonio.orchestrator import pause as P, pause_resume as R
+
+        for name, warned in (("workstream_tasks", True), ("released_hold_pauses", True), ("_final", False)):
+            with self.subTest(read=name):
+                self._fault_after_release([m for m in (P, R) if hasattr(m, name)], name, warned)
+
+    def _fault_after_release(self, modules: list[Any], name: str, warned: bool) -> None:
+        from hermes_cli import kanban_db as kb
+
+        from factonio.verification.pause import HOLD_RELEASED_RESULT
+
+        real_complete, real_read = kb.complete_task, getattr(modules[0], name)
+        released: list[str] = []
+
+        def complete(conn: Any, task_id: str, **kw: Any) -> bool:
+            done = real_complete(conn, task_id, **kw)
+            if done and kw.get("result") == HOLD_RELEASED_RESULT:
+                released.append(task_id)
+            return done
+
+        def read(*args: Any, **kw: Any) -> Any:
+            if released:
+                raise sqlite3.OperationalError("disk I/O error (after the release)")
+            return real_read(*args, **kw)
+
+        with _paused() as ctx:
+            with contextlib.ExitStack() as faults:
+                faults.enter_context(mock.patch.object(kb, "complete_task", side_effect=complete))
+                for module in modules:
+                    faults.enter_context(mock.patch.object(module, name, side_effect=read))
+                res = _cli("resume", WS)
+            self.assertEqual((res["rc"], res["ok"], res["paused"], res["resume_incomplete"], res.get("blocked_by")),
+                             (0, True, False, False, None), res)
+            self.assertEqual((res["released"], res["unblocked"], len(res["started"])),
+                             ([ctx["queued"]], [ctx["stopped"]], 2), res)
+            self.assertEqual([w["read"] for w in res["warnings"]],
+                             ["the board kanban.db after the release"] if warned else [])
+            self.assertTrue(all("disk I/O error" in w["error"] for w in res["warnings"]), res)
+            self.assertEqual((_paused_status(), _open_holds(), _status(ctx["queued"]), _status(ctx["stopped"])),
+                             (False, [], "ready", "ready"))
+            again = _cli("resume", WS)
+            self.assertEqual((again["rc"], again["already_resumed"]), (0, True), again)
+            self.assertEqual(sorted(_dispatch(3)), sorted([ctx["queued"], ctx["stopped"],
+                                                           *(c["card_id"] for c in res["started"])]))
+
+
 class TestTheHoldMarksAFinishedResume(unittest.TestCase):
     """Finding 18: no replacement hold outlives a refused resume row; a hold archived by hand never finishes a
     recorded resume."""

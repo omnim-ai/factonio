@@ -82,11 +82,16 @@ def pause_row(workstream: str, *, db_path: Optional[Path] = None
         with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
             col = workstream_column(conn, "decisions")
             known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
-            origin = origin_on(conn, workstream)
-            evidence = row_to_dict(origin).get("evidence") if origin is not None else None
-            board = evidence.get("board") if isinstance(evidence, dict) else None
-            return (latest_on(conn, [workstream]).get(workstream), known is not None,
-                    board if isinstance(board, str) and board else None, origin is not None)
+            board, has_origin = origin_board_on(conn, workstream)
+            return latest_on(conn, [workstream]).get(workstream), known is not None, board, has_origin
+
+
+def origin_board_on(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[str], bool]:
+    """``(the board the Workstream's newest origin row recorded or None, whether it has an origin row)`` on ``conn``."""
+    origin = origin_on(conn, workstream)
+    evidence = row_to_dict(origin).get("evidence") if origin is not None else None
+    board = evidence.get("board") if isinstance(evidence, dict) else None
+    return board if isinstance(board, str) and board else None, origin is not None
 
 
 def origin_on(conn: sqlite3.Connection, workstream: str) -> Optional[sqlite3.Row]:

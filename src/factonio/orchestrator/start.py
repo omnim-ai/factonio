@@ -29,7 +29,7 @@ from .. import trail
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
 from ..foundation.validators import make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
-from .pause import board_errors, start_bootstrap
+from .pause import board_errors, start_board_claim, start_bootstrap
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -329,7 +329,9 @@ def start_workstream(
                     "board": board_file(conn), **unit_field(clean_unit)}
         # The start row commits before the first Card does: the Card is created inside an open board transaction,
         # the row is written, then the Card commits. A Trail write that fails rolls the Card back, so a Workstream's
-        # Cards always follow its Trail entry and a Trail missing later is lost state, never "never paused".
+        # Cards always follow its Trail entry and a Trail missing later is lost state, never "never paused". The row
+        # claims this board inside its own append transaction (`start_board_claim`): of two starts that passed the
+        # gate on different boards, the loser raises `WorkstreamOnOtherBoard` and its Card rolls back.
         with write_txn(conn):
             task_id = create_workstream_task(
                 conn,
@@ -350,8 +352,9 @@ def start_workstream(
                 board=board,
                 completion_contract=plan["contract"],
             )
-            trail.log_decision("start_workstream", workstream=workstream, repo_slug=slug, phase=phase,
-                               card_id=task_id, why=short_title, evidence=evidence, result="spawned")
+            trail.log_decision_once("start_workstream", existing=start_board_claim(conn, workstream),
+                                    workstream=workstream, repo_slug=slug, phase=phase, card_id=task_id,
+                                    why=short_title, evidence=evidence, result="spawned")
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
     ctx, card_title = plan["ctx"], plan["title"]
     spec_path, holdout_dir = plan["spec_path"], plan["holdout_dir"]

@@ -413,7 +413,7 @@ class TestAutomaticTransitions(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_repo(home)
-            with mock.patch("factonio.trail.log_decision", side_effect=sqlite3.OperationalError("disk I/O error")):
+            with mock.patch("factonio.trail.log_decision_once", side_effect=sqlite3.OperationalError("disk I/O error")):
                 with self.assertRaisesRegex(StateUnknown, "disk I/O error"):  # a structured refusal, never raw
                     start_workstream("acme/sample", "Never recorded", mode="quick")
             with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:

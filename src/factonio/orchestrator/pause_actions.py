@@ -20,6 +20,7 @@ from ..trail.store import store_errors
 from .pause import (
     board_errors,
     board_lock,
+    claimed_board,
     ensure_hold,
     forge_rows,
     held_ids,
@@ -141,7 +142,11 @@ def _first_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str], 
         stage = "recording the pause in the Decision Trail trail.db"
         row, written = record_pause_once(
             PAUSE_WORKSTREAM_DECISION, workstream=workstream, actor=actor, repo=repo,
-            why=decision_why(f"Paused workstream {workstream}", why), evidence=report, result="paused", row_id=decision_id)
+            why=decision_why(f"Paused workstream {workstream}", why), evidence=report, result="paused", row_id=decision_id,
+            claim=lambda trail: claimed_board(trail, workstream, evidence["board"]))
+    except WorkstreamOnOtherBoard as other:  # a first Card on another board claimed the Workstream meanwhile
+        undo_first_hold(conn, workstream, decision_id, hold, None)
+        return refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=evidence["board"])
     except Exception as exc:
         undo_first_hold(conn, workstream, decision_id, hold, exc if isinstance(exc, StateUnknown)
                          else CardStateUnknown(f"{stage} failed ({exc})", workstream))
