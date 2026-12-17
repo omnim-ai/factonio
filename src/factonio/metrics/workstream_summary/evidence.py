@@ -135,29 +135,21 @@ def _start(build: Optional[Card]) -> Optional[float]:
         else None
 
 
-def _round_target(kind: str, number: Optional[int], branch: Optional[str], sources: Sequence[Card]
-                  ) -> Optional[Target]:
-    """The one repository the round's governing ``sources`` name for the Unit's target, else ``None``."""
+def _round_target_base(kind: str, number: Optional[int], branch: Optional[str], sources: Sequence[Card]
+                       ) -> tuple[Optional[Target], Optional[str]]:
+    """``(target, base)`` from the round's governing ``sources``: one matching repository gives ``target``, one
+    non-blank ``base_branch`` gives ``base``, conflicting bases give ``""`` (never treated as unknown ``None``)."""
     field, mode, want = ("pr", "pr", number) if kind == "pr" else ("local_target", "local", branch)
-    repos = set()
+    repos, bases = set(), set()
     for card in sources:
         ref = card.get(field)
         if isinstance(ref, Mapping) and ref.get("number" if mode == "pr" else "branch") == want:
             repos.add(repo_key(ref.get("repo")))
-    return (repos.pop(), mode, want) if want is not None and len(repos) == 1 and "" not in repos else None
-
-
-def _round_base(kind: str, number: Optional[int], branch: Optional[str], sources: Sequence[Card]) -> Optional[str]:
-    """The one target ``base_branch`` the round's governing ``sources`` name for the Unit's target, else ``None``."""
-    mode = "pr" if kind == "pr" else "local" if kind == "local" else None
-    want = number if mode == "pr" else branch
-    bases = set()
-    for card in sources:
-        ref = card.get("pr" if mode == "pr" else "local_target") if mode else None
-        if isinstance(ref, Mapping) and ref.get("number" if mode == "pr" else "branch") == want:
             if isinstance(base := ref.get("base_branch"), str) and base.strip():
                 bases.add(base.strip())
-    return bases.pop() if len(bases) == 1 else None
+    target = (repos.pop(), mode, want) if want is not None and len(repos) == 1 and "" not in repos else None
+    base = bases.pop() if len(bases) == 1 else "" if len(bases) > 1 else None
+    return target, base
 
 
 class RoundPlan(NamedTuple):
@@ -170,7 +162,7 @@ class RoundPlan(NamedTuple):
     head: Optional[str]  # its one exact governing head: Build + active checks (none or several: ``None``)
     superseded: frozenset[str]
     active: tuple[Card, ...]
-    base: Optional[str] = None  # the one governing target base_branch named on the round's sources, else None
+    base: Optional[str] = None  # one governing base_branch, "" on conflicting bases, else None
 
 
 def round_plan(kind: str, number: Optional[int], branch: Optional[str], rounds: Sequence[Sequence[Card]],
@@ -183,10 +175,10 @@ def round_plan(kind: str, number: Optional[int], branch: Optional[str], rounds: 
         sources = ([build] if build is not None else []) + list(active)
         ran = run_heads.get(str(build.get("id")), frozenset()) if build is not None else frozenset()
         governing = set().union(*(card_target_heads(c) for c in sources))
-        out.append(RoundPlan(tuple(rnd), build, _start(build), _round_target(kind, number, branch, sources),
+        target, base = _round_target_base(kind, number, branch, sources)
+        out.append(RoundPlan(tuple(rnd), build, _start(build), target,
                              frozenset(ran.union(*(card_target_heads(c) for c in rnd))), frozenset(governing | ran),
-                             governing.pop() if len(governing) == 1 else None, superseded_ids(rnd), active,
-                             _round_base(kind, number, branch, sources)))
+                             governing.pop() if len(governing) == 1 else None, superseded_ids(rnd), active, base))
     return tuple(out)
 
 

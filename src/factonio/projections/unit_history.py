@@ -118,8 +118,18 @@ def _review_mark(reviewers: Any) -> Optional[str]:
 Recorded = tuple[Any, Any, Optional[str], bool, Optional[str]]  # (head, ts, required mark, has required, base_branch)
 
 
-def _base_ok(round_base: Optional[str], rev_base: Optional[str]) -> bool:
-    return round_base is None or rev_base is None or round_base == rev_base
+def _base_ok(round_base: Optional[str], rev_base: Optional[str], known_bases: set[str],
+             live_clear_base: Optional[str] = None) -> bool:
+    """Whether ``rev_base`` proves base compatibility with ``round_base``: conflicting round bases (``""``) never
+    match; a missing review base fails closed whenever any base is known; an unknown round base fails closed once the
+    Unit spans multiple bases unless the live gate cleared that exact base on the current round."""
+    if round_base == "":
+        return False
+    if rev_base is None:
+        return round_base is None and not known_bases
+    if round_base is None:
+        return len(known_bases) <= 1 or (live_clear_base is not None and rev_base == live_clear_base)
+    return round_base == rev_base
 
 
 def recorded_rounds(review: Mapping[str, Any], signed: Sequence[str] = ()) -> list[Recorded]:
@@ -168,13 +178,15 @@ def _head_windows(plan: Sequence[RoundPlan]
 
 
 def _place_recorded(records: Sequence[Recorded], by_head: Mapping[str, list[int]],
-                    windows: Mapping[str, tuple[list[float], list[int]]], bases: Sequence[Optional[str]]
+                    windows: Mapping[str, tuple[list[float], list[int]]], bases: Sequence[Optional[str]],
+                    known_bases: set[str], live_clear_base: Optional[str] = None
                     ) -> tuple[dict[int, list[Optional[str]]], dict[str, Optional[str]],
                                dict[str, tuple[list[int], list[Optional[str]]]], bool]:
     placed: dict[int, list[Optional[str]]] = {}
     unplaced: dict[str, Optional[str]] = {}
     later_hold: dict[str, tuple[list[int], list[Optional[str]]]] = {}
     has_placed_req = False
+    last = len(bases) - 1
     for sha, ts, mark, has_req, rev_base in records:
         head, at = str(sha or "").lower(), ts_seconds(ts)
         if head not in by_head:
@@ -186,7 +198,7 @@ def _place_recorded(records: Sequence[Recorded], by_head: Mapping[str, list[int]
             ridx = windows[head][1][pos]
             if has_req:
                 has_placed_req = True
-            if _base_ok(bases[ridx], rev_base):
+            if _base_ok(bases[ridx], rev_base, known_bases, live_clear_base if ridx == last else None):
                 placed.setdefault(ridx, []).append(mark)
                 if mark is not None:
                     js, marks = later_hold.setdefault(head, ([], []))
@@ -201,10 +213,18 @@ def _place_recorded(records: Sequence[Recorded], by_head: Mapping[str, list[int]
     return placed, unplaced, later_hold, has_placed_req
 
 
+def _live_clear_base(review: Mapping[str, Any]) -> Optional[str]:
+    if review.get("state") not in SPECIALIST_CLEAR_STATES:
+        return None
+    cur = review.get("round")
+    base = cur.get("base_branch") if isinstance(cur, Mapping) else None
+    return base.strip() or None if isinstance(base, str) else None
+
+
 def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPlan], signed: Sequence[str] = ()
                      ) -> list[Optional[str]]:
     """Per Build round its required specialist result (``None``: none). A specialist round lands only in the round
-    whose Build window holds its time and whose governing revision matches its head (and base when both are known),
+    whose Build window holds its time and whose governing revision matches its head (and base per `_base_ok`),
     each round keeping its newest; an untimed round may only hold rounds at its head. A later same-head review may
     hold an earlier unreviewed round (never clear it), and whenever any timed required specialist review exists on the
     Unit, a round without a matching review of its own reads ``warn`` — never ``pass``. The live gate caps the current
@@ -214,7 +234,9 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
         return out
     records = recorded_rounds(review, signed)
     by_head, windows, bases = _head_windows(plan)
-    placed, unplaced, later_hold, has_placed_req = _place_recorded(records, by_head, windows, bases)
+    known_bases = {b for _, _, _, _, b in records if b is not None} | {b for b in bases if b}
+    placed, unplaced, later_hold, has_placed_req = _place_recorded(
+        records, by_head, windows, bases, known_bases, _live_clear_base(review))
     covered_unplaced: set[int] = set()
     for head, mark in unplaced.items():
         for i in by_head[head]:
