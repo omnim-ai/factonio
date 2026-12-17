@@ -60,6 +60,15 @@ describe('spinner phase lock', () => {
       late.anim.startTime = 7_777 + 31
       ;(late.node.props['onAnimationStart'] as (e: { currentTarget: unknown }) => void)({ currentTarget: late.el })
       expect(phase(late, 9_000)).toBe(9_000 % P)
+      // A spinner mounted near phase 900 restarts near phase 200 (motion resumed): it rotates at once, in phase.
+      await Promise.resolve()
+      timeline.currentTime = 10_500
+      const resumed = mount(must(render(['a', 'b', 'c', 'd'])[3]), 0)
+      timeline.currentTime = 12_200
+      resumed.anim.startTime = 12_200
+      ;(resumed.node.props['onAnimationStart'] as (e: { currentTarget: unknown }) => void)({ currentTarget: resumed.el })
+      expect(timeline.currentTime - resumed.anim.startTime).toBeGreaterThanOrEqual(0)
+      expect([phase(resumed, 12_200), phase(first[0] as ReturnType<typeof mount>, 12_200)]).toEqual([200, 200])
       // No Web Animations (or unmount): nothing to pin, the render-time delay stays the lock.
       const ref = late.node.props['ref'] as (e: unknown) => void
       expect(() => { ref(null); ref({}); ref({ getAnimations: () => [{ timeline: { currentTime: null }, startTime: 1, effect: null }] }) }).not.toThrow()

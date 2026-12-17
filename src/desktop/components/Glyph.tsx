@@ -34,14 +34,15 @@ function spinPhase(): string {
 }
 
 /**
- * Pin each spin animation's start to a period boundary of its timeline (net of its delay), so it shows the
- * timeline's own phase however late the animation actually started after render. Without Web Animations the
- * render-time negative delay is the fallback lock.
+ * Pin each spin animation's start to the latest time at or before now where it shows the timeline's own phase (net
+ * of its delay), so it rotates at once, in phase, however late it (re)started after render; a start in the future
+ * would hold it still until then. Without Web Animations the render-time negative delay is the fallback lock.
  */
 function lockPhase(el: Element | null): void {
   for (const anim of el?.getAnimations?.() ?? []) {
     const now = anim.timeline?.currentTime
-    if (typeof now === 'number') anim.startTime = now - (now % SPIN_PERIOD_MS) - (anim.effect?.getTiming().delay ?? 0)
+    const delay = anim.effect?.getTiming().delay ?? 0
+    if (typeof now === 'number') anim.startTime = now - ((((now + delay) % SPIN_PERIOD_MS) + SPIN_PERIOD_MS) % SPIN_PERIOD_MS)
   }
 }
 
