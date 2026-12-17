@@ -77,6 +77,22 @@ def _series(perf: dict[str, Any], metric: str) -> dict[str, Any]:
     return next(s for s in perf["series"] if s["metric"] == metric)
 
 
+def _unexecuted(label: str) -> dict[str, Any]:
+    """A receipt that stays valid while one timed execution did not run and pass (`_formal_receipt` hooks)."""
+    receipt = _formal_receipt()
+    checks, required, optional = receipt["mechanical_checks"], receipt["hook_results"][-1], receipt["optional_hook_results"][0]
+    {"skipped checks": lambda: (receipt.update(harness_present=False), checks.update(status="skipped", ran=False)),
+     "failed hook": lambda: required.update(ok=False),
+     "skipped optional Formal hook": lambda: optional.update(skipped=True),
+     "not-run hook": lambda: optional.update(ran=False),
+     "skipped Formal gate": lambda: receipt["formal_spec"].update(status="skipped")}[label]()
+    return receipt
+
+
+_UNEXECUTED = {"skipped checks": (None, 28.0), "failed hook": (20.0, None), "skipped optional Formal hook": (20.0, None),
+               "not-run hook": (20.0, None), "skipped Formal gate": (20.0, None)}
+
+
 class TestPerformanceSummaryCore(unittest.TestCase):
     def test_performance_summary_statistics_average_the_middle_pair_and_use_nearest_rank_p90(self):
         self.assertEqual(pf.stats([4.0, 1.0, 3.0, 2.0]), (4, 2.5, 4.0))
@@ -144,6 +160,19 @@ class TestPerformanceSummaryCore(unittest.TestCase):
         slug, repo, fact = pf.receipt_row(row)
         self.assertEqual((slug, repo, fact.ts_ms), ("acme-api", "acme/api", 1_796_810_400_000))
         self.assertIsNone(pf.receipt_row({**row, "ts": "yesterday"}))
+
+    def test_performance_summary_only_executed_passing_checks_are_timings(self):
+        for label, (mechanical, formal) in _UNEXECUTED.items():
+            with self.subTest(label=label):
+                self.assertEqual(_facts(pf.receipt_fact("d", 5, "pass", _unexecuted(label))), (mechanical, formal, True))
+        for status, ran, ok in (("pending", True, True), ("pass", False, True), ("pass", True, False)):
+            receipt = _formal_receipt()
+            receipt["mechanical_checks"].update(status=status, ran=ran, ok=ok)
+            fact = pf.receipt_fact("d", 5, "pass", receipt)
+            self.assertTrue(fact is None or fact.mechanical_s is None, (status, ran, ok))
+        kept = _formal_receipt(total=11.0)  # the skipped optional hook is not part of the executed Formal sum
+        kept["optional_hook_results"][0]["skipped"] = True
+        self.assertEqual(_facts(pf.receipt_fact("d", 5, "pass", kept)), (20.0, 11.0, True))
 
     def test_performance_summary_buckets_are_inclusive_exclusive_and_never_future(self):
         edges = [(0, 100), (100, 200), (200, 300)]
@@ -224,7 +253,7 @@ class TestPerformanceSummaryCore(unittest.TestCase):
             ("median of a 1e308 pair", lambda: pf.stats([big, big]), (2, big, big)),
             ("odd count near the maximum", lambda: pf.stats([big, 1.0, big]), (3, big, big)),
             ("median helper", lambda: pf.median([big, big / 2]), big * 0.75),
-            ("finite gate", lambda: [pf.finite(v) for v in (inf, -inf, nan, 10**400, True, "1", 2)],
+            ("finite gate", lambda: [pf.finite_number(v) for v in (inf, -inf, nan, 10**400, True, "1", 2)],
              [None, None, None, None, None, None, 2.0]),
             ("call metrics from an integer total beyond float range",
              lambda: pf.call_values(5.0, _replace(huge, output_sum=10**400))["output_tokens_per_call"], None),
@@ -617,6 +646,15 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         with mock.patch.object(pf, "receipt_row", wraps=pf.receipt_row) as parse:
             self._get("?performance=1&range=24h&repo=acme-web")
         self.assertEqual({c.args[0]["repo_slug"] for c in parse.call_args_list}, {"acme-web"})  # scoped before parsing
+
+    def test_performance_summary_stored_unexecuted_timings_are_gaps(self):
+        for label in _UNEXECUTED:
+            _log_receipt(_unexecuted(label))
+        self.clock = time.time()
+        perf = self._perf()["performance"]
+        mech, form = _series(perf, "mechanical_seconds"), _series(perf, "formal_seconds")
+        self.assertEqual((mech["state"], mech["count"], mech["median"], mech["p90"]), ("partial", 5, 20.0, 20.0))
+        self.assertEqual((form["state"], form["count"], form["median"], form["p90"]), ("partial", 2, 28.0, 28.0))
 
 
 if __name__ == "__main__":

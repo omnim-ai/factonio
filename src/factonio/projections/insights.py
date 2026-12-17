@@ -31,7 +31,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, WORKER_PROFILE
 from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
-from ..metrics.observation import RunSummary
+from ..metrics.observation import RunSummary, finite_number
 from ..metrics.observation_store import read_run_summaries
 from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
 from ..trail.decisions import workstream_repos_on_conn
@@ -75,7 +75,7 @@ class UnknownRepoError(ValueError):
 def _ms(value: Any) -> Optional[int]:
     """Epoch seconds -> integer milliseconds; ``None`` for a missing, boolean, non-numeric, non-finite or
     overflowing value."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or performance.finite(value * 1000) is None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or finite_number(value * 1000) is None:
         return None
     return int(value * 1000)
 

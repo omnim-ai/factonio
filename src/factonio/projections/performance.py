@@ -29,6 +29,7 @@ from ..metrics.observation import (
     RunSummary,
     WorkerBinding,
     admission_record,
+    finite_number,
     observed_phase,
     run_context,
     safe_ident,
@@ -76,17 +77,6 @@ class WorkerRun(NamedTuple):
 # --- statistics -------------------------------------------------------------------------------------------------
 
 
-def finite(value: Any) -> Optional[float]:
-    """``value`` as a finite float, else ``None``: a non-finite or overflowing reduction is a gap, never a number."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:  # an int beyond float range
-        return None
-    return number if math.isfinite(number) else None
-
-
 def median(values: Sequence[float]) -> Optional[float]:
     """The median of finite ``values`` (``None`` for none); the middle pair is averaged as halves, so the result
     stays finite even for values near the float maximum."""
@@ -105,7 +95,7 @@ def p90(values: Sequence[float]) -> Optional[float]:
 
 
 def _stat(value: Optional[float]) -> Optional[float]:
-    number = finite(value)
+    number = finite_number(value)
     return None if number is None else round(number, 3)
 
 
@@ -179,7 +169,7 @@ def worker_runs(tasks: Iterable[Mapping[str, Any]], runs_by_task: Mapping[str, S
 
 def _per_call(total: float, calls: int) -> Optional[float]:
     try:
-        return finite(total / calls)
+        return finite_number(total / calls)
     except OverflowError:  # an integer total too large for a float
         return None
 
@@ -195,14 +185,14 @@ def call_values(wall_s: float, summary: Optional[RunSummary]) -> dict[str, Optio
         "step_seconds": _per_call(wall_s, calls),
         "output_tokens_per_call": _per_call(summary.output_sum, calls) if summary.output_calls == calls else None,
         "call_seconds": _per_call(summary.duration_sum, calls) if summary.duration_calls == calls else None,
-        "calls_per_run": finite(calls),
+        "calls_per_run": finite_number(calls),
     }
 
 
 def run_observations(run: WorkerRun, summary: Optional[RunSummary]) -> list[Observation]:
     wall = run.ended_s - run.started_s
     ts = int(run.ended_s * 1000)  # `worker_runs` keeps only epochs in the observation range
-    values = {**call_values(wall, summary), "run_seconds": finite(wall)}
+    values = {**call_values(wall, summary), "run_seconds": finite_number(wall)}
     return [Observation(metric, ts, values[metric], run.identity) for metric, _ in WORKER_METRICS]
 
 
@@ -226,11 +216,23 @@ def _hook_kinds(receipt: Mapping[str, Any]) -> dict[Any, Any]:
     return {h.get("name"): h.get("kind") for h in receipt.get("required_hooks") or [] if isinstance(h, Mapping)}
 
 
+def _executed(entry: Mapping[str, Any]) -> bool:
+    """A hook result that actually ran: never ``skipped``, ``ran`` false, or a status other than ``pass``/``fail``."""
+    return (entry.get("skipped") is not True and entry.get("ran", True) is True
+            and entry.get("status", "pass") in ("pass", "fail"))
+
+
+def _hook_passed(entry: Mapping[str, Any]) -> bool:
+    return entry.get("ok") is True and entry.get("status", "pass") == "pass"
+
+
 def _formal_results(receipt: Mapping[str, Any]) -> Optional[list[Mapping[str, Any]]]:
-    """Every executed Formal hook result (required and optional), ``None`` when a name repeats."""
+    """Every executed Formal hook result (required and optional; skipped or not-run ones are not executions),
+    ``None`` when a name repeats."""
     kinds = _hook_kinds(receipt)
     entries = [*(receipt.get("hook_results") or []), *(receipt.get("optional_hook_results") or [])]
-    formal = [e for e in entries if isinstance(e, Mapping) and e.get("kind", kinds.get(e.get("name"))) == FORMAL_KIND]
+    formal = [e for e in entries if isinstance(e, Mapping) and _executed(e)
+              and e.get("kind", kinds.get(e.get("name"))) == FORMAL_KIND]
     names = [e.get("name") for e in formal]
     return formal if len(set(names)) == len(names) else None
 
@@ -249,12 +251,14 @@ def formal_seconds(receipt: Mapping[str, Any]) -> tuple[bool, Optional[float]]:
     ran = bool(formal) or bool(required) or formal is None
     if not formal or not required <= {e.get("name") for e in formal}:
         return ran, None
-    durations = [duration_or_none(e.get("duration_s")) if e.get("ok") is True else None for e in formal]
+    if spec.get("status") != "pass":  # a failed, pending or skipped Formal gate is never a successful timing
+        return True, None
+    durations = [duration_or_none(e.get("duration_s")) if _hook_passed(e) else None for e in formal]
     total = duration_or_none(spec.get("duration_s"))
     if any(d is None for d in durations) or total is None:
         return True, None
     try:
-        measured = finite(math.fsum(d for d in durations if d is not None))
+        measured = finite_number(math.fsum(d for d in durations if d is not None))
     except OverflowError:  # finite durations whose sum overflows: only the Formal value is a gap
         measured = None
     return True, (measured if measured is not None and abs(measured - total) <= _FORMAL_TOLERANCE_S else None)
@@ -273,12 +277,19 @@ def _receipt_ok(receipt: Any) -> bool:
     return ok
 
 
+def _checks_passed(checks: Any) -> bool:
+    """Local Mechanical Checks that explicitly ran and passed; a valid receipt may still record them as skipped
+    (a non-harnessed target), pending or failed, and that wall time is never a successful timing."""
+    return (isinstance(checks, Mapping) and checks.get("status") == "pass" and checks.get("ran") is True
+            and checks.get("ok") is True)
+
+
 def receipt_fact(identity: str, ts_ms: Optional[int], result: Any, receipt: Any) -> Optional[Receipt]:
     """One successful, valid receipt decision as a `Receipt`, else ``None`` (failed, pending, malformed)."""
     if ts_ms is None or result != "pass" or not _receipt_ok(receipt):
         return None
     checks = receipt_mechanical_checks(receipt)
-    mechanical = duration_or_none(checks.get("duration_s")) if isinstance(checks, Mapping) else None
+    mechanical = duration_or_none(checks.get("duration_s")) if _checks_passed(checks) else None
     ran, formal = formal_seconds(receipt)
     return Receipt(identity, ts_ms, mechanical, formal, ran)
 
@@ -375,7 +386,7 @@ def _change_pct(current: Optional[float], previous: Optional[float]) -> Optional
     """Percent change of full-precision medians, rounded for display only; ``None`` when it overflows."""
     if current is None or previous is None or previous == 0:
         return None
-    pct = finite((current - previous) / previous * 100)
+    pct = finite_number((current - previous) / previous * 100)
     return None if pct is None else round(pct, 1)
 
 
