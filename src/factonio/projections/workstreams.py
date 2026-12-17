@@ -151,8 +151,6 @@ _DONE_STATES = frozenset({"done", "merged", "countersigned"})
 STATUS_LINE_MAX = 80
 _KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
 _STAGE_LABELS: dict[str, str] = dict(UNIT_STAGES)
-_FRAMING_LABELS: dict[str, str] = {code: label for code, label in taxonomy.CARD_PHASES_LABELS
-                                   if code in ("define", "design")}
 _AI_TALLIES: tuple[tuple[str, str], ...] = (("verify-code", "Code"), ("verify-behavior", "Behavior"))
 
 
@@ -498,27 +496,15 @@ UNIT_SUMMARY_KEYS: tuple[str, ...] = ("key", "title", "state", "spine", "badge",
                                       "need", "retry_summary")
 
 
-def framing_active(cards: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
-    """The newest running Define / Design card of the served ``framing_cards`` as ``{phase, label, vendor,
-    model_short, active_seconds, anchor_epoch_ms}``, else ``None``."""
-    running = [c for c in cards if c["status"] == "running" and c["phase"] in _FRAMING_LABELS]
-    if not running:
-        return None
-    card = running[-1]
-    return {"phase": card["phase"], "label": _FRAMING_LABELS[card["phase"]], "vendor": card["vendor"],
-            "model_short": card["model_short"], "active_seconds": card["active_seconds"],
-            "anchor_epoch_ms": card["anchor_epoch_ms"]}
-
-
 def summary_of(detail: Mapping[str, Any], needs: Sequence[Mapping[str, Any]],
                framing_need: Optional[Mapping[str, Any]] = None, in_session: Optional[bool] = None) -> dict[str, Any]:
     """The list summary: the detail's summary fields with units cut to `UNIT_SUMMARY_KEYS`, plus ``needs`` (the
     first needs-you inbox items) and ``framing_need`` (the first needs-you item outside every unit), both from
-    `inbox.workstream_refs`, which the caller builds: this module never imports `inbox`; `framing_active` and the
+    `inbox.workstream_refs`, which the caller builds: this module never imports `inbox`; `framing.active` and the
     caller's ``in_session`` (``None`` without a focused session)."""
     return {**{k: detail[k] for k in SUMMARY_KEYS}, "needs": [dict(n) for n in needs],
             "framing_need": dict(framing_need) if framing_need is not None else None,
-            "framing_active": framing_active(detail["framing_cards"]), "in_session": in_session,
+            "framing_active": framing.active(detail["framing_cards"]), "in_session": in_session,
             "units": [{k: u[k] for k in UNIT_SUMMARY_KEYS} for u in detail["units"]]}
 
 
@@ -689,16 +675,6 @@ def _card_repos(cards: Sequence[Card]) -> set[str]:
             repo = target.get("repo") if isinstance(target, Mapping) else None
             if isinstance(repo, str) and repo.strip():
                 out.add(repo.strip())
-    return out
-
-
-def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
-    """The `ledger.flagged_on` rows grouped by their valid workstream slug (rows without one are global-only)."""
-    out: dict[str, list[Mapping[str, Any]]] = {}
-    for row in flagged:
-        name = row.get("workstream")
-        for slug in _slugs([name] if isinstance(name, str) else []):
-            out.setdefault(slug, []).append(row)
     return out
 
 
@@ -952,7 +928,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
                 fp, lin = mark.fingerprints(), mark.lineage()
                 extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
-                live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
+                live, audits = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(flagged)
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
                         json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]")
