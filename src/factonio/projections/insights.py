@@ -620,9 +620,10 @@ def insights(range_key: str, repo_slug: Optional[str], now_ms: int, *, query: Op
 
 # --- drill-down: `GET /v2/insights/detail` -------------------------------------------------------------------------
 # Every request re-resolves the repository scope and re-builds the `cohort` at the snapshot's time cut from the
-# summary's `_paired` read (one transaction per store, the same bounded retry and 503); a snapshot whose digest (every
-# scoped observation with its detail-visible facets) no longer matches is stale. Precedence: malformed tokens (422),
-# then supersession (409, also for a choice that vanished: the scope digest moved), then choice membership,
+# summary's `_paired` read (one transaction per store, the same bounded retry and 503); a snapshot whose selection
+# digest (every selected observation with its detail-visible facets) no longer matches is stale. Precedence: malformed
+# tokens and blank controls (422), then supersession (409; for a choice no longer offered only when the
+# filter-independent scope digest moved, so it vanished), then choice membership,
 # point and cursor binding (422) and contributor membership (404). Call detail is read only for the one
 # selected, scoped run (`read_run_calls`, retention checked against the real clock) and must pair with the summary
 # the snapshot was built from.
@@ -659,6 +660,9 @@ class DetailQuery(NamedTuple):
 
 def parse_detail_query(query: Mapping[str, str], now_ms: int) -> DetailQuery:
     """The validated detail query (the summary scope without ``performance``); ``ValueError`` (safe message)."""
+    for name in ("phase", "route"):
+        if name in query and not query[name].strip():
+            raise ValueError(f"{name} must be one of the served {name} choices when given.")
     base = parse_query({**{k: query[k] for k in _SCOPE_PARAMS if k in query}, "performance": "1"}, now_ms)
     snapshot = query.get("snapshot") or ""
     cut = performance.snapshot_cut(snapshot, now_ms)
@@ -703,7 +707,7 @@ def _call_detail(found: performance.Contributor, now_ms: int) -> tuple[Optional[
 
 
 def _detail_of(selection: Cohort, q: DetailQuery, now_ms: int) -> dict[str, Any]:
-    if selection.performance["snapshot"] != q.snapshot:
+    if performance.snapshot_selection(selection.performance["snapshot"]) != performance.snapshot_selection(q.snapshot):
         raise StaleSnapshotError("the scoped selection changed")
     point = _point(selection.edges, q.start_ms)
     contributors = _contributors(selection, q, point)

@@ -590,6 +590,12 @@ def snapshot_scope(token: str) -> Optional[str]:
     return match.group(2) if match is not None else None
 
 
+def snapshot_selection(token: str) -> str:
+    """The time cut and selection digest of a snapshot token: what an offered choice's freshness compares, so a
+    change elsewhere in the repository scope (only the trailing `scope_digest`) never supersedes it."""
+    return token.rpartition(".")[0]
+
+
 def start_ms(raw: str) -> int:
     if _START_RE.fullmatch(raw) is None:
         raise ValueError("start_ms must be an unsigned decimal bucket start in milliseconds.")

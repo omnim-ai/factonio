@@ -517,6 +517,40 @@ class TestPerformanceDetailRoute(unittest.TestCase):
     def test_performance_detail_vanished_route_is_409_before_choice_membership(self):
         self._vanished_choice("route", "anthropic")
 
+    def test_performance_detail_unrelated_scope_writes_keep_offered_choices_and_blank_controls_are_422(self):
+        """A late observation on the openai verify-code run (outside every selection below) leaves page, continuation
+        and key reads of the old snapshot 200 and unchanged; blank ``phase`` / ``route`` are 422 on an old or
+        superseded snapshot, never 409."""
+        _seed_card(self.db, "many", "ws-api", "acme/api", "factonio:build",
+                   [(10 + i, self.base + 100, self.base + 200 + i, True) for i in range(21)])
+        for i in range(21):
+            _observe(self.db, "many", 10 + i, "ws-api", [(self.base + 150, 2.0, 100)], self.now)
+        selections = ({"phase": "build"}, {"route": "anthropic"}, {"phase": "build", "route": "anthropic"})
+        olds = []
+        for selection in selections:
+            scope = {"range": "24h", "repo": "acme-api", **selection}
+            params = {**scope, "snapshot": self._summary(urlencode(scope))["performance"]["snapshot"],
+                      "metric": "run_seconds", "start_ms": int(self.base * 1000)}
+            first = self._get(**params).json()
+            reads = [{}, {"cursor": first["next_cursor"]}, {"key": first["contributors"][0]["key"]}]
+            olds.append((scope, params, reads, [self._get(**params, **extra).json() for extra in reads]))
+        _observe(self.db, "t2", 2, "ws-api", [(self.base + 901, 3.0, 200)], self.now, provider="openai")
+        for scope, params, reads, before in olds:
+            new = self._summary(urlencode(scope))["performance"]
+            self.assertNotEqual(new["snapshot"], params["snapshot"])  # the filter-independent scope moved
+            for extra, body in zip(reads, before, strict=True):
+                with self.subTest(scope=scope, extra=extra):
+                    res = self._get(**params, **extra)
+                    self.assertEqual((res.status_code, res.json()), (200, body))
+        _observe(self.db, "t1", 1, "ws-api", [(self.base + 400, 4.0, 300)], self.now)  # supersedes every selection
+        for scope, params, reads, _ in olds:
+            self.assertEqual(self._get(**params).status_code, 409)
+            for extra in reads:
+                for blank in ({"phase": ""}, {"route": ""}, {"phase": " "}):
+                    with self.subTest(scope=scope, extra=extra, blank=blank):
+                        res = self._get(**{**params, **extra, **blank})
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+
     def _card_ids(self, scope: dict[str, str]) -> set[Any]:
         """Every ``card_id`` of every page and single-contributor response of ``scope``, plus the raw JSON text."""
         found: set[Any] = set()
