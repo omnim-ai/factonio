@@ -1049,7 +1049,10 @@ class TestHandoffVerdictSchema(unittest.TestCase):
                          ["inconclusive allows no blocking code finding (new, or a blocking prior one reported open)"])
 
     def test_recorded_severity_downgrades_only_an_explicit_non_blocking_finding(self):
-        cases = [({"severity": "non-blocking"}, "non-blocking"), ({"severity": "blocking"}, "blocking"),
+        cases = [({"kind": "code", "severity": "non-blocking"}, "non-blocking"),
+                 ({"kind": "scenario", "severity": "non-blocking"}, "non-blocking"),
+                 ({"severity": "non-blocking"}, "blocking"), ({"kind": "bogus", "severity": "non-blocking"}, "blocking"),
+                 ({"severity": "blocking"}, "blocking"),
                  ({"rule": "r"}, "blocking"), ({"severity": "major"}, "blocking"), ({"severity": None}, "blocking"),
                  ("non-blocking", "blocking"), (None, "blocking"), (["non-blocking"], "blocking")]
         for item, expected in cases:

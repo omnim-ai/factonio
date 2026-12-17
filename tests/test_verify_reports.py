@@ -18,6 +18,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
+from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
     BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, WS, _bodies, _register, _seed, card, meta, round_one,
     run, status,
@@ -263,6 +264,311 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
                 out = self._complete(hook, "t_x", meta("pass"))
         self.assertEqual(out["action"], "block")
         self.assertEqual(out["message"], f"{fl.VERIFY_HANDOFF_PREFIX} gate failed closed: boom")
+
+
+# --- advisory_flow: an advisory stays visible without blocking a pass or owing a repair ----------------------------
+
+ADVISORY = ("code", "non-blocking")
+ADV_CODE = {**CODE, "severity": "non-blocking", "rule": "advice"}
+ADV_BEH = {"rule": "advice", "kind": "code", "severity": "non-blocking", **SYMPTOMS}
+
+
+def _finish(card_id: str, metadata: dict[str, Any]) -> None:
+    from tests.test_retry_limit import _complete
+
+    _complete(card_id, metadata)
+
+
+def _build_body() -> str:
+    from factonio.orchestrator import spawn_build_card
+
+    task_id = spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")["task_id"]
+    return _bodies()[task_id]
+
+
+def _ledger_groups(body: str) -> dict[str, list[str]]:
+    groups = {}
+    for title in (fl.GROUP_OPEN_CODE, fl.GROUP_OPEN_NON_CODE, fl.GROUP_OPEN_ADVISORY, fl.GROUP_FIXED):
+        section = body.split(f"\n### {title}\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
+        groups[title] = [line.split("`")[1] for line in section.splitlines() if line.startswith("- `")]
+    return groups
+
+
+def _stamped(cid: str, kind: str, n: int, prior: dict[str, tuple[str, str]], panel: str = "") -> dict[str, Any]:
+    return card(cid, kind, n, header=panel + fl.prior_findings_stamp(
+        [{"id": i, "kind": k, "severity": sev} for i, (k, sev) in prior.items()]))
+
+
+class TestAdvisoryFlowHandoff(unittest.TestCase):
+    def test_advisory_flow_a_pass_may_keep_an_advisory_open_in_both_lanes_but_never_a_blocker(self):
+        prior = {"t_a#1": ADVISORY, "t_a#2": BLOCKER}
+        for lane in fl.VERIFY_LANES:
+            with self.subTest(lane=lane):
+                both = [status("t_a#1", "open"), status("t_a#2", "fixed")]
+                self.assertEqual(fl.verify_handoff_failures(lane, prior, meta("pass", [], both)), [])
+                self.assertEqual(fl.verify_handoff_failures(lane, prior, meta("reject", [], both)),
+                                 ["reject needs at least one blocking code finding (new, or a blocking prior one "
+                                  "reported open)"])
+                held = [status("t_a#1", "open"), status("t_a#2", "open")]
+                self.assertEqual(fl.verify_handoff_failures(lane, prior, meta("pass", [], held)),
+                                 ["pass allows no prior finding reported open (`t_a#2`)"])
+                self.assertEqual(fl.verify_handoff_failures(lane, prior, meta("reject", [], held)), [])
+
+    def test_advisory_flow_every_listed_prior_still_needs_exactly_one_evidenced_status(self):
+        prior = {"t_a#1": ADVISORY}
+        bad = [[], [{"id": "t_a#1", "status": "open", "evidence": " "}], [{"id": "t_a#1", "status": "deferred",
+                                                                           "evidence": "x"}],
+               [status("t_a#1", "open"), status("t_a#1", "fixed")], [status("t_a#1", "open"), status("t_a#9", "open")],
+               [{"id": "t_a#1", "status": "open"}], "t_a#1"]
+        for reported in bad:
+            with self.subTest(reported=reported):
+                self.assertTrue(fl.verify_handoff_failures("code", prior, meta("pass", [], reported)))
+
+    def test_advisory_flow_only_the_original_explicit_classification_is_advisory(self):
+        recorded = {"t_c#1": {"rule": "r", "severity": "non-blocking"},  # no kind: reads as code, never advisory
+                    "t_c#2": {"rule": "r", "kind": "bogus", "severity": "non-blocking"},
+                    "t_c#3": {"rule": "r", "kind": "code", "severity": "minor"}, "t_c#4": "legacy string",
+                    "t_c#5": ADV_CODE}
+        entries = [{"id": i, "lane": "code", "status": "open", "kind": "code", "head_sha": None, "round": 1,
+                    "details": {}, "rule": "r"} for i in recorded]
+        stamp = fl.prior_findings_stamp(fl.prior_findings({"entries": entries}, "code", recorded))
+        self.assertEqual(fl.parse_prior_findings_stamp(stamp), {**dict.fromkeys(list(recorded)[:4], BLOCKER),
+                                                                "t_c#5": ADVISORY})
+        self.assertEqual(fl.verify_handoff_failures("code", fl.parse_prior_findings_stamp(stamp), meta(
+            "pass", [], [status(i, "open" if i == "t_c#1" else "fixed") for i in recorded])),
+            ["pass allows no prior finding reported open (`t_c#1`)"])
+        self.assertFalse(fl.is_advisory("specialist:sec", ADV_CODE))
+        self.assertFalse(fl.is_advisory("behavior", {**ADV_BEH, "kind": "scenario"}))
+        self.assertTrue(fl.is_advisory("behavior", ADV_BEH))
+
+    def test_advisory_flow_non_code_priors_keep_their_routing(self):
+        prior = {"t_b#1": ADVISORY, "t_b#2": ("scenario", "non-blocking")}
+        scenario = {"rule": "r", "kind": "scenario", "severity": "non-blocking", **SYMPTOMS}
+        both_open = [status("t_b#1", "open"), status("t_b#2", "open")]
+        self.assertEqual(fl.verify_handoff_failures("behavior", prior, meta("pass", [], both_open)),
+                         ["pass allows no prior finding reported open (`t_b#2`)"])
+        self.assertEqual(fl.verify_handoff_failures("behavior", prior, meta("inconclusive", [], both_open)), [])
+        self.assertEqual(fl.verify_handoff_failures("behavior", {"t_b#1": ADVISORY},
+                                                    meta("inconclusive", [], [status("t_b#1", "open")])),
+                         ["inconclusive needs at least one scenario or verification finding (new, or a prior "
+                          "finding reported open)"])
+        self.assertEqual(fl.verify_handoff_failures("behavior", {"t_b#1": ADVISORY},
+                                                    meta("inconclusive", [scenario], [status("t_b#1", "open")])), [])
+
+    def test_advisory_flow_an_ambiguous_stamp_fails_closed(self):
+        for line in ("- Prior findings: `t_a#1`=code/non-blocking `t_a#1`=code/blocking\n",
+                     "- Prior findings: `t_a#1`=code/non-blocking `t_a#1`=code/non-blocking\n",
+                     "- Prior findings: `t_a#1`=code/advisory\n"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "malformed"):
+                fl.parse_prior_findings_stamp(f"## Card\n{line}")
+        self.assertEqual(fl.verdict_report_section("code").count("`code/non-blocking`"), 1)
+        self.assertIn("a pass is not a fix", fl.render_prior_findings([]))
+
+
+class TestAdvisoryFlowLedger(unittest.TestCase):
+    """Status and grouping over synthetic boards (stamped Cards as `spawn_verification_pair` writes them)."""
+
+    def _round(self, *later: tuple[str, str, dict[str, Any], dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1)]
+        runs: dict[str, Any] = {"t_c1": [run("reject", [ADV_CODE, CODE])]}
+        for n, (cid, verdict, prior, extra) in enumerate(later, start=2):
+            tasks.append(_stamped(cid, "code", n, prior, extra.pop("panel", "")))
+            runs[cid] = [run(verdict, extra.pop("findings", []), **extra)]
+        return {e["id"]: e for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+
+    def test_advisory_flow_only_an_evidenced_fixed_status_closes_an_advisory(self):
+        listed = {"t_c1#1": ADVISORY, "t_c1#2": BLOCKER}
+        fixed_blocker = status("t_c1#2", "fixed")
+        cases = [
+            ([status("t_c1#1", "open"), fixed_blocker], "open"),
+            ([fixed_blocker], "open"),  # omitted: a pass is not a fix
+            ([{"id": "t_c1#1", "status": "fixed", "evidence": "  "}, fixed_blocker], "open"),
+            ([status("t_c1#1", "fixed"), status("t_c1#1", "fixed"), fixed_blocker], "open"),
+            ([status("t_c1#1", "fixed"), fixed_blocker], "fixed"),
+        ]
+        for reported, expected in cases:
+            with self.subTest(reported=reported):
+                entries = self._round(("t_c2", "pass", listed, {"prior_findings": reported}))
+                self.assertEqual((entries["t_c1#1"]["status"], entries["t_c1#2"]["status"]), (expected, "fixed"))
+
+    def test_advisory_flow_an_established_resolution_survives_later_unrelated_verdicts(self):
+        listed = {"t_c1#1": ADVISORY, "t_c1#2": BLOCKER}
+        closing = ("t_c2", "pass", listed, {"prior_findings": [status("t_c1#1", "fixed"), status("t_c1#2", "fixed")]})
+        for verdict, findings in (("pass", []), ("reject", [{**CODE, "rule": "new"}])):
+            with self.subTest(verdict=verdict):
+                entries = self._round(closing, ("t_c3", verdict, {}, {"findings": findings, "prior_findings": []}))
+                self.assertEqual((entries["t_c1#1"]["status"], entries["t_c1#2"]["status"]), ("fixed", "fixed"))
+
+    def test_advisory_flow_a_legacy_unstamped_pass_fixes_blockers_but_not_an_advisory(self):
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_c2", "code", 2)]
+        runs = {"t_c1": [run("reject", [ADV_CODE, CODE, {**ADV_CODE, "kind": None}])], "t_c2": [run("pass", [])]}
+        entries = {e["id"]: e for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+        self.assertEqual([entries[f"t_c1#{n}"]["status"] for n in (1, 2, 3)], ["open", "fixed", "fixed"])
+
+    def test_advisory_flow_any_open_panel_vote_keeps_it_open(self):
+        listed = {"t_c1#1": ADVISORY, "t_c1#2": BLOCKER}
+        votes = {"a": status("t_c1#1", "fixed"), "b": status("t_c1#1", "open")}
+        lanes = [(f"t_p{v}", "pass", listed, {"prior_findings": [mark, status("t_c1#2", "fixed")],
+                                             "panel": f"- Verification panel: `vp_x` (rigor=`high`, vendor=`{v}`, "
+                                                      "model=`m`)\n"}) for v, mark in votes.items()]
+        self.assertEqual(self._round(*lanes)["t_c1#1"]["status"], "open")
+        self.assertEqual(self._round(*lanes[:1])["t_c1#1"]["status"], "fixed")
+
+    def test_advisory_flow_groups_keep_advisories_out_of_the_repairs_and_their_counts(self):
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_bh", "behavior", 2),
+                 card("t_sp", "specialist", 3, header=SPECIALIST_REQUIRED)]
+        runs = {"t_c1": [run("pass", [ADV_CODE, {**ADV_CODE, "kind": None}])],
+                "t_bh": [run("pass", [ADV_BEH, {**ADV_BEH, "kind": "scenario"}])],
+                "t_sp": [run("pass", [ADV_CODE])]}
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
+        self.assertEqual(_ledger_groups(text), {
+            fl.GROUP_OPEN_CODE: ["t_c1#2", "t_sp#1"], fl.GROUP_OPEN_NON_CODE: ["t_bh#2"],
+            fl.GROUP_OPEN_ADVISORY: ["t_c1#1", "t_bh#1"], fl.GROUP_FIXED: []})
+        self.assertIn("Counts: open code 2, open non-code 1, fixed 0; this is Retry 1 of max_retries 3. "
+                      "Open advisories (no repair owed): 2.", text)
+        from factonio.verification.retry_assessment import ledger_open_code_ids
+
+        self.assertEqual(ledger_open_code_ids(text), ["t_c1#2", "t_sp#1"])
+
+
+SPECIALIST_REQUIRED = "- Specialist reviewer: `sec` (role=`required`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
+
+
+class TestAdvisoryFlowThroughCards(unittest.TestCase):
+    """Handoff -> ledger -> next Cards -> Retry routing on a real board, through the worker hook and spawn tools."""
+
+    def test_advisory_flow_pass_keeps_the_advisory_open_on_every_next_card_until_an_evidenced_fix(self):
+
+        tasks = [card("t_b1", "build", 0), card("t_code", "code", 1), card("t_beh", "behavior", 2)]
+        runs = {"t_b1": [run(head_sha="1" * 40)], "t_code": [run("reject", [ADV_CODE, CODE])],
+                "t_beh": [run("pass", [])]}
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            hook = TestVerifyHandoffThroughTheHook()._hook(stack)
+            complete = TestVerifyHandoffThroughTheHook._complete
+            _register(home, max_retries=3)
+            _seed(tasks, runs)
+            retry = _build_body()
+            self.assertEqual(_ledger_groups(retry)[fl.GROUP_OPEN_CODE], ["t_code#2"])
+            self.assertEqual(_ledger_groups(retry)[fl.GROUP_OPEN_ADVISORY], ["t_code#1"])
+            res = _spawn()
+            code_id, beh_id = res["verify_code_task_id"], res["verify_behavior_task_id"]
+            self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[code_id]),
+                             {"t_code#1": ADVISORY, "t_code#2": BLOCKER})
+            checked = meta("pass", [], [status("t_code#1", "open"), status("t_code#2", "fixed")])
+            self.assertIsNone(complete(hook, code_id, checked))
+            self.assertEqual(complete(hook, code_id, {**checked, "verdict": "reject"})["action"], "block")
+            _finish(code_id, checked)
+            _finish(beh_id, meta("pass"))
+            nxt = _spawn()
+            self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[nxt["verify_code_task_id"]]),
+                             {"t_code#1": ADVISORY})
+            _finish(nxt["verify_code_task_id"], meta("pass", [], [status("t_code#1", "open")]))
+            _finish(nxt["verify_behavior_task_id"], meta("pass"))
+            second = _build_body()
+            self.assertEqual(_ledger_groups(second), {fl.GROUP_OPEN_CODE: [], fl.GROUP_OPEN_NON_CODE: [],
+                                                      fl.GROUP_OPEN_ADVISORY: ["t_code#1"],
+                                                      fl.GROUP_FIXED: ["t_code#2"]})
+            self.assertIn("open code 0, open non-code 0, fixed 1;", second)
+            third = _spawn()
+            self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[third["verify_code_task_id"]]),
+                             {"t_code#1": ADVISORY})
+            _finish(third["verify_code_task_id"], meta("pass", [], [status("t_code#1", "fixed")]))
+            _finish(third["verify_behavior_task_id"], meta("pass"))
+            last = _spawn()["verify_code_task_id"]
+            self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[last]), {})
+
+    def test_advisory_flow_advisories_never_turn_non_code_work_into_a_build_retry(self):
+        from factonio.orchestrator import spawn_build_card
+
+        scenario = {"rule": "r", "kind": "scenario", "severity": "non-blocking", **SYMPTOMS}
+        tasks = [card("t_b1", "build", 0), card("t_code", "code", 1), card("t_beh", "behavior", 2)]
+        for code_findings, refused in (([ADV_CODE], True), ([ADV_CODE, CODE], False)):
+            with self.subTest(blocker=not refused), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                _seed(tasks, {"t_code": [run("pass" if refused else "reject", code_findings)],
+                              "t_beh": [run("inconclusive", [scenario])]})
+                before = set(_bodies())
+                if refused:
+                    with self.assertRaisesRegex(ValueError, "never a Build Retry"):
+                        spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
+                    self.assertEqual(set(_bodies()), before)
+                else:
+                    body = _build_body()
+                    self.assertEqual(_ledger_groups(body)[fl.GROUP_OPEN_CODE], ["t_code#2"])
+
+    def test_advisory_flow_a_mechanical_failure_still_owes_a_repair_beside_an_advisory(self):
+        from factonio import trail
+
+        tasks = [card("t_b1", "build", 0), card("t_code", "code", 1)]
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            _seed(tasks, {"t_b1": [run(head_sha="1" * 40)], "t_code": [run("pass", [ADV_CODE])]})
+            trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b1",
+                               evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": "u1",
+                                         "head_sha": "1" * 40})
+            receipt = next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50)
+                           if r["decision"] == "mechanical_verify")
+            body = _build_body()
+        self.assertEqual(_ledger_groups(body)[fl.GROUP_OPEN_CODE], [f"{receipt}#1"])
+        self.assertEqual(_ledger_groups(body)[fl.GROUP_OPEN_ADVISORY], ["t_code#1"])
+
+
+class TestAdvisoryFlowPublicationAndLanding(unittest.TestCase):
+    """A Verdict that passes with an open advisory authorizes publication and landing exactly like a clean pass; panel
+    dissent, a missing lane and a stale head still refuse (the real `merge_pr` gate path, no `gh pr merge` behind a
+    refusal)."""
+
+    setUp = ask_suite.TestMergePrMethod.setUp
+
+    def _merge(self, expected: Optional[str] = None) -> tuple[dict[str, Any], Any]:
+        from factonio.repos import merge_pr
+        from tests.test_merge_method_and_ask_defaults import SHA, FakeGh
+
+        gh = FakeGh()
+        with mock.patch("factonio.repos._run_gh", gh):
+            return merge_pr("acme/sample", 21, expected_head_sha=expected or SHA, workstream="t-m"), gh
+
+    @staticmethod
+    def _lane(verdict: str, panel: str = "") -> dict[str, str]:
+        from tests._repo_fixtures import _complete
+        from tests.test_merge_method_and_ask_defaults import _verify_card
+
+        code, behavior = _verify_card("code", panel=panel), _verify_card("behavior", panel=panel)
+        reported = {"findings": [ADV_CODE], "coverage": COVERAGE,
+                    "prior_findings": [{"id": "t_x#1", "status": "open", "evidence": "still advised"}]}
+        _complete(code, verdict, **(reported if verdict == "pass" else {"findings": [CODE], "coverage": COVERAGE}))
+        _complete(behavior, "pass", findings=[ADV_BEH], coverage=COVERAGE)
+        return {"verify_code_task_id": code, "verify_behavior_task_id": behavior}
+
+    def _refused(self, res: dict[str, Any], gh: Any, needle: str) -> None:
+        self.assertEqual((res["merged"], res.get("refused")), (False, True), res)
+        self.assertIn(needle, res["error"])
+        self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]])
+
+    def test_advisory_flow_an_exact_head_pass_with_an_open_advisory_lands(self):
+        from tests.test_merge_method_and_ask_defaults import SHA, _spawn_row
+
+        _spawn_row(**self._lane("pass"), head_sha=SHA)
+        res, gh = self._merge()
+        self.assertTrue(res["merged"], res)
+        self._refused(*self._merge(expected="b" * 40), "HEAD mismatch")
+
+    def test_advisory_flow_panel_dissent_and_a_missing_lane_still_refuse(self):
+        from tests.test_merge_method_and_ask_defaults import _spawn_row
+
+        def lanes(pid: str, verdicts: dict[str, str]) -> list[dict[str, str]]:
+            return [{"vendor": v, **self._lane(verdict, f"- Verification panel: `{pid}` (rigor=`high`, vendor=`{v}`, "
+                                                        "model=`m`)\n")} for v, verdict in verdicts.items()]
+
+        _spawn_row(panel_id="vp_adv001", panel_lanes=lanes("vp_adv001", {"openai": "pass", "google": "reject"}))
+        self._refused(*self._merge(), "Verification panel vp_adv001 consensus is")
+        both = lanes("vp_adv002", {"openai": "pass", "google": "pass"})
+        _spawn_row(panel_id="vp_adv002", panel_lanes=[*both, {"verify_code_task_id": "t_lost"}])
+        self._refused(*self._merge(), "Verification panel vp_adv002 consensus is")
+        _spawn_row(panel_id="vp_adv002", panel_lanes=both)
+        self.assertTrue(self._merge()[0]["merged"])
 
 
 class TestReadersKeepWorkingOnObjectFindings(unittest.TestCase):

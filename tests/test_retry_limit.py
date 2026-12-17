@@ -18,7 +18,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.verification import retry_assessment as ra  # noqa: E402  (sys.path set above)
+from factonio.verification import findings_ledger as fl, retry_assessment as ra  # noqa: E402  (sys.path set above)
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 
@@ -361,6 +361,38 @@ class TestLimitSpawnsOneAssessment(unittest.TestCase):
                      "Do not search for or read any `holdout/` files"):
             self.assertIn(line, row["body"])
         self.assertEqual(ra.ledger_open_code_ids(row["body"]), ["t_c1#1", "t_c1#2", "t_c2#1"])
+
+    def test_advisory_flow_at_the_limit_an_advisory_is_never_assessed_or_inventoried(self):
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import RetryLimitReached
+
+        advisory = {"rule": "advice", "kind": "code", "severity": "non-blocking", "issue": "could be tidier"}
+        scenario = {"rule": "s", "kind": "scenario", "severity": "non-blocking", "input": "i", "observed": "o",
+                    "expected": "e"}
+        tools = _tools()
+        for blocker in (True, False):
+            with self.subTest(blocker=blocker), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                at_limit()
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c2'", (json.dumps(
+                        {"verdict": "reject", "findings": [advisory, {"rule": "r2", "kind": "code", "issue": "x"}]}
+                        if blocker else {"verdict": "pass", "findings": [advisory], "prior_findings": [
+                            {"id": i, "status": "fixed", "evidence": "re-ran"} for i in ("t_c1#1", "t_c1#2")]}),))
+                if blocker:
+                    out = _spawn(tools)
+                    body = _cards()[out["retry_limit"]["assessment_task_id"]]["body"]
+                    self.assertEqual(ra.ledger_open_code_ids(body), ["t_c1#1", "t_c1#2", "t_c2#2"])
+                    self.assertIn("`t_c2#1`", body.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
+                    full_fix = _full_fix(out["retry_limit"]["assessment_task_id"])
+                    self.assertEqual(full_fix["inventory"][0]["finding_ids"], ["t_c1#1", "t_c1#2", "t_c2#2"])
+                    self.assertEqual(ra.assessment_handoff_failures(full_fix, ra.ledger_open_code_ids(body)), [])
+                    continue
+                _seed([card("t_bh", "behavior", 4)], {"t_bh": [run("inconclusive", [scenario])]})
+                with self.assertRaisesRegex(ValueError, "never a Build Retry") as caught:
+                    spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
+                self.assertNotIsInstance(caught.exception, RetryLimitReached)
+                self.assertEqual((_rows("spawn_assessment"), _rows("spawn_build")), ([], []))
 
     def test_a_paused_workstream_gets_no_assessment_card(self):
         from factonio import trail
