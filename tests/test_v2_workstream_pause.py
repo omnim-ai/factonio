@@ -211,7 +211,7 @@ class TestPauseRoutes(unittest.TestCase):
                         mock.patch.object(control_actions._orchestrator, name, **effect):
                     res = _post(client, action)
                 self.assertEqual(res.status_code, 409, res.text)
-                self.assertIn("<path>", res.json()["detail"]["message"])
+                self.assertIn("[path]", res.json()["detail"]["message"])
                 _assert_no_home_path(self, home, res.text)
 
     def test_an_incomplete_resume_is_409_with_the_full_result_and_stays_paused(self):

@@ -28,10 +28,12 @@ from ..foundation.store_kanban import (
     WorkstreamOnOtherBoard,
     CardStateUnknown,
     board_file,
+    board_health,
     check_card_creation,
     chunked_in_query,
     create_workstream_task,
     created_in_this_hold,
+    guarded_ro,
     load_runs_by_task,
     open_board_ro,
     open_kanban_ro,
@@ -43,20 +45,13 @@ from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DE
 from ..foundation.vocabulary import StateUnknown
 from ..metrics.kpi import card_expected_head
 from ..trail import log_decision_once, query_decisions_by_name
-from ..trail.pause import (
-    decision_row,
-    histories_on,
-    latest_on,
-    origin_board_on,
-    origin_on,
-    pause_row,
-    read_known,
-    require_writable,
-)
+from ..trail.pause import decision_row, histories_on, latest_on, origin_board_on, origin_on, pause_row, require_writable
 from ..trail.store import (
     bootstrap_store,
     discard_bootstrap,
     parse_iso,
+    query_trail_ro,
+    read_trail_snapshot,
     resolve_db_path,
     store_errors,
     store_problem,
@@ -566,35 +561,39 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
             "forge_operations": forge, "review_href": f"/v2/workstreams/{workstream}"}, governing
 
 
-_LISTED_HOLDS_SQL = (f"SELECT id, idempotency_key, assignee, status, result, completed_at, {KANBAN_WORKSTREAM_COLUMN} "
-                     f"AS workstream FROM tasks WHERE idempotency_key LIKE ? AND {KANBAN_WORKSTREAM_COLUMN} IN "
-                     "({placeholders})")
+_LISTED_HOLDS_SQL = (f"SELECT id, idempotency_key, assignee, status, result, completed_at, {KANBAN_WORKSTREAM_COLUMN} AS "
+                     f"workstream FROM tasks WHERE idempotency_key LIKE ? AND {KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}})")
 
 
 def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None) -> dict[str, Optional[bool]]:
-    """``{workstream: paused}`` for a `/v2` list page from one read under `governed_pause_snapshot`'s store checks
-    (a board and a Trail that take a write now), one chunked hold Card query and one chunked Trail query, decided by
-    `settled_state`. ``None`` wherever these rows cannot settle it as `read_state` would (no Trail row, a resume
-    whose hold lives on another board, an unknown state); `StateUnknown` (or a store error) when a store fails its
-    checks. Reads only."""
-    names = list(workstreams)
-    with open_board_ro(board) as conn:
-        require_writable()
-        here = board_file(conn)
-        holds: dict[str, list[dict[str, Any]]] = {}
+    """A `/v2` list page's Workstreams by `read_state`'s rules (`settled_state`) over one chunked hold Card query and
+    one chunked Trail query, after `governed_pause_snapshot`'s store checks (a board and a Trail that take a write now),
+    each read like the `/v2` read model (`guarded_ro`: ``immutable=1`` while idle, no sidecar; `StoreChangedError` if
+    a write lands under it): ``False`` not paused, ``None`` unknown (Cards but no Trail row, an open hold with no
+    pause), ``True`` paused or unsettled by these rows (a resume's hold on another board, a pause they lack) for
+    `governed_pause_snapshot` to read. A failed check or read raises."""
+    names, path = list(workstreams), resolve_kanban_db_path(board)
+    board_health(path)
+    require_writable()
+    with guarded_ro(path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
+        if conn is None:
+            raise BoardUnavailable(f"the board {path.name} is missing")
+        here, holds = board_file(conn), dict[str, list[dict[str, Any]]]()
         for r in chunked_in_query(conn, _LISTED_HOLDS_SQL, names, prefix_params=(f"{HOLD_KEY_PREFIX}%",)):
             holds.setdefault(str(r["workstream"]), []).append(dict(r))
-    histories, known = read_known("", lambda trail_conn: histories_on(trail_conn, names))
+    with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as trail_conn, \
+            read_trail_snapshot(trail_conn):
+        histories, known = histories_on(trail_conn, names)
     return {ws: _listed(ws, histories.get(ws, []), ws in known, holds.get(ws, []), here) for ws in names}
 
 
 def _listed(workstream: str, rows: list[dict[str, Any]], known: bool, holds: list[dict[str, Any]],
             here: Optional[str]) -> Optional[bool]:
     row = rows[0] if rows else None
-    resumed_on = row_board(row) if row is not None and resumed_pause_id(row) else None
-    if not known or (resumed_on and resumed_on != here):
-        return None
+    resumed = row is not None and bool(resumed_pause_id(row))
+    if not known or (resumed and row_board(row) not in (None, here)):
+        return known or None
     pauses = {str(r["id"]): r for r in rows}
     state = settled_state(workstream, row, (open_hold_pauses(holds), released_pauses(holds)), pauses.get,
                           open_holds(holds))
-    return None if "unknown" in state else bool(state["paused"])
+    return (True if resumed else None) if "unknown" in state else bool(state["paused"])

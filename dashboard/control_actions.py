@@ -21,7 +21,7 @@ _harness = importlib.import_module(f"{bootstrap.PKG_NAME}.harness")
 _orchestrator = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator")
 _pause_owner = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.pause_owner")
 _projection_actions = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.actions")
-_projection_repos = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.repos")
+_projection_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.ledger")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _store_kanban = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.store_kanban")
 _vocabulary = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary")
@@ -127,7 +127,7 @@ def _without_host_paths(detail: dict[str, Any]) -> Any:
         registry = _config.list_repos()
     except ValueError:
         registry = {}
-    return _projection_repos.public_tree(detail, _watermark.host_roots(registry))
+    return _projection_ledger.redact_host_paths(detail, _watermark.host_roots(registry))
 
 
 def pause_workstream(workstream: str, payload: Any) -> Any:

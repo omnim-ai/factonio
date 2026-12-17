@@ -14,7 +14,7 @@ from ..config.config import (
 from ..metrics import capture_metrics_snapshot, thread_cards
 from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
-from ..foundation.store_kanban import resolve_kanban_db_path
+from ..foundation.store_kanban import StoreChangedError, resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
@@ -243,19 +243,29 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     return {"paused": summary is not None, "pause": summary}
 
 
-def listed_pause_fields(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:
-    """``{workstream: paused}`` for the `/v2` list, each the ``paused`` of `pause_fields` (``None``: unknown, and every
-    one while a store fails its checks): one health-checked batch read (`pause.listed_states`) settles each Workstream
-    it reads as plainly not paused, and `pause_fields` reads every other one, so list, detail and status agree.
-    Reads only; never raises."""
+def listed_pause_fields(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, dict[str, Any]]:
+    """`pause_fields` of each of ``workstreams`` for the `/v2` reads (``paused: None`` for every one while a store fails
+    its checks): one health-checked batch read (`pause.listed_states`) settles each Workstream it reads as not paused
+    or unknown by `read_state`'s rules, and `pause_fields` reads every other one (paused, with its summary), so list,
+    detail and status agree. Reads only; never raises."""
+    names = list(dict.fromkeys(workstreams))
+    listed = _listed_states(names, board)
+    if listed is None:
+        return {ws: {"paused": None, "pause": None} for ws in names}
+    return {ws: pause_fields(ws, board) if listed.get(ws) else {"paused": listed.get(ws), "pause": None} for ws in names}
+
+
+def _listed_states(names: list[str], board: Optional[str]) -> Optional[dict[str, Optional[bool]]]:
     from .pause import listed_states
 
-    names = list(dict.fromkeys(workstreams))
-    try:
-        listed = listed_states(names, board=board) if names else {}
-    except (StateUnknown, ValueError, sqlite3.Error, OSError):
-        return dict.fromkeys(names)
-    return {ws: False if listed.get(ws) is False else pause_fields(ws, board).get("paused") for ws in names}
+    for _ in range(2):  # a write landing under an idle store's immutable read is read again once
+        try:
+            return listed_states(names, board=board) if names else {}
+        except StoreChangedError:
+            continue
+        except (StateUnknown, ValueError, sqlite3.Error, OSError):
+            return None
+    return None
 
 
 def workstream_status(

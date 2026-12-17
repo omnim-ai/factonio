@@ -1584,7 +1584,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         enrichment = _seed(home)
         trail.log_decision("start_workstream", workstream=enrichment.OTHER, why="Other work plan",
                            evidence={"spec": "spec.md"})  # audit-clean: no audit finding turns it needs_you
-        _, client = _client()
+        api, client = _client()
         path = f"/v2/workstreams/{enrichment.OTHER}"
         before = self._get(client, path).json()
         memo.clear()
@@ -1608,7 +1608,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             if holder is not None:
                 holder.execute("SELECT count(*) FROM tasks").fetchone()
             with mock.patch.object(ws.metrics, "thread_cards", side_effect=write_then_read), \
-                    mock.patch("sqlite3.connect", side_effect=counting):
+                    mock.patch.object(api._orchestrator, "listed_pause_fields", side_effect=lambda n: {w: {} for w in n}), \
+                    mock.patch("sqlite3.connect", side_effect=counting):  # the read model's own reads (not owner status's)
                 during = self._get(client, path).json()
         after = self._get(client, path).json()
         self.assertNotEqual(after["version"], before["version"])

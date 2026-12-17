@@ -828,7 +828,8 @@ def v2_workstreams(request: Request):
                                                                 unreadable_trail_absent=True))
     roots = _projection_workstreams.host_roots(registry)
     # Read per request, outside every memo: the pause state follows store health, which no view version keys.
-    paused = _orchestrator.listed_pause_fields([view[0]["workstream"] for view in read.views])
+    paused = {ws: f["paused"] for ws, f in
+              _orchestrator.listed_pause_fields([view[0]["workstream"] for view in read.views]).items()}
 
     def page() -> dict[str, Any]:
         summaries = []
@@ -956,6 +957,6 @@ def v2_workstream_detail(workstream: str, request: Request):
         raise _v2_error(404, "not_found", "No live workstream with that name.")
     roots = _projection_workstreams.host_roots(_v2_registry())
     detail = _v2_attention_view(found[0], roots)[0]
-    pause = _orchestrator.pause_fields(workstream, None)  # owner status's reader, per request (never memoized)
+    pause = _orchestrator.listed_pause_fields([workstream])[workstream]  # owner status's answer, per request
     return _v2_public(_schemas.WorkstreamDetailResponse,
                       _projection_workstream_pause.with_pause(detail, pause.get("paused"), pause.get("pause")))
