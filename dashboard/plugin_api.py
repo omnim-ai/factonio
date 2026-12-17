@@ -965,8 +965,13 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     return _v2_public(_schemas.InterventionRecheckResponse, body)
 
 
-@router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{
-    code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}})
+def _retry_worker_first() -> None:
+    """`POST /retry-decision`'s worker refusal, resolved before `_v2_json_body` reads the body."""
+    _v2_writes.refuse_retry_worker(_v2_error)
+
+
+@router.post("/retry-decision", status_code=201, dependencies=[Depends(_retry_worker_first)], responses={
+    201: {"model": _schemas.RetryDecisionResponseV2}, **{code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}})
 def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)):
     """The owner's one Retry-limit decision (`v2_writes.retry_decision`, actor ``human``): ``201``; ``403`` worker
     (checked first), ``409`` decided, ``422`` malformed / unconfirmed / refused, ``503``; refusals write nothing."""

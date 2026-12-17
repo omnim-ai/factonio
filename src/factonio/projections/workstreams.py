@@ -739,7 +739,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans = ledger.human_counts_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
-        ws, {}).get("repo"), policies) for ws in names}, by_ws)
+        ws, {}).get("repo"), policies) for ws in names})
     out = {}
     for ws in names:
         mine = by_ws.get(ws, [])

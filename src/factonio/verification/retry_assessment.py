@@ -10,7 +10,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   assesses.
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
-  (`ledger_open_code_ids`). The owner's ``complete_fix`` needs that inventory whatever the outcome
+  (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
+  ``complete_fix`` needs that inventory whatever the outcome
   (`retry_choice_failures`).
 - **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice that Card's outcome backs; checked before it is recorded and
@@ -301,14 +302,20 @@ def _inventory_failures(inventory: Any, open_code_ids: Sequence[str]) -> list[st
 
 
 def assessment_handoff_failures(metadata: Any, open_code_ids: Sequence[str]) -> list[str]:
-    """Why an assessment Card's completion ``metadata`` is not a valid outcome (``[]`` when it is)."""
+    """Why an assessment Card's completion ``metadata`` is not a valid outcome (``[]`` when it is). Any other
+    outcome's optional ``inventory``, when supplied (not ``None``), must be a list of well-formed items; its ledger
+    coverage only gates a ``complete_fix`` choice (`retry_choice_failures`)."""
     meta = metadata if isinstance(metadata, Mapping) else {}
     outcome = meta.get("outcome")
     if outcome not in OUTCOMES:
         return [f"metadata.outcome must be exactly one of {', '.join(OUTCOMES)}"]
     out = [f"metadata.{key} must be a non-blank string" for key in ("why", "recommendation") if _blank(meta.get(key))]
+    inventory = meta.get("inventory")
     if outcome == "complete_fix":
-        out += _inventory_failures(meta.get("inventory"), open_code_ids)
+        out += _inventory_failures(inventory, open_code_ids)
+    elif inventory is not None:
+        out += [f for n, item in enumerate(inventory) for f in _item_failures(n, item)] \
+            if isinstance(inventory, list) else ["metadata.inventory must be a list of inventory items"]
     return out
 
 

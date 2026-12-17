@@ -92,7 +92,8 @@ def is_json_media_type(content_type: Optional[str]) -> bool:
 
 
 RETRY_DECISION_FIELDS = ("repo", "workstream", "unit", "assessment_card_id", "choice", "why", "confirmed")
-RETRY_OWNER_ONLY = "The Retry-limit decision is owner-only: it cannot be recorded from a Factonio worker."
+RETRY_OWNER_ONLY = ("The Retry-limit decision is owner-only: it cannot be recorded from a Factonio worker; the owner "
+                    f"uses {_retry_limit.OWNER_SURFACES}.")
 
 
 def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
@@ -140,10 +141,15 @@ def recorded_item(decision_id: str, registered: Any, error: Callable[[int, str, 
     return dict(item)
 
 
-def retry_decision(payload: Any, error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
-    """`POST /retry-decision`: the worker refusal first (``403``), then the strict body, then the one write."""
+def refuse_retry_worker(error: Callable[[int, str, str], Exception]) -> None:
+    """`POST /retry-decision`'s ``403`` in worker context, naming the owner's surfaces; writes nothing."""
     if _config.in_worker_context():
         raise error(403, "forbidden", RETRY_OWNER_ONLY)
+
+
+def retry_decision(payload: Any, error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
+    """`POST /retry-decision`: the worker refusal first (``403``), then the strict body, then the one write."""
+    refuse_retry_worker(error)
     return record_retry_decision(retry_decision_request(validation.require_json_object(payload)), error)
 
 

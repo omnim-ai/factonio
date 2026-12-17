@@ -19,9 +19,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.projections import memo  # noqa: E402
 from factonio.projections import retry_limit as rl  # noqa: E402
-from tests.test_findings_ledger import REPO, WS, _register, _seed, card, run  # noqa: E402
+from tests.test_findings_ledger import REPO, SHA1, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
-from tests.test_retry_limit import _cards, _complete, _db, _full_fix, _rows, at_limit, item  # noqa: E402
+from tests.test_retry_limit import REVIEW, _cards, _complete, _db, _full_fix, _rows, at_limit, item  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
 SLUG = REPO.replace("/", "-")
@@ -145,6 +145,20 @@ class TestRetryLimitStates(unittest.TestCase):
             self.assertNotEqual(unit["badge"], "Assessing")
             self.assertEqual(api.inbox()[0]["lane_reason"],
                              "The Retry assessment is blocked. You decide what happens next when it finishes.")
+
+    def test_a_queued_last_permitted_build_without_runs_or_receipts_serves_verify(self):
+        api = _Api()
+        for first in ("done", "archived"):
+            with self.subTest(first_build=first), _home():
+                b1, b2 = card("t_b1", "build", 0, status=first), card("t_b2", "build", 2, status="ready")
+                c1 = {**card("t_c1", "code", 1), "parents": ("t_b1",)}
+                _seed([b1, c1, b2], {"t_b1": [run(pr_number=7, repo=REPO, head_sha=SHA1)],
+                                     "t_c1": [run("reject", REVIEW, head_sha=SHA1)]})
+                self.assertEqual((_rows("mechanical_verify"), _rows("retry_limit_decision")), ([], []))
+                self.assertEqual(api.unit()["retry_limit"]["state"], "verify")
+                memo.clear()
+                [summary] = api.client.get(f"{API}/v2/workstreams").json()["workstreams"]
+                self.assertEqual([u["retry_limit"]["state"] for u in summary["units"] if u["retry_limit"]], ["verify"])
 
 
 class TestOwnerDecision(unittest.TestCase):
@@ -270,6 +284,27 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertEqual(unit["retry_limit"]["assessment"]["inventory"], [])
             self.assertTrue(api.inbox()[0]["needs_you"])
             self.assertEqual(api.post(_pins(acts[0])).status_code, 422)
+
+    def test_a_malformed_optional_inventory_is_unusable_for_every_other_outcome(self):
+        api, tools = _Api(), _tools()
+        for outcome in ("different_approach", "spec_conflict", "verification_problem"):
+            for inventory in ([{"fix": "only field"}], {"fix": "x"}, [item("t_c1#1"), "plain"]):
+                with self.subTest(outcome=outcome, inventory=inventory), _home():
+                    card_id = _assessed(tools)
+                    _complete(card_id, {"outcome": outcome, "why": "w", "recommendation": "r", "inventory": inventory})
+                    unit = api.unit()
+                    limit = unit["retry_limit"]
+                    self.assertEqual((limit["label"], limit["sentence"]),
+                                     ("Finished without a usable result", "No choice can be recorded from it."))
+                    self.assertEqual({k: limit["assessment"][k] for k in ("outcome", "recommendation", "inventory")},
+                                     {"outcome": None, "recommendation": None, "inventory": []})
+                    acts = [a for a in unit["actions"] if a["kind"] == "record_retry_decision"]
+                    self.assertEqual([a["enabled"] for a in acts], [False] * 4)
+                    self.assertEqual((api.inbox(), unit["need"]), ([], None))
+                    pins = {"repo": SLUG, "workstream": WS, "unit": "u1", "assessment_card_id": card_id,
+                            "choice": outcome, "why": "w", "confirmed": True}
+                    self.assertEqual(api.post(pins).status_code, 422)
+                    self.assertEqual(_rows("retry_limit_decision"), [])
 
     def test_an_unusable_result_offers_no_choice_and_no_need(self):
         api, tools = _Api(), _tools()
@@ -430,6 +465,20 @@ class TestOwnerSurfaces(unittest.TestCase):
         self.assertIn("the dashboard", blocked["message"])
         self.assertIn("the dashboard", retry_limit._refusal_message("u1", "r", {
             "awaiting": "owner_decision", "assessment_task_id": "t_as", "retries_used": 1, "max_retries": 1}))
+        tools = _tools()
+        with _home():
+            before = set(_cards())
+            out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="t", body="b",
+                             allow_retry_overflow=True)
+            self.assertFalse(out["ok"])
+            self.assertIn(retry_limit.OWNER_SURFACES, out["error"])
+            api = _Api()
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                answers = [api.post({"confirmed": True}), api.client.post(f"{API}/retry-decision", content=b"{")]
+            for res in answers:
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"))
+                self.assertIn(retry_limit.OWNER_SURFACES, res.json()["detail"]["message"])
+            self.assertEqual((set(_cards()), _rows("retry_limit_decision")), (before, []))
         for doc in ("docs/cli-and-tools.md", "docs/pipeline.md", "docs/ARCHITECTURE.md",
                     "skills/orchestrator/references/workflow-reference.md"):
             with self.subTest(doc=doc):
