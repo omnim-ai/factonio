@@ -20,7 +20,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import validate_repo_path
-from ..foundation.vocabulary import WORKER_PROFILE, duration_or_none
+from ..foundation.vocabulary import WORKER_PROFILE, duration_or_none, parse_iso
 from ..metrics.observation import (
     MAX_EPOCH_S,
     MIN_EPOCH_S,
@@ -35,7 +35,6 @@ from ..metrics.observation import (
     run_context,
     safe_ident,
 )
-from ..trail.store import parse_iso
 from ..verification.formal import validate_mechanical_verify_receipt
 from ..verification.formal_parts.contracts import receipt_mechanical_checks
 
