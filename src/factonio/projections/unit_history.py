@@ -118,11 +118,12 @@ def recorded_rounds(review: Mapping[str, Any], signed: Sequence[str] = ()) -> li
     brief (`history`; the gate keeps the newest round there too once a policy change staled its current rows, which
     then only decide live eligibility) with a required rejection an owner countersign covers reading ``warn``
     (``signed``: the round ids the gate found covered; the newest round's when it is ``countersigned``)."""
+    signed_ids = frozenset(signed)
     current = review.get("round") if isinstance(review.get("round"), Mapping) else None
-    rows = [(h, h.get("id") in signed) for h in review.get("history") or () if isinstance(h, Mapping)]
+    rows = [(h, h.get("id") in signed_ids) for h in review.get("history") or () if isinstance(h, Mapping)]
     if current is not None and (current.get("id") is None or current.get("id") not in {h.get("id") for h, _ in rows}):
         rows.append(({**current, "reviewers": review.get("reviewers")},
-                     review.get("state") == "countersigned" or current.get("id") in signed))
+                     review.get("state") == "countersigned" or current.get("id") in signed_ids))
     out = []
     for row, covered in sorted(rows, key=lambda r: int(r[0]["index"]) if type(r[0].get("index")) is int else 0):
         reviewers = row.get("reviewers")

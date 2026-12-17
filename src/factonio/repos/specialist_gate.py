@@ -230,6 +230,7 @@ class RepoRounds:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
         self.countersigns: list[dict[str, Any]] = []  # `_ROUND_SQL` reads only unsuperseded rows
+        self._countersigns_by_round: dict[str, list[dict[str, Any]]] = {}
         self._rounds: list[int] = []
         self._by_pr: dict[Any, list[int]] = {}
         self._by_branch: dict[str, list[int]] = {}
@@ -250,7 +251,14 @@ class RepoRounds:
                 self._links.setdefault(ev.get("change_id"), {}).setdefault(branch, []).append(
                     (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")))
             elif row["decision"] == SPECIALIST_COUNTERSIGN_DECISION:
-                self.countersigns.append({**row, "is_superseded": False})
+                cs = {**row, "is_superseded": False}
+                self.countersigns.append(cs)
+                if isinstance(rid := ev.get("round_id"), str):
+                    self._countersigns_by_round.setdefault(rid, []).append(cs)
+
+    def countersigns_for(self, rounds: Sequence[tuple[dict[str, Any], Any]]) -> list[dict[str, Any]]:
+        """Active countersign rows whose ``evidence.round_id`` names one of ``rounds``, in repository order."""
+        return [cs for row, _ in rounds for cs in self._countersigns_by_round.get(str(row["id"]), ())]
 
     def _roster(self, at: int) -> Any:
         if at not in self._rosters:
@@ -406,7 +414,7 @@ def _card_ids(rounds: list[tuple[dict[str, Any], Any]]) -> list[str]:
 def _gathered(index: RepoRounds, rounds: list[tuple[dict[str, Any], Any]], cards: dict[str, Any]) -> Gathered:
     if rounds and rounds[0][1] is None:
         return "the newest Verify round's specialist roster is malformed", False, rounds, cards, []
-    return None, False, rounds, cards, index.countersigns
+    return None, False, rounds, cards, index.countersigns_for(rounds)
 
 
 def _gather(entry: Mapping[str, Any], target: Target) -> Gathered:
@@ -498,7 +506,8 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
             recorded = _recorded_evidence(*lent, owners=round_owners(lent[1]))
             out[key] = landed_review(entry, req["target"], recorded, landings[_repo_key(entry)])
             if recorded[0] is None and (index := lent[0]) is not None:
-                if signed := signed_rounds(entry, req["target"], (*recorded[:4], index.countersigns)):
+                if signed := signed_rounds(entry, req["target"],
+                                           (*recorded[:4], index.countersigns_for(recorded[2]))):
                     out[key][SIGNED_ROUNDS] = signed
             continue
         gathered: Gathered = (error, False, [], {}, [])

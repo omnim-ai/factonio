@@ -280,6 +280,36 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                     self.assertEqual(marks, ["warn"] * (n - 1) + ["fail"])
                     self.assertLessEqual(sum(buckets), 3 * n)
 
+    def test_recorded_rounds_signed_membership_scales_linearly(self):
+        from datetime import datetime, timezone
+        from factonio.repos.specialist_gate import SIGNED_ROUNDS
+
+        class _Counted(str):
+            eqs = 0
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                _Counted.eqs += 1
+                return super().__eq__(other)
+
+        n = 64
+        cards, receipts, history = [], [], []
+        for i in range(n):
+            bid = f"t_b{i}"
+            cards.extend([_card(bid, "build", "done", T0 + 100 * i, pr=_pr()),
+                          _card(f"t_c{i}", "verify-code", "done", T0 + 100 * i + 10, pr=_pr(), parents=[bid],
+                                verdict="pass")])
+            receipts.append(_receipt(T0 + 100 * i + 20, decision=f"d_m{i}"))
+            history.append({"id": f"d_r{i}", "index": i + 1, "head_sha": SHA,
+                            "ts": datetime.fromtimestamp(T0 + 100 * i + 30, timezone.utc).isoformat(),
+                            "reviewers": [_reviewer("sec", "required", "reject")]})
+        review = _decided("countersigned", [_reviewer("sec", "required", "reject")])
+        review["review"].update(round=history[-1], history=history, **{SIGNED_ROUNDS: [_Counted(h["id"]) for h in history]})
+        _Counted.eqs = 0
+        unit = _unit(cards, receipts=receipts, specialist_reviews={"pr:acme/api#7": review})
+        self.assertEqual(unit["retry_summary"]["rounds"], ["warn"] * n)
+        self.assertLessEqual(_Counted.eqs, 2 * n)
+
 
 class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):

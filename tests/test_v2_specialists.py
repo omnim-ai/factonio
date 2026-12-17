@@ -989,6 +989,35 @@ class TestRetryHistorySpecialist(_Home):
         self.assertEqual(landed["specialist_review"]["state"], "pass")
         self.assertLessEqual(covers.call_count, 20, f"quadratic landed scan: {covers.call_count}")
 
+    def test_multi_unit_countersigns_are_scoped_per_target_without_rebuilding_repo_index(self):
+        from factonio.projections import memo
+        from factonio.repos import countersign as cs, specialist_gate as sg
+        from tests.test_countersign import _FakeForge
+
+        n = 16
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build(pr=pr) for pr in range(22, 21 + n)])
+        for i in range(n):
+            pr = 21 + i
+            _snapshot(pr=pr)
+            lg._finish(lg._round(POLICY, pr=pr)["sdk"], "reject", "sdk")
+            with mock.patch.object(cs, "repo_forge", _FakeForge()):
+                cs.countersign_specialists(lg.REPO, pr, expected_head_sha=SHA, specialist_reviewer_ids=["sdk"],
+                                           policy_revision=lg._revision(POLICY), why="accepted", actor="cli")
+        visits = 0
+        orig = sg.signed_rounds
+
+        def spy(entry, target, gathered):
+            nonlocal visits
+            visits += len(gathered[4])
+            return orig(entry, target, gathered)
+
+        memo.clear()
+        with mock.patch.object(sg, "signed_rounds", side_effect=spy):
+            detail = fx._client()[1].get(f"{API}/v2/workstreams/{WS}")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(len(detail.json()["units"]), n)
+        self.assertLessEqual(visits, 2 * n)
+
 
 if __name__ == "__main__":
     unittest.main()
