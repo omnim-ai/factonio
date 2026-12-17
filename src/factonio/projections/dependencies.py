@@ -2,8 +2,9 @@
 
 The plan is the intent the Workstream `spec.md` ``## Task DAG`` declares, matched to served Units only through the
 trusted Build header ``- Unit:`` slug (`metrics.cards` ``unit``): any doubt serves no plan (``None``), never a partial
-one. A Queued Unit's reason is the first wait one snapshot proves, independent of the plan: a plan edge is never the
-cause of a wait.
+one. The parsed node count must equal the Workstream's served ``planned_units`` (the Define handoff contract): that
+backstops any entry the parser would drop. A Queued Unit's reason is the first wait one snapshot proves, independent
+of the plan: a plan edge is never the cause of a wait.
 """
 
 from __future__ import annotations
@@ -176,14 +177,15 @@ def _build_slugs(units: Sequence[Sequence[Card]]) -> Optional[tuple[dict[str, in
     return owner, unstamped
 
 
-def dependency_plan(spec_text: Any, keys: Sequence[str], titles: Sequence[str], units: Sequence[Sequence[Card]]
-                    ) -> Optional[dict[str, Any]]:
+def dependency_plan(spec_text: Any, keys: Sequence[str], titles: Sequence[str], units: Sequence[Sequence[Card]],
+                    planned: Any) -> Optional[dict[str, Any]]:
     """``{nodes, outside_unit_keys}`` of the served Units (``keys`` / ``titles`` as served, ``units`` their cards):
     a node matched by its Build slug carries that Unit's key and title, an unmatched one ``unit_key: None`` and its
     slug in sentence case; every other Unit is outside the plan, in served order. ``None`` when `parse_task_dag`
-    is, the served keys are not distinct, `_build_slugs` is ambiguous, or a node is unmatched while an unstamped
-    Build exists."""
+    is, its node count is not the served ``planned`` Unit count (absent, invalid or different), the served keys are
+    not distinct, `_build_slugs` is ambiguous, or a node is unmatched while an unstamped Build exists."""
     nodes = parse_task_dag(spec_text)
+    nodes = nodes if nodes is not None and type(planned) is int and len(nodes) == planned else None
     slugs = _build_slugs(units) if nodes is not None and len(set(keys)) == len(keys) else None
     if nodes is None or slugs is None:
         return None
@@ -234,10 +236,11 @@ def queue_reasons(keys: Sequence[str], badges: Sequence[str], units: Sequence[Se
 
 def attach(detail: Mapping[str, Any], spec_text: Any, units: Sequence[Sequence[Card]],
            rounds: Sequence[Sequence[Sequence[Card]]]) -> dict[str, Any]:
-    """The workstream ``detail`` with its ``dependency_plan`` and each served unit's ``queue_reason`` (``units``:
-    each served unit's cards, ``rounds``: its `unit_rounds`), both decided from this one snapshot."""
+    """The workstream ``detail`` with its ``dependency_plan`` (checked against its served ``planned_units``) and
+    each served unit's ``queue_reason`` (``units``: each served unit's cards, ``rounds``: its `unit_rounds`), both
+    decided from this one snapshot; the reasons never read the plan."""
     served = detail["units"]
     keys, titles = [u["key"] for u in served], [u["title"] for u in served]
     reasons = queue_reasons(keys, [u["badge"] for u in served], units, rounds)
     return {**detail, "units": [{**u, "queue_reason": r} for u, r in zip(served, reasons, strict=True)],
-            "dependency_plan": dependency_plan(spec_text, keys, titles, units)}
+            "dependency_plan": dependency_plan(spec_text, keys, titles, units, detail["planned_units"])}

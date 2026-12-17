@@ -36,8 +36,8 @@ def _dag(*items: str, head: str = "## Task DAG\n") -> str:
     return head + "".join(f"{item}\n" for item in items)
 
 
-def _detail(cards: list[dict[str, Any]], spec: Optional[str] = DAG) -> dict[str, Any]:
-    return ws.project_workstream(_facts(cards, spec_text=spec))
+def _detail(cards: list[dict[str, Any]], spec: Optional[str] = DAG, planned: Any = 4) -> dict[str, Any]:
+    return ws.project_workstream(_facts(cards, spec_text=spec, meta={"planned_units": planned}))
 
 
 def _units(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -170,13 +170,30 @@ class TestDependencyPlan(unittest.TestCase):
                  _card("t_cli", "build", "running", T0 + 1, unit="cli", pr=_pr(2)),
                  _card("t_vc", "verify-code", "running", T0 + 2, pr=_pr(5), unit="core"),
                  _card("t_x", "build", "running", T0 + 3, pr=_pr(4), title="Cli")]
-        plan = _detail(cards, spec)["dependency_plan"]
+        plan = _detail(cards, spec, planned=2)["dependency_plan"]
         self.assertEqual([n["unit_key"] for n in plan["nodes"]], ["pr:acme/api#1", "pr:acme/api#2"])
         self.assertEqual(sorted(plan["outside_unit_keys"]), ["pr:acme/api#4", "pr:acme/api#5"])
         verify_only = [_card("t_core", "build", "done", T0, unit="core", pr=_pr(1)),
                        _card("t_vc", "verify-code", "running", T0 + 2, pr=_pr(5), unit="cli")]
-        self.assertEqual([n["unit_key"] for n in _detail(verify_only, spec)["dependency_plan"]["nodes"]],
+        self.assertEqual([n["unit_key"] for n in _detail(verify_only, spec, planned=2)["dependency_plan"]["nodes"]],
                          ["pr:acme/api#1", None])
+
+    def test_the_node_count_must_equal_the_served_planned_units(self):
+        cards = [_card("t_a", "build", "running", T0, unit="a", title="A"),
+                 _card("t_b", "build", "todo", T0 + 1, unit="b", parents=["t_a"], title="B")]
+        valid = _dag("1. `a`: first deliverable (depends on: none)", "2. `b`: second deliverable (depends on: 1)")
+        dropped = _dag("1. `a`: first deliverable (depends on: none)", "   2. b: second deliverable")
+        plan = _detail(cards, valid, planned=2)["dependency_plan"]
+        self.assertEqual(([n["unit_key"] for n in plan["nodes"]], plan["outside_unit_keys"]), (["card:t_a", "card:t_b"], []))
+        reasons = _reasons(_detail(cards, valid, planned=2))
+        cases = {"an entry the parser drops": (dropped, 2), "fewer planned": (valid, 1), "more planned": (valid, 3),
+                 "missing planned_units": (valid, None), "a bool": (valid, True), "a string": (valid, "2")}
+        for name, (spec, planned) in cases.items():
+            with self.subTest(name):
+                detail = _detail(cards, spec, planned=planned)
+                self.assertIsNone(detail["dependency_plan"])
+                self.assertIsNone(ws.summary_of(detail, [])["dependency_plan"])
+                self.assertEqual(_reasons(detail), reasons)  # reasons never read the plan
 
     def test_no_or_broken_spec_serves_null_plans_and_the_same_reasons(self):
         reasons = _reasons(_detail(_four()))
@@ -305,7 +322,8 @@ def _seeded() -> Iterator[tuple[Path, Any]]:
     with _home() as home:
         insert = _fixtures()[1]._insert_cards
         insert(home / "kanban.db", "ws-dag", [
-            {"id": "t_def", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": -9},
+            {"id": "t_def", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": -9,
+             "meta": {"planned_units": 4}},
             _build("t_core", "core", "running", 0, repo="acme/api", pr_number=1),
             _build("t_cli", "cli", "todo", 1),
             _build("t_docs", "docs", "done", 2, repo="acme/api", pr_number=3)],
@@ -362,11 +380,14 @@ class TestRoutes(unittest.TestCase):
             self.assertEqual(len(_both(client)[1]["dependency_plan"]["nodes"]), 4)
             other = _both(client, "ws-other")[1]
             path.write_text(_dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: none)",
-                                 "3. `docs`: c (depends on: cli)"), encoding="utf-8")
+                                 "3. `docs`: c (depends on: cli)", "4. `later`: d (depends on: 1)"), encoding="utf-8")
             summary, detail = _both(client)
             _agree(self, summary, detail)
-            self.assertEqual([n["depends_on"] for n in detail["dependency_plan"]["nodes"]], [[], [], [2]])
+            self.assertEqual([n["depends_on"] for n in detail["dependency_plan"]["nodes"]], [[], [], [2], [1]])
             self.assertEqual(_both(client, "ws-other")[1]["version"], other["version"])
+            path.write_text(_dag("1. `core`: a (depends on: none)", "   2. cli: b"), encoding="utf-8")
+            summary, detail = _both(client)  # one node parsed, four planned
+            self.assertEqual((summary["dependency_plan"], detail["dependency_plan"]), (None, None))
             path.write_text(DAG.replace("(depends on: 1)", "(depends on: 2)"), encoding="utf-8")
             self.assertIsNone(_both(client)[0]["dependency_plan"])
             path.unlink()
