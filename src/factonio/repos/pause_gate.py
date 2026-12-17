@@ -2,15 +2,19 @@
 and refuse ``state_unknown`` while its state cannot be established.
 
 The Workstream is the caller's explicit one, else every Workstream whose Build Card recorded the target (its branch
-or Change); each is checked through the creation gate's own state read (`store_kanban.forge_gate_refusal`). Reads
-only: nothing here records, holds or creates anything.
+or Change) and, for a Change number, every Workstream a ``publish_change`` Trail row that created that Change names or
+whose Build Card recorded that row's branch (a local-first Build records only its branch). Each is checked through
+the creation gate's own state read (`store_kanban.forge_gate_refusal`). Reads only: nothing here records, holds or
+creates anything.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from typing import Any, Mapping, Optional
 
+from ..config.config import get_repo
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     CardStateUnknown,
@@ -20,6 +24,8 @@ from ..foundation.store_kanban import (
     task_workstream,
 )
 from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
+from ..trail.audit import ACTIVE_DV_SQL
+from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists
 from ..verification.panel import card_targets, parse_json_dict
 from ..verification.pause import build_handoff, build_target, card_phase
 
@@ -42,9 +48,45 @@ def _records(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: Optional
     return change in {target["pr_number"], (pr or {}).get("number"), handoff.get("pr_number")}
 
 
+def _publish_rows(repo: str) -> list[dict[str, Any]]:
+    """Every active ``publish_change`` row of ``repo`` (any spelling its rows carry); ``[]`` without a `trail.db` or
+    its schema. Other read errors propagate."""
+    entry = get_repo(repo)
+    spellings = sorted({str((entry or {}).get("slug") or ""), repo, repo.lower()} - {""})
+    path = resolve_db_path(None)
+    if not trail_db_exists(path):
+        return []
+    sql = ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.repo_slug IN ({', '.join('?' * len(spellings))})")
+    try:
+        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+            return [row_to_dict(r) for r in conn.execute(sql, ["publish_change", *spellings])]
+    except sqlite3.OperationalError as exc:
+        if str(exc) == "no such table: decisions":
+            return []
+        raise
+
+
+def _published(repo: Optional[str], change: Any) -> tuple[set[str], set[str]]:
+    """``(Workstreams, branches)`` named by every active ``publish_change`` row of ``repo`` that created Change number
+    ``change``; `CardStateUnknown` when the Repository registry or `trail.db` cannot be read (a row there may link it).
+    """
+    if isinstance(change, bool) or not isinstance(change, int) or not repo:
+        return set(), set()
+    try:
+        rows = _publish_rows(repo)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise CardStateUnknown(f"the Decision Trail publish records are unreadable ({exc})") from None
+    links = [r["evidence"] | {"workstream": r["workstream"]} for r in rows
+             if isinstance(r["evidence"], dict) and r["evidence"].get("change_id") == change]
+    return ({str(e["workstream"]) for e in links if e["workstream"]},
+            {e["branch"] for e in links if isinstance(e.get("branch"), str)})
+
+
 def recording_workstreams(repo: Optional[str], change: Any) -> list[str]:
-    """Every Workstream whose Build Card (any status) recorded ``change`` of ``repo``, sorted; `CardStateUnknown`
-    when the board is missing, unreadable or corrupt (a Build there may have recorded it)."""
+    """Every Workstream whose Build Card (any status) recorded ``change`` of ``repo``, or, for a Change number, that
+    a ``publish_change`` row creating it names or whose Build recorded that row's branch (`_published`), sorted;
+    `CardStateUnknown` when the board or the Trail is missing, unreadable or corrupt (a record there may name it)."""
+    named, branches = _published(repo, change)
     try:
         with open_board_ro() as conn:
             rows = conn.execute(f"SELECT * FROM tasks WHERE assignee = ? AND COALESCE({KANBAN_WORKSTREAM_COLUMN}, '') "
@@ -53,7 +95,9 @@ def recording_workstreams(repo: Optional[str], change: Any) -> list[str]:
             runs = load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
     except (sqlite3.Error, OSError) as exc:
         raise CardStateUnknown(f"the board kanban.db is unreadable ({exc})") from None
-    return sorted({task_workstream(b) for b in builds if _records(b, list(runs.get(b["id"]) or []), repo, change)})
+    targets = [change, *sorted(branches)]
+    return sorted(named | {task_workstream(b) for b in builds
+                           if any(_records(b, list(runs.get(b["id"]) or []), repo, t) for t in targets)})
 
 
 def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: Any, action: str

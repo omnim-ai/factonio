@@ -29,6 +29,7 @@ from tests._repo_fixtures import (  # noqa: E402
     _git_env,
     _tools,
     auto_policy_gate,
+    seed_local_verification,
 )
 from tests.test_close_archive import FakeGh  # noqa: E402
 from tests.test_publish_promote_and_trail_path_scrub import _client, _load_plugin_api  # noqa: E402
@@ -207,6 +208,68 @@ class TestPausedForgeGates(unittest.TestCase):
         with _paused(), mock.patch.object(restack, "_list_open_child_prs", return_value=(None, [])) as listing:
             self.assertTrue(repos.restack_stack(REPO, from_branch="feat/other", actor="cli")["ok"])
             self.assertEqual(listing.call_count, 1)
+
+    def test_a_change_published_from_a_branch_only_build_refuses_by_number_on_every_surface(self):
+        """A local-first Build records only its branch; publishing it (no explicit Workstream: the row names none)
+        links Change #99 to that branch, and one published with ``workstream`` (no Build) links #100 by name."""
+        from factonio import repos, trail
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos.pause_gate import recording_workstreams
+
+        with isolated_hermes_home(stores=True) as home, _git_env(), mock.patch.dict(os.environ):
+            for key in ("HERMES_TENANT", "HERMES_KANBAN_TASK"):
+                os.environ.pop(key, None)
+            fx = PublishFixture(home)
+            _git(fx.local, "checkout", "-q", "-b", "feat/y", "main")
+            sha_y = _commit(fx.local, {"y.txt": "y\n"}, "feat y")
+            _git(fx.local, "checkout", "-q", "main")
+            seed_local_verification(REPO, "feat/y", sha_y, workstream=WS)
+            with _board() as conn:
+                _built(conn, "[build] x", branch="feat/x", head_sha=fx.sha, base_branch="main")
+            for branch, sha, number, workstream in (("feat/x", fx.sha, 99, None), ("feat/y", sha_y, 100, WS)):
+                with mock.patch("factonio.repos._run_gh", PublishGh(head=sha, number=number)):
+                    res = repos.publish_pr(REPO, branch, expected_head_sha=sha, title="t", workstream=workstream,
+                                           actor="cli")
+                self.assertEqual((res["published"], res["change_id"]), (True, number), res)
+            self.assertEqual([r["workstream"] for r in trail.query_decisions(limit=50)
+                              if r["decision"] == "publish_change"], [WS, ""])
+            paused = pause_workstream(WS)
+            self.assertTrue(paused["ok"], paused)
+            decision_id = str(paused["decision_id"])
+            with mock.patch("factonio.repos._run_gh", _forbidden), \
+                    mock.patch("factonio.repos._run_git", side_effect=AssertionError(NO_FORGE)):
+                tools = _tools()
+                run = _cli()
+                client = _client(_load_plugin_api("factonio_pause_published_routes"))
+                for number in (99, 100):
+                    land_args = {"repo": REPO, "change_id": number, "expected_head_sha": fx.sha}
+                    with auto_policy_gate():
+                        tool_land = json.loads(tools["factonio_land_change"]["handler"](land_args))
+                        tool_restack = json.loads(tools["factonio_restack_change"]["handler"](
+                            {"repo": REPO, "change_id": number}))
+                    outs = {"library-land": repos.land_change(REPO, number, expected_head_sha=fx.sha, actor="cli"),
+                            "library-restack": repos.restack_pr(REPO, number, actor="cli"),
+                            "tool-land": tool_land, "tool-restack": tool_restack}
+                    for name, out in outs.items():
+                        with self.subTest(number=number, surface=name):
+                            self._assert_paused(out, decision_id)
+                            self.assertEqual(out["workstream"], WS)
+                            self.assertFalse(out.get("merged") or out.get("pushed"), out)
+                    for argv in (("land-change", REPO, str(number), "--expected-head-sha", fx.sha),
+                                 ("restack-change", REPO, str(number))):
+                        with self.subTest(number=number, cli=argv[0]):
+                            code, out, _ = run("--json", *argv)
+                            self.assertEqual(code, 1, out)
+                            self.assertIn(f"Workstream '{WS}' is paused (decision {decision_id})", out)
+                    with self.subTest(number=number, route="land-change"):
+                        r = client.post("/api/plugins/factonio/land-change", json={**land_args, "confirmed": True})
+                        self.assertEqual(r.status_code, 409, r.text)
+                        self.assertIn(f"is paused (decision {decision_id})", r.json()["detail"]["error"])
+            self.assertEqual(recording_workstreams(REPO, 123), [])  # never published by Factonio: unchanged
+            trail.trail_db_path().write_bytes(b"not a sqlite database")
+            with mock.patch("factonio.repos._run_gh", _forbidden):
+                res = repos.restack_pr(REPO, 99, actor="cli")
+            self.assertEqual((res["ok"], res["refused"], res["blocked_by"]), (False, True, "state_unknown"), res)
 
     def test_state_unknown_refusals_record_no_history_so_every_repeat_still_refuses(self):
         from hermes_cli import kanban_db as kb

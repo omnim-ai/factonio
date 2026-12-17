@@ -595,8 +595,9 @@ def restack_pr(
     ``generated_rebuild_command`` for the repo; then the command rebuilds them under fail-closed guards
     (see `repos.generated`) and the rebase continues, always forcing re-verification.
 
-    While the Workstream (``workstream``, else each one whose Build Card recorded the Change) is paused, or its state
-    is unknown, it refuses before any Git or forge call (``refused: True``; ``blocked_by: state_unknown`` when unknown).
+    While the Workstream (``workstream``, else each one that recorded or published the Change:
+    `recording_workstreams`) is paused, or its state is unknown, it refuses before any Git or forge call
+    (``refused: True``; ``blocked_by: state_unknown`` when unknown).
     """
     pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha = _validate_restack_args(
         pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha,
