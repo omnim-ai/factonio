@@ -147,6 +147,19 @@ def _round_target(kind: str, number: Optional[int], branch: Optional[str], sourc
     return (repos.pop(), mode, want) if want is not None and len(repos) == 1 and "" not in repos else None
 
 
+def _round_base(kind: str, number: Optional[int], branch: Optional[str], sources: Sequence[Card]) -> Optional[str]:
+    """The one target ``base_branch`` the round's governing ``sources`` name for the Unit's target, else ``None``."""
+    mode = "pr" if kind == "pr" else "local" if kind == "local" else None
+    want = number if mode == "pr" else branch
+    bases = set()
+    for card in sources:
+        ref = card.get("pr" if mode == "pr" else "local_target") if mode else None
+        if isinstance(ref, Mapping) and ref.get("number" if mode == "pr" else "branch") == want:
+            if isinstance(base := ref.get("base_branch"), str) and base.strip():
+                bases.add(base.strip())
+    return bases.pop() if len(bases) == 1 else None
+
+
 class RoundPlan(NamedTuple):
     cards: tuple[Card, ...]  # the round in `unit_rounds` order, Build first
     build: Optional[Card]
@@ -157,6 +170,7 @@ class RoundPlan(NamedTuple):
     head: Optional[str]  # its one exact governing head: Build + active checks (none or several: ``None``)
     superseded: frozenset[str]
     active: tuple[Card, ...]
+    base: Optional[str] = None  # the one governing target base_branch named on the round's sources, else None
 
 
 def round_plan(kind: str, number: Optional[int], branch: Optional[str], rounds: Sequence[Sequence[Card]],
@@ -171,7 +185,8 @@ def round_plan(kind: str, number: Optional[int], branch: Optional[str], rounds: 
         governing = set().union(*(card_target_heads(c) for c in sources))
         out.append(RoundPlan(tuple(rnd), build, _start(build), _round_target(kind, number, branch, sources),
                              frozenset(ran.union(*(card_target_heads(c) for c in rnd))), frozenset(governing | ran),
-                             governing.pop() if len(governing) == 1 else None, superseded_ids(rnd), active))
+                             governing.pop() if len(governing) == 1 else None, superseded_ids(rnd), active,
+                             _round_base(kind, number, branch, sources)))
     return tuple(out)
 
 

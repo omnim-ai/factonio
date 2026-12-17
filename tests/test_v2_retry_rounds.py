@@ -448,6 +448,37 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 self.assertIsNotNone(detail["units"][0]["stage_flow"][2]["ended_ms"])
                 self.assertEqual(len(detail["units"][0]["rounds"][0]["cards"]), n + 1)
 
+    def test_later_specialist_pass_against_different_base_does_not_repaint_earlier_round(self):
+        from datetime import datetime, timezone
+
+        for mode in ("pr", "local"):
+            with self.subTest(mode=mode):
+                cards, field = [], ("local_target" if mode == "local" else "pr")
+                for i, base in enumerate(("main", "release")):
+                    ref = ({"repo": "acme/api", "branch": "topic", "head_sha": SHA, "base_branch": base}
+                           if mode == "local" else {**_pr(), "base_branch": base})
+                    bid = f"t_b{i}"
+                    cards.extend([_card(bid, "build", "done", T0 + i * 1000, **{field: ref}),
+                                  _card(f"t_c{i}", "verify-code", "done", T0 + i * 1000 + 100,
+                                        parents=[bid], verdict="pass", **{field: ref})])
+                extra = {"target_mode": mode, "pr_number": 7 if mode == "pr" else None,
+                         "branch": "topic" if mode == "local" else None}
+                recs = [{**_receipt(T0 + 140, decision="d_old"), **extra},
+                        {**_receipt(T0 + 150, decision="d_m0"), **extra},
+                        {**_receipt(T0 + 1150, decision="d_m1"), **extra}]
+                key = "local:topic" if mode == "local" else "pr:acme/api#7"
+                before_rev = _decided("blocked", [_reviewer("sec", "required", "stale")])
+                before_rev["review"]["round"] = None
+                after_rev = _decided("pass", [_reviewer("sec", "required", "pass")])
+                after_rev["target_base"] = "release"
+                after_rev["review"]["round"] = {
+                    **after_rev["review"]["round"], "base_branch": "release",
+                    "ts": datetime.fromtimestamp(T0 + 1150, timezone.utc).isoformat()}
+                before = _unit(cards[:2], receipts=recs[:2], specialist_reviews={key: before_rev})
+                after = _unit(cards, receipts=recs, specialist_reviews={key: after_rev})
+                self.assertEqual(before["retry_summary"]["rounds"], ["warn"])
+                self.assertEqual(after["retry_summary"]["rounds"], ["warn", "pass"])
+
 
 class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):

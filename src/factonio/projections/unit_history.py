@@ -115,12 +115,17 @@ def _review_mark(reviewers: Any) -> Optional[str]:
     return next((s for s in ("running", "fail", "warn") if s in marks), None)
 
 
-Recorded = tuple[Any, Any, Optional[str], bool]  # (reviewed head, round time, required mark, has required reviewer)
+Recorded = tuple[Any, Any, Optional[str], bool, Optional[str]]  # (head, ts, required mark, has required, base_branch)
+Placed = tuple[str, Optional[str], Optional[str], bool]  # (head, base_branch, required mark, has required)
+
+
+def _base_ok(round_base: Optional[str], rev_base: Optional[str]) -> bool:
+    return round_base is None or rev_base is None or round_base == rev_base
 
 
 def recorded_rounds(review: Mapping[str, Any], signed: Sequence[str] = ()) -> list[Recorded]:
-    """Every specialist round of ``review`` oldest first, marked by its own recorded roster, roles, revision and
-    brief (`history`; the gate keeps the newest round there too once a policy change staled its current rows, which
+    """Every specialist round of ``review`` oldest first, marked by its own recorded roster, roles, revision, base
+    and brief (`history`; the gate keeps the newest round there too once a policy change staled its current rows, which
     then only decide live eligibility) with a required rejection an owner countersign covers reading ``warn``
     (``signed``: the round ids the gate found covered; the newest round's when it is ``countersigned``)."""
     signed_ids = frozenset(signed)
@@ -134,7 +139,9 @@ def recorded_rounds(review: Mapping[str, Any], signed: Sequence[str] = ()) -> li
         reviewers = row.get("reviewers")
         mark = _review_mark(reviewers)
         has_req = any(isinstance(r, Mapping) and r.get("role") == "required" for r in reviewers or ())
-        out.append((row.get("head_sha"), row.get("ts"), "warn" if mark == "fail" and covered else mark, has_req))
+        raw_base = row.get("base_branch")
+        base = raw_base.strip() or None if isinstance(raw_base, str) else None
+        out.append((row.get("head_sha"), row.get("ts"), "warn" if mark == "fail" and covered else mark, has_req, base))
     return out
 
 
@@ -149,61 +156,76 @@ def _start_index(plan: Sequence[RoundPlan], idxs: Iterable[int]) -> tuple[list[f
 
 
 def _head_windows(plan: Sequence[RoundPlan]
-                  ) -> tuple[dict[str, list[int]], dict[str, tuple[list[float], list[int]]], tuple[list[float], list[int]]]:
-    """Per governing head its round indexes and ``(sorted starts, prefix max index)``, plus the all-rounds index."""
+                  ) -> tuple[dict[str, list[int]], dict[str, tuple[list[float], list[int]]],
+                             tuple[list[float], list[int]], list[Optional[str]], list[Optional[str]]]:
+    """Per governing head its round indexes and ``(sorted starts, prefix max index)``, plus the all-rounds index,
+    heads and bases (one pass over ``plan``)."""
     by_head: dict[str, list[int]] = {}
+    heads: list[Optional[str]] = []
+    bases: list[Optional[str]] = []
     for i, rnd in enumerate(plan):
+        heads.append(rnd.head)
+        bases.append(rnd.base)
         if rnd.head is not None:
             by_head.setdefault(rnd.head, []).append(i)
     windows = {head: _start_index(plan, idxs) for head, idxs in by_head.items()}
-    return by_head, windows, _start_index(plan, range(len(plan)))
+    return by_head, windows, _start_index(plan, range(len(plan))), heads, bases
 
 
-def _later_by_head(placed: Mapping[int, Sequence[tuple[str, Optional[str]]]]
-                   ) -> dict[str, tuple[list[int], list[tuple[int, int, Optional[str]]]]]:
-    """Per head its ascending placed rounds ``(js, [(j, order, mark), ...])``, first entry per ``(head, j)``."""
-    out: dict[str, tuple[list[int], list[tuple[int, int, Optional[str]]]]] = {}
+def _later_by_head(placed: Mapping[int, Sequence[Placed]]
+                   ) -> dict[str, tuple[list[int], list[tuple[Optional[str], Optional[str], bool]]]]:
+    """Per head its ascending placed rounds ``(js, [(base, mark, has_req), ...])``, first entry per ``(head, j)``."""
+    out: dict[str, tuple[list[int], list[tuple[Optional[str], Optional[str], bool]]]] = {}
     for j in sorted(placed):
         seen: set[str] = set()
-        for order, (head, mark) in enumerate(placed[j]):
+        for head, base, mark, has_req in placed[j]:
             if head not in seen:
                 seen.add(head)
                 js, items = out.setdefault(head, ([], []))
                 js.append(j)
-                items.append((j, order, mark))
+                items.append((base, mark, has_req))
     return out
 
 
-def _first_later(i: int, head: Optional[str],
-                 later: Mapping[str, tuple[list[int], list[tuple[int, int, Optional[str]]]]]) -> tuple[bool, Optional[str]]:
+def _first_later(i: int, head: Optional[str], round_base: Optional[str],
+                 later: Mapping[str, tuple[list[int], list[tuple[Optional[str], Optional[str], bool]]]]
+                 ) -> tuple[bool, Optional[str]]:
     if head is None or (entry := later.get(head)) is None:
         return False, None
     pos = bisect_right(entry[0], i)
-    return (True, entry[1][pos][2]) if pos < len(entry[0]) else (False, None)
+    if pos >= len(entry[0]):
+        return False, None
+    rev_base, mark, has_req = entry[1][pos]
+    if _base_ok(round_base, rev_base):
+        return True, mark
+    return (True, "warn") if has_req else (False, None)
 
 
 def _place_recorded(records: Sequence[Recorded], by_head: Mapping[str, list[int]],
                     windows: Mapping[str, tuple[list[float], list[int]]], all_idx: tuple[list[float], list[int]],
-                    plan: Sequence[RoundPlan]
-                    ) -> tuple[dict[int, list[tuple[str, Optional[str]]]], dict[str, Optional[str]], set[int], list[int]]:
-    placed: dict[int, list[tuple[str, Optional[str]]]] = {}
+                    heads: Sequence[Optional[str]], bases: Sequence[Optional[str]]
+                    ) -> tuple[dict[int, list[Placed]], dict[str, Optional[str]], set[int], list[int]]:
+    placed: dict[int, list[Placed]] = {}
     unplaced: dict[str, Optional[str]] = {}
     stale_window: set[int] = set()
     req_rounds: list[int] = []
     all_starts, all_max = all_idx
-    for sha, ts, mark, has_req in records:
+    for sha, ts, mark, has_req, rev_base in records:
         head, at = str(sha or "").lower(), ts_seconds(ts)
         pos = bisect_right(windows[head][0], at) - 1 if head in by_head and at is not None else -1
         if pos >= 0:
             ridx = windows[head][1][pos]
-            placed.setdefault(ridx, []).append((head, mark))
-            if has_req:
-                req_rounds.append(ridx)
+            if _base_ok(bases[ridx], rev_base):
+                placed.setdefault(ridx, []).append((head, rev_base, mark, has_req))
+                if has_req:
+                    req_rounds.append(ridx)
+            elif has_req:
+                stale_window.add(ridx)
             continue
         if head in by_head:
             unplaced[head] = _worst(unplaced.get(head), mark)
         if has_req and at is not None and (gpos := bisect_right(all_starts, at) - 1) >= 0:
-            if plan[ridx := all_max[gpos]].head != head:
+            if heads[ridx := all_max[gpos]] != head or not _base_ok(bases[ridx], rev_base):
                 stale_window.add(ridx)
     return placed, unplaced, stale_window, req_rounds
 
@@ -211,17 +233,17 @@ def _place_recorded(records: Sequence[Recorded], by_head: Mapping[str, list[int]
 def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPlan], signed: Sequence[str] = ()
                      ) -> list[Optional[str]]:
     """Per Build round its required specialist result (``None``: none). A specialist round lands in the round whose
-    Build window holds its time among those whose governing revision equals its head (each round keeps its newest);
-    one it cannot place exactly may only hold those rounds, and an unreviewed round inside a required-specialist span
-    or with a mismatched required review in its window reads stale (``warn``) rather than passed. A round reviewed by
-    none takes the first such result of a later round at its governing head, never a later rerun's. The live gate caps
-    the current round: uncleared, it never reads as passed."""
+    Build window holds its time among those whose governing revision and base match its head and base (each round keeps
+    its newest); one it cannot place exactly may only hold those rounds, and an unreviewed round inside a
+    required-specialist span or with a mismatched required review in its window reads stale (``warn``) rather than
+    passed. A round reviewed by none takes the first such result of a later round at its governing head and base, never
+    a different base or a later rerun's. The live gate caps the current round: uncleared, it never reads as passed."""
     out: list[Optional[str]] = [None] * len(plan)
     if not review or not plan:
         return out
-    by_head, windows, all_idx = _head_windows(plan)
+    by_head, windows, all_idx, heads, bases = _head_windows(plan)
     placed, unplaced, stale_window, req_rounds = _place_recorded(
-        recorded_rounds(review, signed), by_head, windows, all_idx, plan)
+        recorded_rounds(review, signed), by_head, windows, all_idx, heads, bases)
     for head, mark in unplaced.items():
         for i in by_head[head]:
             out[i] = _worst(out[i], mark)
@@ -229,11 +251,11 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
     live_req = any(isinstance(r, Mapping) and r.get("role") == "required" for r in review.get("reviewers") or ())
     first_req = min(req_rounds) if req_rounds else None
     last_req = (len(plan) - 1) if live_req else (max(req_rounds) if req_rounds else None)
-    for i, rnd in enumerate(plan):
+    for i, (rhead, rbase) in enumerate(zip(heads, bases, strict=True)):
         if own := placed.get(i):
-            pick = own[-1][1]
+            pick = own[-1][2]
         else:
-            found, mark = _first_later(i, rnd.head, later)
+            found, mark = _first_later(i, rhead, rbase, later)
             in_req_span = first_req is not None and last_req is not None and first_req < i <= last_req
             pick = mark if found else ("warn" if i in stale_window or in_req_span else None)
         out[i] = _worst(out[i], pick)
