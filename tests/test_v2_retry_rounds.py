@@ -214,6 +214,72 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                   "history": history}
         self.assertEqual(uh.specialist_marks(review, plan), ["warn", "warn", None])
 
+    def test_in_place_restart_does_not_reuse_superseded_head_specialist_review_for_governing_head(self):
+        from datetime import datetime, timezone
+        from tests.test_v2_retry_history import _run
+
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr(head=OTHER_SHA)),
+                 _card("t_c2", "verify-code", "done", T0 + 100, pr=_pr(head=OTHER_SHA), parents=["t_b1"], verdict="pass")]
+        runs = {"t_b1": [_run(T0 + 1, T0 + 20, head_sha=SHA), _run(T0 + 50, T0 + 90, head_sha=OTHER_SHA)],
+                "t_c2": [_run(T0 + 101, T0 + 110, head_sha=OTHER_SHA)]}
+        review = _decided("blocked", [_reviewer("sec", "required", "stale")])
+        review["live_head"] = OTHER_SHA
+        review["review"]["round"]["ts"] = datetime.fromtimestamp(T0 + 30, timezone.utc).isoformat()
+        review["review"]["history"] = [{**review["review"]["round"],
+                                        "reviewers": [_reviewer("sec", "required", "pass")]}]
+        receipt = _receipt(T0 + 95, decision="d_b", head=OTHER_SHA)
+        before = _unit(cards, runs, receipts=[receipt], specialist_reviews={"pr:acme/api#7": review})
+        third = "c" * 40
+        cards_after = [*cards, _card("t_b3", "build", "done", T0 + 1000, pr=_pr(head=third)),
+                       _card("t_c3", "verify-code", "done", T0 + 1100, pr=_pr(head=third), parents=["t_b3"],
+                             verdict="pass")]
+        later = _decided("pass", [{**_reviewer("sec", "required", "pass"), "head_sha": third}])
+        later["live_head"] = third
+        later["review"]["history"] = review["review"]["history"]
+        later["review"]["round"] = {**later["review"]["round"], "id": "d_round_c", "index": 2, "head_sha": third,
+                                    "ts": datetime.fromtimestamp(T0 + 1050, timezone.utc).isoformat()}
+        after = _unit(cards_after, runs, receipts=[receipt, _receipt(T0 + 1090, decision="d_c", head=third)],
+                      specialist_reviews={"pr:acme/api#7": later})
+        self.assertEqual(before["retry_summary"]["rounds"], ["warn"])
+        self.assertEqual(after["retry_summary"]["rounds"], ["warn", "pass"])
+
+    def test_historical_countersign_check_scales_linearly_without_prefix_copies(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+        from factonio.metrics.workstream_summary import units as mu
+
+        for verdict, with_cs in (("reject", False), ("inconclusive", False), ("reject", True)):
+            with self.subTest(verdict=verdict, with_cs=with_cs):
+                n = 64
+                cards, rows = [], []
+                for i in range(n):
+                    bid, cid = f"t_b{i}", f"t_c{i}"
+                    cards.extend([_card(bid, "build", "done", T0 + 100 * i, pr=_pr()),
+                                  _card(cid, "verify-code", "done", T0 + 100 * i + 10, pr=_pr(), parents=[bid],
+                                        verdict=verdict)])
+                    if with_cs and i < n - 1:
+                        rows.append({"id": f"d_cs{i}", "decision": "countersign_rejection", "actor": "cli",
+                                     "result": "countersigned", "is_superseded": False,
+                                     "ts": datetime.fromtimestamp(T0 + 100 * i + 20, timezone.utc).isoformat(),
+                                     "evidence": {"schema_version": 1, "repo": "acme/api", "change_id": 7,
+                                                  "head_sha": SHA, "verify_card_ids": [cid], "panel_id": None}})
+                buckets: list[int] = []
+                orig = mu._matching_countersign
+
+                def spy(change, failing, bucket, _orig=orig, _buckets=buckets):
+                    _buckets.append(len(bucket))
+                    return _orig(change, failing, bucket)
+
+                with mock.patch.object(mu, "_matching_countersign", side_effect=spy):
+                    unit = _unit(cards, meta={"governing_trail": rows})
+                marks = unit["retry_summary"]["rounds"]
+                if not with_cs:
+                    self.assertEqual(buckets, [])
+                    self.assertEqual(marks, [("fail" if verdict == "reject" else "warn")] * n)
+                else:
+                    self.assertEqual(marks, ["warn"] * (n - 1) + ["fail"])
+                    self.assertLessEqual(sum(buckets), 3 * n)
+
 
 class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):

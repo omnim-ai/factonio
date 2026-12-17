@@ -271,13 +271,8 @@ def _failing_set(cards: Sequence[Card], panels: Panels) -> Optional[tuple[list[s
     return sorted(str(c.get("id")) for c in failing), panel, failing + lanes
 
 
-def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[str, Any]], panels: Panels
-                      ) -> Optional[tuple[Mapping[str, Any], list[Card]]]:
-    """The newest countersign covering the unit's current failing set (`countersign_covers`) and the cards it
-    covers. A covered card's full head must equal the countersign's (two distinct heads never match)."""
-    change, failing = unit_change(key, cards), _failing_set(cards, panels)
-    if change is None or failing is None:
-        return None
+def _matching_countersign(change: tuple[str, int | str], failing: tuple[list[str], Optional[str], list[Card]],
+                          rows: Sequence[Mapping[str, Any]]) -> Optional[tuple[Mapping[str, Any], list[Card]]]:
     card_ids, panel, covered = failing
     heads = set().union(*(card_target_heads(c) for c in covered))
     if len(heads) > 1:
@@ -293,11 +288,54 @@ def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[st
     return (row, covered) if row is not None else None
 
 
-def countersigned_round(key: str, cards: Sequence[Card], governing_rows: Any, panels: Panels) -> bool:
-    """Whether an owner countersign covers the failing set ``cards`` had while their newest round was current (the
-    Unit's Cards up to that round): `_unit_countersign` of that prefix, so coverage stays with its own round."""
+def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[str, Any]], panels: Panels
+                      ) -> Optional[tuple[Mapping[str, Any], list[Card]]]:
+    """The newest countersign covering the unit's current failing set (`countersign_covers`) and the cards it
+    covers. A covered card's full head must equal the countersign's (two distinct heads never match)."""
+    change, failing = unit_change(key, cards), _failing_set(cards, panels)
+    return None if change is None or failing is None else _matching_countersign(change, failing, rows)
+
+
+def _index_countersigns(rows: Sequence[Mapping[str, Any]]
+                        ) -> tuple[dict[str, list[Mapping[str, Any]]], dict[str, list[Mapping[str, Any]]]]:
+    by_panel: dict[str, list[Mapping[str, Any]]] = {}
+    by_card: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        ev = row.get("evidence")
+        if not isinstance(ev, Mapping):
+            continue
+        if isinstance(pid := ev.get("panel_id"), str):
+            by_panel.setdefault(pid, []).append(row)
+        for cid in ev.get("verify_card_ids") or ():
+            if isinstance(cid, str):
+                by_card.setdefault(cid, []).append(row)
+    return by_panel, by_card
+
+
+def countersigned_rounds(key: str, plan: Sequence[Any], governing_rows: Any, panels: Panels) -> set[int]:
+    """Indexes of earlier rounds in ``plan`` (``plan[:-1]``) whose settled failing set an owner countersign covers,
+    computed in one O(cards + countersigns) pass without copying prefixes."""
     rows = [r for r in governing_rows or () if isinstance(r, Mapping) and r.get("decision") == COUNTERSIGN_DECISION]
-    return bool(rows) and _unit_countersign(key, cards, rows, panels) is not None
+    if not rows or len(plan) < 2:
+        return set()
+    by_panel_row, by_card_row = _index_countersigns(rows)
+    out: set[int] = set()
+    change: Optional[tuple[str, int | str]] = None
+    panel_lanes: dict[str, list[Card]] = {}
+    for i, rnd in enumerate(plan[:-1]):
+        change = change or unit_change(key, rnd.cards)
+        for card in rnd.cards:
+            if isinstance(pid := card.get("panel_id"), str):
+                panel_lanes.setdefault(pid, []).append(card)
+        if change is None or (failing := _failing_set(rnd.cards, panels)) is None:
+            continue
+        card_ids, panel, covered = failing
+        if panel is not None and len(panel_lanes.get(panel, ())) > len(covered):
+            covered = [c for c in covered if c.get("panel_id") != panel] + panel_lanes[panel]
+        bucket = by_panel_row.get(panel, ()) if panel is not None else by_card_row.get(card_ids[0], ())
+        if bucket and _matching_countersign(change, (card_ids, panel, covered), bucket) is not None:
+            out.add(i)
+    return out
 
 
 def countersign_target(key: str, cards: Sequence[Card], panels: Panels) -> Optional[dict[str, Any]]:
