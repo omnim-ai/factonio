@@ -14,6 +14,8 @@ from . import bootstrap, validation
 _projection_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.ledger")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
 _retry_limit = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry_limit")
+_watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
+_config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 
 
 V2_DECISION_FIELDS = (
@@ -109,6 +111,40 @@ def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
     out["choice"] = choice
     out["why"] = validation.require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
     return out
+
+
+def log_human_decision(decision: str, fields: dict[str, Any], key: Optional[str],
+                       error: Callable[[int, str, str], Exception]) -> tuple[dict[str, Any], bool]:
+    """`POST /v2/trail/decisions`' one idempotent human row (``(row, replayed)``); refusals raise ``error``."""
+    try:
+        return _trail.log_decision_idempotent(decision, actor="human", reject_reserved=True, idempotency_key=key,
+                                              **fields)
+    except _trail.IdempotencyConflictError:
+        raise error(409, "conflict", "idempotency_key was already used for a different decision.") from None
+    except _trail.DecisionNotFoundError:
+        raise error(404, "not_found", "supersedes_id does not reference an existing decision.") from None
+    except ValueError as exc:
+        raise error(422, "invalid_request", str(exc)) from None
+    except (sqlite3.Error, OSError):
+        raise error(503, "store_unavailable", "trail.db is unavailable: the decision was not recorded.") from None
+
+
+def recorded_item(decision_id: str, registered: Any, error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
+    """The just-recorded row as its `LedgerItemV2` (``503`` when `trail.db` cannot serve it back)."""
+    try:
+        item = _projection_ledger.load_item(decision_id, registered)
+    except _watermark.StoreUnavailableError as exc:
+        raise error(503, "store_unavailable", str(exc)) from None
+    if item is None:
+        raise error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
+    return dict(item)
+
+
+def retry_decision(payload: Any, error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
+    """`POST /retry-decision`: the worker refusal first (``403``), then the strict body, then the one write."""
+    if _config.in_worker_context():
+        raise error(403, "forbidden", RETRY_OWNER_ONLY)
+    return record_retry_decision(retry_decision_request(validation.require_json_object(payload)), error)
 
 
 def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
