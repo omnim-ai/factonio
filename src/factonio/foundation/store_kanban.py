@@ -344,8 +344,7 @@ def forge_gate_refusal(workstream: str, action: str) -> Optional[str]:
     except StateUnknown:
         raise
     except Exception as exc:
-        raise CardStateUnknown(f"the pause state of workstream {workstream!r} cannot be read ({exc})",
-                               workstream) from None
+        raise CardStateUnknown(f"the pause state of workstream {workstream!r} cannot be read ({exc})", workstream) from None
 
 
 def _thread_list(store: threading.local) -> list[Any]:
