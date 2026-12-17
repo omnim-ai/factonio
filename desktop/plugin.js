@@ -4311,8 +4311,19 @@ function DoneSection({ count, children, ...disclosure }) {
 import { jsx as jsx14, jsxs as jsxs9, Fragment as Fragment3 } from "react/jsx-runtime";
 var unitStageLabels = (taxonomy) => INSPECTOR_STAGES.slice(2).map((code) => taxonomyLabel(taxonomy, "stages", code));
 var stateWords = (state) => state.replace(/_/g, " ");
+function byUnitKey(units) {
+  const index = new Map;
+  for (const u of units)
+    if (!index.has(u.key))
+      index.set(u.key, u);
+  return index;
+}
+var NONE = new Map;
 function ReasonLine({ reason, units }) {
-  const titles = reason.on.flatMap((key) => units.filter((u) => u.key === key).slice(0, 1).map((u) => u.title));
+  const titles = reason.on.flatMap((key) => {
+    const u = units.get(key);
+    return u === undefined ? [] : [u.title];
+  });
   return /* @__PURE__ */ jsxs9("span", {
     className: "fc2-unit-reason",
     "data-reason": reason.kind,
@@ -4325,7 +4336,7 @@ function ReasonLine({ reason, units }) {
     ]
   });
 }
-function UnitRow({ unit, labels, onOpen, current = false, units = [] }) {
+function UnitRow({ unit, labels, onOpen, current = false, units = NONE }) {
   const reason = unit.queue_reason ?? null;
   return /* @__PURE__ */ jsx14("li", {
     className: "fc2-unit",
@@ -4366,7 +4377,7 @@ function UnitRow({ unit, labels, onOpen, current = false, units = [] }) {
     })
   });
 }
-function UnitList({ units, labels, doneId, current, onOpen }) {
+function UnitList({ units, byKey, labels, doneId, current, onOpen }) {
   const { rest, done } = splitDone(units);
   const mix = doneMix(units);
   const rows = (list, key) => /* @__PURE__ */ jsx14("ul", {
@@ -4374,7 +4385,7 @@ function UnitList({ units, labels, doneId, current, onOpen }) {
     children: list.map((u) => /* @__PURE__ */ jsx14(UnitRow, {
       unit: u,
       labels,
-      units,
+      units: byKey,
       current: current(u.key),
       onOpen: () => onOpen(u.key)
     }, u.key))
@@ -16053,10 +16064,12 @@ function PlanRow({ ctx, ws, node, unit, units, labels, go, focus, onFocus }) {
   });
 }
 var COLUMNS = ["Unit", "Title", "Change", "State", "Depends on"];
-function PlanTable({ ctx, detail, plan, go, labels }) {
+function PlanTable({ ctx, detail, byKey, plan, go, labels }) {
   const [focus, setFocus] = useState(null);
-  const byKey = new Map(detail.units.map((u) => [u.key, u]));
-  const outside = plan.outside_unit_keys.flatMap((k) => detail.units.filter((u) => u.key === k));
+  const outside = plan.outside_unit_keys.flatMap((k) => {
+    const u = byKey.get(k);
+    return u === undefined ? [] : [u];
+  });
   const onFocus = (n) => setFocus((f) => ({ n, seq: (f?.seq ?? 0) + 1 }));
   return /* @__PURE__ */ jsxs52(Fragment13, {
     children: [
@@ -16077,7 +16090,7 @@ function PlanTable({ ctx, detail, plan, go, labels }) {
               ctx,
               ws: detail.workstream,
               node,
-              units: detail.units,
+              units: byKey,
               labels,
               go,
               unit: node.unit_key === null ? undefined : byKey.get(node.unit_key),
@@ -16098,7 +16111,7 @@ function PlanTable({ ctx, detail, plan, go, labels }) {
         children: outside.map((u) => /* @__PURE__ */ jsx59(UnitRow, {
           unit: u,
           labels,
-          units: detail.units,
+          units: byKey,
           onOpen: () => go({ unit: u.key, stage: null })
         }, u.key))
       }, "o")
@@ -16108,6 +16121,7 @@ function PlanTable({ ctx, detail, plan, go, labels }) {
 function UnitsSection({ ctx, detail, go, labels }) {
   const plan = detail.dependency_plan ?? null;
   const planned = plan !== null && plan.nodes.length > 0 ? plan : null;
+  const byKey = byUnitKey(detail.units);
   if (detail.units.length === 0 && planned === null)
     return detail.mode === INVESTIGATE ? null : /* @__PURE__ */ jsx59("p", {
       className: "fc2-help",
@@ -16126,11 +16140,13 @@ function UnitsSection({ ctx, detail, go, labels }) {
       planned !== null ? /* @__PURE__ */ jsx59(PlanTable, {
         ctx,
         detail,
+        byKey,
         plan: planned,
         go,
         labels
       }, "p") : /* @__PURE__ */ jsx59(UnitList, {
         units: detail.units,
+        byKey,
         labels,
         doneId: domId2("ovdone", detail.workstream),
         current: () => false,
@@ -16849,6 +16865,7 @@ var ALL2 = "all";
 var unitsLine = (w) => w.planned_units === null ? `${plural(w.done_units, "unit", "units")} done` : `${w.done_units} of ${plural(w.planned_units, "unit", "units")} done`;
 function WorkstreamCard({ ctx, w, labels, go, current }) {
   const here = current.ws === w.workstream;
+  const byKey = byUnitKey(w.units);
   return /* @__PURE__ */ jsxs54("article", {
     className: "fc2-ws",
     "data-ws": w.workstream,
@@ -16890,6 +16907,7 @@ function WorkstreamCard({ ctx, w, labels, go, current }) {
       }, "a"),
       w.units.length > 0 ? /* @__PURE__ */ jsx61(UnitList, {
         units: w.units,
+        byKey,
         labels,
         doneId: domId2("wldone", w.workstream),
         current: (key) => here && current.unit === key,

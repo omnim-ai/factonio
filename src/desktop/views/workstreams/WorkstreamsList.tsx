@@ -14,7 +14,7 @@ import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
 import { listQuery, useOlderPages, useRepoOptions, useTaxonomy, useWorkstreamList } from './data'
 import type { ListFilters } from './data'
 import type { Go, WsRoute } from './route'
-import { UnitList, unitStageLabels } from './UnitRow'
+import { UnitList, byUnitKey, unitStageLabels } from './UnitRow'
 
 const ALL = 'all'
 
@@ -31,6 +31,7 @@ export interface Current { readonly ws: string | null; readonly unit: string | n
  */
 function WorkstreamCard({ ctx, w, labels, go, current }: { ctx: PluginContext; w: WorkstreamSummaryV2; labels: readonly string[]; go: Go; current: Current }) {
   const here = current.ws === w.workstream
+  const byKey = byUnitKey(w.units)
   return <article className="fc2-ws" data-ws={w.workstream} data-status={w.status} data-current={here && current.unit === null ? 'true' : 'false'}>
     <header key="h" className="fc2-ws-head">
       <h3 key="t" className="fc2-ws-title">
@@ -42,7 +43,7 @@ function WorkstreamCard({ ctx, w, labels, go, current }: { ctx: PluginContext; w
     </header>
     <AuditLink key="a" count={w.audit_count} workstream={w.workstream} />
     {w.units.length > 0
-      ? <UnitList key="u" units={w.units} labels={labels} doneId={domId('wldone', w.workstream)} current={key => here && current.unit === key} onOpen={key => go({ ws: w.workstream, unit: key, stage: null })} />
+      ? <UnitList key="u" units={w.units} byKey={byKey} labels={labels} doneId={domId('wldone', w.workstream)} current={key => here && current.unit === key} onOpen={key => go({ ws: w.workstream, unit: key, stage: null })} />
       : <p key="u" className="fc2-help fc2-ws-pad">{noUnitsCopy(w.framing)}</p>}
   </article>
 }

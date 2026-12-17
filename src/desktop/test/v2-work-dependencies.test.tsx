@@ -173,3 +173,36 @@ describe('Work tab: the Workstreams list', () => {
     expect([find(row('pr:1'), hasCls('fc2-unit-text')), find(get(row('pr:2'), byAttr('data-action', 'open-unit')), hasCls('fc2-unit-reason')) !== null]).toEqual([null, true])
   })
 })
+
+describe('Work tab: Unit identity reads stay linear in the served collection', () => {
+  /** N Queued units each naming the next by key; counts `key` reads during one warm render at `hash`. */
+  function keyReads(n: number, hash: string, plan: unknown): { reads: number; reasons: number } {
+    let reads = 0
+    const units = Array.from({ length: n }, (_, i) => {
+      const u: Rec = unit(`pr:${String(i + 1)}`, `Unit ${String(i)}`, 'queued', { queue_reason: reason('upstream_unit', UPSTREAM, [`pr:${String(((i + 1) % n) + 1)}`]) })
+      const key = String(u['key'])
+      Object.defineProperty(u, 'key', { enumerable: true, get: () => { reads += 1; return key } })
+      return u
+    })
+    const keys = units.map(u => String(u['key']))
+    v2Env()
+    current.detail = detail({ units, dependency_plan: plan === 'outside' ? { nodes: [node(1, 'Planned root', null)], outside_unit_keys: keys } : plan })
+    current.list = listOf([summary({ units })])
+    const m = mountArea('page')
+    return atLocation(hash, () => {
+      again(m)
+      reads = 0
+      const tree = m.render()
+      return { reads, reasons: findAll(tree, hasCls('fc2-unit-reason')).length }
+    })
+  }
+
+  for (const [name, hash, plan] of [['plan table and outside rows', INSPECT, 'outside'], ['unit list without a plan', INSPECT, null], ['Workstreams list', '#/factonio?tab=work', null]] as const) {
+    test(`${name}: key reads grow linearly with N`, () => {
+      const [a, b, c] = [100, 200, 400].map(n => keyReads(n, hash, plan))
+      expect([a!.reasons >= 100, b!.reasons >= 200, c!.reasons >= 400]).toEqual([true, true, true])
+      expect(c!.reads).toBeLessThanOrEqual(16 * 400)
+      expect(c!.reads).toBeLessThanOrEqual(5 * a!.reads)
+    })
+  }
+})
