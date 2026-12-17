@@ -228,12 +228,14 @@ class TestPerformanceDetailCore(unittest.TestCase):
 # --- route ---------------------------------------------------------------------------------------------------------
 
 
-def _log(receipt: dict[str, Any], *, repo_slug: str = "acme-api", card_id: str = "", ws: str = "ws-api") -> None:
+def _log(receipt: dict[str, Any], *, repo_slug: str = "acme-api", card_id: str = "", ws: str = "ws-api") -> str:
+    """Log one Mechanical Verification decision; its receipt contributor key."""
     from factonio import trail
     from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 
-    trail.log_decision(MECHANICAL_VERIFY_DECISION, workstream=ws, repo_slug=repo_slug, phase="verify",
-                       card_id=card_id, actor="orchestrator", evidence=receipt, result=receipt["status"], why="mv")
+    row = trail.log_decision(MECHANICAL_VERIFY_DECISION, workstream=ws, repo_slug=repo_slug, phase="verify",
+                             card_id=card_id, actor="orchestrator", evidence=receipt, result=receipt["status"], why="mv")
+    return pf.contributor_key(f"decision:{row['id']}")
 
 
 class TestPerformanceDetailRoute(unittest.TestCase):
@@ -508,6 +510,28 @@ class TestPerformanceDetailRoute(unittest.TestCase):
         wall = self._detail("mechanical_seconds")
         self.assertEqual([c["value"] for c in wall["contributors"]], [30.0, 20.0])
         self.assertNotIn("w1", json.dumps(wall))
+
+    def test_performance_detail_repo_omitted_never_exposes_unattributed_receipts(self):
+        everywhere = {"range": "24h"}
+        shown = ("count", "median", "p90", "groups", "contributors")
+        before = {m: {k: self._detail(m, everywhere)[k] for k in shown} for m in ("mechanical_seconds", "formal_seconds")}
+        keys = []
+        for slug in ("unregistered", "acme-api"):
+            for repo in (None, "", 42, {}, [], "not-a-repository"):
+                receipt = _formal_receipt(mechanical=123.0)
+                receipt["repo"] = repo
+                keys.append(_log(receipt, repo_slug=slug, ws="unregistered-workstream"))
+        snapshot = self._summary("range=24h")["performance"]["snapshot"]
+        for metric, old in before.items():
+            with self.subTest(metric=metric):
+                got = self._detail(metric, everywhere)
+                self.assertEqual({k: got[k] for k in shown}, old)  # no contributor, hook sample or count added
+                self.assertNotIn(123.0, [c["value"] for c in got["contributors"]])
+                self.assertFalse(set(keys) & {c["key"] for c in got["contributors"]})
+                for key in keys:
+                    res = self._get(**everywhere, snapshot=snapshot, metric=metric,
+                                    start_ms=int((self.base + 3600) * 1000), key=key)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (404, "not_found"))
 
     def test_performance_detail_unknown_or_out_of_scope_contributor_is_404(self):
         web = self._detail("run_seconds", {"range": "24h", "repo": "acme-web"})["contributors"][0]["key"]
