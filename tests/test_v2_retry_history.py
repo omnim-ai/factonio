@@ -157,10 +157,10 @@ class TestRetrySummary(unittest.TestCase):
 
     def test_a_required_specialist_rejection_marks_its_round_and_an_advisory_one_never_does(self):
         cards = _verified_pr_unit()
-        for role, mark in (("required", "fail"), ("advisory", None)):
+        for role, mark, state in (("required", "fail", "blocked"), ("advisory", None, "pass")):
             with self.subTest(role=role):
-                reviewers = [_reviewer("sec", role, "reject")]
-                review = {"round": {"head_sha": SHA}, "reviewers": reviewers, "history": [], "state": "blocked"}
+                reviewers = [_reviewer("sec", role, "reject")]  # advisory reviewers never change the gate state
+                review = {"round": {"head_sha": SHA}, "reviewers": reviewers, "history": [], "state": state}
                 self.assertEqual(uh.specialist_marks(review, [cards]), [mark])
         countersigned = {"round": {"head_sha": SHA}, "reviewers": [_reviewer("sec", "required", "reject")],
                          "history": [], "state": "countersigned"}
@@ -202,6 +202,26 @@ class TestRoundMechanical(unittest.TestCase):
         unit = _unit(cards, receipts=stray)
         self.assertEqual([r["mechanical"] for r in unit["rounds"]], [None, None])
         self.assertEqual(unit["retry_summary"]["reruns"], 0)  # never replaced executions of this Unit
+
+    def test_a_late_receipt_for_the_previous_revision_never_governs_the_current_round(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_b2", "build", "done", T0 + 1000, pr=_pr(head=OTHER_SHA)),
+                 _card("t_c2", "verify-code", "done", T0 + 1100, pr=_pr(head=OTHER_SHA), parents=["t_b2"], verdict="pass")]
+        late = _receipt(T0 + 1200, decision="d_late")  # recorded after round 2 started, for round 1's head
+        for current in (late, _receipt(T0 + 1300, decision="", live=True)):  # nor a live run of that revision
+            with self.subTest(live=current["live"]):
+                unit = _unit(cards, receipts=[late], meta={"mechanical_verifications": [current]})
+                self.assertEqual([r["mechanical"] for r in unit["rounds"]], [None, None])
+                self.assertEqual((unit["spine"][1], unit["stage_flow"][1]["status"]), ("pending", "pending"))
+                self.assertNotIn("h0", [c["name"] for c in unit["checks"]])
+                self.assertFalse(unit["fast_path"])
+                self.assertEqual(unit["retry_summary"]["rounds"], ["pending", "pending"])
+        # The current round's own newest receipt governs instead, and every current view agrees with it.
+        own = _receipt(T0 + 1150, "fail", decision="d_own", head=OTHER_SHA, passed=1)
+        unit = _unit(cards, receipts=[own, late], meta={"mechanical_verifications": [late]})
+        self.assertEqual((unit["rounds"][1]["mechanical"]["state"], unit["rounds"][1]["mechanical"]["earlier_runs"]),
+                         ("fail", []))
+        self.assertEqual((unit["spine"][1], unit["retry_summary"]["rounds"][-1]), ("fail", "fail"))
 
     def test_harness_counts_exclude_formal_and_optional_hooks_and_formal_and_time_stay_distinct(self):
         self.assertEqual(uh.mechanical_run(_receipt(T0, decision="d", passed=3, total=4)),
@@ -254,6 +274,31 @@ class TestSpecialistHold(unittest.TestCase):
                 self.assertEqual((unit["spine"][3], unit["merge_state"], unit["merge_gate"]["ready_to_land"]),
                                  ("pending", "ready", True))
                 self.assertIsNone(unit["retry_summary"])
+
+    def test_unavailable_or_unsettled_required_reviews_never_read_as_a_passed_round(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()), _card("t_b2", "build", "done", T0 + 1000, pr=_pr()),
+                 _card("t_c2", "verify-code", "done", T0 + 1100, pr=_pr(), parents=["t_b2"], verdict="pass")]
+        receipt = _receipt(T0 + 1200, decision="d_current")
+        expected = {"pass": "pass", "pending": "running", "stale": "warn", "missing": "warn", "not_started": "warn",
+                    "reject": "fail", "inconclusive": "warn", "mystery": "fail"}
+        for state, mark in expected.items():
+            with self.subTest(state=state):
+                review = _decided("pass" if state == "pass" else "blocked", [_reviewer("sec", "required", state)])
+                unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt],
+                                                              "change_gates": [_gate()]},
+                             specialist_reviews={"pr:acme/api#7": review})
+                self.assertEqual(unit["spine"][:3], ["pass", "pass", "pass"])  # green built-in checks
+                self.assertEqual(unit["retry_summary"]["rounds"][-1], mark)
+                self.assertEqual(unit["merge_gate"]["ready_to_land"], state == "pass")
+        # A blocked decision without a round or reviewer rows (no tracked Verify round) still holds its round.
+        bare = _decided("blocked", [])
+        bare["review"]["round"] = None
+        unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt], "change_gates": [_gate()]},
+                     specialist_reviews={"pr:acme/api#7": bare})
+        self.assertEqual(unit["retry_summary"]["rounds"][-1], "warn")
+        unpinned = {"state": "blocked", "round": None, "reviewers": [_reviewer("sec", "required", "missing")],
+                    "history": []}
+        self.assertEqual(uh.specialist_marks(unpinned, [cards[:1], cards[1:]]), [None, "warn"])
 
 
 class TestWireSchemas(unittest.TestCase):

@@ -345,10 +345,12 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         unit = {**unit, "merged": False}  # no servable Change to rest it on: never claim merged (fail closed)
     gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
     rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
+    index = unit_history.shared(facts.cards, facts.runs, facts.receipts) if index is None else index
+    # Every current Mechanical view (spine, stages, checks, history) reads only evidence of the current round.
+    unit = {**unit, "checks": unit_history.current_checks(unit, rounds, unit_history.unit_receipt_history(unit, index))}
     flow, roots = stage_flow(unit, gate, facts.attempts, rounds), facts.host_roots
-    history = unit_history.unit_history(
-        unit, rounds, flow, runs=facts.runs, review=unit["specialist_review"], max_retries=facts.meta.get("max_retries"),
-        index=unit_history.shared(facts.cards, facts.runs, facts.receipts) if index is None else index)
+    history = unit_history.unit_history(unit, rounds, flow, runs=facts.runs, review=unit["specialist_review"],
+                                        max_retries=facts.meta.get("max_retries"), index=index)
     key = served_text(unit["key"], roots=roots)
     merge_gate = _merge_gate(unit, gate, facts)
     gate_state = merge_state(unit, gate, flow[2]["status"], bool(merge_gate and merge_gate["ready_to_land"]),

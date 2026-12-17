@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from functools import cached_property
-from collections.abc import Mapping
+from collections.abc import Mapping, Set as AbstractSet
 from typing import Any, Optional, Sequence
 
 from ..foundation.validators import FULL_SHA_RE
@@ -207,19 +207,23 @@ def _build_stage(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tupl
     return (status, *attempts_span(builds[-1:], attempts, status == "running"))
 
 
-def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
+def fold_verify(verify: Sequence[Card], tones: AbstractSet[Optional[str]], hold: Any = None) -> str:
+    """The fail-closed AI Verification fold of check Cards and their governing verdict ``tones`` (``hold``: a Panel
+    hold): ``running`` while any runs, then ``fail`` > ``warn``; ``pass`` once every Card is done and nothing holds,
+    else ``pending``."""
     if any(c.get("status") == "running" for c in verify):
         return "running"
-    if unit["countersigned"]:
-        return "warn"
-    tones = {verdict_tone(c.get("verdict")) for c in verify if not is_superseded_verdict(c, unit["cards"])}
-    if unit["panel_hold"] == "reject" or "reject" in tones or any(CARD_STAGE.get(str(c.get("status"))) == "fail"
-                                                                    for c in verify):
+    if hold == "reject" or "reject" in tones or any(CARD_STAGE.get(str(c.get("status"))) == "fail" for c in verify):
         return "fail"
-    if unit["panel_hold"] == "inconclusive" or "warn" in tones:
+    if hold == "inconclusive" or "warn" in tones:
         return "warn"
-    done = all(c.get("status") == "done" for c in verify)
-    return "pass" if done and not unit["panel_hold"] else "pending"
+    return "pass" if all(c.get("status") == "done" for c in verify) and not hold else "pending"
+
+
+def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
+    tones = {verdict_tone(c.get("verdict")) for c in verify if not is_superseded_verdict(c, unit["cards"])}
+    status = fold_verify(verify, tones, unit["panel_hold"])
+    return "warn" if unit["countersigned"] and status != "running" else status
 
 
 def _ai_stage(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], attempts: Mapping[str, Attempt]

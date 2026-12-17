@@ -33,8 +33,8 @@ from ..foundation.vocabulary import (
 )
 from .audit import (
     ACTIVE_DV_SQL,
-    RECEIPT_DECISIONS,
     GateKey,
+    active_receipt_rows,
     audit_trail_evidence,
     audit_trail_on_conn,
     extract_merged_pr,
@@ -930,17 +930,9 @@ def mechanical_verify_from_trail(
     names) and `scrub_public`-cleaned; barrier-tainted workstreams are omitted and tainted values redacted.
     Strictly read-only (``mode=ro``): an absent or unreadable `trail.db` yields ``{}`` and is never created.
     """
-    wanted = [t for t in wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
-    if not wanted:
-        return {}
     path = resolve_db_path(db_path)
-    rows = read_rows_ro(
-        path,
-        ACTIVE_DV_SQL.format(decisions=RECEIPT_DECISIONS,
-                              where=f"AND d.{{ws}} IN ({','.join('?' for _ in wanted)})"),
-        [*MECHANICAL_VERIFY_DECISIONS, *wanted], conn,
-    )
-    if rows is None:
+    wanted, rows = active_receipt_rows(workstreams, path, conn)
+    if not wanted or rows is None:
         return {}
     spawns = _fast_path_spawns(path, wanted, conn)
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}

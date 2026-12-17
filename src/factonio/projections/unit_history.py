@@ -3,8 +3,8 @@
 
 Nothing is re-decided here: the Build Retry budget is `verification.panel.summarize_unit_retries`, rounds are
 `unit_rounds`, receipt scope, status and live precedence are `holds.unit_checks` (whose receipt governs the current
-round), the current round's stages are `stage_flow` and specialist results are the served `specialist_review`. This
-module only folds those decisions into display history.
+round only when attributable to it, `current_checks`), the current round's stages are `stage_flow` and specialist
+results are the served `specialist_review`. This module only folds those decisions into display history.
 """
 
 from __future__ import annotations
@@ -17,9 +17,9 @@ from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import duration_or_none
 from ..metrics.workstream_summary import chrono_key, norm_phase, ts_seconds, verdict_tone
 from ..metrics.workstream_summary.core import num_or_zero
-from ..metrics.workstream_summary.holds import receipt_status, unit_receipts
+from ..metrics.workstream_summary.holds import receipt_status, unit_checks, unit_receipts
 from ..verification.panel import summarize_unit_retries
-from .workstream_units import CARD_STAGE, CHECK_STAGE, QUEUED, Card, mv_receipt, round_verdicts
+from .workstream_units import CARD_STAGE, CHECK_STAGE, QUEUED, Card, fold_verify, mv_receipt, round_verdicts
 
 Run = Mapping[str, Any]  # one kanban run of a Card: ``started_at``, ``ended_at``, ``outcome`` (+ budget evidence)
 Runs = Mapping[str, Sequence[Run]]  # card id -> its runs, oldest first
@@ -35,8 +35,10 @@ RUN_WORDS: dict[str, tuple[str, str]] = {
 }
 RUN_ENDED: tuple[str, str] = ("Ended", "muted")  # an unknown or unrecorded outcome
 _FORMAL = frozenset({"pass", "fail", "skipped"})
-_REVIEWER_MARKS = {"reject": "fail", "crashed": "fail", "malformed": "fail", "inconclusive": "warn",
-                   "pending": "running"}
+# Round mark of one required reviewer state (any other state fails closed); unavailable evidence never reads as pass.
+_REVIEWER_MARKS = {"pass": None, "pending": "running", "reject": "fail", "crashed": "fail", "malformed": "fail",
+                   "inconclusive": "warn", "stale": "warn", "missing": "warn", "not_started": "warn"}
+_CLEARED_REVIEWS = frozenset({"pass", "countersigned", "not_applicable"})
 
 
 def _epoch(value: Any) -> Optional[float]:
@@ -108,6 +110,17 @@ def _round_starts(rounds: Sequence[Sequence[Card]]) -> list[float]:
             for rnd in rounds]
 
 
+def _round_of(receipt: Mapping[str, Any], starts: Sequence[float]) -> Optional[int]:
+    """The round whose Build window holds the receipt's time; ``None`` without a time or before every Build."""
+    at = ts_seconds(receipt.get("ts"))
+    return max((i for i, start in enumerate(starts) if at is not None and start <= at), default=None)
+
+
+def _fits(receipt: Mapping[str, Any], heads: frozenset[str]) -> bool:
+    """At one of the round's recorded heads; any head only while the round records none."""
+    return not heads or str(receipt.get("head_sha") or "").lower() in heads
+
+
 def _attributed(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], receipts: Sequence[Mapping[str, Any]]
                 ) -> list[list[Mapping[str, Any]]]:
     """The Unit's recorded receipts (oldest first) per round: scoped to its repository and target, inside the
@@ -115,26 +128,37 @@ def _attributed(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], recei
     starts, heads = _round_starts(rounds), [card_heads(rnd) for rnd in rounds]
     out: list[list[Mapping[str, Any]]] = [[] for _ in rounds]
     for receipt in unit_receipts(unit.get("check_scope") or {}, receipts):
-        at = ts_seconds(receipt.get("ts"))
-        index = max((i for i, start in enumerate(starts) if at is not None and start <= at), default=None)
-        if receipt.get("live") is True or index is None:
-            continue
-        if heads[index] and str(receipt.get("head_sha") or "").lower() not in heads[index]:
-            continue
-        out[index].append(receipt)
+        index = _round_of(receipt, starts)
+        if receipt.get("live") is not True and index is not None and _fits(receipt, heads[index]):
+            out[index].append(receipt)
     return out
+
+
+def current_checks(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]],
+                   receipts: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """The Unit's `unit_checks` when its receipt (live run included) is attributable to the current round under the
+    `_attributed` scope, Build window and head rules, else decided from that round's newest attributed recorded
+    receipt; ``None`` without one (unmatched or ambiguous evidence is absent, never borrowed from another revision)."""
+    if not rounds:
+        return None
+    scope, receipt, last = unit.get("check_scope") or {}, mv_receipt(unit), len(rounds) - 1
+    if unit["checks"] and unit_receipts(scope, [receipt]) and _round_of(receipt, _round_starts(rounds)) == last \
+            and _fits(receipt, card_heads(rounds[last])):
+        return dict(unit["checks"])
+    attributed = _attributed(unit, rounds, receipts)[last]
+    return unit_checks({**scope, "cards": unit["cards"]}, attributed[-1:]) if attributed else None
 
 
 def round_mechanical(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]],
                      receipts: Sequence[Mapping[str, Any]]) -> list[Optional[dict[str, Any]]]:
-    """Each round's `MechanicalRoundV2`: its governing receipt (the current round's is exactly the `unit_checks`
+    """Each round's `MechanicalRoundV2`: its governing receipt (the current round's is exactly the `current_checks`
     receipt, live run included; an earlier round's its newest attributed one) with the attributed receipts it
     replaced, oldest first; ``None`` without attributable evidence."""
-    found, current = _attributed(unit, rounds, receipts), mv_receipt(unit)
+    found, current = _attributed(unit, rounds, receipts), current_checks(unit, rounds, receipts)
     out: list[Optional[dict[str, Any]]] = []
     for index, attributed in enumerate(found):
         last = index == len(found) - 1
-        governing = (current or None) if last else (attributed[-1] if attributed else None)
+        governing = (current["receipt"] if current else None) if last else (attributed[-1] if attributed else None)
         if governing is None:
             out.append(None)
             continue
@@ -164,36 +188,42 @@ def verify_state(rnd: Sequence[Card], superseded: frozenset[str]) -> str:
     verify = [c for c in rnd if norm_phase(c) != "build" and str(c.get("id")) not in superseded]
     if not verify:
         return "pending"
-    if any(c.get("status") == "running" for c in verify):
-        return "running"
     tones = {verdict_tone(v) for v in round_verdicts(verify, rnd).values()}
-    if "reject" in tones or any(CARD_STAGE.get(str(c.get("status"))) == "fail" for c in verify):
-        return "fail"
-    if "warn" in tones:
-        return "warn"
-    return "pass" if tones == {"pass"} and all(c.get("status") == "done" for c in verify) else "pending"
+    status = fold_verify(verify, tones)
+    return "pending" if status == "pass" and tones != {"pass"} else status  # a settled pass needs a passing verdict
+
+
+def _review_mark(reviewers: Any, state: Any = None) -> Optional[str]:
+    """The required reviewers' fold (``running`` > ``fail`` > ``warn``; ``None`` once all passed or none is
+    required); a served current decision (``state``) that is not cleared never reads as passed."""
+    marks = [_REVIEWER_MARKS.get(str(r.get("state")), "fail") for r in reviewers or ()
+             if isinstance(r, Mapping) and r.get("role") == "required"]
+    mark = next((s for s in ("running", "fail", "warn") if s in marks), None)
+    return mark or (None if state is None or state in _CLEARED_REVIEWS else "warn")
 
 
 def specialist_marks(review: Optional[Mapping[str, Any]], rounds: Sequence[Sequence[Card]]) -> list[Optional[str]]:
     """Per Build round, the required specialist result of the newest specialist round reviewing one of its heads
-    (``running`` / ``fail`` / ``warn``; a countersigned current review never reads ``fail``); ``None`` otherwise.
-    Advisory reviewers never count."""
+    (``running`` / ``fail`` / ``warn``: every non-passing required state counts; a countersigned current review never
+    reads ``fail``); ``None`` otherwise. The served current decision correlates by the head it is pinned to (else its
+    round's) and, pinned to no head while not cleared, governs the current round. Advisory reviewers never count."""
     out: list[Optional[str]] = [None] * len(rounds)
-    if not review:
+    if not review or not rounds:
         return out
     heads = [card_heads(rnd) for rnd in rounds]
-    reviewed = [(review.get("round"), review.get("reviewers"), review.get("state") == "countersigned")]
-    reviewed += [(h, h.get("reviewers"), False) for h in review.get("history") or () if isinstance(h, Mapping)]
+    pin = review.get("head_sha") or (review.get("round") or {}).get("head_sha")
+    reviewed = [(pin, _review_mark(review.get("reviewers"), review.get("state")), review.get("state") == "countersigned")]
+    reviewed += [(h.get("head_sha"), _review_mark(h.get("reviewers")), False)
+                 for h in review.get("history") or () if isinstance(h, Mapping)]
     done: set[int] = set()
-    for meta, reviewers, countersigned in reviewed:
-        head = str((meta or {}).get("head_sha") or "").lower()
+    for position, (sha, mark, countersigned) in enumerate(reviewed):
+        head = str(sha or "").lower()
         index = next((i for i in range(len(rounds) - 1, -1, -1) if head and head in heads[i]), None)
+        if index is None and position == 0 and not head and mark is not None:
+            index = len(rounds) - 1  # an unpinned, uncleared current decision still holds the current round
         if index is None or index in done:
             continue
         done.add(index)
-        states = [_REVIEWER_MARKS.get(str(r.get("state"))) for r in reviewers or ()
-                  if isinstance(r, Mapping) and r.get("role") == "required"]
-        mark = next((s for s in ("running", "fail", "warn") if s in states), None)
         out[index] = "warn" if countersigned and mark == "fail" else mark
     return out
 
