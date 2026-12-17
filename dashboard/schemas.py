@@ -18,8 +18,7 @@ __all__ = [
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
     "InsightsPhaseDuration", "InsightsResponse", "InsightsPerformancePoint", "InsightsPerformanceSeries",
     "InsightsPerformance", "InsightsPerformanceResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
-    "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2",
-    "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
+    "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2", "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
     "CountersignV2", "SpecialistReviewerV2", "SpecialistRoundV2", "SpecialistHistoryV2", "SpecialistReviewV2", "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2",
     "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse", "EvidenceDraftFlagV2",
@@ -465,7 +464,6 @@ class TrailDecisionResponseV2(_Wire):
 
     ok: bool; decision: LedgerItem; replayed: bool
 
-
 # `POST /v2/trail/evidence-draft` (read-only): grounded rows only, every ``value`` literally in its ``quote``.
 class EvidenceDraftRequest(_Wire): decision_id: str
 class EvidenceDraftRowV2(_Wire): key: str; value: str; source: str; ref: str; quote: str; confidence: Literal["high", "medium", "low"]
@@ -476,7 +474,6 @@ class DraftModelV2(_Wire): slot: str; model_short: str
 class EvidenceDraftResponse(_Wire):
     decision_id: str; status: Literal["drafted", "partial", "nothing_found"]; closes_finding: bool; draft: EvidenceDraftV2
     unverified: list[UnverifiedClaimV2]; sources: list[DraftSourceV2]; model: Optional[DraftModelV2]
-
 
 # --- /v2 insights -----------------------------------------------------------------------------------------------
 
@@ -540,7 +537,6 @@ class InsightsPerformanceResponse(InsightsResponse):
         if any([(p.start_ms, p.end_ms) for p in s.points] != spans for s in self.performance.series):
             raise ValueError("performance points must share the quality bucket bounds")
         return self
-
 
 # --- /v2 workstreams ------------------------------------------------------------------------------------------
 
