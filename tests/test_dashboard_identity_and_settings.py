@@ -1071,7 +1071,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
     CAPABILITIES = ("arena_evaluate", "countersign", "harness_approve", "harness_audit", "land_change",
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
-                    "repo_settings", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
+                    "repo_settings", "retry_decision", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
                     "v2_refresh", "v2_repos", "v2_trail", "v2_trail_decisions", "v2_workstreams",
                     "workstream_archive", "workstream_done", "workstream_pause", "workstream_report", "workstream_resume")
