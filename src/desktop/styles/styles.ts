@@ -1063,6 +1063,7 @@ ${IDLE}::after {
 .fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
 .fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
 .fc2-rl > .fc2-spine-step { justify-self: center; height: 16px; }
+.fc2-rl-l { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .fc2-rl b { color: var(--fc2-fg-0); font-weight: 500; }
 .fc2-rl-w { color: var(--fc2-fg-0); }
 .fc2-rl[data-tone="idle"] .fc2-rl-w { color: var(--fc2-fg-1); }

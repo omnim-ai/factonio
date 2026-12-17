@@ -69,13 +69,14 @@ export function RetryMark({ r, label }: { r: RetryLimitV2; label: string | null 
   return <span className="fc2-spine-step" data-tone={v.glyphTone} data-state={r.state}><Glyph kind={v.glyph} label={label} /></span>
 }
 
-/** A closed Unit's one 18 px head line under its retry line: mark, name and the served label. */
+/** A closed Unit's one 18 px head line under its retry line: mark, name and the served label, cut with an ellipsis
+ * when the pane is too narrow (its text and title stay in full). */
 export function RetryHeadLine({ unit }: { unit: UnitSummaryV2 }) {
   const r = servedRetry(unit)
   if (r === null) return null
-  return <p className="fc2-rl" data-part="retry-limit" data-state={r.state} data-tone={retryView(r).tone}>
+  return <p className="fc2-rl" data-part="retry-limit" data-state={r.state} data-tone={retryView(r).tone} title={`${RETRY_NAME} \u00b7 ${r.label}`}>
     <RetryMark key="g" r={r} label={null} />
-    <span key="t"><b key="n">{RETRY_NAME}</b>{' \u00b7 '}<span key="w" className="fc2-rl-w">{r.label}</span></span>
+    <span key="t" className="fc2-rl-l"><b key="n">{RETRY_NAME}</b>{' \u00b7 '}<span key="w" className="fc2-rl-w">{r.label}</span></span>
   </p>
 }
 

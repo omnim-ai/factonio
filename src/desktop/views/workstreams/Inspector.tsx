@@ -29,7 +29,7 @@ import { useTaxonomy, useWorkstreamDetail } from './data'
 import { PauseBlock, PauseButton, PausedNote, usePausePanel } from './PauseSummary'
 import type { PausePanel } from './PauseSummary'
 import type { Go, WsRoute } from './route'
-import { RetryDecisionBlock } from './RetryDecision'
+import { DECISION_KIND, RetryDecisionBlock } from './RetryDecision'
 import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
 import { SpecialistReviews } from './SpecialistReviews'
@@ -230,13 +230,15 @@ function ReviewsPointer({ ctx, item, acts, onReviews }: { ctx: PluginContext; it
   </div>
 }
 
-interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined; onReviews: () => void }
+interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined
+  retry: InboxItemV2 | undefined; onReviews: () => void }
 
-/** The action block of a unit (its served actions; a Retry-limit decision that needs you: its own block) or of a
- * workstream (whose served actions live in the Design step). */
-function UnitAction({ ctx, detail, unit, item, onReviews }: UnitActionProps) {
-  if (unit !== null && item?.needs_you === true && item.kind === RETRY_KIND) {
-    return <RetryDecisionBlock ctx={ctx} item={item} unit={unit} actions={unit.actions.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
+/** The action block of a unit (its served actions; a Retry-limit decision, served on the unit or needing you in the
+ * inbox (`retry`): its own block, whatever the inbox read's state) or of a workstream (whose served actions live in
+ * the Design step). */
+function UnitAction({ ctx, detail, unit, item, retry, onReviews }: UnitActionProps) {
+  if (unit !== null && (retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
+    return <RetryDecisionBlock ctx={ctx} item={retry} unit={unit} actions={unit.actions.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
   }
   return <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} onReviews={onReviews} />
 }
@@ -375,6 +377,7 @@ function InspectorContent({ ctx, detail, route, go }: ContentProps) {
   // The unit's served need names its item; else its first item in the served order.
   const item = items.find(i => unit?.need != null && i.id === unit.need.item_id)
     ?? items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
+  const retry = unit === null ? undefined : items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
   const steps = stepsOf(framing, unit)
   const stage = selectedStage(steps, route.stage, featuredOf(unit))
@@ -383,7 +386,7 @@ function InspectorContent({ ctx, detail, route, go }: ContentProps) {
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
     <Header key="h" ctx={ctx} detail={detail} unit={unit} panel={panel} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
-    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} onReviews={onReviews} />}
+    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} onReviews={onReviews} />}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
       ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} labels={unitStageLabels(taxonomy)} />

@@ -7,6 +7,8 @@ import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
 
+const { contextMapFor } = await import('../api/locks')
+
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
 
@@ -244,7 +246,7 @@ describe('Inspector', () => {
     const btn = get(row, byAttr('data-action', 'open-confirm'))
     expect([btn.props['disabled'], btn.props['className'], normText(row)]).toEqual([true, 'fc2-btn', expect.stringContaining('No complete fix inventory.')])
     serve({ state: 'assessment', status: 'running', label: 'Running', sentence: 'It reviews why 9 Retries did not pass.', featured: true, assessment: { ...ASSESSMENT, card: card('t_a', 'assess', { status: 'running', anchor_epoch_ms: NOW - 80_000 }), outcome: null, outcome_label: null, why: null, recommendation: null, inventory: [] }, decision: null, amendment: null },
-      [{ ...ITEM_ROW, needs_you: false, lane: 'handled', actions: [], intervention: null, lane_reason: 'The Retry assessment is running. You decide what happens next when it finishes.' }], { need: null })
+      [{ ...ITEM_ROW, needs_you: false, lane: 'handled', actions: [], intervention: null, lane_reason: 'The Retry assessment is running. You decide what happens next when it finishes.' }], { need: null, actions: [] })
     m = page()
     tree = atLocation(INSPECT, () => again(m))
     expect(find(tree, n => n.props['data-part'] === 'choices')).toBeNull()
@@ -263,4 +265,111 @@ describe('Inspector', () => {
     tree = atLocation(`${INSPECT}&stage=retry_limit`, () => again(m))
     expect(normText(stagePanel(tree))).toBe('Retry assessment Reconciling. A newer step.')
   })
+})
+
+/** `serve`, with the page's global inbox read answering `answer` (loading, failed) instead of its items. */
+function serveInbox(retry: unknown, answer: QueryResult, o: Rec = {}) {
+  serve(retry, [], o)
+  const v2 = env.queryData['v2'] as (q: Opts) => QueryResult
+  env.queryData = { v2: (q: Opts) => (q.queryKey.slice(2).join('/') === 'inbox/global' ? answer : v2(q)) }
+}
+const OWNER = { ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: null }
+const posts = (m: Mounted) => m.posts().filter(p => p.path === '/retry-decision')
+const held = (tree: unknown) => find(decide(tree), n => n.props['data-part'] === 'held')?.node ?? null
+const offered = (tree: unknown) => CHOICES.filter(c => get(choiceRow(tree, c), byAttr('data-action', 'open-confirm')).props['disabled'] !== true)
+const write = (tree: unknown, text: string) => (get(decide(tree), n => n.type === 'textarea').props['onChange'] as (e: unknown) => void)({ target: { value: text } })
+/** Open `c`'s confirm form, type `text`, Confirm. */
+function decideOn(m: Mounted, c: string, text: string) {
+  fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
+  write(again(m), text)
+  fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
+}
+
+describe('Inspector decision: one assessment snapshot', () => {
+  test('an inbox item naming another assessment Card holds every choice with a plain reason and posts nothing', async () => {
+    const next = ACTIONS.map(a => ({ ...a, pins: { ...a.pins, assessment_card_id: 't_new_cycle' } }))
+    serve(OWNER, [{ ...ITEM_ROW, card_id: 't_new_cycle', actions: next }])
+    const m = page(() => ({ ok: true }))
+    const tree = atLocation(INSPECT, () => again(m))
+    expect([offered(tree), normText(held(tree))]).toEqual([[], 'The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.'])
+    fire(find(choiceRow(tree, 'complete_fix'), byAttr('data-action', 'open-confirm')))
+    expect(find(decide(again(m)), n => n.type === 'textarea')).toBeNull()
+    for (let i = 0; i < 3; i++) await tick()
+    expect(posts(m).length).toBe(0)
+  })
+
+  test('a matching inbox item that disables a choice the late Unit detail still enables holds every choice', () => {
+    const fresh = [choice('complete_fix', { enabled: false, disabled_reason: 'No complete fix inventory.' }), ...ACTIONS.slice(1)]
+    serve(OWNER, [{ ...ITEM_ROW, actions: fresh }])
+    const m = page()
+    const tree = atLocation(INSPECT, () => again(m))
+    expect([offered(tree), normText(held(tree))]).toEqual([[], 'The Unit and the inbox disagree on which choices are available. No choice is offered until both reads agree.'])
+  })
+
+  test('a retained inbox item of the previous assessment lends the new one no recommendation', () => {
+    const b = { ...ASSESSMENT, card: card('t_b_cycle', 'assess'), outcome: 'different_approach', outcome_label: 'A different approach', recommendation: 'Move the handoff.' }
+    const bActions = ACTIONS.map(a => ({ ...a, pins: { ...a.pins, assessment_card_id: 't_b_cycle' } }))
+    serve({ ...DECIDE, assessment: b, decision: null, amendment: null }, [ITEM_ROW], { actions: bActions })
+    const m = page()
+    const tree = atLocation(INSPECT, () => again(m))
+    const block = normText(get(tree, n => n.props['aria-label'] === 'Owner action'))
+    expect(block).not.toContain('Recommended by the Retry assessment')
+    expect(block).not.toContain('Authorize one narrow Build.')
+    expect(findAll(decide(tree), hasCls('fc2-btn--pri')).length).toBe(0)
+    expect(normText(held(tree))).toContain('name different Retry assessments')
+  })
+
+  test('without the inbox (loading, failed) the choices still render through the one assessment block, never the generic action control', () => {
+    for (const answer of [LOADING, { data: undefined, isLoading: false, isError: true, error: new Error('down') }]) {
+      serveInbox(OWNER, answer)
+      const m = page()
+    const tree = atLocation(INSPECT, () => again(m))
+      expect(offered(tree)).toEqual(CHOICES)
+      expect(findAll(tree, n => n.props['data-kind'] === 'record_retry_decision').length).toBe(findAll(decide(tree), n => n.props['data-kind'] === 'record_retry_decision').length)
+      expect(normText(decide(tree))).not.toContain('Recommended by the Retry assessment')
+    }
+  })
+
+  test('the inbox arriving during a pending decision keeps its form and lock: a second choice cannot post', async () => {
+    serveInbox(OWNER, LOADING)
+    let finish: (v: unknown) => void = () => {}
+    const m = page(() => new Promise(resolve => { finish = resolve }))
+    atLocation(INSPECT, () => again(m))
+    decideOn(m, 'complete_fix', 'My in-flight decision.')
+    await tick()
+    serve(OWNER)
+    const tree = again(m)
+    expect(findAll(decide(tree), n => n.type === 'textarea').map(h => h.node.props['value'])).toEqual(['My in-flight decision.'])
+    expect(get(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')).props['disabled']).toBe(true)
+    fire(find(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')))
+    fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
+    expect(posts(m).length).toBe(1)
+    finish({ ok: true })
+    for (let i = 0; i < 5; i++) await tick()
+  })
+
+  test('a recorded decision offers no choice while stale reads still serve them, across a remount, until a read shows it consumed', async () => {
+    serveInbox(OWNER, LOADING)
+    const m = page(() => ({ ok: true, decision_id: 'd1', choice: 'complete_fix', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' }))
+    atLocation(INSPECT, () => again(m))
+    decideOn(m, 'complete_fix', 'My decision.')
+    for (let i = 0; i < 5; i++) await tick()
+    let tree = again(m)
+    expect([normText(held(tree)), find(decide(tree), byAttr('data-action', 'open-confirm'))]).toEqual(['Your decision is recorded. The Unit refreshes in a moment.', null])
+    serve(OWNER)  // the inbox arrives, still stale: the block remounts inside the intervention card
+    tree = again(m)
+    expect([normText(held(tree)), find(decide(tree), byAttr('data-action', 'open-confirm'))]).toEqual(['Your decision is recorded. The Unit refreshes in a moment.', null])
+    expect(posts(m).length).toBe(1)
+    const consumed = ACTIONS.map(a => ({ ...a, enabled: false, disabled_reason: 'A decision is already recorded on this Retry assessment.' }))
+    serve(OWNER, [], { actions: consumed })
+    tree = again(m)
+    expect([held(tree), offered(tree)]).toEqual([null, []])
+  })
+})
+
+test('contextMapFor: one map per plugin context, created on first use and shared by every later caller', () => {
+  const registry = new WeakMap<object, Map<string, number>>()
+  const [a, b] = [{}, {}]
+  contextMapFor(registry, a).set('k', 1)
+  expect([contextMapFor(registry, a).get('k'), contextMapFor(registry, b).get('k'), registry.get(a) === contextMapFor(registry, a)]).toEqual([1, undefined, true])
 })

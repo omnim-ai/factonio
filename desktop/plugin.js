@@ -1516,6 +1516,7 @@ ${IDLE}::after {
 .fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
 .fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
 .fc2-rl > .fc2-spine-step { justify-self: center; height: 16px; }
+.fc2-rl-l { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .fc2-rl b { color: var(--fc2-fg-0); font-weight: 500; }
 .fc2-rl-w { color: var(--fc2-fg-0); }
 .fc2-rl[data-tone="idle"] .fc2-rl-w { color: var(--fc2-fg-1); }
@@ -2382,12 +2383,16 @@ class PendingLocks extends Emitter {
     this.emit();
   }
 }
-function storeFor(registry, ctx, kind, make) {
-  let kinds = registry.get(ctx);
-  if (kinds === undefined) {
-    kinds = new Map;
-    registry.set(ctx, kinds);
+function contextMapFor(registry, ctx) {
+  let m = registry.get(ctx);
+  if (m === undefined) {
+    m = new Map;
+    registry.set(ctx, m);
   }
+  return m;
+}
+function storeFor(registry, ctx, kind, make) {
+  const kinds = contextMapFor(registry, ctx);
   let store = kinds.get(kind);
   if (store === undefined) {
     store = make();
@@ -12809,12 +12814,14 @@ function RetryHeadLine({ unit }) {
     "data-part": "retry-limit",
     "data-state": r.state,
     "data-tone": retryView(r).tone,
+    title: `${RETRY_NAME} · ${r.label}`,
     children: [
       /* @__PURE__ */ jsx49(RetryMark, {
         r,
         label: null
       }, "g"),
       /* @__PURE__ */ jsxs42("span", {
+        className: "fc2-rl-l",
         children: [
           /* @__PURE__ */ jsx49("b", {
             children: RETRY_NAME
@@ -15239,31 +15246,46 @@ function StagePanel({ stage, title, framing, designItem, ...p }) {
 import { jsx as jsx57, jsxs as jsxs50 } from "react/jsx-runtime";
 var DECISION_KIND = "record_retry_decision";
 var LOCK = "retry-decision";
+var RECORDED = "retry-decision-recorded";
 var TRAIL_NOTICE = "Your decision is recorded once on the Decision Trail and cannot be changed.";
 var RECOMMENDED = "Recommended by the Retry assessment.";
+var OTHER_ASSESSMENT = "The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.";
+var DISAGREE = "The Unit and the inbox disagree on which choices are available. No choice is offered until both reads agree.";
+var AWAITING = "Your decision is recorded. The Unit refreshes in a moment.";
+var cardOf = (a) => String(a.pins["assessment_card_id"] ?? "");
+var choiceOf = (a) => String(a.pins["choice"] ?? "");
+var domSafe2 = (s) => s.replace(/[^A-Za-z0-9_-]+/g, "-");
+var availability = (acts) => new Map(acts.filter((a) => a.kind === DECISION_KIND).map((a) => [choiceOf(a), a.enabled]));
+function sameAvailability(a, b) {
+  return [...a.keys(), ...b.keys()].every((k) => (a.get(k) ?? false) === (b.get(k) ?? false));
+}
+var names = (item, card) => item !== undefined && card !== "" && item.card_id === card;
+function heldReason(choices, card, item) {
+  if (choices.some((a) => cardOf(a) !== card))
+    return OTHER_ASSESSMENT;
+  if (item === undefined)
+    return null;
+  if (!names(item, card))
+    return OTHER_ASSESSMENT;
+  return sameAvailability(availability(choices), availability(item.actions)) ? null : DISAGREE;
+}
+function retrySnapshot(unit, item) {
+  const choices = unit.actions.filter((a) => a.kind === DECISION_KIND);
+  const card = servedRetryDetail(unit)?.assessment?.card.id ?? "";
+  const recommended = names(item, card) ? item.intervention?.recommendation?.option_id ?? null : null;
+  return { card, choices, held: heldReason(choices, card, item), recommended };
+}
 var EMPTY2 = { open: null, text: {} };
 var drafts = new WeakMap;
-function draftsOf(ctx) {
-  let m = drafts.get(ctx);
-  if (m === undefined) {
-    m = new Map;
-    drafts.set(ctx, m);
-  }
-  return m;
-}
 function useDraft(ctx, card) {
-  const [draft, setDraft] = useState(() => draftsOf(ctx).get(card) ?? EMPTY2);
+  const [draft, setDraft] = useState(() => contextMapFor(drafts, ctx).get(card) ?? EMPTY2);
   const set = (next) => {
-    draftsOf(ctx).set(card, next);
+    contextMapFor(drafts, ctx).set(card, next);
     setDraft(next);
   };
   return [draft, set];
 }
-var cardOf = (a) => String(a.pins["assessment_card_id"] ?? "");
-var choiceOf = (a) => String(a.pins["choice"] ?? "");
-var cardKey = (choices) => choices[0] === undefined ? "" : cardOf(choices[0]);
-var domSafe2 = (s) => s.replace(/[^A-Za-z0-9_-]+/g, "-");
-function ChoiceRow({ a, recommended, busy, onOpen, focus }) {
+function ChoiceRow({ a, recommended, locked, onOpen, focus }) {
   const ref = useFocusWhen(focus);
   const id = `fc2-ra-${domSafe2(choiceOf(a))}`;
   const reason = a.enabled ? null : /* @__PURE__ */ jsx57("p", {
@@ -15285,8 +15307,8 @@ function ChoiceRow({ a, recommended, busy, onOpen, focus }) {
         "data-action": "open-confirm",
         "aria-expanded": "false",
         "aria-describedby": a.enabled ? id : `${id} ${id}-why`,
-        disabled: !a.enabled || busy,
-        "aria-busy": busy ? "true" : "false",
+        disabled: !a.enabled || locked,
+        "aria-busy": locked ? "true" : "false",
         onClick: onOpen,
         children: a.label
       }, "b"),
@@ -15368,16 +15390,19 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
 function useSubmit(ctx, card) {
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, LOCK);
+  const recorded = usePendingLocks(ctx, RECORDED);
   const refusals = useRefusals(ctx, LOCK);
   const [fields, setFields] = useState({});
   const submit = async (a, values) => {
-    if (!locks.claim(card))
+    if (recorded.has(card) || !locks.claim(card))
       return false;
     refusals.set(card, null);
     try {
       const out = await actionExecutorFor(ctx).run(a, values, client);
-      if (out.ok)
+      if (out.ok) {
+        recorded.claim(card);
         return true;
+      }
       if ("skipped" in out)
         return false;
       if (out.fields !== undefined)
@@ -15389,16 +15414,20 @@ function useSubmit(ctx, card) {
       locks.release(card);
     }
   };
-  return { busy: locks.has(card), error: refusals.get(card), fields, setFields, submit };
+  return { busy: locks.has(card), recorded: recorded.has(card), error: refusals.get(card), fields, setFields, submit };
 }
-function RetryChoices({ ctx, choices, recommended }) {
-  const card = cardKey(choices);
+function RetryChoices({ ctx, snap }) {
+  const { card, choices, held, recommended } = snap;
   const [draft, setDraft] = useDraft(ctx, card);
   const s = useSubmit(ctx, card);
   const [moved, setMoved] = useState({ to: "", n: 0 });
-  const open = choices.find((a) => a.enabled && actionId(a) === draft.open);
+  const awaiting = s.recorded && choices.some((a) => a.enabled);
+  const offered = held === null && !s.recorded;
+  const open = offered ? choices.find((a) => a.enabled && actionId(a) === draft.open) : undefined;
   const move = (to) => setMoved((m) => ({ to, n: m.n + 1 }));
   const press = (a) => {
+    if (!offered || !a.enabled || s.busy)
+      return;
     setDraft({ ...draft, open: actionId(a) });
     s.setFields({});
     move(actionId(a));
@@ -15417,11 +15446,19 @@ function RetryChoices({ ctx, choices, recommended }) {
       move(actionId(a));
   };
   const focusFor = (to) => moved.to === to ? moved : undefined;
+  const note = awaiting ? AWAITING : held;
   return /* @__PURE__ */ jsxs50("div", {
     className: "fc2-ra-decide",
     "data-part": "choices",
+    "data-held": note === null ? undefined : "true",
     children: [
-      choices.map((a) => a === open ? /* @__PURE__ */ jsx57(ChoiceForm, {
+      note === null ? null : /* @__PURE__ */ jsx57("p", {
+        className: "fc2-note",
+        role: "status",
+        "data-part": "held",
+        children: note
+      }, "n"),
+      awaiting ? null : choices.map((a) => a === open ? /* @__PURE__ */ jsx57(ChoiceForm, {
         a,
         text: draft.text[actionId(a)] ?? "",
         busy: s.busy,
@@ -15435,7 +15472,7 @@ function RetryChoices({ ctx, choices, recommended }) {
       }, actionId(a)) : /* @__PURE__ */ jsx57(ChoiceRow, {
         a,
         recommended: recommended !== null && choiceOf(a) === recommended,
-        busy: s.busy,
+        locked: !offered || s.busy,
         onOpen: () => press(a),
         focus: focusFor(`back:${actionId(a)}`)
       }, actionId(a))),
@@ -15444,7 +15481,7 @@ function RetryChoices({ ctx, choices, recommended }) {
         role: "alert",
         children: s.error
       }, "e"),
-      /* @__PURE__ */ jsx57("p", {
+      awaiting ? null : /* @__PURE__ */ jsx57("p", {
         className: "fc2-help",
         "data-part": "effect",
         children: "Each choice asks for your reason and a confirmation before anything is recorded."
@@ -15452,11 +15489,10 @@ function RetryChoices({ ctx, choices, recommended }) {
     ]
   });
 }
-function Decide({ ctx, actions, recommended }) {
-  const choices = actions.filter((a) => a.kind === DECISION_KIND);
-  const other = actions.filter((a) => a.kind !== DECISION_KIND);
+function Decide({ ctx, snap, others }) {
+  const decides = snap.choices.length > 0 || snap.held !== null;
   return [
-    choices.length === 0 ? null : /* @__PURE__ */ jsxs50("section", {
+    decides ? /* @__PURE__ */ jsxs50("section", {
       className: "fc2-iv-sec fc2-ra-decide-sec",
       "data-sec": "Your decision",
       children: [
@@ -15466,12 +15502,11 @@ function Decide({ ctx, actions, recommended }) {
         }, "h"),
         /* @__PURE__ */ jsx57(RetryChoices, {
           ctx,
-          choices,
-          recommended
-        }, cardKey(choices))
+          snap
+        }, snap.card)
       ]
-    }, "d"),
-    other.length === 0 ? null : /* @__PURE__ */ jsxs50("div", {
+    }, "d") : null,
+    others.length === 0 ? null : /* @__PURE__ */ jsxs50("div", {
       className: "fc2-ra-other",
       "data-part": "other-actions",
       children: [
@@ -15481,36 +15516,41 @@ function Decide({ ctx, actions, recommended }) {
         }, "h"),
         /* @__PURE__ */ jsx57(Actions, {
           ctx,
-          actions: other
+          actions: others
         }, "a")
       ]
     }, "o")
   ];
 }
-function RetryDecisionBlock({ ctx, item, unit, actions }) {
-  const recommended = item.intervention?.recommendation?.option_id ?? null;
+var carded = (item, card) => names(item, card) && item.needs_you && item.intervention !== null ? item : undefined;
+function RetryDecisionBlock({ ctx, unit, item, actions }) {
+  const snap = retrySnapshot(unit, item);
+  const others = actions.filter((a) => a.kind !== DECISION_KIND);
+  const decide = /* @__PURE__ */ jsx57(Decide, {
+    ctx,
+    snap,
+    others
+  });
+  const card = carded(item, snap.card);
   const slot = {
     recommender: "The Retry assessment recommends",
     name: servedRetryDetail(unit)?.assessment?.outcome_label ?? null,
-    respond: (acts) => /* @__PURE__ */ jsx57(Decide, {
-      ctx,
-      actions: acts,
-      recommended
-    })
+    respond: () => decide
   };
+  const lane = card !== undefined || snap.choices.some((a) => a.enabled) ? "needs_you" : item?.lane;
   return /* @__PURE__ */ jsx57("div", {
     className: "fc2-insp-act",
-    "data-lane": "needs_you",
+    "data-lane": lane,
     "data-kind": RETRY_KIND,
     role: "region",
     "aria-label": "Owner action",
-    children: /* @__PURE__ */ jsx57(InterventionCard, {
+    children: card === undefined ? decide : /* @__PURE__ */ jsx57(InterventionCard, {
       ctx,
-      item,
+      item: card,
       variant: "insp",
       actions: () => actions,
       decision: slot
-    }, item.id)
+    }, card.id)
   });
 }
 
@@ -16068,11 +16108,11 @@ function ReviewsPointer({ ctx, item, acts, onReviews }) {
     ]
   });
 }
-function UnitAction({ ctx, detail, unit, item, onReviews }) {
-  if (unit !== null && item?.needs_you === true && item.kind === RETRY_KIND) {
+function UnitAction({ ctx, detail, unit, item, retry, onReviews }) {
+  if (unit !== null && (retry?.needs_you === true || unit.actions.some((a) => a.kind === DECISION_KIND))) {
     return /* @__PURE__ */ jsx59(RetryDecisionBlock, {
       ctx,
-      item,
+      item: retry,
       unit,
       actions: unit.actions.filter((a) => !IN_STAGE_PANEL.has(a.kind))
     });
@@ -16359,6 +16399,7 @@ function InspectorContent({ ctx, detail, route, go }) {
       go
     });
   const item = items.find((i) => unit?.need != null && i.id === unit.need.item_id) ?? items.find((i) => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key));
+  const retry = unit === null ? undefined : items.find((i) => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key);
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item);
   const steps = stepsOf(framing, unit);
   const stage = selectedStage(steps, route.stage, featuredOf(unit));
@@ -16392,6 +16433,7 @@ function InspectorContent({ ctx, detail, route, go }) {
         detail,
         unit,
         item,
+        retry,
         onReviews
       }, "act"),
       /* @__PURE__ */ jsx59(Stages, {
