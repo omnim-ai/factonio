@@ -360,6 +360,10 @@ STATIC_CAPTURES = {
     "sidebar": ("sidebar.html", 1100, 1760),
     "settings": ("settings.html", 980, 1660),
 }
+# target -> further committed captures (file name, harness page, viewport) written to docs/images beside `<target>.png`.
+PUBLISHED_EXTRA_CAPTURES = {
+    "dashboard": (("insights.png", "dashboard.html?tab=insights", 1440, 1160),),
+}
 # target -> QA-only variants (file name, harness page, viewport) written to --qa-dir, never docs/images.
 QA_STATIC_CAPTURES = {
     "sidebar": (
@@ -460,6 +464,10 @@ def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], q
             dest = out_dir / f"{target}.png"
             capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
             print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+    for name, page, width, height in (v for t in targets for v in PUBLISHED_EXTRA_CAPTURES.get(t, ())):
+        dest = out_dir / name
+        capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
+        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
     qa_variants = [v for t in targets for v in QA_STATIC_CAPTURES.get(t, ())] if qa_dir is not None else []
     for name, page, width, height in qa_variants:
         qa_dest = (qa_dir or out_dir) / name
