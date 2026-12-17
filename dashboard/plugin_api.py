@@ -823,9 +823,8 @@ def v2_insights(request: Request):
 
 @router.get("/v2/insights/detail")
 def v2_insights_detail(request: Request):
-    """One point of a ``performance`` series: its statistics, breakdowns and a page of contributors (``cursor``), or
-    one contributor (``key``), for the scope and ``snapshot`` served by ``GET /v2/insights?performance=1``. A changed
-    scoped selection is a ``409 stale_snapshot``, an unknown contributor a ``404 not_found``."""
+    """One point of a ``performance`` series (statistics, breakdowns, a ``cursor`` page of contributors) or one
+    contributor (``key``) of the ``snapshot`` scope served by ``GET /v2/insights?performance=1``."""
     insights = _projection_insights
     parsed, payload = _insights_request(request, insights.DETAIL_PARAMS, insights.parse_detail_query, insights.detail)
     model = _schemas.InsightsContributorResponse if parsed.key is not None else _schemas.InsightsDetailResponse

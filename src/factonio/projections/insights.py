@@ -622,7 +622,7 @@ def insights(range_key: str, repo_slug: Optional[str], now_ms: int, *, query: Op
 # Every request re-resolves the repository scope and re-builds the `cohort` at the snapshot's time cut from the
 # summary's `_paired` read (one transaction per store, the same bounded retry and 503); a snapshot whose digest (every
 # scoped observation with its detail-visible facets) no longer matches is stale. Precedence: malformed tokens (422),
-# then supersession (409, also for a choice that vanished: its choices digest moved), then choice membership,
+# then supersession (409, also for a choice that vanished: the scope digest moved), then choice membership,
 # point and cursor binding (422) and contributor membership (404). Call detail is read only for the one
 # selected, scoped run (`read_run_calls`, retention checked against the real clock) and must pair with the summary
 # the snapshot was built from.

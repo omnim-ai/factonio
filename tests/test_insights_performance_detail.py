@@ -487,7 +487,8 @@ class TestPerformanceDetailRoute(unittest.TestCase):
         self.assertEqual([self._get(**params, **extra).status_code for extra in reads], [200] * 3)
         if dimension == "phase":
             with _kanban_conn(self.db) as conn:
-                conn.execute("UPDATE tasks SET skills = ? WHERE id IN ('t1', 'many')", (json.dumps(["factonio:design"]),))
+                conn.execute("UPDATE tasks SET skills = ? WHERE id IN ('t1', 'many')",
+                             (json.dumps(["factonio:design"]),))
                 conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t1', 'updated', ?)",
                              (int(self.now),))
         else:

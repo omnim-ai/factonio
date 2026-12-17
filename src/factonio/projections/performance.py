@@ -504,8 +504,9 @@ def scope_digest(scope: Sequence[Any], window: Window, observations: Iterable[Ob
     runs of every phase and route, and receipts) with its facets, the ``(phase, route)`` choices of the runs ended by
     the cut and the call store status. A `snapshot` carries it so a detail read can tell a choice that vanished or a
     superseded scope (stale) from a choice the current scope never offered."""
-    raw = json.dumps([list(scope), window.edges[0][0], window.edges[-1][1], sorted({p for p, _ in choices}), sorted({r for _, r in choices}), calls_status,
-                      _digest_rows(window, observations, facets)], separators=(",", ":"))
+    raw = json.dumps([list(scope), window.edges[0][0], window.edges[-1][1], sorted({p for p, _ in choices}),
+                      sorted({r for _, r in choices}), calls_status, _digest_rows(window, observations, facets)],
+                     separators=(",", ":"))
     return hashlib.sha256(f"insights-scope\0{raw}".encode()).hexdigest()[:16]
 
 
