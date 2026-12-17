@@ -451,16 +451,24 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
     def test_later_specialist_pass_against_different_base_does_not_repaint_earlier_round(self):
         from datetime import datetime, timezone
 
-        for mode in ("pr", "local"):
-            with self.subTest(mode=mode):
+        for mode, variant in (("pr", "explicit-mismatch"), ("pr", "unknown-pr-base"),
+                              ("local", "explicit-mismatch"), ("local", "conflicting-sources"),
+                              ("local", "review-base-missing"), ("pr", "unreviewed-first-distinct-head"),
+                              ("local", "unreviewed-first-distinct-head")):
+            with self.subTest(mode=mode, variant=variant):
                 cards, field = [], ("local_target" if mode == "local" else "pr")
                 for i, base in enumerate(("main", "release")):
-                    ref = ({"repo": "acme/api", "branch": "topic", "head_sha": SHA, "base_branch": base}
-                           if mode == "local" else {**_pr(), "base_branch": base})
+                    if mode == "local":
+                        ref = {"repo": "acme/api", "branch": "topic", "head_sha": SHA, "base_branch": base}
+                    elif variant == "unknown-pr-base":
+                        ref = _pr()
+                    else:
+                        ref = {**_pr(), "base_branch": base}
+                    code_ref = {**ref, "base_branch": "release"} if variant == "conflicting-sources" and i == 0 else ref
                     bid = f"t_b{i}"
                     cards.extend([_card(bid, "build", "done", T0 + i * 1000, **{field: ref}),
                                   _card(f"t_c{i}", "verify-code", "done", T0 + i * 1000 + 100,
-                                        parents=[bid], verdict="pass", **{field: ref})])
+                                        parents=[bid], verdict="pass", **{field: code_ref})])
                 extra = {"target_mode": mode, "pr_number": 7 if mode == "pr" else None,
                          "branch": "topic" if mode == "local" else None}
                 recs = [{**_receipt(T0 + 140, decision="d_old"), **extra},
@@ -469,11 +477,20 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 key = "local:topic" if mode == "local" else "pr:acme/api#7"
                 before_rev = _decided("blocked", [_reviewer("sec", "required", "stale")])
                 before_rev["review"]["round"] = None
+                rev_base = None if variant == "review-base-missing" else "release"
                 after_rev = _decided("pass", [_reviewer("sec", "required", "pass")])
-                after_rev["target_base"] = "release"
+                after_rev["target_base"] = rev_base or "release"
                 after_rev["review"]["round"] = {
-                    **after_rev["review"]["round"], "base_branch": "release",
+                    **after_rev["review"]["round"], "base_branch": rev_base,
                     "ts": datetime.fromtimestamp(T0 + 1150, timezone.utc).isoformat()}
+                if variant == "unreviewed-first-distinct-head":
+                    for c in cards[2:]:
+                        c[field] = {**c[field], "head_sha": OTHER_SHA, "base_branch": "main"}
+                    recs[-1]["head_sha"] = OTHER_SHA
+                    after_rev["live_head"] = OTHER_SHA
+                    after_rev["target_base"] = "main"
+                    after_rev["review"]["round"].update(head_sha=OTHER_SHA, base_branch="main")
+                    after_rev["review"]["reviewers"][0]["head_sha"] = OTHER_SHA
                 before = _unit(cards[:2], receipts=recs[:2], specialist_reviews={key: before_rev})
                 after = _unit(cards, receipts=recs, specialist_reviews={key: after_rev})
                 self.assertEqual(before["retry_summary"]["rounds"], ["warn"])
