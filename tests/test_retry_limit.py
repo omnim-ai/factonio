@@ -10,6 +10,7 @@ import os
 import sqlite3
 import sys
 import unittest
+from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
@@ -768,7 +769,301 @@ class TestAssessmentCompletionGate(unittest.TestCase):
                 self.assertEqual(completion_metadata(args), expected)
 
 
+# --- Define amendments (Unit `define-amendments`) ------------------------------------------------------------------
+
+USE_CASE = "### Use cases\n- Starting state: s. Action: a. Expected: e.\n"
+PROMISE = f"## Goals and acceptance criteria\n- [ ] greets\n{USE_CASE}\n## Non-goals\n- no wave\n"
+SPEC = f"# T\n\n{PROMISE}\n## Technical approach\n- plan A\n\n## Task DAG\n1. `u1`: x (depends on: none)\n"
+ACCEPTANCE = f"# A\n\n{PROMISE}\n## Verification commands\n- make test\n"
+DIGEST = "e" * 64
+
+
+class TestAmendmentCore(unittest.TestCase):
+    def test_promise_digest_covers_only_goals_and_non_goals(self):
+        base = ra.promise_digest(SPEC)
+        self.assertRegex(base or "", r"^[0-9a-f]{64}$")
+        same = (SPEC.replace("plan A", "plan B"), SPEC.replace("- [ ] greets\n", "- [ ] greets  \t\n"),
+                SPEC.replace("\n", "\r\n"), SPEC.replace("- no wave\n", "- no wave\n\n\n"),
+                SPEC + "\n## Goals and acceptance criteria\n- [ ] later\n", SPEC.replace("# T", "# Other"))
+        for text in same:
+            with self.subTest(text=text):
+                self.assertEqual(ra.promise_digest(text), base)
+        changed = (SPEC.replace("- [ ] greets", "- [ ] greets twice"), SPEC.replace("- no wave", "- no bow"),
+                   SPEC.replace("- [ ] greets", " - [ ] greets"), SPEC.replace("## Non-goals\n- no wave\n", ""),
+                   SPEC.replace("Expected: e.", "Expected: f."), SPEC.replace("## Non-goals", "### Non-goals"))
+        for text in changed:
+            with self.subTest(text=text):
+                self.assertNotEqual(ra.promise_digest(text), base)
+        self.assertIsNone(ra.promise_digest("# T\n\n## Non-goals\n- n\n"))
+        self.assertIsNone(ra.promise_digest("# T\n\n### Goals and acceptance criteria\n- [ ] x\n"))
+        moved = SPEC.replace(PROMISE, "## Non-goals\n- no wave\n\n## Goals and acceptance criteria\n- [ ] greets\n"
+                             f"{USE_CASE}")
+        self.assertEqual(ra.promise_digest(moved), base)
+        with mock.patch.dict(sys.modules, {"markdown_it": None}), self.assertRaises(ImportError):
+            ra.promise_digest(SPEC)
+
+    def test_amendment_stamps_round_trip_from_the_header_only(self):
+        lines = ra.amendment_stamp_lines("approach", D1, DIGEST)
+        self.assertEqual(lines, f"- Amendment: `approach`\n- Amendment for decision: `{D1}`\n"
+                                f"- Promise digest: `{DIGEST}`\n")
+        body = f"## H\n{lines}\n## Brief\n- Amendment: `spec_conflict`\n- Promise digest: `{'f' * 64}`\n"
+        self.assertEqual((ra.parse_amendment_reason(body), ra.parse_amendment_stamp(body),
+                          ra.parse_promise_digest(body)), ("approach", D1, DIGEST))
+        self.assertEqual(ra.amendment_stamp_lines("spec_conflict", D2, None),
+                         f"- Amendment: `spec_conflict`\n- Amendment for decision: `{D2}`\n")
+        self.assertEqual(ra.amendment_stamp_lines("scenario_fix", None, DIGEST),
+                         f"- Amendment: `scenario_fix`\n- Promise digest: `{DIGEST}`\n")
+        for bad in (("approach", None, DIGEST), ("approach", D1, None), ("spec_conflict", D1, DIGEST),
+                    ("scenario_fix", D1, DIGEST), ("scenario_fix", None, None), ("bogus", None, None),
+                    ("approach", "d_short", DIGEST), ("approach", D1, "E" * 64)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ra.amendment_stamp_lines(*bad)
+        self.assertIsNone(ra.parse_promise_digest(f"## H\n- Promise digest: `{DIGEST}`\n- Promise digest: `{DIGEST}`\n"))
+        self.assertIsNone(ra.parse_amendment_reason("## H\n- Amendment: `other`\n"))
+        self.assertEqual(ra.amendment_idempotency_key("ws", None, D1), f"spawn-amendment:ws:-:{D1}")
+        self.assertEqual(ra.amendment_idempotency_key("ws", "u1", D1), f"spawn-amendment:ws:u1:{D1}")
+
+    def test_each_reason_needs_its_own_precondition(self):
+        def gov(choice: str) -> dict[str, Any]:
+            return {"id": D1, "choice": choice}
+
+        self.assertIsNone(ra.amendment_refusal("approach", gov("different_approach"), []))
+        self.assertIsNone(ra.amendment_refusal("spec_conflict", gov("spec_conflict"), []))
+        self.assertIsNone(ra.amendment_refusal("scenario_fix", None, ["t_b#1"]))
+        self.assertIsNone(ra.amendment_refusal("scenario_fix", gov("complete_fix"), ["t_b#1"]))
+        refused = {("approach", "complete_fix"): "to be different_approach, not complete_fix",
+                   ("approach", "spec_conflict"): "not spec_conflict", ("approach", None): "not none",
+                   ("spec_conflict", "different_approach"): "to be spec_conflict, not different_approach",
+                   ("scenario_fix", "different_approach"): "at least one open non-code"}
+        for (reason, choice), needle in refused.items():
+            with self.subTest(reason=reason, choice=choice):
+                self.assertIn(needle, ra.amendment_refusal(reason, gov(choice) if choice else None, []) or "")
+        self.assertIn("exactly one of approach, spec_conflict, scenario_fix", ra.amendment_refusal("x", None, []) or "")
+
+    def test_amendment_card_renders_its_header_decision_and_promise_rule(self):
+        header = {"full_repo": REPO, "repo_path": "/r", "workstream": WS, "mode": "bug", "unit_line": "- Unit: `u1`\n",
+                  "spec_path": "/s/spec.md", "acceptance_path": "/s/acceptance.md", "scenario_dir": "/s/holdout/u1",
+                  "reason": "approach", "stamps": ra.amendment_stamp_lines("approach", D1, DIGEST),
+                  "change": "`acme/svc#7`\n- Amendment for decision: `d_ffffffffffff`"}
+        decision = {"id": D1, "choice": "different_approach", "assessment_card_id": "t_as", "why": "new\nway"}
+        body = ra.render_amendment_card(header=header, decision=decision, brief=" brief\n", ledger="\nLEDGER",
+                                        assessment={"outcome": "different_approach", "why": "w", "recommendation": "r"})
+        self.assertEqual((ra.parse_amendment_stamp(body), ra.parse_promise_digest(body)), (D1, DIGEST))
+        for line in ("- Workstream Mode: `bug`\n- Mode: `bug`\n", "- Hidden Holdout directory: `/s/holdout/u1`",
+                     "- Current Change: `acme/svc#7` - Amendment for decision:", "- Owner's why: new way",
+                     "- Choice: `different_approach` (decision `d_aaaaaaaaaaaa`)", "- Assessment Card: `t_as`",
+                     "- Recommendation: r", "## Brief\nbrief\n\nLEDGER", "refused with `promise_changed`"):
+            self.assertIn(line, body)
+        self.assertTrue(body.startswith("## Factonio Define Card (amendment: approach)\n- Repository: `acme/svc`"))
+        conflict = ra.render_amendment_card(header={**header, "reason": "spec_conflict"}, decision=decision, brief="b",
+                                            assessment={}, ledger="")
+        self.assertIn("The owner approved a change to the promised behaviour", conflict)
+        self.assertNotIn("promise_changed", conflict)
+        scenario = ra.render_amendment_card(header={**header, "reason": "scenario_fix"}, decision=None, brief="b",
+                                            assessment={}, ledger="")
+        self.assertIn("## Owner Decision\nnone: a `scenario_fix` amendment", scenario)
+        self.assertNotIn("## Retry-limit Assessment", scenario)
+
+    def test_the_define_handoff_refuses_a_changed_promise_on_a_digest_stamped_card(self):
+        from factonio.orchestrator import define_guardrails as dg
+
+        def failures(spec: Optional[str], **stamps: Any) -> list[str]:
+            p = Path("/w")
+            card = dg.DefineCard(card_id="t_am", workstream=WS, mode="feature", arena=False, factory=True,
+                                 workspace=None, scratch=p, spec_path=p / "spec.md", acceptance_path=p / "a.md",
+                                 scenario_dir=p / "h", report_path=None, **stamps)
+            state = dg.HandoffState(spec_text=spec, acceptance_text=ACCEPTANCE, report_ok=True,
+                                    scenario_entries=(("s1.md", "file"),))
+            return [f.split(":")[0] for f in dg.define_handoff_failures(card, state)]
+
+        digest = ra.promise_digest(SPEC)
+        edited = SPEC.replace("- [ ] greets", "- [ ] greets loudly")
+        for reason in ra.DIGEST_REASONS:
+            with self.subTest(reason=reason):
+                self.assertEqual(failures(SPEC.replace("plan A", "plan B"), amendment=reason, promise_digest=digest), [])
+                self.assertEqual(failures(edited, amendment=reason, promise_digest=digest), ["promise_changed"])
+                self.assertEqual(failures(SPEC, amendment=reason), ["promise_changed"])  # an unreadable stamp
+                with mock.patch.dict(sys.modules, {"markdown_it": None}):
+                    self.assertIn("promise_changed", failures(SPEC, amendment=reason, promise_digest=digest))
+        self.assertEqual(failures(edited, promise_digest=digest), ["promise_changed"])
+        self.assertEqual(failures(edited, amendment="spec_conflict"), [])
+        self.assertEqual(failures(edited), [])
+        self.assertEqual(failures(None, amendment="approach", promise_digest=digest), ["spec_missing"])
+        both = failures(edited.replace("Action: a. ", ""), amendment="approach", promise_digest=digest)
+        self.assertEqual(both, ["use_cases_missing", "promise_changed"])
+
+
+def _define_card() -> dict[str, Any]:
+    """The Workstream's original `feature` Define Card, with the outputs an amendment amends."""
+    from factonio.config.config import acceptance_file_path, holdout_dir_path, spec_file_path
+
+    spec_file_path(WS).write_text(SPEC, encoding="utf-8")
+    acceptance_file_path(WS).write_text(ACCEPTANCE, encoding="utf-8")
+    (holdout_dir_path(WS) / "s1.md").write_text("Given a user, when greeted, then hello.\n", encoding="utf-8")
+    return {"id": "t_def", "title": "[define] Greet", "status": "done", "workstream": WS, "created_at": 50,
+            "skills": json.dumps(["factonio:define"]), "body": "## Factonio Define Card\n- Mode: `feature`\n\n## R\nx\n"}
+
+
+def _decided(tools: dict[str, Any], choice: str) -> str:
+    """A Unit `u1` at its limit, its done assessment and the owner's ``choice`` on it: the decision id."""
+    at_limit()
+    _seed([_define_card()], {})
+    assess_id = _spawn(tools)["retry_limit"]["assessment_task_id"]
+    meta = _full_fix(assess_id) if choice == "complete_fix" else {"outcome": choice, "why": "w", "recommendation": "r"}
+    _complete(assess_id, meta)
+    code, out = _run_cli("retry-decision", REPO, "--workstream", WS, "--unit", "u1", "--assessment", assess_id,
+                         "--choice", choice, "--why", "owner says", "--confirm", "--json")
+    assert code == 0, out
+    return str(json.loads(out)["decision_id"])
+
+
+def _amend(tools: dict[str, Any], reason: str, **extra: Any) -> dict[str, Any]:
+    return _call_tool(tools, "factonio_spawn_amendment", repo=REPO, workstream=WS, unit="u1", reason=reason,
+                      brief="Use approach B", **extra)
+
+
+class TestAmendmentCard(unittest.TestCase):
+    def setUp(self) -> None:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        _register(stack.enter_context(isolated_hermes_home(stores=True)), max_retries=1)
+        self.tools = _tools()
+
+    def assert_nothing_created(self, out: dict[str, Any], needle: str, before: set[str]) -> None:
+        self.assertIs(out["ok"], False, out)
+        self.assertIn(needle, out["error"])
+        self.assertEqual(set(_cards()), before)
+        self.assertEqual(_rows("spawn_amendment"), [])
+
+    def test_decision_reasons_are_refused_without_a_decision(self):
+        at_limit()
+        _seed([_define_card()], {})
+        before = set(_cards())
+        self.assert_nothing_created(_amend(self.tools, "approach"), "to be different_approach, not none", before)
+        self.assert_nothing_created(_amend(self.tools, "spec_conflict"), "not none", before)
+
+    def test_complete_fix_refuses_an_approach_amendment(self):
+        _decided(self.tools, "complete_fix")
+        before = set(_cards())
+        self.assert_nothing_created(_amend(self.tools, "approach"), "different_approach, not complete_fix", before)
+
+    def test_different_approach_spawns_one_stamped_card_and_replays_it(self):
+        decision_id = _decided(self.tools, "different_approach")
+        before = set(_cards())
+        first = _amend(self.tools, "approach")
+        self.assertEqual({k: first[k] for k in ("ok", "reason", "decision_id", "unit", "replayed")},
+                         {"ok": True, "reason": "approach", "decision_id": decision_id, "unit": "u1", "replayed": False})
+        again = _amend(self.tools, "approach")
+        self.assertEqual((again["task_id"], again["replayed"]), (first["task_id"], True))
+        self.assertEqual(set(_cards()) - before, {first["task_id"]})
+        row = _cards()[first["task_id"]]
+        self.assertTrue(row["title"].startswith("[define] [amend] u1: approach"))
+        self.assertEqual((json.loads(row["skills"]), row["workspace_kind"]), (["factonio:define"], "dir"))
+        self.assertEqual((ra.parse_amendment_stamp(row["body"]), ra.parse_promise_digest(row["body"]),
+                          ra.parse_amendment_reason(row["body"])), (decision_id, ra.promise_digest(SPEC), "approach"))
+        for needle in ("- Unit: `u1`", "- Mode: `feature`", f"- Current Change: `{REPO}#7`", "## Brief\nUse approach B",
+                       "## Findings Ledger", "- Outcome: `different_approach`", "Owner's why: owner says"):
+            self.assertIn(needle, row["body"])
+        trail = _rows("spawn_amendment")
+        self.assertEqual(len(trail), 1)
+        self.assertEqual(trail[0]["evidence"]["idempotency_key"], ra.amendment_idempotency_key(WS, "u1", decision_id))
+        self.assert_handoff_keeps_the_promise(first["task_id"])
+        self.assert_builds_continue_under_the_decision(first["task_id"], decision_id)
+
+    def assert_handoff_keeps_the_promise(self, card_id: str) -> None:
+        from factonio.config.config import holdout_dir_path, spec_file_path
+        from factonio.entrypoints import agent_tools
+        from factonio.orchestrator import define_guardrails as dg
+
+        def complete() -> Optional[dict[str, Any]]:
+            dg.clear_define_card_cache()
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id}):
+                return agent_tools.completion_directive(None, "kanban_complete", {"summary": "amended"})
+
+        spec_file_path(WS).write_text(SPEC.replace("plan A", "plan B"), encoding="utf-8")
+        (holdout_dir_path(WS) / "s2.md").write_text("Given approach B, then hello.\n", encoding="utf-8")
+        self.assertIsNone(complete())
+        spec_file_path(WS).write_text(SPEC.replace("- [ ] greets", "- [ ] greets twice"), encoding="utf-8")
+        out = complete() or {}
+        self.assertEqual(out.get("action"), "block", out)
+        self.assertIn("- promise_changed: ", out["message"])
+        self.assertIn('kind "needs_input"', out["message"])
+        spec_file_path(WS).write_text(SPEC, encoding="utf-8")
+
+    def assert_builds_continue_under_the_decision(self, card_id: str, decision_id: str) -> None:
+        waiting = _spawn(self.tools)
+        self.assertEqual(waiting["retry_limit"]["awaiting"], "amendment")
+        self.assertIn("`factonio_spawn_amendment`", waiting["error"])
+        _complete(card_id, {"phase": "define", "planned_units": 1})
+        for _ in range(2):  # max_retries + 1 Builds under the decision
+            built = _spawn(self.tools)
+            self.assertIs(built["ok"], True, built)
+            self.assertEqual(ra.parse_retry_decision_stamp(_cards()[built["task_id"]]["body"]), decision_id)
+        spent = _spawn(self.tools)
+        self.assertEqual((spent["ok"], spent["retry_limit"]["decision_id"]), (False, decision_id))
+
+    def test_spec_conflict_carries_no_digest_and_is_idempotent_per_decision(self):
+        decision_id = _decided(self.tools, "spec_conflict")
+        first = _amend(self.tools, "spec_conflict")
+        self.assertIs(first["ok"], True, first)
+        self.assertIsNone(first["promise_digest"])
+        body = _cards()[first["task_id"]]["body"]
+        self.assertEqual((ra.parse_amendment_stamp(body), ra.parse_promise_digest(body)), (decision_id, None))
+        self.assertIn("The owner approved a change to the promised behaviour", body)
+        self.assertEqual(_amend(self.tools, "spec_conflict")["task_id"], first["task_id"])
+        self.assertIn("different_approach, not spec_conflict", _amend(self.tools, "approach")["error"])
+
+    def test_scenario_fix_needs_an_open_non_code_finding(self):
+        at_limit()
+        _seed([_define_card()], {})
+        before = set(_cards())
+        self.assert_nothing_created(_amend(self.tools, "scenario_fix"), "open non-code", before)
+        beh = card("t_beh", "behavior", 4)
+        beh["parents"] = ("t_b2",)
+        finding = {"rule": "r", "kind": "scenario", "severity": "blocking", "input": "i", "observed": "o",
+                   "expected": "e"}
+        _seed([beh], {"t_beh": [run("inconclusive", [finding], head_sha=SHA2)]})
+        out = _amend(self.tools, "scenario_fix", idempotency_key="fix-1")
+        self.assertIs(out["ok"], True, out)
+        body = _cards()[out["task_id"]]["body"]
+        self.assertEqual((ra.parse_amendment_stamp(body), ra.parse_promise_digest(body), out["decision_id"]),
+                         (None, ra.promise_digest(SPEC), None))
+        self.assertIn("`t_beh#1` (lane `behavior`", body)
+        self.assertEqual(_amend(self.tools, "scenario_fix", idempotency_key="fix-1")["task_id"], out["task_id"])
+        self.assertNotEqual(_amend(self.tools, "scenario_fix")["task_id"], out["task_id"])
+
+    def test_bad_arguments_a_paused_or_closed_workstream_create_nothing(self):
+        from factonio import trail
+        from factonio.orchestrator.pause_actions import pause_workstream
+
+        _decided(self.tools, "different_approach")
+        before = set(_cards())
+        for bad, needle in (({"reason": "rewrite"}, "reason must be exactly one of"), ({"brief": " "}, "non-blank"),
+                            ({"brief": "a\x00b"}, "NUL"), ({"unit": "Bad Unit"}, "unit"),
+                            ({"idempotency_key": "k"}, "applies only to scenario_fix"),
+                            ({"repo": "nope/nope"}, "not registered")):
+            with self.subTest(bad=bad):
+                args = {"repo": REPO, "workstream": WS, "unit": "u1", "reason": "approach", "brief": "b", **bad}
+                self.assert_nothing_created(_call_tool(self.tools, "factonio_spawn_amendment", **args), needle, before)
+        with mock.patch("factonio.orchestrator.guards.facade") as fac:
+            fac.return_value._closure_snapshot.return_value = ({"ok": True, "closed": True, "reason": "done"}, [], {})
+            self.assert_nothing_created(_amend(self.tools, "approach"), "is closed", before)
+        trail.log_decision("start_workstream", workstream=WS, phase="define", result="spawned")
+        self.assertIs(pause_workstream(WS, why="hold")["ok"], True)
+        paused = set(_cards())
+        self.assert_nothing_created(_amend(self.tools, "approach"), "pause", paused)
+        self.assertIn("factonio_spawn_amendment", self.tools)
+        self.assertNotIn("factonio_spawn_amendment", _worker_tools())
+
+
 class TestGuidance(unittest.TestCase):
+    def test_define_states_the_amendment_deliverable(self):
+        skill = (PLUGIN_ROOT / "skills/define/SKILL.md").read_text(encoding="utf-8")
+        section = skill.split("\n## Amendment\n", 1)[1].split("\n## ", 1)[0]
+        for needle in ("`[amend]` Card", "`spec.md`, `acceptance.md` and the Unit's scenarios amended consistently",
+                       "other Units' content kept", "promised behaviour unchanged unless the Card says the owner approved"):
+            self.assertIn(needle, section)
+
     def test_guidance_states_the_limit_flow_and_drops_the_contradicting_advice(self):
         files = ("skills/orchestrator/SKILL.md", "skills/orchestrator/references/workflow-reference.md",
                  "docs/pipeline.md", "docs/cli-and-tools.md", "src/factonio/__init__.py",
@@ -786,7 +1081,8 @@ class TestGuidance(unittest.TestCase):
             self.assertIn(needle, assess)
 
 
-PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestAssessmentOutcome, TestDecisionBinding)
+PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestAssessmentOutcome, TestDecisionBinding,
+                   TestAmendmentCore)
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:

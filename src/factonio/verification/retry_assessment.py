@@ -15,11 +15,17 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice that Card's outcome backs; checked before it is recorded and
   again whenever the Build guard reads it (`bound_decision`), so a mismatched Trail row authorizes nothing.
+- **Amendments** (`amendment_refusal`): an ``approach`` / ``spec_conflict`` Define amendment needs the Unit's
+  governing ``different_approach`` / ``spec_conflict`` decision, a ``scenario_fix`` an open non-code ledger finding.
+  ``approach`` and ``scenario_fix`` Cards carry the `promise_digest` of the Specification's promise (Goals and
+  Non-goals), which the Define handoff gate compares with the amended ``spec.md``.
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import shlex
 from typing import Any, Mapping, Optional, Sequence
@@ -31,6 +37,7 @@ from .panel import (
 )
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .rounds import board_order
+from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
@@ -44,6 +51,12 @@ _RETRY_DECISION_RE = re.compile(rf"^- Retry decision: `({_DECISION_ID})`[ \t]*$"
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
 _WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
+AMENDMENT_REASONS: tuple[str, ...] = ("approach", "spec_conflict", "scenario_fix")
+DIGEST_REASONS: tuple[str, ...] = ("approach", "scenario_fix")
+_REASON_CHOICE = {"approach": "different_approach", "spec_conflict": "spec_conflict"}
+_AMENDMENT_REASON_RE = re.compile(rf"^- Amendment: `({'|'.join(AMENDMENT_REASONS)})`[ \t]*$", re.MULTILINE)
+_PROMISE_DIGEST_RE = re.compile(r"^- Promise digest: `([0-9a-f]{64})`[ \t]*$", re.MULTILINE)
+NON_GOALS_TITLE = "Non-goals"
 
 
 # --- Trusted header stamps ---------------------------------------------------------------------------------------
@@ -338,5 +351,149 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
         "## Information Barrier\n"
         "Read only the repository, the Specification, the diff and the previous Build Cards. Do not search for or read "
         "any `holdout/` files. Change nothing: no commit, push, Change, Card or Decision Trail row.\n"
+        f"{ledger}"
+    )
+
+
+# --- Define amendments -------------------------------------------------------------------------------------------
+
+
+def parse_amendment_reason(body: Any) -> Optional[str]:
+    """The reason of a Card's one ``- Amendment:`` header stamp, else ``None``."""
+    return _one(_AMENDMENT_REASON_RE, body)
+
+
+def parse_promise_digest(body: Any) -> Optional[str]:
+    """The sha256 of a Card's one ``- Promise digest:`` header stamp, else ``None``."""
+    return _one(_PROMISE_DIGEST_RE, body)
+
+
+def amendment_stamp_lines(reason: str, decision_id: Optional[str], digest: Optional[str]) -> str:
+    """The amendment header lines; ``ValueError`` unless each parses back and the reason carries exactly the decision
+    (``approach`` / ``spec_conflict``) and the digest (``approach`` / ``scenario_fix``) it needs."""
+    lines = (f"- Amendment: `{reason}`\n" + (f"- Amendment for decision: `{decision_id}`\n" if decision_id else "")
+             + (f"- Promise digest: `{digest}`\n" if digest else ""))
+    parsed = (parse_amendment_reason(lines), parse_amendment_stamp(lines), parse_promise_digest(lines))
+    needs = (reason in _REASON_CHOICE, reason in DIGEST_REASONS)
+    if parsed != (reason, decision_id, digest) or needs != (decision_id is not None, digest is not None):
+        raise ValueError(f"amendment stamps for {reason!r} do not parse back: {parsed!r}")
+    return lines
+
+
+def amendment_idempotency_key(workstream: str, unit: Optional[str], decision_id: str) -> str:
+    """One amendment Card per owner decision: the Workstream, the Unit (``-``: implicit) and the decision id."""
+    return f"spawn-amendment:{workstream}:{unit or '-'}:{decision_id}"
+
+
+def amendment_refusal(reason: Any, decision: Optional[Mapping[str, Any]], open_non_code_ids: Sequence[str]
+                      ) -> Optional[str]:
+    """Why a Define amendment of ``reason`` cannot be spawned (``None``: it can). ``decision`` is the Unit's governing
+    decision (`bound_decision`), ``open_non_code_ids`` the open ``scenario`` / ``verification`` ids of its ledger."""
+    if reason not in AMENDMENT_REASONS:
+        return f"reason must be exactly one of {', '.join(AMENDMENT_REASONS)}"
+    if reason == "scenario_fix":
+        return None if open_non_code_ids else \
+            "scenario_fix needs at least one open non-code (scenario or verification) finding in the Unit's ledger"
+    want, got = _REASON_CHOICE[reason], decision["choice"] if decision else None
+    if got != want:
+        return f"{reason} needs the Unit's governing Retry-limit decision to be {want}, not {got or 'none'}"
+    return None
+
+
+def _promise_section(lines: Sequence[str], headings: Sequence[Any], title: str) -> list[str]:
+    """The first level-2 ``title`` section (heading included, up to the next level-1 or level-2 heading), each line
+    without trailing whitespace and trailing blank lines dropped."""
+    first = next((i for i, h in enumerate(headings) if h.level == 2 and h.title == title), None)
+    if first is None:
+        return []
+    end = next((h.start for h in headings[first + 1:] if h.level <= 2), len(lines))
+    out = [line.rstrip() for line in lines[headings[first].start:end]]
+    while out and not out[-1]:
+        out.pop()
+    return out
+
+
+def promise_digest(spec_text: str) -> Optional[str]:
+    """The sha256 of the promise in ``spec.md``: its first ``## Goals and acceptance criteria`` and ``## Non-goals``
+    sections (CommonMark headings), trailing whitespace on each line ignored. ``None`` without a Goals section; raises
+    `ImportError` without markdown-it-py, so the caller refuses instead of guessing."""
+    headings = markdown_headings(spec_text)
+    lines = LINE_BREAK_RE.split(spec_text)
+    goals = _promise_section(lines, headings, GOALS_TITLE)
+    if not goals:
+        return None
+    payload = json.dumps([goals, _promise_section(lines, headings, NON_GOALS_TITLE)])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def promise_changed_failures(reason: Optional[str], stamped: Optional[str], spec_text: Optional[str]) -> list[str]:
+    """The Define handoff's ``promise_changed`` line when an amendment Card stamped with a promise digest (or whose
+    ``reason`` needs one) hands off a ``spec.md`` whose promise differs, or cannot be compared; ``[]`` otherwise."""
+    if spec_text is None or (stamped is None and reason not in DIGEST_REASONS):
+        return []
+    try:
+        kept = stamped is not None and promise_digest(spec_text) == stamped
+    except ImportError:  # fail closed: without the CommonMark parser the promise cannot be compared
+        kept = False
+    return [] if kept else [
+        "promise_changed: spec.md's `## Goals and acceptance criteria` or `## Non-goals` differ from the promise this "
+        "amendment Card was stamped with (or cannot be compared). Changing promised behaviour needs the owner's "
+        "approval: restore them, or call kanban_block with kind \"needs_input\" asking the owner to approve it."]
+
+
+def _folded(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _promise_rule(reason: str) -> str:
+    if reason == "spec_conflict":
+        return ("The owner approved a change to the promised behaviour (`spec_conflict`): change the Goals and "
+                "Non-goals only as far as the owner's why requires.")
+    return ("Promised behaviour stays unchanged: `kanban_complete` is refused with `promise_changed` unless the "
+            "`## Goals and acceptance criteria` and `## Non-goals` of spec.md keep the promise digest above. When the "
+            "promise must change, call `kanban_block` with kind `needs_input`: the owner approves that by recording "
+            "`spec_conflict` on the assessment.")
+
+
+def _decision_section(decision: Optional[Mapping[str, Any]], assessment: Mapping[str, Any]) -> str:
+    if decision is None:
+        return "## Owner Decision\nnone: a `scenario_fix` amendment answers the open non-code findings below.\n\n"
+    return ("## Owner Decision\n"
+            f"- Choice: `{decision['choice']}` (decision `{decision['id']}`)\n"
+            f"- Owner's why: {_folded(decision.get('why'))}\n\n"
+            "## Retry-limit Assessment\n"
+            f"- Assessment Card: `{decision['assessment_card_id']}`\n"
+            f"- Outcome: `{_folded(assessment.get('outcome'))}`\n"
+            f"- Why: {_folded(assessment.get('why'))}\n"
+            f"- Recommendation: {_folded(assessment.get('recommendation'))}\n\n")
+
+
+def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mapping[str, Any]],
+                          assessment: Mapping[str, Any], brief: str, ledger: str) -> str:
+    """The amendment Define Card body: trusted header (outputs, stamps, current Change), the deliverable, the owner's
+    decision with its assessment, the brief, then the full ledger.
+
+    ``header`` carries ``full_repo``, ``repo_path``, ``workstream``, ``mode``, ``unit_line``, ``spec_path``,
+    ``acceptance_path``, ``scenario_dir``, ``reason``, ``stamps`` (`amendment_stamp_lines`) and ``change``.
+    """
+    h = header
+    return (
+        f"## Factonio Define Card (amendment: {h['reason']})\n"
+        f"- Repository: `{h['full_repo']}` (`{h['repo_path']}`)\n"
+        f"- Workstream: `{h['workstream']}`\n"
+        f"- Workstream Mode: `{h['mode']}`\n- Mode: `{h['mode']}`\n"
+        f"{h['unit_line']}"
+        f"- Specification output path: `{h['spec_path']}`\n"
+        f"- Acceptance Contract output path: `{h['acceptance_path']}`\n"
+        f"- Hidden Holdout directory: `{h['scenario_dir']}`\n"
+        f"{h['stamps']}"
+        f"- Current Change: {_folded(h['change'])}\n\n"
+        "## Amendment\n"
+        "Follow the Amendment section of `factonio:define`: amend the existing Specification, Acceptance Contract and "
+        "this Unit's hidden scenarios (paths above) together so they stay consistent with each other, and keep every "
+        f"other Unit's content. {_promise_rule(h['reason'])} Build continues on the Current Change; no new Workstream. "
+        "Complete as §4, with `planned_units` counting the whole Task DAG.\n\n"
+        f"{_decision_section(decision, assessment)}"
+        f"## Brief\n{brief.strip()}\n"
         f"{ledger}"
     )

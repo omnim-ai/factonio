@@ -29,12 +29,12 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
     task_workstream,
 )
-from ..foundation.vocabulary import contains_holdout_reference
+from ..foundation.vocabulary import SPEC_MODES, contains_holdout_reference
 from ..verification.panel import classify_phase, parse_arena_tag, parse_workstream_mode
 from ..verification.panel_parts.stamps import card_header_block, parse_json_list
+from ..verification.retry_assessment import parse_amendment_reason, parse_promise_digest, promise_changed_failures
 from ..verification.use_cases import USE_CASE_SHAPE, has_use_cases
 
-SPEC_MODES: tuple[str, ...] = ("feature", "bug", "refactor", "perf")
 INVESTIGATE_MODE = "investigate"
 DEFINE_SKILL = "factonio:define"
 # Header labels written by `orchestrator.start.build_define_card` / `build_investigate_card`.
@@ -90,6 +90,8 @@ class DefineCard:
     acceptance_path: Optional[Path]
     scenario_dir: Optional[Path]
     report_path: Optional[Path]
+    amendment: Optional[str] = None  # the `- Amendment:` reason of an amendment Card
+    promise_digest: Optional[str] = None  # its `- Promise digest:` stamp
 
 
 @dataclass(frozen=True)
@@ -135,6 +137,8 @@ def define_card_from_row(row: Mapping[str, Any], *, scratch_root: Path) -> Optio
         acceptance_path=outputs.get(ACCEPTANCE_LABEL),
         scenario_dir=outputs.get(SCENARIO_LABEL),
         report_path=outputs.get(REPORT_LABEL),
+        amendment=parse_amendment_reason(row.get("body")),
+        promise_digest=parse_promise_digest(row.get("body")),
     )
 
 
@@ -248,6 +252,7 @@ def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str,
             "report_missing: the investigation report is missing or empty at the Investigation report path.",)
     assert card.scenario_dir is not None  # narrowed by _undeclared
     failures = _spec_failures(card.scenario_dir, state)
+    failures += promise_changed_failures(card.amendment, card.promise_digest, state.spec_text)
     if state.acceptance_text is None:
         failures.append("acceptance_missing: acceptance.md is missing or empty at the Acceptance Contract output path.")
     else:
