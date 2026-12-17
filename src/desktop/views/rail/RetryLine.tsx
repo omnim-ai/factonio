@@ -21,7 +21,7 @@ function servedSummary(unit: UnitSummaryV2): RetrySummaryV2 | null | undefined {
 function Marks({ rounds }: { rounds: RetrySummaryV2['rounds'] }) {
   const said = `Rounds, oldest to newest: ${rounds.map((r, i) => `${i + 1} ${stageStateWord(r)}`).join(', ')}`
   return <span className="fc2-rt-marks" role="img" aria-label={said} title={said}>
-    {rounds.map((r, i) => <StateGlyph key={String(i)} state={r} still />)}
+    {rounds.map((r, i) => <StateGlyph key={String(i)} state={r} />)}
   </span>
 }
 

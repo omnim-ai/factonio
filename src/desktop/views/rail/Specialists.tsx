@@ -5,8 +5,7 @@
 // models and full findings stay in the Inspector, and the owner's countersign stays in the pinned stack.
 import type { ReactNode } from 'react'
 import type { Tone } from '../../components/Badge'
-import { ToneGlyph } from '../../components/Cell'
-import { Glyph } from '../../components/Glyph'
+import { RunningGlyph, ToneGlyph } from '../../components/Cell'
 import { plural } from '../../pure/formatters'
 import type { CheckV2, SpecialistHistoryV2, SpecialistReviewV2, SpecialistReviewerV2 } from '../../types/api.generated'
 import { History } from './StageHistory'
@@ -49,7 +48,7 @@ export function specialistView(review: SpecialistReviewV2): SpecialistView {
 }
 
 const Glyphs = ({ r }: { r: SpecialistReviewerV2 }) =>
-  (running(r) ? <span className="fc2-tone" data-tone="info"><Glyph kind="run" label={null} /></span> : <ToneGlyph tone={toneOf(r)} />)
+  (running(r) ? <RunningGlyph /> : <ToneGlyph tone={toneOf(r)} />)
 
 /** The first finding of a reviewer that did not pass (two lines at most) and how many more the Inspector holds. */
 function Finding({ r }: { r: SpecialistReviewerV2 }) {

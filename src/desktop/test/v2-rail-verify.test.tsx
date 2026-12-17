@@ -5,7 +5,7 @@
 // No JSX: views load after ./harness mocks the jsx-runtime.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
-import type { Mounted, QueryResult } from './harness'
+import type { HostNode, Mounted, QueryResult } from './harness'
 import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText } from './harness'
 
 const { STYLES } = await import('../styles/styles')
@@ -167,17 +167,18 @@ describe('rail verification clarity', () => {
     expect(STYLES).toMatch(/prefers-reduced-motion: reduce\) \{[^}]*\{[^}]*\}\s*\.fc2-spin \{ animation: none; \}/)
   })
 
-  test('summary cells: a running check card and running CI spin; queued, verdict and other gate cells keep their glyphs', () => {
+  test('check rows and gate cells: a running check card and running CI spin; queued, verdict and other gate cells keep their glyphs', () => {
     const solo = (c: Rec) => ({ ...c, panel_id: null })
     const unit = (behavior: Rec, ci: Rec) => detailUnit({ state: 'running', panel: null, actions: [], merge_gate: { ...GATE, state: 'running', cells: [ci, ...GATE.cells.slice(1)] }, stage_flow: flow('running', 'running'),
       rounds: [round(1, [build('b5'), solo(card('ca', 'verify-code', 'done', 'pass', 'gpt', 134)), solo(behavior)], null)] })
-    const cells = (m: Mounted, code: string) => findAll(get(stageLi(m, code), hasCls('fc2-sp-cells')), hasCls('fc2-cell'))
-      .map(h => [normText(h.node), ...findAll(h.node, n => typeof n.props['data-glyph'] === 'string').map(g => g.node.props['data-glyph'])])
+    const glyphs = (hits: { node: HostNode }[]) => hits.map(h => [normText(h.node), ...findAll(h.node, n => typeof n.props['data-glyph'] === 'string').map(g => g.node.props['data-glyph'])])
+    const rows = (m: Mounted) => { openStage(m, 'ai_verification'); return glyphs(findAll(get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-peek')), hasCls('fc2-ln'))) }
+    const cells = (m: Mounted) => glyphs(findAll(get(stageLi(m, 'merge_gate'), hasCls('fc2-sp-cells')), hasCls('fc2-cell')))
     const running = open(unit(card('db', 'verify-behavior', 'running', null, 'grok', 0, NOW - 37_000), { key: 'ci', label: 'CI', state: 'info', value: 'Running' }), 320)
-    expect([cells(running, 'ai_verification'), cells(running, 'merge_gate')]).toEqual([[['Code Check Pass', 'dot'], ['Behavior Check Running', 'spinner']],
-      [['CI Running', 'spinner'], ['Reviews Approved', 'dot'], ['Branch Up to date', 'dot']]])
+    expect([cells(running), rows(running)]).toEqual([[['CI Running', 'spinner'], ['Reviews Approved', 'dot'], ['Branch Up to date', 'dot']],
+      [['Code Check Pass 2m 14s', 'dot'], ['Behavior Check Running 37s', 'spinner']]])
     const queued = open(unit(card('db', 'verify-behavior', 'ready', null, 'grok', null), { key: 'ci', label: 'CI', state: 'bad', value: 'Rejected' }), 320)
-    expect([cells(queued, 'ai_verification'), cells(queued, 'merge_gate')[0]]).toEqual([[['Code Check Pass', 'dot'], ['Behavior Check Queued', 'ring']], ['CI Rejected', 'x']])
+    expect([cells(queued)[0], rows(queued)]).toEqual([['CI Rejected', 'x'], [['Code Check Pass 2m 14s', 'dot'], ['Behavior Check Queued \u2014', 'ring']]])
   })
 
   test('only a running lane ticks: queued lanes with stale served anchors keep their recorded time (genuine 0 included) or —, folded and open', () => {

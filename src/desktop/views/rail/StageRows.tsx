@@ -53,7 +53,7 @@ export function BuildRows({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Ta
 function PlainRow({ state, name, word, secs, sub = null, span = false }: { state: State; name: string; word: string; secs?: number | null; sub?: ReactNode; span?: boolean }) {
   const t = time(secs)
   return <li className="fc2-ln" data-name={name} data-state={state}>
-    <StateGlyph key="g" state={state} label={span ? undefined : `${name} ${stageStateWord(state)}`} still />
+    <StateGlyph key="g" state={state} label={span ? undefined : `${name} ${stageStateWord(state)}`} />
     <span key="n" className="fc2-ln-name">{name}</span>
     <span key="w" className="fc2-ln-word" data-tone={state === 'pass' && span ? 'ok' : state === 'fail' ? 'bad' : undefined} data-span={span ? 'end' : undefined}>{word}</span>
     {span ? null : t === null ? <span key="t" className="fc2-timer" data-live="false" aria-label="Duration unavailable">{'\u2014'}</span> : <span key="t" className="fc2-timer" data-live="false">{t}</span>}
@@ -79,7 +79,7 @@ export const currentReceipt = (u: UnitDetailV2) => u.rounds.at(-1)?.mechanical
 
 /** Mechanical Verification from the round's governing receipt: Harness (with its replaced receipts folded), Formal. */
 function ReceiptRows({ m }: { m: NonNullable<RoundV2['mechanical']> }) {
-  const runs = listOf(m.earlier_runs).map((e, i) => <Was key={String(i)} glyph={<StateGlyph state={harnessRunState(e)} still />} word={ratio(e)} secs={e.duration_seconds} />)
+  const runs = listOf(m.earlier_runs).map((e, i) => <Was key={String(i)} glyph={<StateGlyph state={harnessRunState(e)} />} word={ratio(e)} secs={e.duration_seconds} />)
   return <Rows label="Mechanical Verification runs">
     <PlainRow key="h" state={harnessRunState(m)} name="Harness" word={ratio(m)} secs={m.duration_seconds} sub={<Rerun runs={runs} />} />
     {m.formal === null ? null : <PlainRow key="f" state={m.formal} name="Formal" word={stateWord(m.formal)} span />}

@@ -64,8 +64,8 @@ export function MechHistory({ unit }: { unit: UnitDetailV2 }) {
   const formal = rounds.slice(-ROUNDS_MAX).some(r => r.mechanical.formal !== null)
   const rows = rounds.map(r => {
     const m = r.mechanical
-    const last = !formal ? secs(m.duration_seconds) : m.formal === null ? DASH : <Cell key="f" glyph={<StateGlyph state={m.formal} still />} word={stateWord(m.formal)} />
-    return rowOf(r, [<Cell key="h" glyph={<StateGlyph state={harnessRunState(m)} still />} word={ratio(m)} />, last])
+    const last = !formal ? secs(m.duration_seconds) : m.formal === null ? DASH : <Cell key="f" glyph={<StateGlyph state={m.formal} />} word={stateWord(m.formal)} />
+    return rowOf(r, [<Cell key="h" glyph={<StateGlyph state={harnessRunState(m)} />} word={ratio(m)} />, last])
   })
   return <History cols={[{ label: 'Harness' }, formal ? { label: 'Formal' } : { label: 'Time', kind: 'time' }]} rows={rows} />
 }

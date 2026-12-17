@@ -290,7 +290,7 @@ type SpecialistProps = Wiring & { workstream: string; unit: UnitDetailV2; review
 function SpecialistStage({ workstream, unit, review, ...p }: SpecialistProps) {
   const v = specialistView(review)
   const published = typeof unit.change?.change_id === 'number'
-  const glyph = <StateGlyph state={v.status} label={`${SPECIALISTS_LABEL} ${v.word.toLowerCase()}`} still />
+  const glyph = <StateGlyph state={v.status} label={`${SPECIALISTS_LABEL} ${v.word.toLowerCase()}`} />
   const live = hasNonGreen(review) ? <SpecialistRows review={review} all={false} published={published} /> : null
   const detail = [<SpecialistRows key="r" review={review} all published={published} />, <SpecialistHistory key="h" history={review.history} />]
   return <StageShell {...p} code={SPECIALISTS} label={SPECIALISTS_LABEL} status={v.status} view={{ glyph, word: v.word, tone: v.status === 'pending' ? 'idle' : v.status }}
