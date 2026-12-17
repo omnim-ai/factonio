@@ -19,6 +19,7 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
+from ..foundation.validators import validate_repo_path
 from ..foundation.vocabulary import WORKER_PROFILE, duration_or_none
 from ..metrics.observation import (
     MAX_EPOCH_S,
@@ -320,16 +321,8 @@ def receipt_row(row: Mapping[str, Any]) -> Optional[tuple[Any, Any, Receipt]]:
     return row["repo_slug"], receipt.get("repo"), fact
 
 
-def in_repo(slug: Any, repo: Any, repo_slug: Optional[str], want: Optional[str]) -> bool:
-    """A receipt belongs to the registered ``repo_slug`` (``owner/repo`` ``want``) when it is logged under that slug
-    for that same repository; every valid receipt belongs to all repositories."""
-    if repo_slug is None:
-        return True
-    return slug == repo_slug and isinstance(repo, str) and want is not None and repo.lower() == want.lower()
-
-
 class ReceiptJoin(NamedTuple):
-    """What the registry and board prove about the identity a receipt row carries: each registered slug's
+    """What the registry and board prove about the identity a receipt row carries: each currently registered slug's
     ``owner/repo``, each Workstream's strictly attributed slug (``None``: unproven) and each board Card's Workstream."""
 
     repos: Mapping[str, Any]
@@ -337,13 +330,24 @@ class ReceiptJoin(NamedTuple):
     cards: Mapping[str, Any]
 
 
+def registered_identity(slug: Any, repo: Any, repos: Mapping[str, Any]) -> bool:
+    """The measurement rule's repository half, the same in every view: ``repo`` is a well-formed repository path
+    (`validate_repo_path`) equal, case-insensitively, to the one currently registered under the row's ``slug``.
+    Missing, malformed, unregistered or since-unregistered attribution fails it."""
+    registered = repos.get(slug) if isinstance(slug, str) else None
+    try:
+        validate_repo_path(repo)
+    except ValueError:
+        return False
+    return isinstance(registered, str) and repo.lower() == registered.lower()
+
+
 def receipt_identity_ok(row: Mapping[str, Any], repo: Any, join: ReceiptJoin) -> bool:
-    """Whether a receipt row's slug, receipt repository, Workstream and Card agree with ``join``: a registered slug
-    names that same repository, a proven Workstream belongs to that slug and a board Card belongs to that Workstream.
-    Unproven or absent identity (an unlinked receipt) is no contradiction."""
+    """Whether a receipt row is a measurement: its repository identity resolves to its registered slug
+    (`registered_identity`), a proven Workstream belongs to that slug and a board Card belongs to that Workstream.
+    An unproven Workstream or an absent Card (an unlinked receipt) is no contradiction."""
     slug, ws, card = row.get("repo_slug"), row.get("workstream") or None, row.get("card_id") or None
-    registered = join.repos.get(slug) if isinstance(slug, str) else None
-    if registered and not (isinstance(repo, str) and repo.lower() == registered.lower()):
+    if not registered_identity(slug, repo, join.repos):
         return False
     proven = join.workstreams.get(ws) if isinstance(ws, str) else None
     if proven is not None and proven != slug:
@@ -351,17 +355,16 @@ def receipt_identity_ok(row: Mapping[str, Any], repo: Any, join: ReceiptJoin) ->
     return not (isinstance(card, str) and card in join.cards and join.cards[card] != ws)
 
 
-def scoped_receipts(rows: Iterable[Mapping[str, Any]], repo_slug: Optional[str], want: Optional[str],
-                    join: ReceiptJoin) -> list[Receipt]:
-    """The valid receipts of ``rows`` (`receipt_row` shape) in the repository scope (`in_repo`): a row logged under
-    another slug is skipped before it is parsed or reduced, so another repository's evidence never reaches a scoped
-    request. An in-scope row whose identity contradicts ``join`` (`receipt_identity_ok`) is a gap, never a number."""
+def scoped_receipts(rows: Iterable[Mapping[str, Any]], repo_slug: Optional[str], join: ReceiptJoin) -> list[Receipt]:
+    """The valid receipts of ``rows`` (`receipt_row` shape) logged under ``repo_slug`` (every row when ``None``): a
+    row logged under another slug is skipped before it is parsed or reduced, so another repository's evidence never
+    reaches a scoped request. A row that is not a measurement (`receipt_identity_ok`) is a gap, never a number."""
     out = []
     for row in rows:
         if repo_slug is not None and row.get("repo_slug") != repo_slug:
             continue
         parsed = receipt_row(row)
-        if parsed is None or not in_repo(parsed[0], parsed[1], repo_slug, want):
+        if parsed is None:
             continue
         fact = parsed[2]
         out.append(fact if receipt_identity_ok(row, parsed[1], join) else fact._replace(mechanical_s=None,

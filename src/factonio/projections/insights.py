@@ -502,7 +502,7 @@ def _joined(run: performance.WorkerRun, keys: set[str], summaries: Mapping[str, 
 
 
 def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[str, Any], q: Query,
-                      want: Optional[str], now_ms: int) -> dict[str, Any]:
+                      now_ms: int) -> dict[str, Any]:
     runs, status = _scoped_runs(inputs, registry, q.repo)
     labelled = [(run, summary, performance.run_route(summary)) for run, summary in runs]
     phases = sorted({run.phase for run, _, _ in labelled})
@@ -512,7 +512,7 @@ def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry
               for o in performance.run_observations(run, summary)]
     join = performance.ReceiptJoin({slug: e.get("repo") for slug, e in registry.items()}, inputs.run_repos,
                                    {c["id"]: c.get("workstream") for c in inputs.cards})
-    verify = [o for receipt in performance.scoped_receipts(inputs.receipts, q.repo, want, join)
+    verify = [o for receipt in performance.scoped_receipts(inputs.receipts, q.repo, join)
               for o in performance.receipt_observations(receipt)]
     stamps = [int(run.ended_s * 1000) for run, _ in runs] + [o.ts_ms for o in verify]
     history = min([*stamps, *[m for m in (first_ms(facts),) if m is not None]], default=None)
@@ -549,8 +549,8 @@ def _paired_insights(q: Query, now_ms: int) -> dict[str, Any]:
         except _TornReadError:
             continue
         try:
-            facts, want = _scope(quality, q.repo)
-            payload = _with_performance(facts, inputs, quality[2], q, want, now_ms)
+            facts, _ = _scope(quality, q.repo)
+            payload = _with_performance(facts, inputs, quality[2], q, now_ms)
         except (UnknownRepoError, InvalidSelectionError):
             if read_watermark().token() == mark:
                 raise

@@ -666,6 +666,38 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         _log_receipt(_formal_receipt(mechanical=40.0, repo="acme/web"), repo_slug="acme-web")  # ws-api is acme-api's
         self.assertEqual(mechanical("acme-web"), ("partial", 1))
 
+    def _verify_counts(self) -> dict[str, tuple[Any, ...]]:
+        self.clock = time.time()  # the receipts just logged are inside the time cut
+        out = {}
+        for query in ("&range=24h", "&range=7d", "&range=all", "&range=24h&repo=acme-api", "&range=24h&repo=acme-web"):
+            res = self._get("?performance=1" + query)
+            self.assertEqual(res.status_code, 200, res.text)
+            for metric in ("mechanical_seconds", "formal_seconds"):
+                series = _series(res.json()["performance"], metric)
+                out[f"{query} {metric}"] = (series["count"], series["median"], series["p90"])
+        return out
+
+    def test_performance_summary_receipt_without_registered_repository_is_a_gap_in_every_view(self):
+        baseline = self._verify_counts()
+        malformed = (None, 42, 4.5, True, {}, [], "", " ", "not-a-repository", "acme/../api", "acme/api\x00",
+                     "acme/gone")  # the last is well-formed but unregistered
+        for slug in ("unregistered", "acme-api"):
+            for repo in malformed:
+                with self.subTest(slug=slug, repo=repo):  # unknown or registered slug, unproven Workstream, no Card
+                    receipt = _formal_receipt(mechanical=999.0)
+                    receipt["repo"] = repo
+                    _log_receipt(receipt, repo_slug=slug, workstream="unproven-ws")
+                    self.assertEqual(self._verify_counts(), baseline)
+
+    def test_performance_summary_receipt_of_a_since_unregistered_repository_becomes_a_gap(self):
+        registry = {"acme-api": {"repo": "acme/api"}, "acme-web": {"repo": "acme/web"}}
+        _write_registry(self.home, {**registry, "acme-old": {"repo": "acme/old"}}, None)
+        _log_receipt(_formal_receipt(mechanical=999.0, repo="Acme/Old"), repo_slug="acme-old", workstream="ws-old")
+        both = self._verify_counts()["&range=24h mechanical_seconds"]
+        self.assertEqual(both[0], 3)  # registered and unlinked (no Card, unproven Workstream): a measurement
+        _write_registry(self.home, registry, None)
+        self.assertEqual(self._verify_counts()["&range=24h mechanical_seconds"][0], 2)
+
     def _race(self) -> None:
         with _kanban_conn(self.db) as conn:
             conn.execute("UPDATE task_runs SET started_at = started_at - 100 WHERE id = 1")
