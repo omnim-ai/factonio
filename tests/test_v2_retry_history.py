@@ -186,6 +186,44 @@ class TestRetrySummary(unittest.TestCase):
         self.assertEqual(uh.specialist_marks(foreign, [cards]), [None])  # another revision never correlates
 
 
+class TestEvidenceAwareMarks(unittest.TestCase):
+    """Current and earlier rounds share one mark: verdict evidence, Panel consensus and a governing-head receipt."""
+
+    def test_completed_checks_without_verdicts_never_read_pass_and_keep_their_mark_after_a_new_build(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_c1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"]),
+                 _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(), parents=["t_b1"])]
+        receipt = _receipt(T0 + 50, decision="d1")
+        kw: dict[str, Any] = {"receipts": [receipt], "meta": {"mechanical_verifications": [receipt]}}
+        self.assertEqual(_unit(cards, **kw)["retry_summary"]["rounds"], ["pending"])
+        retried = [*cards, _card("t_b2", "build", "running", T0 + 1000, pr=_pr(head=OTHER_SHA), completed_at=None)]
+        self.assertEqual(_unit(retried, **kw)["retry_summary"]["rounds"], ["pending", "running"])
+
+    def test_an_inconclusive_panel_round_stays_warn_once_a_new_build_starts(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_p1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="pass",
+                       panel_id="vp_0123abcdef", panel_vendor="openai", vendor="openai")]
+        failed, passed = _receipt(T0 + 30, "fail", decision="d1", passed=1), _receipt(T0 + 50, decision="d2")
+        kw: dict[str, Any] = {"receipts": [failed, passed], "meta": {"mechanical_verifications": [passed]}}
+        unit = _unit(cards, **kw)
+        self.assertEqual((unit["panel"]["consensus"], unit["retry_summary"]["rounds"]), ("inconclusive", ["warn"]))
+        retried = [*cards, _card("t_b2", "build", "running", T0 + 1000, pr=_pr(head=OTHER_SHA), completed_at=None)]
+        self.assertEqual(_unit(retried, **kw)["retry_summary"]["rounds"], ["warn", "running"])
+
+    def test_a_superseded_checks_revision_never_lends_its_receipt_to_the_governing_head(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr(head=OTHER_SHA)),
+                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(head=OTHER_SHA), parents=["t_b1"], verdict="pass")]
+        receipt = _receipt(T0 + 50, decision="d1")  # at the superseded check's revision only
+        unit = _unit(cards, receipts=[receipt], meta={"mechanical_verifications": [receipt]})
+        self.assertIsNone(unit["rounds"][0]["mechanical"])
+        self.assertEqual((unit["spine"][1], unit["retry_summary"]["rounds"]), ("pending", ["pending"]))
+        # Governing sources that disagree name no exact head: nothing governs.
+        split = [*cards[:1], {**cards[2], "pr": _pr()}]
+        unit = _unit(split, receipts=[receipt], meta={"mechanical_verifications": [receipt]})
+        self.assertEqual((unit["rounds"][0]["mechanical"], unit["spine"][1]), (None, "pending"))
+
+
 class TestRoundMechanical(unittest.TestCase):
     def test_two_receipts_of_an_earlier_build_stay_there_and_a_receiptless_retry_has_none(self):
         old, new = _receipt(T0 + 200, "fail", decision="d1", passed=1), _receipt(T0 + 400, decision="d2")

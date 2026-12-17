@@ -226,6 +226,12 @@ def _panel_hold(panel_ids: Sequence[str], panels: Panels) -> Optional[str]:
     return hold
 
 
+def verify_panel_hold(verify_cards: Sequence[Card], panels: Panels) -> Optional[str]:
+    """The Panel hold (``reject`` > ``inconclusive`` > ``pending``; ``None`` once passed or without a Panel) of one
+    round's verify Cards: the Panels of each check phase's newest lane."""
+    return _panel_hold(_active_panel_ids(verify_cards), panels)
+
+
 # --- Owner countersigns (desktop `countersign.ts` + `workstreams.ts` `countersignCoverage`) ---------------------
 
 

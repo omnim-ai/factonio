@@ -349,8 +349,8 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
     # Every current Mechanical view (spine, stages, checks, history) reads only evidence of the current round.
     unit = {**unit, "checks": unit_history.current_checks(unit, rounds, unit_history.unit_receipt_history(unit, index))}
     flow, roots = stage_flow(unit, gate, facts.attempts, rounds), facts.host_roots
-    history = unit_history.unit_history(unit, rounds, flow, runs=facts.runs, review=unit["specialist_review"],
-                                        max_retries=facts.meta.get("max_retries"), index=index)
+    history = unit_history.unit_history(unit, rounds, runs=facts.runs, review=unit["specialist_review"],
+                                        max_retries=facts.meta.get("max_retries"), index=index, panels=panels)
     key = served_text(unit["key"], roots=roots)
     merge_gate = _merge_gate(unit, gate, facts)
     gate_state = merge_state(unit, gate, flow[2]["status"], bool(merge_gate and merge_gate["ready_to_land"]),

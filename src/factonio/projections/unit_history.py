@@ -3,8 +3,9 @@
 
 Nothing is re-decided here: the Build Retry budget is `verification.panel.summarize_unit_retries`, rounds are
 `unit_rounds`, receipt scope, status and live precedence are `holds.unit_checks` (whose receipt governs the current
-round only when attributable to it, `current_checks`), the current round's stages are `stage_flow` and specialist
-results are the served `specialist_review`. This module only folds those decisions into display history.
+round only at its governing head, `current_checks`), Panel holds are `units.verify_panel_hold` and specialist results
+are the served `specialist_review`. Every round, current or earlier, is marked by the same rules, so a new Build never
+changes an earlier round's mark. This module only folds those decisions into display history.
 """
 
 from __future__ import annotations
@@ -15,8 +16,9 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.vocabulary import duration_or_none
 from ..metrics.workstream_summary import card_target_heads, chrono_key, norm_phase, ts_seconds, verdict_tone
-from ..metrics.workstream_summary.core import num_or_zero
+from ..metrics.workstream_summary.core import Panels, num_or_zero
 from ..metrics.workstream_summary.holds import receipt_status, unit_checks, unit_receipts
+from ..metrics.workstream_summary.units import verify_panel_hold
 from ..verification.panel import summarize_unit_retries
 from .workstream_units import (
     CARD_STAGE, CHECK_STAGE, QUEUED, Card, fold_verify, governing_checks, mv_receipt, round_verdicts, superseded_ids,
@@ -96,9 +98,29 @@ def _round_of(receipt: Mapping[str, Any], starts: Sequence[float]) -> Optional[i
     return max((i for i, start in enumerate(starts) if at is not None and start <= at), default=None)
 
 
+def _head(receipt: Mapping[str, Any]) -> str:
+    return str(receipt.get("head_sha") or "").lower()
+
+
 def _fits(receipt: Mapping[str, Any], heads: frozenset[str]) -> bool:
     """At one of the round's recorded heads; any head only while the round records none."""
-    return not heads or str(receipt.get("head_sha") or "").lower() in heads
+    return not heads or _head(receipt) in heads
+
+
+def governing_heads(rnd: Sequence[Card]) -> frozenset[str]:
+    """The heads the round's governing sources record: its Build and `governing_checks` (never a superseded Card)."""
+    gone = superseded_ids(rnd)
+    return card_heads([c for c in rnd if str(c.get("id")) not in gone])
+
+
+def _governs(receipt: Mapping[str, Any], heads: frozenset[str]) -> bool:
+    """At the round's one exact governing head; none or several (ambiguous) govern nothing."""
+    return len(heads) == 1 and _head(receipt) in heads
+
+
+def _governing(attributed: Sequence[Mapping[str, Any]], heads: frozenset[str]) -> Optional[Mapping[str, Any]]:
+    """The newest attributed recorded receipt at the round's governing head, else ``None``."""
+    return next((r for r in reversed(attributed) if _governs(r, heads)), None)
 
 
 def _attributed(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], receipts: Sequence[Mapping[str, Any]]
@@ -116,29 +138,30 @@ def _attributed(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], recei
 
 def current_checks(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]],
                    receipts: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
-    """The Unit's `unit_checks` when its receipt (live run included) is attributable to the current round under the
-    `_attributed` scope, Build window and head rules, else decided from that round's newest attributed recorded
-    receipt; ``None`` without one (unmatched or ambiguous evidence is absent, never borrowed from another revision)."""
+    """The Unit's `unit_checks` when its receipt (live run included) is in the current round's scope and Build window
+    and at its exact `governing_heads` head, else decided from that round's newest such recorded receipt; ``None``
+    without one (unmatched or ambiguous evidence is absent, never borrowed from another revision)."""
     if not rounds:
         return None
     scope, receipt, last = unit.get("check_scope") or {}, mv_receipt(unit), len(rounds) - 1
+    heads = governing_heads(rounds[last])
     if unit["checks"] and unit_receipts(scope, [receipt]) and _round_of(receipt, _round_starts(rounds)) == last \
-            and _fits(receipt, card_heads(rounds[last])):
+            and _governs(receipt, heads):
         return dict(unit["checks"])
-    attributed = _attributed(unit, rounds, receipts)[last]
-    return unit_checks({**scope, "cards": unit["cards"]}, attributed[-1:]) if attributed else None
+    governing = _governing(_attributed(unit, rounds, receipts)[last], heads)
+    return unit_checks({**scope, "cards": unit["cards"]}, [governing]) if governing else None
 
 
 def round_mechanical(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]],
                      receipts: Sequence[Mapping[str, Any]]) -> list[Optional[dict[str, Any]]]:
-    """Each round's `MechanicalRoundV2`: its governing receipt (the current round's is exactly the `current_checks`
-    receipt, live run included; an earlier round's its newest attributed one) with the attributed receipts it
-    replaced, oldest first; ``None`` without attributable evidence."""
+    """Each round's `MechanicalRoundV2`: its governing receipt at its exact governing head (the current round's is
+    exactly the `current_checks` receipt, live run included; an earlier round's its newest such recorded one) with
+    the attributed receipts it replaced, oldest first; ``None`` without governing evidence."""
     found, current = _attributed(unit, rounds, receipts), current_checks(unit, rounds, receipts)
     out: list[Optional[dict[str, Any]]] = []
-    for index, attributed in enumerate(found):
+    for index, (rnd, attributed) in enumerate(zip(rounds, found, strict=True)):
         last = index == len(found) - 1
-        governing = (current["receipt"] if current else None) if last else (attributed[-1] if attributed else None)
+        governing = (current["receipt"] if current else None) if last else _governing(attributed, governing_heads(rnd))
         if governing is None:
             out.append(None)
             continue
@@ -162,15 +185,16 @@ def fold_marks(states: Sequence[Optional[str]]) -> str:
     return "pass" if "pass" in present and set(present) <= {"pass", "skipped"} else "pending"
 
 
-def verify_state(rnd: Sequence[Card]) -> str:
-    """AI Verification of one settled earlier round from its `governing_checks` (the selection the current round's
-    `stage_flow` folds), fail closed per phase (`round_verdicts`)."""
+def verify_state(rnd: Sequence[Card], panels: Panels) -> str:
+    """AI Verification of one round, current or earlier, from its `governing_checks` (the selection `stage_flow`
+    folds) under its own Panel hold (`verify_panel_hold`), fail closed per phase (`round_verdicts`); a pass needs every
+    governing check's own passing verdict (a completed check without one is no evidence)."""
     verify = governing_checks(rnd)
     if not verify:
         return "pending"
     tones = {verdict_tone(v) for v in round_verdicts(verify, rnd).values()}
-    status = fold_verify(verify, tones)
-    return "pending" if status == "pass" and tones != {"pass"} else status  # a settled pass needs a passing verdict
+    status = fold_verify(verify, tones, verify_panel_hold(verify, panels))
+    return "pending" if status == "pass" and any(verdict_tone(c.get("verdict")) != "pass" for c in verify) else status
 
 
 def _review_mark(reviewers: Any, state: Any = None) -> Optional[str]:
@@ -208,22 +232,16 @@ def specialist_marks(review: Optional[Mapping[str, Any]], rounds: Sequence[Seque
     return out
 
 
-def round_marks(rounds: Sequence[Sequence[Card]], flow: Sequence[Mapping[str, Any]],
-                mechanical: Sequence[Optional[Mapping[str, Any]]], review: Optional[Mapping[str, Any]]) -> list[str]:
-    """One governing mark per Build round, oldest first: the current round folds its served Build, Mechanical and AI
-    Verification stages (`stage_flow`), an earlier round its own Build Card, governing receipt and check Cards;
-    each with its required specialist result (`specialist_marks`)."""
-    specialist = specialist_marks(review, rounds)
+def round_marks(rounds: Sequence[Sequence[Card]], mechanical: Sequence[Optional[Mapping[str, Any]]],
+                review: Optional[Mapping[str, Any]], panels: Panels) -> list[str]:
+    """One governing mark per Build round, oldest first, by the same rules for the current and every earlier round:
+    its own Build Card, governing receipt (`round_mechanical`), AI Verification (`verify_state`) and required
+    specialist result (`specialist_marks`). Missing evidence reads ``pending``, never ``pass``."""
     out = []
-    for index, rnd in enumerate(rounds):
-        if index == len(rounds) - 1:
-            states: list[Optional[str]] = [str(s["status"]) for s in flow[:3]]
-        else:
-            build = rnd[0] if rnd and norm_phase(rnd[0]) == "build" else None
-            mech = mechanical[index]
-            states = [CARD_STAGE.get(str(build.get("status")), "pending") if build is not None else None,
-                      str(mech["state"]) if mech else "pending", verify_state(rnd)]
-        out.append(fold_marks([*states, specialist[index]]))
+    for rnd, mech, specialist in zip(rounds, mechanical, specialist_marks(review, rounds), strict=True):
+        build = rnd[0] if rnd and norm_phase(rnd[0]) == "build" else None
+        out.append(fold_marks([CARD_STAGE.get(str(build.get("status")), "pending") if build is not None else "pending",
+                               str(mech["state"]) if mech else "pending", verify_state(rnd, panels), specialist]))
     return out
 
 
@@ -281,8 +299,9 @@ class UnitHistory(NamedTuple):
     retry_summary: Optional[dict[str, Any]]
 
 
-def unit_history(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], flow: Sequence[Mapping[str, Any]], *,
-                 runs: Runs, index: Shared, max_retries: Any, review: Optional[Mapping[str, Any]]) -> UnitHistory:
+def unit_history(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], *, runs: Runs, index: Shared,
+                 max_retries: Any, review: Optional[Mapping[str, Any]],
+                 panels: Panels) -> UnitHistory:
     """The Unit's display history. ``retry_summary`` is ``None`` when it used no Build retry and replaced nothing;
     ``reruns`` counts exactly the earlier runs of its Build Cards, the replaced receipts and the superseded built-in
     check Cards over every round (never Panel lanes, specialists or new rounds); ``limit`` is the effective
@@ -298,5 +317,5 @@ def unit_history(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], flow
     used = retry_used(rounds, runs, index.stamped)
     summary = None if used == 0 and reruns == 0 else {
         "used": used, "limit": max_retries if type(max_retries) is int and max_retries >= 0 else None,
-        "rounds": round_marks(rounds, flow, mechanical, review), "reruns": reruns}
+        "rounds": round_marks(rounds, mechanical, review, panels), "reruns": reruns}
     return UnitHistory(cards, mechanical, summary)
