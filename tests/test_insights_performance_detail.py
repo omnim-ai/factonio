@@ -14,7 +14,9 @@ from unittest import mock
 from urllib.parse import urlencode
 
 from tests._env import isolated_hermes_home
-from tests.test_insights_performance_summary import _formal_receipt, _observe, _seed_card, _series, _summary
+from tests._mechanical_verify import MECHANICAL_CHECKS, _receipt
+from tests.test_insights_performance_summary import (_UNEXECUTED, _formal_receipt, _observe, _seed_card, _series,
+                                                     _summary, _unexecuted)
 from tests.test_watchdog_metrics_api import _api, _kanban_conn, _write_registry
 
 from factonio.metrics import observation as obs  # noqa: E402
@@ -158,6 +160,18 @@ class TestPerformanceDetailCore(unittest.TestCase):
         self.assertEqual(pf.receipt_hooks(dup), ())
         failed = pf.receipt_hooks(_formal_receipt(formal=((11.0, True), (17.0, False))))
         self.assertEqual([h.name for h in failed], ["arch", "props", "f1"])
+
+    def test_performance_detail_hooks_are_only_executed_passing_checks(self):
+        names = {"failed hook": "f1", "skipped optional Formal hook": "f2", "not-run hook": "f2"}
+        for label in _UNEXECUTED:
+            with self.subTest(label=label):
+                hooks = [h.name for h in pf.receipt_hooks(_unexecuted(label))]
+                self.assertEqual(hooks, [h for h in ("arch", "props", "f1", "f2") if h != names.get(label)])
+        for change in ({"status": "skipped"}, {"status": "pending"}, {"status": "fail"}, {"ran": "yes"}):
+            with self.subTest(change=change):
+                receipt = _formal_receipt()
+                receipt["optional_hook_results"][0].update(change)
+                self.assertEqual([h.name for h in pf.receipt_hooks(receipt)], ["arch", "props", "f1"])
 
     def test_performance_detail_snapshot_digests_receipt_hook_facts(self):
         board = {("ws", "t1")}
@@ -337,6 +351,32 @@ class TestPerformanceDetailRoute(unittest.TestCase):
         wall = self._detail("mechanical_seconds")
         self.assertEqual([c["value"] for c in wall["contributors"]], [30.0, 20.0])
         self.assertEqual({g["label"] for g in wall["groups"]}, {"f1", "f2"})  # untimed arch / props are no samples
+
+    def test_performance_detail_unexecuted_checks_never_appear_as_timings(self):
+        skipped = _receipt(repo="acme/api", mechanical_checks={**MECHANICAL_CHECKS, "duration_s": 20.0})
+        skipped["harness_present"] = False  # the t_9f1cb056 HTTP probe's skipped-checks receipt
+        skipped["mechanical_checks"] = {**skipped["mechanical_checks"], "status": "skipped", "ran": False,
+                                        "duration_s": 999.0}
+        _log(skipped)
+        unrun = _formal_receipt(total=11.0)  # its skipped optional f2 is no execution, so Formal is f1 alone
+        unrun["optional_hook_results"][0].update(skipped=True, duration_s=999.0)
+        _log(unrun, card_id="t2")
+        wall = self._detail("mechanical_seconds")
+        self.assertEqual([c["value"] for c in wall["contributors"]], [30.0, 20.0, 20.0])
+        self.assertEqual([(g["label"], g["count"], g["median"]) for g in wall["groups"]],
+                         [("f2", 2, 11.5), ("f1", 3, 11.0)])
+        formal = self._detail("formal_seconds")
+        self.assertEqual(sorted(((c["value"], c["card_id"] or "") for c in formal["contributors"]), reverse=True),
+                         [(28.0, "t1"), (11.0, "t2"), (11.0, "")])
+        self.assertEqual([(g["label"], g["count"]) for g in formal["groups"]], [("f2", 2), ("f1", 3)])
+        for metric, data in (("mechanical_seconds", wall), ("formal_seconds", formal)):
+            for row in data["contributors"]:
+                one = self._detail(metric, key=row["key"])
+                self.assertNotIn(999.0, [h["seconds"] for h in one["hooks"]])
+                if row["card_id"] == "t2":
+                    self.assertEqual([h["name"] for h in one["hooks"]], ["f1"] if metric == "formal_seconds"
+                                     else ["arch", "props", "f1"])
+        self.assertNotIn("999", json.dumps([wall, formal]))
 
     def test_performance_detail_invalid_requests_are_422(self):
         snap = self._summary()["performance"]["snapshot"]

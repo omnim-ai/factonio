@@ -292,7 +292,7 @@ def formal_seconds(receipt: Mapping[str, Any]) -> tuple[bool, Optional[float]]:
 
 
 def _hook(entry: Any, declared: Mapping[Any, Any], listed_optional: bool) -> Optional[Hook]:
-    if not isinstance(entry, Mapping) or entry.get("ok") is not True:
+    if not isinstance(entry, Mapping) or not _executed(entry) or not _hook_passed(entry):
         return None
     name = entry.get("name")
     if not isinstance(name, str) or not is_public_hook_name(name) or len(name) > MAX_HOOK_NAME \
@@ -307,7 +307,8 @@ def _hook(entry: Any, declared: Mapping[Any, Any], listed_optional: bool) -> Opt
 
 
 def receipt_hooks(receipt: Mapping[str, Any]) -> tuple[Hook, ...]:
-    """Every executed, successful hook (required results, then optional ones); none when a name repeats."""
+    """Every executed, passing hook (required results, then optional ones; skipped, not-run or failed results are
+    never timings); none when a name repeats."""
     declared = {h.get("name"): h for h in receipt.get("required_hooks") or []
                 if isinstance(h, Mapping) and isinstance(h.get("name"), str)}
     hooks = [_hook(e, declared, listed_optional) for key, listed_optional in (("hook_results", False),
