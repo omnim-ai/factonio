@@ -3,9 +3,10 @@
 `latest_pause_rows` reads, in one chunked query, each Workstream's newest ``pause_workstream`` /
 ``resume_workstream`` row; `verification.pause.pause_state` decides what it means. `latest_on` reads the same on a
 caller's connection (the owner writers check it inside their append transaction). `pause_row` adds whether the
-Workstream has any Trail row at all. `require_writable` proves the store takes a write now, appending nothing. None
-ever creates `trail.db`: a missing, unreadable, read-only, locked or corrupt one raises `TrailUnavailable`
-(``state_unknown``), so every caller fails closed.
+Workstream has any Trail row at all; `histories_on` reads both for a whole `/v2` list page in one chunked query.
+`require_writable` proves the store takes a write now, appending nothing. None ever creates `trail.db`: a missing,
+unreadable, read-only, locked or corrupt one raises `TrailUnavailable` (``state_unknown``), so every caller fails
+closed.
 """
 
 from __future__ import annotations
@@ -70,6 +71,28 @@ def latest_pause_rows(workstreams: Iterable[Any], *, db_path: Optional[Path] = N
         _require_store(path)
         with closing(query_trail_ro(path)) as own, read_trail_snapshot(own):
             return latest_on(own, names)
+
+
+_HISTORY_SQL = ("SELECT * FROM decisions WHERE {ws} IN ({names}) AND (decision IN ({decisions}) OR rowid IN "
+                "(SELECT MIN(rowid) FROM decisions WHERE {ws} IN ({names}) GROUP BY {ws})) ORDER BY ts DESC, rowid DESC")
+
+
+def histories_on(conn: sqlite3.Connection, names: list[str]) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    """``({workstream: its pause / resume rows, newest first}, the Workstreams with any Trail row)`` of ``names``
+    on an open ``conn`` holding a ``decisions`` table, in one chunked query: `pause_row` for a whole list page."""
+    marks, params = _decision_params()
+    col = workstream_column(conn, "decisions")
+    rows: dict[str, list[dict[str, Any]]] = {}
+    known: set[str] = set()
+    for start in range(0, len(names), _CHUNK):
+        chunk = names[start:start + _CHUNK]
+        holes = ", ".join("?" for _ in chunk)
+        for row in conn.execute(_HISTORY_SQL.format(ws=col, names=holes, decisions=marks), [*chunk, *params, *chunk]):
+            item = row_to_dict(row)
+            known.add(str(item["workstream"]))
+            if item["decision"] in params:
+                rows.setdefault(str(item["workstream"]), []).append(item)
+    return rows, known
 
 
 def pause_row(workstream: str, *, db_path: Optional[Path] = None

@@ -180,6 +180,7 @@ class WorkstreamFacts:
     gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
     human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
+    paused: Optional[bool] = None  # `workstream_pause.listed_pause_states` (``None``: unknown or not read)
 
     @cached_property
     def landings(self) -> LandingIndex:

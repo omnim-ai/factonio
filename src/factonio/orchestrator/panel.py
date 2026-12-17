@@ -225,7 +225,7 @@ def settings_value(key: str, resolve_default: Callable[[], str]) -> dict[str, An
         return {f"settings_{key}": None, f"settings_{key}_error": str(exc)}
 
 
-def _pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, Any]:
+def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, Any]:
     """``paused`` and ``pause`` (`orchestrator.pause.governed_pause_snapshot` plus ``pending_decisions``, counted on
     the governing board its Cards are read on) of one named Workstream; ``paused: None`` and ``pause_error`` when its
     state is unknown (never reported as not paused)."""
@@ -270,7 +270,7 @@ def workstream_status(
             key=lambda p: (p.get("created_at") or 0, p.get("seq") or 0),
             reverse=True,
         )
-    pause = _pause_fields(workstream, board)
+    pause = pause_fields(workstream, board)
     return {
         "ok": True,
         "workstream": workstream,

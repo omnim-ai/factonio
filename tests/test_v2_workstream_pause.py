@@ -1,0 +1,318 @@
+"""Workstream pause and resume over the dashboard API (#476): the owner's `POST /workstreams/{workstream}/pause`
+and `/resume` routes (status mapping, idempotent repeats, actor human), their `/status` capabilities, and ``paused`` /
+``pause`` in the `GET /v2/workstreams` list and `GET /v2/workstreams/{workstream}` detail, with ``Paused`` as the
+sole status label. Every test drives the real board, Decision Trail and orchestrator owner actions in an isolated Hermes
+home (`tests/test_workstream_pause.py` helpers); `tests/test_v2_workstreams.py` holds the read model's other routes."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import sqlite3
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Iterator
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import memo  # noqa: E402
+from factonio.projections import workstream_pause as wp  # noqa: E402
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
+from tests.test_workstream_pause import WS, _board, _create, _open_holds, _rows, _status  # noqa: E402
+from tests.test_workstream_pause_state import _failing, _paused_finished_feature  # noqa: E402
+
+setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
+
+API = "/api/plugins/factonio"
+PAUSE_KEYS = {"ok", "workstream", "paused", "already_paused", "decision_id", "running", "held", "pending_decisions",
+              "forge_operations"}
+RESUME_KEYS = {"ok", "workstream", "paused", "already_resumed", "resume_incomplete", "decision_id", "released",
+               "invalidated", "started", "unblocked", "incomplete", "pending_decisions", "next_steps", "warnings"}
+SUMMARY_KEYS = {"decision_id", "paused_at_ms", "actor", "why", "running", "held", "pending_decisions",
+                "forge_operations", "review_href"}
+
+
+def _client() -> Any:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from dashboard import plugin_api
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix=API)
+    return TestClient(app)
+
+
+@contextlib.contextmanager
+def _home() -> Iterator[Path]:
+    memo.clear()
+    with isolated_hermes_home(stores=True) as home:
+        yield home
+    memo.clear()
+
+
+@contextlib.contextmanager
+def _queued() -> Iterator[tuple[Path, Any, str]]:
+    """A Workstream with one ready Build Card (its start entry recorded)."""
+    with _home() as home:
+        with _board() as conn:
+            card = _create(conn, "[build] queued")
+        yield home, _client(), card
+
+
+def _listed(client: Any, workstream: str = WS) -> dict[str, Any]:
+    res = client.get(f"{API}/v2/workstreams")
+    assert res.status_code == 200, res.text
+    return next(w for w in res.json()["workstreams"] if w["workstream"] == workstream)
+
+
+def _detail(client: Any, workstream: str = WS) -> dict[str, Any]:
+    res = client.get(f"{API}/v2/workstreams/{workstream}")
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _post(client: Any, action: str, body: Any = None, workstream: str = WS) -> Any:
+    return client.post(f"{API}/workstreams/{workstream}/{action}", json={"confirmed": True} if body is None else body)
+
+
+class TestPauseRoutes(unittest.TestCase):
+    def test_capabilities_name_both_routes(self):
+        with _queued() as (_, client, _card):
+            caps = client.get(f"{API}/status").json()["capabilities"]
+            self.assertTrue({"workstream_pause", "workstream_resume"} <= set(caps), caps)
+
+    def test_pause_holds_the_queued_card_records_actor_human_and_a_repeat_is_idempotent(self):
+        with _queued() as (_, client, card):
+            first = _post(client, "pause", {"confirmed": True, "why": "Waiting on legal"})
+            self.assertEqual(first.status_code, 200, first.text)
+            body = first.json()
+            self.assertEqual(set(body), PAUSE_KEYS)
+            self.assertEqual((body["ok"], body["paused"], body["already_paused"], body["held"], body["running"]),
+                             (True, True, False, [card], []))
+            [row] = _rows("pause_workstream")
+            self.assertEqual((row["id"], row["actor"]), (body["decision_id"], "human"))
+            self.assertIn("Waiting on legal", row["why"])
+            again = _post(client, "pause")
+            self.assertEqual((again.status_code, again.json()["already_paused"], again.json()["decision_id"]),
+                             (200, True, body["decision_id"]))
+            self.assertEqual((len(_rows("pause_workstream")), _status(card)), (1, "todo"))
+
+    def test_resume_releases_the_hold_and_a_repeat_is_already_resumed(self):
+        with _queued() as (_, client, card):
+            paused = _post(client, "pause").json()
+            res = _post(client, "resume")
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            self.assertEqual(set(body), RESUME_KEYS)
+            self.assertEqual((body["ok"], body["paused"], body["already_resumed"], body["resume_incomplete"],
+                              body["released"], body["incomplete"], body["warnings"]),
+                             (True, False, False, False, [card], [], []))
+            [row] = _rows("resume_workstream")
+            self.assertEqual((body["decision_id"], row["actor"], row["evidence"]["pause_decision_id"]),
+                             (row["id"], "human", paused["decision_id"]))
+            self.assertEqual((_status(card), _open_holds()), ("ready", []))
+            again = _post(client, "resume")
+            self.assertEqual((again.status_code, again.json()["already_resumed"], again.json()["decision_id"]),
+                             (200, True, row["id"]))
+            self.assertEqual(len(_rows("resume_workstream")), 1)
+
+    def test_bad_bodies_are_422_and_change_nothing(self):
+        bodies = [None, [], {}, {"confirmed": False}, {"confirmed": "true"}, {"confirmed": True, "actor": "x"},
+                  {"confirmed": True, "why": "a\x00b"}, {"confirmed": True, "why": 7}, {"confirmed": True, "why": " "},
+                  {"confirmed": True, "why": "x" * 4001}]
+        with _queued() as (_, client, card):
+            for action in ("pause", "resume"):
+                for body in bodies:
+                    with self.subTest(action=action, body=body):
+                        res = client.post(f"{API}/workstreams/{WS}/{action}", json=body)
+                        self.assertEqual(res.status_code, 422, res.text)
+                res = client.post(f"{API}/workstreams/Bad Name/{action}", json={"confirmed": True})
+                self.assertEqual(res.status_code, 422, res.text)
+            self.assertEqual((_rows("pause_workstream"), _open_holds(), _status(card)), ([], [], "ready"))
+
+    def test_a_worker_context_is_403_and_changes_nothing(self):
+        with _queued() as (_, client, card):
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                for action in ("pause", "resume"):
+                    res = _post(client, action)
+                    self.assertEqual(res.status_code, 403, res.text)
+            self.assertEqual((_rows("pause_workstream"), _open_holds(), _status(card)), ([], [], "ready"))
+
+    def test_an_unknown_workstream_is_404(self):
+        with _queued() as (_, client, _card):
+            for action in ("pause", "resume"):
+                res = _post(client, action, workstream="ws-none")
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (404, "not_found"), res.text)
+            self.assertEqual(_rows("pause_workstream", "ws-none"), [])
+
+    def test_unknown_state_is_409_state_unknown_and_creates_no_store(self):
+        from factonio import trail
+
+        with _queued() as (_, client, card):
+            path = Path(trail.trail_db_path())
+            path.unlink()
+            for action in ("pause", "resume"):
+                res = _post(client, action)
+                detail = res.json()["detail"]
+                self.assertEqual((res.status_code, detail["blocked_by"], detail["ok"]), (409, "state_unknown", False))
+                self.assertTrue(detail["message"].startswith("state_unknown"), detail)
+            self.assertFalse(path.exists())
+            self.assertEqual((_open_holds(), _status(card)), ([], "ready"))
+
+    def test_another_board_is_409_other_board_naming_both(self):
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        from factonio import trail
+
+        with _queued() as (_, client, card):
+            here = os.path.realpath(resolve_kanban_db_path(None))
+            trail.log_decision("start_workstream", workstream=WS, why="seed", evidence={"board": here})
+            create_board("other")
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_BOARD": "other",
+                                              "HERMES_KANBAN_DB": str(resolve_kanban_db_path("other"))}):
+                res = _post(client, "pause")
+            detail = res.json()["detail"]
+            self.assertEqual((res.status_code, detail["blocked_by"]), (409, "other_board"), res.text)
+            self.assertIn(here, detail["message"])
+            self.assertEqual((_rows("pause_workstream"), _status(card)), ([], "ready"))
+
+    def test_an_incomplete_resume_is_409_with_the_full_result_and_stays_paused(self):
+        with _paused_finished_feature() as ctx:
+            memo.clear()
+            client = _client()
+            with _failing("factonio:verify-behavior", OSError("disk full on the Behavior Check")):
+                res = _post(client, "resume")
+            detail = res.json()["detail"]
+            self.assertEqual((res.status_code, detail["blocked_by"], detail["code"]), (409, "resume_incomplete", "conflict"))
+            self.assertTrue(RESUME_KEYS <= set(detail), detail)
+            self.assertEqual((detail["ok"], detail["paused"], detail["resume_incomplete"], detail["decision_id"]),
+                             (False, True, True, ctx["decision"]))
+            self.assertTrue(any("disk full" in item for item in detail["incomplete"]), detail)
+            self.assertEqual(detail["message"], detail["error"])
+            # The `resuming` row with its hold still open reads paused, and Resume stays offered.
+            self.assertEqual((len(_rows("resume_workstream")), len(_open_holds())), (1, 1))
+            self.assertEqual((_listed(client)["paused"], _detail(client)["paused"]), (True, True))
+            done = _post(client, "resume")
+            self.assertEqual((done.status_code, done.json()["ok"], done.json()["paused"]), (200, True, False), done.text)
+            self.assertEqual((_listed(client)["paused"], _detail(client)["pause"]), (False, None))
+
+
+class TestPausedReadModels(unittest.TestCase):
+    def test_list_and_detail_serve_paused_and_the_pause_summary_then_resume_restores_the_status(self):
+        with _queued() as (_, client, card):
+            before = _listed(client)
+            self.assertEqual((before["paused"], _detail(client)["pause"]), (False, None))
+            decision = _post(client, "pause", {"confirmed": True, "why": "Hold for review"}).json()["decision_id"]
+            listed, detail = _listed(client), _detail(client)
+            for view in (listed, detail):
+                self.assertEqual((view["paused"], view["status_label"], view["tone"], view["status_reason"]),
+                                 (True, "Paused", "muted", None))
+                self.assertEqual((view["status"], view["needs_you_count"]), (before["status"], before["needs_you_count"]))
+            pause = detail["pause"]
+            self.assertEqual(set(pause), SUMMARY_KEYS)
+            self.assertEqual((pause["decision_id"], pause["actor"], pause["held"], pause["running"],
+                              pause["forge_operations"], pause["pending_decisions"], pause["review_href"]),
+                             (decision, "human", [card], [], [], 0, f"/v2/workstreams/{WS}"))
+            self.assertIn("Hold for review", pause["why"])
+            self.assertIsInstance(pause["paused_at_ms"], int)
+            self.assertNotIn("pause", listed)
+            filtered = client.get(f"{API}/v2/workstreams", params={"status": before["status"]}).json()
+            self.assertIn(WS, [w["workstream"] for w in filtered["workstreams"]])
+            _post(client, "resume")
+            after_list, after_detail = _listed(client), _detail(client)
+            self.assertEqual((after_list["paused"], after_list["status_label"], after_detail["pause"]),
+                             (False, before["status_label"], None))
+
+    def test_unknown_state_is_null_and_never_fails_the_list(self):
+        from hermes_cli import kanban_db as kb
+
+        with _queued() as (_, client, _card):
+            with _board() as conn:  # Cards but no Decision Trail entries: unknown, as every surface reads it
+                kb.create_task(conn, title="[build] orphan", assignee="factonio", tenant="ws-orphan",
+                               skills=["factonio:build"])
+            self.assertEqual((_listed(client, "ws-orphan")["paused"], _listed(client)["paused"]), (None, False))
+            orphan = _detail(client, "ws-orphan")
+            self.assertEqual((orphan["paused"], orphan["pause"], orphan["status_label"] == "Paused"),
+                             (None, None, False))
+            with _board() as conn:  # an open hold Card with no pause behind it: unknown too
+                kb.create_task(conn, title=f"[pause] {WS}", tenant=WS, created_by="factonio",
+                               initial_status="blocked", idempotency_key="factonio-pause:d_000000000000")
+            memo.clear()
+            self.assertEqual(_listed(client)["paused"], None)
+
+    def test_a_broken_trail_query_reads_every_listed_workstream_as_unknown(self):
+        with _queued() as (_, client, _card):
+            with mock.patch.object(wp, "histories_on", side_effect=sqlite3.OperationalError("database is locked")):
+                self.assertIsNone(_listed(client)["paused"])
+
+    def test_reads_of_a_paused_workstream_change_no_store(self):
+        from factonio import trail
+
+        with _queued() as (home, client, _card):
+            _post(client, "pause")
+            memo.clear()
+            files = sorted(str(p.relative_to(home)) for p in home.rglob("*") if "projections" not in str(p))
+            rows = len(trail.query_decisions(limit=500))
+            with _board() as conn:
+                board = conn.execute("SELECT id, status FROM tasks ORDER BY id").fetchall()
+            for _ in range(2):
+                _listed(client), _detail(client)
+            self.assertEqual(len(trail.query_decisions(limit=500)), rows)
+            with _board() as conn:
+                self.assertEqual(conn.execute("SELECT id, status FROM tasks ORDER BY id").fetchall(), board)
+            # The pause snapshot (the paused detail's summary) reads `trail.db` without `immutable=1`, so SQLite may
+            # leave its own -wal / -shm beside an existing store; no other file appears and no store changes.
+            now = sorted(str(p.relative_to(home)) for p in home.rglob("*") if "projections" not in str(p))
+            self.assertEqual([f for f in now if not f.endswith(("-wal", "-shm"))], files)
+            self.assertTrue(all(f[:-4] in files for f in now if f not in files), now)
+
+
+class TestPausePureCore(unittest.TestCase):
+    def test_with_pause_replaces_the_label_only_while_paused(self):
+        view = {"status": "needs_you", "status_label": "Needs you", "tone": "warn", "status_reason": None}
+        self.assertEqual(wp.with_pause(view, True, {"decision_id": "d_1"}),
+                         {"status": "needs_you", "status_label": "Paused", "tone": "muted", "status_reason": None,
+                          "paused": True, "pause": {"decision_id": "d_1"}})
+        for paused in (False, None):
+            self.assertEqual(wp.with_pause(view, paused, {"decision_id": "d_1"}), {**view, "paused": paused, "pause": None})
+        self.assertNotIn("pause", wp.with_pause(view, True))
+
+    def test_refusal_status(self):
+        cases = [({"ok": True}, (200, None)), ({"ok": False, "not_found": True}, (404, None)),
+                 ({"ok": False, "blocked_by": "state_unknown"}, (409, "state_unknown")),
+                 ({"ok": False, "blocked_by": "other_board"}, (409, "other_board")),
+                 ({"ok": False, "paused": True, "resume_incomplete": True, "blocked_by": "state_unknown"},
+                  (409, "resume_incomplete")),
+                 ({"ok": False, "paused": None, "resume_incomplete": True, "blocked_by": "state_unknown"},
+                  (409, "state_unknown")),
+                 ({"ok": False, "error": "holding failed"}, (409, None))]
+        for res, expected in cases:
+            with self.subTest(res=res):
+                self.assertEqual(wp.refusal_status(res), expected)
+
+    def test_resume_result_keeps_the_contract_keys_and_renders_warnings(self):
+        res = {"ok": True, "workstream": WS, "paused": False, "already_resumed": False, "resume_incomplete": False,
+               "decision_id": "d_2", "resume_decision_id": "d_2", "released": ["t_1"], "unblocked": None,
+               "invalidated": [{"card_id": "t_v", "reason": "Out of date", "phase": "verify-code"}],
+               "started": [{"card_id": "t_s", "phase": "verify-code", "unit": "u"}], "incomplete": [],
+               "pending_decisions": None, "next_steps": ["Approve it."],
+               "warnings": [{"read": "the board kanban.db after the release", "error": "locked"}]}
+        out = wp.resume_result(res)
+        self.assertEqual(set(out), RESUME_KEYS)
+        self.assertEqual((out["unblocked"], out["invalidated"], out["started"], out["pending_decisions"]),
+                         ([], [{"card_id": "t_v", "reason": "Out of date"}], [{"card_id": "t_s", "phase": "verify-code"}],
+                          None))
+        self.assertEqual(out["warnings"], ["The board kanban.db after the release failed after the release: locked"])
+        self.assertEqual(set(wp.pause_result({**dict.fromkeys(PAUSE_KEYS), "board": "/host/kanban.db"})), PAUSE_KEYS)
+
+
+if __name__ == "__main__":
+    unittest.main()

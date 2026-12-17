@@ -18,7 +18,7 @@ import json
 import os
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from collections.abc import Mapping
@@ -47,7 +47,7 @@ from ..metrics.workstream_summary import (
     workstream_projection,
 )
 from ..repos.forge import change_url, repo_forge_id
-from . import actions as actions, framing, interventions, ledger, memo, specialists, store, taxonomy
+from . import actions as actions, framing, interventions, ledger, memo, specialists, store, taxonomy, workstream_pause
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .watermark import (
@@ -451,7 +451,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "active": is_active(facts.cards, closed),
         "audit_count": len(facts.audit),
         "latest_activity_ms": epoch_ms(summary["latest_activity_at"]), "created_ms": epoch_ms(summary["created_at"]),
-        "version": facts.version,
+        "version": facts.version, "paused": facts.paused, "pause": None,  # the route serves a paused one's summary
         "arenas": detail_arenas,
         "framing_cards": [card_view(c, facts.attempts, facts.host_roots) for c in framing_raw],
         "actions": design_actions(facts, rows), "human_decision_count": facts.human_decisions,
@@ -477,7 +477,7 @@ def _framing_raw(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]])
 SUMMARY_KEYS: tuple[str, ...] = (
     "workstream", "title", "repo", "mode", "status", "status_label", "status_reason", "tone", "framing", "planned_units", "done_units",
     "running_count", "needs_you_count", "active", "audit_count", "latest_activity_ms", "created_ms", "version",
-    "human_decision_count", "framing_steps",
+    "human_decision_count", "framing_steps", "paused",
 )
 
 
@@ -749,7 +749,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     for card in cards:
         by_ws.setdefault(card.get("workstream"), []).append(card)
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
-    humans = ledger.human_counts_on(tconn, names)
+    humans, paused = ledger.human_counts_on(tconn, names), workstream_pause.listed_pause_states(kconn, tconn, names)
     out = {}
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -763,7 +763,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                                                    index=index)
             if reviewed is not None:
                 reviewed[ws] = done
-            out[ws] = project_view(facts)
+            out[ws] = project_view(replace(facts, paused=paused[ws]))
     return out
 
 

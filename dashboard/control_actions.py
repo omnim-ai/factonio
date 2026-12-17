@@ -1,5 +1,5 @@
-"""Confirmation-gated control actions: workstream archive and Done, harness audit / approval, panel and arena
-evaluation."""
+"""Confirmation-gated control actions: workstream archive, Done, pause and resume, harness audit / approval, panel and
+arena evaluation."""
 
 from __future__ import annotations
 
@@ -19,8 +19,12 @@ _arena = importlib.import_module(f"{bootstrap.PKG_NAME}.arena.arena")
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _harness = importlib.import_module(f"{bootstrap.PKG_NAME}.harness")
 _orchestrator = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator")
+_pause_owner = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.pause_owner")
 _projection_actions = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.actions")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
+_store_kanban = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.store_kanban")
+_vocabulary = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary")
+_workstream_pause = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.workstream_pause")
 _workstream_done = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.workstream_done")
 
 
@@ -79,6 +83,50 @@ def mark_workstream_done(workstream: str, payload: Any) -> Any:
     else:
         detail = "a Factonio store is unreadable" if code == 503 else res.get("error") or "Done failed"
     raise HTTPException(status_code=code, detail=validation.scrub_public(detail))
+
+
+def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dict[str, Any]],
+                        public: Callable[[Any], dict[str, Any]], verb: str) -> Any:
+    """`POST /workstreams/{workstream}/pause` and `/resume` (the orchestrator's owner actions, actor ``human``): ``403`` in a
+    worker context, ``422`` for a bad slug or body (``confirmed: true``, optional ``why``), ``404`` for an unknown
+    Workstream and ``409`` with ``blocked_by`` (``state_unknown``, ``other_board`` or ``resume_incomplete``, the
+    last carrying the full resume result) when it is refused; a repeat is a ``200``."""
+    if _config.in_worker_context():
+        raise validation.forbidden(f"Workstream {verb} is owner-only: it cannot run from a worker.")
+    workstream = validation.validate_workstream_slug(workstream)
+    body = validation.require_json_object(payload)
+    validation.reject_unknown_keys(body, ("confirmed", "why"))
+    validation.require_confirmed(body)
+    why = validation.require_clean_str(body, "why", max_len=_pause_owner.WHY_MAX_CHARS, multiline=True)
+    try:
+        res = action(workstream, why=why, actor="human")
+    except (_vocabulary.StateUnknown, _store_kanban.WorkstreamOnOtherBoard) as exc:
+        res = {"ok": False, "workstream": workstream, "blocked_by": exc.blocked_by, "error": str(exc)}
+    code, blocked_by = _workstream_pause.refusal_status(res)
+    if code == 200:
+        return validation.scrub_public(public(res))
+    error = str(res.get("error") or f"The {verb} was refused.")
+    detail: dict[str, Any] = {"ok": False, "workstream": workstream, "code": "not_found" if code == 404 else "conflict",
+                              "blocked_by": blocked_by, "error": error, "message": error}
+    if blocked_by == "resume_incomplete":
+        detail = {**public(res), **detail}
+    raise HTTPException(status_code=code, detail=validation.scrub_public(detail))
+
+
+def pause_workstream(workstream: str, payload: Any) -> Any:
+    return _owner_pause_action(workstream, payload, _orchestrator.pause_workstream, _public_pause, "pause")
+
+
+def resume_workstream(workstream: str, payload: Any) -> Any:
+    return _owner_pause_action(workstream, payload, _orchestrator.resume_workstream, _public_resume, "resume")
+
+
+def _public_pause(res: Any) -> dict[str, Any]:
+    return bootstrap.schemas.PauseResponse.model_validate(_workstream_pause.pause_result(res)).model_dump(mode="json")
+
+
+def _public_resume(res: Any) -> dict[str, Any]:
+    return bootstrap.schemas.ResumeResponse.model_validate(_workstream_pause.resume_result(res)).model_dump(mode="json")
 
 
 def _registered_checkout(slug: str) -> tuple[str, str]:

@@ -428,6 +428,8 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
     state = read_state(conn, workstream)
     row = state["decision"]
     if not state["paused"]:
+        if not work_cards(workstream_tasks(conn, workstream)):
+            return refused(workstream, f"unknown workstream {workstream!r}: it has no Cards", not_found=True), None, None
         return _already_resumed(workstream, row, board), None, None
     if not on_pause_board(conn, row):
         return refused(workstream, f"Resume refused; the workstream stays paused: its pause {row['id']} holds board "

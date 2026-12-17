@@ -111,7 +111,7 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
         return refused(workstream, str(other), blocked_by=other.blocked_by, paused=False, board=board,
                         workstream_board=state["board"])
     if not state["paused"] and not work_cards(tasks):
-        return refused(workstream, f"unknown workstream {workstream!r}: it has no Cards")
+        return refused(workstream, f"unknown workstream {workstream!r}: it has no Cards", not_found=True)
     active = str(row["id"]) if state["paused"] else None
     evidence, repo = _pause_evidence(workstream, board, active)  # every Trail read before the hold changes anything
     if not state["paused"]:
