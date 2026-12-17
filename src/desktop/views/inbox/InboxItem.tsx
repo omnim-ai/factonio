@@ -1,7 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { RefObject } from 'react'
 import { useFocusWhen } from '../../api/host'
-import { inboxItemHref, itemHref, pageHref } from '../../api/routes'
+import { RETRY_KIND, inboxItemHref, itemHref, pageHref } from '../../api/routes'
 import { host } from '../../api/runtime'
 import { actionId, rowActions } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
@@ -125,8 +125,8 @@ function headSub(item: InboxItemV2, rail: boolean, open: boolean, taxonomy: Taxo
 const headCtx = (item: InboxItemV2, open: boolean, rail: boolean) => (open || rail ? null : item.context)
 
 /** A rail row's title: the served decision question or blocker in full (an intervention's `headline`), else the
- * item's title. */
-const railTitle = (item: InboxItemV2) => presentedIntervention(item)?.headline ?? item.title
+ * item's title; a Retry-limit decision names its Unit in full (its question is decided in the dashboard). */
+const railTitle = (item: InboxItemV2) => (item.kind === RETRY_KIND ? item.title : presentedIntervention(item)?.headline ?? item.title)
 
 /** The toggle row; an opened (routed) page item scrolls into view and takes focus on its head, once per opening (or
  * per `focus`, a reveal of an item without an action control). In the
@@ -164,18 +164,26 @@ const railActions = (item: InboxItemV2): readonly ActionV2[] => (laneOf(item) ==
  * outside Needs you; opening it reads its detail; a reveal's `focus` goes to its first draft, else its first action),
  * then `Show unit` and the one way out (`↗`). A maintenance item shows its gate in `Work`, where its actions live. */
 function RailDetail({ ctx, item, onShowUnit, focus }: { ctx: PluginContext; item: InboxItemV2; onShowUnit: ShowUnit | undefined; focus: unknown }) {
-  const { workstream, unit_key: unitKey } = item
-  const lane = laneOf(item)
   return <>
     <InterventionCard key="card" ctx={ctx} item={item} variant="rail" actions={railActions} focus={focus} />
-    <div key="links" className="fc2-links">
-      {onShowUnit && workstream && unitKey && lane !== 'maintenance'
-        ? <button key="unit" type="button" className="fc2-link" data-action="show-unit" onClick={() => onShowUnit(workstream, unitKey)}>{'Show unit'}</button>
-        : null}
-      <NavLink key="open" href={itemHref(item)}>{lane === 'handled' ? 'Open in Inspector' : 'Action in dashboard'}</NavLink>
-    </div>
+    <RailLinks key="links" item={item} onShowUnit={onShowUnit} />
   </>
 }
+
+/** `Show unit` (an item naming a unit, outside Maintenance) and the one way out (`↗`). */
+function RailLinks({ item, onShowUnit }: { item: InboxItemV2; onShowUnit: ShowUnit | undefined }) {
+  const { workstream, unit_key: unitKey } = item
+  const lane = laneOf(item)
+  return <div className="fc2-links">
+    {onShowUnit && workstream && unitKey && lane !== 'maintenance'
+      ? <button key="unit" type="button" className="fc2-link" data-action="show-unit" onClick={() => onShowUnit(workstream, unitKey)}>{'Show unit'}</button>
+      : null}
+    <NavLink key="open" href={itemHref(item)}>{lane === 'handled' ? 'Open in Inspector' : 'Action in dashboard'}</NavLink>
+  </div>
+}
+
+/** A closed rail needs-you Retry-limit decision keeps its two ways out on its row (it has no rail action). */
+const linksOnRow = (item: InboxItemV2, rail: boolean, open: boolean) => rail && !open && item.kind === RETRY_KIND && laneOf(item) === 'needs_you'
 
 /** With any served action, the item has an action control to focus (draft buttons sit in the opened item). */
 const hasActionControl = (item: InboxItemV2) => rowActions(item.actions).length > 0
@@ -199,6 +207,12 @@ function ItemActions({ ctx, item, rail, focus }: ActionsProps) {
   return <div className="fc2-item-act">
     {rowActions(item.actions).map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
   </div>
+}
+
+/** Under a row's head: its served actions where it shows them, else (a closed rail Retry-limit decision) its links. */
+function RowFoot({ ctx, item, rail, open, focus, onShowUnit }: ActionsProps & { open: boolean; onShowUnit: ShowUnit | undefined }) {
+  if (linksOnRow(item, rail, open)) return <RailLinks item={item} onShowUnit={onShowUnit} />
+  return showsActions(item, rail, open) ? <ItemActions ctx={ctx} item={item} rail={rail} focus={focus} /> : null
 }
 
 export interface InboxItemProps {
@@ -229,7 +243,7 @@ export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page
         {rail ? null : <Chips key="chips" item={item} taxonomy={taxonomy} />}
       </div>
       {rail ? <Reason key="reason" item={item} /> : null}
-      {showsActions(item, rail, open) ? <ItemActions key="act" ctx={ctx} item={item} rail={rail} focus={focus} /> : null}
+      <RowFoot key="foot" ctx={ctx} item={item} rail={rail} open={open} focus={focus} onShowUnit={onShowUnit} />
     </div>
     {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} onShowUnit={onShowUnit} focus={focus} /> : <><InterventionCard key="card" ctx={ctx} item={item} actions={onRow} /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
   </li>
