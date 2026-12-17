@@ -1876,9 +1876,20 @@ function spinPhase() {
   }
   return passPhase;
 }
+function lockPhase(el) {
+  for (const anim of el?.getAnimations?.() ?? []) {
+    const now = anim.timeline?.currentTime;
+    if (typeof now === "number")
+      anim.startTime = now - now % SPIN_PERIOD_MS - (anim.effect?.getTiming().delay ?? 0);
+  }
+}
 function Spinner({ label }) {
   const delay = useMemo(spinPhase, []);
   return /* @__PURE__ */ jsxs("svg", {
+    ref: lockPhase,
+    onAnimationStart: (e) => {
+      lockPhase(e.currentTarget);
+    },
     className: "fc2-g fc2-spin",
     "data-glyph": "spinner",
     viewBox: "0 0 10 10",
