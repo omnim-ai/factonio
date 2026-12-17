@@ -361,6 +361,9 @@ describe('Inspector decision: one assessment snapshot', () => {
     expect([normText(held(tree)), find(decide(tree), byAttr('data-action', 'open-confirm'))]).toEqual(['Your decision is recorded. The Unit refreshes in a moment.', null])
     expect(posts(m).length).toBe(1)
     const consumed = ACTIONS.map(a => ({ ...a, enabled: false, disabled_reason: 'A decision is already recorded on this Retry assessment.' }))
+    serve(OWNER, [ITEM_ROW], { actions: consumed })  // the Unit shows it consumed; the inbox is still stale
+    tree = again(m)
+    expect([normText(held(tree)), find(decide(tree), byAttr('data-action', 'open-confirm'))]).toEqual(['Your decision is recorded. The Unit refreshes in a moment.', null])
     serve(OWNER, [], { actions: consumed })
     tree = again(m)
     expect([held(tree), offered(tree)]).toEqual([null, []])

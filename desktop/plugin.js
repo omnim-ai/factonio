@@ -15416,12 +15416,13 @@ function useSubmit(ctx, card) {
   };
   return { busy: locks.has(card), recorded: recorded.has(card), error: refusals.get(card), fields, setFields, submit };
 }
+var awaitingRefresh = (snap, recorded) => recorded && (snap.held !== null || snap.choices.some((a) => a.enabled));
 function RetryChoices({ ctx, snap }) {
   const { card, choices, held, recommended } = snap;
   const [draft, setDraft] = useDraft(ctx, card);
   const s = useSubmit(ctx, card);
   const [moved, setMoved] = useState({ to: "", n: 0 });
-  const awaiting = s.recorded && choices.some((a) => a.enabled);
+  const awaiting = awaitingRefresh(snap, s.recorded);
   const offered = held === null && !s.recorded;
   const open = offered ? choices.find((a) => a.enabled && actionId(a) === draft.open) : undefined;
   const move = (to) => setMoved((m) => ({ to, n: m.n + 1 }));

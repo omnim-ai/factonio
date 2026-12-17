@@ -157,6 +157,9 @@ function useSubmit(ctx: PluginContext, card: string) {
   return { busy: locks.has(card), recorded: recorded.has(card), error: refusals.get(card), fields, setFields, submit }
 }
 
+/** Recorded here: no row while either read still serves the Card as open, or the two reads still disagree. */
+const awaitingRefresh = (snap: RetrySnapshot, recorded: boolean): boolean => recorded && (snap.held !== null || snap.choices.some(a => a.enabled))
+
 /** `Your decision`: one row per served choice, or the open choice's confirm form; the guidance line under them. While
  * the snapshot is held every row is inert under its reason; once recorded, no row until the reads show it consumed. */
 export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySnapshot }) {
@@ -165,7 +168,7 @@ export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySna
   const s = useSubmit(ctx, card)
   // Bumped to move focus: to the opened form's field, or back to a cancelled choice's button.
   const [moved, setMoved] = useState<{ readonly to: string; readonly n: number }>({ to: '', n: 0 })
-  const awaiting = s.recorded && choices.some(a => a.enabled)
+  const awaiting = awaitingRefresh(snap, s.recorded)
   const offered = held === null && !s.recorded
   const open = offered ? choices.find(a => a.enabled && actionId(a) === draft.open) : undefined
   const move = (to: string) => setMoved(m => ({ to, n: m.n + 1 }))
