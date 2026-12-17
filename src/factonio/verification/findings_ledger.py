@@ -442,6 +442,19 @@ def newest_round_has_evidence(tasks: Any, runs_by_task: Any, receipts: Any, *, u
     return any(_receipt_round(r, cards, rounds, heads) == newest for r in unit_receipts(receipts, unit))
 
 
+def newest_round_passed(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> bool:
+    """Does the round of the Unit's newest Build hold a completed Verdict, and does each lane's newest completed
+    Verdict there (with every member of its panel) pass? A reject or inconclusive one, even a legacy Verdict recording
+    no finding, is a reason for a Build of its own."""
+    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
+    newest = max((rounds[str(c["id"])] for c in cards if c["phase"] == "build"), default=None)
+    done = [v for v in _verdicts(cards, runs, rounds) if v["completed"] and v["round"] == newest]
+    latest = {v["lane"]: v for v in done}.values()
+    governing = [v for v in done if any(v is g or (g["panel_id"] is not None and v["panel_id"] == g["panel_id"])
+                                        for g in latest)]
+    return bool(governing) and all(v["verdict"] == "pass" for v in governing)
+
+
 def _advisory_entry(entry: Mapping[str, Any]) -> bool:
     return entry["lane"] in VERIFY_LANES and entry["kind"] == "code" and entry.get("severity") == "non-blocking"
 
@@ -773,6 +786,13 @@ def open_non_code_only(ledger: Mapping[str, Any]) -> list[str]:
     cannot fix them), else ``[]``."""
     groups = ledger_groups(ledger)
     return [] if groups[GROUP_OPEN_CODE] else [e["id"] for e in groups[GROUP_OPEN_NON_CODE]]
+
+
+def open_advisories_only(ledger: Mapping[str, Any]) -> list[str]:
+    """Ids of the ledger's open advisories when nothing else is open (no repair owed, no non-code fix), else ``[]``."""
+    groups = ledger_groups(ledger)
+    return [] if groups[GROUP_OPEN_CODE] or groups[GROUP_OPEN_NON_CODE] else \
+        [e["id"] for e in groups[GROUP_OPEN_ADVISORY]]
 
 
 def _non_code_findings(verdicts: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], str]]:

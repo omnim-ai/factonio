@@ -1244,6 +1244,52 @@ class TestNonCodeOnly(unittest.TestCase):
         self.assertEqual(fl.open_non_code_only({"entries": []}), [])
 
 
+class TestAdvisoryOnlyFacts(unittest.TestCase):
+    """The facts the Retry guard decides an advisory-only request on: what is open, and the newest round's pass."""
+
+    PANEL = "- Verification panel: `vp_a` (rigor=`high`, vendor=`{}`, model=`m`)\n"
+
+    def test_only_open_advisories_are_listed_and_anything_else_open_empties_the_list(self):
+        def entry(eid: str, lane: str = "code", kind: str = "code", sev: Optional[str] = "non-blocking",
+                  st: str = "open") -> dict[str, Any]:
+            return {"id": eid, "lane": lane, "kind": kind, "severity": sev, "status": st}
+
+        alone = [entry("a#1"), entry("b#1", lane="behavior"), entry("f#1", sev=None, st="fixed")]
+        self.assertEqual(fl.open_advisories_only({"entries": alone}), ["a#1", "b#1"])
+        for other in (entry("c#1", sev=None), entry("c#2", sev="blocking"), entry("m#1", lane="mechanical"),
+                      entry("s#1", lane="specialist:sec"), entry("n#1", kind="scenario"),
+                      entry("v#1", lane="behavior", kind="verification")):
+            with self.subTest(other=other["id"]):
+                self.assertEqual(fl.open_advisories_only({"entries": [*alone, other]}), [])
+        self.assertEqual(fl.open_advisories_only({"entries": [entry("f#1", st="fixed")]}), [])
+        self.assertEqual(fl.open_advisories_only({}), [])
+
+    def test_the_newest_rounds_governing_verdicts_must_all_pass(self):
+        base = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2)]
+
+        def passed(*later: tuple[str, str, str, str], status: str = "done") -> bool:
+            tasks = [*base, *(card(cid, lane, n, header=hdr, status=status)
+                              for n, (cid, lane, _, hdr) in enumerate(later, start=3))]
+            runs = {"t_c1": [run("reject", [CODE])],
+                    **{cid: [run(verdict, [])] for cid, _, verdict, _ in later}}
+            return fl.newest_round_passed(tasks, runs, unit="u1")
+
+        self.assertTrue(passed(("t_c2", "code", "pass", ""), ("t_h2", "behavior", "pass", "")))
+        self.assertFalse(passed())  # nothing verified the newest Build yet
+        self.assertFalse(passed(("t_c2", "code", "pass", ""), status="running"))
+        self.assertFalse(passed(("t_c2", "code", "pass", ""), ("t_h2", "behavior", "inconclusive", "")))
+        self.assertFalse(passed(("t_c2", "code", "reject", "")))  # a legacy reject recording no finding
+        self.assertTrue(passed(("t_c2", "code", "reject", ""), ("t_c3", "code", "pass", "")))  # superseded
+        self.assertFalse(passed(("t_c2", "code", "pass", ""), ("t_c3", "code", "reject", "")))
+        dissent = (("t_pa", "code", "pass", self.PANEL.format("openai")),
+                   ("t_pb", "code", "reject", self.PANEL.format("google")))
+        self.assertFalse(passed(*dissent))
+        self.assertFalse(passed(*reversed(dissent)))
+        self.assertTrue(passed(*((cid, lane, "pass", hdr) for cid, lane, _, hdr in dissent)))
+        self.assertFalse(fl.newest_round_passed([card("t_c1", "code", 1)], {"t_c1": [run("pass", [])]}, unit="u1"))
+        self.assertFalse(fl.newest_round_passed(base, {"t_c1": [run("pass", [])]}, unit="u1"))  # older round only
+
+
 class TestRecurrences(unittest.TestCase):
     def test_a_first_occurrence_is_never_a_recurrence(self):
         self.assertEqual(fl.non_code_recurrences(*nc_first_round(), unit="u1"), [])

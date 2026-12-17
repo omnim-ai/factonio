@@ -157,7 +157,8 @@ def seed_worktree_branch(
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                        allow_closed: bool, idempotency_key: Optional[str]) -> tuple[dict[str, Any], bool, str, str]:
     """``(trail evidence, replay, decision stamp line, generated sections)``: closed-workstream, non-code-only
-    (`guards.guard_non_code_only`), Retry-limit (`retry_limit.guard_retry_limit`) and complete-round guards, then a Retry's ``## Fix Inventory`` (under an owner's
+    (`guards.guard_non_code_only`), advisory-only and Retry-limit (`retry_limit.guard_retry_limit`) and complete-round
+    guards, then a Retry's ``## Fix Inventory`` (under an owner's
     ``complete_fix``) and generated ``## Findings Ledger`` (``""`` for a Unit's first Build).
 
     Must run under `kanban_spawn_lock`. Replaying an existing non-archived ``idempotency_key`` (``replay``) skips

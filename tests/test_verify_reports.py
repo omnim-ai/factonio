@@ -20,8 +20,8 @@ from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
-    BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, WS, _bodies, _register, _seed, card, meta, round_one,
-    run, status,
+    BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, WS, _bodies, _register, _seed, _spawn_rows, card, meta,
+    round_one, run, status,
 )
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
@@ -286,6 +286,14 @@ def _build_body() -> str:
     return _bodies()[task_id]
 
 
+def _mechanical_failure(build_id: str) -> str:
+    from factonio import trail
+
+    trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id=build_id,
+                       evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": "u1"})
+    return next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50) if r["decision"] == "mechanical_verify")
+
+
 def _ledger_groups(body: str) -> dict[str, list[str]]:
     groups = {}
     for title in (fl.GROUP_OPEN_CODE, fl.GROUP_OPEN_NON_CODE, fl.GROUP_OPEN_ADVISORY, fl.GROUP_FIXED):
@@ -466,11 +474,16 @@ class TestAdvisoryFlowThroughCards(unittest.TestCase):
                              {"t_code#1": ADVISORY})
             _finish(nxt["verify_code_task_id"], meta("pass", [], [status("t_code#1", "open")]))
             _finish(nxt["verify_behavior_task_id"], meta("pass"))
-            second = _build_body()
-            self.assertEqual(_ledger_groups(second), {fl.GROUP_OPEN_CODE: [], fl.GROUP_OPEN_NON_CODE: [],
+            before = (set(_bodies()), _spawn_rows())
+            with self.assertRaisesRegex(ValueError, r"only open advisories t_code#1 remain and no repair is owed"):
+                _build_body()  # the advisory alone owes no Retry
+            self.assertEqual((set(_bodies()), _spawn_rows()), before)
+            receipt = _mechanical_failure(next(i for i, body in _bodies().items() if body == retry))
+            second = _build_body()  # an independent Mechanical failure does
+            self.assertEqual(_ledger_groups(second), {fl.GROUP_OPEN_CODE: [f"{receipt}#1"], fl.GROUP_OPEN_NON_CODE: [],
                                                       fl.GROUP_OPEN_ADVISORY: ["t_code#1"],
                                                       fl.GROUP_FIXED: ["t_code#2"]})
-            self.assertIn("open code 0, open non-code 0, fixed 1;", second)
+            self.assertIn("open code 1, open non-code 0, fixed 1;", second)
             third = _spawn()
             self.assertEqual(fl.parse_prior_findings_stamp(_bodies()[third["verify_code_task_id"]]),
                              {"t_code#1": ADVISORY})
