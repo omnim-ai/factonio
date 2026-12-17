@@ -991,3 +991,10 @@ def _earned_fast_path(gate: Mapping[str, Any], spawn: Optional[Mapping[str, Any]
         return bool(spawn["mechanical_verify_decision_id"] == gate["decision_id"])
     sha = spawn["head_sha"]
     return is_full_sha(sha) and str(sha).lower() == gate["head_sha"] and spawn["ts"] >= gate["ts"]
+
+
+def receipt_history_from_trail(workstreams: Iterable[str], *, conn: Optional[sqlite3.Connection],
+                               keep: Callable[[str, Mapping[str, Any], Any], bool]) -> dict[str, list[dict[str, Any]]]:
+    """Active public receipts `keep(ws, ev, ts)` admits on lent ``conn``, oldest first (read-only)."""
+    has = conn is not None and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone()
+    return mechanical_verify_from_trail(workstreams, conn=conn, keep=keep) if has else {}

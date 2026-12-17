@@ -1338,19 +1338,17 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(names[enrichment.OTHER]["status"], "waiting")
             for name, summary in names.items():
                 with self.subTest(name=name):
-                    # Marks only: no Card, round, receipt or reviewer history outside `retry_summary.rounds`.
                     marks = [u["retry_summary"] for u in summary["units"]]
-                    self.assertNotIn("rounds", json.dumps({**summary, "units": [
-                        {k: v for k, v in u.items() if k != "retry_summary"} for u in summary["units"]]}))
+                    bare = [{k: v for k, v in u.items() if k != "retry_summary"} for u in summary["units"]]
+                    self.assertNotIn("rounds", json.dumps({**summary, "units": bare}))
                     self.assertTrue(all(m is None or set(m) == {"used", "limit", "rounds", "reruns"} for m in marks))
                     detail = self._get(client, f"/v2/workstreams/{name}").json()
                     for key in ("status", "title", "version", "framing_steps", "human_decision_count"):
                         self.assertEqual(detail[key], summary[key])
                     self.assertEqual(len(summary["framing_steps"]), 2)
-                    keys = ("key", "state", "status_line", "active_seconds", "live_anchors_ms", "need")
+                    keys = ("key", "state", "status_line", "active_seconds", "live_anchors_ms", "need", "retry_summary")
                     self.assertEqual([[u[k] for k in keys] for u in detail["units"]],
                                      [[u[k] for k in keys] for u in summary["units"]])
-                    self.assertEqual([u["retry_summary"] for u in detail["units"]], marks)
                     self.assertIsNone(summary["in_session"])
             session = self._get(client, "/v2/workstreams", scope="session", session_id="sess_n").json()
             self.assertEqual(session["total_count"], 2)

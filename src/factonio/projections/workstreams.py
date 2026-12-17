@@ -46,7 +46,7 @@ from ..metrics.workstream_summary import (
 )
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
-from ..trail.receipt_history import receipt_history_from_trail
+from ..trail import receipt_history_from_trail
 from . import actions as actions, framing, interventions, ledger, memo, specialists, store, taxonomy, unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text

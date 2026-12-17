@@ -23,7 +23,7 @@ from factonio.projections import memo  # noqa: E402
 from factonio.projections import unit_history as uh  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 from factonio.projections.workstream_reads import load_runs  # noqa: E402
-from factonio.trail.receipt_history import receipt_history_from_trail  # noqa: E402
+from factonio.trail import receipt_history_from_trail  # noqa: E402
 from tests.test_v2_workstreams import (  # noqa: E402
     API, OTHER_SHA, SHA, T0, _card, _client, _facts, _gate, _home, _kinds, _pr, _schemas, _verified_pr_unit,
 )
