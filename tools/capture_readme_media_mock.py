@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from capture_readme_media_cards import CARDS_SCENE_JS
+from capture_readme_media_insights import INSIGHTS_SCENES_JS
 from capture_readme_media_interventions import INTERVENTION_SCENES_JS
 from capture_readme_media_verify import VERIFY_SCENES_JS
 
@@ -345,16 +346,6 @@ export function v2Insights(query = '') {
   return { ...legacy, performance: { snapshot: `p1.${V2_NOW}.synthetic`, phase: q.get('phase'), route: q.get('route'),
     phases: Object.keys(PERF_PHASES), routes: Object.keys(PERF_ROUTES), series } };
 }
-/** `?scene=insights-legacy`: an older backend without `v2_insights_performance` that rejects the new query options. */
-export function insightsLegacyScene(scene) {
-  if (scene !== 'insights-legacy') return undefined;
-  return (route, query) => {
-    if (route === '/status') return { ...V2_STATUS, capabilities: V2_CAPABILITIES.filter(c => c !== 'v2_insights_performance') };
-    if (route !== '/v2/insights') return undefined;
-    return /(^|&)(performance|day|phase|route)=|range=24h/u.test(query ?? '') ? httpReject(422, 'Unknown query parameter.') : V2_INSIGHTS;
-  };
-}
-
 // ===== v2 fixtures: repositories, policy and settings (Unit 5) =====
 const V2_POLICY_DEFAULTS = {
   merge_policy: pf('ask', 'global', 'ask'), merge_method: pf('squash'), publish_policy: pf('ask', 'global', 'ask'), max_retries: pf(3),
@@ -888,8 +879,9 @@ export async function bootPlugin(restHandler, stored = {}) {
   const regs = {};
   let settingsPage = null;
   const storage = new Map(Object.entries(stored));
-  // Every REST call, in order: `{at, method, path, body}` (inspect `window.__fcRestLog` in the served harness).
-  const restLog = (window.__fcRestLog = window.__fcRestLog || []);
+  // Every mocked REST call, in order: `{at, method, path, body}` (inspect `window.__harnessRequests`, alias
+  // `window.__fcRestLog`, in the served harness; harness-only, never in desktop/plugin.js).
+  const restLog = (window.__harnessRequests = window.__fcRestLog = window.__fcRestLog || []);
   const ctx = {
     rest: (path, opts) => {
       restLog.push({ at: Date.now(), method: (opts && opts.method) || 'GET', path, body: opts && opts.body !== undefined ? opts.body : null });
@@ -918,4 +910,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS

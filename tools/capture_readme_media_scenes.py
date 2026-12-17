@@ -52,7 +52,7 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, insightsLegacyScene, interventionScene, laneScene, qaOverflow, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, insightsScene, interventionScene, laneScene, qaOverflow, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
@@ -61,8 +61,9 @@ DASHBOARD_HTML = f"""<!doctype html>
     // the first one selected (`interventionScene`; `&check=present|unavailable` on `recovery`, `&tab=work&item=<id>`).
     const qs = new URLSearchParams(location.search);
     const cards = interventionScene(qs.get('scene'), 'dashboard', qs.get('check') ?? undefined);
-    // `?tab=insights&scene=insights-legacy`: an older backend without Insights performance.
-    const lanes = cards?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsLegacyScene(qs.get('scene'));
+    // `?tab=insights&scene=insights-legacy|loading|empty|calls-unavailable|error`: Insights from an older backend, a pending,
+    // empty, call-less or failing (retryable) performance answer (`insightsScene`). Requests: `window.__harnessRequests`.
+    const lanes = cards?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene'));
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
     // drafts it (`ready` with a model, `partial` the model timed out, `unconfigured` no evidence model).
@@ -105,6 +106,12 @@ DASHBOARD_HTML = f"""<!doctype html>
       await settle();
       const found = await qaOverflow(['.fc2-work-list', '.fc2-work-detail'], settle, qs.get('qa') === '1');
       if (!document.querySelector('.fc2-work-detail .fc2-iv')) found.push('fc2-iv:missing');
+      document.body.dataset.qaOverflow = found.join(',');
+    }} else if (qs.get('tab') === 'insights') {{
+      // Insights: controls clipped by the view and a horizontally scrolling view or page (`fc2-ins:missing`: not rendered).
+      const found = await qaOverflow(['.fc2-ins'], () => new Promise(r => setTimeout(r, 80)));
+      if (!document.querySelector('.fc2-ins')) found.push('fc2-ins:missing');
+      if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1) found.push('page:scroll-x');
       document.body.dataset.qaOverflow = found.join(',');
     }}
     window.__ready = true;

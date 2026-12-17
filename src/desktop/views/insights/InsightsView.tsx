@@ -164,7 +164,7 @@ function InsightsContent({ data, period, perf }: { data: InsightsResponse; perio
     perf,
     <div key="ph" className="fc2-ins-sec">
       <h3 key="h" className="fc2-ins-h">{'Phase durations'}</h3>
-      {data.phase_durations.length === 0 ? <p key="e" className="fc2-help">{'No phase durations in this range yet.'}</p> : <PhaseTable key="t" rows={data.phase_durations} />}
+      {data.phase_durations.length === 0 ? <p key="e" className="fc2-help">{'No phase durations in this range yet.'}</p> : <div key="t"><PhaseTable rows={data.phase_durations} /></div>}
     </div>,
   ]
 }
