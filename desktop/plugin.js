@@ -15265,7 +15265,7 @@ var cardKey = (choices) => choices[0] === undefined ? "" : cardOf(choices[0]);
 var domSafe2 = (s) => s.replace(/[^A-Za-z0-9_-]+/g, "-");
 function ChoiceRow({ a, recommended, busy, onOpen, focus }) {
   const ref = useFocusWhen(focus);
-  const id = `fc2-ra-${domSafe2(actionId(a))}`;
+  const id = `fc2-ra-${domSafe2(choiceOf(a))}`;
   const reason = a.enabled ? null : /* @__PURE__ */ jsx57("p", {
     id: `${id}-why`,
     className: "fc2-act-reason",
@@ -15333,7 +15333,7 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
         children: `${a.label}. ${a.consequence_label} ${TRAIL_NOTICE}`
       }, "c"),
       input === undefined ? null : /* @__PURE__ */ jsx57(InputField, {
-        id: `fc2-ra-${domSafe2(actionId(a))}-in`,
+        id: `fc2-ra-${domSafe2(choiceOf(a))}-in`,
         input,
         value: text,
         error,
