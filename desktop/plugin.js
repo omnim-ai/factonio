@@ -1866,8 +1866,18 @@ var SHAPES = {
 };
 var SPIN_PERIOD_MS = 1200;
 var a11y = (label) => ({ role: label ? "img" : undefined, "aria-label": label || undefined, "aria-hidden": label ? undefined : "true" });
+var passPhase = null;
+function spinPhase() {
+  if (passPhase === null) {
+    passPhase = `-${Math.floor((globalThis.performance?.now?.() ?? 0) % SPIN_PERIOD_MS)}ms`;
+    queueMicrotask(() => {
+      passPhase = null;
+    });
+  }
+  return passPhase;
+}
 function Spinner({ label }) {
-  const delay = useMemo(() => `-${Math.floor((globalThis.performance?.now?.() ?? 0) % SPIN_PERIOD_MS)}ms`, []);
+  const delay = useMemo(spinPhase, []);
   return /* @__PURE__ */ jsxs("svg", {
     className: "fc2-g fc2-spin",
     "data-glyph": "spinner",
