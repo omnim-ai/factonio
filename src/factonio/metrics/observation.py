@@ -686,6 +686,19 @@ def valid_summary(row: Mapping[str, Any]) -> Optional[RunSummary]:
         return None
 
 
+def summary_matches(summary: RunSummary, ctx: RunContext) -> bool:
+    """Whether a stored summary agrees with the board-proven run it is joined to: every identity it carries (key,
+    board, Card, run, Workstream, Phase) equals ``ctx`` and its calls ended inside the run (`_in_window`: board
+    clock precision only). A contradiction is not that run's evidence."""
+    if (summary.key, summary.board, summary.task_id, summary.run_id, summary.workstream, summary.phase) != (
+            ctx.key, ctx.board, ctx.task_id, ctx.run_id, ctx.workstream, ctx.phase):
+        return False
+    first, last = summary.first_call_ended, summary.last_call_ended
+    if first is None or last is None:
+        return summary.calls == 0 and first is None and last is None
+    return _in_window(first, last, last, None, ctx)
+
+
 @dataclass(frozen=True)
 class CallRow:
     """One retained call: measured duration and reported output (``None`` when unreported or ambiguous)."""

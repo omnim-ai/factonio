@@ -31,7 +31,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, VERIFY_PHASES, WORKER_PROFILE
 from ..metrics.card_repos import observation_run_keys, observation_workstream_repos, resolve_workstream_repo
-from ..metrics.observation import RunSummary, finite_number
+from ..metrics.observation import RunSummary, finite_number, summary_matches
 from ..metrics.observation_store import read_run_summaries
 from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
 from ..trail.decisions import workstream_repos_on_conn
@@ -393,7 +393,8 @@ def _read_trail(workstreams: Iterable[str], receipts: bool) -> tuple[dict[str, s
             return {}, []
         with read_snapshot(conn):
             repos = workstream_repos_on_conn(conn, workstreams, fail_closed=True)
-            rows = conn.execute("SELECT id, ts, repo_slug, result, evidence_json FROM decisions WHERE decision IN "
+            rows = conn.execute("SELECT id, ts, repo_slug, workstream, card_id, result, evidence_json FROM decisions "
+                                "WHERE decision IN "
                                 f"({', '.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})",
                                 MECHANICAL_VERIFY_DECISIONS).fetchall() if receipts else []
     return repos, [dict(r) for r in rows]
@@ -489,8 +490,15 @@ def _scoped_runs(inputs: PerformanceInputs, registry: Mapping[str, Any], repo_sl
     contexts = [r.context for r in runs if r.context is not None]
     keys = observation_run_keys(contexts, inputs.cards, inputs.trail_repos, registry, repo_slug)
     status, summaries = read_run_summaries(keys)
-    return [(r, summaries.get(r.context.key) if r.context is not None and r.context.key in keys else None)
-            for r in runs], status
+    return [(r, _joined(r, keys, summaries)) for r in runs], status
+
+
+def _joined(run: performance.WorkerRun, keys: set[str], summaries: Mapping[str, RunSummary]) -> Optional[RunSummary]:
+    """The run's stored summary only when it agrees with the board-proven run (`summary_matches`); a contradiction
+    is an evidence gap, never the run's labels or call metrics (its board wall time still counts)."""
+    ctx = run.context
+    summary = summaries.get(ctx.key) if ctx is not None and ctx.key in keys else None
+    return summary if summary is not None and ctx is not None and summary_matches(summary, ctx) else None
 
 
 def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry: Mapping[str, Any], q: Query,
@@ -502,7 +510,9 @@ def _with_performance(facts: Sequence[Fact], inputs: PerformanceInputs, registry
     phase, route = _choice(q.phase, phases, "phase"), _choice(q.route, routes, "route")
     worker = [o for run, summary, label in labelled if phase in (None, run.phase) and route in (None, label)
               for o in performance.run_observations(run, summary)]
-    verify = [o for receipt in performance.scoped_receipts(inputs.receipts, q.repo, want)
+    join = performance.ReceiptJoin({slug: e.get("repo") for slug, e in registry.items()}, inputs.run_repos,
+                                   {c["id"]: c.get("workstream") for c in inputs.cards})
+    verify = [o for receipt in performance.scoped_receipts(inputs.receipts, q.repo, want, join)
               for o in performance.receipt_observations(receipt)]
     stamps = [int(run.ended_s * 1000) for run, _ in runs] + [o.ts_ms for o in verify]
     history = min([*stamps, *[m for m in (first_ms(facts),) if m is not None]], default=None)

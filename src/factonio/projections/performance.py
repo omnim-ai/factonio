@@ -328,17 +328,44 @@ def in_repo(slug: Any, repo: Any, repo_slug: Optional[str], want: Optional[str])
     return slug == repo_slug and isinstance(repo, str) and want is not None and repo.lower() == want.lower()
 
 
-def scoped_receipts(rows: Iterable[Mapping[str, Any]], repo_slug: Optional[str], want: Optional[str]) -> list[Receipt]:
+class ReceiptJoin(NamedTuple):
+    """What the registry and board prove about the identity a receipt row carries: each registered slug's
+    ``owner/repo``, each Workstream's strictly attributed slug (``None``: unproven) and each board Card's Workstream."""
+
+    repos: Mapping[str, Any]
+    workstreams: Mapping[str, Optional[str]]
+    cards: Mapping[str, Any]
+
+
+def receipt_identity_ok(row: Mapping[str, Any], repo: Any, join: ReceiptJoin) -> bool:
+    """Whether a receipt row's slug, receipt repository, Workstream and Card agree with ``join``: a registered slug
+    names that same repository, a proven Workstream belongs to that slug and a board Card belongs to that Workstream.
+    Unproven or absent identity (an unlinked receipt) is no contradiction."""
+    slug, ws, card = row.get("repo_slug"), row.get("workstream") or None, row.get("card_id") or None
+    registered = join.repos.get(slug) if isinstance(slug, str) else None
+    if registered and not (isinstance(repo, str) and repo.lower() == registered.lower()):
+        return False
+    proven = join.workstreams.get(ws) if isinstance(ws, str) else None
+    if proven is not None and proven != slug:
+        return False
+    return not (isinstance(card, str) and card in join.cards and join.cards[card] != ws)
+
+
+def scoped_receipts(rows: Iterable[Mapping[str, Any]], repo_slug: Optional[str], want: Optional[str],
+                    join: ReceiptJoin) -> list[Receipt]:
     """The valid receipts of ``rows`` (`receipt_row` shape) in the repository scope (`in_repo`): a row logged under
     another slug is skipped before it is parsed or reduced, so another repository's evidence never reaches a scoped
-    request."""
+    request. An in-scope row whose identity contradicts ``join`` (`receipt_identity_ok`) is a gap, never a number."""
     out = []
     for row in rows:
         if repo_slug is not None and row.get("repo_slug") != repo_slug:
             continue
         parsed = receipt_row(row)
-        if parsed is not None and in_repo(parsed[0], parsed[1], repo_slug, want):
-            out.append(parsed[2])
+        if parsed is None or not in_repo(parsed[0], parsed[1], repo_slug, want):
+            continue
+        fact = parsed[2]
+        out.append(fact if receipt_identity_ok(row, parsed[1], join) else fact._replace(mechanical_s=None,
+                                                                                         formal_s=None))
     return out
 
 

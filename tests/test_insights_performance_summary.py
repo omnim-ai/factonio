@@ -386,12 +386,13 @@ def _observe(db: Path, task: str, run_id: int, ws: str, calls: list[tuple[float,
     store.record_calls(ctx, facts, now=now)
 
 
-def _log_receipt(receipt: dict[str, Any], repo_slug: str = "acme-api") -> None:
+def _log_receipt(receipt: dict[str, Any], repo_slug: str = "acme-api", workstream: str = "ws-api",
+                 card_id: str = "") -> None:
     from factonio import trail
     from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 
-    trail.log_decision(MECHANICAL_VERIFY_DECISION, workstream="ws-api", repo_slug=repo_slug, phase="verify",
-                       card_id="", actor="orchestrator", evidence=receipt, result=receipt["status"], why="mv")
+    trail.log_decision(MECHANICAL_VERIFY_DECISION, workstream=workstream, repo_slug=repo_slug, phase="verify",
+                       card_id=card_id, actor="orchestrator", evidence=receipt, result=receipt["status"], why="mv")
 
 
 class TestPerformanceSummaryRoute(unittest.TestCase):
@@ -417,7 +418,7 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
                  provider="openai")
         _observe(db, "w1", 4, "ws-web", [(base + 500, 4.0, 5000)], self.now)
         _log_receipt(_formal_receipt())
-        _log_receipt(_formal_receipt(mechanical=99.0, repo="acme/web"), repo_slug="acme-web")
+        _log_receipt(_formal_receipt(mechanical=99.0, repo="acme/web"), repo_slug="acme-web", workstream="ws-web")
         _log_receipt(_formal_receipt(mechanical=55.0), repo_slug="acme-web")  # logged under a mismatched slug
         clock = SimpleNamespace(time=lambda: self.clock, monotonic=time.monotonic, sleep=time.sleep)
         self.clock = time.time()  # pinned after seeding: paired requests share one clock and bucket set
@@ -528,7 +529,8 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         self.assertEqual((_series(web, "output_tokens_per_call")["median"], web["routes"]), (5000.0, ["anthropic"]))
         self.assertEqual(_series(web, "mechanical_seconds")["median"], 99.0)
         both = self._get("?performance=1&range=24h").json()["performance"]
-        self.assertEqual((_series(both, "run_seconds")["count"], _series(both, "mechanical_seconds")["count"]), (4, 3))
+        mech = _series(both, "mechanical_seconds")  # the mismatched-slug receipt is a gap in every scope
+        self.assertEqual((_series(both, "run_seconds")["count"], mech["count"], mech["state"]), (4, 2, "partial"))
 
     def test_performance_summary_invalid_requests_are_422(self):
         for query in ("?performance=1&repo=unknown", "?performance=1&phase=design", "?performance=1&route=x",
@@ -614,6 +616,55 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         self.assertEqual(self._perf("&phase=verify-specialist")["performance"]["phases"], perf["phases"])
         web = self._get("?performance=1&range=24h&repo=acme-web").json()["performance"]
         self.assertEqual(_series(web, "run_seconds")["count"], 1)
+
+    def _summary_counts(self, sql: str, *params: Any) -> tuple[Any, ...]:
+        """acme-api ``(output count, median, run count, routes)`` after ``sql`` on run 1's stored summary, restored."""
+        path = store.observations_db_path()
+        with sqlite3.connect(path) as conn:
+            conn.row_factory = sqlite3.Row
+            saved = dict(conn.execute("SELECT * FROM runs WHERE run_id = 1").fetchone())
+            conn.execute(sql + " WHERE run_id = 1", params)
+        conn.close()
+        try:
+            perf = self._perf()["performance"]
+        finally:
+            with sqlite3.connect(path) as conn:
+                conn.execute(f"UPDATE runs SET {', '.join(f'{k} = ?' for k in saved)} WHERE run_key = ?",
+                             [*saved.values(), saved["run_key"]])
+            conn.close()
+        output, runs = _series(perf, "output_tokens_per_call"), _series(perf, "run_seconds")
+        return output["count"], output["median"], runs["count"], perf["routes"]
+
+    def test_performance_summary_stored_summary_contradicting_its_run_is_a_gap(self):
+        kept, gap = (2, 500.0, 3, ["anthropic", "openai", "unknown"]), (1, 900.0, 3, ["openai", "unknown"])
+        self.assertEqual(self._summary_counts("UPDATE runs SET calls = calls"), kept)
+        for column, value in (("board", "other"), ("task_id", "w1"), ("run_id", 4), ("workstream", "ws-web"),
+                              ("phase", "verify-code")):
+            with self.subTest(column=column):  # each identity field alone; the run's wall time still counts
+                self.assertEqual(self._summary_counts(f"UPDATE runs SET {column} = ?", value), gap)
+        self.assertEqual(self._summary_counts("UPDATE runs SET task_id = 'w1', workstream = 'ws-web'"), gap)
+        start, end = self.base + 60, self.base + 600  # run 1 on the board; board seconds are truncated
+        for when, expected in ((start, kept), (end + 0.999, kept), (start - 0.001, gap), (end + 1, gap),
+                               (self.base + 1800, gap)):
+            with self.subTest(call_ended=when - self.base):
+                self.assertEqual(self._summary_counts(
+                    "UPDATE runs SET first_call_ended = ?, last_call_ended = ?", when, when), expected)
+
+    def test_performance_summary_receipt_contradicting_board_identity_is_a_gap(self):
+        def mechanical(repo: str = "acme-api") -> tuple[Any, ...]:
+            self.clock = time.time()  # the receipt just logged is inside the time cut
+            mech = _series(self._get(f"?performance=1&range=24h&repo={repo}").json()["performance"], "mechanical_seconds")
+            return mech["state"], mech["count"]
+
+        for count, (workstream, card) in enumerate((("ws-api", "t1"), ("ws-api", "not-on-board"), ("ws-unproven", "")),
+                                                   start=2):
+            with self.subTest(workstream=workstream, card=card):  # agreeing, unlinked or unproven identity
+                _log_receipt(_formal_receipt(mechanical=40.0), workstream=workstream, card_id=card)
+                self.assertEqual(mechanical(), ("ok", count))
+        _log_receipt(_formal_receipt(mechanical=40.0), card_id="w1")  # a ws-web Card under ws-api
+        self.assertEqual(mechanical(), ("partial", 4))
+        _log_receipt(_formal_receipt(mechanical=40.0, repo="acme/web"), repo_slug="acme-web")  # ws-api is acme-api's
+        self.assertEqual(mechanical("acme-web"), ("partial", 1))
 
     def _race(self) -> None:
         with _kanban_conn(self.db) as conn:
