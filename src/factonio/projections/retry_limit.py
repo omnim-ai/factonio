@@ -360,6 +360,12 @@ def apply(detail: Mapping[str, Any], view: Optional[Mapping[str, Any]], attempts
             "live_anchors_ms": anchors, "anchor_epoch_ms": anchors[0] if anchors else None}
 
 
+def amendment_ids(inp: Optional[RetryInputs]) -> frozenset[str]:
+    """Every amendment Card of a recorded decision (its stamp), served on its Unit and never as a framing step."""
+    return frozenset() if inp is None else frozenset(str(t.get("id")) for t in inp.tasks
+                                                       if parse_amendment_stamp(t.get("body")))
+
+
 def summary(value: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
     """The list summary's ``retry_limit``: only its five summary fields."""
     return None if value is None else {k: value[k] for k in SUMMARY_KEYS}

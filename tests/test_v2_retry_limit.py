@@ -288,6 +288,28 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertEqual((api.inbox(), unit["need"]), ([], None))
 
 
+class TestStoreUnavailable(unittest.TestCase):
+    def test_an_unreadable_trail_serves_no_step_or_choice_and_the_inbox_and_post_fail_closed(self):
+        from factonio import trail
+
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            _complete(card_id, _full_fix(card_id))
+            acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+            trail.trail_db_path().write_bytes(b"not a database" * 64)
+            memo.clear()
+            res = api.client.get(f"{API}/v2/inbox")
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+            # The Workstream reads take an unreadable trail as absent (`unreadable_trail_absent`): no stale permission.
+            unit = api.unit()
+            self.assertEqual((unit["retry_limit"], unit["need"], api.summary_unit()["retry_limit"]), (None, None, None))
+            self.assertNotIn("record_retry_decision", {a["kind"] for a in unit["actions"]})
+            res = api.post(_pins(acts[0]))
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+            self.assertNotIn(str(trail.trail_db_path().parent), res.text)
+
+
 class TestDecidedStates(unittest.TestCase):
     def _decided(self, api: _Api, tools: dict[str, Any], choice: int, meta: dict[str, Any]) -> tuple[str, str]:
         card_id = _assessed(tools)
@@ -325,6 +347,10 @@ class TestDecidedStates(unittest.TestCase):
             self.assertEqual((unit["badge"], unit["state"], unit["tone"], unit["live_anchors_ms"]),
                              ("Amending", "running", None, [1_790_000_100_000]))
             self.assertEqual(unit["retry_limit"]["amendment"]["id"], "t_am")
+            detail = api.detail()
+            self.assertEqual(([c["id"] for c in detail["framing_cards"]], unit["status_line"]),
+                             ([], "Amendment · Running"))
+            self.assertEqual(api.summary_unit()["status_line"], "Amendment · Running")
             _complete("t_am", {})
             unit = api.unit()
             self.assertEqual((unit["retry_limit"]["state"], unit["retry_limit"]["label"], unit["retry_limit"]["sentence"]),

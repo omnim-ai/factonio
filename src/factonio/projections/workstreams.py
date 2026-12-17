@@ -450,7 +450,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
-    framing_raw = _framing_raw(facts, unit_rows)
+    amends = retry_limit.amendment_ids(facts.retry)  # a stamped Define amendment is its Unit's, not a framing step
+    framing_raw = [c for c in _framing_raw(facts, unit_rows) if str(c.get("id")) not in amends]
     detail_arenas = [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None]
     countersigns = unit_history.index_countersigns(rows)
     detail = {

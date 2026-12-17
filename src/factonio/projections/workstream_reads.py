@@ -91,19 +91,20 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
     rows `guard_retry_limit` reads (every Card, archived too,
     with its body, Kanban parents and idempotency key; full runs; the Trail rows), in one batch over the lent
     connections. ``repos``: each workstream's registered Repository entry and resolved ``max_retries``.
-    ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503).
+    ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). A `trail.db` these reads take as absent
+    (`watermark.open_trail`) serves no step and no choice: unknown evidence authorizes nothing.
 
     shortcut: a workstream at its limit re-parses its Card headers here (the Thread Card read already cut them once);
     share that read's header memo if limit-reaching workstreams ever dominate a scope."""
     rows, archived = _retry_trail(tconn, names), _archived_runs(kconn, names) if names else {}
 
-    def may_serve(name: str) -> bool:
+    def over(name: str) -> bool:
         limit = repos.get(name, (None, None))[1]
         runs = archived.get(name, 0) + sum(int(c.get("runs") or 0) for c in cards.get(name, ())
                                            if classify_phase_from_card(c) == "build")
-        return rows is not None and (bool(rows[name]) or limit is None or runs > limit)
+        return limit is None or runs > limit
 
-    wanted = [n for n in names if may_serve(n)]
+    wanted = [n for n in names if rows is not None and (bool(rows[n]) or over(n))]
     if not wanted:
         return {}
     status, tasks, runs = query_workstreams_cards(Path(), workstreams=wanted, conn=kconn, include_card_fields=True)
