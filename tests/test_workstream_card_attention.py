@@ -45,7 +45,6 @@ class TestWorkstreamCardAttention(unittest.TestCase):
                 self.assertEqual(detail.json()["status"], "waiting")
 
 
-
 # --- Table-driven regressions: only Unit and Framing Cards raise card-level Workstream Attention -----------------
 
 PREFIX = "/api/plugins/factonio"
