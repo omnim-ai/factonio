@@ -118,7 +118,7 @@ def _run_scenes() -> dict[str, Any]:
             out["hook"] = visit("", _hit("mechanical_seconds", -1), _click("open-contributor"), probe=DETAIL_JS)
             out["table"] = visit("", _click("toggle-perf-table"), TABLE_JS, _click("clear-selection"), probe=DETAIL_JS)
             out["late"] = visit("", LATE_JS, _hit("output_tokens_per_call", -2), _hit("output_tokens_per_call", -1), "window.__release()", probe=DETAIL_JS)
-            out["stale"] = visit("insights-stale", _key("output_tokens_per_call"), _click("detail-refresh"), probe=DETAIL_JS)
+            out["stale"] = visit("insights-stale", _key("output_tokens_per_call"), "window.__release()", probe=DETAIL_JS)
             out["plots-only"] = visit("insights-plots-only", _key("output_tokens_per_call"), probe=DETAIL_JS)
         finally:
             page.close()
@@ -218,9 +218,10 @@ class TestInsightsScenesInChromium(unittest.TestCase):
         self.assertEqual((released["rows"], released["page"]), (20, "Contributing Cards 1–20 of 26 · highest first"))
         self.assertEqual(len([p for p in released["sent"] if p.startswith("/v2/insights/detail")]), 2)
 
-    def test_a_stale_snapshot_offers_one_refresh_and_restarts_at_page_one_of_the_new_snapshot(self):
+    def test_a_stale_snapshot_refetches_the_summary_once_and_restarts_at_page_one_of_the_new_snapshot(self):
         _, stale, refreshed = self.runs["stale"]
         self.assertEqual((stale["rows"], stale["stale"] is not None), (0, True))
+        self.assertEqual([p for p in stale["sent"] if p.startswith("/v2/insights?")], ["/v2/insights?range=30d&performance=1"] * 2)
         summaries = [p for p in refreshed["sent"] if p.startswith("/v2/insights?")]
         self.assertEqual(summaries, ["/v2/insights?range=30d&performance=1"] * 2)
         self.assertRegex(refreshed["sent"][-1], r"snapshot=[^&]+\.2&metric=output_tokens_per_call&start_ms=\d+$")

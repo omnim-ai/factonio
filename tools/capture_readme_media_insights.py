@@ -19,7 +19,8 @@ import json
 # first answer) and the page's own refresh of the same scope fails as a retryable `503`: the earlier plots stay, with
 # the stale-content note (every later request of a loaded scope fails too).
 # `plots-only` a backend that serves performance but no `v2_insights_detail` (selection marks a period, no detail read);
-# `stale` the first detail read answers `409 stale_snapshot` and every later summary serves a new snapshot.
+# `stale` the first detail read answers `409 stale_snapshot` and every later summary serves a new snapshot, held until
+# `window.__release()` (so the stale notice shows while the summary the 409 invalidated is refetched).
 INSIGHTS_SCENES = ("legacy", "loading", "empty", "calls-unavailable", "error", "refresh-error", "plots-only", "stale")
 
 INSIGHTS_SCENES_JS = f"\nexport const INSIGHTS_SCENES = {json.dumps([f'insights-{s}' for s in INSIGHTS_SCENES])};" + r"""
@@ -73,15 +74,17 @@ function insightsRefreshError() {
   };
 }
 const isPerf = (query) => new URLSearchParams(query ?? '').get('performance') === '1';
-/** `?scene=insights-stale`: the first detail read is stale; from then on the summary serves snapshot `.2`. */
+/** `?scene=insights-stale`: the first detail read is stale; from then on the summary serves snapshot `.2`, once
+ * `window.__release()` is called. */
 function insightsStale() {
   let moved = false;
+  const released = new Promise(resolve => { globalThis.__release = resolve; });
   return (route, query = '') => {
     if (route === '/v2/insights/detail' && !moved) { moved = true; return detailReject(409, 'stale_snapshot', 'The selection changed after it was served; refresh it.'); }
     if (route === '/v2/insights/detail') return v2InsightsDetail(query.replace(/snapshot=[^&]*/u, `snapshot=${encodeURIComponent(v2Insights('performance=1').performance.snapshot)}`));
     if (route !== '/v2/insights' || !moved || !isPerf(query)) return undefined;
     const full = v2Insights(query);
-    return { ...full, performance: { ...full.performance, snapshot: `${full.performance.snapshot}.2` } };
+    return released.then(() => ({ ...full, performance: { ...full.performance, snapshot: `${full.performance.snapshot}.2` } }));
   };
 }
 /** The `__fcV2Scene` answer of `?scene=insights-<name>` (a fresh one per page load); undefined for any other scene. */
