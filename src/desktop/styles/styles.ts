@@ -855,6 +855,29 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-dec .fc2-disc-btn { width: 100%; min-height: 26px; }
 .fc2-rws-dec .fc2-disc-body { padding: 0 0 4px 14px; }
 .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+/* Unit dependencies (served plan and reasons): the quiet Dependencies row under Define and Design, each card's lines
+   under line 2 (before its tray), the dashed Planned · No card yet group, Why? after a Queued badge. */
+.fc2-rws-deps { margin: 3px -3px 0; padding: 1px 3px 1px 6px; border-block: 1px solid var(--fc2-hair); font-size: var(--fc2-t12); }
+.fc2-rws-deps .fc2-disc-btn { width: 100%; min-height: 26px; color: var(--fc2-fg-1); font-weight: 500; }
+.fc2-rws-deps-n { color: var(--fc2-fg-1); font-weight: 400; white-space: pre; }
+:is(.fc2-dep, .fc2-dep-planned) { color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 17px; text-wrap: pretty; }
+:is(.fc2-dep, .fc2-dep-node) { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.fc2-dep { margin: 2px 7px 3px 25px; padding-top: 3px; border-top: 1px solid var(--fc2-hair); }
+:is(.fc2-dep, .fc2-dep-node, .fc2-dep-planned) p { margin: 0; }
+.fc2-dep-why { color: var(--fc2-fg-0); }
+.fc2-dep-note { padding: 3px 0 1px; }
+.fc2-dep-ref { max-width: 100%; padding: 3px 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
+.fc2-rail .fc2-link.fc2-dep-ref { min-height: 24px; font-weight: 400; text-decoration-color: var(--fc2-edge); }
+.fc2-rail .fc2-link.fc2-dep-ref:hover { text-decoration-color: currentColor; }
+.fc2-dep-planned { margin: 9px 0 1px; padding: 7px 7px 3px 25px; border-top: 1px dashed var(--fc2-edge); }
+.fc2-dep-nodes { margin: 0; padding: 0; list-style: none; }
+.fc2-dep-node { padding: 2px 0 4px; }
+.fc2-dep-title { margin: 2px 0 1px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); overflow-wrap: anywhere; }
+.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-why { justify-content: center; min-width: 24px; min-height: 24px; padding: 0 2px; margin-left: -2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); font-weight: 400; text-decoration-style: dotted; }
+.fc2-rws-units > .fc2-u[data-lit="true"] { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 7%, var(--fc2-rail-bg)); box-shadow: inset 3px 0 0 var(--fc2-ws-mark); }
+@media (prefers-reduced-motion: no-preference) { .fc2-rws-units > .fc2-u[data-lit="true"] { animation: fc2-lit 1.2s var(--fc2-ease); } }
+@keyframes fc2-lit { from { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 18%, var(--fc2-rail-bg)); } }
+@media (forced-colors: active) { .fc2-rws-units > .fc2-u[data-lit="true"] { outline: 2px solid Highlight; } .fc2-rws-deps, .fc2-dep { border-color: CanvasText; } }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp--framing .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }

@@ -5,11 +5,14 @@ import { Badge, TONE_GLYPH, pausedGlyph } from '../../components/Badge'
 import { DoneSection, isDone, splitDone } from '../../components/DoneSection'
 import type { InboxItemV2, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ScreenQuery } from '../../components/ScreenState'
+import { DependenciesRow, PlannedGroup, ReasonLines, UnitDependencies, planOf, plannedNodes, reasonOf, shownPlan } from './Dependencies'
+import type { GoTo } from './Dependencies'
 import { WorkstreamDecisions } from './Decisions'
 import { FramingRows, framingRunning } from './FramingRows'
 import type { FramingPhase } from './FramingRows'
 import { doneId, doneOpenRule, unitId, unitOpenRule, useWorkstreamDetail, workstreamOpenRule } from './railData'
 import { UnitRow } from './UnitRow'
+import type { WhyLink } from './UnitRow'
 import { domId } from './UnitSpine'
 import { WorkstreamMenu, noUnitsCopy } from './WorkstreamMenu'
 
@@ -27,6 +30,9 @@ interface SectionProps {
   open: Disclosure
   shown: ShownUnit | null
 }
+
+/** The DOM ids of the section's unit lists: the units not done, and those inside `Done · N`. */
+interface ListIds { rest: string; done: string }
 
 /** Whether `u` is open: its default from served `activity`, unless an override made at that activity applies. */
 const unitOpen = (open: Disclosure, workstream: string, u: UnitSummaryV2) => open.isOpen(unitId(workstream, u.key), ...unitOpenRule(u))
@@ -52,31 +58,65 @@ function Meta({ ws, open }: { ws: WorkstreamSummaryV2; open: boolean }) {
   </div>
 }
 
-type UnitsProps = SectionProps & { units: readonly UnitSummaryV2[]; detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean }
+/** A local focus or highlight request on one card (`at` counts requests, so a repeat on the same card fires again). */
+interface Pointed { readonly key: string; readonly at: number }
 
-function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown }: UnitsProps) {
-  return <ul className="fc2-rws-units">
+/** The section's dependency view: the shown plan (null: no `Dependencies` row), whether it is open, and the requests. */
+interface DepsState {
+  plan: ReturnType<typeof shownPlan>; open: boolean; jump: Pointed | null; lit: Pointed | null
+  onGo: GoTo; onWhy: (key: string) => void; toggle: () => void
+}
+
+type UnitsProps = SectionProps & { units: readonly UnitSummaryV2[]; detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean; deps: DepsState; listId: string }
+
+/** `Why?` on a card with a served reason: opens `Dependencies` at it when the row exists, else its reason inline. */
+function whyOf(u: UnitSummaryV2, ws: WorkstreamSummaryV2, deps: DepsState): WhyLink | null {
+  const reason = reasonOf(u)
+  if (reason === null) return null
+  return { reason: <ReasonLines reason={reason} units={ws.units} onGo={deps.onGo} />, open: deps.plan === null ? null : () => deps.onWhy(u.key) }
+}
+
+function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown, deps, listId }: UnitsProps) {
+  const plan = deps.open ? deps.plan : null
+  return <ul className="fc2-rws-units" id={listId}>
     {units.map(u => {
       const id = unitId(ws.workstream, u.key)
       const [status, fallback] = unitOpenRule(u)
       return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)}
-        taxonomy={taxonomy} open={open.isOpen(id, status, fallback)} onOpen={next => open.set(id, status, fallback, next)} disclosure={open} focus={shown?.id === id ? shown.at : null} />
+        taxonomy={taxonomy} open={open.isOpen(id, status, fallback)} onOpen={next => open.set(id, status, fallback, next)} disclosure={open} focus={shown?.id === id ? shown.at : null}
+        jump={deps.jump?.key === u.key ? deps.jump.at : null} lit={deps.open && deps.lit?.key === u.key ? deps.lit.at : null} why={whyOf(u, ws, deps)}
+        deps={plan === null ? null : <UnitDependencies key="deps" plan={plan} unit={u} units={ws.units} onGo={deps.onGo} />} />
     })}
   </ul>
 }
 
 /** The served units not done, then the trailing `Done · N` (its open state a status-keyed override at its mix). */
-function UnitGroups(p: Omit<UnitsProps, 'units'>) {
+function UnitGroups(p: Omit<UnitsProps, 'units' | 'listId'> & { listIds: ListIds }) {
   const { rest, done } = splitDone(p.ws.units)
   const [mix, fallback] = doneOpenRule(p.ws)
   const id = doneId(p.ws.workstream)
   const open = p.open.isOpen(id, mix, fallback)
   return [
-    rest.length > 0 ? <Units key="u" {...p} units={rest} /> : null,
+    rest.length > 0 ? <Units key="u" {...p} units={rest} listId={p.listIds.rest} /> : null,
     mix === 'none' ? null : <DoneSection key="d" id={domId('done', p.ws.workstream)} count={done.length} open={open} onToggle={() => p.open.set(id, mix, fallback, !open)}>
-      <Units {...p} units={done} />
+      <Units {...p} units={done} listId={p.listIds.done} />
     </DoneSection>,
   ]
+}
+
+/** The section's `Dependencies` disclosure (closed at first) and its local focus and highlight requests; a link to a
+ * card first calls `reveal` (a done card's collapsed `Done · N` opens). */
+function useDeps(ws: WorkstreamSummaryV2, reveal: GoTo): DepsState {
+  const [open, setOpen] = useState(false)
+  const [jump, setJump] = useState<Pointed | null>(null)
+  const [lit, setLit] = useState<Pointed | null>(null)
+  const plan = shownPlan(planOf(ws))
+  return {
+    plan, open: open && plan !== null, jump, lit,
+    onGo: key => { reveal(key); setJump({ key, at: (jump?.at ?? 0) + 1 }) },
+    onWhy: key => { setOpen(true); setLit({ key, at: (lit?.at ?? 0) + 1 }) },
+    toggle: () => { setOpen(!open); setLit(null) },
+  }
 }
 
 /**
@@ -90,10 +130,18 @@ function Body(p: SectionProps) {
   const visible = doneShown ? p.ws.units : p.ws.units.filter(u => !isDone(u))
   const anyOpen = framing !== null || visible.some(u => unitOpen(p.open, p.ws.workstream, u))
   const { query, paused } = useWorkstreamDetail(p.ctx, p.ws.workstream, anyOpen)
+  const deps = useDeps(p.ws, key => {
+    if (!doneShown && p.ws.units.some(u => u.key === key && isDone(u))) p.open.set(doneId(p.ws.workstream), ...doneOpenRule(p.ws), true)
+  })
+  const listIds = { rest: domId('wu', p.ws.workstream), done: domId('wud', p.ws.workstream) }
+  const plannedId = domId('wp', p.ws.workstream)
   return <div className="fc2-rws-body">
     <FramingRows key="r" ws={p.ws} items={p.items} taxonomy={p.taxonomy} detail={query.data} open={framing} onOpen={setFraming} />
-    {p.ws.units.length > 0 ? <UnitGroups key="u" {...p} detail={query} paused={paused} />
+    {deps.plan === null ? null : <DependenciesRow key="dr" plan={deps.plan} open={deps.open} onToggle={deps.toggle}
+      controls={[visible.some(u => !isDone(u)) ? listIds.rest : '', visible.some(isDone) ? listIds.done : '', plannedNodes(deps.plan).length > 0 ? plannedId : ''].filter(Boolean).join(' ')} />}
+    {p.ws.units.length > 0 ? <UnitGroups key="u" {...p} detail={query} paused={paused} deps={deps} listIds={listIds} />
       : framingRunning(p.ws) ? null : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>}
+    {deps.open && deps.plan !== null ? <PlannedGroup key="pg" plan={deps.plan} units={p.ws.units} onGo={deps.onGo} id={plannedId} /> : null}
     <WorkstreamDecisions key="d" ctx={p.ctx} workstream={p.ws.workstream} count={p.ws.human_decision_count} id={domId('wd', p.ws.workstream)} />
   </div>
 }
