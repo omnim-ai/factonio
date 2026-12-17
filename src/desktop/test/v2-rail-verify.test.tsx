@@ -1,6 +1,6 @@
 // The open Unit's verification stages (rail verification clarity): a panel's served consensus and lane progress in
 // place of per-check summaries, waiting vs not started, spinners only on served running items, the served Merge Gate
-// word, lanes named by phase (no models, no earlier rounds, no panel re-check in the rail), one dashboard link per
+// word, lanes named by phase and lane number (no models, no panel re-check in the rail), one dashboard icon per
 // address and the backend without the additive fields. One layout at every width.
 // No JSX: views load after ./harness mocks the jsx-runtime.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
@@ -97,21 +97,20 @@ describe('rail verification clarity', () => {
   test('a panel: consensus word and decided count once each, folded and open; undecided lanes visible folded; no per-check summary', () => {
     for (const width of WIDTHS) {
       const m = open(detailUnit(), width)
-      const cells = normText(get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-cells')))
-      expect([width, cells]).toEqual([width, 'Pending 2 of 4 lanes decided'])
-      expect(normText(stageLi(m, 'ai_verification'))).not.toMatch(/Code Check (Pass|Reject)|Behavior Check (Pass|Reject)/)
-      // Folded: only the undecided lanes, each named by its check and its status word (models stay in the Inspector).
+      expect([width, find(stageLi(m, 'ai_verification'), hasCls('fc2-sp-cells'))]).toEqual([width, null])
+      // Folded: the panel line, then only the undecided lanes under their check, numbered among all of its lanes.
       const live = get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-live'))
-      expect(normText(live)).toBe('Code Check Queued — Behavior Check Queued —')
+      expect(normText(live)).toBe('Consensus: Pending 2 of 4 lanes decided Code Check Lane 2 Queued — Behavior Check Lane 2 Queued —')
+      expect(get(live, hasCls('fc2-pn-cons')).props['data-tone']).toBeUndefined()
       for (const state of ['folded', 'open']) {
         if (state === 'open') openStage(m, 'ai_verification')
         const all = normText(body(m))
         expect([width, state, count(all, 'Pending'), count(all, 'lanes decided')]).toEqual([width, state, 1, 1])
       }
-      // Open: every lane in one stable model order per check (gpt before grok, finished or not), never a model name.
+      // Open: every lane in served order under its check as Lane 1, Lane 2 (parallel peers, never reruns), no model name.
       const lanes = findAll(get(body(m), hasCls('fc2-sp-peek')), hasCls('fc2-ln')).map(h => normText(h.node))
-      expect(lanes).toEqual(['Code Check Pass 2m 14s', 'Code Check Queued —', 'Behavior Check Pass 3m 6s', 'Behavior Check Queued —'])
-      expect(normText(body(m))).not.toMatch(/\b(gpt|grok|sonnet|openai|xai)\b/)
+      expect(lanes).toEqual(['Lane 1 Pass 2m 14s', 'Lane 2 Queued —', 'Lane 1 Pass 3m 6s', 'Lane 2 Queued —'])
+      expect([find(body(m), hasCls('fc2-ln-sub')), normText(body(m))]).toEqual([null, expect.not.stringMatching(/\b(gpt|grok|sonnet|openai|xai)\b|Rerun/)])
     }
   })
 
@@ -120,14 +119,16 @@ describe('rail verification clarity', () => {
     const missing = detailUnit({ panel: { ...panelOf(three, 'inconclusive'), expected_lanes: 4 }, stage_flow: flow('warn', 'pass') })
     const dissent = detailUnit({ panel: panelOf(QUEUED, 'reject', { has_disagreement: true, dissent_lead: 'grok: the filter is dropped.' }), stage_flow: flow('fail', 'pass') })
     const silent = detailUnit({ panel: panelOf(QUEUED, 'reject', { has_disagreement: true }), stage_flow: flow('fail', 'pass') })
+    const line = (m: Mounted) => get(stageLi(m, 'ai_verification'), hasCls('fc2-pn'))
     for (const width of WIDTHS) {
-      expect(normText(get(stageLi(open(missing, width), 'ai_verification'), hasCls('fc2-sp-cells')))).toBe('Inconclusive 3 of 4 lanes decided 1 lane missing')
+      expect(normText(line(open(missing, width)))).toBe('Consensus: Inconclusive 3 of 4 lanes decided 1 lane missing')
+      // A disagreeing rejection reads red without a click, with the fixed copy: never the model-bearing dissent.
       const m = open(dissent, width)
+      expect([normText(line(m)), get(line(m), hasCls('fc2-pn-cons')).props['data-tone']]).toEqual(['Consensus: Rejected 2 of 4 lanes decided A lane disagrees.', 'bad'])
       openStage(m, 'ai_verification')
-      expect([count(normText(body(m)), 'grok: the filter is dropped.'), normText(get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-cells')))])
-        .toEqual([1, 'Rejected 2 of 4 lanes decided grok: the filter is dropped.'])
-      expect(normText(get(stageLi(open(silent, width), 'ai_verification'), hasCls('fc2-sp-cells')))).toBe('Rejected 2 of 4 lanes decided A lane disagrees.')
-      expect(normText(body(m))).not.toMatch(/Consensus|Reject\b|Failed/)
+      expect([count(normText(body(m)), 'A lane disagrees.'), count(normText(body(m)), 'grok: the filter is dropped.')]).toEqual([1, 0])
+      expect(normText(line(open(silent, width)))).toBe('Consensus: Rejected 2 of 4 lanes decided A lane disagrees.')
+      expect(normText(body(m))).not.toMatch(/Reject\b|Failed/)
     }
   })
 
@@ -150,11 +151,12 @@ describe('rail verification clarity', () => {
       expect([unitSpins.length, new Set(unitSpins.map(h => JSON.stringify(h.node.props['style']))).size]).toEqual([3, 1])
       // The queued lane has a recorded duration but neither a spinner nor a ticking timer.
       const queued = get(ai, n => n.props['data-id'] === 'cb')
-      expect([spinners(queued), get(queued, hasCls('fc2-timer')).props['data-live'], normText(queued)]).toEqual([0, 'false', 'Code Check Queued 15m 0s'])
+      expect([spinners(queued), get(queued, hasCls('fc2-timer')).props['data-live'], normText(queued)]).toEqual([0, 'false', 'Lane 2 Queued 15m 0s'])
       const p = open(plain, width)
       expect([stageBtn(p, 'merge_gate').props['aria-label'], stageLi(p, 'merge_gate').props['data-tone'], get(stageBtn(p, 'merge_gate'), byAttr('data-glyph', 'ring')).props['aria-label']])
         .toEqual(['Merge Gate Not started', 'idle', 'Merge Gate not started'])
-      expect(normText(get(stageLi(p, 'ai_verification'), hasCls('fc2-sp-cells')))).toBe('Code Check Pass Behavior Check Queued')
+      openStage(p, 'ai_verification')
+      expect(findAll(get(stageLi(p, 'ai_verification'), hasCls('fc2-sp-peek')), hasCls('fc2-ln')).map(h => normText(h.node))).toEqual(['Code Check Pass 2m 14s', 'Behavior Check Queued —'])
       const failed = open(detailUnit({ panel: panelOf(QUEUED, 'reject'), stage_flow: flow('fail', 'pass') }), width)
       expect([stageBtn(failed, 'ai_verification').props['aria-label'], get(stageBtn(failed, 'ai_verification'), byAttr('data-glyph', 'x')).props['aria-label']])
         .toEqual(['AI Verification Rejected', 'AI Verification rejected'])
@@ -235,35 +237,35 @@ describe('rail verification clarity', () => {
     expect(STYLES.match(/[^\n]*--fc2-ok\) 53%[^\n]*/g)?.filter(r => r.includes('fc2-cell-v') && !r.includes('[data-tone="ok"]'))).toEqual([])
   })
 
-  test('the rail keeps no round history and no panel re-check: no Earlier rounds, no Re-evaluate panel (both stay in the Inspector)', () => {
+  test('the rail keeps no panel re-check and no earlier round\'s reruns: Re-evaluate panel stays in the Inspector; tables hold one row per round', () => {
     for (const width of WIDTHS) {
       const m = open(detailUnit(), width)
       for (const code of ['build', 'ai_verification']) openStage(m, code)
-      const text = normText(body(m))
-      expect([width, find(body(m), byAttr('data-action', 'earlier-rounds')), find(body(m), hasCls('fc2-round-e')), find(body(m), byAttr('data-kind', 'recheck_panel')), /Earlier rounds|Re-evaluate panel|Round 1/.test(text)])
-        .toEqual([width, null, null, null, false])
+      expect([width, find(body(m), byAttr('data-kind', 'recheck_panel')), /Re-evaluate panel/.test(normText(body(m)))]).toEqual([width, null, false])
+      // Earlier rounds 2, 3, 4 (with Build evidence) under one hairline; round 1 is counted in the Inspector.
+      const build = get(stageLi(m, 'build'), hasCls('fc2-hist'))
+      expect([normText(get(build, hasCls('fc2-hist-more'))), findAll(build, n => n.type === 'tr').length]).toEqual(['1 earlier round in the Inspector', 4])
       expect(m.posts()).toEqual([])
     }
   })
 
-  test('no two dashboard links in the open Unit lead to the same address: its foot is the Unit, each open detail its stage; a folded Unit has none', () => {
+  test('no two dashboard icons in a Unit lead to the same address: line 2 is the Unit (open or folded), each stage row its stage', () => {
     const UNIT = '/factonio?tab=work&ws=ws&unit=pr%3A41'
+    const STAGES = ['build', 'mechanical_verification', 'ai_verification', 'merge_gate']
     const hrefs = (m: Mounted) => findAll(get(m.render(), hasCls('fc2-u')), n => n.type === 'a').map(h => h.node.props['href'] as string)
     const toggleUnit = (m: Mounted) => fire(find(m.render(), byAttr('data-action', 'toggle-unit')))
     for (const width of WIDTHS) {
       const m = open(detailUnit(), width)
-      expect([width, hrefs(m)]).toEqual([width, [UNIT]])
-      for (const code of ['build', 'mechanical_verification', 'ai_verification', 'merge_gate']) {
-        openStage(m, code)
-        expect([width, code, hrefs(m), new Set(hrefs(m)).size]).toEqual([width, code, [`${UNIT}&stage=${code}`, UNIT], 2])
-        if (code !== 'merge_gate') fire(find(body(m), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code))
-      }
-      expect(keydown(get(body(m), hasCls('fc2-sp-peek')), 'Escape').prevented).toBe(true)
-      expect([find(body(m), hasCls('fc2-sp-peek')), m.focusLog.at(-1)?.startsWith('Merge Gate'), hrefs(m)]).toEqual([null, true, [UNIT]])
-      toggleUnit(m)
-      expect([width, hrefs(m)]).toEqual([width, []])
+      const all = [UNIT, ...STAGES.map(code => `${UNIT}&stage=${code}`)]
+      expect([width, hrefs(m), new Set(hrefs(m)).size]).toEqual([width, all, 5])
+      for (const code of STAGES) openStage(m, code)
+      expect([width, hrefs(m)]).toEqual([width, all])
+      expect(keydown(stageLi(m, 'merge_gate'), 'Escape').prevented).toBe(true)
+      expect([stageBtn(m, 'merge_gate').props['aria-expanded'], m.focusLog.at(-1)?.startsWith('Merge Gate'), hrefs(m)]).toEqual(['false', true, all])
       toggleUnit(m)
       expect([width, hrefs(m)]).toEqual([width, [UNIT]])
+      toggleUnit(m)
+      expect([width, hrefs(m)]).toEqual([width, all])
     }
   })
 
@@ -297,7 +299,7 @@ describe('rail verification clarity', () => {
     const { ready_to_land: _r, ...legacyGate } = GATE
     for (const width of WIDTHS) {
       const m = open(detailUnit({ panel: legacyPanel, merge_gate: legacyGate, actions: [{ ...RECHECK, label: 'Re-check panel' }] }), width)
-      expect(normText(get(stageLi(m, 'ai_verification'), hasCls('fc2-sp-cells')))).toBe('Pending')
+      expect(normText(get(stageLi(m, 'ai_verification'), hasCls('fc2-pn')))).toBe('Consensus: Pending')
       expect([stageBtn(m, 'merge_gate').props['aria-label'], normText(get(stageBtn(m, 'merge_gate'), hasCls('fc2-sp-state')))]).toEqual(['Merge Gate', ''])
       for (const code of ['build', 'mechanical_verification', 'ai_verification', 'merge_gate']) {
         openStage(m, code)
