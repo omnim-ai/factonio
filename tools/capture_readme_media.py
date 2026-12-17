@@ -417,13 +417,16 @@ INTERVENTION_QA = {
 # each `?scene=insights-<name>` (an older backend's legacy Insights, pending, empty, call data unavailable, a retryable
 # failure, a failed live refresh over loaded plots, plots without details, a stale detail snapshot); also read for
 # `data-qa-overflow`.
+# A stale detail snapshot only shows once a point is selected: its first detail read answers 409.
+_SCENE_INSPECT = {"stale": "&inspect=output_tokens_per_call"}
 INSIGHTS_QA = {
     "dashboard": (("dashboard-insights.png", "dashboard.html?tab=insights", 1440, 2200),
                   ("dashboard-insights-390-light.png", "dashboard.html?tab=insights&theme=light", 390, 3600),
                   *((f"dashboard-insights-{n}-390-light.png", f"dashboard.html?tab=insights&theme=light&inspect={m}&open=1", 390, 3600)
                     for n, m in INSIGHTS_DIAGNOSES),
                   ("dashboard-insights-legacy.png", "dashboard.html?tab=insights&scene=insights-legacy&range=24h", 1440, 1400),
-                  *((f"dashboard-insights-{s}.png", f"dashboard.html?tab=insights&scene=insights-{s}", 1440, 2200) for s in INSIGHTS_SCENES[1:])),
+                  *((f"dashboard-insights-{s}.png", f"dashboard.html?tab=insights&scene=insights-{s}{_SCENE_INSPECT.get(s, '')}", 1440, 2200)
+                    for s in INSIGHTS_SCENES[1:])),
 }
 _QA_OVERFLOW_RE = re.compile(r'\bdata-qa-overflow="([^"]*)"')
 

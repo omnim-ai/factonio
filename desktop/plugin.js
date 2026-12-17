@@ -5034,8 +5034,17 @@ function daysIn(b, nowMs) {
 
 // src/desktop/views/insights/detail.ts
 var isRecord4 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-var isDetailPage = (v) => isRecord4(v) && typeof v["count"] === "number" && Array.isArray(v["groups"]) && Array.isArray(v["contributors"]);
-var isContributor = (v) => isRecord4(v) && isRecord4(v["contributor"]) && isRecord4(v["statistics"]) && Array.isArray(v["distributions"]) && Array.isArray(v["hooks"]);
+var num = (v) => typeof v === "number" && Number.isFinite(v);
+var numOrNull = (v) => v === null || num(v);
+var strOrNull = (v) => v === null || typeof v === "string";
+var every = (v, ok) => Array.isArray(v) && v.every((x) => isRecord4(x) && ok(x));
+var isStats = (v) => num(v["count"]) && numOrNull(v["median"]) && numOrNull(v["p90"]);
+var isGroup = (g) => isStats(g) && typeof g["by"] === "string" && typeof g["label"] === "string" && strOrNull(g["kind"]) && (g["optional"] === null || typeof g["optional"] === "boolean");
+var isRow = (c) => typeof c["key"] === "string" && strOrNull(c["card_id"]) && num(c["ended_ms"]) && num(c["value"]) && strOrNull(c["phase"]) && strOrNull(c["route"]) && strOrNull(c["model"]);
+var isHook = (h) => typeof h["name"] === "string" && typeof h["kind"] === "string" && typeof h["optional"] === "boolean" && numOrNull(h["seconds"]);
+var isDistribution = (d) => isStats(d) && typeof d["metric"] === "string" && numOrNull(d["max"]);
+var isDetailPage = (v) => isRecord4(v) && isStats(v) && strOrNull(v["next_cursor"]) && every(v["groups"], isGroup) && every(v["contributors"], isRow);
+var isContributor = (v) => isRecord4(v) && isRecord4(v["contributor"]) && isRow(v["contributor"]) && isRecord4(v["statistics"]) && Object.values(v["statistics"]).every(numOrNull) && strOrNull(v["call_state"]) && numOrNull(v["tokens_per_second"]) && every(v["distributions"], isDistribution) && every(v["hooks"], isHook);
 var BY_TITLE = { phase: "Phase", route_model: "Route · Model", hook: "Check" };
 function breakdowns(groups) {
   const out = new Map;
@@ -5100,7 +5109,12 @@ function useFocusOn(token) {
   return ref;
 }
 function useDetail(source, query, enabled) {
-  return useQuery({ queryKey: v2Key("insights-detail", query), queryFn: () => getInsightsDetail(source.ctx, query), enabled, retry: false });
+  const read = () => getInsightsDetail(source.ctx, query).catch((e) => {
+    if (parseV2Error(e).status === 409)
+      source.supersede(query.snapshot);
+    throw e;
+  });
+  return useQuery({ queryKey: v2Key("insights-detail", query), queryFn: read, enabled, retry: false });
 }
 var failure = (q) => q.isError ? parseV2Error(q.error) : null;
 var retryOf = (q) => () => {
@@ -5158,6 +5172,16 @@ var Loading = ({ what }) => /* @__PURE__ */ jsx21("p", {
   "aria-busy": "true",
   children: `Loading ${what}…`
 });
+var UNREADABLE = { status: null, code: "unreadable", message: "These details could not be read: the answer is not in a form this view understands." };
+function notShown(q, what) {
+  const err = failure(q) ?? (q.data === undefined ? null : UNREADABLE);
+  return err === null ? /* @__PURE__ */ jsx21(Loading, {
+    what
+  }) : /* @__PURE__ */ jsx21(Failed, {
+    error: err,
+    onRetry: retryOf(q)
+  });
+}
 function KeptNote({ onRetry }) {
   return /* @__PURE__ */ jsxs16("p", {
     className: "fc2-note fc2-ins-kept",
@@ -5443,13 +5467,8 @@ function PageBody(props) {
 }
 function opened(q, t, source) {
   const err = failure(q);
-  if (q.data === undefined || !isContributor(q.data))
-    return err === null ? /* @__PURE__ */ jsx21(Loading, {
-      what: "this contributor"
-    }) : /* @__PURE__ */ jsx21(Failed, {
-      error: err,
-      onRetry: retryOf(q)
-    });
+  if (!isContributor(q.data))
+    return notShown(q, "this contributor");
   return [err === null ? null : /* @__PURE__ */ jsx21(KeptNote, {
     onRetry: retryOf(q)
   }, "k"), /* @__PURE__ */ jsx21(Contributor, {
@@ -5471,12 +5490,7 @@ function loadedBody(loaded, t, source) {
   const err = failure(pageQ);
   const page = isDetailPage(pageQ.data) ? pageQ.data : null;
   if (page === null)
-    return err === null ? /* @__PURE__ */ jsx21(Loading, {
-      what: "this period"
-    }) : /* @__PURE__ */ jsx21(Failed, {
-      error: err,
-      onRetry: retryOf(pageQ)
-    });
+    return notShown(pageQ, "this period");
   return [
     err === null ? null : /* @__PURE__ */ jsx21(KeptNote, {
       onRetry: retryOf(pageQ)
@@ -5993,7 +6007,7 @@ function WorkerHead({ perf, filters, onFilters }) {
     ]
   });
 }
-function useSelection(scope, size) {
+function useSelection(scope, buckets, zoomed) {
   const [sel, setSel] = useState(null);
   const [back, setBack] = useState(null);
   const seqRef = useRef(0);
@@ -6001,10 +6015,20 @@ function useSelection(scope, size) {
     if (back !== null)
       setBack(null);
   }, [back]);
-  const at = sel !== null && sel.scope === scope && sel.i < size ? sel : null;
+  const i = sel === null || sel.scope !== scope ? -1 : buckets.findIndex((b) => b.start_ms === sel.start);
+  const at = sel !== null && i >= 0 ? { ...sel, i } : null;
+  const drop = sel !== null && at === null && !(zoomed && sel.scope !== scope);
+  useEffect(() => {
+    if (drop)
+      setSel(null);
+  }, [drop]);
   return {
     at,
-    select: (i, metric, from) => setSel({ scope, i, metric, from, n: ++seqRef.current }),
+    select: (j, metric, from) => {
+      const b = buckets[j];
+      if (b !== undefined)
+        setSel({ scope, start: b.start_ms, metric, from, n: ++seqRef.current });
+    },
     close: () => {
       if (at !== null)
         setBack({ target: at.from === "plot" ? `plot:${at.metric}` : `cell:${at.metric}:${at.i}`, n: ++seqRef.current });
@@ -6040,7 +6064,7 @@ function rowsWithDetail({ rows, section, selection, source, buckets, nowMs, onZo
 }
 function Performance(props) {
   const { perf, buckets, detail } = props;
-  const selection = useSelection(props.scope, buckets.length);
+  const selection = useSelection(props.scope, buckets, props.day !== null);
   const source = detail === null ? null : { ...detail, snapshot: perf.snapshot, units: unitsOf(perf) };
   const group = { selection, source, buckets, nowMs: props.nowMs, onZoom: props.onZoom };
   const workers = rowsOf(perf, "workers");

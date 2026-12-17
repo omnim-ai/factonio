@@ -48,9 +48,14 @@ interface Nav { readonly at: string; readonly pages: readonly Page[]; readonly o
 
 type Answer = InsightsDetailResponse | InsightsContributorResponse
 
+/** One detail read. Its 409 supersedes the read's snapshot right where it answers, even once the user moved on. */
 function useDetail(source: DetailSource, query: InsightsDetailQuery, enabled: boolean): UseQueryResult<Answer> {
+  const read = () => getInsightsDetail(source.ctx, query).catch((e: unknown) => {
+    if (parseV2Error(e).status === 409) source.supersede(query.snapshot)
+    throw e
+  })
   // No automatic retry: a stale or invalid selection is answered once and offered to the user, never looped.
-  return useQuery<Answer>({ queryKey: v2Key('insights-detail', query), queryFn: () => getInsightsDetail(source.ctx, query), enabled, retry: false })
+  return useQuery<Answer>({ queryKey: v2Key('insights-detail', query), queryFn: read, enabled, retry: false })
 }
 
 const failure = (q: UseQueryResult<Answer>): V2ClientError | null => (q.isError ? parseV2Error(q.error) : null)
@@ -76,6 +81,14 @@ function Failed({ error, onRetry }: { error: V2ClientError; onRetry: () => void 
 }
 
 const Loading = ({ what }: { what: string }) => <p className="fc2-help fc2-ins-dstate" data-state="loading" role="status" aria-busy="true">{`Loading ${what}…`}</p>
+
+const UNREADABLE: V2ClientError = { status: null, code: 'unreadable', message: 'These details could not be read: the answer is not in a form this view understands.' }
+
+/** No answer to show yet: loading, the read's failure, or an answer this view rejected (never an endless loading). */
+function notShown(q: UseQueryResult<Answer>, what: string): ReactNode {
+  const err = failure(q) ?? (q.data === undefined ? null : UNREADABLE)
+  return err === null ? <Loading what={what} /> : <Failed error={err} onRetry={retryOf(q)} />
+}
 
 /** A failed refresh over shown details: they stay, marked as possibly out of date. */
 function KeptNote({ onRetry }: { onRetry: () => void }) {
@@ -208,7 +221,7 @@ function PageBody(props: ListProps) {
 /** The opened contributor's content: loading, its failure, or the served values. */
 function opened(q: UseQueryResult<Answer>, t: Target, source: DetailSource): ReactNode {
   const err = failure(q)
-  if (q.data === undefined || !isContributor(q.data)) return err === null ? <Loading what="this contributor" /> : <Failed error={err} onRetry={retryOf(q)} />
+  if (!isContributor(q.data)) return notShown(q, 'this contributor')
   return [err === null ? null : <KeptNote key="k" onRetry={retryOf(q)} />, <Contributor key="c" d={q.data} section={t.section} units={source.units} />]
 }
 
@@ -224,7 +237,7 @@ function loadedBody(loaded: Loaded, t: Target, source: DetailSource): ReactNode 
   if (source.superseded.has(source.snapshot) || answered409(loaded)) return <Stale onRefresh={() => { nav.reset(); source.refresh() }} />
   const err = failure(pageQ)
   const page = isDetailPage(pageQ.data) ? pageQ.data : null
-  if (page === null) return err === null ? <Loading what="this period" /> : <Failed error={err} onRetry={retryOf(pageQ)} />
+  if (page === null) return notShown(pageQ, 'this period')
   return [
     err === null ? null : <KeptNote key="k" onRetry={retryOf(pageQ)} />,
     <PageBody key="b" {...t} page={page} nav={nav} unit={source.units[t.view.id] ?? t.view.unit} opened={nav.cur.open === null ? null : opened(keyQ, t, source)} />,
@@ -239,7 +252,7 @@ export function DetailBody({ source, ...t }: Target & { source: DetailSource }) 
   const pageQ = useDetail(source, nav.page === null ? base : { ...base, cursor: nav.page.cursor }, live)
   const keyQ = useDetail(source, { ...base, key: nav.cur.open ?? '' }, live && nav.cur.open !== null)
   const loaded = { pageQ, keyQ, nav }
-  // Once per stale snapshot, as soon as its 409 is seen: navigation (close, another point, metric or scope) drops the query error.
+  // A 409 shown here (also one restored from cache) quarantines its snapshot once, before navigation drops the query error.
   const stale = live && answered409(loaded)
   const { supersede, snapshot } = source
   useEffect(() => { if (stale) supersede(snapshot) }, [stale, snapshot, supersede])

@@ -406,3 +406,72 @@ describe('Insights inline comparison', () => {
     expect([get(back, byAttr('name', 'phase')).props['value'], find(back, byAttr('data-action', 'clear-filters'))]).toEqual(['', null])
   })
 })
+
+describe('Insights inline comparison: guards, selection lifetime and left reads', () => {
+  test('an answer with an element the view cannot read is rejected and shows an error, never a crash or endless loading', () => {
+    const bad = (o: Q) => ({ ...PAGE1, ...o })
+    const rejected = [bad({ groups: [null] }), bad({ contributors: [PAGE1.contributors[0], null] }), bad({ contributors: [{ ...worker('a', null, 1), key: 7 }] }),
+      bad({ groups: [{ ...PAGE1.groups[0], median: '360' }] }), bad({ next_cursor: 1 })]
+    expect([detail.isDetailPage(PAGE1), detail.isDetailPage(RECEIPTS), ...rejected.map(detail.isDetailPage)]).toEqual([true, true, false, false, false, false, false])
+    const c = contributor(worker('a', null, 1))
+    const badC = [{ ...c, hooks: [null] }, { ...c, distributions: [null] }, { ...c, distributions: [{ metric: 'call_seconds', count: 1 }] }, { ...c, contributor: null },
+      { ...c, contributor: { ...c.contributor, ended_ms: '1' } }, { ...c, statistics: { run_seconds: 'slow' } }]
+    expect([detail.isContributor(c), ...badC.map(detail.isContributor)]).toEqual([true, false, false, false, false, false, false])
+    v2Env(q => (q['key'] === 'k00' ? ok(badC[0]) : q['start_ms'] === DAILY[3]!.start_ms ? ok(rejected[1]) : served(q)))
+    const m = mount()
+    click(hit(m.at(), 'output_tokens_per_call', 3))
+    const failed = get(panel(m.at()), byAttr('data-state', 'error'))
+    expect([failed.props['role'], find(failed, byAttr('data-action', 'detail-retry')) !== null, find(panel(m.at()), byAttr('data-state', 'loading'))]).toEqual(['alert', true, null])
+    click(hit(m.at(), 'output_tokens_per_call', 2))
+    click(get(crow(m.at(), 'k00'), n => n.type === 'button'))
+    expect(get(crow(m.at(), 'k00'), byAttr('data-state', 'error')).props['role']).toBe('alert')
+  })
+
+  test('a scope change clears the selection: back in the earlier scope no comparison reopens', () => {
+    v2Env(served)
+    const m = mount()
+    const phase = (value: string) => (get(m.at(), byAttr('name', 'phase')).props['onChange'] as (e: unknown) => void)({ target: { value } })
+    click(hit(m.at(), 'output_tokens_per_call', 2))
+    expect(panel(m.at()).props['data-metric']).toBe('output_tokens_per_call')
+    phase('build')
+    m.at()
+    phase('')
+    const tree = m.at()
+    expect([find(tree, hasCls('fc2-ins-detail')), find(tree, hasCls('fc2-ins-selband')), detailQueries()]).toEqual([null, null, []])
+  })
+
+  test('a refresh shifting the buckets keeps the comparison on its period; once that period is gone it closes', () => {
+    let buckets = DAILY
+    v2Env(served, { summary: () => ok({ ...summary('p1.a'), buckets }) })
+    const m = mount()
+    click(hit(m.at(), 'output_tokens_per_call', 2))
+    buckets = [...DAILY.slice(1), bucket(T0 + 5 * DAY)]
+    let tree = m.at()
+    expect([normText(get(panel(tree), n => n.type === 'h5')), sent('start_ms'), get(row(tree, 'call_seconds'), n => n.type === 'svg').props['aria-valuenow']])
+      .toEqual(['2026-12-03 · Output tokens per call', [DAILY[2]!.start_ms], 1])
+    buckets = [3, 4, 5, 6, 7].map(i => bucket(T0 + i * DAY))
+    tree = m.at()
+    expect([find(tree, hasCls('fc2-ins-detail')), find(tree, hasCls('fc2-ins-selband')), detailQueries()]).toEqual([null, null, []])
+    buckets = DAILY
+    expect(find(m.at(), hasCls('fc2-ins-detail'))).toBeNull()
+  })
+
+  test('a 409 answering a read the user already left still supersedes its snapshot', async () => {
+    v2Env(q => (q['start_ms'] === DAILY[2]!.start_ms ? LOADING : served(q)))
+    const stale = { status: 409, body: { detail: { code: 'stale_snapshot', message: 'stale' } } }
+    const m = mountArea('page', { rest: path => { if (path.includes(`start_ms=${DAILY[2]!.start_ms}`)) throw stale; return {} } })
+    setLocation('#/factonio?tab=insights')
+    m.render()
+    click(hit(m.render(), 'output_tokens_per_call', 2))
+    m.render()
+    const left = must(detailQueries()[0])
+    click(hit(m.render(), 'output_tokens_per_call', 3))
+    m.render()
+    expect([sent('start_ms'), m.client.removed]).toEqual([[DAILY[3]!.start_ms], []])
+    expect(await Promise.resolve(left.fn?.({} as never)).then(() => 'ok', (e: unknown) => e)).toBe(stale)
+    m.render()
+    const tree = m.render()
+    expect([m.client.removed, m.client.invalidated, get(panel(tree), byAttr('data-state', 'stale')).props['role'], detailQueries()])
+      .toEqual([['factonio/v2/insights-detail'], ['factonio/v2/insights'], 'status', []])
+  })
+})

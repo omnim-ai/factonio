@@ -4,15 +4,32 @@ import type { InsightsCallDistribution, InsightsContributorResponse, InsightsDet
 import { isoDay, perfValue } from './perf'
 import type { PerfSection } from './perf'
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+type Rec = Record<string, unknown>
+const isRecord = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
+const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v)
+const numOrNull = (v: unknown) => v === null || num(v)
+const strOrNull = (v: unknown) => v === null || typeof v === 'string'
+const every = (v: unknown, ok: (x: Rec) => boolean) => Array.isArray(v) && v.every(x => isRecord(x) && ok(x))
+/** `count`, `median` and `p90` as served statistics. */
+const isStats = (v: Rec) => num(v['count']) && numOrNull(v['median']) && numOrNull(v['p90'])
 
-/** A served bucket page (statistics, breakdowns, contributors); anything else reads as no page. */
+const isGroup = (g: Rec) => isStats(g) && typeof g['by'] === 'string' && typeof g['label'] === 'string' && strOrNull(g['kind']) && (g['optional'] === null || typeof g['optional'] === 'boolean')
+
+const isRow = (c: Rec) => typeof c['key'] === 'string' && strOrNull(c['card_id']) && num(c['ended_ms']) && num(c['value'])
+  && strOrNull(c['phase']) && strOrNull(c['route']) && strOrNull(c['model'])
+
+const isHook = (h: Rec) => typeof h['name'] === 'string' && typeof h['kind'] === 'string' && typeof h['optional'] === 'boolean' && numOrNull(h['seconds'])
+
+const isDistribution = (d: Rec) => isStats(d) && typeof d['metric'] === 'string' && numOrNull(d['max'])
+
+/** A served bucket page (statistics, breakdowns, contributors), every element the view reads; anything else is no page. */
 export const isDetailPage = (v: unknown): v is InsightsDetailResponse =>
-  isRecord(v) && typeof v['count'] === 'number' && Array.isArray(v['groups']) && Array.isArray(v['contributors'])
+  isRecord(v) && isStats(v) && strOrNull(v['next_cursor']) && every(v['groups'], isGroup) && every(v['contributors'], isRow)
 
-/** A served single-contributor answer; anything else reads as none. */
+/** A served single-contributor answer, every element the view reads; anything else reads as none. */
 export const isContributor = (v: unknown): v is InsightsContributorResponse =>
-  isRecord(v) && isRecord(v['contributor']) && isRecord(v['statistics']) && Array.isArray(v['distributions']) && Array.isArray(v['hooks'])
+  isRecord(v) && isRecord(v['contributor']) && isRow(v['contributor']) && isRecord(v['statistics']) && Object.values(v['statistics']).every(numOrNull)
+  && strOrNull(v['call_state']) && numOrNull(v['tokens_per_second']) && every(v['distributions'], isDistribution) && every(v['hooks'], isHook)
 
 const BY_TITLE: Readonly<Record<string, string>> = { phase: 'Phase', route_model: 'Route · Model', hook: 'Check' }
 

@@ -240,20 +240,28 @@ function WorkerHead({ perf, filters, onFilters }: Pick<PerformanceProps, 'perf' 
   </div>
 }
 
-/** The selected point: its period index, the metric whose comparison is open, where it was made and a sequence. */
-interface Sel { readonly scope: string; readonly i: number; readonly metric: string; readonly from: Origin; readonly n: number }
+/** The selected point: its period (by `start_ms`), the metric whose comparison is open, where it was made and a sequence. */
+interface Sel { readonly scope: string; readonly start: number; readonly metric: string; readonly from: Origin; readonly n: number }
 
-/** The point selection of one scope (a scope change drops it) and where its Close returns focus. */
-function useSelection(scope: string, size: number) {
+/** The point selection of one scope and period, and where its Close returns focus. A scope change, or a refresh whose
+ * buckets no longer hold the selected period, clears it (so it never reopens, nor moves to another period); only the
+ * hourly view of a day (`zoomed`) keeps its origin's selection for Back. */
+function useSelection(scope: string, buckets: readonly InsightsBucket[], zoomed: boolean) {
   const [sel, setSel] = useState<Sel | null>(null)
   const [back, setBack] = useState<{ readonly target: string; readonly n: number } | null>(null)
   const seqRef = useRef(0)
   // One focus return per Close: once its target took focus, a later (re)mounted plot or table cell never takes it again.
   useEffect(() => { if (back !== null) setBack(null) }, [back])
-  const at = sel !== null && sel.scope === scope && sel.i < size ? sel : null
+  const i = sel === null || sel.scope !== scope ? -1 : buckets.findIndex(b => b.start_ms === sel.start)
+  const at = sel !== null && i >= 0 ? { ...sel, i } : null
+  const drop = sel !== null && at === null && !(zoomed && sel.scope !== scope)
+  useEffect(() => { if (drop) setSel(null) }, [drop])
   return {
     at,
-    select: (i: number, metric: string, from: Origin) => setSel({ scope, i, metric, from, n: ++seqRef.current }),
+    select: (j: number, metric: string, from: Origin) => {
+      const b = buckets[j]
+      if (b !== undefined) setSel({ scope, start: b.start_ms, metric, from, n: ++seqRef.current })
+    },
     close: () => {
       if (at !== null) setBack({ target: at.from === 'plot' ? `plot:${at.metric}` : `cell:${at.metric}:${at.i}`, n: ++seqRef.current })
       setSel(null)
@@ -288,7 +296,7 @@ function rowsWithDetail({ rows, section, selection, source, buckets, nowMs, onZo
  * point marks its period in every plot and opens that metric's comparison inline. */
 export function Performance(props: PerformanceProps) {
   const { perf, buckets, detail } = props
-  const selection = useSelection(props.scope, buckets.length)
+  const selection = useSelection(props.scope, buckets, props.day !== null)
   const source: DetailSource | null = detail === null ? null : { ...detail, snapshot: perf.snapshot, units: unitsOf(perf) }
   const group = { selection, source, buckets, nowMs: props.nowMs, onZoom: props.onZoom }
   const workers = rowsOf(perf, 'workers')
