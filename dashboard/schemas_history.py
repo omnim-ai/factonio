@@ -43,3 +43,17 @@ class MechanicalRunV2(_Wire):  # one receipt: Harness hooks (never Formal or CI)
 
 
 class MechanicalRoundV2(MechanicalRunV2): earlier_runs: list[MechanicalRunV2]  # replaced same-round receipts, oldest first
+
+
+class CardV2(_Wire):
+    """One card of a round: server-inferred ``vendor`` / ``model_short`` and integer timers (``anchor_epoch_ms``:
+    start of the open run of a running card; live seconds = ``active_seconds + (now - anchor) / 1000``)."""
+
+    id: str; phase: Optional[str]; title: str; status: str; verdict: Optional[str]; vendor: Optional[str]
+    model_short: Optional[str]; active_seconds: Optional[int]; anchor_epoch_ms: Optional[int]; panel_id: Optional[str]
+    superseded: bool = False; earlier_runs: list[EarlierRunV2] = Field(default_factory=list)  # replaced by a later non-Panel Card of the same built-in check in its round; oldest first, absent from an older backend
+
+
+class RoundV2(_Wire):
+    index: int; started_ms: Optional[int]; ended_ms: Optional[int]; duration_seconds: Optional[int]
+    verdicts: dict[str, str]; cards: list[CardV2]; mechanical: Optional[MechanicalRoundV2] = None  # the round's governing receipt; absent from an older backend

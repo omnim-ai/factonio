@@ -417,6 +417,37 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 self.assertEqual(state[1], 0)
                 self.assertEqual(detail["units"][0]["retry_summary"]["reruns"], n)
 
+    def test_ai_stage_timing_avoids_quadratic_panel_lane_identity_scans(self):
+        import dis
+        import types
+        from factonio.projections import workstream_units as wu, workstreams as ws
+        from tests.test_v2_workstreams import PANEL, _facts
+
+        def _codes(code):
+            yield code
+            for v in code.co_consts:
+                if isinstance(v, types.CodeType):
+                    yield from _codes(v)
+
+        watched = {c for c in _codes(wu._ai_stage.__code__)
+                   if any(i.opname == "IS_OP" for i in dis.get_instructions(c))}
+        self.assertEqual(watched, set())
+        for phase in ("verify-code", "verify-behavior"):
+            with self.subTest(phase=phase):
+                n = 64
+                cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
+                for i in range(n):
+                    vendor = "openai" if i % 2 else "anthropic"
+                    cards.append(_card(f"t_l{i}", phase, "done", T0 + i + 10, pr=_pr(), parents=["t_b1"],
+                                       verdict="pass", panel_id=PANEL, panel_vendor=vendor, vendor=vendor))
+                attempts = ws.card_attempts(cards, {c["id"]: [(c["created_at"] + 1, c["created_at"] + 4)]
+                                                    for c in cards})
+                detail = ws.project_workstream(_facts(cards, attempts=attempts))
+                self.assertEqual(detail["units"][0]["stage_flow"][2]["status"], "pending")
+                self.assertIsNotNone(detail["units"][0]["stage_flow"][2]["started_ms"])
+                self.assertIsNotNone(detail["units"][0]["stage_flow"][2]["ended_ms"])
+                self.assertEqual(len(detail["units"][0]["rounds"][0]["cards"]), n + 1)
+
 
 class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):

@@ -16,7 +16,8 @@ __all__ = [
     "VerifyPanelMemberV2", "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2",
     "DoctorSummaryV2", "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
-    "InsightsPhaseDuration", "InsightsResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
+    "InsightsPhaseDuration", "InsightsResponse", "InsightsPerformancePoint", "InsightsPerformanceSeries",
+    "InsightsPerformance", "InsightsPerformanceResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
     "CountersignV2", "EarlierRunV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2", "SpecialistRoundV2", "SpecialistHistoryV2", "SpecialistReviewV2", "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2",
@@ -482,51 +483,25 @@ _FINITE_WIRE: ConfigDict = ConfigDict(extra="forbid", strict=True, allow_inf_nan
 
 
 class InsightsPassTally(_Wire):
-    """Verdicts in one bucket: ``pass`` of ``total`` (pass + reject + inconclusive)."""
-
-    # `pass` is a Python keyword, so the wire field names are declared through `__annotations__` (no alias).
+    """``pass`` of ``total`` verdicts in one bucket; `pass` is a keyword, so fields use `__annotations__` (no alias)."""
     __annotations__ = {"pass": int, "total": int}
-
-
 class InsightsEscapes(_Wire): escaped: int; verified: int
 class InsightsRetries(_Wire): retries: int; units: int
-
-
 class InsightsBucket(_Wire):
     start_ms: int; end_ms: int; code_check: InsightsPassTally; behavior_check: InsightsPassTally
     escapes: InsightsEscapes; retries: InsightsRetries; workstreams_started: int
-
-
 class InsightsTile(_Wire):
     """A KPI folded from the bucket series: ``value = numerator / denominator`` (null when it is 0)."""
-
     model_config = _FINITE_WIRE
-
     key: str  # open enum: code_check_pass_rate | behavior_check_pass_rate | escape_rate | avg_retries | workstreams_count
-    label: str
-    value: Optional[float]
-    previous: Optional[float]
-    delta: Optional[float]
-    numerator: int
-    denominator: int
-
-
+    label: str; value: Optional[float]; previous: Optional[float]; delta: Optional[float]; numerator: int; denominator: int
 class InsightsPhaseDuration(_Wire):
     model_config = _FINITE_WIRE
-
     phase: str; label: str; median_seconds: Optional[float]; p90_seconds: Optional[float]; count: int
-
-
 class InsightsResponse(_Wire):
     """`GET /v2/insights`: contiguous equal-width buckets (oldest first), tiles folded from them, phase durations."""
-
-    range: Literal["7d", "30d", "all"]
-    repo: Optional[str]
-    buckets: list[InsightsBucket]
-    tiles: list[InsightsTile]
-    phase_durations: list[InsightsPhaseDuration]
-    generated_ms: int
-
+    range: Literal["24h", "7d", "30d", "all"]; repo: Optional[str]; buckets: list[InsightsBucket]
+    tiles: list[InsightsTile]; phase_durations: list[InsightsPhaseDuration]; generated_ms: int
     @model_validator(mode="after")
     def _contiguous(self) -> "InsightsResponse":
         spans = [(b.start_ms, b.end_ms) for b in self.buckets]
@@ -535,6 +510,34 @@ class InsightsResponse(_Wire):
             raise ValueError("buckets must be non-empty and of one positive width")
         if any(b[0] != a[1] for a, b in zip(spans, spans[1:], strict=False)):
             raise ValueError("buckets must be contiguous, oldest first")
+        return self
+
+
+PerformanceState = Literal["ok", "partial", "empty", "unavailable"]
+class _PerformanceStats(_Wire):
+    model_config = _FINITE_WIRE
+    count: int; median: Optional[float]; p90: Optional[float]
+    @model_validator(mode="after")
+    def _null_exactly_when_empty(self) -> "_PerformanceStats":
+        if self.count < 0 or any((v is None) != (self.count == 0) for v in (self.median, self.p90)):
+            raise ValueError("statistics must be null exactly when count is 0")
+        return self
+class InsightsPerformancePoint(_PerformanceStats): start_ms: int; end_ms: int; state: PerformanceState
+class InsightsPerformanceSeries(_PerformanceStats):  # metric: open enum (`projections.performance.METRICS` ids)
+    metric: str; unit: Literal["seconds", "tokens", "calls"]; state: PerformanceState; previous_median: Optional[float]
+    change_pct: Optional[float]; points: list[InsightsPerformancePoint]
+class InsightsPerformance(_Wire):
+    """Opaque ``snapshot``, selected worker ``phase`` / ``route`` (null = all), their choices; no Cards or calls."""
+    snapshot: str; phase: Optional[str]; route: Optional[str]; phases: list[str]; routes: list[str]
+    series: list[InsightsPerformanceSeries]
+class InsightsPerformanceResponse(InsightsResponse):
+    """`GET /v2/insights?performance=1`: the legacy payload plus ``performance`` over the same buckets."""
+    performance: InsightsPerformance
+    @model_validator(mode="after")
+    def _aligned(self) -> "InsightsPerformanceResponse":
+        spans = [(b.start_ms, b.end_ms) for b in self.buckets]
+        if any([(p.start_ms, p.end_ms) for p in s.points] != spans for s in self.performance.series):
+            raise ValueError("performance points must share the quality bucket bounds")
         return self
 
 
@@ -553,7 +556,7 @@ UnitBadgeV2 = Literal["Queued", "Building", "Verifying", "Rejected", "Inconclusi
 _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_gate")
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
-if TYPE_CHECKING: from dashboard.schemas_history import EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetrySummaryV2
+if TYPE_CHECKING: from dashboard.schemas_history import CardV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetrySummaryV2, RoundV2
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 
 
@@ -794,20 +797,6 @@ class MergeGateV2(_Wire):
     state: StageStatusV2; method: Optional[str]; head_sha: Optional[str]; cells: list[MergeGateCellV2]
     snapshot_ms: Optional[int]; stale: bool
     ready_to_land: Optional[bool] = None  # merged, or exactly the land precondition (a green state is evidence only)
-
-
-class CardV2(_Wire):
-    """One card of a round: server-inferred ``vendor`` / ``model_short`` and integer timers (``anchor_epoch_ms``:
-    start of the open run of a running card; live seconds = ``active_seconds + (now - anchor) / 1000``)."""
-
-    id: str; phase: Optional[str]; title: str; status: str; verdict: Optional[str]; vendor: Optional[str]
-    model_short: Optional[str]; active_seconds: Optional[int]; anchor_epoch_ms: Optional[int]; panel_id: Optional[str]
-    superseded: bool = False; earlier_runs: list[EarlierRunV2] = Field(default_factory=list)  # replaced by a later non-Panel Card of the same built-in check in its round; oldest first, absent from an older backend
-
-
-class RoundV2(_Wire):
-    index: int; started_ms: Optional[int]; ended_ms: Optional[int]; duration_seconds: Optional[int]
-    verdicts: dict[str, str]; cards: list[CardV2]; mechanical: Optional[MechanicalRoundV2] = None  # the round's governing receipt; absent from an older backend
 
 
 class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]

@@ -274,7 +274,8 @@ def _ai_stage(unit: Mapping[str, Any], plan: Sequence[RoundPlan], attempts: Mapp
     if not verify:
         return ("skipped" if unit["merged"] else "pending"), None, None
     status = ai_status(verify, unit["panel_hold"], unit["countersigned"])
-    timed = [c for c in current_iteration(plan[-1].cards, attempts) if any(c is a for a in verify)]
+    active_ids = {id(a) for a in verify}
+    timed = [c for c in current_iteration(plan[-1].cards, attempts) if id(c) in active_ids]
     return (status, *attempts_span(timed, attempts, status == "running"))
 
 
