@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -1255,6 +1256,20 @@ class TestHermesSecurityScan(unittest.TestCase):
             self.assertEqual((code, json.loads(out)["verdict"], err), (1, "$Format:safe$", ""))
             self.assertEqual(json.loads(self.seen.read_text())["files"], [".gitattributes", "hidden.py", "scan.json"])
             self.assert_cleaned()
+
+    def test_sha256_repository_scans_its_committed_snapshot(self) -> None:
+        shutil.rmtree(self.repo / ".git")
+        self.git("init", "-q", "--object-format=sha256")
+        self.commit("safe", [])
+        (self.repo / ".git" / "info").mkdir(exist_ok=True)
+        (self.repo / ".git" / "info" / "attributes").write_text("scan.json export-ignore\n")
+        (self.repo / "scan.json").write_text(json.dumps({"verdict": "dangerous", "findings": []}))
+        (self.repo / "dirty.txt").write_text("x")
+        code, text, report = self.both()
+        self.assertEqual((code, report["verdict"]), (0, "safe"))
+        self.assertIn("PASS: safe", text)
+        self.assertEqual(json.loads(self.seen.read_text())["files"], ["scan.json"])
+        self.assert_cleaned()
 
     def test_inherited_git_environment_cannot_redirect_repo_dir(self) -> None:
         self.commit("dangerous", [_finding("critical", "k.py", 1)])

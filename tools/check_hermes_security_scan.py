@@ -125,12 +125,12 @@ def stage_head(repo: Path, dest: Path) -> Path:
     replace refs cannot hide or rewrite committed files."""
     here = ("-C", str(repo))
     out = _git(here, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects",
-               "--verify", "HEAD^{commit}").decode("utf-8", "surrogateescape").split("\n")
-    if len(out) != 4 or out[3]:  # a path holding a newline cannot be named in alternates: refuse it
+               "--show-object-format", "--verify", "HEAD^{commit}").decode("utf-8", "surrogateescape").split("\n")
+    if len(out) != 5 or out[4]:  # a path holding a newline cannot be named in alternates: refuse it
         raise ScanError(f"git rev-parse returned an unexpected answer in {_clean(repo, 240)}")
-    top, objects, commit = Path(out[0]), out[1], out[2]
+    top, objects, object_format, commit = Path(out[0]), out[1], out[2], out[3]
     isolated = dest / "git"
-    _git(("-C", str(dest)), "init", "-q", "--bare", "--template=", str(isolated))
+    _git(("-C", str(dest)), "init", "-q", "--bare", "--template=", f"--object-format={object_format}", str(isolated))
     (isolated / "objects" / "info").mkdir(parents=True, exist_ok=True)
     (isolated / "objects" / "info" / "alternates").write_text(objects + "\n", "utf-8", "surrogateescape")
     archive = _git((f"--git-dir={isolated}",), "archive", "--format=tar", commit)
