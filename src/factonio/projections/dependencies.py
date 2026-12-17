@@ -42,8 +42,9 @@ class _Item(NamedTuple):
 
 
 def _section(text: str) -> Optional[list[str]]:
-    """The lines of the one level-two ``Task DAG`` section (to the next level-one / two heading or EOF), fenced
-    code dropped; ``None`` without exactly one such section or when it ends inside an unclosed fence."""
+    """The lines of the one level-two ``Task DAG`` section (to the next level-one / two heading or EOF), else
+    ``None``. Fenced code outside the section is skipped, so a fenced example heading never starts it; inside it a
+    fence line is kept as a line like any other, so `_items` rejects the plan."""
     sections: list[list[str]] = []
     current: Optional[list[str]] = None
     fence: Optional[str] = None
@@ -51,14 +52,14 @@ def _section(text: str) -> Optional[list[str]]:
         if fence is not None:
             if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*", line):
                 fence = None
-        elif (opener := _FENCE_RE.match(line)) is not None:
-            fence = opener.group(1)
         elif (heading := _HEADING_RE.match(line)) is not None and len(heading.group(1)) <= 2:
             current = [] if _DAG_HEADING_RE.match(line) else None
             sections += [current] if current is not None else []
         elif current is not None:
             current.append(line)
-    return sections[0] if len(sections) == 1 and (fence is None or current is None) else None
+        elif (opener := _FENCE_RE.match(line)) is not None:
+            fence = opener.group(1)
+    return sections[0] if len(sections) == 1 else None
 
 
 def _slug(raw: str) -> Optional[str]:

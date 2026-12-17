@@ -37,6 +37,9 @@ MALFORMED_FIFTH = ("   5. extra: missing backticks and dependency clause", "   -
                    "   5: `extra`: fifth deliverable (depends on: 1)", "   `extra`: fifth deliverable",
                    "   5 `extra`: fifth deliverable (depends 1)")
 NOT_ENTRIES = ("   plain prose under the last item", "   - a sub-bullet under the last item", "Top-level prose")
+# A fence inside the section is no entry either, so a node or prose it hides rejects the plan.
+FENCED = ("```\n5. `hidden`: fifth deliverable (depends on: missing)\n```",
+          "~~~\n5. `hidden`: fifth deliverable (depends on: missing)\n~~~", "```\nfenced prose\n```")
 MIXED_BULLETS = DAG.replace("1. `core`", "- `core`").replace("2. `cli`", "* `cli`").replace("3. `docs`", "+ `docs`") \
     .replace("4. `later`", "- `later`")
 ONE, MANY = "Waiting for this Unit to finish its Build:", "Waiting for these Units to finish their Build:"
@@ -69,11 +72,10 @@ def _four() -> list[dict[str, Any]]:
 
 
 class TestTaskDag(unittest.TestCase):
-    def test_numbered_mixed_bullets_refs_and_fences(self):
+    def test_numbered_mixed_bullets_refs_and_fenced_examples_outside(self):
         self.assertEqual(deps.parse_task_dag(DAG), [(1, "core", []), (2, "cli", [1]), (3, "docs", [1]),
                                                     (4, "later", [2, 3])])
-        bullets = _dag("- `a`: x (depends on: none)", "```", "1. `fenced`: not the plan (depends on: none)", "```",
-                       "- `b`: y (Depends on: `a`, 1, a)")
+        bullets = _dag("- `a`: x (depends on: none)", "- `b`: y (Depends on: `a`, 1, a)")
         self.assertEqual(deps.parse_task_dag(bullets), [(1, "a", []), (2, "b", [1])])
         self.assertEqual(deps.parse_task_dag(MIXED_BULLETS), deps.parse_task_dag(DAG))
         stars = _dag("* `a`: x (depends on: none)", "* `b`: y (depends on: none)", head="  ## Task DAG (v2)\n")
@@ -82,6 +84,8 @@ class TestTaskDag(unittest.TestCase):
         self.assertEqual(deps.parse_task_dag(explicit), [(3, "a", []), (7, "b", [3])])
         fenced_heading = "```\n## Task DAG\n- `z`: q (depends on: none)\n```\n" + _dag("- `a`: x (depends on: none)")
         self.assertEqual(deps.parse_task_dag(fenced_heading), [(1, "a", [])])
+        fenced_after = _dag("- `a`: x (depends on: none)") + "## After\n```\n## Task DAG\n- `z`: q\n```\n"
+        self.assertEqual(deps.parse_task_dag(fenced_after), [(1, "a", [])])
         self.assertEqual(deps.parse_task_dag(DAG.replace("\n", "\r\n")), deps.parse_task_dag(DAG))
         self.assertEqual(deps.parse_task_dag(_dag("1. `a`: x (depends on: none)", "10. `b`: y (depends on: 1)")),
                          [(1, "a", []), (10, "b", [1])])
@@ -116,7 +120,8 @@ class TestTaskDag(unittest.TestCase):
             "indented numbered note": _dag(ok, "   1) a numbered note"),
             "tabbed bullet": _dag(ok, "\t- a tabbed note"),
             **{f"fifth line: {tail}": DAG.replace("## After\n", f"{tail}\n## After\n")
-               for tail in (*MALFORMED_FIFTH, *NOT_ENTRIES)},
+               for tail in (*MALFORMED_FIFTH, *NOT_ENTRIES, *FENCED)},
+            "fenced only": _dag("```", ok, "```"),
             "note short of the content column": _dag(ok, "  a lazy note", "2. `b`: y (depends on: 1)"),
             "duplicate number": _dag(ok, "1. `b`: y (depends on: none)"),
             "leading zero": _dag(ok, "02. `b`: y (depends on: 1)"),
@@ -297,6 +302,19 @@ class TestQueueReasons(unittest.TestCase):
             unit = next(u for u in _detail(order)["units"] if u["key"] == "pr:acme/api#1")
             self.assertEqual(unit["queue_reason"], {"kind": "unknown", "sentence": UNKNOWN, "on": []})
 
+    def test_an_unproven_tie_of_cards_without_seq_is_unknown(self):
+        up = _card("t_up", "build", "running", T0 - 1, unit="up")
+        build = _card("t_abuild", "build", "done", T0, unit="child")
+        verify = _card("t_zverify", "verify-code", "todo", T0, parents=["t_abuild", "t_up"])
+        for rnd in ([build, verify], [verify, build]):
+            self.assertEqual(deps.queue_reasons(["k:up", "k:child"], ["Building", "Queued"], [[up], rnd],
+                                                [[[up]], [rnd]]),
+                             [None, {"kind": "unknown", "sentence": UNKNOWN, "on": []}])
+        ordered = [{**build, "seq": 2}, {**verify, "seq": 3}]  # control: insertion order proves the wait
+        self.assertEqual(deps.queue_reasons(["k:up", "k:child"], ["Building", "Queued"], [[up], ordered],
+                                            [[[up]], [ordered]])[1],
+                         {"kind": "upstream_unit", "sentence": ONE, "on": ["k:up"]})
+
     def test_sentences_are_literal(self):
         for reason in (r for r in _reasons(_detail(_four())).values() if r is not None):
             self.assertIn(reason["sentence"], (ONE, MANY, VERIFY, UNKNOWN))
@@ -438,7 +456,7 @@ class TestRoutes(unittest.TestCase):
         with _seeded() as (home, client):
             path = _spec_path(home, "ws-dag")
             full = _both(client)[1]["dependency_plan"]
-            for tail in (*MALFORMED_FIFTH, *NOT_ENTRIES):
+            for tail in (*MALFORMED_FIFTH, *NOT_ENTRIES, *FENCED):
                 with self.subTest(tail):
                     path.write_text(DAG.replace("## After\n", f"{tail}\n## After\n"), encoding="utf-8")
                     summary, detail = _both(client)  # four nodes survive, four planned: the rule alone rejects
