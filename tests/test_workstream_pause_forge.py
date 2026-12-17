@@ -173,6 +173,82 @@ class TestPausedForgeGates(unittest.TestCase):
                 self.assertEqual(db.read_bytes(), b"not a sqlite database")
             self.assertIsNone(fx.origin_ref("feat/x"))
 
+    def test_stack_restack_refuses_both_forms_on_every_surface_before_any_forge_read(self):
+        from factonio import repos
+        from factonio.repos import restack
+
+        def no_forge(*a: Any, **_: Any) -> Any:
+            raise AssertionError(f"{NO_FORGE}: {a}")
+
+        with _paused() as (fx, decision_id), mock.patch.object(restack, "_list_open_child_prs", no_forge), \
+                mock.patch.object(restack, "_gh_pr_view", no_forge), mock.patch("factonio.repos._run_gh", _forbidden):
+            outs: list[Any] = []
+            for workstream in (None, WS):  # recorded by the Build Cards (feat/x, Change #7); the explicit Workstream
+                outs += [repos.restack_stack(REPO, from_branch="feat/x", workstream=workstream, actor="cli"),
+                         repos.restack_stack(REPO, parent_pr=PR, workstream=workstream, actor="cli")]
+            handler = _tools()["factonio_restack_change"]["handler"]
+            outs += [json.loads(handler({"repo": REPO, "from_branch": "feat/x"})),
+                     json.loads(handler({"repo": REPO, "parent_change_id": PR}))]
+            for out in outs:
+                with self.subTest(out=out):
+                    self._assert_paused(out, decision_id)
+                    self.assertEqual((out["workstream"], out["results"]), (WS, []))
+            run = _cli()
+            for form in (("--from-branch", "feat/x"), ("--parent-change", str(PR))):
+                with self.subTest(cli=form):
+                    code, out, _ = run("--json", "restack-change", REPO, *form)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn(f"Workstream '{WS}' is paused (decision {decision_id})", out)
+            self.assertEqual({r["result"] for r in _rows("restack_change")}, {"refused"})
+        with _paused() as (fx, decision_id), mock.patch.object(restack, "_list_open_child_prs", no_forge), \
+                mock.patch.object(restack, "_gh_pr_view", return_value={"headRefName": "feat/x", "baseRefName": "main",
+                                                                         "headRefOid": fx.sha}):
+            self._assert_paused(repos.restack_stack(REPO, parent_pr=99, actor="cli"), decision_id)
+        with _paused(), mock.patch.object(restack, "_list_open_child_prs", return_value=(None, [])) as listing:
+            self.assertTrue(repos.restack_stack(REPO, from_branch="feat/other", actor="cli")["ok"])
+            self.assertEqual(listing.call_count, 1)
+
+    def test_state_unknown_refusals_record_no_history_so_every_repeat_still_refuses(self):
+        from hermes_cli import kanban_db as kb
+
+        from factonio import repos, trail
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator.pause import read_state
+
+        lost = "acme-lost"
+        with isolated_hermes_home(stores=True) as home, _git_env(), mock.patch("factonio.repos._run_gh", _forbidden):
+            fx = PublishFixture(home)
+            with _board() as conn:  # Build Cards of a Workstream the (healthy) Trail has never seen
+                for title, handoff in (("[build] x", {"branch": "feat/x"}), ("[build] z", {"pr_number": PR})):
+                    card = kb.create_task(conn, title=title, assignee="factonio", tenant=lost, skills=["factonio:build"])
+                    kb.complete_task(conn, card, result="ok", summary="x", force=True,
+                                     metadata={"repo": REPO, "head_sha": fx.sha, **handoff})
+            for attempt in (1, 2):
+                for name, res in (
+                        ("publish", repos.publish_pr(REPO, "feat/x", expected_head_sha=fx.sha, title="x", actor="cli")),
+                        ("land", repos.land_change(REPO, PR, expected_head_sha=fx.sha, actor="cli")),
+                        ("restack", repos.restack_pr(REPO, PR, actor="cli")),
+                        ("stack", repos.restack_stack(REPO, from_branch="feat/x", actor="cli"))):
+                    with self.subTest(attempt=attempt, surface=name):
+                        self.assertEqual((res["ok"], res["refused"], res["blocked_by"], res["workstream"]),
+                                         (False, True, "state_unknown", lost), res)
+                        self.assertEqual(trail.query_decisions(workstream=lost, limit=5), [])
+                        with _board() as conn, self.assertRaises(StateUnknown):
+                            read_state(conn, lost)
+            self.assertIsNone(fx.origin_ref("feat/x"))
+
+    def test_spec_dotted_names_resolve_here_and_discovery_runs_them_once(self):
+        from tests import test_workstream_pause
+
+        loader = unittest.TestLoader()
+        for cls in (TestPausedForgeGates, TestPausedWorkerPushGuard):
+            named = loader.loadTestsFromName(f"tests.test_workstream_pause.{cls.__name__}")
+            self.assertEqual(named.countTestCases(), loader.loadTestsFromTestCase(cls).countTestCases())
+            self.assertNotIn(cls.__name__, dir(test_workstream_pause))
+        discovered = repr(loader.loadTestsFromModule(test_workstream_pause))
+        self.assertIn("TestPauseCore", discovered)
+        self.assertNotIn("test_workstream_pause_forge", discovered)
+
     def test_close_change_and_archive_stay_allowed_and_archive_takes_the_hold_last(self):
         from hermes_cli import kanban_db as kb
 

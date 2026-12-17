@@ -422,12 +422,14 @@ def _publish_finisher(
 
 def _paused_refusal(result: dict[str, Any], paused: dict[str, Any], slug: list[str], *, card_id: Optional[str],
                     actor: Optional[str]) -> dict[str, Any]:
-    """A publish refused by the pause gate (`forge_pause_refusal`), recorded against the paused Workstream."""
+    """A publish refused by the pause gate (`forge_pause_refusal`), recorded against the paused Workstream. A
+    ``state_unknown`` refusal records nothing: a row would become the Workstream's Trail history and read as known."""
     result["workstream"] = paused["workstream"]
-    if "blocked_by" in paused:
-        result["blocked_by"] = paused["blocked_by"]
-    finish = _publish_finisher(result, slug, workstream=paused["workstream"], card_id=card_id, actor=actor)
-    return finish("refused", paused.get("blocked_by") or "workstream_paused", paused["error"])
+    if "blocked_by" not in paused:
+        finish = _publish_finisher(result, slug, workstream=paused["workstream"], card_id=card_id, actor=actor)
+        return finish("refused", "workstream_paused", paused["error"])
+    result.update(blocked_by=paused["blocked_by"], check=paused["blocked_by"], refused=True, error=paused["error"])
+    return result
 
 
 def _admitted_checkout(

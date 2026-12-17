@@ -516,23 +516,53 @@ def _cleanup_restack_worktree(cwd: Path, tmp_root: Path, wt: Path) -> None:
     _facade._run_git(["worktree", "prune"], cwd=cwd)
 
 
-def _paused_restack(repo_spec: str, pr_number: int, dry_run: bool, *, workstream: Optional[str],
-                    card_id: Optional[str], actor: Optional[str]) -> Optional[dict[str, Any]]:
-    """A restack refused by the pause gate (`forge_pause_refusal`) before any Git or forge call, with its refused
-    ``restack_change`` row against the paused Workstream; ``None`` when the restack may proceed."""
+def _pause_names(repo_spec: str) -> tuple[str, str]:
+    """``(full repo, Trail slug)`` of ``repo_spec`` for the pause gate; never raises."""
     entry = get_repo(repo_spec)
     try:
-        full_repo, slug = (str(entry["repo"]), str(entry.get("slug") or "")) if entry else normalize_repo(repo_spec)
+        return (str(entry["repo"]), str(entry.get("slug") or "")) if entry else normalize_repo(repo_spec)
     except ValueError:  # an unparseable spec: no Build Card can have recorded it, and the forge read refuses it
-        full_repo, slug = str(repo_spec), str(repo_spec)
+        return str(repo_spec), str(repo_spec)
+
+
+def _pause_refused(result: dict[str, Any], paused: dict[str, Any], *, slug: str, card_id: Optional[str],
+                   actor: Optional[str]) -> dict[str, Any]:
+    """``result`` refused by the pause gate (`forge_pause_refusal`), with its refused ``restack_change`` row against
+    the paused Workstream. A ``state_unknown`` refusal records nothing: that row would become the Workstream's Trail
+    history, which its next state read would count as known."""
+    result.update(ok=False, refused=True, error=paused["error"], workstream=paused["workstream"])
+    if "blocked_by" in paused:
+        result["blocked_by"] = paused["blocked_by"]
+    else:
+        _record_restack(result, repo_slug=slug, workstream=paused["workstream"], card_id=card_id, actor=actor)
+    return result
+
+
+def _paused_restack(repo_spec: str, pr_number: int, dry_run: bool, *, workstream: Optional[str],
+                    card_id: Optional[str], actor: Optional[str]) -> Optional[dict[str, Any]]:
+    """A restack refused by the pause gate before any Git or forge call (`_pause_refused`); ``None`` when the
+    restack may proceed."""
+    full_repo, slug = _pause_names(repo_spec)
     paused = forge_pause_refusal(workstream, full_repo, pr_number, "restacking")
     if paused is None:
         return None
-    result = {**_initial_restack_result({}, full_repo, pr_number, dry_run), "refused": True, "error": paused["error"],
-              "workstream": paused["workstream"], **({"blocked_by": paused["blocked_by"]} if "blocked_by" in paused
-                                                     else {})}
-    _record_restack(result, repo_slug=slug, workstream=paused["workstream"], card_id=card_id, actor=actor)
-    return result
+    return _pause_refused(_initial_restack_result({}, full_repo, pr_number, dry_run), paused, slug=slug,
+                          card_id=card_id, actor=actor)
+
+
+def _paused_stack(repo_spec: str, out: dict[str, Any], targets: list[Any], kwargs: dict[str, Any]
+                  ) -> Optional[dict[str, Any]]:
+    """A stack restack refused by the pause gate (`_pause_refused`) for the explicit ``workstream``, else for each
+    Workstream whose Build Card recorded one of ``targets`` (the parent Change, the from-branch); ``None`` when it
+    may proceed. Each child restack is checked again for its own Workstream (`restack_pr`)."""
+    full_repo, slug = _pause_names(repo_spec)
+    workstream = kwargs.get("workstream")
+    for target in [None] if isinstance(workstream, str) and workstream.strip() else targets:
+        paused = forge_pause_refusal(workstream, full_repo, target, "restacking")
+        if paused is not None:
+            result = {**out, "pr_number": out.get("parent_pr"), "dry_run": bool(kwargs.get("dry_run"))}
+            return _pause_refused(result, paused, slug=slug, card_id=kwargs.get("card_id"), actor=kwargs.get("actor"))
+    return None
 
 
 def restack_pr(
@@ -669,6 +699,19 @@ def _apply_parent_stack_defaults(parent: dict[str, Any], out: dict[str, Any], kw
     out.update(from_branch=from_branch, new_base=new_base, parent_head_sha=parent.get("headRefOid"))
 
 
+def _read_stack_parent(repo_spec: str, full_repo: str, parent_pr: int, host: Optional[str], out: dict[str, Any],
+                       kwargs: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Read the parent PR and apply its stack defaults (`_apply_parent_stack_defaults`); the error, or the pause
+    refusal of the head branch it names when no ``from_branch`` was given (`_paused_stack`), else ``None``."""
+    given = out["from_branch"]
+    parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host)
+    if parent is None:
+        return {**out, "error": f"cannot read parent PR #{parent_pr}"}
+    _apply_parent_stack_defaults(parent, out, kwargs)
+    derived = out["from_branch"]
+    return _paused_stack(repo_spec, out, [derived], kwargs) if derived and derived != given else None
+
+
 def restack_stack(
     repo_spec: str,
     *,
@@ -681,6 +724,9 @@ def restack_stack(
 
     With ``parent_pr``, the parent's head commit becomes each child's ``old_base_sha`` and the
     parent's base branch is the default ``new_base`` (where the parent landed).
+
+    While the Workstream (``workstream``, else each one whose Build Card recorded ``parent_pr`` or ``from_branch``)
+    is paused, or its state is unknown, it refuses before any forge call, as `restack_pr` does.
     """
     if parent_pr is not None:
         parent_pr = validate_pr_number(parent_pr, "parent_pr")
@@ -697,12 +743,14 @@ def restack_stack(
     identity = entry or {"repo": full_repo}
     if is_local_only_repo(identity):
         return {**out, "local_only": True, "error": local_only_error(identity, "restack")}
+    paused = _paused_stack(repo_spec, out, [t for t in (parent_pr, from_branch) if t is not None], kwargs)
+    if paused is not None:
+        return paused
     host = repo_host(entry)
     if parent_pr is not None:
-        parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host)
-        if parent is None:
-            return {**out, "error": f"cannot read parent PR #{parent_pr}"}
-        _apply_parent_stack_defaults(parent, out, kwargs)
+        stop = _read_stack_parent(repo_spec, full_repo, parent_pr, host, out, kwargs)
+        if stop is not None:
+            return stop
     from_branch, new_base = out["from_branch"], out["new_base"]
     if not from_branch:
         raise ValueError("restack_stack needs parent_pr or from_branch")

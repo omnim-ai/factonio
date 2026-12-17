@@ -789,7 +789,8 @@ def _release_landed(res: dict[str, Any], entry: dict[str, Any], cid: Any, sha: s
 def _paused_land(repo_spec: str, cid: Any, paused: dict[str, Any], *, forge: str, entry: Optional[dict[str, Any]],
                  delete_branch: bool, record_trail: bool, card_id: Optional[str], actor: str) -> dict[str, Any]:
     """A landing refused by the pause gate (`forge_pause_refusal`) before any Git or forge call, with its one
-    refused ``land_change`` row against the paused Workstream (never written into a missing or broken Trail)."""
+    refused ``land_change`` row against the paused Workstream (never written into a missing or broken Trail, nor for
+    a ``state_unknown`` refusal, whose row would become the Workstream's Trail history and read as known)."""
     res: dict[str, Any] = {
         "ok": False, "merged": False, "queued": False, "refused": True, "forge": forge, "change_id": cid,
         "repo": (entry or {}).get("repo") or _canonical_repo(repo_spec), "head_sha": None, "landed_sha": None,
@@ -797,7 +798,7 @@ def _paused_land(repo_spec: str, cid: Any, paused: dict[str, Any], *, forge: str
         "workstream": paused["workstream"], "check": paused.get("blocked_by") or "workstream_paused",
         **({"blocked_by": paused["blocked_by"]} if "blocked_by" in paused else {}),
     }
-    if record_trail and land_store_health()["trail.db"] is None:
+    if record_trail and "blocked_by" not in paused and land_store_health()["trail.db"] is None:
         record_land(repo_spec, cid, res, expected_head_sha=None, method=None, delete_branch=delete_branch,
                     allow_patch_continuity=False, allow_stacked_merge=False, workstream=paused["workstream"],
                     card_id=card_id, actor=actor)
