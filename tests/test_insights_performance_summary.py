@@ -641,6 +641,40 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
                 self.assertNotEqual(torn["phase_durations"], before["phase_durations"])
                 before = torn
 
+    def test_performance_summary_selection_errors_are_rechecked_against_a_concurrent_commit(self):
+        def design_run() -> None:
+            _seed_card(self.db, "d1", "ws-api", "acme/api", "factonio:design", [(40, self.base + 100, self.base + 300,
+                                                                                 False)])
+            with _kanban_conn(self.db) as conn:  # a real run commit emits its event
+                conn.execute("INSERT INTO task_events (task_id, run_id, kind, created_at) VALUES ('d1', 40, "
+                             "'completed', ?)", (int(self.base + 300),))
+
+        def new_repo() -> None:
+            _write_registry(self.home, {"acme-api": {"repo": "acme/api"}, "acme-web": {"repo": "acme/web"},
+                                        "acme-new": {"repo": "acme/new"}}, None)
+
+        cases = (("read_run_summaries", design_run, "?performance=1&range=24h&repo=acme-api&phase=design"),
+                 ("load_paired", new_repo, "?performance=1&range=24h&repo=acme-new"))
+        for name, commit, query in cases:
+            with self.subTest(during=name):
+                memo.clear()
+                self.assertEqual(self._get(query).status_code, 422)  # still invalid on a consistent read
+                real, raced = getattr(insights, name), []
+
+                def racing(*args: Any, real: Any = real, raced: list[int] = raced, commit: Any = commit) -> Any:
+                    out = real(*args)  # the commit lands after this read, before the selection is checked
+                    if not raced:
+                        raced.append(1)
+                        commit()
+                    return out
+
+                with mock.patch.object(insights, name, side_effect=racing):
+                    res = self._get(query)
+                self.assertEqual((raced, res.status_code), ([1], 200), res.text)
+                self.assertEqual(res.json(), self._get(query).json())
+        perf = self._perf("&phase=design")["performance"]
+        self.assertEqual((perf["phase"], _series(perf, "run_seconds")["count"]), ("design", 1))
+
     def test_performance_summary_a_store_that_keeps_moving_is_unavailable_not_mixed(self):
         real = insights._read_trail
 

@@ -530,15 +530,21 @@ def _scope(snapshot: Snapshot, repo_slug: Optional[str]) -> tuple[list[Fact], Op
 def _paired_insights(q: Query, now_ms: int) -> dict[str, Any]:
     """The performance payload from one revision of every watermarked store; the observation read is inside the
     check. A watermark move anywhere in the request retries it, at most `PAIRED_READ_ATTEMPTS` times, then
-    `StoreUnavailableError`: never a mixed-revision response."""
+    `StoreUnavailableError`: never a mixed-revision response. `UnknownRepoError` / `InvalidSelectionError` take the
+    same recheck: they are raised only when the revision that produced them still holds."""
     for _ in range(PAIRED_READ_ATTEMPTS):
         mark = read_watermark().token()
         try:
             quality, inputs = load_paired(mark)
         except _TornReadError:
             continue
-        facts, want = _scope(quality, q.repo)
-        payload = _with_performance(facts, inputs, quality[2], q, want, now_ms)
+        try:
+            facts, want = _scope(quality, q.repo)
+            payload = _with_performance(facts, inputs, quality[2], q, want, now_ms)
+        except (UnknownRepoError, InvalidSelectionError):
+            if read_watermark().token() == mark:
+                raise
+            continue
         if read_watermark().token() == mark:
             return payload
     raise StoreUnavailableError(STORE_UNAVAILABLE)
