@@ -1,0 +1,114 @@
+"""The dashboard Work tab's Unit dependencies in headless Chromium, under the capture shim and the host's real React: every
+`?scene=dependencies*` scene at 1024 and 1440 px in light and dark has zero horizontal overflow, readable new text
+(contrast at least 4.5:1, nothing clipped) and new controls at least 24 by 24 px. Real key presses: Tab reaches a
+Depends-on chip with visible focus, and Enter or Space focuses its plan row in view without navigating or fetching.
+The legacy scene renders today's list without a table or reason line."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import unittest
+from typing import Any
+
+from tests.test_desktop_rail_chromium import _probe
+
+SCENES = ("dependencies", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy")
+WIDTHS = (1024, 1440)
+WS = "omnim-ai-factonio-insights-performance-plots"
+
+# The new text and controls of the Work tab (list rows and the selected Workstream's Units), measured as rendered.
+MEASURE_JS = r"""(() => {
+  const parse = c => { const n = c.match(/[\d.]+/g).map(Number); return c.startsWith('color(') ? [n[0] * 255, n[1] * 255, n[2] * 255, n[3] ?? 1] : [n[0], n[1], n[2], n[3] ?? 1]; };
+  const over = (top, under) => top.slice(0, 3).map((v, i) => v * top[3] + under[i] * (1 - top[3])).concat(1);
+  const backdrop = el => { const layers = []; for (let e = el; e; e = e.parentElement) layers.push(parse(getComputedStyle(e).backgroundColor));
+    return layers.reverse().reduce((under, top) => over(top, under), [255, 255, 255, 1]); };
+  const lum = c => { const [r, g, b] = c.slice(0, 3).map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const ratio = el => { const bg = backdrop(el), fg = over(parse(getComputedStyle(el).color), bg); const [a, b] = [lum(fg), lum(bg)].sort((x, y) => y - x); return (a + 0.05) / (b + 0.05); };
+  const work = [...document.querySelectorAll('.fc2-work-list, .fc2-work-detail')];
+  const all = sel => work.flatMap(r => [...r.querySelectorAll(sel)]);
+  const text = all('.fc2-unit-reason, .fc2-unit-ref, .fc2-deps th, .fc2-dep-num, .fc2-dep-open, .fc2-dep-plain, .fc2-dep-state, .fc2-dep-none, .fc2-dep-chip, .fc2-dep-outside');
+  const controls = all('.fc2-dep-chip, .fc2-dep-open, .fc2-deps [data-action="open-change"]');
+  const box = el => el.getBoundingClientRect();
+  return {
+    overflow: document.body.dataset.qaOverflow ?? null,
+    scroll_x: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    table: document.querySelectorAll('.fc2-work-detail .fc2-deps').length, rows: all('.fc2-dep-row').length,
+    outside: all('.fc2-dep-outside').map(e => e.textContent), reasons: all('.fc2-unit-reason').length,
+    contrast: Math.min(99, ...text.map(ratio)), low: text.filter(e => ratio(e) < 4.5).map(e => `${e.className}:${ratio(e).toFixed(2)}`),
+    small: controls.filter(e => box(e).width < 24 || box(e).height < 24).map(e => `${e.className}:${box(e).width}x${box(e).height}`),
+    clipped: all('.fc2-deps td, .fc2-deps td *, .fc2-unit-reason, .fc2-unit-reason *').filter(e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1).map(e => e.className || e.tagName),
+    outside_table: all('.fc2-deps').filter(t => box(t).right > box(t.closest('.fc2-work-detail')).right + 0.5).length,
+  };
+})()"""
+
+# Focus row 4's Change link, Tab to its first chip, then activate it (`key`).
+CHIP_JS = r"""(() => { document.querySelector('.fc2-dep-row[data-dep="4"] [data-action="open-change"]').focus(); window.__fcProbeHref = location.href; })()"""
+ROW_JS = r"""(() => { const a = document.activeElement, r = a.getBoundingClientRect();
+  return { id: a.id, tag: a.tagName, href_same: location.href === window.__fcProbeHref, in_view: r.top >= 0 && r.bottom <= innerHeight,
+    outline: getComputedStyle(a).outlineStyle }; })()"""
+
+
+def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for scene in SCENES:
+        for width in WIDTHS:
+            for theme in ("dark", "light"):
+                page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
+                page.goto(f"{base}/__harness/dashboard.html?scene={scene}&theme={theme}")
+                page.settle(300)
+                out[f"{scene} {width} {theme}"] = page.evaluate(MEASURE_JS)
+    page.send("Emulation.setDeviceMetricsOverride", {"width": 1024, "height": 500, "deviceScaleFactor": 1, "mobile": False})
+    for key in ("Enter", "Space"):
+        page.goto(f"{base}/__harness/dashboard.html?scene=dependencies")
+        page.settle(300)
+        page.evaluate(CHIP_JS)
+        page.press("Tab")
+        chip = page.focus()
+        page.evaluate("window.scrollTo(0, 0); document.querySelectorAll('*').forEach(e => { e.scrollTop = 0; })")
+        page.press(key, 300)
+        out[f"chip {key}"] = {"chip": chip, "row": page.evaluate(ROW_JS), "after": page.focus()}
+    return out
+
+
+class TestWorkDependenciesInChromium(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.runs = {react: _probe(react, _run) for react in ("shim", "real")}
+        cls.rows = {f"{react} {name}": r for react, rows in cls.runs.items() for name, r in rows.items()}
+
+    def test_every_scene_fits_without_horizontal_overflow_or_clipped_text(self):
+        for name, r in self.rows.items():
+            if " chip " in name:
+                continue
+            with self.subTest(scene=name):
+                self.assertEqual((r["overflow"], r["scroll_x"], r["clipped"], r["outside_table"]), ("", False, [], 0), json.dumps(r))
+
+    def test_new_text_reads_at_4_5_to_1_and_new_controls_are_24_px(self):
+        for name, r in self.rows.items():
+            if " chip " in name or " dependencies-legacy " in name:
+                continue
+            with self.subTest(scene=name):
+                self.assertEqual((r["low"], r["small"]), ([], []))
+                self.assertGreaterEqual(r["contrast"], 4.5)
+
+    def test_each_scene_renders_its_served_fields_only(self):
+        for (react, rows), width, theme in itertools.product(self.runs.items(), WIDTHS, ("dark", "light")):
+            got = {s: tuple(rows[f"{s} {width} {theme}"][k] for k in ("table", "rows", "outside", "reasons")) for s in SCENES}
+            with self.subTest(react=react, width=width, theme=theme):
+                # Reasons: the detail and the list each show every served one (2 Queued Units; 5 under stress).
+                self.assertEqual(got, {"dependencies": (1, 5, ["Outside the plan"], 4), "dependencies-no-plan": (0, 0, [], 4),
+                                       "dependencies-stress": (1, 12, ["Outside the plan"], 10), "dependencies-legacy": (0, 0, [], 0)})
+
+    def test_tab_reaches_a_chip_with_visible_focus_and_enter_or_space_focuses_its_row_without_navigating(self):
+        for react, key in itertools.product(self.runs, ("Enter", "Space")):
+            with self.subTest(react=react, key=key):
+                r = self.runs[react][f"chip {key}"]
+                self.assertEqual((r["chip"]["action"], r["chip"]["label"], r["chip"]["focus_visible"]), ("focus-dep", "Go to Unit 2", True))
+                self.assertNotEqual(r["chip"]["outline"].split()[0], "none")
+                self.assertEqual(r["row"], {"id": f"fc2-dep-{WS}-2", "tag": "TR", "href_same": True, "in_view": True, "outline": "solid"})
+                self.assertEqual(r["after"]["rest_calls"], r["chip"]["rest_calls"])  # no fetch on dependency navigation
+
+
+if __name__ == "__main__":
+    unittest.main()

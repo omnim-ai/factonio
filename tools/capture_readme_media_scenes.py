@@ -52,7 +52,7 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, insightsScene, interventionScene, laneScene, qaOverflow, retryLimitScene, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, insightsScene, interventionScene, laneScene, qaOverflow, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
@@ -60,6 +60,8 @@ DASHBOARD_HTML = f"""<!doctype html>
     // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards and lands on the Work tab with
     // the first one selected (`interventionScene`; `&check=present|unavailable` on `recovery`, `&tab=work&item=<id>`).
     const qs = new URLSearchParams(location.search);
+    // `?scene=dependencies|dependencies-no-plan|dependencies-stress|dependencies-legacy` serves Unit dependencies and
+    // selects their Workstream unless the URL names one (`workDepsScene`).
     const cards = interventionScene(qs.get('scene'), 'dashboard', qs.get('check') ?? undefined);
     // `?tab=insights&scene=insights-legacy|loading|empty|calls-unavailable|error|refresh-error`: Insights from an older backend,
     // a pending, empty, call-less or failing (retryable) performance answer, or a live refresh that fails over loaded plots
@@ -67,7 +69,8 @@ DASHBOARD_HTML = f"""<!doctype html>
     // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|all` opens the Retry assessment Unit in the
     // Inspector (`retryLimitScene`); the owner scene's `POST /retry-decision` succeeds once, then serves the decision.
     const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard');
-    const lanes = cards?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? retryLimit?.answer;
+    const deps = workDepsScene(qs.get('scene'));
+    const lanes = cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
     // drafts it (`ready` with a model, `partial` the model timed out, `unconfigured` no evidence model).
@@ -93,6 +96,7 @@ DASHBOARD_HTML = f"""<!doctype html>
     // dashboard.png is the Work tab with PR #352 open in the Inspector beside the list, unless the URL names a tab
     // (`?tab=work&item=` is inbox.png: the selected gate). The status-bar Beacon reads GET /status.attention.
     if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards || qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
+    if (deps && !qs.has('ws')) history.replaceState(null, '', `${{location.pathname}}?${{new URLSearchParams({{ ...Object.fromEntries(qs), tab: 'work', ws: deps.ws }})}}`);
     if (drafting && !new URLSearchParams(location.search).has('preset')) history.replaceState(null, '', `${{location.pathname}}${{location.search}}&preset=flagged`);
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
@@ -104,12 +108,14 @@ DASHBOARD_HTML = f"""<!doctype html>
       await new Promise(r => setTimeout(r, 80));
     }}
     // Controls clipped by the Work columns, a horizontally scrolling column and clipped card text land in data-qa-overflow
-    // (no card rendered: `fc2-iv:missing`); `?qa=1` measures every card disclosure open.
-    if (cards) {{
+    // (no card rendered: `fc2-iv:missing`; a dependencies scene without its Units: `units:missing`); `?qa=1` measures
+    // every card disclosure open.
+    if (cards || deps) {{
       const settle = () => new Promise(r => setTimeout(r, 80));
       await settle();
       const found = await qaOverflow(['.fc2-work-list', '.fc2-work-detail'], settle, qs.get('qa') === '1');
-      if (!document.querySelector('.fc2-work-detail .fc2-iv')) found.push('fc2-iv:missing');
+      if (cards && !document.querySelector('.fc2-work-detail .fc2-iv')) found.push('fc2-iv:missing');
+      if (deps && !document.querySelector('.fc2-work-detail [data-section="units"]')) found.push('units:missing');
       document.body.dataset.qaOverflow = found.join(',');
     }} else if (qs.get('tab') === 'insights') {{
       // `refresh-error`: ready once the failed refresh's note shows over the loaded plots (at most 5 s).

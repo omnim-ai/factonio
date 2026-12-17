@@ -25,7 +25,8 @@ const unitsLine = (w: Pick<WorkstreamSummaryV2, 'done_units' | 'planned_units'>)
 export interface Current { readonly ws: string | null; readonly unit: string | null }
 
 /**
- * One workstream: title, served status badge, repo, done / planned, menu, audit link and unit rows. Its gates are
+ * One workstream: title, served status badge, repo, done / planned, menu, audit link and unit rows (a Queued unit's
+ * served reason under its title). Its gates are
  * not repeated here: they are the `Needs you` section at the top of the same column (DESIGN V4).
  */
 function WorkstreamCard({ ctx, w, labels, go, current }: { ctx: PluginContext; w: WorkstreamSummaryV2; labels: readonly string[]; go: Go; current: Current }) {

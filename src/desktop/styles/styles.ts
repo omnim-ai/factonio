@@ -261,6 +261,38 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 :is(.fc2-ws, .fc2-sec) .fc2-done .fc2-disc-body { padding: 0; }
 .fc2-more { align-self: center; margin-top: 4px; }
 
+/* == fc2:work-deps == A Queued unit's served reason line, and the selected workstream's plan table (Unit dependencies). */
+.fc2-unit-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+/* A row with a reason line: spine, title and state share the first 20px line. */
+.fc2-unit-row:has(> .fc2-unit-text) { align-items: flex-start; }
+.fc2-unit-row:has(> .fc2-unit-text) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
+.fc2-unit-text > .fc2-unit-title { line-height: 20px; }
+.fc2-unit-reason { display: block; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); white-space: normal; overflow-wrap: anywhere; }
+.fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
+.fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
+.fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
+.fc2-deps td { padding: 4px 8px; border-top: 1px solid var(--fc2-line); line-height: 24px; vertical-align: top; }
+.fc2-dep-row:focus { outline: 2px solid var(--fc2-focus); outline-offset: -2px; background: var(--fc2-sel); }
+.fc2-dep-num, .fc2-dep-change, .fc2-dep-state { white-space: nowrap; }
+.fc2-dep-num { color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
+.fc2-dep-change, .fc2-dep-state { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
+.fc2-dep-title { width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.fc2-dep-lead { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.fc2-dep-open { min-width: 0; color: var(--fc2-fg-0); font-weight: 400; text-decoration: none; }
+.fc2-dep-open:hover { text-decoration: underline; }
+.fc2-dep-plain { color: var(--fc2-fg-2); }
+.fc2-dep-on { min-width: 104px; }
+.fc2-dep-none { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
+.fc2-dep-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 0; }
+.fc2-dep-chip { min-width: 24px; min-height: 24px; padding: 0 6px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r1); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t12); line-height: 22px; font-variant-numeric: tabular-nums; cursor: pointer; }
+.fc2-dep-chip:hover { background: var(--fc2-bg-2); }
+.fc2-dep-chip:focus-visible, .fc2-dep-open:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 1px; }
+.fc2-dep-outside { margin: 16px 0 4px; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
+@media (forced-colors: active) {
+  .fc2-dep-chip { border-color: CanvasText; }
+  .fc2-dep-row:focus { outline-color: Highlight; }
+}
+
 /* == fc2:inspector == */
 .fc2-bc { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-bottom: 8px; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
 .fc2-bc .fc2-link { font-weight: 400; }
