@@ -495,8 +495,11 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
         req = requests[key]
         lent = (indexes.get(_repo_key(entry)), rounds.get(key, []), by_id, runs, cards_error)
         if req.get("landed"):  # a landed review reads neither the current policy nor the newest round's roster
-            out[key] = landed_review(entry, req["target"], _recorded_evidence(*lent, owners=round_owners(lent[1])),
-                                     landings[_repo_key(entry)])
+            recorded = _recorded_evidence(*lent, owners=round_owners(lent[1]))
+            out[key] = landed_review(entry, req["target"], recorded, landings[_repo_key(entry)])
+            if recorded[0] is None and (index := lent[0]) is not None:
+                if signed := signed_rounds(entry, req["target"], (*recorded[:4], index.countersigns)):
+                    out[key][SIGNED_ROUNDS] = signed
             continue
         gathered: Gathered = (error, False, [], {}, [])
         if error is None:

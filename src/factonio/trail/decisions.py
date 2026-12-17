@@ -933,8 +933,8 @@ def mechanical_verify_from_trail(
     """
     path = resolve_db_path(db_path)
     wanted, rows = active_receipt_rows(workstreams, path, conn)
-    if not wanted or rows is None:
-        return {}
+    if not wanted or not rows:
+        return {} if not wanted or rows is None else {t: [] for t in wanted}
     spawns = _fast_path_spawns(path, wanted, conn)
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     seen: set[GateKey] = set()

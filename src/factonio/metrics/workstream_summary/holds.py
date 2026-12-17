@@ -76,14 +76,17 @@ def receipt_status(gate: Mapping[str, Any]) -> str:
     return _gate_status(gate, gate.get("live") is True and gate.get("status") == "running")
 
 
+def receipt_checks(gate: Mapping[str, Any]) -> dict[str, Any]:
+    """``{status, blocked, live, receipt}`` of one chosen Mechanical Verification receipt."""
+    live = gate.get("live") is True and gate.get("status") == "running"
+    status = _gate_status(gate, live)
+    return {"status": status, "blocked": status in ("fail", "pending"), "live": live, "receipt": gate}
+
+
 def round_checks(receipts: Sequence[Any]) -> Optional[dict[str, Any]]:
     """The `unit_checks` shape of the current round's governing receipt (`evidence.attribute`), ``None`` without one."""
     gate = receipts[-1].governing if receipts else None
-    if gate is None:
-        return None
-    status = receipt_status(gate)
-    return {"status": status, "blocked": status in ("fail", "pending"), "live": status == "running" and
-            gate.get("live") is True, "receipt": gate}
+    return None if gate is None else receipt_checks(gate)
 
 
 def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]:
@@ -97,9 +100,7 @@ def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]
     gate_at = ts_seconds(gate.get("ts"))
     if build is not None and gate_at is not None and num_or_zero(build.get("created_at")) > gate_at:
         return None
-    live = gate.get("live") is True and gate.get("status") == "running"
-    status = _gate_status(gate, live)
-    return {"status": status, "blocked": status in ("fail", "pending"), "live": live, "receipt": gate}
+    return receipt_checks(gate)
 
 
 # --- Live Merge Gate hold (desktop `ci.ts` `resolveUnitMergeGate` + `workstreams.ts` `gateStatus`) ------------

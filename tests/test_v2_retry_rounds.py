@@ -164,6 +164,56 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                          specialist_reviews={"pr:acme/api#7": _decided(state, [_reviewer("s", "required", "pass")])})
             self.assertEqual(unit["spine"][3], "warn", (gates, state))
 
+    def test_specialist_marks_scale_linearly_for_shared_and_distinct_heads(self):
+        from collections.abc import Sequence
+        from datetime import datetime, timezone
+
+        class _CountingPlan(Sequence[Any]):
+            def __init__(self, items: list[Any]):
+                self._items, self.reads = items, 0
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __getitem__(self, idx: Any) -> Any:
+                self.reads += 1
+                return self._items[idx]
+
+            def __iter__(self):
+                for item in self._items:
+                    self.reads += 1
+                    yield item
+
+        for shared in (True, False):
+            n = 128
+            heads = [SHA if shared else f"{i + 1:040x}" for i in range(n)]
+            plan = _CountingPlan(_plan([[_card(f"t_b{i}", "build", "done", T0 + i * 100, pr=_pr(head=heads[i]))]
+                                        for i in range(n)]))
+            history = [{"id": f"d_r{i}", "index": i + 1, "head_sha": heads[i],
+                        "ts": datetime.fromtimestamp(T0 + i * 100 + 10, tz=timezone.utc).isoformat(),
+                        "reviewers": [_reviewer("sec", "required", "pass")]} for i in range(n)]
+            review = {**_decided("pass", [_reviewer("sec", "required", "pass")])["review"], "round": history[-1],
+                      "history": history}
+            marks = uh.specialist_marks(review, plan)
+            self.assertEqual(marks, [None] * n)
+            self.assertLessEqual(plan.reads, 4 * n, f"quadratic reads for shared={shared}: {plan.reads}")
+
+    def test_later_result_backfill_picks_earliest_later_round_and_preserves_unplaced_worst_mark(self):
+        from datetime import datetime, timezone
+
+        plan = _plan([[_card("t_b0", "build", "done", T0, pr=_pr(head=SHA))],
+                      [_card("t_b1", "build", "done", T0 + 100, pr=_pr(head=SHA))],
+                      [_card("t_b2", "build", "done", T0 + 200, pr=_pr(head=SHA))]])
+        history = [{"id": "d_r1", "index": 1, "head_sha": SHA,
+                    "ts": datetime.fromtimestamp(T0 + 150, tz=timezone.utc).isoformat(),
+                    "reviewers": [_reviewer("sec", "required", "inconclusive")]},
+                   {"id": "d_r2", "index": 2, "head_sha": SHA,
+                    "ts": datetime.fromtimestamp(T0 + 250, tz=timezone.utc).isoformat(),
+                    "reviewers": [_reviewer("sec", "required", "pass")]}]
+        review = {**_decided("pass", [_reviewer("sec", "required", "pass")])["review"], "round": history[-1],
+                  "history": history}
+        self.assertEqual(uh.specialist_marks(review, plan), ["warn", "warn", None])
+
 
 class TestBudget(unittest.TestCase):
     def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):

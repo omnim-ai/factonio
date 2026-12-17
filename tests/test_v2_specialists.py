@@ -952,6 +952,24 @@ class TestRetryHistorySpecialist(_Home):
         self.assertEqual((unit["specialist_review"]["state"], unit["retry_summary"]["rounds"][0]),
                          ("blocked", "fail"))
 
+    def test_a_countersigned_earlier_round_stays_warn_after_a_later_round_lands(self):
+        import time
+        from factonio.repos import merge_pr
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        lg._finish(TestLandedReview._verified_round(self)["sdk"], "reject", "sdk")
+        self._sign()
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(), "id": "t_b_retry", "offset": 2}])
+        with connect_closing(db_path=self.home / "kanban.db") as conn:
+            conn.execute("UPDATE tasks SET created_at=? WHERE id='t_b_retry'", (time.time(),))
+        lg._finish(TestLandedReview._verified_round(self)["sdk"], "pass", "sdk")
+        self.assertEqual(self._unit()["retry_summary"]["rounds"][0], "warn")
+        with mock.patch("factonio.repos._run_gh", lg.FakeGh()):
+            res = merge_pr(lg.REPO, 21, expected_head_sha=SHA)
+        self.assertTrue(res["merged"], res)
+        unit = self._unit()
+        self.assertEqual((unit["specialist_review"]["state"], unit["retry_summary"]["rounds"][0]), ("pass", "warn"))
+
 
 if __name__ == "__main__":
     unittest.main()

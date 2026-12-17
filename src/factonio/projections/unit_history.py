@@ -11,7 +11,8 @@ from its own evidence, so a new Build, a policy change or a later review never r
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.vocabulary import duration_or_none
@@ -129,6 +130,51 @@ def recorded_rounds(review: Mapping[str, Any], signed: Sequence[str] = ()) -> li
     return out
 
 
+def _head_windows(plan: Sequence[RoundPlan]) -> tuple[dict[str, list[int]], dict[str, tuple[list[float], list[int]]]]:
+    """Per proven head its round indexes and ``(sorted starts, prefix max round index)`` for O(log R) placement."""
+    by_head: dict[str, list[int]] = {}
+    for i, rnd in enumerate(plan):
+        for head in rnd.proven:
+            by_head.setdefault(head, []).append(i)
+    windows: dict[str, tuple[list[float], list[int]]] = {}
+    for head, idxs in by_head.items():
+        pairs = sorted((s, i) for i in idxs if (s := plan[i].start) is not None)
+        starts, max_idx, hi = [], [], -1
+        for start, idx in pairs:
+            hi = idx if idx > hi else hi
+            starts.append(start)
+            max_idx.append(hi)
+        windows[head] = (starts, max_idx)
+    return by_head, windows
+
+
+def _later_by_head(placed: Mapping[int, Sequence[tuple[str, Optional[str]]]]
+                   ) -> dict[str, tuple[list[int], list[tuple[int, int, Optional[str]]]]]:
+    """Per head its ascending placed rounds ``(js, [(j, order, mark), ...])``, first entry per ``(head, j)``."""
+    out: dict[str, tuple[list[int], list[tuple[int, int, Optional[str]]]]] = {}
+    for j in sorted(placed):
+        seen: set[str] = set()
+        for order, (head, mark) in enumerate(placed[j]):
+            if head not in seen:
+                seen.add(head)
+                js, items = out.setdefault(head, ([], []))
+                js.append(j)
+                items.append((j, order, mark))
+    return out
+
+
+def _first_later(i: int, proven: Iterable[str],
+                 later: Mapping[str, tuple[list[int], list[tuple[int, int, Optional[str]]]]]) -> Optional[str]:
+    best: Optional[tuple[int, int, Optional[str]]] = None
+    for head in proven:
+        if (entry := later.get(head)) is None:
+            continue
+        pos = bisect_right(entry[0], i)
+        if pos < len(entry[0]) and (best is None or entry[1][pos][:2] < best[:2]):
+            best = entry[1][pos]
+    return None if best is None else best[2]
+
+
 def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPlan], signed: Sequence[str] = ()
                      ) -> list[Optional[str]]:
     """Per Build round its required specialist result (``None``: none). A specialist round lands in the round whose
@@ -139,24 +185,26 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
     out: list[Optional[str]] = [None] * len(plan)
     if not review or not plan:
         return out
-    by_head: dict[str, list[int]] = {}
-    for i, rnd in enumerate(plan):
-        for head in rnd.proven:
-            by_head.setdefault(head, []).append(i)
+    by_head, windows = _head_windows(plan)
     placed: dict[int, list[tuple[str, Optional[str]]]] = {}
+    unplaced: dict[str, Optional[str]] = {}
     for sha, ts, mark in recorded_rounds(review, signed):
         head, at = str(sha or "").lower(), ts_seconds(ts)
-        held = by_head.get(head, [])
-        exact = max((i for i in held if at is not None and (start := plan[i].start) is not None and start <= at),
-                    default=None)
-        if exact is not None:
-            placed.setdefault(exact, []).append((head, mark))
-        for i in held if exact is None else ():
+        if head not in by_head:
+            continue
+        starts, max_idx = windows[head]
+        pos = bisect_right(starts, at) - 1 if at is not None else -1
+        if pos >= 0:
+            placed.setdefault(max_idx[pos], []).append((head, mark))
+        else:
+            unplaced[head] = _worst(unplaced.get(head), mark)
+    for head, mark in unplaced.items():
+        for i in by_head[head]:
             out[i] = _worst(out[i], mark)
-    for i in range(len(plan)):
-        late = (m for j in sorted(placed) if j > i for h, m in placed[j] if h in plan[i].proven)
+    later = _later_by_head(placed)
+    for i, rnd in enumerate(plan):
         own = placed.get(i)
-        out[i] = _worst(out[i], own[-1][1] if own else next(late, None))
+        out[i] = _worst(out[i], own[-1][1] if own else _first_later(i, rnd.proven, later))
     last = len(plan) - 1
     if review.get("state") not in SPECIALIST_CLEAR_STATES:
         live = _review_mark(review.get("reviewers")) or "warn"
