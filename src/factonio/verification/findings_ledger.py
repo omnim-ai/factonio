@@ -199,7 +199,7 @@ def _member_decision(finding_id: str, verdict: Mapping[str, Any], advisory: bool
     return "fixed" if _evidenced_fix(verdict["meta"], finding_id) else "open"
 
 
-def _outcome(finding_id: str, deciding: Sequence[Mapping[str, Any]], advisory: bool = False) -> Optional[str]:
+def _outcome(finding_id: str, deciding: Sequence[Mapping[str, Any]], advisory: bool) -> Optional[str]:
     """Any lane deciding ``open`` -> ``open``; none deciding -> ``None``; every lane deciding ``fixed`` -> ``fixed``;
     a split between ``fixed`` and no decision fails closed (``open``)."""
     marks = [_member_decision(finding_id, v, advisory) for v in deciding]
@@ -210,14 +210,14 @@ def _outcome(finding_id: str, deciding: Sequence[Mapping[str, Any]], advisory: b
     return "fixed" if all(mark == "fixed" for mark in marks) else "open"
 
 
-def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]], _advisory: bool = False) -> str:
+def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]], _advisory: bool) -> str:
     """A specialist finding is ``fixed`` only by a ``pass`` of the same reviewer."""
     return "fixed" if all(v["verdict"] == "pass" for v in deciding) else "open"
 
 
 def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
-                   outcome_of: Callable[[str, Sequence[Mapping[str, Any]], bool], Optional[str]] = _outcome,
-                   advisory: bool = False) -> str:
+                   outcome_of: Callable[[str, Sequence[Mapping[str, Any]], bool], Optional[str]],
+                   advisory: bool) -> str:
     """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel
     (even one created before ``source``'s Card); one that decides nothing, or a ``fixed`` outcome from a Card on an
     older Build, is skipped for the next older decider. With none: ``open``."""

@@ -1301,5 +1301,68 @@ class TestFixRecords(unittest.TestCase):
         self.assertEqual(fl.resolved_recurrences([nc_fix_row("t_b1#1@t_b2")], None), frozenset())
 
 
+
+# --- Advisory status and grouping (zero I/O; the use cases live in tests/test_verify_reports.py advisory_flow) ----
+
+ADVICE = {"rule": "advice", "kind": "code", "severity": "non-blocking", "issue": "tidier"}
+
+
+def stamped(cid: str, n: int, ids: list[str], kind: str = "code", header: str = "") -> dict[str, Any]:
+    tokens = " ".join(f"`{i}`=code/blocking" for i in ids) or "none"
+    return card(cid, kind, n, header=f"{header}- Prior findings: {tokens}\n")
+
+
+class TestAdvisoryStatusHardening(unittest.TestCase):
+    def _status(self, later: list[tuple[dict[str, Any], dict[str, Any]]], first: Optional[list[Any]] = None
+                ) -> dict[str, str]:
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1)]
+        runs = {"t_c1": [run("reject", first or [ADVICE, CODE])]}
+        for task, run_ in later:
+            tasks.append(task)
+            runs[task["id"]] = [run_]
+        return {e["id"]: e["status"] for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+
+    def test_a_stamped_card_fixes_only_a_listed_id_with_one_evidenced_fixed_status(self):
+        both = ["t_c1#1", "t_c1#2"]
+        cases = [([status("t_c1#1", "fixed"), status("t_c1#2", "fixed")], ("fixed", "fixed")),
+                 ([status("t_c1#1", "fixed"), status("t_c1#2", "open")], ("fixed", "open")),
+                 ([status("t_c1#1", "open"), status("t_c1#2", "fixed")], ("open", "fixed")),
+                 ([{"id": "t_c1#1", "status": "fixed", "evidence": ""}, status("t_c1#2", "fixed")], ("open", "fixed")),
+                 ([status("t_c1#2", "fixed")], ("open", "fixed"))]
+        for reported, expected in cases:
+            with self.subTest(reported=reported):
+                got = self._status([(stamped("t_c2", 2, both), run("pass", [], prior_findings=reported))])
+                self.assertEqual((got["t_c1#1"], got["t_c1#2"]), expected)
+
+    def test_unlisted_or_malformed_stamps_decide_nothing_but_an_open_mark(self):
+        closed = (stamped("t_c2", 2, ["t_c1#1", "t_c1#2"]),
+                  run("pass", [], prior_findings=[status("t_c1#1", "fixed"), status("t_c1#2", "fixed")]))
+        later = [(stamped("t_c3", 3, []), run("reject", [CODE], prior_findings=[status("t_c1#2", "fixed")]))]
+        self.assertEqual(self._status([closed, *later])["t_c1#1"], "fixed")
+        reopened = [(stamped("t_c3", 3, []), run("pass", [], prior_findings=[status("t_c1#1", "open")]))]
+        self.assertEqual(self._status([closed, *reopened])["t_c1#1"], "open")
+        bad = card("t_c2", "code", 2, header="- Prior findings: `t_c1#1`=code/blocking `t_c1#1`=code/blocking\n")
+        self.assertEqual(self._status([(bad, run("pass", [], prior_findings=[status("t_c1#1", "fixed")]))])["t_c1#1"],
+                         "open")
+
+    def test_an_unstamped_pass_fixes_all_but_an_advisory(self):
+        got = self._status([(card("t_c2", "code", 2), run("pass", []))])
+        self.assertEqual((got["t_c1#1"], got["t_c1#2"]), ("open", "fixed"))
+
+    def test_only_built_in_lanes_have_advisories(self):
+        sec = "- Specialist reviewer: `sec` (role=`required`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
+        tasks = [card("t_b1", "build", 0), card("t_sp", "specialist", 1, header=sec), card("t_c1", "code", 2)]
+        runs = {"t_sp": [run("pass", [ADVICE])], "t_c1": [run("pass", [ADVICE])]}
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        self.assertEqual([(e["id"], e["severity"]) for e in ledger["entries"]],
+                         [("t_sp#1", "blocking"), ("t_c1#1", "non-blocking")])
+        groups = fl.ledger_groups(ledger)
+        self.assertEqual(([e["id"] for e in groups[fl.GROUP_OPEN_CODE]], [e["id"] for e in groups[fl.GROUP_OPEN_ADVISORY]]),
+                         (["t_sp#1"], ["t_c1#1"]))
+        self.assertEqual([fl.is_advisory(lane, ADVICE) for lane in ("code", "behavior", "specialist:sec", "mechanical")],
+                         [True, True, False, False])
+        self.assertFalse(fl.ledger_groups({"entries": [{**ledger["entries"][1], "lane": "specialist:sec"}]})[
+            fl.GROUP_OPEN_ADVISORY])
+
 if __name__ == "__main__":
     unittest.main()
