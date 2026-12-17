@@ -30,7 +30,7 @@ from ..verification.retry_assessment import (
     retry_choice_failures,
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
-from .guards import linked_cards, mechanical_receipts, restricted_scenario_names, unit_label
+from .guards import ledger_snapshot, linked_cards, mechanical_receipts, restricted_scenario_names, unit_label
 
 OWNER_SURFACES = ("`hermes factonio retry-decision <repo> --workstream W [--unit U] --assessment <card_id> --choice "
                   "<choice> --why <text> --confirm` or the approval-gated `factonio_record_retry_decision` tool")
@@ -135,7 +135,8 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
         ledger = render_findings_ledger(
             build_findings_ledger(linked, runs, receipts, unit=unit,
                                   restricted_names=restricted_scenario_names(workstream)),
-            retry_number=int(payload["retries_used"]), max_retries=payload["max_retries"])
+            retry_number=int(payload["retries_used"]), max_retries=payload["max_retries"],
+            snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit))
         card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger, key, payload)
     status = next((t.get("status") for t in tasks if str(t.get("id")) == card_id), None)
     return {"awaiting": assessment_awaiting(status), "assessment_task_id": card_id}
