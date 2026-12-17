@@ -1489,5 +1489,117 @@ class TestLegacyAdvisoryResolution(unittest.TestCase):
                     got, nxt = self._ledger(lane, [fixed, later])
                     self.assertEqual((got["t_x1#1"], "t_x1#1" in nxt), (expected, expected == "open"))
 
+REPRO_OK = {"mode": "checkout", "inputs": "a.py", "observed": "exit 1"}
+
+
+class TestRetryEvidenceRules(unittest.TestCase):
+    """The pure evidence rules behind the generated Finding Evidence and the ``repro_detail`` handoff contract."""
+
+    def test_repro_detail_failures_name_fields_only(self):
+        missing = ".{} must be a non-blank string".format
+        mode = ".mode must be checkout | inline | trace"
+        cases = [(REPRO_OK, []), ({**REPRO_OK, "mode": "inline", "source": "print(1)"}, []),
+                 ({**REPRO_OK, "mode": "inline"}, [missing("source")]),
+                 ({**REPRO_OK, "mode": "trace"}, [missing("reason")]),
+                 ({**REPRO_OK, "mode": "trace", "reason": "no db"}, []),
+                 ({**REPRO_OK, "source": "x", "reason": "y"}, []), ({**REPRO_OK, "source": " "}, [missing("source")]),
+                 ({**REPRO_OK, "inputs": ""}, [missing("inputs")]), ({**REPRO_OK, "observed": 3}, [missing("observed")]),
+                 ({**REPRO_OK, "mode": ["inline"]}, [mode]), ({}, [mode, missing("inputs"), missing("observed")]),
+                 ({**REPRO_OK, "file": "/etc/passwd", "url": "u"},
+                  [" has 2 unsupported field(s); only mode, inputs, observed, source, reason (text, no file or URL)"]),
+                 ("probe.sh", [" must be an object with mode, inputs and observed"])]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(fl.repro_detail_failures(value), expected)
+
+    def test_code_evidence_expands_repro_detail_or_states_why_it_is_unavailable(self):
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_s1", "specialist", 2,
+                                                                         header=SPECIALIST.format(role="required"))]
+        items = [{**CODE, "repro_detail": REPRO_OK}, CODE, {**CODE, "severity": "non-blocking"},
+                 {**CODE, "repro_detail": {"mode": "inline", "inputs": "i", "observed": "o"}}]
+        runs = {"t_c1": [run("reject", items)], "t_s1": [run("reject", [{"issue": "x", "repro_detail": REPRO_OK}])]}
+        ev = {e["id"]: e["evidence"] for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+        self.assertEqual({k: v for k, v in ev["t_c1#1"].items() if k.startswith("repro")},
+                         {"repro": CODE["repro"], "repro_detail.mode": "checkout", "repro_detail.inputs": "a.py",
+                          "repro_detail.observed": "exit 1"})
+        self.assertEqual(ev["t_c1#2"]["repro_detail"], fl.REPRO_NOT_RECORDED)
+        self.assertNotIn("repro_detail", ev["t_c1#3"])
+        self.assertEqual(ev["t_c1#4"]["repro_detail"],
+                         "unavailable: malformed (repro_detail.source must be a non-blank string)")
+        self.assertEqual(ev["t_s1#1"], {"rule": fl.RULE_NOT_STATED, "issue": "x",
+                                        "repro_detail": json.dumps(REPRO_OK, sort_keys=True)})
+
+    def test_status_reports_come_only_from_completed_later_same_lane_verdicts(self):
+        prior = "- Prior findings: `t_c1#1`=code/blocking\n"
+        tasks = [card("t_c0", "code", 0, header=prior), card("t_c1", "code", 1), card("t_bh", "behavior", 2),
+                 card("t_c2", "code", 3, header=prior), card("t_c3", "code", 4, header=prior, status="running"),
+                 card("t_c4", "code", 5, header=prior), card("t_c5", "code", 6, header=prior),
+                 card("t_bh2", "behavior", 7, header="- Prior findings: `t_bh#1`=code/blocking\n")]
+        runs = {"t_c0": [run("reject", [CODE], prior_findings=[status("t_c1#1", "open")])],
+                "t_c1": [run("reject", [CODE])], "t_bh": [run("reject", [{"rule": "r", "kind": "code", **SYMPTOMS}])],
+                "t_c2": [run("reject", [], prior_findings=[status("t_c1#1", "open"), "x", {"id": "t_c9#1"}])],
+                "t_c3": [run("reject", [], prior_findings=[status("t_c1#1", "fixed")])],
+                "t_c4": [run("reject", [], prior_findings=[{"id": "t_c1#1", "status": "maybe", "evidence": " "}])],
+                "t_c5": [{**run("reject", [], prior_findings="not a list"), "id": 7}],
+                "t_bh2": [{**run("pass", [], prior_findings=[status("t_bh#1", "fixed")]), "id": 8}]}
+        entries = by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))
+        reports = [(r["card_id"], r["status"], r["evidence"]) for r in entries["t_c1#1"]["status_reports"]]
+        self.assertEqual(reports, [("t_c2", "open", "ran the repro"),
+                                   ("t_c4", "unavailable", "unavailable: no evidence recorded")])
+        self.assertEqual(entries["t_bh#1"]["status_reports"],
+                         [{"card_id": "t_bh2", "run_id": "8", "lane": "behavior", "round": 1, "head_sha": None,
+                           "status": "fixed", "evidence": fl.WITHHELD_BEHAVIOR_STATUS}])
+        self.assertEqual((entries["t_c1#1"]["source"], entries["t_c0#1"]["source"]["run_id"]),
+                         ({"card_id": "t_c1", "run_id": None, "ordinal": 1}, None))
+        runs["t_c2"] = [{**run("reject", [], prior_findings=[status("t_c1#1", "open")] * 2), "id": 0}]
+        again = by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_c1#1"]["status_reports"][0]
+        self.assertEqual((again["run_id"], again["status"]), ("0", "ambiguous"))
+
+    def test_rendered_evidence_is_inert_and_states_what_is_unknown(self):
+        self.assertEqual(fl.inert_literal("é\u2028\x85\x9b\ud800\n"), '"é\\u2028\\u0085\\u009b\\ud800\\n"')
+        self.assertEqual(json.loads(fl.inert_literal("é\u2028\ud800")), "é\u2028\ud800")
+        self.assertIn(f"\n{fl.EVIDENCE_HEADING}\n", fl.render_findings_ledger({"entries": []}, retry_number=1,
+                                                                             max_retries=1))
+        self.assertTrue(fl.render_finding_evidence({"entries": []}).endswith("- Snapshot: unknown\n\nnone\n"))
+        implicit = fl.render_finding_evidence({"entries": []}, {"board": "b", "repository": "o/r", "workstream": "w"})
+        self.assertIn('- Snapshot: board "b", repository "o/r", Workstream "w", the implicit Unit\n', implicit)
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1)]
+        ledger = fl.build_findings_ledger(tasks, {"t_b1": [run(head_sha=SHA1)], "t_c1": [{**run("reject", [CODE]),
+                                                                                          "id": 3}]},
+                                          [receipt("d_1", "fail", ["lint"], head="x")], unit="u1")
+        text = fl.render_finding_evidence(ledger)
+        self.assertIn('- source: Card `t_c1`, run "3", finding 1; lane `code`, round 1, head `unknown`\n', text)
+        self.assertIn("- source: Mechanical receipt `d_1`, error 1; lane `mechanical`, round unknown, head `unknown`\n",
+                      text)
+        self.assertEqual(text.count("- status reports: none recorded"), 2)
+        ledger["entries"][0]["status_reports"] = [{"card_id": "t_c2", "run_id": None, "lane": "code", "round": 2,
+                                                   "head_sha": SHA2, "status": "open", "evidence": "e"}]
+        text = fl.render_finding_evidence(ledger)
+        self.assertIn(f'- status report: Card `t_c2`, run unknown (no run id recorded); lane `code`, round 2, head '
+                      f'`{SHA2}`: `open`, evidence "e"\n', text)
+        self.assertEqual(text.count("- status reports: none recorded"), 1)
+
+    def test_the_repro_detail_contract_binds_only_stamped_code_check_cards(self):
+        stamped = f"## Factonio Card\n{fl.REPRO_CONTRACT_STAMP}\n\n## Unit\nx\n"
+        self.assertTrue(fl.requires_repro_detail(stamped))
+        self.assertTrue(fl.requires_repro_detail("## H\n- Verdict report contract: `other`\n"))
+        self.assertFalse(fl.requires_repro_detail(f"## H\n- Unit: `u1`\n\n## Unit\n{fl.REPRO_CONTRACT_STAMP}\n"))
+        self.assertFalse(fl.requires_repro_detail(None))
+        self.assertIn("`repro_detail`", fl.verdict_report_section("code"))
+        self.assertNotIn("repro_detail", fl.verdict_report_section("behavior"))
+        line = "findings[1].repro_detail must be an object with mode, inputs and observed"
+        reject = meta("reject", [CODE, "legacy string"])
+        self.assertEqual(fl.verify_handoff_failures("code", None, reject), ["findings[2] must be an object with rule, "
+                                                                            "severity and kind"])
+        self.assertIn(line, fl.verify_handoff_failures("code", None, reject, repro_detail=True))
+        for lane, item in (("code", {**CODE, "repro_detail": REPRO_OK}), ("code", {**CODE, "severity": "non-blocking"}),
+                           ("behavior", {**CODE, **SYMPTOMS}), ("code", {**CODE, "kind": "scenario"})):
+            with self.subTest(lane=lane, item=item):
+                self.assertNotIn(line, fl.verify_handoff_failures(lane, None, meta("reject", [item]),
+                                                                  repro_detail=True))
+        self.assertIn("findings[1].repro_detail.inputs must be a non-blank string", fl.verify_handoff_failures(
+            "code", None, meta("pass", [{**CODE, "severity": "non-blocking", "repro_detail": {**REPRO_OK, "inputs": ""}}]),
+            repro_detail=True))
+
 if __name__ == "__main__":
     unittest.main()
