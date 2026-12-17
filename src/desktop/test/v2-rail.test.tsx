@@ -232,8 +232,7 @@ describe('session watch rail', () => {
     // A folded unit's line 2 ends in its one dashboard icon (no text, no foot, no extra row).
     expect([find(alpha, hasCls('fc2-u-open')), find(alpha, hasCls('fc2-u-foot')), findAll(alpha, byAttr('data-action', 'open-dashboard')).map(h => [h.node.props['href'], h.node.props['aria-label'], normText(h.node)])])
       .toEqual([null, null, [['/factonio?tab=work&ws=alpha&unit=pr%3A1', 'Open Land me in dashboard', ''], ['/factonio?tab=work&ws=alpha&unit=pr%3A2', 'Open Busy one in dashboard', '']]])
-    // A running unit's right slot spinner is an image named "Running"; its spine's running step spins too, decorative
-    // inside the spine's aggregate name. No still running mark remains.
+    // The right slot spinner is an image named "Running"; the spine's running step spins too, decorative (no still mark).
     expect(findAll(alpha, byAttr('data-glyph', 'spinner')).map(h => [h.node.props['role'], h.node.props['aria-label'], h.node.props['aria-hidden']])).toEqual([['img', 'Running', undefined], [undefined, undefined, 'true']])
     expect([get(line2(alpha, 'pr:2'), hasCls('fc2-spine')).props['aria-label'], findAll(line2(alpha, 'pr:2'), byAttr('data-glyph', 'spinner')).length, findAll(alpha, byAttr('data-glyph', 'run'))]).toEqual([expect.stringContaining('running'), 1, []])
     const spin = findAll(row('pr:2'), byAttr('aria-label', 'Running'))[0]!.node
