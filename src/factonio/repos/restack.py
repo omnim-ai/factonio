@@ -712,6 +712,14 @@ def _read_stack_parent(repo_spec: str, full_repo: str, parent_pr: int, host: Opt
     return _paused_stack(repo_spec, out, [derived], kwargs) if derived and derived != given else None
 
 
+def _validated_stack_args(parent_pr: Optional[int], from_branch: Optional[str],
+                          new_base: Optional[str]) -> tuple[Optional[int], Optional[str], Optional[str]]:
+    """`restack_stack`'s optional arguments, each validated when given."""
+    return (None if parent_pr is None else validate_pr_number(parent_pr, "parent_pr"),
+            None if from_branch is None else validate_default_branch(from_branch),
+            None if new_base is None else validate_default_branch(new_base))
+
+
 def restack_stack(
     repo_spec: str,
     *,
@@ -728,12 +736,7 @@ def restack_stack(
     While the Workstream (``workstream``, else each one whose Build Card recorded ``parent_pr`` or ``from_branch``)
     is paused, or its state is unknown, it refuses before any forge call, as `restack_pr` does.
     """
-    if parent_pr is not None:
-        parent_pr = validate_pr_number(parent_pr, "parent_pr")
-    if from_branch is not None:
-        from_branch = validate_default_branch(from_branch)
-    if new_base is not None:
-        new_base = validate_default_branch(new_base)
+    parent_pr, from_branch, new_base = _validated_stack_args(parent_pr, from_branch, new_base)
     entry = get_repo(repo_spec)
     full_repo = str(entry["repo"]) if entry else normalize_repo(repo_spec)[0]
     out: dict[str, Any] = {
