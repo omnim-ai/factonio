@@ -340,6 +340,15 @@ def pending_step(pending: int) -> Optional[str]:
     return f"{pending} owner decision(s) are still waiting; resuming approved none of them." if pending else None
 
 
+def counted(plans: Sequence[Mapping[str, Any]], pending: Optional[int]) -> dict[str, Any]:
+    """``pending_decisions`` and ``next_steps`` from ``pending`` read now (``None``: unknown, no line), the other
+    steps of ``plans`` kept; an earlier plan's count is never reported."""
+    stale = {pending_step(p["pending_decisions"]) for p in plans}
+    steps = list(dict.fromkeys(s for p in plans for s in p["next_steps"] if s not in stale))
+    step = pending_step(pending) if pending else None
+    return {"pending_decisions": pending, "next_steps": [*steps, *([step] if step else [])]}
+
+
 def _pending(pending: Any, plan: dict[str, Any]) -> int:
     """The pending owner decisions to report (an unknown count refuses the resume); resume approves none."""
     if type(pending) is not int or pending < 0:
@@ -422,6 +431,6 @@ __all__ = [
     "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_handoff", "build_target", "card_phase", "forge_window_start",
     "forge_operations", "incomplete_result", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
-    "pause_state", "pending_step", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
+    "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key",
 ]

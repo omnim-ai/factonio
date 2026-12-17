@@ -43,11 +43,11 @@ from ..verification.pause import (
     build_handoff,
     build_target,
     card_phase,
+    counted,
     incomplete_result,
     missing_reviewers,
     needs_live_head,
     newest_builds,
-    pending_step,
     resume_plan,
     round_card_ids,
     round_ids_of,
@@ -74,27 +74,11 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
-from .pause_owner import decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug
+from .pause_owner import (decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug,
+                          reported_pending)
 
 def _pending_decisions(workstream: str, board: Optional[str]) -> int:
-    """The count resume decides on: raises `CardStateUnknown` naming the read when it cannot be read."""
     return pending_decisions(workstream, board)
-
-
-def _reported_pending(workstream: str, board: Optional[str]) -> Optional[int]:
-    """The count a result that decides nothing reports: read now, ``None`` when unknown (never an earlier count)."""
-    try:
-        return _pending_decisions(workstream, board)
-    except StateUnknown:
-        return None
-
-
-def _counted(plans: list[Mapping[str, Any]], pending: Optional[int]) -> dict[str, Any]:
-    """``pending_decisions`` and ``next_steps`` from ``pending`` read now; the other steps of ``plans`` kept."""
-    stale = {pending_step(p["pending_decisions"]) for p in plans}
-    steps = list(dict.fromkeys(s for p in plans for s in p["next_steps"] if s not in stale))
-    step = pending_step(pending) if pending else None
-    return {"pending_decisions": pending, "next_steps": [*steps, *([step] if step else [])]}
 
 
 # --- facts -----------------------------------------------------------------------------------------------------------
@@ -490,10 +474,10 @@ def _record_resume(workstream: str, row: Mapping[str, Any], plan: Mapping[str, A
 
 def _summary(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any], board: Optional[str]
              ) -> dict[str, Any]:
-    """An unfinished run's report; its pending owner decisions are read again now (`_reported_pending`)."""
+    """An unfinished run's report; its pending owner decisions are read again now (`reported_pending`)."""
     return {"workstream": workstream, "decision_id": row["id"], "resume_decision_id": plan.get("resume_decision_id"),
             "invalidated": list(plan["invalidated"]), "started": [],
-            **_counted([plan], _reported_pending(workstream, board))}
+            **counted([plan], reported_pending(workstream, board))}
 
 
 def _reconcile(conn: sqlite3.Connection, workstream: str, pause_id: str, plan: Mapping[str, Any],
@@ -589,9 +573,9 @@ def _final(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], pl
     before the hold completes (``decides``), a count that cannot be read raises `CardStateUnknown` and the hold stays
     open; an unfinished run reports it as ``None``. An earlier plan's count is never substituted."""
     started = started_cards(workstream_tasks(conn, workstream), str(row["id"]))
-    pending = _pending_decisions(workstream, board) if decides else _reported_pending(workstream, board)
+    pending = _pending_decisions(workstream, board) if decides else reported_pending(workstream, board)
     return {"workstream": workstream, "decision_id": row["id"], "resume_decision_id": plans[0].get("resume_decision_id"),
-            "invalidated": archived, "started": started, **_counted(plans, pending)}
+            "invalidated": archived, "started": started, **counted(plans, pending)}
 
 
 def _partial(workstream: str, row: Mapping[str, Any], plan: Mapping[str, Any], board: Optional[str]
@@ -611,5 +595,5 @@ def _already_resumed(workstream: str, row: Optional[Mapping[str, Any]], board: O
     read from that decision's evidence and nothing changes."""
     return {"ok": True, "workstream": workstream, "paused": False, "already_resumed": True, "resume_incomplete": False,
             "decision_id": row.get("id") if row is not None else None, "released": [], "invalidated": [],
-            "started": [], "unblocked": [], "incomplete": [], "pending_decisions": _reported_pending(workstream, board),
+            "started": [], "unblocked": [], "incomplete": [], "pending_decisions": reported_pending(workstream, board),
             "next_steps": []}

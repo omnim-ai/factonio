@@ -36,6 +36,15 @@ def pending_decisions(workstream: str, board: Optional[str]) -> int:
         raise CardStateUnknown(f"the pending decisions cannot be read ({exc})", workstream) from None
 
 
+def reported_pending(workstream: str, board: Optional[str]) -> Optional[int]:
+    """`pending_decisions` for a result that decides nothing: read now, ``None`` when unknown (never an earlier
+    count)."""
+    try:
+        return pending_decisions(workstream, board)
+    except CardStateUnknown:
+        return None
+
+
 def _board_slug(db_path: str) -> Optional[str]:
     """The slug of the Hermes board whose `kanban.db` is ``db_path`` (a real path, as pause entries record it),
     ``None`` when no board resolves to it."""
