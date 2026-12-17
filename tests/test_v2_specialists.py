@@ -908,5 +908,50 @@ class TestReposAndStatus(_Home):
         self.assertNotIn(str(self.home), json.dumps(client.get(f"{API}/v2/workstreams/{WS}").json()))
 
 
+class TestRetryHistorySpecialist(_Home):
+    """A Build retry's ``retry_summary`` marks each specialist round from its own recorded result: the gate covers a
+    recorded round only with that round's own active countersign (`specialist_gate.signed_rounds`), never the next."""
+
+    def _sign(self) -> str:
+        from factonio.repos import countersign as cs
+        from tests.test_countersign import _FakeForge
+
+        act = self._unit()["specialist_review"]["actions"][0]
+        with mock.patch.object(cs, "repo_forge", _FakeForge()):
+            return str(cs.countersign_specialists(
+                lg.REPO, 21, expected_head_sha=SHA, specialist_reviewer_ids=act["pins"]["specialist_reviewer_ids"],
+                policy_revision=act["pins"]["policy_revision"], why="accepted", actor="cli")["countersign"]["id"])
+
+    def _retry(self) -> list[str]:
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
+                                                                       "offset": 2}])
+        _snapshot(head=OTHER)
+        lg._finish(lg._round(POLICY, head=OTHER)["sdk"], "pass", "sdk", head=OTHER)
+        unit = self._unit()
+        self.assertEqual(unit["specialist_review"]["state"], "pass")
+        return unit["retry_summary"]["rounds"]
+
+    def test_a_countersigned_rejection_stays_warn_after_the_retry_and_reads_fail_once_revoked(self):
+        from factonio.repos import countersign as cs
+
+        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
+        signed = self._sign()
+        self.assertEqual(self._unit()["specialist_review"]["state"], "countersigned")
+        self.assertEqual(self._retry()[0], "warn")
+        cs.revoke_countersign(lg.REPO, 21, signed, why="reconsidered", actor="cli")
+        self.assertEqual(self._unit()["retry_summary"]["rounds"][0], "fail")
+
+    def test_an_unsigned_rejection_stays_fail_and_a_policy_change_never_repaints_it(self):
+        from tests._repo_fixtures import _set_repo_field
+
+        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
+        self.assertEqual(self._retry()[0], "fail")
+        _set_repo_field("acme-sample", specialist_reviewers=[{**POLICY[0], "brief": "Flag renamed methods."},
+                                                             POLICY[1]])
+        unit = self._unit()  # the live gate re-decides (stale); the recorded round keeps its own result
+        self.assertEqual((unit["specialist_review"]["state"], unit["retry_summary"]["rounds"][0]),
+                         ("blocked", "fail"))
+
+
 if __name__ == "__main__":
     unittest.main()

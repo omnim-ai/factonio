@@ -44,6 +44,7 @@ from .git_ops import verify_commit
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
     SPECIALIST_VERDICTS,
+    SpecialistDecision,
     specialist_gate,
     specialist_reviewer_state,
 )
@@ -393,6 +394,8 @@ def _history(repo: str, rounds: list[tuple[dict[str, Any], dict[str, Any], int]]
 
 Gathered = tuple[Optional[str], bool, list[tuple[dict[str, Any], Any]], dict[str, Any], list[dict[str, Any]]]
 _TRAIL_UNREADABLE = "trail.db could not be read"
+# Private `specialist_reviews` key (never served): the recorded rounds an active owner countersign covers.
+SIGNED_ROUNDS = "_signed_round_ids"
 _KANBAN_UNREADABLE = "kanban.db could not be read"
 
 
@@ -500,6 +503,8 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
             gathered = _request_gathered(*lent)
         out[key] = _assemble(entry, req["target"], reviewers, revision, gathered,
                              live_head=req["live_head"], target_base=req["target_base"])
+        if signed := signed_rounds(entry, req["target"], gathered):
+            out[key][SIGNED_ROUNDS] = signed
     return out
 
 
@@ -594,15 +599,42 @@ def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
     repo = str(entry.get("repo") or "")
     indexed = [(row, roster, len(rounds) - i) for i, (row, roster) in enumerate(rounds)]
     row, roster, index = indexed[at]
-    shown = _history(repo, [indexed[at]], cards)[0]
-    decision = specialist_gate(
-        evidence_error=None, policy_revision=roster["policy_revision"],
-        reviewers=tuple((r["id"], r["role"]) for r in roster["reviewers"]), round_=shown,
-        live_head=shown["head_sha"], target_base=shown["base_branch"],
-        reviewer_states={r["id"]: r["state"] for r in shown["reviewers"]}, countersigned=False)
+    shown, decision = _recorded_decision(repo, indexed[at], cards)
     return {**review, "round": _round_view(row, roster, index), "failing_reviewer_ids": list(decision.failing),
             "reviewers": [{**r, "action": None} for r in shown["reviewers"]],
             "history": _history(repo, [r for r in indexed[at + 1:] if r[1] is not None], cards)}
+
+
+def _recorded_decision(repo: str, indexed: tuple[dict[str, Any], dict[str, Any], int], cards: Mapping[str, Any]
+                       ) -> tuple[dict[str, Any], SpecialistDecision]:
+    """One recorded round's reviewers as reviewed (`_history`) and the gate's decision over its own roster, revision,
+    head and base (never the current policy)."""
+    shown = _history(repo, [indexed], cards)[0]
+    return shown, specialist_gate(
+        evidence_error=None, policy_revision=shown["policy_revision"],
+        reviewers=tuple((r["id"], r["role"]) for r in shown["reviewers"]), round_=shown,
+        live_head=shown["head_sha"], target_base=shown["base_branch"],
+        reviewer_states={r["id"]: r["state"] for r in shown["reviewers"]}, countersigned=False)
+
+
+def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) -> list[str]:
+    """Ids of the target's recorded rounds whose own failing required set an active owner countersign covers at that
+    round's head and base (`countersign_expectation` of `_recorded_decision`; a revoked countersign is inactive)."""
+    error, _, rounds, cards, countersigns = gathered
+    if error is not None or not countersigns:
+        return []
+    repo, out = str(entry.get("repo") or ""), []
+    for i, (row, roster) in enumerate(rounds):
+        if roster is None:
+            continue
+        shown, decision = _recorded_decision(repo, (row, roster, len(rounds) - i), cards)
+        recorded = {"countersignable": decision.countersignable, "round": shown, "reviewers": shown["reviewers"],
+                    "failing_reviewer_ids": list(decision.failing), "policy_revision": shown["policy_revision"]}
+        expected = countersign_expectation(entry, target, recorded, live_head=shown["head_sha"],
+                                           target_base=shown["base_branch"])
+        if expected is not None and covering_specialist_countersign_id(countersigns, expected) is not None:
+            out.append(str(row["id"]))
+    return out
 
 
 def _lent_cards(kanban_conn: Any, wanted: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any], Optional[str]]:

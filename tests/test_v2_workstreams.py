@@ -619,7 +619,7 @@ class TestFailClosedVerdictsAndCountersign(unittest.TestCase):
                 self.assertEqual(ws.rounds_view(cards, {})[0]["verdicts"], {"verify-code": want})
         rerun = [_card("t_b1", "build", "done", T0), _card("t_v1", "verify-code", "done", T0 + 1, verdict="reject"),
                  _card("t_v2", "verify-code", "done", T0 + 2, verdict="pass")]  # a re-run supersedes, a lane never
-        self.assertEqual(ws.round_verdicts(rerun, rerun), {"verify-code": "pass"})
+        self.assertEqual(ws.round_verdicts(rerun), {"verify-code": "pass"})
 
     def test_each_round_keeps_its_own_verdicts_after_a_retry(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
@@ -846,7 +846,8 @@ class TestServedUnitTruth(unittest.TestCase):
 
     def test_live_running_and_gate_wait_activity_outrank_a_closed_change(self):
         closed = {"change_gates": [_gate() | {"state": "closed"}]}
-        pending = {"repo": "acme/api", "target_mode": "pr", "pr_number": 7, "status": "pending", "ts": T0 + 100}
+        pending = {"repo": "acme/api", "target_mode": "pr", "pr_number": 7, "status": "pending", "ts": T0 + 100,
+                   "head_sha": SHA}  # every recorded receipt names its exact head (`live_progress.public_gate`)
         for state, cards, meta, want in (
                 ("running", [_card("t_b1", "build", "running", T0, pr=_pr())], closed, "running"),
                 ("gate_wait", _verified_pr_unit(), {**closed, "mechanical_verifications": [pending]}, "running"),

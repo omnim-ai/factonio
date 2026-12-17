@@ -1,0 +1,178 @@
+"""`/v2` retry history regressions (sidebar retries Unit 1): one round plan (`metrics.workstream_summary.evidence`)
+attributes each round's Mechanical receipts and decides the current status, and every round's mark is folded from its
+own recorded evidence. Each test pins one reviewed failure mode of the projection, oldest round first."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from typing import Any, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.metrics.workstream_summary import evidence as ev  # noqa: E402
+from factonio.projections import unit_history as uh  # noqa: E402
+from tests.test_v2_retry_history import _decided, _plan, _receipt, _reviewer, _run, _unit  # noqa: E402
+from tests.test_v2_workstreams import OTHER_SHA, PANEL, SHA, T0, _card, _gate, _pr, _verified_pr_unit  # noqa: E402
+
+THIRD_SHA = "c" * 40
+
+
+def _mech(unit: dict[str, Any], i: int = 0) -> Any:
+    return unit["rounds"][i]["mechanical"]
+
+
+def _states(mech: Optional[dict[str, Any]]) -> tuple[Any, list[Any]]:
+    return (mech["state"], [r["state"] for r in mech["earlier_runs"]]) if mech else (None, [])
+
+
+class TestReceiptIdentity(unittest.TestCase):
+    """Distinct executions are told apart by decision id and trail order, never by timestamp."""
+
+    def test_equal_time_receipts_stay_distinct_earlier_runs_in_the_current_and_an_earlier_round(self):
+        fail, ok = _receipt(T0 + 50, "fail", decision="d1"), _receipt(T0 + 50, decision="d2")
+        unit = _unit(_verified_pr_unit(), receipts=[fail, ok])
+        self.assertEqual((_states(_mech(unit)), unit["retry_summary"]["reruns"]), (("pass", ["fail"]), 1))
+        retried = [*_verified_pr_unit(), _card("t_b2", "build", "running", T0 + 1000, pr=_pr(head=OTHER_SHA))]
+        unit = _unit(retried, receipts=[fail, ok])
+        self.assertEqual((_states(_mech(unit)), _mech(unit, 1), unit["retry_summary"]["reruns"]),
+                         (("pass", ["fail"]), None, 1))
+
+    def test_a_live_run_starting_at_the_recorded_finish_replaces_it_and_keeps_it_as_an_earlier_run(self):
+        fail, live = _receipt(T0 + 50, "fail", decision="d1"), _receipt(T0 + 50, decision="", live=True)
+        unit = _unit(_verified_pr_unit(), receipts=[fail, live])
+        self.assertEqual((_states(_mech(unit)), unit["spine"][1], unit["retry_summary"]["reruns"]),
+                         (("running", ["fail"]), "running", 1))
+
+    def test_a_duplicated_decision_id_is_one_execution(self):
+        fail, ok = _receipt(T0 + 40, "fail", decision="d1"), _receipt(T0 + 50, decision="d2")
+        unit = _unit(_verified_pr_unit(), receipts=[fail, fail, ok])
+        self.assertEqual((_states(_mech(unit)), unit["retry_summary"]["reruns"]), (("pass", ["fail"]), 1))
+
+
+class TestAttribution(unittest.TestCase):
+    """Only the round's own repository, target, Build window and heads attribute a receipt."""
+
+    def test_a_foreign_revisions_receipt_never_masks_the_eligible_live_run(self):
+        live = _receipt(T0 + 65, decision="", live=True)
+        foreign = _receipt(T0 + 80, "fail", decision="d2", head=OTHER_SHA)
+        unit = _unit(_verified_pr_unit(), receipts=[_receipt(T0 + 50, decision="d1"), foreign, live],
+                     meta={"mechanical_verifications": [foreign]})
+        self.assertEqual((unit["spine"][1], _states(_mech(unit))), ("running", ("running", ["pass"])))
+
+    def test_the_current_receipt_decides_status_readiness_and_the_round_alike(self):
+        bad, other = _receipt(T0 + 50, "fail", decision="d1"), _receipt(T0 + 80, decision="d2", head=OTHER_SHA)
+        unit = _unit(_verified_pr_unit(), receipts=[bad, other], meta={"mechanical_verifications": [other],
+                                                                       "change_gates": [_gate()]})
+        self.assertEqual((unit["spine"][1], _states(_mech(unit)), unit["state"]), ("fail", ("fail", []), "attention"))
+        self.assertFalse(unit["merge_gate"]["ready_to_land"])
+
+    def test_a_build_without_a_known_creation_or_one_repository_attributes_nothing(self):
+        ok = _receipt(T0 + 50, decision="d1")
+        cards = _verified_pr_unit()
+        unknown = _unit([{**cards[0], "created_at": None}, *cards[1:]], {}, receipts=[ok])
+        self.assertEqual((unknown["spine"][1], _mech(unknown)), ("pending", None))
+        mixed = [cards[0], {**cards[1], "pr": {**_pr(), "repo": "other/api"}}, cards[2]]
+        self.assertIsNone(_mech(_unit(mixed, receipts=[ok])))
+
+    def test_an_in_place_restart_keeps_the_receipt_of_its_earlier_run_head(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_vc", "verify-code", "done", T0 + 100, pr=_pr(), parents=["t_b1"], verdict="pass")]
+        runs = {"t_b1": [_run(T0 + 1, T0 + 10, head_sha=OTHER_SHA), _run(T0 + 20, T0 + 30, head_sha=SHA)],
+                "t_vc": [_run(T0 + 101, T0 + 104)]}
+        unit = _unit(cards, runs, receipts=[_receipt(T0 + 15, decision="d1", head=OTHER_SHA),
+                                            _receipt(T0 + 50, decision="d2")])
+        self.assertEqual((_states(_mech(unit)), unit["retry_summary"]["reruns"]), (("pass", ["pass"]), 2))
+        self.assertNotIn("head_sha", unit["rounds"][0]["cards"][0]["earlier_runs"][0])
+
+    def test_attribution_is_one_pass_over_receipts_however_many_rounds(self):
+        for n in (16, 64):
+            plan = _plan([[_card(f"t_b{i}", "build", "done", T0 + 10 * i, pr=_pr())] for i in range(n)])
+            index = ev.receipt_index([_receipt(T0 + 10 * i + 1, decision=f"d{i}") for i in range(n)])
+            with mock.patch.object(ev, "ts_seconds", wraps=ev.ts_seconds) as parsed:
+                found = ev.attribute(plan, index)
+            self.assertEqual((parsed.call_count, sum(f.governing is not None for f in found)), (2 * n, n))
+
+
+class TestGoverningChecks(unittest.TestCase):
+    """A replaced Card or an earlier Panel's lane never governs a verdict, a mark or a head; board order breaks a
+    same-second tie."""
+
+    def test_a_replaced_verdict_is_never_displayed_or_folded(self):
+        base = _verified_pr_unit()[:2]
+        for status, verdicts in (("running", {}), ("done", {})):
+            replacement = _card("t_vc2", "verify-code", status, T0 + 20, pr=_pr(), parents=["t_b1"])
+            unit = _unit([*base, replacement], receipts=[_receipt(T0 + 50, decision="d1")])
+            self.assertEqual(unit["rounds"][0]["verdicts"], verdicts)
+            self.assertNotEqual(unit["retry_summary"]["rounds"], ["pass"])
+
+    def test_a_same_second_tie_is_broken_by_board_order(self):
+        b = _card("t_b1", "build", "done", T0, pr=_pr())
+        for first, second in (("t_z", "t_a"), ("t_a", "t_z")):
+            checks = [_card(first, "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject",
+                            seq=1),
+                      _card(second, "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="pass", seq=2)]
+            unit = _unit([b, *checks], receipts=[_receipt(T0 + 50, decision="d1")])
+            superseded = {c["id"] for c in unit["rounds"][0]["cards"] if c["superseded"]}
+            self.assertEqual((superseded, unit["rounds"][0]["verdicts"], unit["spine"][2]),
+                             ({first}, {"verify-code": "pass"}, "pass"))
+
+    def test_an_earlier_rejected_panel_never_contaminates_the_active_one(self):
+        b = _card("t_b1", "build", "done", T0, pr=_pr())
+        old = _card("t_old", "verify-code", "done", T0 + 5, pr=_pr(head=OTHER_SHA), parents=["t_b1"],
+                    verdict="reject", panel_id="vp_old", vendor="openai", panel_vendor="openai")
+        lanes = [_card(f"t_l{i}", "verify-code", "done", T0 + 10 + i, pr=_pr(), parents=["t_b1"], verdict="pass",
+                       panel_id=PANEL, vendor=v, panel_vendor=v) for i, v in enumerate(("openai", "anthropic"))]
+        consensus = {"id": "d_con", "decision": "verify_panel_consensus", "result": "pass", "is_superseded": False,
+                     "ts": "2026-01-01T00:00:00+00:00", "evidence": {"panel_id": PANEL, "lanes": ["t_l0", "t_l1"]}}
+        unit = _unit([b, old, *lanes], receipts=[_receipt(T0 + 50, decision="d1")],
+                     meta={"governing_trail": [consensus]})
+        self.assertEqual((unit["spine"][2], unit["rounds"][0]["verdicts"], _mech(unit)["state"]),
+                         ("pass", {"verify-code": "pass"}, "pass"))
+        self.assertEqual(len(unit["rounds"][0]["cards"]), 4)  # every lane stays disclosed
+
+
+class TestRecordedSpecialistRounds(unittest.TestCase):
+    """Each specialist round keeps its own recorded result; the live gate caps only the current round."""
+
+    def _rounds(self, review: dict[str, Any], head: str = OTHER_SHA) -> list[Optional[str]]:
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_b2", "build", "done", T0 + 1000, pr=_pr(head=head))]
+        return uh.specialist_marks(review, _plan([cards[:1], cards[1:]]))
+
+    def test_a_later_rerun_never_backfills_an_earlier_round(self):
+        first = {"id": "d_r1", "index": 1, "ts": "x", "head_sha": SHA}
+        later = {"id": "d_r2", "index": 2, "ts": None, "head_sha": SHA}
+        review = {**_decided("pass", [_reviewer("sec", "required", "pass")])["review"], "round": later,
+                  "history": [{**first, "reviewers": [_reviewer("sec", "required", "reject")]}]}
+        self.assertEqual(self._rounds(review, head=SHA), ["fail", "fail"])  # unplaced: both may hold it, never pass
+
+    def test_a_blocked_live_gate_never_lets_the_current_round_read_pass(self):
+        for state in ("blocked", "mystery"):
+            review = _decided(state, [_reviewer("sec", "required", "pass")])["review"]
+            self.assertEqual(self._rounds(review)[-1], "warn", state)
+        self.assertIsNone(self._rounds(_decided("pass", [_reviewer("sec", "required", "pass")])["review"])[-1])
+
+    def test_a_required_hold_shows_on_the_fourth_pip_without_a_fresh_snapshot_and_unknown_states_hold(self):
+        for gates, state in (([], "blocked"), ([_gate(OTHER_SHA)], "blocked"), ([_gate(check="running")], "blocked"),
+                             ([_gate()], "mystery")):
+            unit = _unit(_verified_pr_unit(), meta={"change_gates": gates},
+                         specialist_reviews={"pr:acme/api#7": _decided(state, [_reviewer("s", "required", "pass")])})
+            self.assertEqual(unit["spine"][3], "warn", (gates, state))
+
+
+class TestBudget(unittest.TestCase):
+    def test_used_is_the_stamped_entry_of_the_newest_counted_build_archived_runs_included(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_b2", "build", "cancelled", T0 + 1000, pr=_pr(head=OTHER_SHA))]
+        stamped = {"u-1": {"card_ids": ["t_b0", "t_b1"], "retries": 2}}
+        unit = _unit(cards, meta={"units": stamped})
+        self.assertEqual(unit["retry_summary"]["used"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

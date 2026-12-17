@@ -7,7 +7,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Container, Optional
 
-from ...foundation.validators import FULL_SHA_RE
 from ...foundation.vocabulary import canonical_or_legacy
 from ...trail.countersign import COUNTERSIGN_DECISION, countersign_covers
 from ...verification.rounds import unit_rounds as unit_rounds
@@ -27,7 +26,6 @@ from .core import (
     latest_card,
     local_round_landed,
     local_target_landed,
-    low_text,
     needs_input,
     newest_row,
     norm_phase,
@@ -39,7 +37,8 @@ from .core import (
     unit_slug,
     verdict_tone,
 )
-from .holds import status_row, unit_checks, unit_gate_hold
+from .evidence import UNIT_EVIDENCE, UnitEvidence, attribute, card_target_heads, round_plan
+from .holds import round_checks, status_row, unit_checks, unit_gate_hold
 
 
 # --- Unit-scoped attention (desktop `isAttention` / `isSupersededVerdict` / `isSupersededBlock`) --------------
@@ -235,17 +234,6 @@ def verify_panel_hold(verify_cards: Sequence[Card], panels: Panels) -> Optional[
 # --- Owner countersigns (desktop `countersign.ts` + `workstreams.ts` `countersignCoverage`) ---------------------
 
 
-def card_target_heads(card: Card) -> set[str]:
-    """The lowercase full head SHAs ``card``'s ``pr`` / ``local_target`` name (abbreviated or absent heads: none)."""
-    heads = set()
-    for field in ("pr", "local_target"):
-        ref = card.get(field)
-        head = low_text(ref.get("head_sha")) if isinstance(ref, Mapping) else ""
-        if FULL_SHA_RE.fullmatch(head):
-            heads.add(head)
-    return heads
-
-
 def unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | str]]:
     """``(repo, change_id)`` of a PR unit (its number) or a local unit (its branch, repo from a local target): the
     Change an owner countersign of the unit pins and revokes (`POST /countersign`)."""
@@ -303,6 +291,13 @@ def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[st
 
     row = newest_row(r for r in rows if covers(r))
     return (row, covered) if row is not None else None
+
+
+def countersigned_round(key: str, cards: Sequence[Card], governing_rows: Any, panels: Panels) -> bool:
+    """Whether an owner countersign covers the failing set ``cards`` had while their newest round was current (the
+    Unit's Cards up to that round): `_unit_countersign` of that prefix, so coverage stays with its own round."""
+    rows = [r for r in governing_rows or () if isinstance(r, Mapping) and r.get("decision") == COUNTERSIGN_DECISION]
+    return bool(rows) and _unit_countersign(key, cards, rows, panels) is not None
 
 
 def countersign_target(key: str, cards: Sequence[Card], panels: Panels) -> Optional[dict[str, Any]]:
@@ -413,8 +408,12 @@ def build_unit(key: str, cards: list[Card], scope: Scope, meta: Mapping[str, Any
     branch = key[len("local:"):] if kind == "local" else None
     # A local unit's receipt is scoped to its local target's repository, like a PR unit's to its PR's.
     scoped = str((unit_change(key, cards) or ("",))[0]) if kind == "local" else repo
-    check_scope = {"kind": kind, "number": number, "repo": scoped, "branch": branch}
-    checks = unit_checks({**check_scope, "cards": cards}, gates)
+    evidence, plan, receipts = meta.get(UNIT_EVIDENCE), None, None
+    if isinstance(evidence, UnitEvidence):  # the current round's attributed receipt decides (`evidence.attribute`)
+        plan = round_plan(kind, number, branch, unit_rounds(cards), evidence.run_heads)
+        receipts = attribute(plan, evidence.receipts)
+    checks = round_checks(receipts) if receipts is not None else \
+        unit_checks({"kind": kind, "number": number, "repo": scoped, "branch": branch, "cards": cards}, gates)
     countersign = next((scope.covered[i] for i in (str(c.get("id")) for c in cards) if i in scope.covered), None)
     facts = {
         "human": kind == "local" and not merged and any(
@@ -441,5 +440,5 @@ def build_unit(key: str, cards: list[Card], scope: Scope, meta: Mapping[str, Any
         "countersigned": countersign is not None, "countersign_id": countersign.get("id") if countersign else None,
         "covered_panel_id": _countersign_panel_id(countersign),
         "cards": cards, "panel_ids": panel_ids, "panel_hold": facts["panel_hold"], "checks": checks,
-        "check_scope": check_scope,  # the repository and target its receipts are scoped to (`holds.unit_receipts`)
+        **({"round_plan": plan, "round_receipts": receipts} if receipts is not None else {}),
     }

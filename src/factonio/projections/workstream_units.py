@@ -11,13 +11,12 @@ from collections.abc import Mapping, Set as AbstractSet
 from typing import Any, Optional, Sequence
 
 from ..foundation.validators import FULL_SHA_RE
-from ..foundation.vocabulary import HOLDOUT_REDACTED, duration_or_none
+from ..foundation.vocabulary import HOLDOUT_REDACTED, canonical_or_legacy, duration_or_none
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
     LandingIndex,
     change_lifecycle,
     chrono_key,
-    is_superseded_verdict,
     local_round_current,
     norm_phase,
     strip_tags,
@@ -27,6 +26,11 @@ from ..metrics.workstream_summary import (
     verdict_tone,
 )
 from ..metrics.workstream_summary.core import low_text
+from ..metrics.workstream_summary.evidence import (
+    EMPTY_EVIDENCE, RoundPlan, UnitEvidence, active_checks, receipt_index, round_plan,
+)
+from ..verification.land_gate import SPECIALIST_CLEAR_STATES
+from ..verification.panel import summarize_unit_retries
 from . import taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
@@ -85,6 +89,12 @@ def vendor_of(card: Card, roots: Sequence[str] = ()) -> dict[str, Optional[str]]
 
 def _epoch(value: Any) -> Optional[float]:
     return float(value) if type(value) in (int, float) and 0 < value < 1e11 else None
+
+
+def run_seconds(run: Mapping[str, Any]) -> Optional[int]:
+    """The floored execution span of one ended kanban run; ``None`` for an open, reversed or malformed span."""
+    started, ended = _epoch(run.get("started_at")), _epoch(run.get("ended_at"))
+    return int(ended - started) if started is not None and ended is not None and ended >= started else None
 
 
 Attempt = tuple[Optional[int], Optional[int]]  # (started_ms, ended_ms) of a card's current attempt
@@ -181,7 +191,25 @@ class WorkstreamFacts:
     human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
     runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first
-    receipts: Sequence[Mapping[str, Any]] = ()  # every active receipt of the workstream, oldest first (history)
+    receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
+
+    @cached_property
+    def evidence(self) -> UnitEvidence:
+        """The `UnitEvidence` every Unit attributes its rounds from (``receipts``, else the ``meta`` receipts)."""
+        receipts = self.receipts or canonical_or_legacy(self.meta, "mechanical_verifications", "deterministic_gates") or ()
+        heads = {cid: frozenset(r["head_sha"] for r in runs if isinstance(r.get("head_sha"), str))
+                 for cid, runs in self.runs.items()}
+        return UnitEvidence(receipt_index(receipts), heads)
+
+    @cached_property
+    def budgets(self) -> dict[str, Mapping[str, Any]]:
+        """Each counted Build Card's stamped Unit retry entry (``meta["units"]``: `summarize_unit_retries` over every
+        card, archived ones included; else over ``cards``), indexed once by card id."""
+        units = self.meta.get("units")
+        if not isinstance(units, Mapping):
+            units = summarize_unit_retries(sorted(self.cards, key=chrono_key), self.runs)["by_unit"]
+        return {str(cid): entry for entry in units.values() if isinstance(entry, Mapping)
+                for cid in entry.get("card_ids") or ()}
 
     @cached_property
     def landings(self) -> LandingIndex:
@@ -220,66 +248,58 @@ def fold_verify(verify: Sequence[Card], tones: AbstractSet[Optional[str]], hold:
     return "pass" if all(c.get("status") == "done" for c in verify) and not hold else "pending"
 
 
-BUILTIN_CHECKS: tuple[str, ...] = ("verify-code", "verify-behavior")
+def unit_plan(unit: Mapping[str, Any], rounds: Optional[Sequence[Sequence[Card]]] = None) -> tuple[RoundPlan, ...]:
+    """The Unit's `evidence.round_plan` (as `build_unit` decided it), else planned from ``rounds`` without evidence."""
+    plan = unit.get("round_plan")
+    if plan is not None:
+        return tuple(plan)
+    key = str(unit.get("key") or "")
+    rounds = unit_rounds(sorted(unit["cards"], key=chrono_key)) if rounds is None else rounds
+    branch = key[len("local:"):] if key.startswith("local:") else None
+    return round_plan(str(unit.get("kind") or ""), unit.get("number"), branch, rounds, EMPTY_EVIDENCE.run_heads)
 
 
-def superseded_ids(rnd: Sequence[Card]) -> frozenset[str]:
-    """Ids of the round's non-Panel built-in check Cards replaced by a later non-Panel Card of the same check in the
-    same round (``rnd`` oldest first, as `unit_rounds` orders it); Panel lanes never replace or are replaced."""
-    later: set[str] = set()
-    out: set[str] = set()
-    for card in reversed(rnd):
-        phase = norm_phase(card)
-        if phase in BUILTIN_CHECKS and not card.get("panel_id"):
-            if phase in later:
-                out.add(str(card.get("id")))
-            later.add(str(phase))
-    return frozenset(out)
+def ai_status(active: Sequence[Card], hold: Any, countersigned: bool) -> str:
+    """AI Verification of one round's governing checks (`evidence.active_checks`) under its Panel ``hold``; an owner
+    countersign covering the round reads ``warn`` once nothing runs."""
+    status = fold_verify(active, {verdict_tone(c.get("verdict")) for c in active}, hold)
+    return "warn" if countersigned and status != "running" else status
 
 
-def governing_checks(rnd: Sequence[Card]) -> list[Card]:
-    """The round's check Cards whose status and verdict govern its AI Verification: every non-Build Card except the
-    `superseded_ids` (every Panel lane stays); the one selection the current and the historical folds share."""
-    gone = superseded_ids(rnd)
-    return [c for c in rnd if norm_phase(c) != "build" and str(c.get("id")) not in gone]
-
-
-def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
-    tones = {verdict_tone(c.get("verdict")) for c in verify if not is_superseded_verdict(c, unit["cards"])}
-    status = fold_verify(verify, tones, unit["panel_hold"])
-    return "warn" if unit["countersigned"] and status != "running" else status
-
-
-def _ai_stage(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]], attempts: Mapping[str, Attempt]
+def _ai_stage(unit: Mapping[str, Any], plan: Sequence[RoundPlan], attempts: Mapping[str, Attempt]
               ) -> tuple[str, Optional[int], Optional[int]]:
-    """The newest round's verify status from its `governing_checks`, timed by the current attempts of its lanes in the
+    """The newest round's `ai_status`, timed by the current attempts of its governing checks in the
     `current_iteration`."""
-    verify = governing_checks(rounds[-1]) if rounds else []
+    verify = plan[-1].active if plan else ()
     if not verify:
         return ("skipped" if unit["merged"] else "pending"), None, None
-    status = _verify_status(unit, verify)
-    timed = [c for c in current_iteration(rounds[-1], attempts) if norm_phase(c) != "build"]
+    status = ai_status(verify, unit["panel_hold"], unit["countersigned"])
+    timed = [c for c in current_iteration(plan[-1].cards, attempts) if any(c is a for a in verify)]
     return (status, *attempts_span(timed, attempts, status == "running"))
 
 
 def _gate_stage(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> str:
     if unit["merged"]:
         return "pass"
+    fresh = gate is not None and not gate["stale"]
+    if fresh and gate is not None and gate["snapshot"].get("ok") is True and gate["ci"] == "fail":
+        return "fail"
+    if specialist_hold(unit):  # a required specialist hold shows with or without a fresh snapshot
+        return "warn"
     if gate is None or gate["stale"]:
         return "pending"
     if gate["snapshot"].get("ok") is not True:
         return "warn"
-    if gate["ci"] == "fail":
-        return "fail"
     if gate["ci"] in ("running", "pending"):
         return "running"
-    # green but unmerged: the fourth dot passes only once the Change merged; a blocking specialist review holds it
-    return "warn" if specialist_hold(unit) else "pending"
+    return "pending"  # green but unmerged: the fourth dot passes only once the Change merged
 
 
 def specialist_hold(unit: Mapping[str, Any]) -> bool:
-    """An unmerged Unit whose served required specialist review blocks landing (`land_gate.specialist_gate`)."""
-    return not unit["merged"] and _mapping(unit.get("specialist_review")).get("state") == "blocked"
+    """An unmerged Unit whose served specialist review does not clear landing (`land_gate.SPECIALIST_CLEAR_STATES`;
+    an unknown state holds, fail closed)."""
+    review = unit.get("specialist_review")
+    return not unit["merged"] and isinstance(review, Mapping) and review.get("state") not in SPECIALIST_CLEAR_STATES
 
 
 def gate_green(gate: Optional[Mapping[str, Any]]) -> bool:
@@ -322,13 +342,13 @@ def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]],
     checks = unit["checks"]
     mechanical = ("skipped" if unit["merged"] else "pending") if checks is None else \
         CHECK_STAGE.get(str(checks.get("status")), "pending")
-    (build, b_label), (mv, mv_label), (ai, ai_label), (mg, mg_label) = UNIT_STAGES
-    ai_status, ai_started, ai_ended = _ai_stage(unit, unit_rounds(cards) if rounds is None else rounds, attempts)
+    (build, b_label), (mv, mv_label), (ai_stage, ai_label), (mg, mg_label) = UNIT_STAGES
+    ai, ai_started, ai_ended = _ai_stage(unit, unit_plan(unit, rounds), attempts)
     gate_status = _gate_stage(unit, gate)
     return [
         stage_row(build, b_label, *_build_stage(cards, attempts)),
         stage_row(mv, mv_label, mechanical, *_mv_times(mv_receipt(unit))),
-        stage_row(ai, ai_label, ai_status, ai_started, ai_ended),
+        stage_row(ai_stage, ai_label, ai, ai_started, ai_ended),
         stage_row(mg, mg_label, gate_status, ai_ended, _gate_ended(unit, gate, gate_status)),
     ]
 
@@ -439,15 +459,16 @@ def card_view(card: Card, attempts: Mapping[str, Attempt], roots: Sequence[str] 
     }
 
 
-def round_verdicts(rnd: Sequence[Card], unit_cards: Sequence[Card], roots: Sequence[str] = ()) -> dict[str, str]:
-    """``{verify phase: verdict}`` of one round, folded fail-closed per phase (`_VERDICT_SEVERITY`; the newest wins
-    a tie): a passing lane never hides a rejecting or inconclusive lane of the same phase. Superseded verdicts
-    (`is_superseded_verdict`) are left out."""
+def round_verdicts(rnd: Sequence[Card], roots: Sequence[str] = ()) -> dict[str, str]:
+    """``{verify phase: verdict}`` of one round (`unit_rounds` order), folded fail-closed per phase (`_VERDICT_SEVERITY`;
+    the newest wins a tie) over its governing checks (`evidence.active_checks`: never a replaced Card or an earlier
+    Panel's lane, and a running replacement has no verdict yet): a passing lane never hides a rejecting or
+    inconclusive lane of the same phase."""
     out: dict[str, tuple[int, str]] = {}
-    for card in sorted(rnd, key=chrono_key):
+    for card in active_checks(rnd):
         verdict = served_text(card.get("verdict"), 40, roots)
         phase = str(norm_phase(card))
-        if phase == "build" or not verdict or is_superseded_verdict(card, unit_cards):
+        if not verdict:
             continue
         severity = _VERDICT_SEVERITY[verdict_tone(verdict)]
         if severity >= out.get(phase, (-1, ""))[0]:
@@ -466,7 +487,7 @@ def rounds_view(cards: Sequence[Card], attempts: Mapping[str, Attempt], roots: S
         ended = max(e for e in ends if e is not None) if ends and all(ends) else None
         out.append({"index": index, "started_ms": started, "ended_ms": ended,
                     "duration_seconds": (ended - started) // 1000 if started and ended and ended >= started else None,
-                    "verdicts": round_verdicts(rnd, rnd, roots),
+                    "verdicts": round_verdicts(rnd, roots),
                     "cards": [card_view(c, attempts, roots) for c in rnd]})
     return out
 

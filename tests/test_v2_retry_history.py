@@ -18,6 +18,7 @@ from tests._env import PLUGIN_ROOT
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.metrics.workstream_summary.evidence import round_plan  # noqa: E402
 from factonio.projections import memo  # noqa: E402
 from factonio.projections import unit_history as uh  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
@@ -73,7 +74,13 @@ def _receipt(at: float, status: str = "pass", *, decision: str, head: str = SHA,
             "target_mode": "pr", "pr_number": number, "branch": None, "head_sha": head,
             "status": "running" if live else status, "ok": status == "pass", "harness_present": True,
             "mechanical_checks": status, "formal_spec": formal, "live": live, "duration_s": None if live else duration,
-            "hooks": hooks, "check_group_durations": {"harness": None, "formal": None, "ci": None}}
+            "hooks": hooks, "check_group_durations": {"harness": None, "formal": None, "ci": None},
+            **({"started_at": _iso(at)} if live else {})}
+
+
+def _plan(rounds: list[list[dict[str, Any]]]) -> Any:
+    """`evidence.round_plan` of PR #7's ``rounds`` (no run heads)."""
+    return round_plan("pr", 7, None, rounds, {})
 
 
 def _two_rounds(second: str = "running") -> list[dict[str, Any]]:
@@ -177,13 +184,15 @@ class TestRetrySummary(unittest.TestCase):
             with self.subTest(role=role):
                 reviewers = [_reviewer("sec", role, "reject")]  # advisory reviewers never change the gate state
                 review = {"round": {"head_sha": SHA}, "reviewers": reviewers, "history": [], "state": state}
-                self.assertEqual(uh.specialist_marks(review, [cards]), [mark])
+                self.assertEqual(uh.specialist_marks(review, _plan([cards])), [mark])
         countersigned = {"round": {"head_sha": SHA}, "reviewers": [_reviewer("sec", "required", "reject")],
                          "history": [], "state": "countersigned"}
-        self.assertEqual(uh.specialist_marks(countersigned, [cards]), ["warn"])
+        self.assertEqual(uh.specialist_marks(countersigned, _plan([cards])), ["warn"])
         foreign = {"round": {"head_sha": OTHER_SHA}, "reviewers": [_reviewer("sec", "required", "reject")],
                    "history": [], "state": "blocked"}
-        self.assertEqual(uh.specialist_marks(foreign, [cards]), [None])  # another revision never correlates
+        # Another revision's rejection never correlates (no fail), but the blocked live gate caps the current round.
+        self.assertEqual(uh.specialist_marks(foreign, _plan([cards])), ["warn"])
+        self.assertEqual(uh.specialist_marks({**foreign, "state": "pass"}, _plan([cards])), [None])
 
 
 class TestEvidenceAwareMarks(unittest.TestCase):
@@ -240,13 +249,14 @@ class TestRoundMechanical(unittest.TestCase):
     def test_a_live_rerun_governs_the_current_round_over_the_receipt_it_replaces(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
         done, live = _receipt(T0 + 100, "fail", decision="d1", passed=0), _receipt(T0 + 300, decision="", live=True)
-        unit = _unit(cards, receipts=[done], meta={"mechanical_verifications": [live]})
+        unit = _unit(cards, receipts=[done, live], meta={"mechanical_verifications": [live]})
         mech = unit["rounds"][0]["mechanical"]
         self.assertEqual((mech["state"], mech["duration_seconds"], len(mech["earlier_runs"])), ("running", None, 1))
         self.assertEqual(unit["stage_flow"][1]["status"], "running")
         self.assertEqual(unit["retry_summary"], {"used": 0, "limit": 3, "rounds": ["running"], "reruns": 1})
         # Repeated polls of the same live run are one execution, never reruns.
-        again = _unit(cards, receipts=[done], meta={"mechanical_verifications": [{**live, "updated_at": "x"}]})
+        again = _unit(cards, receipts=[done, {**live, "updated_at": "x"}],
+                      meta={"mechanical_verifications": [{**live, "updated_at": "x"}]})
         self.assertEqual(again["retry_summary"]["reruns"], 1)
 
     def test_foreign_targets_repositories_revisions_and_pre_build_receipts_are_never_borrowed(self):
@@ -264,7 +274,8 @@ class TestRoundMechanical(unittest.TestCase):
         late = _receipt(T0 + 1200, decision="d_late")  # recorded after round 2 started, for round 1's head
         for current in (late, _receipt(T0 + 1300, decision="", live=True)):  # nor a live run of that revision
             with self.subTest(live=current["live"]):
-                unit = _unit(cards, receipts=[late], meta={"mechanical_verifications": [current]})
+                unit = _unit(cards, receipts=[late, current] if current["live"] else [late],
+                             meta={"mechanical_verifications": [current]})
                 self.assertEqual([r["mechanical"] for r in unit["rounds"]], [None, None])
                 self.assertEqual((unit["spine"][1], unit["stage_flow"][1]["status"]), ("pending", "pending"))
                 self.assertNotIn("h0", [c["name"] for c in unit["checks"]])
@@ -367,7 +378,7 @@ class TestSpecialistHold(unittest.TestCase):
         self.assertEqual(unit["retry_summary"]["rounds"][-1], "warn")
         unpinned = {"state": "blocked", "round": None, "reviewers": [_reviewer("sec", "required", "missing")],
                     "history": []}
-        self.assertEqual(uh.specialist_marks(unpinned, [cards[:1], cards[1:]]), [None, "warn"])
+        self.assertEqual(uh.specialist_marks(unpinned, _plan([cards[:1], cards[1:]])), [None, "warn"])
 
 
     def test_a_same_head_build_never_takes_the_earlier_rounds_required_rejection(self):
@@ -385,7 +396,7 @@ class TestSpecialistHold(unittest.TestCase):
         # Recorded only after the retry started, the first review of Round 1's head still holds Round 1.
         decided["review"]["round"]["ts"] = _iso(T0 + 2000)
         self.assertEqual(_unit(retried, **kw)["retry_summary"]["rounds"], ["fail", "running"])
-        rounds = [cards, retried[3:]]
+        rounds = _plan([cards, retried[3:]])
         review = {"state": "blocked", "round": {"head_sha": SHA, "ts": _iso(T0 + 1100)},
                   "reviewers": [_reviewer("sec", "required", "reject")],
                   "history": [{"head_sha": SHA, "ts": _iso(T0 + 30), "reviewers": [_reviewer("sec", "required", "pass")]}]}
@@ -457,15 +468,16 @@ class TestThinReads(unittest.TestCase):
                 ("t_1", 5, 6, "reclaimed", None, MANUAL_RECLAIM), ("t_2", 1, 2, "completed", None, None)]
         conn.executemany("INSERT INTO task_runs (task_id, started_at, ended_at, outcome, metadata, error) "
                          "VALUES (?, ?, ?, ?, ?, ?)", rows)
-        got = load_runs(conn, ["ws-a"])
-        self.assertEqual(list(got), ["t_1"])
+        got, seq = load_runs(conn, ["ws-a"])
+        self.assertEqual((list(got), seq), (["t_1"], {"t_1": 1}))
         self.assertEqual([(r["outcome"], r["error"], r["metadata"]) for r in got["t_1"]],
                          [("crashed", "boom", '{"exit_kind": "x"}'), ("completed", None, None),
                           ("reclaimed", MANUAL_RECLAIM, None)])
 
     def test_receipt_history_needs_a_lent_connection_and_tolerates_a_store_without_decisions(self):
-        self.assertEqual(receipt_history_from_trail(["ws-a"], conn=None), {})
-        self.assertEqual(receipt_history_from_trail(["ws-a"], conn=sqlite3.connect(":memory:")), {})
+        keep = lambda *_: True  # noqa: E731
+        self.assertEqual(receipt_history_from_trail(["ws-a"], conn=None, keep=keep), {})
+        self.assertEqual(receipt_history_from_trail(["ws-a"], conn=sqlite3.connect(":memory:"), keep=keep), {})
 
 
 class TestStoreBackedRoutes(unittest.TestCase):

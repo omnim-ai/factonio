@@ -17,10 +17,10 @@ from .core import (
     is_str_in,
     latest_card,
     list_or_empty,
-    low_text,
     norm_phase,
     num_or_zero,
     positive_int,
+    repo_key,
     ts_seconds,
 )
 
@@ -36,13 +36,9 @@ def _check_status(value: Any, default: str, live: bool = False) -> str:
     return str(value) if is_str_in(value, _CHECK_STATUSES) else default
 
 
-def _repo_key(repo: Any) -> str:
-    return re.sub(r"^-+|-+$", "", re.sub(r"[^a-z0-9-]+", "-", low_text(repo)))[:64]
-
-
 def _gate_matches(gate: Mapping[str, Any], unit: Mapping[str, Any]) -> bool:
-    want = _repo_key(unit.get("repo"))
-    if want and _repo_key(gate.get("repo_slug") or gate.get("repo")) != want:
+    want = repo_key(unit.get("repo"))
+    if want and repo_key(gate.get("repo_slug") or gate.get("repo")) != want:
         return False
     if unit.get("kind") == "pr":
         number = positive_int(unit.get("number"))
@@ -75,21 +71,26 @@ def _gate_status(gate: Mapping[str, Any], live: bool) -> str:
     return bound if status == "pass" and bound in ("fail", "pending") else status
 
 
-def unit_receipts(unit: Mapping[str, Any], gates: Any) -> list[Mapping[str, Any]]:
-    """Every receipt of ``gates`` scoped to the Unit's repository and target (`unit_checks` scope), in input order."""
-    return [g for g in list_or_empty(gates) if isinstance(g, Mapping) and _gate_matches(g, unit)]
-
-
 def receipt_status(gate: Mapping[str, Any]) -> str:
     """One receipt's Mechanical Verification status (``running`` for a live run in progress)."""
     return _gate_status(gate, gate.get("live") is True and gate.get("status") == "running")
+
+
+def round_checks(receipts: Sequence[Any]) -> Optional[dict[str, Any]]:
+    """The `unit_checks` shape of the current round's governing receipt (`evidence.attribute`), ``None`` without one."""
+    gate = receipts[-1].governing if receipts else None
+    if gate is None:
+        return None
+    status = receipt_status(gate)
+    return {"status": status, "blocked": status in ("fail", "pending"), "live": status == "running" and
+            gate.get("live") is True, "receipt": gate}
 
 
 def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]:
     """``{status, blocked, live, receipt}`` of the Unit's Mechanical Verification (``receipt``: the one repo-scoped
     receipt it was decided from), else ``None`` (no receipt, or its newest Build started after the receipt: a Retry
     whose checks have not run yet)."""
-    gate = next(iter(unit_receipts(unit, gates)), None)
+    gate = next((g for g in list_or_empty(gates) if isinstance(g, Mapping) and _gate_matches(g, unit)), None)
     if gate is None:
         return None
     build = latest_card(c for c in unit["cards"] if norm_phase(c) == "build")
@@ -151,7 +152,7 @@ def _snapshot_at(raw: Any, number: int, repo: str, head: Optional[str]) -> Optio
     if not isinstance(raw, Mapping) or raw.get("forge") not in _REMOTE_FORGES:
         return None
     same = type(raw.get("change_id")) is int and raw.get("change_id") == number
-    same = same and _repo_key(raw.get("repo_slug") or raw.get("repo")) == _repo_key(repo)
+    same = same and repo_key(raw.get("repo_slug") or raw.get("repo")) == repo_key(repo)
     fits = raw.get("ok") is True or _error_fits_head(raw, head)
     return _iso_seconds(raw.get("checked_at")) if same and fits else None
 
