@@ -560,6 +560,19 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
         unstarted = {"state": "blocked", "round": None, "history": [], "reviewers": [_reviewer("sec", "required", "not_started")]}
         self.assertEqual(uh.specialist_marks(unstarted, _plan([cards[:1]])), ["warn"])
         self.assertEqual(uh.specialist_marks(unstarted, plan), ["warn", "warn"])
+        # A round's own attributed result is never repainted by unattributed evidence at its revision, and a
+        # historical round never reads running.
+        own_a = {"head_sha": SHA, "ts": iso(T0 + 100), "index": 1, "reviewers": [_reviewer("sec", "required", "pass")]}
+        for state in ("reject", "inconclusive", "pending"):
+            for ts in (iso(T0 - 10), None, "not a time", iso(T0 + 1050)):
+                with self.subTest(state=state, ts=ts):
+                    stray = {"head_sha": SHA, "ts": ts, "index": 3, "reviewers": [_reviewer("sec", "required", state)]}
+                    review = {"state": "pass", "round": own_b, "reviewers": own_b["reviewers"],
+                              "history": [own_a, stray, own_b]}
+                    self.assertEqual(uh.specialist_marks(review, plan), [None, None])
+        pending_later = {"state": "pass", "round": own_b, "reviewers": own_b["reviewers"],
+                         "history": [{**own_b, "head_sha": SHA, "reviewers": [_reviewer("sec", "required", "pending")]}]}
+        self.assertNotEqual(uh.specialist_marks(pending_later, plan)[0], "running")
 
     def test_a_later_round_on_another_base_never_changes_an_earlier_recorded_pass(self):
         from datetime import datetime, timezone

@@ -402,11 +402,11 @@ class TestSpecialistHold(unittest.TestCase):
                   "reviewers": [_reviewer("sec", "required", "reject")],
                   "history": [{"head_sha": SHA, "ts": _iso(T0 + 30), "reviewers": [_reviewer("sec", "required", "pass")]}]}
         self.assertEqual(uh.specialist_marks(review, rounds), [None, "fail"])  # each round keeps its own result
-        # A time that cannot place the result among the rounds at its head holds them all and clears none.
+        # A time that cannot place the result holds only the rounds at its head without a review of their own.
         for ts in (None, "not a time", _iso(T0 - 10)):
             with self.subTest(ts=ts):
                 untimed = {**review, "round": {"head_sha": SHA, "ts": ts}}
-                self.assertEqual(uh.specialist_marks(untimed, rounds), ["fail", "fail"])
+                self.assertEqual(uh.specialist_marks(untimed, rounds), [None, "fail"])
                 cleared = {**review, "round": {"head_sha": SHA, "ts": ts}, "reviewers": [], "state": "pass",
                            "history": [{**review["history"][0], "reviewers": [_reviewer("sec", "required", "reject")]}]}
                 self.assertEqual(uh.specialist_marks(cleared, rounds), ["fail", None])

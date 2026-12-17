@@ -219,17 +219,16 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
     required = any(has_req for _, _, _, has_req, _ in records) or any(
         isinstance(r, Mapping) and r.get("role") == "required" for r in review.get("reviewers") or ())
     last, cleared = len(plan) - 1, review.get("state") in SPECIALIST_CLEAR_STATES
-    for head, mark in unattributed.items():
-        for i in by_head[head]:
-            out[i] = _worst(out[i], mark)
     for i, (rhead, _) in enumerate(keys):
-        if own := placed.get(i):
-            out[i] = _worst(out[i], own[-1])
+        if own := placed.get(i):  # a round's own attributed review alone decides it
+            out[i] = own[-1]
             continue
+        holds = [unattributed.get(rhead)] if rhead is not None else []
         if rhead is not None and (entry := later_hold.get(rhead)) is not None:
             pos = bisect_right(entry[0], i)
-            if pos < len(entry[0]):
-                out[i] = _worst(out[i], entry[1][pos])
+            holds.append(entry[1][pos] if pos < len(entry[0]) else None)
+        for mark in holds:  # unattributed or later evidence may only hold; a historical round never runs
+            out[i] = _worst(out[i], "warn" if mark == "running" and i != last else mark)
         if required and out[i] is None and not (cleared and i == last):
             out[i] = "warn"
     if not cleared:

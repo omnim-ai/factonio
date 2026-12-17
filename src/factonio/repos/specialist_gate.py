@@ -222,6 +222,13 @@ def _hashable(value: Any) -> bool:
     return True
 
 
+def _index_by_round(index: dict[str, list[Any]], countersign: Mapping[str, Any]) -> None:
+    """File ``countersign`` under its ``evidence.round_id`` in ``index``; one without a string round id is skipped."""
+    ev = countersign.get("evidence")
+    if isinstance(ev, Mapping) and isinstance(rid := ev.get("round_id"), str):
+        index.setdefault(rid, []).append(countersign)
+
+
 class RepoRounds:
     """One pass over a Repository's active rows (`_trail_rows`): its rounds by Change number and by local branch, its
     ``published`` links by Change and its owner countersign rows; each round's roster is parsed at most once. A batch
@@ -253,8 +260,7 @@ class RepoRounds:
             elif row["decision"] == SPECIALIST_COUNTERSIGN_DECISION:
                 cs = {**row, "is_superseded": False}
                 self.countersigns.append(cs)
-                if isinstance(rid := ev.get("round_id"), str):
-                    self._countersigns_by_round.setdefault(rid, []).append(cs)
+                _index_by_round(self._countersigns_by_round, cs)
 
     def countersigns_for(self, rounds: Sequence[tuple[dict[str, Any], Any]]) -> list[dict[str, Any]]:
         """Active countersign rows whose ``evidence.round_id`` names one of ``rounds``, in repository order."""
@@ -637,9 +643,7 @@ def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) 
         return []
     by_round: dict[str, list[Mapping[str, Any]]] = {}
     for cs in countersigns:
-        ev = cs.get("evidence")
-        if isinstance(ev, Mapping) and isinstance(rid := ev.get("round_id"), str):
-            by_round.setdefault(rid, []).append(cs)
+        _index_by_round(by_round, cs)
     repo, out = str(entry.get("repo") or ""), []
     for i, (row, roster) in enumerate(rounds):
         bucket = by_round.get(rid := str(row["id"]))
