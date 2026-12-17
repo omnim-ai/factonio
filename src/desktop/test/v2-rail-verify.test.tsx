@@ -165,6 +165,19 @@ describe('rail verification clarity', () => {
     expect(STYLES).toMatch(/prefers-reduced-motion: reduce\) \{[^}]*\{[^}]*\}\s*\.fc2-spin \{ animation: none; \}/)
   })
 
+  test('summary cells: a running check card and running CI spin; queued, verdict and other gate cells keep their glyphs', () => {
+    const solo = (c: Rec) => ({ ...c, panel_id: null })
+    const unit = (behavior: Rec, ci: Rec) => detailUnit({ state: 'running', panel: null, actions: [], merge_gate: { ...GATE, state: 'running', cells: [ci, ...GATE.cells.slice(1)] }, stage_flow: flow('running', 'running'),
+      rounds: [round(1, [build('b5'), solo(card('ca', 'verify-code', 'done', 'pass', 'gpt', 134)), solo(behavior)], null)] })
+    const cells = (m: Mounted, code: string) => findAll(get(stageLi(m, code), hasCls('fc2-sp-cells')), hasCls('fc2-cell'))
+      .map(h => [normText(h.node), ...findAll(h.node, n => typeof n.props['data-glyph'] === 'string').map(g => g.node.props['data-glyph'])])
+    const running = open(unit(card('db', 'verify-behavior', 'running', null, 'grok', 0, NOW - 37_000), { key: 'ci', label: 'CI', state: 'info', value: 'Running' }), 320)
+    expect([cells(running, 'ai_verification'), cells(running, 'merge_gate')]).toEqual([[['Code Check Pass', 'dot'], ['Behavior Check Running', 'spinner']],
+      [['CI Running', 'spinner'], ['Reviews Approved', 'dot'], ['Branch Up to date', 'dot']]])
+    const queued = open(unit(card('db', 'verify-behavior', 'ready', null, 'grok', null), { key: 'ci', label: 'CI', state: 'bad', value: 'Rejected' }), 320)
+    expect([cells(queued, 'ai_verification'), cells(queued, 'merge_gate')[0]]).toEqual([[['Code Check Pass', 'dot'], ['Behavior Check Queued', 'ring']], ['CI Rejected', 'x']])
+  })
+
   test('only a running lane ticks: queued lanes with stale served anchors keep their recorded time (genuine 0 included) or —, folded and open', () => {
     const STALE = NOW - 1_000_000
     const ticks: (() => void)[] = []

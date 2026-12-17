@@ -12,14 +12,14 @@ import { gateHref, inspectorHref } from '../../api/routes'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
-import { Cell, ToneGlyph } from '../../components/Cell'
+import { Cell, RunningGlyph, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
 import { Glyph } from '../../components/Glyph'
 import { GATE_SETTLED, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CheckV2, InboxItemV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
 import { NavLink } from './NavLink'
-import { LaneGroups, LaneRow, aiLanes, cardLane, isBuild, laneWord, newestCards, phaseName, verdictLabel, verdictTone } from './SpineLanes'
+import { LaneGlyph, LaneGroups, LaneRow, aiLanes, cardLane, isBuild, laneWord, newestCards, phaseName, verdictLabel, verdictTone } from './SpineLanes'
 import type { LaneView, Tax } from './SpineLanes'
 
 export type StageCode = StageV2['stage']
@@ -145,7 +145,7 @@ function MechCells({ unit }: { unit: UnitDetailV2 }) {
 }
 
 /** Without a panel: Code Check / Behavior Check, the newest round's served verdict per phase, else the newest check
- * card's served status in words. */
+ * card's served status in words and glyph (a running card spins). */
 function CheckCells({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax }) {
   const verdicts = unit.rounds.at(-1)?.verdicts ?? {}
   const lanes = aiLanes(unit)
@@ -153,7 +153,8 @@ function CheckCells({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax }) {
     const v = verdicts[phase]
     const last = lanes.filter(l => l.phase === phase).at(-1)
     const word = v !== undefined ? verdictLabel(taxonomy, v) : last ? laneWord(last, taxonomy, true) : null
-    return <Cell key={phase} glyph={<ToneGlyph tone={v === undefined ? 'muted' : verdictTone(taxonomy, v)} />} label={phaseName(taxonomy, phase)} value={word} />
+    const glyph = v === undefined && last ? <LaneGlyph lane={last} taxonomy={taxonomy} check /> : <ToneGlyph tone={v === undefined ? 'muted' : verdictTone(taxonomy, v)} />
+    return <Cell key={phase} glyph={glyph} label={phaseName(taxonomy, phase)} value={word} />
   })
 }
 
@@ -172,9 +173,9 @@ function PanelSummary({ unit, taxonomy }: { unit: UnitDetailV2; taxonomy: Tax })
   ]
 }
 
-/** CI, Reviews, Branch: the served Merge Gate cells and their served words. */
+/** CI, Reviews, Branch: the served Merge Gate cells and their served words; an `info` cell (CI `Running`) spins. */
 function GateCells({ unit }: { unit: UnitDetailV2 }) {
-  return (unit.merge_gate?.cells ?? []).map(c => <Cell key={c.key} glyph={<ToneGlyph tone={c.state} />} label={c.label} value={c.value} tone={c.state} />)
+  return (unit.merge_gate?.cells ?? []).map(c => <Cell key={c.key} glyph={c.state === 'info' ? <RunningGlyph /> : <ToneGlyph tone={c.state} />} label={c.label} value={c.value} tone={c.state} />)
 }
 
 /** The one-line cells under a stage row: Harness, Formal / consensus or per-check words / CI, Reviews, Branch. */
