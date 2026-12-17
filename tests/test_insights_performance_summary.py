@@ -790,13 +790,13 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         conn.close()
 
     def test_performance_summary_overflowing_stored_receipt_gaps_only_itself(self):
+        self.clock = time.time() + 300  # one cutoff after every receipt below: both reads share one bucket set
         scopes = ("acme-api", "acme-web")
         before = {r: self._get(f"?performance=1&range=24h&repo={r}").json()["performance"] for r in scopes}
         _log_receipt(_formal_receipt(formal=((1e308, True), (1e308, True)), total=1e308))  # finite, sum overflows
         for raw in ("NaN", "Infinity", "1e400"):  # non-finite numbers JSON text can store
             receipt = json.dumps(_formal_receipt()).replace('"duration_s": 20.0', f'"duration_s": {raw}', 1)
             self._store_raw_receipt(receipt.replace('"duration_s": 28.0', f'"duration_s": {raw}', 1))
-        self.clock = time.time()  # the overflowing receipt is now inside the time cut
         for query in ("?performance=1", "?performance=1&repo=acme-web", "?performance=1&repo=acme-api",
                       "?performance=1&range=all&repo=acme-api", "?repo=acme-api"):
             with self.subTest(query=query):
@@ -812,6 +812,26 @@ class TestPerformanceSummaryRoute(unittest.TestCase):
         with mock.patch.object(pf, "receipt_row", wraps=pf.receipt_row) as parse:
             self._get("?performance=1&range=24h&repo=acme-web")
         self.assertEqual({c.args[0]["repo_slug"] for c in parse.call_args_list}, {"acme-web"})  # scoped before parsing
+
+    def test_performance_summary_reads_receipts_from_a_pre_v4_trail_store(self):
+        from factonio import trail
+
+        with sqlite3.connect(trail.trail_db_path()) as conn:
+            conn.execute("ALTER TABLE decisions RENAME COLUMN workstream TO tenant")
+        conn.close()
+        memo.clear()
+        mech = _series(self._perf()["performance"], "mechanical_seconds")
+        self.assertEqual((mech["state"], mech["count"], mech["median"]), ("ok", 1, 20.0))
+
+    def test_performance_summary_receipt_naming_an_unassigned_card_is_a_gap(self):
+        with _kanban_conn(self.db) as conn:
+            conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, created_at) VALUES "
+                         "('u1', '[x] u1', 'factonio', 'done', NULL, ?)", (int(self.base),))
+        _log_receipt(_formal_receipt(), card_id="u1")  # a known Card outside ws-api: a Workstream mismatch
+        _log_receipt(_formal_receipt(), card_id="absent")  # an unlinked receipt still counts
+        self.clock = time.time()
+        mech = _series(self._perf()["performance"], "mechanical_seconds")
+        self.assertEqual((mech["state"], mech["count"], mech["median"]), ("partial", 2, 20.0))
 
     def test_performance_summary_stored_unexecuted_timings_are_gaps(self):
         for label in _UNEXECUTED:
