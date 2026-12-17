@@ -1,8 +1,9 @@
 // The spinner phase lock (`components/Glyph.tsx`): spinners mounted in one render pass share one phase even when the
-// clock advances between their mounts; a later pass samples again, so late mounts still join the shared rotation.
+// clock advances between their mounts; a later pass samples again, so late mounts still join the shared rotation; and
+// on mount or (re)start each Web Animation is pinned to its timeline's phase, whatever its render-to-start latency.
 // No JSX: components load after ./harness mocks the jsx-runtime.
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { Hooks, env, expand, findAll, byAttr } from './harness'
+import { Hooks, env, expand, findAll, byAttr, must, type HostNode } from './harness'
 
 const { Glyph } = await import('../components/Glyph')
 
@@ -26,6 +27,42 @@ describe('spinner phase lock', () => {
       // A late mount in a later pass samples the clock again: it lands on the same global rotation.
       expect(delays(expand([spin('a'), spin('b'), spin('c'), spin('d'), spin('e')], 'root')))
         .toEqual(['-1199ms', '-1199ms', '-1199ms', '-100ms', '-100ms'])
+    } finally { now.mockRestore() }
+  })
+
+  test('late mounts and restarted animations show the timeline phase, whatever their render-to-start latency', async () => {
+    const P = 1200
+    const timeline = { currentTime: 0 }
+    const now = spyOn(performance, 'now').mockImplementation(() => timeline.currentTime)
+    // A browser starts each CSS animation `latency` ms after the render that set its delay, then React attaches the ref.
+    const mount = (node: HostNode, latency: number) => {
+      const delay = parseFloat((node.props['style'] as { animationDelay: string }).animationDelay)
+      timeline.currentTime += latency
+      const anim = { timeline, startTime: timeline.currentTime, effect: { getTiming: () => ({ delay }) } }
+      const el = { getAnimations: () => [anim] }
+      ;(node.props['ref'] as ((e: unknown) => void) | undefined)?.(el)
+      return { node, anim, el }
+    }
+    const phase = (m: ReturnType<typeof mount>, at: number) => (((at - m.anim.startTime - m.anim.effect.getTiming().delay) % P) + P) % P
+    try {
+      env.hooks = new Hooks()
+      timeline.currentTime = 1_000
+      const render = (keys: string[]) => findAll(expand(keys.map(spin), 'root'), byAttr('data-glyph', 'spinner')).map(h => h.node)
+      const [a, b] = render(['a', 'b'])
+      const first = [mount(must(a), 12), mount(must(b), 0)]
+      await Promise.resolve()
+      timeline.currentTime = 3_700
+      const late = mount(must(render(['a', 'b', 'c'])[2]), 45)
+      const at = 5_000
+      expect([...first, late].map(m => phase(m, at))).toEqual([at % P, at % P, at % P])
+      // Reduced motion or the paused attribute lifted: the browser recreates the animation later; animationstart re-pins it.
+      timeline.currentTime = 7_777
+      late.anim.startTime = 7_777 + 31
+      ;(late.node.props['onAnimationStart'] as (e: { currentTarget: unknown }) => void)({ currentTarget: late.el })
+      expect(phase(late, 9_000)).toBe(9_000 % P)
+      // No Web Animations (or unmount): nothing to pin, the render-time delay stays the lock.
+      const ref = late.node.props['ref'] as (e: unknown) => void
+      expect(() => { ref(null); ref({}); ref({ getAnimations: () => [{ timeline: { currentTime: null }, startTime: 1, effect: null }] }) }).not.toThrow()
     } finally { now.mockRestore() }
   })
 })

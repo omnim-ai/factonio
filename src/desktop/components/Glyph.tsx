@@ -34,13 +34,26 @@ function spinPhase(): string {
 }
 
 /**
- * The stock Hermes Desktop session spinner (ring + rounded quarter arc). The negative delay, fixed at mount, puts
- * every spinner on one shared rotation, so re-renders and late mounts never restart or desync it. An image named
- * `label`, else "Running", so every running cue is announced; `null` only where visible text already names it.
+ * Pin each spin animation's start to a period boundary of its timeline (net of its delay), so it shows the
+ * timeline's own phase however late the animation actually started after render. Without Web Animations the
+ * render-time negative delay is the fallback lock.
+ */
+function lockPhase(el: Element | null): void {
+  for (const anim of el?.getAnimations?.() ?? []) {
+    const now = anim.timeline?.currentTime
+    if (typeof now === 'number') anim.startTime = now - (now % SPIN_PERIOD_MS) - (anim.effect?.getTiming().delay ?? 0)
+  }
+}
+
+/**
+ * The stock Hermes Desktop session spinner (ring + rounded quarter arc). Every spinner shows one shared rotation:
+ * the negative delay, fixed at mount, is the fallback, and `lockPhase` re-pins the animation on mount and whenever
+ * it (re)starts, so re-renders, late mounts and resumed animations never desync it. An image named `label`, else
+ * "Running", so every running cue is announced; `null` only where visible text already names it.
  */
 function Spinner({ label }: { label: string | null | undefined }) {
   const delay = useMemo(spinPhase, [])
-  return <svg className="fc2-g fc2-spin" data-glyph="spinner" viewBox="0 0 10 10" focusable="false" style={{ animationDelay: delay }} {...a11y(label === null ? null : label || 'Running')}>
+  return <svg ref={lockPhase} onAnimationStart={e => { lockPhase(e.currentTarget) }} className="fc2-g fc2-spin" data-glyph="spinner" viewBox="0 0 10 10" focusable="false" style={{ animationDelay: delay }} {...a11y(label === null ? null : label || 'Running')}>
     <circle key="r" cx={5} cy={5} fill="none" r={4} stroke="currentColor" strokeOpacity={0.25} strokeWidth={1.6} />
     <path key="a" d="M5 1a4 4 0 0 1 4 4" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth={1.6} />
   </svg>
