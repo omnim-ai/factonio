@@ -234,6 +234,24 @@ def can_assess(newest_build: Optional[Mapping[str, Any]], *, has_evidence: bool,
         and has_evidence and not unfinished
 
 
+def advisory_only_retry(advisory_ids: Sequence[str], builds: Sequence[Mapping[str, Any]], *, round_passed: bool,
+                        unfinished: Sequence[str], decision: Optional[Mapping[str, Any]]) -> list[str]:
+    """The open advisory ids that would be a requested Retry's only reason, else ``[]``: a non-empty result refuses
+    the Build before the Retry limit, so no Card, assessment or Retry is spent on optional work.
+
+    ``advisory_ids`` are `findings_ledger.open_advisories_only` (empty with any open repair or non-code finding),
+    ``builds`` the Unit's Build Cards oldest first. Independent reasons keep the request: a newest Build round without
+    a governing pass (``round_passed``: `findings_ledger.newest_round_passed`, ``False`` before any Build or Verdict),
+    an unfinished Verify Card (refused by its own guard), or the owner's governing ``decision`` with no Build stamped
+    with it yet.
+    """
+    if not advisory_ids or not round_passed or unfinished:
+        return []
+    if decision is not None and _stamped(builds, decision["id"]) == 0:
+        return []
+    return list(advisory_ids)
+
+
 def assessment_awaiting(card_status: Any) -> str:
     """``owner_decision`` once the assessment Card is ``done``, else ``assessment``."""
     return "owner_decision" if str(card_status or "").strip().lower() == "done" else "assessment"
