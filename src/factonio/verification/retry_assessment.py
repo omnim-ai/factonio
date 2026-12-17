@@ -135,6 +135,18 @@ def _assessment_card(tasks: Sequence[Any], card_id: str) -> Optional[Mapping[str
     return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
 
 
+def assessment_stamps(body: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """The ``(Repository, Workstream, Unit)`` an assessment Card's trusted header is stamped for."""
+    return _one(REPO_LINE_RE, body), _one(_WORKSTREAM_RE, body), parse_unit_slug(body)
+
+
+def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]]) -> bool:
+    """Does a ``done`` Card carry ``decision``'s ``- Amendment for decision:`` stamp?"""
+    return decision is not None and any(
+        isinstance(t, Mapping) and str(t.get("status") or "").strip().lower() == "done"
+        and parse_amendment_stamp(t.get("body")) == decision["id"] for t in tasks)
+
+
 def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
                               tasks: Sequence[Any], runs: Mapping[str, Any]) -> list[str]:
     """Why a ``retry_limit_decision`` row does not authorize Builds of ``unit`` in ``workstream`` of ``repo``
@@ -151,7 +163,7 @@ def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: 
     if card is None:
         return out + [f"{ev['assessment_card_id']} is no assessment Card of Workstream {workstream}"]
     body = card.get("body")
-    stamped = (_one(REPO_LINE_RE, body), _one(_WORKSTREAM_RE, body), parse_unit_slug(body))
+    stamped = assessment_stamps(body)
     if stamped != (repo["repo"], workstream, unit):
         out.append(f"assessment Card {card['id']} is stamped for Repository {stamped[0]!r}, Workstream "
                    f"{stamped[1]!r}, Unit {stamped[2]!r}, not {repo['repo']!r}, {workstream!r}, {unit!r}")

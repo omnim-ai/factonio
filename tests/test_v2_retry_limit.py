@@ -1,0 +1,414 @@
+"""Unit `retry-limit-contract`: the served Retry-limit step of a Unit (`UnitSummaryV2.retry_limit` /
+`UnitDetailV2.retry_limit`), its running header, its inbox item and the owner's `POST /retry-decision`, read through
+the isolated `/api/plugins/factonio` router over real stores (never a live profile)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sys
+import unittest
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import memo  # noqa: E402
+from factonio.projections import retry_limit as rl  # noqa: E402
+from tests.test_findings_ledger import REPO, WS, _register, _seed, card, run  # noqa: E402
+from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
+from tests.test_retry_limit import _cards, _complete, _db, _full_fix, _rows, at_limit, item  # noqa: E402
+from tests.test_v2_workstreams import API, _client  # noqa: E402
+
+SLUG = REPO.replace("/", "-")
+CHOICES = ("Choose one more Build", "Choose a different approach", "Choose a Specification change",
+           "Choose a verification fix")
+
+
+@contextlib.contextmanager
+def _home() -> Iterator[Any]:
+    memo.clear()
+    with isolated_hermes_home() as home:
+        _register(home, max_retries=1)
+        yield home
+    memo.clear()
+
+
+def _set(card_id: str, status: str, *, started: Optional[float] = None) -> None:
+    with contextlib.closing(_db()) as conn, conn:
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
+        if started is not None:
+            conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at) VALUES (?, 'factonio', "
+                         "'running', ?)", (card_id, started))
+
+
+class _Api:
+    def __init__(self) -> None:
+        self.plugin_api, self.client = _client()
+
+    def detail(self) -> dict[str, Any]:
+        memo.clear()
+        res = self.client.get(f"{API}/v2/workstreams/{WS}")
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    def unit(self) -> dict[str, Any]:
+        units = self.detail()["units"]
+        stepped = [u for u in units if u["retry_limit"] is not None]
+        assert len(stepped) <= 1, stepped
+        return stepped[0] if stepped else units[0]
+
+    def summary_unit(self) -> dict[str, Any]:
+        memo.clear()
+        res = self.client.get(f"{API}/v2/workstreams")
+        assert res.status_code == 200, res.text
+        return next(w for w in res.json()["workstreams"] if w["workstream"] == WS)["units"][0]
+
+    def inbox(self) -> list[dict[str, Any]]:
+        memo.clear()
+        res = self.client.get(f"{API}/v2/inbox")
+        assert res.status_code == 200, res.text
+        return [i for i in res.json()["items"] if i["kind"] == "retry_limit_decision"]
+
+    def post(self, body: Any, **kw: Any) -> Any:
+        return self.client.post(f"{API}/retry-decision", json=body, **kw)
+
+
+def _assessed(tools: dict[str, Any], **kw: Any) -> str:
+    at_limit(**kw)
+    out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Again", body="Fix",
+                     unit=kw.get("unit", "u1"))
+    return str(out["retry_limit"]["assessment_task_id"])
+
+
+def _pins(action: dict[str, Any], why: str = "All findings are covered.") -> dict[str, Any]:
+    return {**action["pins"], "why": why, "confirmed": True}
+
+
+class TestRetryLimitStates(unittest.TestCase):
+    def test_verify_then_not_started_serve_quiet_words_and_reads_create_no_card(self):
+        api = _Api()
+        with _home():
+            at_limit(newest_status="running")
+            unit = api.unit()
+            self.assertEqual(unit["retry_limit"], {
+                "state": "verify", "status": "pending", "label": "If this round is rejected",
+                "sentence": "The last Retry the limit allows. If it is rejected, the assessment runs, then you decide.",
+                "featured": False, "assessment": None, "decision": None, "amendment": None})
+        with _home():
+            at_limit()
+            before = set(_cards())
+            for _ in range(3):
+                unit = api.unit()
+            summary = api.summary_unit()
+            self.assertEqual(set(_cards()), before)
+            self.assertEqual(_rows("spawn_assessment"), [])
+            self.assertEqual(summary["retry_limit"], {
+                "state": "not_started", "status": "pending", "label": "Not started",
+                "sentence": "It starts when the orchestrator next asks for a Build. No Build starts until it finishes "
+                            "and you decide.", "featured": True})
+            self.assertEqual({k: unit["retry_limit"][k] for k in rl.SUMMARY_KEYS}, summary["retry_limit"])
+            self.assertEqual((unit["retry_limit"]["assessment"], unit["need"]), (None, None))
+            self.assertNotIn("record_retry_decision", {a["kind"] for a in unit["actions"]})
+            self.assertEqual(api.inbox(), [])
+
+    def test_assessment_queued_running_and_blocked_are_handled_and_only_running_is_live(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            unit = api.unit()
+            self.assertEqual((unit["retry_limit"]["state"], unit["retry_limit"]["status"], unit["retry_limit"]["label"]),
+                             ("assessment", "pending", "Queued"))
+            self.assertEqual(unit["retry_limit"]["assessment"]["card"]["id"], card_id)
+            self.assertIsNone(unit["retry_limit"]["assessment"]["outcome"])
+            self.assertNotEqual(unit["badge"], "Assessing")
+            [item_] = api.inbox()
+            self.assertEqual((item_["needs_you"], item_["lane"], item_["actions"], item_["card_id"]),
+                             (False, "handled", [], card_id))
+            self.assertEqual(item_["lane_reason"], rl.LANE_REASONS["pending"])
+            _set(card_id, "running", started=1_790_000_000.0)
+            unit = api.unit()
+            self.assertEqual((unit["state"], unit["activity"], unit["badge"], unit["tone"]),
+                             ("running", "running", "Assessing", None))
+            self.assertEqual(unit["live_anchors_ms"], [1_790_000_000_000])
+            self.assertEqual(unit["active_seconds"], 0)
+            self.assertEqual(unit["retry_limit"]["label"], "Running")
+            self.assertIn("reviews why 1 Retries did not pass", unit["retry_limit"]["sentence"])
+            self.assertEqual(api.inbox()[0]["lane_reason"], rl.LANE_REASONS["running"])
+            _set(card_id, "blocked")
+            unit = api.unit()
+            self.assertEqual((unit["retry_limit"]["status"], unit["retry_limit"]["label"]), ("warn", "Blocked"))
+            self.assertNotEqual(unit["badge"], "Assessing")
+            self.assertEqual(api.inbox()[0]["lane_reason"],
+                             "The Retry assessment is blocked. You decide what happens next when it finishes.")
+
+
+class TestOwnerDecision(unittest.TestCase):
+    def test_a_done_assessment_asks_the_owner_with_four_served_choices(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            _complete(card_id, _full_fix(card_id))
+            unit = api.unit()
+            limit = unit["retry_limit"]
+            self.assertEqual((limit["state"], limit["status"], limit["label"], limit["featured"]),
+                             ("owner_decision", "warn", "Recommends one more Build", True))
+            self.assertEqual(limit["sentence"], "It lists 1 violations for that Build to fix. No Build starts until "
+                                                "you decide.")
+            self.assertEqual((limit["assessment"]["outcome"], limit["assessment"]["outcome_label"],
+                              limit["assessment"]["after_round"]), ("complete_fix", "One more Build", 2))
+            acts = [a for a in unit["actions"] if a["kind"] == "record_retry_decision"]
+            self.assertEqual([a["label"] for a in acts], list(CHOICES))
+            self.assertTrue(all(a["enabled"] and a["endpoint"] == "/retry-decision" and a["confirmation"] == "confirm"
+                                and not a["accepts_idempotency_key"] for a in acts))
+            self.assertEqual(acts[0]["pins"], {"repo": SLUG, "workstream": WS, "unit": "u1",
+                                               "assessment_card_id": card_id, "choice": "complete_fix"})
+            self.assertEqual(acts[0]["inputs"], [{"name": "why", "label": "Why", "type": "multiline", "required": True,
+                                                  "max_length": 4000}])
+            [item_] = api.inbox()
+            self.assertEqual((item_["needs_you"], item_["lane"], item_["sentence"], item_["card_id"]),
+                             (True, "needs_you", "Retry limit: choose what happens next", card_id))
+            self.assertEqual(item_["actions"], acts)
+            brief = item_["intervention"]
+            self.assertEqual((brief["type"], brief["headline"], brief["options"], brief["recommendation"]),
+                             ("decision", rl.HEADLINE, [], {"option_id": "complete_fix", "why": "do it"}))
+            self.assertEqual(brief["why"], "Round 2 was rejected after 1 Retries; the Retry limit is 1 Retries.")
+            self.assertEqual(unit["need"], {"item_id": item_["id"], "kind": "retry_limit_decision"})
+            self.assertEqual(unit["activity"], "needs_you")
+            memo.clear()
+            tax = api.client.get(f"{API}/v2/meta/taxonomy").json()["inbox_kinds"]
+            self.assertIn({"code": "retry_limit_decision", "label": "Retry-limit decision"}, tax)
+
+    def test_post_records_one_human_decision_then_conflicts_and_reads_reflect_it(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            _complete(card_id, _full_fix(card_id))
+            acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+            before = set(_cards())
+            res = api.post(_pins(acts[0]))
+            self.assertEqual(res.status_code, 201, res.text)
+            body = res.json()
+            self.assertEqual({k: body[k] for k in ("ok", "choice", "assessment_card_id", "workstream", "unit")},
+                             {"ok": True, "choice": "complete_fix", "assessment_card_id": card_id, "workstream": WS,
+                              "unit": "u1"})
+            rows = _rows("retry_limit_decision")
+            self.assertEqual([(r["id"], r["actor"], r["why"]) for r in rows],
+                             [(body["decision_id"], "human", "All findings are covered.")])
+            again = api.post(_pins(acts[3]))
+            self.assertEqual((again.status_code, again.json()["detail"]["code"]), (409, "conflict"))
+            self.assertEqual(len(_rows("retry_limit_decision")), 1)
+            limit = api.unit()["retry_limit"]
+            self.assertEqual((limit["state"], limit["status"], limit["label"]),
+                             ("build_allowed", "pass", "You chose: one more Build"))
+            self.assertEqual(limit["sentence"], "This is the one Build your decision allows. It must fix all 1 listed "
+                                                "violations.")
+            self.assertEqual((limit["decision"]["id"], limit["decision"]["choice_label"], limit["decision"]["why"]),
+                             (body["decision_id"], "One more Build", "All findings are covered."))
+            self.assertIsInstance(limit["decision"]["decided_ms"], int)
+            self.assertEqual(limit["assessment"]["card"]["id"], card_id)
+            self.assertEqual(api.inbox(), [])
+            self.assertEqual(set(_cards()), before)
+            trail = api.client.get(f"{API}/v2/trail").json()
+            self.assertEqual([(i["id"], i["actor_kind"]) for i in trail["items"] if i["code"] == "retry_limit_decision"],
+                             [(body["decision_id"], "human")])
+
+    def test_refusals_write_nothing(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            pins = {"repo": SLUG, "workstream": WS, "unit": "u1", "assessment_card_id": card_id,
+                    "choice": "complete_fix", "why": "w", "confirmed": True}
+            self.assertEqual(api.post(pins).status_code, 422)  # not done yet: refused, not a conflict
+            _complete(card_id, _full_fix(card_id))
+            bad = ({**pins, "confirmed": False}, {**pins, "why": "  "}, {**pins, "choice": "retry"},
+                   {k: v for k, v in pins.items() if k != "unit"}, {**pins, "actor": "human"},
+                   {**pins, "idempotency_key": "k"}, {**pins, "unit": "u2"}, {**pins, "assessment_card_id": "t_b2"},
+                   {**pins, "repo": "unregistered"}, {**pins, "why": "x" * 4001}, {**pins, "workstream": "../x"},
+                   {**pins, "unit": 7}, [pins], {**pins, "why": "a\x00b"})
+            for body in bad:
+                with self.subTest(body=body):
+                    res = api.post(body)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+            self.assertEqual(api.client.post(f"{API}/retry-decision", content=b"{").status_code, 422)
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                res = api.post(pins)
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"))
+            self.assertEqual(_rows("retry_limit_decision"), [])
+            self.assertEqual(api.unit()["retry_limit"]["state"], "owner_decision")
+
+    def test_simultaneous_confirmations_record_exactly_one_decision(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            _complete(card_id, {"outcome": "different_approach", "why": "w", "recommendation": "r"})
+            acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+            with ThreadPoolExecutor(4) as pool:
+                codes = sorted(pool.map(lambda a: api.post(_pins(a)).status_code, [acts[1], acts[2], acts[3]] * 2))
+            self.assertEqual(codes, [201, 409, 409, 409, 409, 409])
+            self.assertEqual(len(_rows("retry_limit_decision")), 1)
+
+    def test_a_different_approach_without_inventory_disables_only_one_more_build(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            _complete(card_id, {"outcome": "different_approach", "why": "w", "recommendation": "r",
+                                "inventory": [item("t_c1#1")]})
+            unit = api.unit()
+            acts = [a for a in unit["actions"] if a["kind"] == "record_retry_decision"]
+            self.assertEqual([a["enabled"] for a in acts], [False, True, True, True])
+            self.assertEqual(acts[0]["disabled_reason"], "One more Build cannot be chosen: the assessment lists no "
+                                                         "complete fix inventory.")
+            self.assertEqual((unit["retry_limit"]["label"], unit["retry_limit"]["sentence"]),
+                             ("Recommends a different approach", "No Build starts until you decide."))
+            self.assertEqual(unit["retry_limit"]["assessment"]["inventory"], [])
+            self.assertTrue(api.inbox()[0]["needs_you"])
+            self.assertEqual(api.post(_pins(acts[0])).status_code, 422)
+
+    def test_an_unusable_result_offers_no_choice_and_no_need(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            _complete(card_id, {"outcome": "complete_fix", "why": "w", "recommendation": "r <b>x</b>"})
+            unit = api.unit()
+            limit = unit["retry_limit"]
+            self.assertEqual((limit["state"], limit["label"], limit["sentence"]),
+                             ("owner_decision", "Finished without a usable result", "No choice can be recorded from it."))
+            self.assertEqual({k: limit["assessment"][k] for k in ("outcome", "why", "recommendation", "inventory")},
+                             {"outcome": None, "why": None, "recommendation": None, "inventory": []})
+            acts = [a for a in unit["actions"] if a["kind"] == "record_retry_decision"]
+            self.assertEqual(len(acts), 4)
+            self.assertTrue(all(not a["enabled"] and "without a usable result" in a["disabled_reason"] for a in acts))
+            self.assertEqual((api.inbox(), unit["need"]), ([], None))
+
+
+class TestDecidedStates(unittest.TestCase):
+    def _decided(self, api: _Api, tools: dict[str, Any], choice: int, meta: dict[str, Any]) -> tuple[str, str]:
+        card_id = _assessed(tools)
+        _complete(card_id, meta)
+        acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+        res = api.post(_pins(acts[choice]))
+        self.assertEqual(res.status_code, 201, res.text)
+        return card_id, res.json()["decision_id"]
+
+    def test_verification_fix_stops_the_unit_waiting_without_a_need(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            self._decided(api, tools, 3, {"outcome": "verification_problem", "why": "w", "recommendation": "r"})
+            unit = api.unit()
+            self.assertEqual({k: unit["retry_limit"][k] for k in ("state", "status", "label", "featured")},
+                             {"state": "stopped", "status": "skipped", "label": "You chose: a verification fix",
+                              "featured": True})
+            self.assertEqual((unit["activity"], unit["need"]), ("waiting", None))
+            self.assertEqual(unit["retry_limit"]["decision"]["choice_label"], "A verification fix")
+
+    def test_a_specification_change_waits_for_its_amendment_then_allows_a_fresh_limit(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            _, decision_id = self._decided(api, tools, 2, {"outcome": "spec_conflict", "why": "w",
+                                                           "recommendation": "r"})
+            limit = api.unit()["retry_limit"]
+            self.assertEqual((limit["state"], limit["label"], limit["amendment"]),
+                             ("amendment", "You chose: a Specification change", None))
+            amend = card("t_am", "build", 20, status="todo")
+            amend.update(title="[define] [amend] x", skills=json.dumps(["factonio:define"]),
+                         body=f"## Factonio Define Card\n- Amendment for decision: `{decision_id}`\n\n## Brief\nx\n")
+            _seed([amend], {})
+            _set("t_am", "running", started=1_790_000_100.0)
+            unit = api.unit()
+            self.assertEqual((unit["badge"], unit["state"], unit["tone"], unit["live_anchors_ms"]),
+                             ("Amending", "running", None, [1_790_000_100_000]))
+            self.assertEqual(unit["retry_limit"]["amendment"]["id"], "t_am")
+            _complete("t_am", {})
+            unit = api.unit()
+            self.assertEqual((unit["retry_limit"]["state"], unit["retry_limit"]["label"], unit["retry_limit"]["sentence"]),
+                             ("build_allowed", "You chose: a Specification change",
+                              "The amendment is done. Builds run again with a fresh limit of 1 Retries."))
+            self.assertNotEqual(unit["badge"], "Amending")
+
+    def test_the_spent_complete_fix_build_reads_build_allowed_until_assessable_then_not_started(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            _complete(card_id, _full_fix(card_id))
+            acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+            decision_id = api.post(_pins(acts[0])).json()["decision_id"]
+            build = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Fix", body="Fix",
+                               unit="u1")
+            self.assertIs(build["ok"], True, build)
+            limit = api.unit()["retry_limit"]
+            self.assertEqual((limit["state"], limit["label"], limit["assessment"]["after_round"]),
+                             ("build_allowed", "You chose: one more Build", 2))
+            self.assertEqual(limit["decision"]["id"], decision_id)
+            _complete(build["task_id"], {"pr_number": 7, "repo": REPO, "head_sha": "3" * 40})
+            verify = card("t_c3", "code", 9)
+            verify["parents"] = (build["task_id"],)
+            _seed([verify], {"t_c3": [run("reject", ["again"], head_sha="3" * 40)]})
+            limit = api.unit()["retry_limit"]
+            self.assertEqual((limit["state"], limit["assessment"], limit["decision"]), ("not_started", None, None))
+
+
+class TestImplicitUnitAndScrub(unittest.TestCase):
+    def test_the_implicit_unit_is_served_and_posts_a_null_unit(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools, unit=None)
+            _complete(card_id, _full_fix(card_id))
+            acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+            self.assertIsNone(acts[0]["pins"]["unit"])
+            res = api.post(_pins(acts[1]))
+            self.assertEqual(res.status_code, 201, res.text)
+            self.assertNotIn("unit", res.json())
+            self.assertEqual(api.unit()["retry_limit"]["state"], "amendment")
+
+    def test_untrusted_text_is_folded_withheld_capped_and_never_silently_cut(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id = _assessed(tools)
+            meta = _full_fix(card_id)
+            rows = [item(*meta["inventory"][0]["finding_ids"], location=f"a{n}.py:1") for n in range(13)]
+            rows[1]["violation"] = "see /x/plugin-data/factonio/runs/ws/holdout/u1/login.md"
+            rows[2]["fix"] = "<script>alert(1)</script>"
+            _complete(card_id, {**meta, "why": "line one\n\n   line two", "recommendation": "r" * 700,
+                                "inventory": rows})
+            assessment = api.unit()["retry_limit"]["assessment"]
+            self.assertEqual(assessment["why"], "line one line two")
+            self.assertEqual(len(assessment["recommendation"]), 600)
+            self.assertEqual(len(assessment["inventory"]), 12)
+            self.assertTrue(assessment["text_truncated"])
+            self.assertNotIn("holdout", json.dumps(assessment))
+            self.assertEqual(assessment["inventory"][2]["fix"], "<script>alert(1)</script>")
+            self.assertIn("13 violations", api.unit()["retry_limit"]["sentence"])
+
+
+class TestOwnerSurfaces(unittest.TestCase):
+    def test_every_owner_surface_refusal_names_the_dashboard(self):
+        from factonio.entrypoints import agent_tools_retry
+        from factonio.orchestrator import retry_limit
+
+        self.assertIn("the dashboard", retry_limit.OWNER_SURFACES)
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), \
+                self.assertRaisesRegex(PermissionError, "the dashboard"):
+            retry_limit.record_retry_decision(REPO, WS, "u1", "t_x", "complete_fix", "w", actor="cli")
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), \
+                self.assertRaisesRegex(PermissionError, "the dashboard"):
+            agent_tools_retry.record_approved_decision({}, lambda _k: True)
+        blocked = agent_tools_retry.retry_decision_gate(None, {}, approvals_off=True, yolo=False,
+                                                        interactive_human=False, register=lambda *_: None)
+        self.assertIn("the dashboard", blocked["message"])
+        self.assertIn("the dashboard", retry_limit._refusal_message("u1", "r", {
+            "awaiting": "owner_decision", "assessment_task_id": "t_as", "retries_used": 1, "max_retries": 1}))
+        for doc in ("docs/cli-and-tools.md", "docs/pipeline.md", "docs/ARCHITECTURE.md",
+                    "skills/orchestrator/references/workflow-reference.md"):
+            with self.subTest(doc=doc):
+                self.assertTrue("POST /retry-decision" in (PLUGIN_ROOT / doc).read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

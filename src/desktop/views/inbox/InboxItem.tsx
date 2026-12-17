@@ -3,7 +3,7 @@ import type { RefObject } from 'react'
 import { useFocusWhen } from '../../api/host'
 import { inboxItemHref, itemHref, pageHref } from '../../api/routes'
 import { host } from '../../api/runtime'
-import { actionId } from '../../api/actions'
+import { actionId, rowActions } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
 import type { Lane } from '../../api/lanes'
 import { taxonomyLabel } from '../../api/v2'
@@ -158,7 +158,7 @@ export type ShowUnit = (workstream: string, unitKey: string) => void
 const onRow = (): readonly ActionV2[] => []
 /** In the rail a needs-you item's served actions sit on its closed row and, opened, in its card after the brief (one
  * owner at a time); other lanes act in `Work`. */
-const railActions = (item: InboxItemV2): readonly ActionV2[] => (laneOf(item) === 'needs_you' ? item.actions : [])
+const railActions = (item: InboxItemV2): readonly ActionV2[] => (laneOf(item) === 'needs_you' ? rowActions(item.actions) : [])
 
 /** The rail item's expanded body: its intervention card (the rail variant: its actions after the brief, no draft
  * outside Needs you; opening it reads its detail; a reveal's `focus` goes to its first draft, else its first action),
@@ -178,7 +178,7 @@ function RailDetail({ ctx, item, onShowUnit, focus }: { ctx: PluginContext; item
 }
 
 /** With any served action, the item has an action control to focus (draft buttons sit in the opened item). */
-const hasActionControl = (item: InboxItemV2) => item.actions.length > 0
+const hasActionControl = (item: InboxItemV2) => rowActions(item.actions).length > 0
 /** In the rail only a closed needs-you row shows its actions (opened, its card does; maintenance actions live in
  * `Work`). */
 const showsActions = (item: InboxItemV2, rail: boolean, open: boolean) => !rail || (laneOf(item) === 'needs_you' && !open)
@@ -197,7 +197,7 @@ function ItemActions({ ctx, item, rail, focus }: ActionsProps) {
   const density = rail ? 'compact' : 'regular'
   const target = rail ? item.title : undefined
   return <div className="fc2-item-act">
-    {item.actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
+    {rowActions(item.actions).map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
   </div>
 }
 

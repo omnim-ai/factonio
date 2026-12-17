@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..metrics.workstream_summary import dissent_lead, verdict_tone
-from . import actions, interventions, taxonomy
+from . import actions, interventions, retry_limit, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
@@ -39,6 +39,7 @@ SENTENCES: dict[str, str] = {
     "audit_finding": "The trail audit flagged this decision; add evidence to close it.",
     "specialist_rejection": "A required specialist reviewer rejected this unit or was inconclusive; countersign the "
                             "failing reviews to accept them.",
+    "retry_limit_decision": "Retry limit: choose what happens next",
 }
 CLOSED_REASON = "The workstream is closed."
 IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
@@ -155,15 +156,39 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], common: Mapping[str, Any]
+               ) -> list[Item]:
+    """The Unit's ``retry_limit_decision`` item (Design §8.5) from its `retry_limit.unit_views` item ``facts``: while
+    the assessment runs, is queued or blocked a ``handled`` item without actions; once it is done, a needs-you
+    decision with the four ``record_retry_decision`` actions when one is enabled; else none."""
+    acts = [a for a in unit["actions"] if a["kind"] == "record_retry_decision"]
+    state = (facts or {}).get("state")
+    if facts is None or (state == "owner_decision" and not any(a["enabled"] for a in acts)):
+        return []
+    ident, reason = (common["workstream"], unit["key"], facts["card_id"]), retry_limit.LANE_REASONS[facts["status"]]
+    kw = {**common, "card_id": facts["card_id"], "created_ms": facts["created_ms"] or common["created_ms"]}
+    if state != "owner_decision":
+        item = make_item("retry_limit_decision", ident, lane="handled", lane_reason=reason, context=reason, **kw)
+        return [{**item, "sentence": reason}]
+    item = make_item("retry_limit_decision", ident, context=common["title"], actions_=acts,
+                     reason=SENTENCES["retry_limit_decision"], **kw)
+    why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
+    brief = {**item["intervention"], "type": "decision", "headline": retry_limit.HEADLINE,
+             "who_can_act": retry_limit.WHO_CAN_ACT, "options": [],
+             "why": f"{why} after {facts['used']} Retries; the Retry limit is {facts['limit']} Retries.",
+             "recommendation": {"option_id": facts["outcome"], "why": facts["recommendation"]}}
+    return [{**item, "intervention": brief}]
+
+
 def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
-               roots: Sequence[str] = ()) -> list[Item]:
+               roots: Sequence[str] = (), retry: Optional[Mapping[str, Any]] = None) -> list[Item]:
     """``publish_change`` (a publishable unit), ``land_change`` (an enabled land action: verified, Merge Gate green at
     head, policy ``ask``), ``review_rejection`` (a countersign action, in its `rejection_lane`: while a Build retry
     runs, its disabled reason is the retry context and sentence) and ``specialist_rejection`` (the served
     ``countersign_specialists`` action of its ``specialist_review``, in the same lanes; pending reviews have none)."""
     ident = (detail["workstream"], unit["key"])
     common: dict[str, Any] = {**base, "unit_key": unit["key"], "created_ms": _unit_ms(unit), "title": unit["title"], "roots": roots}
-    out = []
+    out = retry_item(unit, retry, common)
     if unit["state"] == "human":
         out.append(make_item("publish_change", ident, context=detail["title"], reason=PUBLISH_REASON,
                              actions_=_of_kind(unit, "publish_change"), **common))
@@ -231,7 +256,7 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
                              unit_key=card["unit_key"], card_id=card["card_id"], created_ms=card["created_ms"],
                              roots=roots, **base))
     for unit in detail["units"]:
-        out += unit_items(unit, detail, base, roots)
+        out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]))
     if facts.get("closed") is True:
         return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                 for i in out]
@@ -253,7 +278,7 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
     items = order_items(workstream_items(view, roots))
     needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
-    for item in items:
+    for item in sorted(items, key=lambda i: i["kind"] != "retry_limit_decision"):  # stable: the Retry item leads
         if item["unit_key"] is not None:
             units.setdefault(item["unit_key"], item)
     loose = [i for i in needs if i["unit_key"] is None]

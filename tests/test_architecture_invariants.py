@@ -1003,7 +1003,8 @@ class TestPureCore(unittest.TestCase):
 # `/v2` read models never write, spawn or kick: `projections/*` and every `@router.get("/v2...")` route (with the
 # dashboard helpers it reaches) neither import the background refresh / drain workers nor name a write or kick callee.
 V2_FORBIDDEN_IMPORTS = ("repos.gate_refresh", "summaries.worker")
-_V2_DENIED_NAMES = frozenset({"refresh_change_gate", "record_transition", "audit_harness", "approve_harness"})
+_V2_DENIED_NAMES = frozenset({"refresh_change_gate", "record_transition", "audit_harness", "approve_harness",
+                              "guard_retry_limit"})  # the Build guard spawns the assessment Card
 _V2_DENIED_PREFIXES = ("kick_", "log_decision", "enqueue")
 
 
@@ -1347,7 +1348,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation",
               "v2_taxonomy", "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
               "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause",
-              "v2_retry_history", "v2_retry_rounds"),
+              "v2_retry_history", "v2_retry_rounds", "v2_retry_limit"),
     **_domain("desktop-ui", "desktop_plugin", "desktop_rail_chromium", "desktop_insights_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),

@@ -10,6 +10,12 @@ import type { V2ClientError } from './v2'
 
 export type InputValues = Readonly<Record<string, string>>
 
+/** Kinds only the dashboard Inspector renders (the owner's Retry-limit decision): never on the rail or an inbox row,
+ * whatever generic list serves them. Placement is never authorization: the server revalidates every POST. */
+export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
+/** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS` dropped). */
+export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.filter(a => !INSPECTOR_ONLY_ACTIONS.has(a.kind))
+
 export type ActionOutcome =
   | { readonly ok: true; readonly result: unknown }
   | { readonly ok: false; readonly error: V2ClientError; readonly fields?: Readonly<Record<string, string>> }

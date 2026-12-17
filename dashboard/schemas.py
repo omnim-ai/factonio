@@ -35,7 +35,8 @@ __all__ = [
     "InterventionConditionV2", "InterventionParkedV2", "InterventionResponseV2", "InterventionV2",
     "InterventionMessageV2", "InterventionAttemptV2", "InterventionEvidenceV2", "InterventionRunV2",
     "InterventionCommentV2", "InterventionClosedV2", "InterventionPriorDecisionV2", "InterventionPriorV2",
-    "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse",
+    "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
+    "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -81,7 +82,7 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
 
 
 InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
-                      "publish_change", "audit_finding", "specialist_rejection"]
+                      "publish_change", "audit_finding", "specialist_rejection", "retry_limit_decision"]
 InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
@@ -477,11 +478,13 @@ UnitStageV2 = Literal["build", "mechanical_verification", "ai_verification", "me
 MergeStateV2 = Literal["not_started", "checking", "held", "ready", "merged"]
 UnitActivityV2 = Literal["needs_you", "attention", "running", "waiting", "queued", "merged", "closed"]
 UnitBadgeV2 = Literal["Queued", "Building", "Verifying", "Rejected", "Inconclusive", "Blocked", "Needs reply",
-                      "Ready to publish", "Checking", "Held", "Ready to merge", "Merged", "Closed"]
+                      "Ready to publish", "Checking", "Held", "Ready to merge", "Merged", "Closed", "Assessing", "Amending"]
 _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_gate")
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
-if TYPE_CHECKING: from dashboard.schemas_history import CardV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetrySummaryV2, RoundV2
+if TYPE_CHECKING:
+    from dashboard.schemas_history import (CardV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2,
+                                           RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 
 
@@ -596,6 +599,7 @@ class UnitSummaryV2(_UnitFieldsV2):
     active_seconds: Optional[int]  # the detail's timers: live = active_seconds + sum((now - a) / 1000); null: no clock
     live_anchors_ms: list[int]
     need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
+    retry_limit: Optional[RetryLimitV2] = None  # null under the limit without a decision, merged or closed
 
     @model_validator(mode="after")
     def _line(self) -> "UnitSummaryV2":
@@ -774,6 +778,7 @@ class UnitDetailV2(_UnitFieldsV2):
     status_line: str  # the served phase sentence (non-blank, <= 80 chars), the unit summary's own
     need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
     specialist_review: Optional[SpecialistReviewV2] = None  # null when nothing applies; absent from an older backend
+    retry_limit: Optional[RetryLimitDetailV2] = None  # the Retry-limit step; absent from an older backend
 
     @model_validator(mode="after")
     def _consistent(self) -> "UnitDetailV2":
@@ -861,7 +866,7 @@ class InterventionV2(_Wire):
         ids, rec = [o.id for o in self.options], self.recommendation
         if (self.provenance == "unavailable") != (self.unavailable_reason is not None) or len(ids) != len(set(ids)) \
                 or sum(o.recommended for o in self.options) > 1 or len({r.id for r in self.responses}) != len(self.responses) \
-                or (rec is not None and rec.option_id is not None and rec.option_id not in ids) or sum(r.generic for r in self.responses) > 1:
+                or (rec is not None and rec.option_id is not None and rec.option_id not in ids and ids) or sum(r.generic for r in self.responses) > 1:
             raise ValueError("unavailable_reason iff unavailable; unique option and response ids; one recommended option; one generic response at most")
         return self
 
@@ -908,6 +913,11 @@ class InboxItemV2(_Wire):
 
     @model_validator(mode="after")
     def _reason_line(self) -> "InboxItemV2":
+        rec, iv = (self.intervention.recommendation, self.intervention) if self.intervention else (None, None)
+        if iv is not None and rec is not None and rec.option_id is not None and not iv.options and not (
+                self.kind == "retry_limit_decision" and any(a.kind == "record_retry_decision" and a.pins.get("choice")
+                                                            == rec.option_id for a in self.actions)):
+            raise ValueError("a recommendation outside the options is only a Retry-limit decision's served choice")
         if self.reason is not None:
             _non_blank(self.reason, "reason")
             if self.lane != "needs_you" or len(self.reason) > STATUS_LINE_MAX:

@@ -114,6 +114,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "record_decision": ("POST", "/trail/decisions"),
     "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),
     "repo_settings": ("PATCH", "/repos/{slug}"),
+    "retry_decision": ("POST", "/retry-decision"),
     "trail_audit": ("GET", "/trail/audit"),
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_done": ("POST", "/workstreams/{workstream}/done"),
@@ -978,6 +979,23 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     except _control_actions.RecheckRefused as exc:
         raise _v2_error(exc.status, exc.code, exc.message) from None
     return _v2_public(_schemas.InterventionRecheckResponse, body)
+
+
+@router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{
+    code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}})
+def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)):
+    """The owner's one Retry-limit decision on a done assessment Card (`record_retry_decision`, actor ``human``):
+    exactly the served ``record_retry_decision`` pins plus ``why`` and ``confirmed: true``. ``201`` the recorded
+    decision; ``403`` worker (checked first), ``409`` already decided, ``422`` malformed / unconfirmed / stale /
+    misbound / refused, ``503`` store unavailable. Nothing is written on any refusal; it never spawns a Card."""
+    _v2_query(request, ())
+    if _config.in_worker_context():
+        raise _v2_error(403, "forbidden", _v2_writes.RETRY_OWNER_ONLY)
+    with _as_v2_error():
+        args = _v2_writes.retry_decision_request(_validation.require_json_object(payload))
+        body = _v2_writes.record_retry_decision(args, _v2_error)
+    model = _schemas.RetryDecisionResponseV2.model_validate(_validation.scrub_public(body))
+    return model.model_dump(mode="json", exclude_unset=True)
 
 
 @router.get("/v2/workstreams/{workstream}", responses=_v2_openapi(_schemas.WorkstreamDetailResponse))

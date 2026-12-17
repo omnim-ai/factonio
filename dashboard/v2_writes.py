@@ -1,9 +1,11 @@
-"""Strict `POST /v2/trail/decisions` body validation (v1 `HTTPException`s; the route maps them to the `/v2` envelope)."""
+"""Strict `POST /v2/trail/decisions` and `POST /retry-decision` body validation (v1 `HTTPException`s; the routes map
+them to the `/v2` envelope) and the owner's Retry-limit decision write (`record_retry_decision`)."""
 
 from __future__ import annotations
 
 import importlib
-from typing import Any, Optional
+import sqlite3
+from typing import Any, Callable, Optional
 
 from fastapi import Request
 
@@ -11,6 +13,7 @@ from . import bootstrap, validation
 
 _projection_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.ledger")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
+_retry_limit = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry_limit")
 
 
 V2_DECISION_FIELDS = (
@@ -84,3 +87,46 @@ def is_json_media_type(content_type: Optional[str]) -> bool:
     """FastAPI's JSON body rule: no ``Content-Type``, ``application/json`` or ``application/*+json``."""
     media = (content_type or "").split(";", 1)[0].strip().lower()
     return not media or media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
+
+
+RETRY_DECISION_FIELDS = ("repo", "workstream", "unit", "assessment_card_id", "choice", "why", "confirmed")
+RETRY_OWNER_ONLY = "The Retry-limit decision is owner-only: it cannot be recorded from a Factonio worker."
+
+
+def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of a strictly validated `POST /retry-decision` body: exactly the served pins (``unit`` ``null``
+    for the implicit Unit), a non-blank ``why`` of at most 4,000 characters and ``confirmed: true`` (``HTTPException``
+    422 on anything else; nothing is coerced, no actor or idempotency key is accepted)."""
+    if set(body) != set(RETRY_DECISION_FIELDS):
+        raise validation.unprocessable(f"The body takes exactly: {', '.join(RETRY_DECISION_FIELDS)}.")
+    validation.require_confirmed(body)
+    out = {name: validation.require_clean_str(body, name, required=True) for name in ("repo", "assessment_card_id")}
+    out["workstream"] = validation.validate_workstream_slug(body["workstream"])
+    out["unit"] = None if body["unit"] is None else validation.require_clean_str(body, "unit", required=True)
+    choice = body["choice"]
+    if not isinstance(choice, str) or choice not in _retry_limit.OUTCOMES:
+        raise validation.unprocessable(f"choice must be one of {', '.join(_retry_limit.OUTCOMES)}.")
+    out["choice"] = choice
+    out["why"] = validation.require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
+    return out
+
+
+def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
+    """Record the owner's one decision through `orchestrator.retry_limit.record_retry_decision` (actor ``human``; it
+    revalidates the Card, binding and choice and writes at most one row per assessment Card). Refusals write nothing
+    and raise ``error(status, code, message)``: 403 worker, 409 already decided, 422 refused, 503 store unavailable."""
+    validation.registered_repos()  # 503 when repos.json is unreadable, never a "not registered" refusal
+    try:
+        return dict(_retry_limit.record_retry_decision(
+            args["repo"], args["workstream"], args["unit"], args["assessment_card_id"], args["choice"], args["why"],
+            actor="human"))
+    except PermissionError:
+        raise error(403, "forbidden", RETRY_OWNER_ONLY) from None
+    except _retry_limit.RetryDecisionConflict as exc:
+        raise error(409, "conflict", str(exc)) from None
+    except _retry_limit.RetryStoreUnavailable as exc:
+        raise error(503, "store_unavailable", str(exc)) from None
+    except ValueError as exc:
+        raise error(422, "invalid_request", str(exc)) from None
+    except (sqlite3.Error, OSError):
+        raise error(503, "store_unavailable", "trail.db is unavailable: the decision was not recorded.") from None
