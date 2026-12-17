@@ -424,10 +424,10 @@ class TestPerformanceDetailRoute(unittest.TestCase):
     def _relabel(self, dimension: str) -> None:
         """Change one detail-visible input of a scoped contributor, never an observed value (receipt hook facts are
         append-only rows: `test_performance_detail_snapshot_digests_receipt_hook_facts`)."""
-        if dimension == "phase":  # the Code Check repro: a contributing Card's skill
-            with _kanban_conn(self.db) as conn:
-                conn.execute("UPDATE tasks SET skills = ? WHERE id = 't1'", (json.dumps(["factonio:design"]),))
-                conn.execute("INSERT INTO task_events (task_id, run_id, kind, created_at) VALUES ('t1', 1, 'updated', "
+        if dimension == "phase":  # the Code Check repro: a contributing Card's skill (an unobserved run: an observed
+            with _kanban_conn(self.db) as conn:  # run's stored summary would then contradict it and become a gap)
+                conn.execute("UPDATE tasks SET skills = ? WHERE id = 'p1'", (json.dumps(["factonio:design"]),))
+                conn.execute("INSERT INTO task_events (task_id, run_id, kind, created_at) VALUES ('p1', 60, 'updated', "
                              "?)", (int(self.now),))
         elif dimension in ("route", "model"):
             self._sql(store.observations_db_path(), f"UPDATE runs SET {dimension} = 'other' WHERE task_id = 't1'")
@@ -446,6 +446,8 @@ class TestPerformanceDetailRoute(unittest.TestCase):
                  ("route", worker, lambda d: [c["route"] for c in d["contributors"]]),
                  ("model", worker, lambda d: [c["model"] for c in d["contributors"]]),
                  ("card", verify, lambda d: [c["card_id"] for c in d["contributors"]])]
+        _seed_card(self.db, "p1", "ws-api", "acme/api", "factonio:build", [(60, self.base + 60, self.base + 400, False)])
+        memo.clear()  # direct fixture inserts emit no host task events
         for dimension, (metric, start), shown in cases:
             with self.subTest(dimension=dimension):
                 old = self._summary()["performance"]
@@ -482,17 +484,30 @@ class TestPerformanceDetailRoute(unittest.TestCase):
                    [(42, self.base - 900, self.base - 800, False)])
         with _kanban_conn(self.db) as conn:
             conn.execute("UPDATE tasks SET body = '' WHERE id = 'u1'")  # no repository evidence at all
-        _log(_formal_receipt(mechanical=77.0), ws="ws-web", card_id="w1")  # attributed to acme/web
+        _log(_formal_receipt(mechanical=77.0), ws="ws-web", card_id="w1")  # contradicts acme/web: a gap, no value
         _log(_formal_receipt(mechanical=66.0), ws="ws-mixed", card_id="c1")  # conflicting attribution
         _log(_formal_receipt(mechanical=55.0), ws="ws-unproven", card_id="u1")  # unproven attribution
         memo.clear()  # direct fixture inserts emit no host task events
         page = self._detail("mechanical_seconds")
         links = {c["value"]: c["card_id"] for c in page["contributors"]}
-        self.assertEqual(links, {77.0: None, 66.0: None, 55.0: None, 30.0: None, 20.0: "t1"})  # still in scope
+        self.assertEqual(links, {66.0: None, 55.0: None, 30.0: None, 20.0: "t1"})  # still in scope
         for row in page["contributors"]:
             one = self._detail("mechanical_seconds", key=row["key"])
             self.assertEqual(one["contributor"]["card_id"], row["card_id"])
         self.assertEqual(self._card_ids({"range": "24h", "repo": "acme-api"}), {"t1", "t2", None})
+
+    def test_performance_detail_summary_or_receipt_contradicting_the_board_is_a_gap(self):
+        self._sql(store.observations_db_path(), "UPDATE runs SET phase = 'verify-code' WHERE task_id = 't1'")
+        self.assertEqual([c["card_id"] for c in self._detail("output_tokens_per_call")["contributors"]], ["t2"])
+        [run] = [c for c in self._detail("run_seconds")["contributors"] if c["card_id"] == "t1"]
+        self.assertEqual((run["value"], run["phase"], run["route"], run["model"]), (540.0, "build", "unknown", "unknown"))
+        one = self._detail("run_seconds", key=run["key"])
+        self.assertEqual((one["call_state"], one["distributions"], one["tokens_per_second"]), ("unavailable", [], None))
+        self.assertEqual(one["statistics"]["output_tokens_per_call"], None)
+        _log(_formal_receipt(mechanical=44.0), card_id="w1")  # a ws-web Card logged under ws-api
+        wall = self._detail("mechanical_seconds")
+        self.assertEqual([c["value"] for c in wall["contributors"]], [30.0, 20.0])
+        self.assertNotIn("w1", json.dumps(wall))
 
     def test_performance_detail_unknown_or_out_of_scope_contributor_is_404(self):
         web = self._detail("run_seconds", {"range": "24h", "repo": "acme-web"})["contributors"][0]["key"]
