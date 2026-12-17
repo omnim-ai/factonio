@@ -2,7 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, ReactNode } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { INSIGHT_RANGES, navigatePage, pageHref, useRoute } from '../../api/routes'
-import { useState } from '../../api/runtime'
+import { useQueryClient, useState } from '../../api/runtime'
 import { getInsights, getRepos, hasCapability, v2Key } from '../../api/v2'
 import type { InsightsQuery } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
@@ -221,13 +221,19 @@ function ClearFilters({ query, state }: { query: { readonly isError: boolean; re
   return <button type="button" className="fc2-btn fc2-btn--sm" data-action="clear-filters" onClick={() => state.setFilters(ALL)}>{'Show all phases and routes'}</button>
 }
 
-/** Bucket details when advertised: the page's `ctx`, the snapshot a detail 409 quarantined and the summary's one refresh (a stale
- * detail snapshot asks for it). The quarantine lives here, outside every comparison and its fetched navigation. */
+/** Bucket details when advertised: the page's `ctx`, every snapshot a detail read answered 409 and the summary refresh.
+ * Any 409 drops every cached detail (all scopes and snapshots) and refetches every summary before it is used again. */
 function useDetailApi(ctx: PluginContext, status: StatusResponse, query: { readonly refetch?: () => Promise<unknown> }): Omit<DetailApi, 'query'> | null {
-  const [superseded, setSuperseded] = useState<string | null>(null)
+  const client = useQueryClient()
+  const [superseded, setSuperseded] = useState<ReadonlySet<string>>(new Set())
   if (!hasCapability(status, 'v2_insights_detail')) return null
   return {
-    ctx, superseded, supersede: setSuperseded,
+    ctx, superseded,
+    supersede: snapshot => {
+      setSuperseded(s => new Set([...s, snapshot]))
+      client.removeQueries({ queryKey: v2Key('insights-detail') })
+      client.invalidateQueries({ queryKey: v2Key('insights') }).catch(() => undefined)
+    },
     refresh: () => { if (typeof query.refetch === 'function') query.refetch().catch(() => undefined) },
   }
 }

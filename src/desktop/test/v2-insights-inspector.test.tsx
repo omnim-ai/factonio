@@ -315,6 +315,38 @@ describe('Insights inline comparison', () => {
     }
   }
 
+  for (const field of ['phase', 'route'] as const) {
+    for (const mode of ['cursor', 'contributor', 'first page'] as const) {
+      test(`a ${mode} 409 in scope A, then another in ${field} scope B: back in A its cached pages stay hidden, with no Refresh`, () => {
+        let snapshot = 'p1.a'
+        const stale = (q: Q) => (mode === 'cursor' ? q['cursor'] === 'c1' : mode === 'contributor' ? q['key'] === 'k00' : q['start_ms'] === DAILY[2]!.start_ms)
+        v2Env(q => (stale(q) ? fail(409, 'stale_snapshot', 'stale') : served(q)), { summary: () => ok(summary(snapshot)) })
+        const m = mount()
+        const scope = (value: string, snap: string) => {
+          snapshot = snap
+          ;(get(m.at(), byAttr('name', field)).props['onChange'] as (e: unknown) => void)({ target: { value } })
+        }
+        const goStale = () => {
+          click(hit(m.at(), 'output_tokens_per_call', 3)) // a successful first page, cached before the 409
+          click(hit(m.at(), 'output_tokens_per_call', 2))
+          if (mode === 'cursor') click(act(m.at(), 'detail-next'))
+          if (mode === 'contributor') click(get(crow(m.at(), 'k00'), n => n.type === 'button'))
+          expect(get(panel(m.at()), byAttr('data-state', 'stale')).props['role']).toBe('status')
+        }
+        goStale()
+        // Any 409 drops every cached detail and refetches every summary before use.
+        expect([m.client.removed, m.client.invalidated]).toEqual([['factonio/v2/insights-detail'], ['factonio/v2/insights']])
+        scope(field === 'phase' ? 'build' : 'anthropic', 'p1.b')
+        goStale()
+        expect(m.client.removed.length).toBe(2)
+        scope('', 'p1.a')
+        click(hit(m.at(), 'output_tokens_per_call', 3))
+        const tree = m.at()
+        expect([findAll(tree, hasCls('fc2-ins-crow')).length, get(panel(tree), byAttr('data-state', 'stale')).props['role'], detailQueries(), refetches]).toEqual([0, 'status', [], 0])
+      })
+    }
+  }
+
   test('late replies never replace a newer selection or scope: each read is keyed by scope, snapshot, metric and point', () => {
     v2Env(q => (q['start_ms'] === DAILY[3]!.start_ms ? LOADING : served(q)))
     const m = mount()

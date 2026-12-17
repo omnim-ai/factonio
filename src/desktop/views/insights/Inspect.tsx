@@ -17,11 +17,11 @@ import { METRIC_VIEWS, countText, periodLabel, perfValue } from './perf'
 export interface DetailApi {
   readonly ctx: Pick<PluginContext, 'rest'>
   readonly query: Omit<InsightsQuery, 'performance'>
-  /** The snapshot a 409 superseded, until the summary serves another: nothing of it is read or shown. */
-  readonly superseded: string | null
-  /** Quarantine a `snapshot` a detail read answered 409, at once and for every comparison of it. */
+  /** Every snapshot a detail read answered 409: none of them is read or shown again. */
+  readonly superseded: ReadonlySet<string>
+  /** A detail read answered 409 for `snapshot`: drop every cached detail and refetch every summary before use. */
   readonly supersede: (snapshot: string) => void
-  /** Refetch the summary once: its new snapshot lifts the quarantine and restarts the details at page one. */
+  /** Refetch the summary: only a new snapshot restarts the details, at page one. */
   readonly refresh: () => void
 }
 
@@ -220,8 +220,8 @@ const answered409 = ({ pageQ, keyQ, nav }: Loaded) => failure(pageQ)?.status ===
 /** The page's content: a stale snapshot abandons every page and contributor of it; else loading, failure or the served page. */
 function loadedBody(loaded: Loaded, t: Target, source: DetailSource): ReactNode {
   const { pageQ, keyQ, nav } = loaded
-  // Only a summary serving a new snapshot lifts the quarantine and restarts at page one; a failed refresh stays stale.
-  if (source.superseded === source.snapshot || answered409(loaded)) return <Stale onRefresh={() => { nav.reset(); source.refresh() }} />
+  // Only a summary serving a new snapshot restarts at page one; a failed or same-snapshot refresh stays stale.
+  if (source.superseded.has(source.snapshot) || answered409(loaded)) return <Stale onRefresh={() => { nav.reset(); source.refresh() }} />
   const err = failure(pageQ)
   const page = isDetailPage(pageQ.data) ? pageQ.data : null
   if (page === null) return err === null ? <Loading what="this period" /> : <Failed error={err} onRetry={retryOf(pageQ)} />
@@ -235,12 +235,12 @@ function loadedBody(loaded: Loaded, t: Target, source: DetailSource): ReactNode 
 export function DetailBody({ source, ...t }: Target & { source: DetailSource }) {
   const nav = useNav(`${source.snapshot}\u0000${t.view.id}\u0000${t.bucket.start_ms}`)
   const base: InsightsDetailQuery = { ...source.query, snapshot: source.snapshot, metric: t.view.id, start_ms: t.bucket.start_ms }
-  const live = source.superseded !== source.snapshot
+  const live = !source.superseded.has(source.snapshot)
   const pageQ = useDetail(source, nav.page === null ? base : { ...base, cursor: nav.page.cursor }, live)
   const keyQ = useDetail(source, { ...base, key: nav.cur.open ?? '' }, live && nav.cur.open !== null)
   const loaded = { pageQ, keyQ, nav }
-  // Quarantine the moment a 409 is seen, before any Refresh: navigation (close, another point or metric) drops the query error.
-  const stale = answered409(loaded)
+  // Once per stale snapshot, as soon as its 409 is seen: navigation (close, another point, metric or scope) drops the query error.
+  const stale = live && answered409(loaded)
   const { supersede, snapshot } = source
   useEffect(() => { if (stale) supersede(snapshot) }, [stale, snapshot, supersede])
   return loadedBody(loaded, t, source)

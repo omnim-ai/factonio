@@ -5461,7 +5461,7 @@ function opened(q, t, source) {
 var answered409 = ({ pageQ, keyQ, nav }) => failure(pageQ)?.status === 409 || nav.cur.open !== null && failure(keyQ)?.status === 409;
 function loadedBody(loaded, t, source) {
   const { pageQ, keyQ, nav } = loaded;
-  if (source.superseded === source.snapshot || answered409(loaded))
+  if (source.superseded.has(source.snapshot) || answered409(loaded))
     return /* @__PURE__ */ jsx21(Stale, {
       onRefresh: () => {
         nav.reset();
@@ -5493,11 +5493,11 @@ function loadedBody(loaded, t, source) {
 function DetailBody({ source, ...t }) {
   const nav = useNav(`${source.snapshot}\x00${t.view.id}\x00${t.bucket.start_ms}`);
   const base = { ...source.query, snapshot: source.snapshot, metric: t.view.id, start_ms: t.bucket.start_ms };
-  const live = source.superseded !== source.snapshot;
+  const live = !source.superseded.has(source.snapshot);
   const pageQ = useDetail(source, nav.page === null ? base : { ...base, cursor: nav.page.cursor }, live);
   const keyQ = useDetail(source, { ...base, key: nav.cur.open ?? "" }, live && nav.cur.open !== null);
   const loaded = { pageQ, keyQ, nav };
-  const stale = answered409(loaded);
+  const stale = live && answered409(loaded);
   const { supersede, snapshot } = source;
   useEffect(() => {
     if (stale)
@@ -6564,13 +6564,20 @@ function ClearFilters({ query, state }) {
   });
 }
 function useDetailApi(ctx, status, query) {
-  const [superseded, setSuperseded] = useState(null);
+  const client = useQueryClient();
+  const [superseded, setSuperseded] = useState(new Set);
   if (!hasCapability(status, "v2_insights_detail"))
     return null;
   return {
     ctx,
     superseded,
-    supersede: setSuperseded,
+    supersede: (snapshot) => {
+      setSuperseded((s) => new Set([...s, snapshot]));
+      client.removeQueries({ queryKey: v2Key("insights-detail") });
+      client.invalidateQueries({ queryKey: v2Key("insights") }).catch(() => {
+        return;
+      });
+    },
     refresh: () => {
       if (typeof query.refetch === "function")
         query.refetch().catch(() => {
