@@ -221,14 +221,14 @@ function ClearFilters({ query, state }: { query: { readonly isError: boolean; re
   return <button type="button" className="fc2-btn fc2-btn--sm" data-action="clear-filters" onClick={() => state.setFilters(ALL)}>{'Show all phases and routes'}</button>
 }
 
-/** Bucket details when advertised: the page's `ctx`, the quarantined snapshot and the summary's one refresh (a stale
+/** Bucket details when advertised: the page's `ctx`, the snapshot a detail 409 quarantined and the summary's one refresh (a stale
  * detail snapshot asks for it). The quarantine lives here, outside every comparison and its fetched navigation. */
 function useDetailApi(ctx: PluginContext, status: StatusResponse, query: { readonly refetch?: () => Promise<unknown> }): Omit<DetailApi, 'query'> | null {
   const [superseded, setSuperseded] = useState<string | null>(null)
   if (!hasCapability(status, 'v2_insights_detail')) return null
   return {
-    ctx, superseded,
-    refresh: snapshot => { setSuperseded(snapshot); if (typeof query.refetch === 'function') query.refetch().catch(() => undefined) },
+    ctx, superseded, supersede: setSuperseded,
+    refresh: () => { if (typeof query.refetch === 'function') query.refetch().catch(() => undefined) },
   }
 }
 

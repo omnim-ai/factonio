@@ -291,6 +291,30 @@ describe('Insights inline comparison', () => {
     })
   }
 
+  for (const mode of ['cursor', 'contributor'] as const) {
+    for (const away of ['close and reopen', 'another point', 'another metric'] as const) {
+      test(`a ${mode} 409 quarantines its snapshot at once, before any Refresh: ${away} shows and reads nothing of it`, () => {
+        let snapshot = 'p1.a'
+        v2Env(q => (q['snapshot'] === 'p1.a' && (q['cursor'] === 'c1' || q['key'] === 'k00') ? fail(409, 'stale_snapshot', 'stale') : served(q)),
+          { summary: () => ok(summary(snapshot)) })
+        const m = mount()
+        click(hit(m.at(), 'output_tokens_per_call', 2))
+        if (mode === 'cursor') click(act(m.at(), 'detail-next'))
+        else click(get(crow(m.at(), 'k00'), n => n.type === 'button'))
+        expect(get(m.at(), byAttr('data-state', 'stale')).props['role']).toBe('status')
+        if (away === 'close and reopen') { click(act(m.at(), 'clear-selection')); click(hit(m.at(), 'output_tokens_per_call', 2)) }
+        if (away === 'another point') click(hit(m.at(), 'output_tokens_per_call', 3))
+        if (away === 'another metric') click(hit(m.at(), 'call_seconds', 2))
+        let tree = m.at()
+        expect([findAll(tree, hasCls('fc2-ins-crow')).length, get(panel(tree), byAttr('data-state', 'stale')).props['role'], detailQueries(), refetches]).toEqual([0, 'status', [], 0])
+        click(act(tree, 'detail-refresh'))
+        snapshot = 'p1.b'
+        tree = m.at()
+        expect([find(tree, byAttr('data-state', 'stale')), sent('snapshot'), refetches]).toEqual([null, ['p1.b'], 1])
+      })
+    }
+  }
+
   test('late replies never replace a newer selection or scope: each read is keyed by scope, snapshot, metric and point', () => {
     v2Env(q => (q['start_ms'] === DAILY[3]!.start_ms ? LOADING : served(q)))
     const m = mount()

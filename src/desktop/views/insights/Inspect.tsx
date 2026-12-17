@@ -19,8 +19,10 @@ export interface DetailApi {
   readonly query: Omit<InsightsQuery, 'performance'>
   /** The snapshot a 409 superseded, until the summary serves another: nothing of it is read or shown. */
   readonly superseded: string | null
-  /** Quarantine a stale `snapshot` and refetch the summary once: its new snapshot restarts the details at page one. */
-  readonly refresh: (snapshot: string) => void
+  /** Quarantine a `snapshot` a detail read answered 409, at once and for every comparison of it. */
+  readonly supersede: (snapshot: string) => void
+  /** Refetch the summary once: its new snapshot lifts the quarantine and restarts the details at page one. */
+  readonly refresh: () => void
 }
 
 /** The served summary a comparison belongs to: its snapshot and the unit of each served metric. */
@@ -212,15 +214,14 @@ function opened(q: UseQueryResult<Answer>, t: Target, source: DetailSource): Rea
 
 interface Loaded { readonly pageQ: UseQueryResult<Answer>; readonly keyQ: UseQueryResult<Answer>; readonly nav: NavState }
 
-/** A stale snapshot: quarantined, or answered 409 on the page or the open contributor (both belong to it). */
-const isStale = ({ pageQ, keyQ, nav }: Loaded, source: DetailSource) =>
-  source.superseded === source.snapshot || failure(pageQ)?.status === 409 || (nav.cur.open !== null && failure(keyQ)?.status === 409)
+/** A 409 on the page or the open contributor: the snapshot both belong to was superseded. */
+const answered409 = ({ pageQ, keyQ, nav }: Loaded) => failure(pageQ)?.status === 409 || (nav.cur.open !== null && failure(keyQ)?.status === 409)
 
 /** The page's content: a stale snapshot abandons every page and contributor of it; else loading, failure or the served page. */
 function loadedBody(loaded: Loaded, t: Target, source: DetailSource): ReactNode {
   const { pageQ, keyQ, nav } = loaded
   // Only a summary serving a new snapshot lifts the quarantine and restarts at page one; a failed refresh stays stale.
-  if (isStale(loaded, source)) return <Stale onRefresh={() => { nav.reset(); source.refresh(source.snapshot) }} />
+  if (source.superseded === source.snapshot || answered409(loaded)) return <Stale onRefresh={() => { nav.reset(); source.refresh() }} />
   const err = failure(pageQ)
   const page = isDetailPage(pageQ.data) ? pageQ.data : null
   if (page === null) return err === null ? <Loading what="this period" /> : <Failed error={err} onRetry={retryOf(pageQ)} />
@@ -237,7 +238,12 @@ export function DetailBody({ source, ...t }: Target & { source: DetailSource }) 
   const live = source.superseded !== source.snapshot
   const pageQ = useDetail(source, nav.page === null ? base : { ...base, cursor: nav.page.cursor }, live)
   const keyQ = useDetail(source, { ...base, key: nav.cur.open ?? '' }, live && nav.cur.open !== null)
-  return loadedBody({ pageQ, keyQ, nav }, t, source)
+  const loaded = { pageQ, keyQ, nav }
+  // Quarantine the moment a 409 is seen, before any Refresh: navigation (close, another point or metric) drops the query error.
+  const stale = answered409(loaded)
+  const { supersede, snapshot } = source
+  useEffect(() => { if (stale) supersede(snapshot) }, [stale, snapshot, supersede])
+  return loadedBody(loaded, t, source)
 }
 
 export interface InspectProps extends Target {

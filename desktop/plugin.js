@@ -5458,14 +5458,14 @@ function opened(q, t, source) {
     units: source.units
   }, "c")];
 }
-var isStale = ({ pageQ, keyQ, nav }, source) => source.superseded === source.snapshot || failure(pageQ)?.status === 409 || nav.cur.open !== null && failure(keyQ)?.status === 409;
+var answered409 = ({ pageQ, keyQ, nav }) => failure(pageQ)?.status === 409 || nav.cur.open !== null && failure(keyQ)?.status === 409;
 function loadedBody(loaded, t, source) {
   const { pageQ, keyQ, nav } = loaded;
-  if (isStale(loaded, source))
+  if (source.superseded === source.snapshot || answered409(loaded))
     return /* @__PURE__ */ jsx21(Stale, {
       onRefresh: () => {
         nav.reset();
-        source.refresh(source.snapshot);
+        source.refresh();
       }
     });
   const err = failure(pageQ);
@@ -5496,7 +5496,14 @@ function DetailBody({ source, ...t }) {
   const live = source.superseded !== source.snapshot;
   const pageQ = useDetail(source, nav.page === null ? base : { ...base, cursor: nav.page.cursor }, live);
   const keyQ = useDetail(source, { ...base, key: nav.cur.open ?? "" }, live && nav.cur.open !== null);
-  return loadedBody({ pageQ, keyQ, nav }, t, source);
+  const loaded = { pageQ, keyQ, nav };
+  const stale = answered409(loaded);
+  const { supersede, snapshot } = source;
+  useEffect(() => {
+    if (stale)
+      supersede(snapshot);
+  }, [stale, snapshot, supersede]);
+  return loadedBody(loaded, t, source);
 }
 function Inspect({ source, focusToken, zoom, onClose, ...t }) {
   const heading = useFocusOn(focusToken);
@@ -6563,8 +6570,8 @@ function useDetailApi(ctx, status, query) {
   return {
     ctx,
     superseded,
-    refresh: (snapshot) => {
-      setSuperseded(snapshot);
+    supersede: setSuperseded,
+    refresh: () => {
       if (typeof query.refetch === "function")
         query.refetch().catch(() => {
           return;
