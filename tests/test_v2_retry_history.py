@@ -277,6 +277,21 @@ class TestRoundMechanical(unittest.TestCase):
                          ("fail", []))
         self.assertEqual((unit["spine"][1], unit["retry_summary"]["rounds"][-1]), ("fail", "fail"))
 
+    def test_a_receipt_recorded_after_the_governing_one_is_never_an_earlier_run_or_a_rerun(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr(head=OTHER_SHA)),
+                 _card("t_c1", "verify-code", "blocked", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_c2", "verify-code", "done", T0 + 20, pr=_pr(head=OTHER_SHA), parents=["t_b1"], verdict="pass")]
+        governing = _receipt(T0 + 50, decision="d_b", head=OTHER_SHA)
+        late = _receipt(T0 + 60, "fail", decision="d_a", passed=0)  # the superseded revision, after the governing one
+        unit = _unit(cards, receipts=[governing, late], meta={"mechanical_verifications": [governing]})
+        self.assertEqual((unit["rounds"][0]["mechanical"]["state"], unit["rounds"][0]["mechanical"]["earlier_runs"]),
+                         ("pass", []))
+        self.assertEqual(unit["retry_summary"]["reruns"], 1)  # the superseded Code Check only
+        early = {**late, "ts": _iso(T0 + 40)}  # the same failure before the governing receipt was replaced by it
+        unit = _unit(cards, receipts=[early, governing], meta={"mechanical_verifications": [governing]})
+        self.assertEqual([r["state"] for r in unit["rounds"][0]["mechanical"]["earlier_runs"]], ["fail"])
+        self.assertEqual(unit["retry_summary"]["reruns"], 2)
+
     def test_harness_counts_exclude_formal_and_optional_hooks_and_formal_and_time_stay_distinct(self):
         self.assertEqual(uh.mechanical_run(_receipt(T0, decision="d", passed=3, total=4)),
                          {"state": "pass", "harness_passed": 3, "harness_total": 4, "formal": "pass",
@@ -353,6 +368,36 @@ class TestSpecialistHold(unittest.TestCase):
         unpinned = {"state": "blocked", "round": None, "reviewers": [_reviewer("sec", "required", "missing")],
                     "history": []}
         self.assertEqual(uh.specialist_marks(unpinned, [cards[:1], cards[1:]]), [None, "warn"])
+
+
+    def test_a_same_head_build_never_takes_the_earlier_rounds_required_rejection(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_c0", "verify-code", "done", T0 + 5, pr=_pr(), parents=["t_b1"], verdict="pass"),
+                 _card("t_c1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="pass")]
+        decided = _decided("blocked", [_reviewer("sec", "required", "reject")])
+        decided["review"]["round"]["ts"] = _iso(T0 + 30)  # reviewed in Round 1's Build window
+        receipt = _receipt(T0 + 50, decision="d_first")
+        kw: dict[str, Any] = {"receipts": [receipt], "meta": {"mechanical_verifications": [receipt]},
+                              "specialist_reviews": {"pr:acme/api#7": decided}}
+        self.assertEqual(_unit(cards, **kw)["retry_summary"]["rounds"], ["fail"])
+        retried = [*cards, _card("t_b2", "build", "running", T0 + 1000, pr=_pr(), completed_at=None)]
+        self.assertEqual(_unit(retried, **kw)["retry_summary"]["rounds"], ["fail", "running"])
+        # Recorded only after the retry started, the first review of Round 1's head still holds Round 1.
+        decided["review"]["round"]["ts"] = _iso(T0 + 2000)
+        self.assertEqual(_unit(retried, **kw)["retry_summary"]["rounds"], ["fail", "running"])
+        rounds = [cards, retried[3:]]
+        review = {"state": "blocked", "round": {"head_sha": SHA, "ts": _iso(T0 + 1100)},
+                  "reviewers": [_reviewer("sec", "required", "reject")],
+                  "history": [{"head_sha": SHA, "ts": _iso(T0 + 30), "reviewers": [_reviewer("sec", "required", "pass")]}]}
+        self.assertEqual(uh.specialist_marks(review, rounds), [None, "fail"])  # each round keeps its own result
+        # A time that cannot place the result among the rounds at its head holds them all and clears none.
+        for ts in (None, "not a time", _iso(T0 - 10)):
+            with self.subTest(ts=ts):
+                untimed = {**review, "round": {"head_sha": SHA, "ts": ts}}
+                self.assertEqual(uh.specialist_marks(untimed, rounds), ["fail", "fail"])
+                cleared = {**review, "round": {"head_sha": SHA, "ts": ts}, "reviewers": [], "state": "pass",
+                           "history": [{**review["history"][0], "reviewers": [_reviewer("sec", "required", "reject")]}]}
+                self.assertEqual(uh.specialist_marks(cleared, rounds), ["fail", None])
 
 
 class TestWireSchemas(unittest.TestCase):

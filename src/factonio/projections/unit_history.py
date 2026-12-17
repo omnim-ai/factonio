@@ -156,7 +156,8 @@ def round_mechanical(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]],
                      receipts: Sequence[Mapping[str, Any]]) -> list[Optional[dict[str, Any]]]:
     """Each round's `MechanicalRoundV2`: its governing receipt at its exact governing head (the current round's is
     exactly the `current_checks` receipt, live run included; an earlier round's its newest such recorded one) with
-    the attributed receipts it replaced, oldest first; ``None`` without governing evidence."""
+    the attributed receipts it replaced (strictly earlier, never one recorded after it), oldest first; ``None``
+    without governing evidence."""
     found, current = _attributed(unit, rounds, receipts), current_checks(unit, rounds, receipts)
     out: list[Optional[dict[str, Any]]] = []
     for index, (rnd, attributed) in enumerate(zip(rounds, found, strict=True)):
@@ -165,8 +166,10 @@ def round_mechanical(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]],
         if governing is None:
             out.append(None)
             continue
-        earlier = [r for r in attributed if r is not governing
-                   and (governing.get("decision_id") is None or r.get("decision_id") != governing.get("decision_id"))]
+        at = ts_seconds(governing.get("ts"))
+        earlier = [r for r in attributed if r is not governing and at is not None
+                   and (governing.get("decision_id") is None or r.get("decision_id") != governing.get("decision_id"))
+                   and (ts_seconds(r.get("ts")) or math.inf) < at]
         out.append({**mechanical_run(governing), "earlier_runs": [mechanical_run(r) for r in earlier]})
     return out
 
@@ -206,29 +209,54 @@ def _review_mark(reviewers: Any, state: Any = None) -> Optional[str]:
     return mark or (None if state is None or state in _CLEARED_REVIEWS else "warn")
 
 
+def _review_rounds(sha: Any, ts: Any, rounds: Sequence[Sequence[Card]]) -> tuple[list[int], bool]:
+    """The Build rounds one specialist round reviewed and whether that is exact: among the rounds recording its head,
+    the one whose Build window (`_round_of`) holds its time; every such round when its time is missing or precedes
+    them all (ambiguous: it then may only hold them, never clear them)."""
+    head = str(sha or "").lower()
+    held = [i for i, rnd in enumerate(rounds) if head and head in card_heads(rnd)]
+    starts = [start if i in held else math.inf for i, start in enumerate(_round_starts(rounds))]
+    index = _round_of({"ts": ts}, starts)
+    return ([index], True) if index is not None else (held, False)
+
+
+def _worst(a: Optional[str], b: Optional[str]) -> Optional[str]:
+    return fold_marks([a, b]) if a and b else a or b
+
+
 def specialist_marks(review: Optional[Mapping[str, Any]], rounds: Sequence[Sequence[Card]]) -> list[Optional[str]]:
-    """Per Build round, the required specialist result of the newest specialist round reviewing one of its heads
-    (``running`` / ``fail`` / ``warn``: every non-passing required state counts; a countersigned current review never
-    reads ``fail``); ``None`` otherwise. The served current decision correlates by the head it is pinned to (else its
-    round's) and, pinned to no head while not cleared, governs the current round. Advisory reviewers never count."""
+    """Per Build round, the required specialist result of the newest specialist round placed in it by head and time
+    (`_review_rounds`), else of the earliest later round so placed that reviewed one of its heads (``running`` /
+    ``fail`` / ``warn``: every non-passing required state counts; a countersigned current review never reads
+    ``fail``), with every unsettled result whose time cannot place it among the rounds at its head; ``None``
+    otherwise. So a Build that repeats a head never takes an earlier round's result. The served current decision
+    correlates by the head it is pinned to (else its round's) and, pinned to no head while not cleared, governs the
+    current round. Advisory reviewers never count."""
     out: list[Optional[str]] = [None] * len(rounds)
     if not review or not rounds:
         return out
-    heads = [card_heads(rnd) for rnd in rounds]
-    pin = review.get("head_sha") or (review.get("round") or {}).get("head_sha")
-    reviewed = [(pin, _review_mark(review.get("reviewers"), review.get("state")), review.get("state") == "countersigned")]
-    reviewed += [(h.get("head_sha"), _review_mark(h.get("reviewers")), False)
+    current = review.get("round") or {}
+    pin = review.get("head_sha") or current.get("head_sha")
+    reviewed = [(pin, current.get("ts"), _review_mark(review.get("reviewers"), review.get("state")),
+                 review.get("state") == "countersigned")]
+    reviewed += [(h.get("head_sha"), h.get("ts"), _review_mark(h.get("reviewers")), False)
                  for h in review.get("history") or () if isinstance(h, Mapping)]
-    done: set[int] = set()
-    for position, (sha, mark, countersigned) in enumerate(reviewed):
-        head = str(sha or "").lower()
-        index = next((i for i in range(len(rounds) - 1, -1, -1) if head and head in heads[i]), None)
-        if index is None and position == 0 and not head and mark is not None:
-            index = len(rounds) - 1  # an unpinned, uncleared current decision still holds the current round
-        if index is None or index in done:
-            continue
-        done.add(index)
-        out[index] = "warn" if countersigned and mark == "fail" else mark
+    placed: dict[int, tuple[str, Optional[str]]] = {}  # round -> (head, mark) of its newest placed result
+    for position, (sha, ts, mark, countersigned) in enumerate(reviewed):
+        mark = "warn" if countersigned and mark == "fail" else mark
+        indices, exact = _review_rounds(sha, ts, rounds)
+        if not indices and position == 0 and not sha and mark is not None:
+            indices, exact = [len(rounds) - 1], True  # an unpinned, uncleared current decision holds the current round
+        for index in indices:
+            if not exact:
+                out[index] = _worst(out[index], mark)
+            elif index not in placed:
+                placed[index] = (str(sha or "").lower(), mark)
+    for index in range(len(rounds)):
+        heads = card_heads(rounds[index])
+        found = placed.get(index) or next((placed[i] for i in sorted(placed) if i > index and placed[i][0] in heads),
+                                          None)
+        out[index] = _worst(out[index], found[1] if found else None)
     return out
 
 
