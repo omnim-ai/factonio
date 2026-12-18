@@ -539,7 +539,14 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-pval { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; font-variant-numeric: tabular-nums; }
 .fc2-ins-p90 { color: var(--fc2-ins-c); font-size: var(--fc2-t12); font-weight: 500; }
 .fc2-ins-def { text-wrap: pretty; }
-.fc2-ins-pplot { min-width: 0; }
+.fc2-ins-pplot { display: grid; grid-template-columns: 76px minmax(0, 1fr); column-gap: 6px; min-width: 0; }
+.fc2-ins-pplot > .fc2-ins-none { grid-column: 1 / -1; }
+.fc2-ins-pplot > .fc2-ins-axis { grid-column: 2; }
+.fc2-ins-scale { position: relative; height: 72px; color: var(--fc2-fg-2); font-size: var(--fc2-t11); line-height: 14px; font-variant-numeric: tabular-nums; }
+.fc2-ins-scale > span { position: absolute; right: 0; transform: translateY(-50%); white-space: nowrap; }
+.fc2-ins-pbox { position: relative; min-width: 0; }
+.fc2-ins-tip { position: absolute; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 0 8px; width: max-content; padding: 4px 8px; overflow-wrap: anywhere; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r1); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); box-shadow: 0 4px 12px light-dark(color-mix(in srgb, var(--ui-text-primary) 14%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 42%, transparent)); color: var(--fc2-fg-0); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.fc2-ins-tip-h { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-ins-plot { display: block; width: 100%; height: 72px; overflow: visible; border-radius: var(--fc2-r1); }
 .fc2-ins-plot:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 .fc2-ins-trace { color: var(--fc2-ins-c); }
@@ -547,18 +554,27 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-trace[data-trace="p90"] .fc2-ins-tline { stroke-dasharray: 5 4; }
 .fc2-ins-tdot { fill: none; stroke: currentColor; stroke-width: 6; stroke-linecap: round; vector-effect: non-scaling-stroke; }
 .fc2-ins-trace[data-trace="p90"] .fc2-ins-tdot { stroke-width: 5; stroke-linecap: square; }
+.fc2-ins-trace .fc2-ins-tdot[data-active] { stroke-width: 10; }
+.fc2-ins-trace[data-trace="p90"] .fc2-ins-tdot[data-active] { stroke-width: 9; }
+.fc2-ins-grid { stroke: var(--fc2-line); stroke-width: 1; stroke-dasharray: 2 4; vector-effect: non-scaling-stroke; }
 .fc2-ins-gap { fill: none; stroke: var(--fc2-fg-2); stroke-width: 2; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
 .fc2-ins-selband { fill: var(--fc2-sel); stroke: var(--fc2-focus); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .fc2-ins-hit { fill: transparent; cursor: pointer; }
-.fc2-ins-hit:hover { fill: var(--fc2-bg-2); }
+.fc2-ins-hoverband { fill: var(--fc2-bg-2); }
 .fc2-ins-axis { position: relative; height: 16px; margin-top: 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t11); line-height: 16px; font-variant-numeric: tabular-nums; }
 .fc2-ins-axis > span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
 .fc2-ins-axis > span[data-edge="start"] { transform: none; }
 .fc2-ins-axis > span[data-edge="end"] { transform: translateX(-100%); }
 .fc2-ins-none { margin: 0; }
 @container (max-width: 640px) { .fc2-ins-prow { grid-template-columns: minmax(0, 1fr); } }
-@container (max-width: 420px) { .fc2-ins-axis > span:not([data-edge]) { display: none; } }
-@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } }
+@container (max-width: 420px) {
+  .fc2-ins-axis > span:not([data-edge]), .fc2-ins-scale-u { display: none; }
+  .fc2-ins-pplot { grid-template-columns: 40px minmax(0, 1fr); }
+  /* Too narrow to float beside the dots: the readout reads under the axis, its full width (over the inline float room). */
+  .fc2-ins-pbox { display: contents; }
+  .fc2-ins-tip { position: static; order: 1; grid-column: 1 / -1; width: auto; max-width: none !important; margin-top: 4px; box-shadow: none; }
+}
+@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } .fc2-ins-tip { border-color: CanvasText; } }
 
 /* == fc2:repos == */
 .fc2-repos-tab { display: flex; flex-direction: column; gap: 16px; padding-top: 12px; font-size: var(--fc2-t13); color: var(--fc2-fg-0); }

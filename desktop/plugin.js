@@ -992,7 +992,14 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-pval { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; font-variant-numeric: tabular-nums; }
 .fc2-ins-p90 { color: var(--fc2-ins-c); font-size: var(--fc2-t12); font-weight: 500; }
 .fc2-ins-def { text-wrap: pretty; }
-.fc2-ins-pplot { min-width: 0; }
+.fc2-ins-pplot { display: grid; grid-template-columns: 76px minmax(0, 1fr); column-gap: 6px; min-width: 0; }
+.fc2-ins-pplot > .fc2-ins-none { grid-column: 1 / -1; }
+.fc2-ins-pplot > .fc2-ins-axis { grid-column: 2; }
+.fc2-ins-scale { position: relative; height: 72px; color: var(--fc2-fg-2); font-size: var(--fc2-t11); line-height: 14px; font-variant-numeric: tabular-nums; }
+.fc2-ins-scale > span { position: absolute; right: 0; transform: translateY(-50%); white-space: nowrap; }
+.fc2-ins-pbox { position: relative; min-width: 0; }
+.fc2-ins-tip { position: absolute; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 0 8px; width: max-content; padding: 4px 8px; overflow-wrap: anywhere; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r1); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); box-shadow: 0 4px 12px light-dark(color-mix(in srgb, var(--ui-text-primary) 14%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 42%, transparent)); color: var(--fc2-fg-0); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.fc2-ins-tip-h { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-ins-plot { display: block; width: 100%; height: 72px; overflow: visible; border-radius: var(--fc2-r1); }
 .fc2-ins-plot:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 .fc2-ins-trace { color: var(--fc2-ins-c); }
@@ -1000,18 +1007,27 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-trace[data-trace="p90"] .fc2-ins-tline { stroke-dasharray: 5 4; }
 .fc2-ins-tdot { fill: none; stroke: currentColor; stroke-width: 6; stroke-linecap: round; vector-effect: non-scaling-stroke; }
 .fc2-ins-trace[data-trace="p90"] .fc2-ins-tdot { stroke-width: 5; stroke-linecap: square; }
+.fc2-ins-trace .fc2-ins-tdot[data-active] { stroke-width: 10; }
+.fc2-ins-trace[data-trace="p90"] .fc2-ins-tdot[data-active] { stroke-width: 9; }
+.fc2-ins-grid { stroke: var(--fc2-line); stroke-width: 1; stroke-dasharray: 2 4; vector-effect: non-scaling-stroke; }
 .fc2-ins-gap { fill: none; stroke: var(--fc2-fg-2); stroke-width: 2; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
 .fc2-ins-selband { fill: var(--fc2-sel); stroke: var(--fc2-focus); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .fc2-ins-hit { fill: transparent; cursor: pointer; }
-.fc2-ins-hit:hover { fill: var(--fc2-bg-2); }
+.fc2-ins-hoverband { fill: var(--fc2-bg-2); }
 .fc2-ins-axis { position: relative; height: 16px; margin-top: 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t11); line-height: 16px; font-variant-numeric: tabular-nums; }
 .fc2-ins-axis > span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
 .fc2-ins-axis > span[data-edge="start"] { transform: none; }
 .fc2-ins-axis > span[data-edge="end"] { transform: translateX(-100%); }
 .fc2-ins-none { margin: 0; }
 @container (max-width: 640px) { .fc2-ins-prow { grid-template-columns: minmax(0, 1fr); } }
-@container (max-width: 420px) { .fc2-ins-axis > span:not([data-edge]) { display: none; } }
-@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } }
+@container (max-width: 420px) {
+  .fc2-ins-axis > span:not([data-edge]), .fc2-ins-scale-u { display: none; }
+  .fc2-ins-pplot { grid-template-columns: 40px minmax(0, 1fr); }
+  /* Too narrow to float beside the dots: the readout reads under the axis, its full width (over the inline float room). */
+  .fc2-ins-pbox { display: contents; }
+  .fc2-ins-tip { position: static; order: 1; grid-column: 1 / -1; width: auto; max-width: none !important; margin-top: 4px; box-shadow: none; }
+}
+@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } .fc2-ins-tip { border-color: CanvasText; } }
 
 /* == fc2:repos == */
 .fc2-repos-tab { display: flex; flex-direction: column; gap: 16px; padding-top: 12px; font-size: var(--fc2-t13); color: var(--fc2-fg-0); }
@@ -4996,9 +5012,44 @@ var PLOT = { W: 600, H: 64, PT: 6, PB: 6 };
 var bucketX = (i, n) => Number(((i + 0.5) * PLOT.W / n).toFixed(1));
 function plotTop(points) {
   const values = points.flatMap((p) => [p.median, p.p90]).filter(finite);
-  return values.length === 0 ? null : Math.max(...values, Number.MIN_VALUE);
+  return values.length === 0 ? null : Math.max(...values);
 }
 var plotY = (v, top) => Number((PLOT.PT + (1 - v / top) * (PLOT.H - PLOT.PT - PLOT.PB)).toFixed(1));
+var DAY_S = 86400;
+var DURATION_TOPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, DAY_S];
+function decadeTop(v, mantissas) {
+  const k = Math.floor(Math.log10(v));
+  const steps = [k, k + 1].flatMap((e) => mantissas.map((m) => Number((m * 10 ** e).toPrecision(12))));
+  return steps.find((s) => s >= v) ?? 10 ** (k + 1);
+}
+function scaleTop(unit, max) {
+  if (!(max > 0) || !Number.isFinite(max))
+    return 1;
+  if (unit !== "seconds")
+    return decadeTop(max, [1, 2, 2.5, 5]);
+  if (max <= 1)
+    return decadeTop(max, [1, 2, 5]);
+  return DURATION_TOPS.find((s) => s >= max) ?? DAY_S * decadeTop(max / DAY_S, [1, 2, 5]);
+}
+var compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumSignificantDigits: 3 });
+function scaleLabel(unit, v) {
+  if (v === 0)
+    return ["0", ""];
+  if (unit === "seconds")
+    return [v < 10 ? `${Number(v.toPrecision(3))}s` : perfValue(unit, v).replace(/ 0[sm]$/, ""), ""];
+  return [compact.format(v), unit === "tokens" || unit === "calls" ? ` ${unit}` : ""];
+}
+function plotScale(unit, points) {
+  const max = plotTop(points);
+  if (max === null)
+    return null;
+  const top = scaleTop(unit, max);
+  const tick = (value) => {
+    const [label, word] = scaleLabel(unit, value);
+    return { value, label, unit: word, y: plotY(value, top) };
+  };
+  return { top, ticks: [0, top / 2, top].map(tick) };
+}
 function tracePoints(points, trace, top) {
   return points.map((p, i) => finite(p[trace]) ? [bucketX(i, points.length), plotY(p[trace], top)] : null);
 }
@@ -5016,7 +5067,7 @@ var tickLabel = (ms, grain) => grain === "hourly" ? hourOf(ms) : monthDay(ms);
 function periodLabel(b) {
   const grain = grainOf(b);
   if (grain === "hourly")
-    return `${isoDay(b.start_ms)} ${hourOf(b.start_ms)} UTC`;
+    return `${isoDay(b.start_ms)} ${hourOf(b.start_ms)}–${hourOf(b.end_ms)} UTC`;
   return grain === "daily" ? isoDay(b.start_ms) : `${isoDay(b.start_ms)} to ${isoDay(b.end_ms - 1)}`;
 }
 function tickIndexes(n) {
@@ -5653,7 +5704,7 @@ function Choice({ name, label, all, value, choices, onChange }) {
     ]
   });
 }
-function Marks({ points, trace, top }) {
+function Marks({ points, trace, top, active }) {
   const at = tracePoints(points, trace, top);
   return /* @__PURE__ */ jsxs17("g", {
     className: "fc2-ins-trace",
@@ -5665,6 +5716,7 @@ function Marks({ points, trace, top }) {
       }, "l"),
       at.map((p, i) => p === null ? null : /* @__PURE__ */ jsx22("path", {
         className: "fc2-ins-tdot",
+        "data-active": i === active ? "true" : undefined,
         d: `M${p[0]},${p[1]}h0`
       }, String(i)))
     ]
@@ -5682,26 +5734,59 @@ function stepKey(key, sel, n) {
     return sel === null ? last : Math.min(last, sel + 1);
   return null;
 }
-function valueText({ row, buckets, sel }) {
-  const p = sel === null ? undefined : row.series.points[sel];
-  const b = sel === null ? undefined : buckets[sel];
-  if (p === undefined || b === undefined)
-    return "No period selected";
+function readout(row, buckets, i) {
+  const p = i === null ? undefined : row.series.points[i];
+  const b = i === null ? undefined : buckets[i];
+  if (i === null || p === undefined || b === undefined)
+    return null;
   const unit = row.series.unit;
-  return `${periodLabel(b)}: ${p.count === 0 ? "no samples" : `median ${perfValue(unit, p.median)}, P90 ${perfValue(unit, p.p90)}, ${p.count} samples`}`;
+  return { i, head: periodLabel(b), body: p.count === 0 ? "no samples" : `median ${perfValue(unit, p.median)}, P90 ${perfValue(unit, p.p90)}, ${p.count} samples` };
 }
-function Plot(props) {
-  const { row, sel, onClose } = props;
+var valueText = (r) => r === null ? "No period selected" : `${r.head}: ${r.body}`;
+var pct = (v, of) => `${(v / of * 100).toFixed(2)}%`;
+function Scale({ scale }) {
+  return /* @__PURE__ */ jsx22("div", {
+    className: "fc2-ins-scale",
+    "aria-hidden": "true",
+    children: scale.ticks.map((t, i) => /* @__PURE__ */ jsxs17("span", {
+      "data-tick": i,
+      style: { top: pct(t.y, PLOT.H) },
+      children: [
+        t.label,
+        t.unit === "" ? null : /* @__PURE__ */ jsx22("span", {
+          className: "fc2-ins-scale-u",
+          children: t.unit
+        }, "u")
+      ]
+    }, String(i)))
+  });
+}
+function Tip({ r, n }) {
+  const x = bucketX(r.i, n);
+  const side = x < PLOT.W / 2 ? "right" : "left";
+  const [edge, room] = side === "right" ? ["left", pct(x, PLOT.W)] : ["right", pct(PLOT.W - x, PLOT.W)];
+  const style = { [edge]: `calc(${room} + 14px)`, maxWidth: `calc(100% - ${room} - 14px)` };
+  return /* @__PURE__ */ jsxs17("div", {
+    className: "fc2-ins-tip",
+    "data-side": side,
+    "data-index": r.i,
+    "aria-hidden": "true",
+    style,
+    children: [
+      /* @__PURE__ */ jsx22("span", {
+        className: "fc2-ins-tip-h",
+        children: r.head
+      }, "h"),
+      /* @__PURE__ */ jsx22("span", {
+        children: r.body
+      }, "b")
+    ]
+  });
+}
+function PlotSvg(props) {
+  const { row, sel, hover, scale, onClose, onHover } = props;
   const points = row.series.points;
   const n = points.length;
-  const top = plotTop(points);
-  const ref = useFocusOn(props.refocus(`plot:${row.view.id}`));
-  if (top === null)
-    return /* @__PURE__ */ jsx22("p", {
-      className: "fc2-help fc2-ins-none",
-      "data-field": "none",
-      children: row.series.state === "unavailable" ? "Unavailable: these measurements could not be read." : "No measured samples in this range."
-    });
   const onSelect = (i) => props.onSelect(i, row.view.id, "plot");
   const onKeyDown = (e) => {
     const next = stepKey(e.key, sel, n);
@@ -5715,8 +5800,15 @@ function Plot(props) {
     }
   };
   const slot = PLOT.W / n;
+  const band = (cls, i) => i === null ? null : /* @__PURE__ */ jsx22("rect", {
+    className: cls,
+    x: i * slot,
+    y: 0,
+    width: slot,
+    height: PLOT.H
+  }, cls);
   return /* @__PURE__ */ jsxs17("svg", {
-    ref,
+    ref: props.svgRef,
     className: "fc2-ins-plot",
     viewBox: `0 0 ${PLOT.W} ${PLOT.H}`,
     preserveAspectRatio: "none",
@@ -5727,23 +5819,20 @@ function Plot(props) {
     "aria-valuemin": 0,
     "aria-valuemax": n - 1,
     "aria-valuenow": sel ?? undefined,
-    "aria-valuetext": valueText(props),
+    "aria-valuetext": valueText(readout(row, props.buckets, sel)),
     onKeyDown,
+    onPointerLeave: () => onHover(null),
     children: [
-      /* @__PURE__ */ jsx22("line", {
-        className: "fc2-ins-base",
+      scale.ticks.map((t, i) => /* @__PURE__ */ jsx22("line", {
+        className: t.value === 0 ? "fc2-ins-base" : "fc2-ins-grid",
+        "data-tick": i,
         x1: 0,
         x2: PLOT.W,
-        y1: PLOT.H - PLOT.PB,
-        y2: PLOT.H - PLOT.PB
-      }, "b"),
-      sel === null ? null : /* @__PURE__ */ jsx22("rect", {
-        className: "fc2-ins-selband",
-        x: sel * slot,
-        y: 0,
-        width: slot,
-        height: PLOT.H
-      }, "s"),
+        y1: t.y,
+        y2: t.y
+      }, `t${i}`)),
+      band("fc2-ins-selband", sel),
+      band("fc2-ins-hoverband", hover),
       points.map((p, i) => p.count === 0 ? /* @__PURE__ */ jsx22("path", {
         className: "fc2-ins-gap",
         "data-gap": i,
@@ -5752,12 +5841,14 @@ function Plot(props) {
       /* @__PURE__ */ jsx22(Marks, {
         points,
         trace: "p90",
-        top
+        top: scale.top,
+        active: hover ?? sel
       }, "p"),
       /* @__PURE__ */ jsx22(Marks, {
         points,
         trace: "median",
-        top
+        top: scale.top,
+        active: hover ?? sel
       }, "m"),
       points.map((_, i) => /* @__PURE__ */ jsx22("rect", {
         className: "fc2-ins-hit",
@@ -5766,10 +5857,46 @@ function Plot(props) {
         y: 0,
         width: slot,
         height: PLOT.H,
-        onClick: () => onSelect(i)
+        onClick: () => onSelect(i),
+        onPointerEnter: () => onHover(i)
       }, `h${i}`))
     ]
   });
+}
+function Plot(props) {
+  const { row, sel } = props;
+  const ref = useFocusOn(props.refocus(`plot:${row.view.id}`));
+  const [hovered, setHover] = useState(null);
+  const scale = plotScale(row.series.unit, row.series.points);
+  if (scale === null)
+    return /* @__PURE__ */ jsx22("p", {
+      className: "fc2-help fc2-ins-none",
+      "data-field": "none",
+      children: row.series.state === "unavailable" ? "Unavailable: these measurements could not be read." : "No measured samples in this range."
+    });
+  const hover = hovered !== null && hovered < row.series.points.length ? hovered : null;
+  const shown = readout(row, props.buckets, hover ?? sel);
+  return [
+    /* @__PURE__ */ jsx22(Scale, {
+      scale
+    }, "s"),
+    /* @__PURE__ */ jsxs17("div", {
+      className: "fc2-ins-pbox",
+      children: [
+        /* @__PURE__ */ jsx22(PlotSvg, {
+          ...props,
+          svgRef: ref,
+          scale,
+          hover,
+          onHover: setHover
+        }, "p"),
+        shown === null ? null : /* @__PURE__ */ jsx22(Tip, {
+          r: shown,
+          n: row.series.points.length
+        }, "t")
+      ]
+    }, "b")
+  ];
 }
 function Axis({ buckets }) {
   const n = buckets.length;
@@ -5779,7 +5906,7 @@ function Axis({ buckets }) {
     "aria-hidden": "true",
     children: tickIndexes(n).map((i) => /* @__PURE__ */ jsx22("span", {
       "data-edge": i === 0 ? "start" : i === n - 1 ? "end" : undefined,
-      style: { left: `${(bucketX(i, n) / PLOT.W * 100).toFixed(2)}%` },
+      style: { left: pct(bucketX(i, n), PLOT.W) },
       children: tickLabel(buckets[i].start_ms, grain)
     }, String(i)))
   });
