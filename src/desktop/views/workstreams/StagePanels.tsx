@@ -1,9 +1,10 @@
 // The Unit Inspector's stage panels: Define and Design (one per phase), Build, Mechanical Verification, AI
-// Verification and Merge Gate, each rendering only served fields.
+// Verification, a served Retry assessment and Merge Gate, each rendering only served fields.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { actionId } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
+import { RETRY_STAGE } from '../../api/routes'
 import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
@@ -12,6 +13,7 @@ import { GATE_SETTLED, Spine, gateIdle, stageStateWord } from '../../components/
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CheckV2, FramingStepV2, InboxItemV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { framingIdle } from '../rail/FramingRows'
+import { Group, RetryPanel } from './RetryPanel'
 import { CardRow, RoundList, VendorChip } from './Rounds'
 
 /** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's). */
@@ -37,9 +39,6 @@ export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_m
   const word = stageStateWord(stage.status)
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
-
-const Group = ({ title, children }: { title: string; children: ReactNode }) =>
-  <div className="fc2-stage-group"><h4 key="h" className="fc2-stage-sub">{title}</h4>{children}</div>
 
 /** The design decision: the workstream's served actions (else its item's); while its item needs you, its sentence and
  * the filled first action. */
@@ -156,6 +155,7 @@ const PANELS: Readonly<Record<string, (p: PanelProps & { unit: UnitDetailV2 }) =
   mechanical_verification: MechanicalPanel,
   ai_verification: AiPanel,
   merge_gate: GatePanel,
+  [RETRY_STAGE]: RetryPanel,
 }
 
 type StagePanelProps = PanelProps & { stage: string; title: string; framing: readonly FramingStepV2[]; designItem: InboxItemV2 | undefined }

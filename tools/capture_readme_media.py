@@ -362,8 +362,11 @@ STATIC_CAPTURES = {
     "settings": ("settings.html", 980, 1660),
 }
 # target -> further committed captures (file name, harness page, viewport) written to docs/images beside `<target>.png`.
+# Insights also opens each diagnosis inline: rising output per call at steady throughput, and one slow check.
+INSIGHTS_DIAGNOSES = (("output", "output_tokens_per_call"), ("slow-hook", "mechanical_seconds"))
 PUBLISHED_EXTRA_CAPTURES = {
-    "dashboard": (("insights.png", "dashboard.html?tab=insights", 1440, 1160),),
+    "dashboard": (("insights.png", "dashboard.html?tab=insights", 1440, 1160),
+                  *((f"insights-{n}.png", f"dashboard.html?tab=insights&inspect={m}&open=1", 1440, 1160) for n, m in INSIGHTS_DIAGNOSES)),
 }
 # target -> QA-only variants (file name, harness page, viewport) written to --qa-dir, never docs/images.
 QA_STATIC_CAPTURES = {
@@ -410,14 +413,20 @@ INTERVENTION_QA = {
     "dashboard": tuple((f"dashboard-{name}.png", f"dashboard.html?{query}", 1440, 1600) for name, query in _IV_QUERIES)
     + tuple((f"dashboard-missing-{name}.png", f"dashboard.html?scene=missing&tab=work&item={item}", 1440, 1600) for name, item in MISSING_ITEMS),
 }
-# The Insights scenes: Performance wide and dark, narrow and light, then each `?scene=insights-<name>` (an older
-# backend's legacy Insights, pending, empty, call data unavailable, a retryable failure, a failed live refresh over
-# loaded plots); also read for `data-qa-overflow`.
+# The Insights scenes: Performance wide and dark, narrow and light, each diagnosis open inline narrow and light, then
+# each `?scene=insights-<name>` (an older backend's legacy Insights, pending, empty, call data unavailable, a retryable
+# failure, a failed live refresh over loaded plots, plots without details, a stale detail snapshot); also read for
+# `data-qa-overflow`.
+# A stale detail snapshot only shows once a point is selected: its first detail read answers 409.
+_SCENE_INSPECT = {"stale": "&inspect=output_tokens_per_call"}
 INSIGHTS_QA = {
     "dashboard": (("dashboard-insights.png", "dashboard.html?tab=insights", 1440, 2200),
                   ("dashboard-insights-390-light.png", "dashboard.html?tab=insights&theme=light", 390, 3600),
+                  *((f"dashboard-insights-{n}-390-light.png", f"dashboard.html?tab=insights&theme=light&inspect={m}&open=1", 390, 3600)
+                    for n, m in INSIGHTS_DIAGNOSES),
                   ("dashboard-insights-legacy.png", "dashboard.html?tab=insights&scene=insights-legacy&range=24h", 1440, 1400),
-                  *((f"dashboard-insights-{s}.png", f"dashboard.html?tab=insights&scene=insights-{s}", 1440, 2200) for s in INSIGHTS_SCENES[1:])),
+                  *((f"dashboard-insights-{s}.png", f"dashboard.html?tab=insights&scene=insights-{s}{_SCENE_INSPECT.get(s, '')}", 1440, 2200)
+                    for s in INSIGHTS_SCENES[1:])),
 }
 _QA_OVERFLOW_RE = re.compile(r'\bdata-qa-overflow="([^"]*)"')
 

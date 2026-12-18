@@ -35,13 +35,19 @@ export class PendingLocks extends Emitter {
   }
 }
 
+/** This `register(ctx)`'s map in `registry`, created on first use. */
+export function contextMapFor<T>(registry: WeakMap<object, Map<string, T>>, ctx: object): Map<string, T> {
+  let m = registry.get(ctx)
+  if (m === undefined) {
+    m = new Map()
+    registry.set(ctx, m)
+  }
+  return m
+}
+
 /** One store per `register(ctx)` and kind, created on first use. */
 function storeFor<T>(registry: WeakMap<object, Map<string, T>>, ctx: object, kind: string, make: () => T): T {
-  let kinds = registry.get(ctx)
-  if (kinds === undefined) {
-    kinds = new Map()
-    registry.set(ctx, kinds)
-  }
+  const kinds = contextMapFor(registry, ctx)
   let store = kinds.get(kind)
   if (store === undefined) {
     store = make()

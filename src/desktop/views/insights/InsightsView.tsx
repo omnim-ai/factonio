@@ -2,7 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, ReactNode } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { INSIGHT_RANGES, navigatePage, pageHref, useRoute } from '../../api/routes'
-import { useState } from '../../api/runtime'
+import { useQueryClient, useState } from '../../api/runtime'
 import { getInsights, getRepos, hasCapability, v2Key } from '../../api/v2'
 import type { InsightsQuery } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
@@ -11,8 +11,9 @@ import { Seg } from '../../components/Seg'
 import { SPARK, fmtDur, sparkPath, sparkPoints } from '../../pure/formatters'
 import type { InsightsBucket, InsightsPhaseDuration, InsightsResponse, InsightsTile, ReposResponse, StatusResponse } from '../../types/api.generated'
 import { NavLink } from '../rail/NavLink'
+import type { DetailApi } from './Inspect'
 import { Performance } from './Performance'
-import type { PerfFilters } from './Performance'
+import type { PerfFilters, Restore, SavedSelection } from './Performance'
 import { performanceOf } from './perf'
 import { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tilePrevious, tileValue } from './tiles'
 
@@ -40,27 +41,34 @@ function useScope() {
 
 const ALL: PerfFilters = { phase: '', route: '' }
 
-/** The hourly view of `day`, opened from the `origin` window with its worker `filters` (restored by Back). */
-interface Zoom { readonly day: string; readonly origin: Scope; readonly filters: PerfFilters }
+/** The hourly view of `day`, opened from the `origin` window with its worker `filters` and point `selection`. Back
+ * restores all three together, so the selection only ever returns to the exact scope it was made in. */
+interface Zoom { readonly day: string; readonly origin: Scope; readonly filters: PerfFilters; readonly selection: SavedSelection | null }
 
 const sameScope = (a: Scope, b: Scope) => a.range === b.range && a.repo === b.repo
 
 /** The worker filters (kept per repository) and the hourly zoom (kept per window). A scope move (control, link or
- * history) drops them instead of hiding them, so returning to the old scope never revives them; only Back restores. */
+ * history) drops them instead of hiding them, so returning to the old scope never revives them; only Back restores,
+ * handing its saved selection to Performance once (any filter, range or repository change first discards it). */
 function usePerfState(scope: Scope, apply: (next: Scope) => void) {
   const [kept, setKept] = useState<{ readonly repo: string; readonly filters: PerfFilters }>({ repo: scope.repo, filters: ALL })
   const [zoom, setZoom] = useState<Zoom | null>(null)
+  const [restored, setRestored] = useState<SavedSelection | null>(null)
   if (kept.repo !== scope.repo) setKept({ repo: scope.repo, filters: ALL })
   if (zoom !== null && !sameScope(zoom.origin, scope)) setZoom(null)
   const filters = kept.repo === scope.repo ? kept.filters : ALL
   const z = zoom !== null && sameScope(zoom.origin, scope) ? zoom : null
   return {
     filters, zoom: z,
-    setFilters: (next: PerfFilters) => setKept({ repo: scope.repo, filters: next }),
-    zoomTo: (day: string) => setZoom({ day, origin: scope, filters }),
-    back: () => { if (z !== null) setKept({ repo: scope.repo, filters: z.filters }); setZoom(null) },
+    restore: restored === null ? null : { sel: restored, taken: () => setRestored(null) } satisfies Restore,
+    setFilters: (next: PerfFilters) => { setRestored(null); setKept({ repo: scope.repo, filters: next }) },
+    zoomTo: (day: string, selection: SavedSelection | null) => { setRestored(null); setZoom({ day, origin: scope, filters, selection }) },
+    back: () => {
+      if (z !== null) { setKept({ repo: scope.repo, filters: z.filters }); setRestored(z.selection) }
+      setZoom(null)
+    },
     /** A shared range / repository choice, even the zoom origin's own range, leaves the hourly view. */
-    navigate: (next: Scope) => { setZoom(null); apply(next) },
+    navigate: (next: Scope) => { setRestored(null); setZoom(null); apply(next) },
   }
 }
 type PerfState = ReturnType<typeof usePerfState>
@@ -177,14 +185,23 @@ function RepoSelect({ value, repos, onChange }: { value: string; repos: readonly
   </select>
 }
 
+interface PerfSectionProps {
+  readonly data: InsightsResponse
+  readonly state: PerfState | null
+  readonly scope: Scope
+  /** Bucket details: the page's `ctx` and the summary refresh, or null without `v2_insights_detail`. */
+  readonly detail: Omit<DetailApi, 'query'> | null
+}
+
 /** The Performance section of a served response, or null when it has none (legacy Insights stays as it is). */
-function PerfSection({ data, state, scope }: { data: InsightsResponse; state: PerfState | null; scope: Scope }) {
+function PerfSection({ data, state, scope, detail }: PerfSectionProps) {
   const perf = state === null ? null : performanceOf(data)
   if (state === null || perf === null || data.buckets.length === 0) return null
   const zoom = state.zoom
-  return <Performance scope={JSON.stringify(insightsQuery(scope, state))} perf={perf} buckets={data.buckets} nowMs={data.generated_ms}
+  const { performance: _, ...query } = insightsQuery(scope, state)
+  return <Performance scope={JSON.stringify(query)} perf={perf} buckets={data.buckets} nowMs={data.generated_ms}
     filters={state.filters} onFilters={state.setFilters} onZoom={zoom === null && scope.range !== '24h' ? state.zoomTo : null}
-    day={zoom === null ? null : zoom.day} />
+    day={zoom === null ? null : zoom.day} restore={state.restore} detail={detail === null ? null : { ...detail, query }} />
 }
 
 function scopeTitle(scope: Scope, zoom: Zoom | null): string {
@@ -202,6 +219,30 @@ function Retry({ query }: { query: { readonly isError: boolean; readonly data: u
   const refetch = query.refetch
   if (!query.isError || query.data !== undefined || typeof refetch !== 'function') return null
   return <button type="button" className="fc2-btn fc2-btn--sm" data-action="retry" onClick={() => { refetch().catch(() => undefined) }}>{'Retry'}</button>
+}
+
+/** A failed summary narrowed by a worker phase or route (one that may have vanished): its filters hide with the plots,
+ * so this clears them instead of leaving only a retry of the same choice. */
+function ClearFilters({ query, state }: { query: { readonly isError: boolean; readonly data: unknown }; state: PerfState | null }) {
+  if (!query.isError || query.data !== undefined || state === null || (state.filters.phase === '' && state.filters.route === '')) return null
+  return <button type="button" className="fc2-btn fc2-btn--sm" data-action="clear-filters" onClick={() => state.setFilters(ALL)}>{'Show all phases and routes'}</button>
+}
+
+/** Bucket details when advertised: the page's `ctx`, every snapshot a detail read answered 409 and the summary refresh.
+ * Any 409 drops every cached detail (all scopes and snapshots) and refetches every summary before it is used again. */
+function useDetailApi(ctx: PluginContext, status: StatusResponse, query: { readonly refetch?: () => Promise<unknown> }): Omit<DetailApi, 'query'> | null {
+  const client = useQueryClient()
+  const [superseded, setSuperseded] = useState<ReadonlySet<string>>(new Set())
+  if (!hasCapability(status, 'v2_insights_detail')) return null
+  return {
+    ctx, superseded,
+    supersede: snapshot => {
+      setSuperseded(s => new Set([...s, snapshot]))
+      client.removeQueries({ queryKey: v2Key('insights-detail') })
+      client.invalidateQueries({ queryKey: v2Key('insights') }).catch(() => undefined)
+    },
+    refresh: () => { if (typeof query.refetch === 'function') query.refetch().catch(() => undefined) },
+  }
 }
 
 /** The route scope as this backend serves it: an older one has no 24 hours, so a deep link to it shows the default. */
@@ -225,6 +266,7 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
   const repos = useV2Query<ReposResponse>(ctx, { queryKey: v2Key('repos'), queryFn: () => getRepos(ctx), enabled: hasCapability(status, 'v2_repos') })
   const zoom = perf === null ? null : perf.zoom
   const period = zoom === null ? rangeLabel(scope.range) : 'day'
+  const detail = useDetailApi(ctx, status, insights.query)
   return <div className="fc2-ins">
     <header key="h" className="fc2-ins-head">
       <h2 key="t" className="fc2-ins-title">{'Insights'}</h2>
@@ -241,9 +283,10 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
       {unsupported ? <p key="n" className="fc2-note" role="status" data-field="range-note">{UNSUPPORTED_NOTE}</p> : null}
       <ZoomBack key="z" zoom={zoom} onBack={state.back} />
       <ScreenState key="c" query={insights.query} paused={insights.paused} isEmpty={(d: InsightsResponse) => d.tiles.length === 0} empty="No factory activity in this range yet.">
-        {(data: InsightsResponse) => <InsightsContent data={data} period={period} perf={<PerfSection key="perf" data={data} state={perf} scope={scope} />} />}
+        {(data: InsightsResponse) => <InsightsContent data={data} period={period} perf={<PerfSection key="perf" data={data} state={perf} scope={scope} detail={detail} />} />}
       </ScreenState>
       <Retry key="x" query={insights.query} />
+      <ClearFilters key="f" query={insights.query} state={perf} />
     </section>
   </div>
 }

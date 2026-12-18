@@ -120,6 +120,7 @@ declare module "@hermes/plugin-sdk" {
   }
   export interface QueryClient {
     invalidateQueries(filters: { queryKey: QueryKey }): Promise<void>;
+    removeQueries(filters: { queryKey: QueryKey }): void;
   }
   export function useQuery<T>(options: UseQueryOptions<T>): UseQueryResult<T>;
   export function useQueryClient(): QueryClient;

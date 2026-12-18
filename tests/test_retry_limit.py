@@ -19,7 +19,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.verification import retry_assessment as ra  # noqa: E402  (sys.path set above)
+from factonio.verification import findings_ledger as fl, retry_assessment as ra  # noqa: E402  (sys.path set above)
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 
@@ -362,6 +362,38 @@ class TestLimitSpawnsOneAssessment(unittest.TestCase):
                      "Do not search for or read any `holdout/` files"):
             self.assertIn(line, row["body"])
         self.assertEqual(ra.ledger_open_code_ids(row["body"]), ["t_c1#1", "t_c1#2", "t_c2#1"])
+
+    def test_advisory_flow_at_the_limit_an_advisory_is_never_assessed_or_inventoried(self):
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import RetryLimitReached
+
+        advisory = {"rule": "advice", "kind": "code", "severity": "non-blocking", "issue": "could be tidier"}
+        scenario = {"rule": "s", "kind": "scenario", "severity": "non-blocking", "input": "i", "observed": "o",
+                    "expected": "e"}
+        tools = _tools()
+        for blocker in (True, False):
+            with self.subTest(blocker=blocker), isolated_hermes_home() as home:
+                _register(home, max_retries=1)
+                at_limit()
+                with contextlib.closing(_db()) as conn, conn:
+                    conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c2'", (json.dumps(
+                        {"verdict": "reject", "findings": [advisory, {"rule": "r2", "kind": "code", "issue": "x"}]}
+                        if blocker else {"verdict": "pass", "findings": [advisory], "prior_findings": [
+                            {"id": i, "status": "fixed", "evidence": "re-ran"} for i in ("t_c1#1", "t_c1#2")]}),))
+                if blocker:
+                    out = _spawn(tools)
+                    body = _cards()[out["retry_limit"]["assessment_task_id"]]["body"]
+                    self.assertEqual(ra.ledger_open_code_ids(body), ["t_c1#1", "t_c1#2", "t_c2#2"])
+                    self.assertIn("`t_c2#1`", body.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
+                    full_fix = _full_fix(out["retry_limit"]["assessment_task_id"])
+                    self.assertEqual(full_fix["inventory"][0]["finding_ids"], ["t_c1#1", "t_c1#2", "t_c2#2"])
+                    self.assertEqual(ra.assessment_handoff_failures(full_fix, ra.ledger_open_code_ids(body)), [])
+                    continue
+                _seed([card("t_bh", "behavior", 4)], {"t_bh": [run("inconclusive", [scenario])]})
+                with self.assertRaisesRegex(ValueError, "never a Build Retry") as caught:
+                    spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
+                self.assertNotIsInstance(caught.exception, RetryLimitReached)
+                self.assertEqual((_rows("spawn_assessment"), _rows("spawn_build")), ([], []))
 
     def test_a_paused_workstream_gets_no_assessment_card(self):
         from factonio import trail
@@ -1081,8 +1113,155 @@ class TestGuidance(unittest.TestCase):
             self.assertIn(needle, assess)
 
 
+ADVICE = {"rule": "advice", "kind": "code", "severity": "non-blocking", "issue": "could be tidier"}
+
+
+def advisory_board(lane: Optional[str], newest: Optional[dict[str, Optional[list[dict[str, Any]]]]] = None) -> None:
+    """Two verified Builds of ``u1``; the first round's ``lane`` Verdict passed recording one advisory (``None``: no
+    advisory), every later one passed with no finding unless ``newest`` replaces its runs (``None``: no such Card)."""
+    tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_h1", "behavior", 2),
+             card("t_b2", "build", 3), card("t_c2", "code", 4), card("t_h2", "behavior", 5)]
+    runs: dict[str, Optional[list[dict[str, Any]]]] = {
+        "t_b1": [run(head_sha=SHA1)], "t_b2": [run(head_sha=SHA2)], "t_c2": [run("pass", [])],
+        "t_h2": [run("pass", [])], **(newest or {}),
+        "t_c1": [run("pass", [ADVICE] if lane == "code" else [])],
+        "t_h1": [run("pass", [ADVICE] if lane == "behavior" else [])]}
+    _seed([t for t in tasks if runs[t["id"]] is not None], {k: v for k, v in runs.items() if v is not None})
+
+
+def _persisted() -> tuple[set[str], int, int]:
+    """The board's Card ids and the Trail's Build and assessment spawn receipts."""
+    return set(_cards()), len(_rows("spawn_build")), len(_rows("spawn_assessment"))
+
+
+def _mechanical_failure(build_id: str = "t_b2") -> str:
+    from factonio import trail
+
+    trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id=build_id,
+                       evidence={"status": "fail", "public_errors": ["ruff failed"], "unit": "u1"})
+    return next(r["id"] for r in _rows("mechanical_verify"))
+
+
+class TestAdvisoryOnlyRouting(unittest.TestCase):
+    """Real spawns on an isolated board: an open advisory alone creates no Build, assessment or Trail receipt below
+    or at the limit, in either built-in lane; every independent reason still routes as before."""
+
+    def assert_refused(self, tools: dict[str, Any], advisory_id: str) -> None:
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import RetryLimitReached
+
+        before = _persisted()
+        with self.assertRaisesRegex(ValueError, f"only open advisories {advisory_id} remain and no repair is owed"
+                                    ) as caught:
+            spawn_build_card(REPO, WS, "Again", "Only advice is open", unit="u1")
+        self.assertNotIsInstance(caught.exception, RetryLimitReached)
+        out = _spawn(tools)
+        self.assertEqual((out["ok"], "retry_limit" in out), (False, False), out)
+        self.assertIn("never spends a Retry or starts an assessment", out["error"])
+        self.assertEqual(_persisted(), before)
+
+    def test_an_open_advisory_alone_spawns_nothing_in_either_lane_below_or_at_the_limit(self):
+        tools = _tools()
+        for lane, advisory_id in (("code", "t_c1#1"), ("behavior", "t_h1#1")):
+            for limit in (3, 1):
+                with self.subTest(lane=lane, limit=limit), isolated_hermes_home() as home:
+                    _register(home, max_retries=limit)
+                    advisory_board(lane)
+                    self.assert_refused(tools, advisory_id)
+                    self.assertEqual(_persisted(), ({"t_b1", "t_c1", "t_h1", "t_b2", "t_c2", "t_h2"}, 0, 0))
+
+    def test_independent_reasons_still_route_to_a_build_or_the_one_assessment(self):
+        tools = _tools()
+        for limit in (3, 1):
+            with self.subTest(limit=limit), isolated_hermes_home() as home:
+                _register(home, max_retries=limit)
+                advisory_board("code")
+                receipt = _mechanical_failure()
+                out = _spawn(tools)
+                card_id = out["task_id"] if limit == 3 else out["retry_limit"]["assessment_task_id"]
+                body = _cards()[card_id]["body"]
+                self.assertEqual(ra.ledger_open_code_ids(body), [f"{receipt}#1"])
+                self.assertIn("`t_c1#1`", body.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
+                self.assertEqual(_persisted()[1:], (1, 0) if limit == 3 else (0, 1))
+        cases = {"clean ledger": (None, None),
+                 "blocking code": ("code", {"t_c2": [run("reject", [{"rule": "r", "kind": "code", "issue": "x"}])]}),
+                 "legacy reject without a finding": ("code", {"t_c2": [run("reject", [])]}),
+                 "newest Build unverified": ("behavior", {"t_c2": None, "t_h2": None})}
+        for name, (lane, newest) in cases.items():
+            with self.subTest(case=name), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                advisory_board(lane, newest)
+                out = _spawn(tools)
+                self.assertIs(out["ok"], True, out)
+                self.assertEqual(_persisted()[1:], (1, 0))
+
+    def test_a_superseded_reject_is_no_independent_reason(self):
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            advisory_board("code", {"t_c2": [run("reject", [])]})
+            later = card("t_c3", "code", 6)
+            _seed([later], {"t_c3": [run("pass", [])]})
+            self.assert_refused(tools, "t_c1#1")
+
+    def test_an_idempotent_replay_returns_its_card_and_an_unspent_owner_decision_still_allows_one_build(self):
+        from factonio.orchestrator import spawn_build_card
+
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            advisory_board("behavior")
+            with contextlib.closing(_db()) as conn, conn:
+                conn.execute("UPDATE tasks SET idempotency_key = 'k-b2' WHERE id = 't_b2'")
+            before = _persisted()
+            self.assertEqual(spawn_build_card(REPO, WS, "Again", "x", unit="u1", idempotency_key="k-b2")["task_id"],
+                             "t_b2")
+            self.assertEqual((_persisted()[0], _persisted()[2]), (before[0], 0))  # no new Card, no assessment
+            self.assertEqual([r["card_id"] for r in _rows("spawn_build")], ["t_b2"])  # the replay names its Card
+            self.assert_refused(tools, "t_h1#1")
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            owner = TestOwnerDecision()
+            decision_id = owner._amended(tools)
+            with contextlib.closing(_db()) as conn, conn:
+                conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_c2'", (json.dumps(
+                    {"verdict": "pass", "findings": [ADVICE], "prior_findings": [
+                        {"id": i, "status": "fixed", "evidence": "re-ran"} for i in ("t_c1#1", "t_c1#2")]}),))
+            first = _spawn(tools)
+            self.assertIs(first["ok"], True, first)
+            self.assertEqual(ra.parse_retry_decision_stamp(_cards()[first["task_id"]]["body"]), decision_id)
+            _complete(first["task_id"], {"pr_number": 7, "repo": REPO, "head_sha": "3" * 40})
+            verify = {**card("t_c3", "code", 0), "created_at": 4_000_000_000, "parents": (first["task_id"],)}
+            _seed([verify], {"t_c3": [run("pass", [], head_sha="3" * 40)]})
+            self.assert_refused(tools, "t_c2#1")
+
+
+class TestAdvisoryOnlyRetry(unittest.TestCase):
+    """`advisory_only_retry`: open advisories alone never justify a Retry; any independent reason keeps it."""
+
+    def refused(self, ids: tuple[str, ...] = ("t_c1#1",), builds: Optional[list[dict[str, Any]]] = None, *,
+                passed: bool = True, unfinished: tuple[str, ...] = (), dec: Optional[dict[str, Any]] = None
+                ) -> list[str]:
+        gov = ra.governing_decision([dec], "u1") if dec else None
+        return ra.advisory_only_retry(list(ids), [build()] if builds is None else builds, round_passed=passed,
+                                      unfinished=list(unfinished), decision=gov)
+
+    def test_open_advisories_alone_are_refused_and_independent_reasons_keep_the_request(self):
+        self.assertEqual(self.refused(("t_c1#1", "t_h1#2")), ["t_c1#1", "t_h1#2"])
+        self.assertEqual(self.refused(()), [])  # a clean ledger or one owing a repair: no advisory-only refusal
+        self.assertEqual(self.refused(passed=False), [])  # unverified newest Build or a non-pass Verdict
+        self.assertEqual(self.refused(unfinished=("t_c3",)), [])  # its own guard refuses instead
+        self.assertEqual(self.refused(builds=[], passed=False), [])  # a Unit's first Build
+        for choice in ("complete_fix", "different_approach", "spec_conflict", "verification_problem"):
+            with self.subTest(choice=choice):
+                self.assertEqual(self.refused(dec=decision(D1, choice)), [])  # the owner's unspent decision
+                self.assertEqual(self.refused(builds=[build(), build(D1, "b2")], dec=decision(D1, choice)),
+                                 ["t_c1#1"])  # once a Build is stamped with it, advisories alone owe nothing
+                self.assertEqual(self.refused(builds=[build(D2, "b2")], dec=decision(D1, choice)), [])
+
+
 PURE_CORE_CASES = (TestStampsAndDecisions, TestRetryAllowance, TestAssessmentOutcome, TestDecisionBinding,
-                   TestAmendmentCore)
+                   TestAmendmentCore, TestAdvisoryOnlyRetry)
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:

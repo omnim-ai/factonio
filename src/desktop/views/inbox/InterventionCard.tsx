@@ -179,17 +179,34 @@ function Condition({ c }: { c: InterventionConditionV2 }) {
 const Sec = ({ label, children }: { label: string; children: ReactNode }) =>
   <section className="fc2-iv-sec" data-sec={label}><h3 key="h" className="fc2-stage-sub">{label}</h3>{children}</section>
 
+/**
+ * A decision whose choices the card's owner draws (the Inspector's Retry-limit decision): who recommends, the served
+ * name of the recommended outcome (its choices are actions, not options), and the choices in place of the action row.
+ */
+export interface DecisionSlot {
+  readonly recommender: string
+  readonly name: string | null
+  readonly respond: (actions: readonly ActionV2[]) => ReactNode
+}
+
+/** The recommendation: who recommends (a slot's, else the worker), the recommended name and its served reason. */
+function Recommendation({ iv, slot, by }: { iv: InterventionV2; slot: DecisionSlot | undefined; by: string | undefined }) {
+  if (iv.recommendation === null) return null
+  const option = iv.options.find(o => o.id === iv.recommendation?.option_id)
+  const rec = slot === undefined ? option?.label : slot.name ?? undefined
+  return <Sec label={slot?.recommender ?? 'Worker\u2019s recommendation'}><p className="fc2-iv-text">
+    {rec === undefined ? null : <strong key="l" data-by={by}>{marked(`${rec}. `)}</strong>}
+    <span key="w" data-by={by}>{marked(iv.recommendation.why)}</span>
+  </p></Sec>
+}
+
 /** Why, who can act, the recommendation and the options with their consequences (each served in full). */
-function Decision({ iv }: { iv: InterventionV2 }) {
+function Decision({ iv, slot }: { iv: InterventionV2; slot: DecisionSlot | undefined }) {
   const by = iv.provenance === 'structured' && iv.condition === null ? 'worker' : undefined
-  const rec = iv.recommendation === null ? undefined : iv.options.find(o => o.id === iv.recommendation?.option_id)
   return <>
     {iv.why === null ? null : <Sec key="why" label="Why it matters"><p className="fc2-iv-text" data-by={by}>{marked(iv.why)}</p></Sec>}
     {iv.who_can_act ? <Sec key="who" label="Who can act"><p className="fc2-iv-text">{marked(iv.who_can_act)}</p></Sec> : null}
-    {iv.recommendation === null ? null : <Sec key="rec" label={'Worker\u2019s recommendation'}><p className="fc2-iv-text">
-      {rec === undefined ? null : <strong key="l" data-by={by}>{marked(`${rec.label}. `)}</strong>}
-      <span key="w" data-by={by}>{marked(iv.recommendation.why)}</span>
-    </p></Sec>}
+    <Recommendation key="rec" iv={iv} slot={slot} by={by} />
     {iv.options.length === 0 ? null : <Sec key="opts" label="Options"><ul className="fc2-iv-opts">{iv.options.map(o => <li key={o.id} className="fc2-iv-opt" data-option={o.id}>
       <span key="h" className="fc2-iv-opt-h"><span key="l" data-by={by} data-part="option-label">{marked(o.label)}</span>{o.recommended ? <span key="r" className="fc2-iv-rec">{'Recommended'}</span> : null}</span>
       <span key="c" className="fc2-iv-opt-c" data-by={by}>{marked(o.consequence)}</span>
@@ -240,15 +257,17 @@ interface CardProps {
   actions?: (item: InboxItemV2) => readonly ActionV2[]
   /** Truthy (and changed): a sidebar reveal; the first draft button takes focus, else the first action (`revealControl`). */
   focus?: unknown
+  /** The decision's own recommendation heading, outcome name and choices (`DecisionSlot`). */
+  decision?: DecisionSlot
 }
 
 /** The header: the headline in full (else the title; in the rail the row's head carries it), type · title ·
- * repository · age, then the lead. */
-function Head({ item, variant, taxonomy, lead }: { item: InboxItemV2; variant: Variant; taxonomy: TaxonomyResponse | undefined; lead: ReactNode }) {
+ * repository · age (`titled` false: the page already names it), then the lead. */
+function Head({ item, variant, taxonomy, lead, titled }: { item: InboxItemV2; variant: Variant; taxonomy: TaxonomyResponse | undefined; lead: ReactNode; titled: boolean }) {
   const iv = ivOf(item)
   const headline = iv?.headline ?? item.title
   const by = iv?.provenance === 'structured' && iv.condition === null ? 'worker' : undefined
-  const meta = [typeLabel(item, taxonomy), headline === item.title ? null : item.title, item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' \u00b7 ')
+  const meta = [typeLabel(item, taxonomy), headline === item.title || !titled ? null : item.title, item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' \u00b7 ')
   const H = variant === 'page' ? 'h2' : 'h3'
   return <header className="fc2-iv-head">
     {variant === 'rail' ? null : <H key="h" className="fc2-iv-headline" data-by={by}>{marked(headline)}</H>}
@@ -347,7 +366,8 @@ function Says({ item }: { item: InboxItemV2 }) {
   </>
 }
 
-interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; compact: boolean; onDone: (r: unknown) => void; focus: unknown }
+interface BodyProps { ctx: PluginContext; item: InboxItemV2; actions: readonly ActionV2[]; detail: DetailState; compact: boolean; onDone: (r: unknown) => void; focus: unknown
+  slot: DecisionSlot | undefined }
 
 /** Whether the card offers draft buttons: never on a handled item; in the sidebar only on a needs-you item (a
  * maintenance item acts in `Work`). */
@@ -363,7 +383,7 @@ export function revealControl(item: InboxItemV2, actions: readonly ActionV2[], c
   return laneOf(item) !== 'handled' && actions.length > 0 ? 'action' : null
 }
 
-type RespondProps = Omit<BodyProps, 'detail'>
+type RespondProps = Omit<BodyProps, 'detail' | 'slot'>
 
 /** The actions and draft buttons, in order (a cleared blocker's resume draft first); the sidebar has no filled button
  * and a reveal's `focus` goes to `revealControl`'s pick. */
@@ -379,14 +399,14 @@ function Respond({ ctx, item, actions, compact, onDone, focus }: RespondProps) {
 }
 
 /** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */
-function Body({ detail, ...respond }: BodyProps) {
+function Body({ detail, slot, ...respond }: BodyProps) {
   const { item } = respond
   const iv = ivOf(item)
   return <>
     <Says key="says" item={item} />
     {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} />}
-    {iv === null ? null : <Decision key="dec" iv={iv} />}
-    <Respond key="respond" {...respond} />
+    {iv === null ? null : <Decision key="dec" iv={iv} slot={slot} />}
+    {slot === undefined ? <Respond key="respond" {...respond} /> : slot.respond(respond.actions)}
     <MessageStart key="start" item={item} detail={detail} />
   </>
 }
@@ -404,7 +424,7 @@ const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
  * part renders from one snapshot (`useSnapshot`): the list's item, with the detail's supporting material only while
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
  */
-export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions, focus }: CardProps) {
+export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions, focus, decision }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
@@ -420,11 +440,11 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
   const label = (t: string) => (TYPES.has(t) ? taxonomyLabel(taxonomy, 'intervention_types', t) : 'Message')
   const onDone = (r: unknown) => { snap.onPosted(); setChecked(checkedOf(sig, r)) }
   return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant} data-settled={settled ? 'true' : 'false'} data-read={snap.state}>
-    <Head key="head" item={item} variant={variant} taxonomy={taxonomy} lead={lead} />
+    <Head key="head" item={item} variant={variant} taxonomy={taxonomy} lead={lead} titled={decision === undefined} />
     <StillUpdating key="upd" snap={snap} />
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
-      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} compact={variant === 'rail'} onDone={onDone} focus={focus} />,
+      : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} compact={variant === 'rail'} onDone={onDone} focus={focus} slot={decision} />,
         <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
   </div>
 }

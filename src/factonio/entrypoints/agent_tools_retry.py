@@ -86,7 +86,7 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
     key = decision_key(args)
     if decision != "approve" or key is None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} {_block_reason(is_worker, decision)}. "
-                                              f"The owner runs {OWNER_SURFACES}."}
+                                              f"The owner uses {OWNER_SURFACES}."}
     refusal = _refusal(args)
     if refusal is not None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} refused, nothing was recorded: "
@@ -97,7 +97,7 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
 def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any, ...]], bool]) -> dict[str, Any]:
     """The tool handler: refuse workers, then record only what a consumed one-shot human approval names."""
     if in_worker_context():
-        raise PermissionError(f"{RECORD_RETRY_DECISION} is owner-only and refused in workers; the owner runs "
+        raise PermissionError(f"{RECORD_RETRY_DECISION} is owner-only and refused in workers; the owner uses "
                               f"{OWNER_SURFACES}.")
     key = decision_key(args)
     if key is None or not consume(key):

@@ -629,3 +629,17 @@ def load_override_target(decision_id: str) -> Optional[bool]:
         return None
     row = row_to_dict(raw)
     return is_override_row(row["decision"], row["evidence"])
+
+
+def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+    """The `flagged_on` rows grouped by their valid workstream slug (rows without one are global-only)."""
+    out: dict[str, list[Mapping[str, Any]]] = {}
+    for row in flagged:
+        name = row.get("workstream")
+        try:
+            slug = validate_workstream_slug(name) if isinstance(name, str) else None
+        except ValueError:
+            slug = None
+        if slug is not None:
+            out.setdefault(slug, []).append(row)
+    return out

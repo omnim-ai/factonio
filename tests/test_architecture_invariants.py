@@ -1003,7 +1003,8 @@ class TestPureCore(unittest.TestCase):
 # `/v2` read models never write, spawn or kick: `projections/*` and every `@router.get("/v2...")` route (with the
 # dashboard helpers it reaches) neither import the background refresh / drain workers nor name a write or kick callee.
 V2_FORBIDDEN_IMPORTS = ("repos.gate_refresh", "summaries.worker")
-_V2_DENIED_NAMES = frozenset({"refresh_change_gate", "record_transition", "audit_harness", "approve_harness"})
+_V2_DENIED_NAMES = frozenset({"refresh_change_gate", "record_transition", "audit_harness", "approve_harness",
+                              "guard_retry_limit"})  # the Build guard spawns the assessment Card
 _V2_DENIED_PREFIXES = ("kick_", "log_decision", "enqueue")
 
 
@@ -1344,10 +1345,11 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
               "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "insights_observation",
-              "insights_performance_summary", "insights_hook_isolation", "v2_taxonomy",
-              "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
-              "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause"),
-    **_domain("desktop-ui", "desktop_plugin", "desktop_rail_chromium", "desktop_insights_chromium"),
+              "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation",
+              "v2_taxonomy", "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
+              "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause",
+              "v2_retry_history", "v2_retry_rounds", "v2_retry_limit"),
+    **_domain("desktop-ui", "desktop_plugin", "desktop_rail_chromium", "desktop_insights_chromium", "desktop_retry_limit_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
@@ -1368,12 +1370,12 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
-              "status_watchdog_finding"),
+              "status_watchdog_finding", "workstream_card_attention"),
     **_domain("orchestrator", "define_executable_tests", "define_use_cases", "journey_receipts", "mechanical_verify_gate",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel",
               "workstream_modes", "workstream_done", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge",
-              "findings_ledger", "verify_reports", "retry_limit"),
+              "findings_ledger", "verify_reports", "retry_limit", "non_code_findings"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy",
               "owner_release_workflows"),

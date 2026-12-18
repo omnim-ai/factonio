@@ -54,6 +54,24 @@ def _status_nested_repo(_repo: Path, path: Path) -> str:
     return f"contains nested repository {path.resolve() / 'vendor'}"
 
 
+def _rewrite_hidden_from_status(path: Path, data: str, *, backdate: bool = True) -> None:
+    """Same-size rewrite of ``x.txt`` with its mtime restored, asserted hidden from ``git status``. git compares the
+    cached ctime in whole seconds, so a write that crossed one shows as modified: restore the file and retry."""
+    f = path / "x.txt"
+    for _ in range(10):
+        if backdate:  # a settled (non-racy) index entry whose ctime is cached right now
+            st = f.stat()
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 5_000_000_000))
+            _git(path, "update-index", "--refresh")
+        st = f.stat()
+        f.write_text(data, encoding="utf-8")
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+        if _git(path, "status", "--porcelain") == "":
+            return
+        _git(path, "checkout", "--", "x.txt")
+    raise AssertionError(f"could not hide the rewrite of {f} from git status")
+
+
 class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
     """A deleting local landing removes the branch's clean, managed ``.worktrees/t_<hex>`` Build worktree before the
     compare-and-delete of the branch, holds the branch (untouched worktree) otherwise, and squashes / merges under the
@@ -214,32 +232,20 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
     def test_tracked_edits_hidden_from_git_status_hold_the_worktree(self):
         """Edits `git status` and `git worktree remove` miss (stat-cache config, a same-size rewrite with restored
         mtime inside the cached ctime's second, a clean filter) hold the worktree; bytes checkout recreates release."""
-        def rewrite(path: Path, data: str, *, backdate: bool = True) -> None:
-            f = path / "x.txt"
-            if backdate:  # a settled (non-racy) index entry whose ctime is cached right now
-                st = f.stat()
-                os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 5_000_000_000))
-                _git(path, "update-index", "--refresh")
-            st = f.stat()
-            f.write_text(data, encoding="utf-8")
-            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
-
         def stat_cache(path: Path) -> str:
             _git(path, "config", "core.trustctime", "false")
             _git(path, "config", "core.checkStat", "minimal")
-            rewrite(path, "valuable\n")
-            self.assertEqual(_git(path, "status", "--porcelain"), "")
+            _rewrite_hidden_from_status(path, "valuable\n")
             return "valuable\n"
 
         def racy_ctime(path: Path) -> str:
-            rewrite(path, "valuable\n")
+            _rewrite_hidden_from_status(path, "valuable\n")
             return "valuable\n"
 
         def clean_filter(path: Path) -> str:
             _git(path, "config", "filter.lower.clean", "tr A-Z a-z")
             _commit(path, {".gitattributes": "x.txt filter=lower\n", "x.txt": "hello\n"}, "lower")
-            rewrite(path, "HELLO\n", backdate=False)
-            self.assertEqual(_git(path, "status", "--porcelain"), "")
+            _rewrite_hidden_from_status(path, "HELLO\n", backdate=False)
             return "HELLO\n"
 
         def recreatable_checkout(path: Path) -> None:  # eol=crlf, an executable and a symlink release

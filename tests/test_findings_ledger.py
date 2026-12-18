@@ -1,6 +1,7 @@
 """Unit `findings-ledger`: the pure-core ledger (ids, lanes, rounds, kinds, statuses, the Behavior barrier), the generated
 `## Findings Ledger` on every Retry Build Card, the complete-round precondition, the implicit Unit's Retry budget, and
-the Verify handoff rules (`complete-verify-reports`; its Card and hook shell is tests/test_verify_reports.py)."""
+the Verify handoff rules (`complete-verify-reports`; its Card and hook shell is tests/test_verify_reports.py), and the
+non-code-only and recurrence rules (`non-code-findings`; shells in tests/test_non_code_findings.py)."""
 
 from __future__ import annotations
 
@@ -1048,7 +1049,10 @@ class TestHandoffVerdictSchema(unittest.TestCase):
                          ["inconclusive allows no blocking code finding (new, or a blocking prior one reported open)"])
 
     def test_recorded_severity_downgrades_only_an_explicit_non_blocking_finding(self):
-        cases = [({"severity": "non-blocking"}, "non-blocking"), ({"severity": "blocking"}, "blocking"),
+        cases = [({"kind": "code", "severity": "non-blocking"}, "non-blocking"),
+                 ({"kind": "scenario", "severity": "non-blocking"}, "non-blocking"),
+                 ({"severity": "non-blocking"}, "blocking"), ({"kind": "bogus", "severity": "non-blocking"}, "blocking"),
+                 ({"severity": "blocking"}, "blocking"),
                  ({"rule": "r"}, "blocking"), ({"severity": "major"}, "blocking"), ({"severity": None}, "blocking"),
                  ("non-blocking", "blocking"), (None, "blocking"), (["non-blocking"], "blocking")]
         for item, expected in cases:
@@ -1191,6 +1195,299 @@ class TestPriorFindingsSection(unittest.TestCase):
                          [fl.render_prior_line(entry), fl.render_prior_line(bare)])
         self.assertTrue(fl.render_prior_findings([]).endswith("\n\nnone\n"))
 
+
+# --- Non-code findings: never a Build Retry; recurrences and their fix records (shells: test_non_code_findings) ---
+
+NC_SCENARIO = {"rule": "r", "kind": "scenario", "severity": "blocking", "input": "i", "observed": "o", "expected": "e"}
+NC_CODE = {"rule": "c", "kind": "code", "severity": "blocking", "input": "i", "observed": "o", "expected": "e"}
+
+
+def nc_first_round(finding: dict[str, Any] = NC_SCENARIO, verdict: str = "inconclusive"
+                   ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Round 1: Code Check `pass`, Behavior Check `t_b1` with one finding."""
+    tasks = [card("t_i1", "build", 0), card("t_c1", "code", 1), card("t_b1", "behavior", 2)]
+    return tasks, {"t_c1": [run("pass", [])], "t_b1": [run(verdict, [finding])]}
+
+
+def nc_reverified(*marks: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Round 1 plus one re-verifying Behavior Check `t_b<n>` per mark, each reporting `t_b1#1` with that status."""
+    tasks, runs = nc_first_round()
+    for n, mark in enumerate(marks, start=2):
+        tasks.append(card(f"t_b{n}", "behavior", n + 1))
+        runs[f"t_b{n}"] = [run("inconclusive" if mark == "open" else "pass", [], prior_findings=[status("t_b1#1", mark)])]
+    return tasks, runs
+
+
+def nc_fix_row(*tokens: Any, unit: Optional[str] = "u1", fix: Any = "rewrote the scenario", **over: Any) -> dict[str, Any]:
+    evidence = {**({"unit": unit} if unit is not None else {}), "resolves": list(tokens), "fix": fix}
+    return {"id": "d_fix", "decision": "verification_fix", "evidence": {**evidence, **over}}
+
+
+class TestNonCodeOnly(unittest.TestCase):
+    def test_open_non_code_findings_without_open_code_are_listed(self):
+        ledger = fl.build_findings_ledger(*nc_first_round(), [], unit="u1")
+        self.assertEqual(fl.open_non_code_only(ledger), ["t_b1#1"])
+
+    def test_an_open_code_finding_lets_the_build_carry_both_groups(self):
+        tasks, runs = nc_first_round()
+        runs["t_c1"] = [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])]
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        self.assertEqual(fl.open_non_code_only(ledger), [])
+        groups = fl.ledger_groups(ledger)
+        self.assertEqual(([e["id"] for e in groups[fl.GROUP_OPEN_CODE]], [e["id"] for e in groups[fl.GROUP_OPEN_NON_CODE]]),
+                         (["t_c1#1"], ["t_b1#1"]))
+
+    def test_fixed_or_code_kind_findings_are_not_non_code_only(self):
+        self.assertEqual(fl.open_non_code_only(fl.build_findings_ledger(*nc_reverified("fixed"), [], unit="u1")), [])
+        legacy = fl.build_findings_ledger(*nc_first_round({"rule": "r", "kind": "bogus"}, "reject"), [], unit="u1")
+        self.assertEqual(fl.open_non_code_only(legacy), [])  # an invalid kind reads as code (fail closed)
+        self.assertEqual(fl.open_non_code_only({"entries": []}), [])
+
+
+class TestAdvisoryOnlyFacts(unittest.TestCase):
+    """The facts the Retry guard decides an advisory-only request on: what is open, and the newest round's pass."""
+
+    PANEL = "- Verification panel: `vp_a` (rigor=`high`, vendor=`{}`, model=`m`)\n"
+
+    def test_only_open_advisories_are_listed_and_anything_else_open_empties_the_list(self):
+        def entry(eid: str, lane: str = "code", kind: str = "code", sev: Optional[str] = "non-blocking",
+                  st: str = "open") -> dict[str, Any]:
+            return {"id": eid, "lane": lane, "kind": kind, "severity": sev, "status": st}
+
+        alone = [entry("a#1"), entry("b#1", lane="behavior"), entry("f#1", sev=None, st="fixed")]
+        self.assertEqual(fl.open_advisories_only({"entries": alone}), ["a#1", "b#1"])
+        for other in (entry("c#1", sev=None), entry("c#2", sev="blocking"), entry("m#1", lane="mechanical"),
+                      entry("s#1", lane="specialist:sec"), entry("n#1", kind="scenario"),
+                      entry("v#1", lane="behavior", kind="verification")):
+            with self.subTest(other=other["id"]):
+                self.assertEqual(fl.open_advisories_only({"entries": [*alone, other]}), [])
+        self.assertEqual(fl.open_advisories_only({"entries": [entry("f#1", st="fixed")]}), [])
+        self.assertEqual(fl.open_advisories_only({}), [])
+
+    def test_the_newest_rounds_governing_verdicts_must_all_pass(self):
+        base = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2)]
+
+        def passed(*later: tuple[str, str, str, str], status: str = "done") -> bool:
+            tasks = [*base, *(card(cid, lane, n, header=hdr, status=status)
+                              for n, (cid, lane, _, hdr) in enumerate(later, start=3))]
+            runs = {"t_c1": [run("reject", [CODE])],
+                    **{cid: [run(verdict, [])] for cid, _, verdict, _ in later}}
+            return fl.newest_round_passed(tasks, runs, unit="u1")
+
+        self.assertTrue(passed(("t_c2", "code", "pass", ""), ("t_h2", "behavior", "pass", "")))
+        self.assertFalse(passed())  # nothing verified the newest Build yet
+        self.assertFalse(passed(("t_c2", "code", "pass", ""), status="running"))
+        self.assertFalse(passed(("t_c2", "code", "pass", ""), ("t_h2", "behavior", "inconclusive", "")))
+        self.assertFalse(passed(("t_c2", "code", "reject", "")))  # a legacy reject recording no finding
+        self.assertTrue(passed(("t_c2", "code", "reject", ""), ("t_c3", "code", "pass", "")))  # superseded
+        self.assertFalse(passed(("t_c2", "code", "pass", ""), ("t_c3", "code", "reject", "")))
+        dissent = (("t_pa", "code", "pass", self.PANEL.format("openai")),
+                   ("t_pb", "code", "reject", self.PANEL.format("google")))
+        self.assertFalse(passed(*dissent))
+        self.assertFalse(passed(*reversed(dissent)))
+        self.assertTrue(passed(*((cid, lane, "pass", hdr) for cid, lane, _, hdr in dissent)))
+        self.assertFalse(fl.newest_round_passed([card("t_c1", "code", 1)], {"t_c1": [run("pass", [])]}, unit="u1"))
+        self.assertFalse(fl.newest_round_passed(base, {"t_c1": [run("pass", [])]}, unit="u1"))  # older round only
+
+
+class TestRecurrences(unittest.TestCase):
+    def test_a_first_occurrence_is_never_a_recurrence(self):
+        self.assertEqual(fl.non_code_recurrences(*nc_first_round(), unit="u1"), [])
+
+    def test_each_later_same_lane_verdict_listing_it_open_is_one_token(self):
+        self.assertEqual(fl.non_code_recurrences(*nc_reverified("open"), unit="u1"), ["t_b1#1@t_b2"])
+        self.assertEqual(fl.non_code_recurrences(*nc_reverified("open", "fixed", "open"), unit="u1"),
+                         ["t_b1#1@t_b2", "t_b1#1@t_b4"])
+        self.assertEqual(fl.non_code_recurrences(*nc_reverified("fixed"), unit="u1"), [])
+
+    def test_code_findings_other_lanes_and_other_units_never_recur(self):
+        tasks, runs = nc_first_round(NC_CODE, "reject")
+        tasks.append(card("t_b2", "behavior", 3))
+        runs["t_b2"] = [run("reject", [], prior_findings=[status("t_b1#1", "open")])]
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+        tasks, runs = nc_first_round()
+        tasks.append(card("t_c2", "code", 3))
+        runs["t_c2"] = [run("reject", [], prior_findings=[status("t_b1#1", "open")])]
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+        self.assertEqual(fl.non_code_recurrences(*nc_reverified("open"), unit="u2"), [])
+
+    def test_only_a_completed_later_verdict_makes_a_recurrence(self):
+        tasks, runs = nc_reverified("open")
+        for state in ("running", "blocked", "ready", "cancelled"):
+            tasks[-1] = {**tasks[-1], "status": state}
+            with self.subTest(state=state):
+                self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+        tasks[-1] = {**tasks[-1], "status": "archived"}
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), ["t_b1#1@t_b2"])
+
+    def test_a_same_panel_sibling_never_makes_a_recurrence(self):
+        tasks, runs = nc_first_round()
+        panel = "- Verification panel: `vp_a` (rigor=`high`, vendor=`{}`, model=`m`)\n"
+        tasks[2] = card("t_b1", "behavior", 2, header=panel.format("x"))
+        tasks.append(card("t_b2", "behavior", 3, header=panel.format("y")))
+        runs["t_b2"] = [run("inconclusive", [], prior_findings=[status("t_b1#1", "open")])]
+        self.assertEqual(fl.non_code_recurrences(tasks, runs, unit="u1"), [])
+
+
+class TestFixRecords(unittest.TestCase):
+    def test_only_exact_tokens_with_a_non_blank_fix_of_the_same_unit_resolve(self):
+        self.assertEqual(fl.resolved_recurrences([nc_fix_row("t_b1#1@t_b2", "t_b1#1@t_b3 ")], "u1"),
+                         {"t_b1#1@t_b2", "t_b1#1@t_b3 "})
+        for row in (nc_fix_row("t_b1#1@t_b2", fix=" "), nc_fix_row("t_b1#1@t_b2", fix=None),
+                    nc_fix_row("t_b1#1@t_b2", unit="u2"), nc_fix_row("t_b1#1@t_b2", unit=None),
+                    nc_fix_row(resolves="t_b1#1@t_b2"), {**nc_fix_row("t_b1#1@t_b2"), "decision": "note"},
+                    {"decision": "verification_fix", "evidence": "{}"}, "row"):
+            with self.subTest(row=row):
+                self.assertEqual(fl.resolved_recurrences([row], "u1"), frozenset())
+        self.assertEqual(fl.resolved_recurrences([nc_fix_row("x", 3, None)], "u1"), {"x"})
+        self.assertEqual(fl.resolved_recurrences(None, "u1"), frozenset())
+
+    def test_an_omitted_unit_resolves_for_the_implicit_unit(self):
+        self.assertEqual(fl.resolved_recurrences([nc_fix_row("t_b1#1@t_b2", unit=None)], None), {"t_b1#1@t_b2"})
+        self.assertEqual(fl.resolved_recurrences([nc_fix_row("t_b1#1@t_b2")], None), frozenset())
+
+
+
+# --- Advisory status and grouping (zero I/O; the use cases live in tests/test_verify_reports.py advisory_flow) ----
+
+ADVICE = {"rule": "advice", "kind": "code", "severity": "non-blocking", "issue": "tidier"}
+
+
+def stamped(cid: str, n: int, ids: list[str], kind: str = "code", header: str = "") -> dict[str, Any]:
+    tokens = " ".join(f"`{i}`=code/blocking" for i in ids) or "none"
+    return card(cid, kind, n, header=f"{header}- Prior findings: {tokens}\n")
+
+
+class TestAdvisoryStatusHardening(unittest.TestCase):
+    def _status(self, later: list[tuple[dict[str, Any], dict[str, Any]]], first: Optional[list[Any]] = None
+                ) -> dict[str, str]:
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1)]
+        runs = {"t_c1": [run("reject", first or [ADVICE, CODE])]}
+        for task, run_ in later:
+            tasks.append(task)
+            runs[task["id"]] = [run_]
+        return {e["id"]: e["status"] for e in fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"]}
+
+    def test_a_stamped_card_fixes_only_a_listed_id_with_one_evidenced_fixed_status(self):
+        both = ["t_c1#1", "t_c1#2"]
+        cases = [([status("t_c1#1", "fixed"), status("t_c1#2", "fixed")], ("fixed", "fixed")),
+                 ([status("t_c1#1", "fixed"), status("t_c1#2", "open")], ("fixed", "open")),
+                 ([status("t_c1#1", "open"), status("t_c1#2", "fixed")], ("open", "fixed")),
+                 ([{"id": "t_c1#1", "status": "fixed", "evidence": ""}, status("t_c1#2", "fixed")], ("open", "fixed")),
+                 ([status("t_c1#2", "fixed")], ("open", "fixed"))]
+        for reported, expected in cases:
+            with self.subTest(reported=reported):
+                got = self._status([(stamped("t_c2", 2, both), run("pass", [], prior_findings=reported))])
+                self.assertEqual((got["t_c1#1"], got["t_c1#2"]), expected)
+
+    def test_unlisted_or_malformed_stamps_decide_nothing_but_an_open_mark(self):
+        closed = (stamped("t_c2", 2, ["t_c1#1", "t_c1#2"]),
+                  run("pass", [], prior_findings=[status("t_c1#1", "fixed"), status("t_c1#2", "fixed")]))
+        later = [(stamped("t_c3", 3, []), run("reject", [CODE], prior_findings=[status("t_c1#2", "fixed")]))]
+        self.assertEqual(self._status([closed, *later])["t_c1#1"], "fixed")
+        reopened = [(stamped("t_c3", 3, []), run("pass", [], prior_findings=[status("t_c1#1", "open")]))]
+        self.assertEqual(self._status([closed, *reopened])["t_c1#1"], "open")
+        bad = card("t_c2", "code", 2, header="- Prior findings: `t_c1#1`=code/blocking `t_c1#1`=code/blocking\n")
+        self.assertEqual(self._status([(bad, run("pass", [], prior_findings=[status("t_c1#1", "fixed")]))])["t_c1#1"],
+                         "open")
+
+    def test_an_unstamped_pass_fixes_all_but_an_advisory(self):
+        got = self._status([(card("t_c2", "code", 2), run("pass", []))])
+        self.assertEqual((got["t_c1#1"], got["t_c1#2"]), ("open", "fixed"))
+
+    def test_only_built_in_lanes_have_advisories(self):
+        sec = "- Specialist reviewer: `sec` (role=`required`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
+        tasks = [card("t_b1", "build", 0), card("t_sp", "specialist", 1, header=sec), card("t_c1", "code", 2)]
+        runs = {"t_sp": [run("pass", [ADVICE])], "t_c1": [run("pass", [ADVICE])]}
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        self.assertEqual([(e["id"], e["severity"]) for e in ledger["entries"]],
+                         [("t_sp#1", "blocking"), ("t_c1#1", "non-blocking")])
+        groups = fl.ledger_groups(ledger)
+        self.assertEqual(([e["id"] for e in groups[fl.GROUP_OPEN_CODE]], [e["id"] for e in groups[fl.GROUP_OPEN_ADVISORY]]),
+                         (["t_sp#1"], ["t_c1#1"]))
+        self.assertEqual([fl.is_advisory(lane, ADVICE) for lane in ("code", "behavior", "specialist:sec", "mechanical")],
+                         [True, True, False, False])
+        self.assertFalse(fl.ledger_groups({"entries": [{**ledger["entries"][1], "lane": "specialist:sec"}]})[
+            fl.GROUP_OPEN_ADVISORY])
+
+
+def _fix(fid: str, evidence: Any = "ran the repro", value: str = "fixed") -> dict[str, Any]:
+    return {"id": fid, "status": value, **({} if evidence is None else {"evidence": evidence})}
+
+
+ADVISORY_RESOLUTIONS = {  # reported prior_findings for the advisory t_x1#1 -> its status (stamped and legacy alike)
+    "omitted": ([], "open"), "missing_evidence": ([_fix("t_x1#1", None)], "open"),
+    "blank_evidence": ([_fix("t_x1#1", " \t")], "open"), "non_text_evidence": ([_fix("t_x1#1", 7)], "open"),
+    "duplicate_fixed": ([_fix("t_x1#1"), _fix("t_x1#1")], "open"),
+    "contradictory": ([_fix("t_x1#1"), _fix("t_x1#1", value="open")], "open"),
+    "valid_open": ([_fix("t_x1#1", value="open")], "open"), "valid_fixed": ([_fix("t_x1#1")], "fixed")}
+
+
+class TestLegacyAdvisoryResolution(unittest.TestCase):
+    """Only one evidenced ``fixed`` status closes an advisory, whether or not the deciding Card is stamped, in both
+    built-in lanes, for single Verdicts and panels; the open advisory keeps its original id on the next Card."""
+
+    def _ledger(self, lane: str, later: list[tuple[dict[str, Any], dict[str, Any]]]) -> tuple[dict[str, str], list]:
+        tasks = [card("t_b1", "build", 0), card("t_x1", lane, 1)]
+        runs = {"t_x1": [run("reject", [ADVICE, CODE])]}
+        for task, run_ in later:
+            tasks.append(task)
+            runs[task["id"]] = [run_]
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        nxt = fl.prior_findings(ledger, lane, fl.recorded_findings(tasks, runs, unit="u1"))
+        return {e["id"]: e["status"] for e in ledger["entries"]}, [e["id"] for e in nxt]
+
+    @staticmethod
+    def _decider(lane: str, cid: str, n: int, stamp: bool, header: str = "") -> dict[str, Any]:
+        return card(cid, lane, n, header=header + ("- Prior findings: `t_x1#1`=code/non-blocking\n" if stamp else ""))
+
+    def test_one_evidenced_fixed_status_is_the_only_closure_stamped_or_legacy(self):
+        for lane in ("code", "behavior"):
+            for stamp in (False, True):
+                for case, (reported, expected) in ADVISORY_RESOLUTIONS.items():
+                    with self.subTest(lane=lane, stamped=stamp, case=case):
+                        got, nxt = self._ledger(lane, [(self._decider(lane, "t_x2", 2, stamp),
+                                                        run("pass", [], prior_findings=reported))])
+                        self.assertEqual(got["t_x1#1"], expected)
+                        self.assertEqual("t_x1#1" in nxt, expected == "open")
+                        # the blocker beside it keeps its pre-existing rule: a legacy pass closes it, a stamp
+                        # not listing it decides nothing
+                        self.assertEqual(got["t_x1#2"], "open" if stamp else "fixed")
+
+    def test_legacy_non_advisory_marks_keep_their_recorded_meaning(self):
+        for lane in ("code", "behavior"):
+            for reported, expected in (([_fix("t_x1#2", None)], "fixed"), ([_fix("t_x1#2"), _fix("t_x1#2")], "fixed"),
+                                       ([_fix("t_x1#2", value="open")], "open")):
+                with self.subTest(lane=lane, reported=reported):
+                    got, _ = self._ledger(lane, [(card("t_x2", lane, 2), run("reject", [CODE],
+                                                                              prior_findings=reported))])
+                    self.assertEqual(got["t_x1#2"], expected)
+
+    def test_a_panel_closes_an_advisory_only_when_every_lane_reports_an_evidenced_fix(self):
+        tag = "- Verification panel: `vp_q` (rigor=`high`, vendor=`{}`, model=`m`)\n"
+        for lane in ("code", "behavior"):
+            for stamp in (False, True):
+                for other, expected in (([_fix("t_x1#1")], "fixed"), ([_fix("t_x1#1", " ")], "open"),
+                                        ([_fix("t_x1#1"), _fix("t_x1#1")], "open"), ([], "open")):
+                    with self.subTest(lane=lane, stamped=stamp, other=other):
+                        got, nxt = self._ledger(lane, [
+                            (self._decider(lane, "t_p1", 2, stamp, tag.format("a")),
+                             run("pass", [], prior_findings=[_fix("t_x1#1")])),
+                            (self._decider(lane, "t_p2", 3, stamp, tag.format("b")),
+                             run("pass", [], prior_findings=other))])
+                        self.assertEqual((got["t_x1#1"], "t_x1#1" in nxt), (expected, expected == "open"))
+
+    def test_an_already_resolved_advisory_stays_fixed_until_a_later_open_mark(self):
+        for lane in ("code", "behavior"):
+            fixed = (self._decider(lane, "t_x2", 2, True), run("pass", [], prior_findings=[_fix("t_x1#1")]))
+            for later, expected in (((card("t_x3", lane, 3), run("pass", [])), "fixed"),
+                                    ((card("t_x3", lane, 3, header="- Prior findings: none\n"), run("pass", [])),
+                                     "fixed"),
+                                    ((card("t_x3", lane, 3), run("pass", [], prior_findings=[_fix("t_x1#1", value="open")])),
+                                     "open")):
+                with self.subTest(lane=lane, later=later[0]["body"]):
+                    got, nxt = self._ledger(lane, [fixed, later])
+                    self.assertEqual((got["t_x1#1"], "t_x1#1" in nxt), (expected, expected == "open"))
 
 if __name__ == "__main__":
     unittest.main()

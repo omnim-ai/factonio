@@ -10,7 +10,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   assesses.
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
-  (`ledger_open_code_ids`). The owner's ``complete_fix`` needs that inventory whatever the outcome
+  (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
+  ``complete_fix`` needs that inventory whatever the outcome
   (`retry_choice_failures`).
 - **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice that Card's outcome backs; checked before it is recorded and
@@ -148,6 +149,18 @@ def _assessment_card(tasks: Sequence[Any], card_id: str) -> Optional[Mapping[str
     return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
 
 
+def assessment_stamps(body: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """The ``(Repository, Workstream, Unit)`` an assessment Card's trusted header is stamped for."""
+    return _one(REPO_LINE_RE, body), _one(_WORKSTREAM_RE, body), parse_unit_slug(body)
+
+
+def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]]) -> bool:
+    """Does a ``done`` Card carry ``decision``'s ``- Amendment for decision:`` stamp?"""
+    return decision is not None and any(
+        isinstance(t, Mapping) and str(t.get("status") or "").strip().lower() == "done"
+        and parse_amendment_stamp(t.get("body")) == decision["id"] for t in tasks)
+
+
 def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
                               tasks: Sequence[Any], runs: Mapping[str, Any]) -> list[str]:
     """Why a ``retry_limit_decision`` row does not authorize Builds of ``unit`` in ``workstream`` of ``repo``
@@ -164,7 +177,7 @@ def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: 
     if card is None:
         return out + [f"{ev['assessment_card_id']} is no assessment Card of Workstream {workstream}"]
     body = card.get("body")
-    stamped = (_one(REPO_LINE_RE, body), _one(_WORKSTREAM_RE, body), parse_unit_slug(body))
+    stamped = assessment_stamps(body)
     if stamped != (repo["repo"], workstream, unit):
         out.append(f"assessment Card {card['id']} is stamped for Repository {stamped[0]!r}, Workstream "
                    f"{stamped[1]!r}, Unit {stamped[2]!r}, not {repo['repo']!r}, {workstream!r}, {unit!r}")
@@ -247,6 +260,24 @@ def can_assess(newest_build: Optional[Mapping[str, Any]], *, has_evidence: bool,
         and has_evidence and not unfinished
 
 
+def advisory_only_retry(advisory_ids: Sequence[str], builds: Sequence[Mapping[str, Any]], *, round_passed: bool,
+                        unfinished: Sequence[str], decision: Optional[Mapping[str, Any]]) -> list[str]:
+    """The open advisory ids that would be a requested Retry's only reason, else ``[]``: a non-empty result refuses
+    the Build before the Retry limit, so no Card, assessment or Retry is spent on optional work.
+
+    ``advisory_ids`` are `findings_ledger.open_advisories_only` (empty with any open repair or non-code finding),
+    ``builds`` the Unit's Build Cards oldest first. Independent reasons keep the request: a newest Build round without
+    a governing pass (``round_passed``: `findings_ledger.newest_round_passed`, ``False`` before any Build or Verdict),
+    an unfinished Verify Card (refused by its own guard), or the owner's governing ``decision`` with no Build stamped
+    with it yet.
+    """
+    if not advisory_ids or not round_passed or unfinished:
+        return []
+    if decision is not None and _stamped(builds, decision["id"]) == 0:
+        return []
+    return list(advisory_ids)
+
+
 def assessment_awaiting(card_status: Any) -> str:
     """``owner_decision`` once the assessment Card is ``done``, else ``assessment``."""
     return "owner_decision" if str(card_status or "").strip().lower() == "done" else "assessment"
@@ -284,14 +315,20 @@ def _inventory_failures(inventory: Any, open_code_ids: Sequence[str]) -> list[st
 
 
 def assessment_handoff_failures(metadata: Any, open_code_ids: Sequence[str]) -> list[str]:
-    """Why an assessment Card's completion ``metadata`` is not a valid outcome (``[]`` when it is)."""
+    """Why an assessment Card's completion ``metadata`` is not a valid outcome (``[]`` when it is). Any other
+    outcome's optional ``inventory``, when supplied (not ``None``), must be a list of well-formed items; its ledger
+    coverage only gates a ``complete_fix`` choice (`retry_choice_failures`)."""
     meta = metadata if isinstance(metadata, Mapping) else {}
     outcome = meta.get("outcome")
     if outcome not in OUTCOMES:
         return [f"metadata.outcome must be exactly one of {', '.join(OUTCOMES)}"]
     out = [f"metadata.{key} must be a non-blank string" for key in ("why", "recommendation") if _blank(meta.get(key))]
+    inventory = meta.get("inventory")
     if outcome == "complete_fix":
-        out += _inventory_failures(meta.get("inventory"), open_code_ids)
+        out += _inventory_failures(inventory, open_code_ids)
+    elif inventory is not None:
+        out += [f for n, item in enumerate(inventory) for f in _item_failures(n, item)] \
+            if isinstance(inventory, list) else ["metadata.inventory must be a list of inventory items"]
     return out
 
 

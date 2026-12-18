@@ -22,18 +22,19 @@ from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..harness import resolve_holdout_scope
 from ..trail import log_decision_once, query_decisions_in_append_order, record_transition
 from ..verification.findings_ledger import (
-    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, render_findings_ledger,
+    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
+    open_advisories_only, render_findings_ledger,
     unfinished_verify_cards, unit_builds,
 )
 from ..verification.panel import (
     card_targets, check_unit_retry_budget, classify_phase_from_card, summarize_unit_retries,
 )
 from ..verification.retry_assessment import (
-    AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, RETRY_LIMIT_DECISION, amendment_idempotency_key,
-    amendment_refusal, amendment_stamp_lines, assessment_awaiting, assessment_idempotency_key, assessment_metadata,
-    bound_decision, can_assess, change_diff_command, decision_binding_failures, ledger_open_code_ids,
-    newest_assessment, parse_amendment_stamp, promise_digest, render_amendment_card, render_assessment_card,
-    render_fix_inventory, retry_allowance, retry_choice_failures,
+    AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, RETRY_LIMIT_DECISION, advisory_only_retry,
+    amendment_done, amendment_idempotency_key, amendment_refusal, amendment_stamp_lines, assessment_awaiting,
+    assessment_idempotency_key, assessment_metadata, bound_decision, can_assess, change_diff_command,
+    decision_binding_failures, ledger_open_code_ids, newest_assessment, promise_digest,
+    render_amendment_card, render_assessment_card, render_fix_inventory, retry_allowance, retry_choice_failures,
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
@@ -41,8 +42,17 @@ from .guards import (
     workstream_mode,
 )
 
-OWNER_SURFACES = ("`hermes factonio retry-decision <repo> --workstream W [--unit U] --assessment <card_id> --choice "
-                  "<choice> --why <text> --confirm` or the approval-gated `factonio_record_retry_decision` tool")
+OWNER_SURFACES = ("the dashboard (the Unit's Retry assessment step), `hermes factonio retry-decision <repo> --workstream W "
+                  "[--unit U] --assessment <card_id> --choice <choice> --why <text> --confirm` or the approval-gated "
+                  "`factonio_record_retry_decision` tool")
+
+
+class RetryDecisionConflict(ValueError):
+    """The owner already decided on this assessment Card (it is decided once); nothing was recorded."""
+
+
+class RetryStoreUnavailable(ValueError):
+    """`kanban.db` cannot be read, so the assessment Card cannot be checked; nothing was recorded."""
 
 
 class RetryLimitReached(ValueError):
@@ -61,12 +71,6 @@ def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:
         raise ValueError("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
 
 
-def _amendment_done(tasks: list[dict[str, Any]], decision: Optional[Mapping[str, Any]]) -> bool:
-    return decision is not None and any(
-        str(t.get("status") or "").strip().lower() == "done" and parse_amendment_stamp(t.get("body")) == decision["id"]
-        for t in tasks)
-
-
 def _fix_inventory(decision: Mapping[str, Any], runs: Mapping[str, Any]) -> str:
     if decision["choice"] != "complete_fix":
         return ""
@@ -78,16 +82,18 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> dict[str, Any]:
     """Allow another Build of ``unit`` or raise `RetryLimitReached` (spawning the one assessment Card at the limit).
 
-    Returns ``{entry, decision_id, fix_inventory}``: the Unit's retry entry, the governing decision the Build is
-    stamped with (``None`` under the plain budget) and the ``## Fix Inventory`` a ``complete_fix`` Build carries.
-    Must run under `kanban_spawn_lock`.
+    A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no
+    Card, assessment or Retry. Returns ``{entry, decision_id, fix_inventory}``: the Unit's retry entry, the governing
+    decision the Build is stamped with (``None`` under the plain budget) and the ``## Fix Inventory`` a
+    ``complete_fix`` Build carries. Must run under `kanban_spawn_lock`.
     """
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
     builds = unit_builds(tasks, unit)
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if builds else None
-    verdict = retry_allowance(builds, limit, decision, _amendment_done(tasks, decision),
+    _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
+    verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision),
                               budget=check_unit_retry_budget(entry, limit), runs=runs)
     if verdict["allowed"]:
         return {"entry": entry, "decision_id": verdict["decision_id"],
@@ -97,6 +103,20 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     if verdict["limit"]:
         payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload))
     raise RetryLimitReached(_refusal_message(unit, verdict["reason"], payload), payload)
+
+
+def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
+                          runs: Mapping[str, Any], builds: list[dict[str, Any]],
+                          decision: Optional[Mapping[str, Any]]) -> None:
+    linked = linked_cards(board, tasks)
+    ids = advisory_only_retry(
+        open_advisories_only(build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)), builds,
+        round_passed=newest_round_passed(linked, runs, unit=unit), unfinished=unfinished_verify_cards(tasks, unit),
+        decision=decision)
+    if ids:
+        raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
+                         "advisory is optional and never spends a Retry or starts an assessment. No Build Card was "
+                         "created.")
 
 
 def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any]) -> str:
@@ -213,7 +233,8 @@ def _not_yet_decided(card_id: str) -> Any:
         row = conn.execute("SELECT id FROM decisions WHERE decision = ? AND card_id = ? LIMIT 1",
                            (RETRY_LIMIT_DECISION, card_id)).fetchone()
         if row is not None:
-            raise ValueError(f"the owner already decided on assessment Card {card_id} ({row[0]}); it is decided once")
+            raise RetryDecisionConflict(f"the owner already decided on assessment Card {card_id} ({row[0]}); it is "
+                                        "decided once")
         return None
     return existing
 
@@ -231,7 +252,7 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
     if status != "ok":
-        raise ValueError(f"kanban.db is {status}; the assessment Card cannot be read.")
+        raise RetryStoreUnavailable(f"kanban.db is {status}; the assessment Card cannot be read.")
     _require_decidable(tasks, runs, clean_unit, card_id, choice)
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(clean_unit)
@@ -252,7 +273,7 @@ def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment
     """
     if in_worker_context():
         raise PermissionError(f"the Retry-limit decision is owner-only and refused in the factonio worker profile and "
-                              f"Kanban worker runs; the owner runs {OWNER_SURFACES}.")
+                              f"Kanban worker runs; the owner uses {OWNER_SURFACES}.")
     pending = validate_retry_decision(repo_spec, workstream, unit, assessment_card_id, choice, why, board=board)
     evidence = pending["evidence"]
     card_id, clean_unit = evidence["assessment_card_id"], evidence["unit"]
