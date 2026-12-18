@@ -1628,7 +1628,7 @@ class TestRetryEvidenceSafety(unittest.TestCase):
             self.assertNotIn(unsafe, text)
         entries = by_id(ledger)
         self.assertEqual(set(entries), {"t_c1#1", "t_bh#1", "t_s1#1", "t_s1#2", "d_1#1", "d_1#2"})
-        safe = "safe start " + "p" * 900 + " " + " ".join([fl.WITHHELD_SENSITIVE] * 5)
+        safe = "safe start " + "p" * 900 + " " + fl.WITHHELD_SENSITIVE  # an unquoted path runs to its line's end
         for fid, key in (("t_c1#1", "issue"), ("t_bh#1", "observed"), ("t_s1#1", "message"), ("t_s1#2", "finding"),
                          ("d_1#1", "finding"), ("d_1#2", "message")):
             with self.subTest(fid=fid):
@@ -1698,7 +1698,7 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                 self.assertIn(f'  - observed "{key}": "FIRST"', text)
                 self.assertIn(e, fl.ledger_groups({"entries": list(entries.values())})[fl.GROUP_OPEN_CODE])
                 seen = self._rerun(lane, hidden=("first",))["t_a#1"]["status_reports"][0]["observed"]["fields"][key]
-                self.assertEqual(seen, fl.WITHHELD_BARRIER if lane == "behavior" else "FIRST")  # the earlier run too
+                self.assertEqual(seen, fl.WITHHELD_BARRIER)  # the earlier run too, in every lane
 
     def test_retry_evidence_binds_a_report_made_after_the_rerun_and_fails_closed_when_unknown(self):
         bound = self._rerun("code", ended=104, reporter_run=11)  # the rerun ended before t_b was created
@@ -1719,9 +1719,9 @@ class TestRetryEvidenceSafety(unittest.TestCase):
 
     def test_retry_evidence_barrier_withholds_any_rooted_path_and_whole_credentials_but_keeps_http_routes(self):
         w = fl.WITHHELD_SENSITIVE
-        cases = [("x /data/private/S.json y", f"x {w} y"), ('see "/srv2/a.b" ok', f'see "{w} ok'),
-                 ("C:/Users/p/S.json, C:\\x\\y and \\\\host\\share\\f", f"{w} {w} and {w}"),
-                 ("PATH=x:/data/p", f"PATH={w}"), ("`/opt/x` (/data)", f"`{w} ({w}"), ("route /v2/cards", f"route {w}"),
+        cases = [("x /data/private/S.json y\nnext", f"x {w}\nnext"), ('see "/srv2/a b" ok', f'see "{w}" ok'),
+                 ("C:/Users/p/S.json,\nC:\\x\\y and\n\\\\host\\share\\f", f"{w}\n{w}\n{w}"),
+                 ("PATH=x:/data/p", f"PATH={w}"), ("`/opt/x` (/data)", f"`{w}` ({w}"), ("route /v2/cards", f"route {w}"),
                  ("GET /v2/cards?x=1 then POST /login, DELETE /cards/7", "GET /v2/cards?x=1 then POST /login, DELETE "
                   "/cards/7"), ("GET /home/u/x", f"GET {w}"), ("a/b and/or 3/4 $PWD/src src/a.py:3", "a/b and/or 3/4 "
                                                                                           "$PWD/src src/a.py:3"),
@@ -1980,6 +1980,13 @@ class TestRetryEvidenceClassification(unittest.TestCase):
         self.assertEqual(got, [("TWO", "verification", "ONE", {"kind": "scenario", "severity": "blocking"}),
                                ("ONE", "scenario", "TWO", {"kind": "code", "severity": "non-blocking"})])
 
+
+
+# retry_evidence cases kept apart for this file's size cap; imported so this suite (the mutation-core one) runs them.
+from tests.findings_ledger_review_cases import (  # noqa: E402,F401
+    TestRetryEvidenceEarlierSlot, TestRetryEvidencePanelVotes, TestRetryEvidenceReadBinding,
+    TestRetryEvidenceRestrictedNames, TestRetryEvidenceSeverityProjection, TestRetryEvidenceUnorderableRuns,
+)
 
 if __name__ == "__main__":
     unittest.main()

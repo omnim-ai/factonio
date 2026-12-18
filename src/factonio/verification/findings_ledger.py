@@ -18,16 +18,19 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   a stamped Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass``
   without a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only
   that evidenced ``fixed`` status fixes: a pass is never itself a fix. Only a Card that saw the finding's own run
-  decides (`rounds.run_seen`); a report on a run its Card's rerun replaced, or on an id past the selected run's
-  findings (**history**, `_history`: never an entry, a count or a repair), decides nothing and stays as history.
+  decides, by the run and head its header recorded when it read the finding (`prior_sources_stamp`; an older Card:
+  inferred, `rounds.run_seen`); a panel member that saw another run votes nothing and keeps its panel from ``fixed``.
+  A report on a run its Card's rerun replaced, or on an id past the selected run's findings (**history**,
+  `_history`: never an entry, a count or a repair), decides nothing and stays as history.
 - **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``. It may
   stay ``open`` beside a ``pass``, is listed apart from the repairs a Retry owes and never counts toward them.
-- **Barrier:** an entry carries explicit text fields only (Behavior Check: ``rule``, ``input``, ``observed``,
-  ``expected``; else ``rule``, ``severity``, `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's
-  ``repro_detail`` fields); other fields are counted, never shown. Text that mentions a holdout is withheld, as is a
-  Behavior field containing the basename of a restricted scenario file (the shell's listing of the Workstream's hidden
-  scenarios, plus every file a holdout path in the finding names; with no listing, ``None``, every one); each
-  `SENSITIVE_TEXT_RE` match is cut out. All of it applies to the full text before any preview, cut with a marker.
+- **Barrier** (`vocabulary.barrier_text`): an entry carries explicit text fields only (Behavior Check: ``rule``,
+  ``input``, ``observed``, ``expected``; else ``rule``, ``severity`` (a `SEVERITIES` value, else unavailable),
+  `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's ``repro_detail`` fields); other fields are counted,
+  never shown. In every lane, any text (field, status evidence, earlier run) that mentions a holdout is withheld, as is
+  one containing the basename of a restricted scenario file (the shell's listing of the Workstream's hidden scenarios,
+  plus every file a holdout path in the finding names; with no listing, ``None``, every one); each `SENSITIVE_TEXT_RE`
+  match is cut out. All of it applies to the full text before any preview, cut with a marker.
 - **Evidence** (`render_finding_evidence`): each entry's full barrier-checked text, its source (Card, selected Verdict
   run and finding ordinal, or receipt and error ordinal) and later same-lane status reports (Behavior: status only),
   as inert JSON string literals; a missing or malformed ``repro_detail`` is unavailable with its reason, never guessed.
@@ -37,16 +40,21 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Collection, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
-from ..foundation.vocabulary import SENSITIVE_TEXT_RE
+from ..foundation.vocabulary import (
+    WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE, barrier_text as _barrier,
+    hidden_names as hidden_names,
+)
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
     explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
-from .rounds import board_order, run_seen, unit_rounds
+from .rounds import (
+    board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds,
+)
 
 LEDGER_HEADING = "## Findings Ledger"
 FINDING_KINDS = ("code", "scenario", "verification")
@@ -55,9 +63,7 @@ BEHAVIOR_SYMPTOMS = ("input", "observed", "expected")
 CODE_EVIDENCE = ("location", "issue", "repro", "attribution", "fix")
 _LANE_TEXT_FIELDS = {"code": CODE_EVIDENCE, "behavior": BEHAVIOR_SYMPTOMS}
 RULE_NOT_STATED = "(not stated)"
-WITHHELD_BARRIER = "[withheld: barrier]"
 WITHHELD_UNSTRUCTURED = "[withheld: unstructured Behavior Check finding]"
-WITHHELD_SENSITIVE = "[withheld: secret or unsafe reference]"
 NOT_TEXT = "[withheld: recorded as a structure, not text]"
 MAX_TEXT_CHARS = 800
 EVIDENCE_HEADING = "### Finding Evidence"
@@ -80,7 +86,6 @@ NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or C
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 _COMPLETED_STATUSES = ("done", "archived")
 _EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
-_PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
 _INERT_ESCAPES_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _MALFORMED = "malformed"
 _NEW_OR_PRIOR = "(new, or a prior finding reported open)"
@@ -167,7 +172,8 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
         out.append({"index": index, "card_id": str(card["id"]), "lane": lane,
                     "run_id": None if run.get("id") is None else str(run["id"]),
                     "verdict": verdict, "meta": meta, "run": run, "other_runs": others,
-                    "created": card.get("created_at"), "prior": _card_prior(card.get("body")),
+                    "created": card.get("created_at"), "prior": _card_stamp(parse_prior_findings_stamp, card),
+                    "sources": _card_stamp(parse_prior_sources_stamp, card),
                     "round": rounds[str(card["id"])], "panel_id": panel["panel_id"] if panel else None,
                     "target": (target := card_target_head(card.get("body"))),
                     "head_sha": target or _full_sha(meta.get("head_sha")),
@@ -197,10 +203,10 @@ def _decides_after(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> boo
         and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
 
 
-def _card_prior(body: Any) -> Any:
-    """The Card's Prior findings stamp (`parse_prior_findings_stamp`), ``None`` without one, `_MALFORMED` when bad."""
+def _card_stamp(parse: Callable[[Any], Any], card: Mapping[str, Any]) -> Any:
+    """The Card's stamp as ``parse`` reads it from its body, ``None`` without one, `_MALFORMED` when bad."""
     try:
-        return parse_prior_findings_stamp(body)
+        return parse(card.get("body"))
     except ValueError:
         return _MALFORMED
 
@@ -243,38 +249,42 @@ def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]],
     return "fixed" if all(v["verdict"] == "pass" for v in deciding) else "open"
 
 
-def _seen(report: Mapping[str, Any], source: Mapping[str, Any]) -> tuple[str, Optional[Mapping[str, Any]]]:
-    """Which run of ``source``'s Card ``report``'s Card saw (`run_seen`, `_verdict_run`): only ``bound`` decides."""
-    return run_seen(source["run"], source["other_runs"], {"created_at": report["created"], "id": report["run"].get("id")},
-                    lambda runs: _verdict_run(runs)[1])
+def _seen(report: Mapping[str, Any], source: Mapping[str, Any], finding_id: str
+          ) -> tuple[str, Optional[Mapping[str, Any]]]:
+    """Which run of ``source``'s Card ``report``'s Card saw for ``finding_id``: the run and head its header stamped at
+    its read (`stamped_run_seen`), else (no stamp: an older Card) inferred (`run_seen`, `_verdict_run`). Only ``bound``
+    decides."""
+    stamp = report["sources"]
+    if stamp is None:
+        return run_seen(source["run"], source["other_runs"], {"created_at": report["created"],
+                                                              "id": report["run"].get("id")},
+                        lambda runs: _verdict_run(runs)[1])
+    return stamped_run_seen(source["run"], source["other_runs"], None if stamp == _MALFORMED else stamp.get(finding_id),
+                            lambda run: source["target"] or _full_sha(parse_json_dict(run.get("metadata")).get("head_sha")))
 
 
 def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
                    outcome_of: Callable[[str, Sequence[Mapping[str, Any]], bool], Optional[str]],
                    advisory: bool) -> str:
     """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel
-    (even one created before ``source``'s Card); one that decides nothing, or a ``fixed`` outcome from a Card on an
-    older Build, is skipped for the next older decider. With none: ``open``."""
-    later = [v for v in verdicts if v["completed"] and _decides_after(v, source) and _seen(v, source)[0] == "bound"]
+    (even one created before ``source``'s Card) that saw the selected run (`_seen`); one that decides nothing, or a
+    ``fixed`` outcome from a Card on an older Build or beside a member that saw another run, is skipped for the next
+    older decider. With none: ``open``."""
+    def bound(v: Mapping[str, Any]) -> bool:
+        return _seen(v, source, finding_id)[0] == "bound"
+    later = [v for v in verdicts if v["completed"] and _decides_after(v, source) and bound(v)]
     for decider in sorted(later, key=lambda v: v["index"], reverse=True):
         deciding = [v for v in verdicts if v["completed"] and v["lane"] == decider["lane"]
                     and v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
-        outcome = outcome_of(finding_id, deciding, advisory)
-        if outcome == "open" or (outcome == "fixed" and all(v["round"] >= source["round"]
-                                                            and _seen(v, source)[0] == "bound" for v in deciding)):
+        voting = [v for v in deciding if bound(v)]  # a member that saw another run votes nothing, nor fixes alone
+        outcome = outcome_of(finding_id, voting, advisory)
+        if outcome == "open" or (outcome == "fixed" and len(voting) == len(deciding)
+                                 and all(v["round"] >= source["round"] for v in deciding)):
             return outcome
     return "open"
 
 
 # --- Entry projection --------------------------------------------------------------------------------------------
-
-
-def _barrier(text: str, hidden: Optional[Collection[str]] = ()) -> str:
-    """``text`` in full: withheld when it mentions a holdout or contains a casefolded ``hidden`` name (``None``:
-    always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is `WITHHELD_SENSITIVE`."""
-    if hidden is None or contains_holdout_reference(text) or any(name in text.casefold() for name in hidden):
-        return WITHHELD_BARRIER
-    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
 
 
 def _preview(text: str, finding_id: str) -> str:
@@ -287,33 +297,6 @@ def _kind(item: Any) -> str:
 
 def _full_rule(item: Any, hidden: Optional[Collection[str]] = ()) -> str:
     return _barrier(item["rule"], hidden) if isinstance(item, Mapping) and _nonblank(item.get("rule")) else RULE_NOT_STATED
-
-
-def _strings(value: Any) -> Iterator[str]:
-    """Every string key and value at any depth of JSON-decoded ``value`` (iterative, so depth never overflows)."""
-    stack = [value]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            yield current
-        elif isinstance(current, Mapping):
-            stack += [part for pair in current.items() for part in pair]
-        elif isinstance(current, (list, tuple)):
-            stack += current
-
-
-def hidden_names(item: Any, restricted_names: Optional[Sequence[str]]) -> Optional[frozenset[str]]:
-    """Casefolded basenames a Behavior finding must never show: ``restricted_names`` plus the last segment of every
-    holdout path anywhere in ``item``; ``None`` (withhold everything) when ``restricted_names`` is not a list of
-    strings."""
-    if not isinstance(restricted_names, (list, tuple, set, frozenset)) \
-            or not all(isinstance(n, str) for n in restricted_names):
-        return None
-    names = {n.strip().casefold() for n in restricted_names}
-    for token in (t for text in _strings(item) for t in _PATH_TOKEN_RE.findall(text)):
-        if contains_holdout_reference(token):
-            names.add(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1].casefold())
-    return frozenset(n for n in names if n and not contains_holdout_reference(n))
 
 
 def _behavior_fields(item: Any, hidden: Optional[Collection[str]]) -> dict[str, str]:
@@ -339,12 +322,12 @@ def repro_detail_failures(value: Any) -> list[str]:
                    "URL)"] if extra else [])
 
 
-def _repro_fields(item: Mapping[str, Any]) -> dict[str, str]:
+def _repro_fields(item: Mapping[str, Any], hidden: Optional[Collection[str]]) -> dict[str, str]:
     """``repro_detail`` as its explicit text fields, or why it is unavailable (malformed, or missing on a blocker)."""
     if "repro_detail" not in item:
         return {"repro_detail": REPRO_NOT_RECORDED} if recorded_severity(item) == "blocking" else {}
     detail, problems = item["repro_detail"], repro_detail_failures(item["repro_detail"])
-    out = {f"repro_detail.{k}": _barrier(detail[k]) for k in REPRO_DETAIL_FIELDS
+    out = {f"repro_detail.{k}": _barrier(detail[k], hidden) for k in REPRO_DETAIL_FIELDS
            if isinstance(detail, Mapping) and _nonblank(detail.get(k))}
     return {**out, "repro_detail": f"unavailable: malformed ({'; '.join('repro_detail' + p for p in problems)})"} \
         if problems else out
@@ -356,10 +339,12 @@ def _fields(lane: str, item: Any, hidden: Optional[Collection[str]]) -> dict[str
     if lane == "behavior":
         return _behavior_fields(item, hidden)
     if not isinstance(item, Mapping):
-        return {"finding": _barrier(item) if isinstance(item, str) else NOT_TEXT}
+        return {"finding": _barrier(item, hidden) if isinstance(item, str) else NOT_TEXT}
     names = ("severity", *CODE_EVIDENCE, *(() if lane == "code" else ("message",)))
-    out = {k: _barrier(item[k]) if isinstance(item[k], str) else NOT_TEXT for k in names if k in item}
-    out.update(_repro_fields(item) if lane == "code" else {})
+    out = {k: _barrier(item[k], hidden) if isinstance(item[k], str) else NOT_TEXT for k in names if k in item}
+    out.update({"severity": item["severity"] if item["severity"] in SEVERITIES else CLASS_INVALID} if "severity" in item
+               else {})
+    out.update(_repro_fields(item, hidden) if lane == "code" else {})
     extra = sum(1 for k in item if k not in (*names, "rule", "kind", *(("repro_detail",) if lane == "code" else ())))
     return {**out, "withheld": f"{extra} field(s) outside {', '.join(names)}: never forwarded"} if extra else out
 
@@ -367,7 +352,7 @@ def _fields(lane: str, item: Any, hidden: Optional[Collection[str]]) -> dict[str
 def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], head_sha: Optional[str],
            status: str, source: Mapping[str, Any], reports: Sequence[Mapping[str, Any]] = (),
            restricted_names: Optional[Sequence[str]] = ()) -> dict[str, Any]:
-    hidden = hidden_names(item, restricted_names) if lane == "behavior" else ()
+    hidden = hidden_names(item, restricted_names)
     rule, fields = _full_rule(item, hidden), _fields(lane, item, hidden)
     return {"id": finding_id, "lane": lane, "round": round_no, "head_sha": head_sha, "kind": _kind(item),
             "severity": recorded_severity(item) if lane in VERIFY_LANES else "blocking",
@@ -379,12 +364,14 @@ def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], he
 def _observed(run: Optional[Mapping[str, Any]], source: Mapping[str, Any], n: int, hide: Optional[Sequence[str]]
               ) -> dict[str, Any]:
     """Finding ``n`` of ``run``, an earlier run of ``source``'s Card: safe fields, own head (the live rule), own ``kind``
-    (`LANE_KINDS`, specialist: `FINDING_KINDS`) and `SEVERITIES` value, each missing or invalid one unavailable."""
+    (`LANE_KINDS`, specialist: `FINDING_KINDS`) and `SEVERITIES` value, each missing or invalid one unavailable (an
+    ordinal past its findings and a ``null`` one each say so)."""
     meta = parse_json_dict(run.get("metadata")) if run is not None else {}
-    item = _findings(meta)[n - 1] if n <= len(_findings(meta)) else None
-    rec = item if isinstance(item, Mapping) else {}
-    hidden = hidden_names(item, hide) if source["lane"] == "behavior" else ()
-    lost = UNSEEN_HEAD if run is None else f"unavailable: that run recorded no finding {n}" if item is None else None
+    found = _findings(meta)
+    item = found[n - 1] if n <= len(found) else None
+    rec, hidden = item if isinstance(item, Mapping) else {}, hidden_names(item, hide)
+    lost = UNSEEN_HEAD if run is None else f"unavailable: that run recorded no finding {n}" if n > len(found) \
+        else f"unavailable: that run recorded finding {n} as null, no finding object" if item is None else None
     fields = {} if run is None else {"finding": lost} if item is None \
         else {"rule": _full_rule(item, hidden), **_fields(source["lane"], item, hidden)}
     head = UNSEEN_HEAD if run is None else source["target"] or _full_sha(meta.get("head_sha")) or NO_HEAD
@@ -406,8 +393,9 @@ def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequen
             else "unavailable"
         evidence = (f"unavailable: the report lists this id {len(mine)} times" if len(mine) > 1
                     else "unavailable: no evidence recorded" if not _nonblank(one.get("evidence"))
-                    else WITHHELD_BEHAVIOR_STATUS if v["lane"] == "behavior" else _barrier(one["evidence"]))
-        relation, run = _seen(v, source)  # not the selected run: what that run (unknown: nothing) recorded
+                    else WITHHELD_BEHAVIOR_STATUS if v["lane"] == "behavior"
+                    else _barrier(one["evidence"], hidden_names(one, restricted_names)))
+        relation, run = _seen(v, source, finding_id)  # not the selected run: what that run (unknown: nothing) recorded
         out += [{"card_id": v["card_id"], "run_id": v["run_id"], "lane": v["lane"], "round": v["round"],
                  "head_sha": v["head_sha"], "status": status, "evidence": evidence, "relation": relation,
                  "observed": None if relation == "bound" else _observed(run, source, int(finding_id.rsplit("#", 1)[1]),
@@ -485,7 +473,8 @@ def _receipt_round(row: Mapping[str, Any], cards: Sequence[Mapping[str, Any]], r
 
 
 def _receipt_entries(receipts: Sequence[Mapping[str, Any]], cards: Sequence[Mapping[str, Any]],
-                     runs_by_task: Mapping[Any, Any], rounds: Mapping[str, int]) -> list[dict[str, Any]]:
+                     runs_by_task: Mapping[Any, Any], rounds: Mapping[str, int],
+                     restricted_names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
     heads = _build_heads(cards, runs_by_task, rounds)
     out = []
     for position, row in enumerate(receipts):
@@ -496,7 +485,7 @@ def _receipt_entries(receipts: Sequence[Mapping[str, Any]], cards: Sequence[Mapp
         for n, item in enumerate(errors if isinstance(errors, list) else [], start=1):
             out.append(_entry(f"{row['id']}#{n}", "mechanical", item, round_no=round_no,
                               head_sha=_full_sha(evidence.get("head_sha")), status=status,
-                              source={"receipt_id": str(row["id"]), "ordinal": n}))
+                              source={"receipt_id": str(row["id"]), "ordinal": n}, restricted_names=restricted_names))
     return out
 
 
@@ -522,7 +511,7 @@ def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit:
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
     verdicts = _verdicts(cards, runs, rounds)
     entries = [e for source in verdicts for e in _card_entries(source, verdicts, rounds, restricted_names)]
-    entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, rounds)
+    entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, rounds, restricted_names)
     return {"unit": unit, "entries": entries,
             "history": [h for source in verdicts for h in _history(source, verdicts, restricted_names)]}
 
@@ -769,6 +758,11 @@ def parse_prior_findings_stamp(body: Any) -> Optional[dict[str, tuple[str, str]]
             or len({i for i, _, _ in found}) != len(found):
         raise ValueError("the Card's Prior findings stamp is malformed")
     return {i: (k, s) for i, k, s in found}
+
+
+def parse_prior_sources_stamp(body: Any) -> Optional[dict[str, tuple[Optional[str], Optional[str]]]]:
+    """The Card header's `prior_sources_stamp` (`rounds.parse_prior_sources`): ``None`` without one."""
+    return parse_prior_sources(card_header_block(body))
 
 
 def render_prior_findings(entries: Sequence[Mapping[str, Any]]) -> str:

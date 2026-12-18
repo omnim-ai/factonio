@@ -854,7 +854,7 @@ class TestRetryEvidenceLedger(unittest.TestCase):
 
 
 UNSAFE = " /home/private/raw.png AUTHORIZATION=Bearer_SYNTHETIC_TAIL https://x.test/p"
-SAFE_TAIL = " ".join([fl.WITHHELD_SENSITIVE] * 3)
+SAFE_TAIL = fl.WITHHELD_SENSITIVE  # the unquoted path runs to its line's end, the rest of `UNSAFE` with it
 
 
 def _rerun_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
@@ -928,24 +928,34 @@ class TestRetryEvidenceAcrossReruns(unittest.TestCase):
         self.assertEqual(ledger_open_code_ids(body), ["t_a#1", "t_h#1"])
 
 
-# Late unsafe text no fixed root list or token mask catches: a rooted path anywhere and multiword credential values,
-# quoted, escaped, unterminated or on the next line. The HTTP request line stays: it is observable route evidence.
-LATE = (" /data/private/SYNTHETIC_PRIVATE.json C:/Users/p/SYNTHETIC_WIN.json password=\"first SYNTHETIC_QUOTED\" "
-        "GET /v2/cards/ROUTE-KEPT {\"api_key\": \"a SYNTHETIC_JSON\"} ")
+# Late unsafe text no fixed root list or token mask catches: a rooted path anywhere, with spaces (quoted: withheld to
+# its quote, the text after it stays; unquoted: to the line's end or the next request line) and multiword credential
+# values, quoted, escaped, unterminated or on the next line. The HTTP request line stays: observable route evidence.
+LATE = (' "/srv/My Docs/SYNTHETIC QUOTED.json" SAFE-ADJACENT /data/private/SYNTHETIC PRIVATE.json '
+        'C:/Users/p/SYNTHETIC_WIN.json password="first SYNTHETIC_QUOTED" GET /v2/cards/ROUTE-KEPT '
+        '{"api_key": "a SYNTHETIC_JSON"} ')
 UNCERTAIN = {"code": 'api_key=\\"a SYNTHETIC_ESCAPED\\" AFTER-SENTINEL', "behavior": 'token="a SYNTHETIC_OPEN AFTER-SENTINEL',
              "specialist": "secret:\n  SYNTHETIC_MULTILINE AFTER-SENTINEL", "mechanical": "cookie=`a SYNTHETIC_TICK` AFTER-SENTINEL"}
-KEPT = "p" * 900 + " " + " ".join([fl.WITHHELD_SENSITIVE] * 3) + ' GET /v2/cards/ROUTE-KEPT {"' + \
-    fl.WITHHELD_SENSITIVE + "} " + fl.WITHHELD_SENSITIVE
+LATE_KEPT = f' "{fl.WITHHELD_SENSITIVE}" SAFE-ADJACENT {fl.WITHHELD_SENSITIVE} GET /v2/cards/ROUTE-KEPT {{"' + \
+    fl.WITHHELD_SENSITIVE + "} "
+
+
+def _late(tag: str, lane: str) -> str:
+    return tag + "p" * 900 + LATE + UNCERTAIN[lane]
+
+
+def _kept(tag: str) -> str:
+    """What `_late` keeps: each field's own tag, so no two fields' expectations can stand in for each other."""
+    return tag + "p" * 900 + LATE_KEPT + fl.WITHHELD_SENSITIVE
 
 
 def _late_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Code and Behavior Checks record FIRST in an outcome-only run (legacy Verdict form), a round-2 pass reports it
     fixed, then each reruns with an explicit reject; every lane's text carries `LATE` past the preview cut."""
-    def late(lane: str) -> str:
-        return "p" * 900 + LATE + UNCERTAIN[lane]
-
-    first = {**CODE, "issue": "FIRST" + LATE, "repro_detail": {**REPRO_DETAIL, "observed": late("code")}}
-    beh = {"rule": "r", "kind": "code", "input": "FIRST-B", "observed": late("behavior"), "expected": "200"}
+    first = {**CODE, "issue": "FIRST" + LATE, "repro_detail": {**REPRO_DETAIL, "observed": _late("OLD-REPRO ", "code")}}
+    beh = {"rule": "r", "kind": "code", "input": "FIRST-B", "observed": _late("OLD-OBS ", "behavior"), "expected": "200"}
+    rerun = {**first, "issue": _late("CODE-ISSUE ", "code"),
+             "repro_detail": {**REPRO_DETAIL, "observed": _late("CODE-REPRO ", "code")}}
     tasks = [card("t_b1", "build", 0), card("t_a", "code", 2), card("t_h", "behavior", 3),
              card("t_s", "specialist", 4, header=SPECIALIST_REQUIRED), card("t_b2", "build", 5),
              card("t_a2", "code", 6, header="- Prior findings: `t_a#1`=code/blocking\n"),
@@ -954,12 +964,13 @@ def _late_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]
     legacy = {"outcome": "changes_requested", "ended_at": 103}
     runs = {"t_b1": [run(head_sha=SHA_1)], "t_b2": [run(head_sha=SHA_2)],
             "t_a": [{**run(None, [first], head_sha=SHA_1), **legacy},
-                    {**run("reject", [{**first, "issue": late("code")}], head_sha=SHA_1), "ended_at": 120}],
+                    {**run("reject", [rerun], head_sha=SHA_1), "ended_at": 120}],
             "t_h": [{**run(None, [beh], head_sha=SHA_1), **legacy},
-                    {**run("reject", [{**beh, "input": "DIFF-B"}], head_sha=SHA_1), "ended_at": 121}],
-            "t_s": [run("reject", [{"issue": late("specialist")}])],
+                    {**run("reject", [{**beh, "input": "DIFF-B", "observed": _late("BEH-OBS ", "behavior")}],
+                         head_sha=SHA_1), "ended_at": 121}],
+            "t_s": [run("reject", [{"issue": _late("SPEC-ISSUE ", "specialist")}])],
             "t_a2": [run("pass", [], head_sha=SHA_2, prior_findings=[{"id": "t_a#1", "status": "fixed",
-                                                                      "evidence": late("code")}])],
+                                                                      "evidence": _late("CODE-STATUS ", "code")}])],
             "t_h2": [run("pass", [], head_sha=SHA_2, prior_findings=[{"id": "t_h#1", "status": "fixed",
                                                                       "evidence": "BEHAVIOR-STATUS-SENTINEL"}])]}
     return tasks, runs
@@ -974,27 +985,30 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
 
         ev = _evidence(body)
         mech = next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50) if r["decision"] == "mechanical_verify")
-        self.assertEqual({k: ev[k]["fields"][f] for k, f in (("t_a#1", "issue"), ("t_a#1", "repro_detail.observed"),
-                                                              ("t_h#1", "observed"), ("t_s#1", "issue"),
-                                                              (f"{mech}#1", "finding"))},
-                         {"t_a#1": KEPT, "t_h#1": KEPT, "t_s#1": KEPT, f"{mech}#1": KEPT})
+        fields = {("t_a#1", "issue"): "CODE-ISSUE ", ("t_a#1", "repro_detail.observed"): "CODE-REPRO ",
+                  ("t_h#1", "observed"): "BEH-OBS ", ("t_s#1", "issue"): "SPEC-ISSUE ", (f"{mech}#1", "finding"): "MECH-ERR "}
+        for (fid, field), tag in fields.items():  # each (finding, field) on its own: no key collapses another
+            with self.subTest(fid=fid, field=field):
+                self.assertEqual(ev[fid]["fields"][field], _kept(tag))
         a = ev["t_a#1"]
-        self.assertEqual((a["group"], a["reports"][0][1]), (fl.GROUP_OPEN_CODE, KEPT))
+        self.assertEqual((a["group"], a["reports"][0][1]), (fl.GROUP_OPEN_CODE, _kept("CODE-STATUS ")))
         self.assertEqual(a["reported_on"], f'an earlier run of Card `t_a` (run "{runs["t_a"][0]}"), not this '
                                            "finding's run; it decides nothing for this finding")
-        self.assertEqual(a["observed"]["issue"], "FIRST " + " ".join([fl.WITHHELD_SENSITIVE] * 3) +
-                         ' GET /v2/cards/ROUTE-KEPT {"' + fl.WITHHELD_SENSITIVE + "} ")
-        self.assertEqual((ev["t_h#1"]["group"], ev["t_h#1"]["observed"]["input"]), (fl.GROUP_OPEN_CODE, "FIRST-B"))
+        self.assertEqual((a["observed"]["issue"], a["observed"]["repro_detail.observed"]),
+                         ("FIRST" + LATE_KEPT, _kept("OLD-REPRO ")))
+        self.assertEqual((ev["t_h#1"]["group"], ev["t_h#1"]["observed"]["input"], ev["t_h#1"]["observed"]["observed"]),
+                         (fl.GROUP_OPEN_CODE, "FIRST-B", _kept("OLD-OBS ")))
         for leaked in ("SYNTHETIC", "/data/private", "C:/Users", "BEHAVIOR-STATUS-SENTINEL", "AFTER-SENTINEL"):
             self.assertFalse(leaked in body, leaked)
-        self.assertEqual(body.count("ROUTE-KEPT"), 9)  # every full field, snapshot and report; previews end before it
+        for kept in ("ROUTE-KEPT", "SAFE-ADJACENT"):  # every full field, snapshot and report; previews end before it
+            self.assertEqual(body.count(kept), 9, kept)
 
     def _board(self, max_retries: int) -> None:
         from factonio import trail
 
         _seed(*_late_board())
         trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
-                           evidence={"status": "fail", "public_errors": ["p" * 900 + LATE + UNCERTAIN["mechanical"]],
+                           evidence={"status": "fail", "public_errors": [_late("MECH-ERR ", "mechanical")],
                                      "unit": "u1"})
 
     def test_retry_evidence_late_unsafe_text_is_withheld_in_a_persisted_retry(self):
@@ -1359,6 +1373,171 @@ class TestRetryEvidenceClassificationThroughCards(unittest.TestCase):
         self.assert_unchanged(bodies)
         self.assertEqual(ledger_open_code_ids(bodies[True][0]), [f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1)
                                                                  for k in range(1, c[3] + 1)])
+
+
+
+def _add_run(task_id: str, data: dict[str, Any], ended: float) -> None:
+    """A run recorded on ``task_id`` now (after anything already on the board), ended at ``ended``."""
+    from tests.test_retry_limit import _db
+
+    with contextlib.closing(_db()) as conn, conn:
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                     "VALUES (?, 'factonio', 'done', ?, ?, 'completed', ?)", (task_id, ended - 1, ended, json.dumps(data)))
+
+
+def _recipient(assessment: bool) -> str:
+    from factonio.orchestrator import spawn_build_card
+    from factonio.orchestrator.retry_limit import RetryLimitReached
+
+    if not assessment:
+        return _build_body()
+    with unittest.TestCase().assertRaises(RetryLimitReached) as caught:
+        spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
+    return _bodies()[caught.exception.retry_limit["assessment_task_id"]]
+
+
+GAP_FIRST = {**CODE, "issue": "FIRST", "repro_detail": REPRO_DETAIL}
+GAP_BEH = {"rule": "r", "kind": "code", "input": "FIRST-B", "observed": "500", "expected": "200"}
+GAP_RERUNS = {"t_a": {"verdict": "reject", "findings": [{**GAP_FIRST, "issue": "DIFFERENT"}], "head_sha": SHA_1},
+              "t_h": {"verdict": "reject", "findings": [{**GAP_BEH, "input": "DIFF-B"}], "head_sha": SHA_1}}
+
+
+class TestRetryEvidenceReadInsertGap(unittest.TestCase):
+    """Real Verify Cards stamp each prior's source run at the read: a rerun that lands between that read and the
+    Card's insertion keeps the old proof as history in persisted Retry and assessment Cards; a fresh read binds."""
+
+    def _round(self, *, stale: bool, assessment: bool) -> tuple[str, dict[str, list[str]], str, str]:
+        from tests.test_retry_limit import _db
+
+        tasks = [card("t_b1", "build", 0), card("t_a", "code", 1), card("t_h", "behavior", 2), card("t_b2", "build", 3)]
+        runs = {"t_b1": [run(head_sha=SHA_1)], "t_b2": [run(head_sha=SHA_2)],
+                "t_a": [run("reject", [GAP_FIRST], head_sha=SHA_1)], "t_h": [run("reject", [GAP_BEH], head_sha=SHA_1)]}
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1 if assessment else 5)
+            _seed(tasks, runs)
+            for task_id, data in GAP_RERUNS.items() if not stale else ():
+                _add_run(task_id, data, 104)  # the rerun ended before the read: a genuinely fresh read
+            res = _spawn()
+            code_id, beh_id = res["verify_code_task_id"], res["verify_behavior_task_id"]
+            with contextlib.closing(_db()) as conn:
+                made = conn.execute("SELECT created_at FROM tasks WHERE id = ?", (code_id,)).fetchone()[0]
+            for task_id, data in GAP_RERUNS.items() if stale else ():
+                _add_run(task_id, data, made - 1)  # read before it, inserted after it ended: the gap
+            _finish(code_id, meta("reject", [{**CODE, "issue": "NEW", "repro_detail": REPRO_DETAIL}],
+                                  [{"id": "t_a#1", "status": "fixed", "evidence": "PROOF-FIRST"}]))
+            _finish(beh_id, meta("pass", [], [{"id": "t_h#1", "status": "fixed", "evidence": "BEH-PROOF"}]))
+            body = _recipient(assessment)
+            return body, _run_ids(), _bodies()[code_id], _bodies()[beh_id]
+
+    def test_retry_evidence_a_rerun_in_the_read_insert_gap_stays_history_on_both_recipients(self):
+        for assessment in (False, True):
+            with self.subTest(assessment=assessment):
+                body, runs, code, beh = self._round(stale=True, assessment=assessment)
+                self.assertEqual((fl.parse_prior_sources_stamp(code), fl.parse_prior_sources_stamp(beh)),
+                                 ({"t_a#1": (runs["t_a"][0], SHA_1)}, {"t_h#1": (runs["t_h"][0], SHA_1)}))
+                ev = _evidence(body)
+                a, h = ev["t_a#1"], ev["t_h#1"]
+                self.assertEqual((a["group"], a["fields"]["issue"], a["reports"][0][1], a["observed"]["issue"]),
+                                 (fl.GROUP_OPEN_CODE, "DIFFERENT", "PROOF-FIRST", "FIRST"))
+                self.assertEqual(a["reported_on"], f'an earlier run of Card `t_a` (run "{runs["t_a"][0]}"), not this '
+                                                   "finding's run; it decides nothing for this finding")
+                self.assertEqual((h["group"], h["fields"]["input"], h["observed"]["input"], h["reports"][0][1]),
+                                 (fl.GROUP_OPEN_CODE, "DIFF-B", "FIRST-B", fl.WITHHELD_BEHAVIOR_STATUS))
+                self.assertNotIn("BEH-PROOF", body)
+
+    def test_retry_evidence_a_fresh_read_after_the_rerun_binds_on_both_recipients(self):
+        for assessment in (False, True):
+            with self.subTest(assessment=assessment):
+                body, runs, code, beh = self._round(stale=False, assessment=assessment)
+                self.assertEqual((fl.parse_prior_sources_stamp(code), fl.parse_prior_sources_stamp(beh)),
+                                 ({"t_a#1": (runs["t_a"][1], SHA_1)}, {"t_h#1": (runs["t_h"][1], SHA_1)}))
+                ev = _evidence(body)
+                for fid in ("t_a#1", "t_h#1"):
+                    self.assertEqual((ev[fid]["group"], "reported_on" in ev[fid]), (fl.GROUP_FIXED, False), fid)
+
+
+RESTRICTED_LEAK = "names checkout-FLOW.md here"
+
+
+def _restricted_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Round 1: every lane names the restricted `Checkout-Flow.md` in one field beside unrelated safe fields; round 2
+    reports on run 1 of ``t_a`` (rerun since) and fixes ``t_h#1`` with private status text."""
+    code = {**CODE, "issue": RESTRICTED_LEAK, "location": "a.py:9",
+            "repro_detail": {**REPRO_DETAIL, "inputs": "KEPT-INPUTS", "observed": RESTRICTED_LEAK}}
+    tasks = [card("t_b1", "build", 0), card("t_a", "code", 1), card("t_h", "behavior", 2),
+             card("t_s", "specialist", 3, header=SPECIALIST_REQUIRED), card("t_b2", "build", 4),
+             card("t_a2", "code", 5, header="- Prior findings: `t_a#1`=code/blocking\n"),
+             card("t_h2", "behavior", 6, header="- Prior findings: `t_h#1`=code/blocking\n")]
+    tasks[5]["parents"] = ("t_b2",)
+    runs = {"t_b1": [run(head_sha=SHA_1)], "t_b2": [run(head_sha=SHA_2)],
+            "t_a": [{**run("reject", [code], head_sha=SHA_1), "ended_at": 103},
+                    {**run("reject", [{**CODE, "rule": "CHECKOUT-flow.md rule", "issue": "KEPT-ISSUE"}],
+                           head_sha=SHA_1), "ended_at": 120}],
+            "t_h": [run("reject", [{"rule": "r", "kind": "code", "input": "KEPT-IN", "observed": RESTRICTED_LEAK,
+                                    "expected": "200"}], head_sha=SHA_1)],
+            "t_s": [run("reject", [{"issue": "KEPT-S", "message": RESTRICTED_LEAK}, RESTRICTED_LEAK])],
+            "t_a2": [run("reject", [], head_sha=SHA_2, prior_findings=[{"id": "t_a#1", "status": "open",
+                                                                        "evidence": RESTRICTED_LEAK}])],
+            "t_h2": [run("pass", [], head_sha=SHA_2, prior_findings=[{"id": "t_h#1", "status": "fixed",
+                                                                      "evidence": "STATUS-SENTINEL"}])]}
+    return tasks, runs
+
+
+class TestRetryEvidenceRestrictedNamesThroughCards(unittest.TestCase):
+    """Persisted Retry and assessment Cards apply the Workstream's real restricted-name listing to every lane's
+    text, earlier snapshot and status proof; an unreadable listing withholds every report text."""
+
+    def _body(self, *, assessment: bool, unreadable: bool) -> tuple[str, str]:
+        from factonio import trail
+        from factonio.orchestrator.guards import _run_dir
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1 if assessment else 5)
+            listing = _run_dir(WS) / "holdout" / "u1"
+            listing.mkdir(parents=True)
+            (listing / "Checkout-Flow.md").write_text("x\n", encoding="utf-8")
+            if unreadable:
+                (listing / "link.md").symlink_to(home / "elsewhere.md")
+            _seed(*_restricted_board())
+            trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
+                               evidence={"status": "fail", "unit": "u1",
+                                         "public_errors": [RESTRICTED_LEAK, {"message": RESTRICTED_LEAK,
+                                                                             "location": "KEPT-M"}]})
+            mech = next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50)
+                        if r["decision"] == "mechanical_verify")
+            return _recipient(assessment), mech
+
+    def test_retry_evidence_restricted_names_never_reach_either_recipient_while_unrelated_fields_stay(self):
+        b = fl.WITHHELD_BARRIER
+        for assessment in (False, True):
+            with self.subTest(assessment=assessment):
+                body, mech = self._body(assessment=assessment, unreadable=False)
+                self.assertNotIn("checkout-flow", body.casefold())
+                ev = _evidence(body)
+                a = ev["t_a#1"]
+                self.assertEqual((a["fields"]["rule"], a["fields"]["issue"], a["reports"][0][1]), (b, "KEPT-ISSUE", b))
+                self.assertEqual({k: a["observed"][k] for k in ("issue", "location", "repro_detail.inputs",
+                                                                "repro_detail.observed")},
+                                 {"issue": b, "location": "a.py:9", "repro_detail.inputs": "KEPT-INPUTS",
+                                  "repro_detail.observed": b})
+                got = {(fid, k): ev[fid]["fields"][k] for fid, k in (
+                    ("t_h#1", "input"), ("t_h#1", "observed"), ("t_s#1", "issue"), ("t_s#1", "message"),
+                    ("t_s#2", "finding"), (f"{mech}#1", "finding"), (f"{mech}#2", "message"), (f"{mech}#2", "location"))}
+                self.assertEqual(got, {("t_h#1", "input"): "KEPT-IN", ("t_h#1", "observed"): b,
+                                       ("t_s#1", "issue"): "KEPT-S", ("t_s#1", "message"): b, ("t_s#2", "finding"): b,
+                                       (f"{mech}#1", "finding"): b, (f"{mech}#2", "message"): b,
+                                       (f"{mech}#2", "location"): "KEPT-M"})
+                self.assertNotIn("STATUS-SENTINEL", body)
+
+    def test_retry_evidence_an_unreadable_listing_withholds_every_report_text_on_either_recipient(self):
+        for assessment in (False, True):
+            with self.subTest(assessment=assessment):
+                body, _ = self._body(assessment=assessment, unreadable=True)
+                for text in ("checkout-flow", "kept-", "a.py:9", "status-sentinel"):
+                    self.assertNotIn(text, body.casefold())
+                ev = _evidence(body)
+                self.assertEqual((ev["t_a#1"]["fields"]["severity"], ev["t_a#1"]["fields"]["issue"]),
+                                 ("blocking", fl.WITHHELD_BARRIER))
 
 
 if __name__ == "__main__":

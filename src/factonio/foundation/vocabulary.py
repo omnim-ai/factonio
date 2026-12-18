@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Collection, Iterator, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Optional
@@ -714,9 +714,15 @@ def scrub_host_paths(value: Any) -> Any:
 # to a credential-named key, or a bearer value) with its value: one whitespace-free word, one quoted string without
 # escapes or line breaks, else (extent uncertain: escaped, unterminated, multiline or empty) everything after the key;
 # a known token shape; a URL; a host path (the `_HOST_PATH_TOKEN_RE` roots, `/etc`, any other rooted path unless it is
-# the route of an HTTP request line such as `GET /v2/cards`, a drive or UNC path); a Hermes path; a traversal. Each
-# alternative starts only at a token boundary and never backtracks across a word, so a long text costs linear time.
-_HTTP_ROUTE = "".join(f"(?<!{method} )" for method in ("GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS"))
+# the route of an HTTP request line such as `GET /v2/cards`, a drive or UNC path); a Hermes path; a traversal. A path
+# inside quotes runs to its closing quote; an unquoted one may contain spaces, so where it ends is unknown: it runs to
+# the end of its line, or to the next HTTP request line (` GET /`), which stays. Each alternative starts only at a
+# token boundary and never backtracks across a word, so a long text costs linear time.
+_HTTP_METHODS = ("GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS")
+_HTTP_ROUTE = "".join(f"(?<!{method} )" for method in _HTTP_METHODS)
+_PATH_START = (r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\]"
+               rf"|{_HTTP_ROUTE}/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
+_LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
 SENSITIVE_TEXT_RE = re.compile("|".join((
     r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",
     r"(?i:(?<![\w-])(?=[\w-]*?(?:authorization|bearer|passw(?:or)?d|secret|token|api[-_]?key|access[-_]?key|"
@@ -725,11 +731,49 @@ SENSITIVE_TEXT_RE = re.compile("|".join((
     r"(?<![\w-])(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|AIza)[\w-]{8,}",
     r"(?<![\w-])eyJ[\w-]{8,}\.[\w-]+\.[\w-]*",
     r"(?<![\w+.-])[A-Za-z][\w+.-]*://\S+",
-    r"(?<![\w./~-])(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\])\S*",
-    rf"(?<![\w./~-]){_HTTP_ROUTE}/\S+",
-    r"(?<![\w\\])\\\\[\w.$-]+[/\\]\S*",
-    r"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\])\S*",
+    *(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
+    rf"(?<![\w./~-]){_PATH_START}{_LINE_TAIL}",
+    rf"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\]){_LINE_TAIL}",
 )))
+
+WITHHELD_BARRIER = "[withheld: barrier]"
+WITHHELD_SENSITIVE = "[withheld: secret or unsafe reference]"
+_PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string key and value at any depth of JSON-decoded ``value`` (iterative, so depth never overflows)."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, Mapping):
+            stack += [part for pair in current.items() for part in pair]
+        elif isinstance(current, (list, tuple)):
+            stack += current
+
+
+def hidden_names(item: Any, restricted_names: Any) -> Optional[frozenset[str]]:
+    """Casefolded basenames text from ``item`` must never show: ``restricted_names`` (the restricted scenario files)
+    plus the last segment of every holdout path anywhere in ``item``; ``None`` (withhold everything) when
+    ``restricted_names`` is not a list of strings (an unreadable listing)."""
+    if not isinstance(restricted_names, (list, tuple, set, frozenset)) \
+            or not all(isinstance(n, str) for n in restricted_names):
+        return None
+    names = {n.strip().casefold() for n in restricted_names}
+    for token in (t for text in _strings(item) for t in _PATH_TOKEN_RE.findall(text)):
+        if contains_holdout_reference(token):
+            names.add(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1].casefold())
+    return frozenset(n for n in names if n and not contains_holdout_reference(n))
+
+
+def barrier_text(text: str, hidden: Optional[Collection[str]] = ()) -> str:
+    """``text`` in full: withheld when it mentions a holdout or contains a casefolded ``hidden`` name (``None``:
+    always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is `WITHHELD_SENSITIVE`."""
+    if hidden is None or contains_holdout_reference(text) or any(name in text.casefold() for name in hidden):
+        return WITHHELD_BARRIER
+    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
 
 
 # --- gate-loosening vocabulary -------------------------------------------------------------------

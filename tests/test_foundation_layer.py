@@ -94,6 +94,38 @@ class TestVocabulary(unittest.TestCase):
             {"why": "[redacted]", "n": None, "ok": ["plain"]},
         )
 
+    def test_barrier_withholds_whole_quoted_paths_and_unquoted_ones_to_their_line_end(self):
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W, barrier_text
+
+        cases = [('see "/home/me/Customer export.csv" ok', f'see "{W}" ok'), ("'/data/p/a b.txt' ok", f"'{W}' ok"),
+                 ("`C:\\Users\\me\\My Docs\\a b.txt` ok", f"`{W}` ok"), ('"\\\\h\\s\\a b.txt" ok', f'"{W}" ok'),
+                 ('"~/a b" ok', f'"{W}" ok'), ("x /home/me/Customer export.csv y\nnext", f"x {W}\nnext"),
+                 ("x /data/p/a b.txt, GET /v2/cards ok", f"x {W} GET /v2/cards ok"), ('open "/srv/a b', f'open "{W}'),
+                 ("C:\\My Docs\\a b.txt\r\nnext", f"{W}\r\nnext"), ("../My Docs/a b\nok", f"{W}\nok"),
+                 ("GET /v2/cards?x=1 then POST /login", "GET /v2/cards?x=1 then POST /login"),
+                 ('a "quoted" and/or 3/4 src/a.py:3', 'a "quoted" and/or 3/4 src/a.py:3')]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(barrier_text(text), expected)
+        self.assertEqual(barrier_text("see LOGIN.md", frozenset({"login.md"})), B)
+        self.assertEqual(barrier_text("see login.md", frozenset({"other.md"})), "see login.md")
+        self.assertEqual((barrier_text("safe", None), barrier_text("holdout/u1/a.md")), (B, B))
+        start = time.monotonic()
+        for long in ('"/' * 100000, "'/a " * 50000, " /a" * 100000, "x ../" * 50000, "\\" * 100000):  # linear time
+            barrier_text(long)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_hidden_names_are_the_casefolded_listing_plus_holdout_basenames(self):
+        from factonio.foundation.vocabulary import hidden_names
+
+        item = {"a": ["see holdout/u1/Deep/Login.MD.", {"holdout/x/b.feature": "x"}], "b": "holdout/"}
+        self.assertEqual(hidden_names(item, [" Top.MD ", "", "holdout"]), frozenset({"top.md", "login.md",
+                                                                                      "b.feature"}))
+        for listing in (None, "a.md", [1], ["a.md", None]):
+            with self.subTest(listing=listing):
+                self.assertIsNone(hidden_names(item, listing))
+        self.assertEqual(hidden_names("plain", ()), frozenset())
+
     def test_gate_loosening_hint_scrub(self):
         from factonio.foundation.vocabulary import norm_token_text, scrub_loosening_hints
 
