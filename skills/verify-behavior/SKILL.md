@@ -21,7 +21,7 @@ license: MIT
 
 ## Exploratory Checks Only When Mechanical Verification Receipt Present
 
-When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha` you checked out, Mechanical Verification already proved its baseline. **DO NOT re-run the baseline**: the declared Doctor, `.factonio/` hook, read-only probe and formal-spec commands, run as declared. Execute ONLY the non-deterministic **Exploratory Checks** (still build and launch): **every prose scenario**, even those running tests or Repository commands with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or isolated inputs (a scenario is never `inconclusive` merely because it runs a test command), interactive flows and UI/visual fidelity against approved previews. When earned `fast_path` qualifies (`blackbox_mode: mechanical_only`), Behavior Check is skipped entirely. A receipt for another SHA, or none, proves nothing: run the full procedure. Report `mechanical_verify_receipt` (`d_<id>` or `null`).
+When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha` you checked out, its baseline is proven. **DO NOT re-run the baseline**: the declared Doctor, `.factonio/` hook, read-only probe and formal-spec commands, run as declared. Execute ONLY the non-deterministic **Exploratory Checks** (still build and launch): **every prose scenario**, even tests or Repository commands with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or isolated inputs (a scenario is never `inconclusive` merely because it runs a test command), interactive flows and UI/visual fidelity against approved previews. Under earned `fast_path` (`blackbox_mode: mechanical_only`), Behavior Check is skipped entirely. Another SHA's receipt, or none, proves nothing: run the full procedure. Report `mechanical_verify_receipt` (`d_<id>` or `null`).
 
 ## Procedure
 
@@ -42,7 +42,7 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
    mkdir -p "$HERMES_HOME/plugins" && ln -s "$PWD" "$HERMES_HOME/plugins/factonio"   # only when probing Factonio itself
    printf 'plugins:\n  enabled: [factonio]\n' > "$HERMES_HOME/config.yaml"
    ```
-   Remove it at cleanup; never `init --force-link` a real profile.
+   Remove it at cleanup; never `init --force-link` a real profile. Factonio Dashboard: `python3 -B tools/verify_fixture.py --help`.
 
 ### 2. Run Acceptance and Holdout Scenarios
 
@@ -63,7 +63,7 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 5. **Prose Holdouts only:** Holdouts are prose `.md` scenarios you drive through public entrypoints; never execute a file from `holdout/`. Report only the observable behavioral failure, never scenario text or file names. For `rigor: high` lanes (and acceptance commands with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
 6. Drive every holdout scenario and acceptance check; compare UI to `design/` previews.
 7. **Mechanical Checks / Exploratory Checks split (`## Behavior Check Execution`):** Mechanical Checks (Repository Harness Drive/hooks and acceptance commands) always run. `Exploratory Checks ...: skipped` (zero Holdouts) lets them be skipped (note it in `disclosed_limits`); `required` (or no section) means run every scenario.
-8. Stop your servers.
+8. Stop servers.
 
 ### 3. Record Verdict
 

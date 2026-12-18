@@ -197,6 +197,16 @@ def acceptance_result(acceptance_path: Optional[Path]) -> dict[str, Any]:
     return {} if acceptance_path is None else {"acceptance_path": str(acceptance_path)}
 
 
+def factonio_fixture_line(repo_path: str | Path) -> str:
+    """Behavior brief pointer to the disposable Dashboard fixture, only when the Repository is Factonio itself."""
+    root = Path(repo_path)
+    if not ((root / "tools" / "verify_fixture.py").is_file() and (root / "src" / "factonio" / "__init__.py").is_file()):
+        return ""
+    return ("- Factonio Dashboard fixture: for populated stores or the authenticated Dashboard API (local and Panel "
+            "lanes alike), launch `python3 -B tools/verify_fixture.py` from your checkout; its `--help` documents "
+            "the session. It keeps worker authority.\n")
+
+
 def blackbox_card_body(
     *,
     full_repo: str,
@@ -220,6 +230,7 @@ def blackbox_card_body(
     acceptance_line = bb_acceptance_line(spec_path, acceptance_path)
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
     design_note = f", comparing rendered UI fidelity against `{design_dir}`" if design_dir else ""
+    fixture_line = factonio_fixture_line(repo_path)
     if local is not None:
         branch, base, sha = local["branch"], local["base_branch"], local["head_sha"]
         cmds = local_verify_commands(repo_path, local)
@@ -235,6 +246,7 @@ def blackbox_card_body(
             f"{acceptance_line}"
             f"{design_line}"
             f"- Hidden Holdout directory: `{holdout_dir}`\n"
+            f"{fixture_line}"
             f"{hint_section}\n"
             f"## Local Target (unpublished; no pull request)\n"
             f"Build an isolated scratch checkout of the exact commit from the local repository (no network, no PR):\n"
@@ -260,6 +272,7 @@ def blackbox_card_body(
         f"{acceptance_line}"
         f"{design_line}"
         f"- Hidden Holdout directory: `{holdout_dir}`\n"
+        f"{fixture_line}"
         f"{hint_section}\n"
         f"## Information Barrier\n"
         f"Verify observable behavior only by building/running the PR branch in a fresh checkout or test harness "

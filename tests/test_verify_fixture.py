@@ -1,0 +1,409 @@
+"""The disposable Verify fixture session (`tools/verify_fixture.py`, #597): its pure admission policy, isolated
+environment and route allowlist, the real foreground session driven over HTTP against synthetic protected Hermes trees
+(populated reads, 401 versus the Dashboard's own owner-only 403, concurrent runs, signal teardown, refusals and a
+deny-all fence with no fallback, each comparing the protected inventory), and its discovery from the Behavior brief
+and the Verify skills. Every protected tree is synthetic: no test aims at a real Hermes home."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import http.client
+import importlib.util
+import json
+import os
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from tests._env import PLUGIN_ROOT, profile_free_temp_root
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.foundation.validators import validate_workstream_slug  # noqa: E402
+
+TOOL = PLUGIN_ROOT / "tools" / "verify_fixture.py"
+_spec = importlib.util.spec_from_file_location("verify_fixture_under_test", TOOL)
+assert _spec is not None and _spec.loader is not None
+vf: Any = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = vf
+_spec.loader.exec_module(vf)
+
+WORKER_KEYS = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_PROFILE", "HERMES_DELEGATED_CHILD_CONTEXT")
+
+
+def _facts(spelled: str, chain: tuple[tuple[int, int], ...] = ((1, 1),), **kw: Any) -> Any:
+    here = vf.Place("parent", spelled, kw.pop("resolved", spelled), chain[0] if chain else None)
+    return vf.ParentFacts(here, kw.get("traversal", False), kw.get("is_dir", True), kw.get("trusted", True), chain)
+
+
+NO_FENCE = vf.Fence("", "/fence", ())
+
+
+class TestAdmissionPolicy(unittest.TestCase):
+    def test_workstreams_default_validate_and_refuse_duplicates_invalid_and_too_many(self):
+        self.assertEqual(vf.admit_workstreams([], validate_workstream_slug), ["verify-demo"])
+        self.assertEqual(vf.admit_workstreams(["a", "b.c"], validate_workstream_slug), ["a", "b.c"])
+        for names, needle in ((["a", "a"], "duplicate"), (["bad..x"], "invalid"), (["x/y"], "invalid"),
+                              ([""], "invalid"), ([f"w{i}" for i in range(vf.MAX_WORKSTREAMS + 1)], "at most")):
+            with self.subTest(names=names[:2]), self.assertRaisesRegex(vf.Refused, needle):
+                vf.admit_workstreams(names, validate_workstream_slug)
+
+    def test_parent_at_or_inside_a_protected_place_by_spelling_resolution_or_identity_is_unsafe(self):
+        live = vf.Place("root Hermes home", "/u/.hermes", "/data/u/.hermes", (7, 70))
+        cases = {
+            "spelled inside": _facts("/u/.hermes/profiles/w/cache"),
+            "the root itself": _facts("/u/.hermes"),
+            "resolved inside": _facts("/elsewhere/alias", resolved="/data/u/.hermes/sub"),
+            "same identity": _facts("/mnt/bind", chain=((9, 9), (7, 70), (1, 1))),
+        }
+        for label, parent in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(vf.Refused, "^unsafe"):
+                vf.admit_parent(parent, [live], NO_FENCE)
+        vf.admit_parent(_facts("/u/.hermes-other"), [live], NO_FENCE)  # a sibling prefix is not inside
+        vf.admit_parent(_facts("/u"), [live], NO_FENCE)  # an ancestor gets a fresh child, never the home
+
+    def test_unresolvable_traversal_missing_and_untrusted_parents_are_refused(self):
+        unknown = vf.Place("delegated root", "/x", None, None)
+        for parent, protected, needle in (
+            (_facts("/p", traversal=True), [], "unsafe"), (_facts("/p", resolved=None), [], "unsafe"),
+            (_facts("/p", is_dir=False), [], "not an existing directory"), (_facts("/p", trusted=False), [], "unsafe"),
+            (_facts("/p"), [unknown], "unsafe: the protected delegated root"),
+        ):
+            with self.subTest(needle=needle), self.assertRaisesRegex(vf.Refused, needle):
+                vf.admit_parent(parent, protected, NO_FENCE)
+
+    def test_a_pinned_board_outside_the_kept_fence_is_unsafe(self):
+        pin = vf.Place("HERMES_KANBAN_DB", "/other/kanban.db", "/other/kanban.db", None)
+        with self.assertRaisesRegex(vf.Refused, "unsafe: the pinned board"):
+            vf.admit_parent(_facts("/p"), [], vf.Fence("/u/.hermes", "/u/.hermes", (pin,)))
+        vf.admit_parent(_facts("/p"), [], vf.Fence("/other", "/other", (pin,)))
+        vf.admit_parent(_facts("/p"), [], vf.Fence("1", None, (pin,)))  # a deny-all fence covers every board
+
+    def test_root_above_a_named_profile_and_every_pinned_store_are_protected(self):
+        env = {"HERMES_HOME": "/r/.hermes/profiles/w", "HERMES_KANBAN_DB": "/pins/b/kanban.db", "HOME": "/h",
+               "HERMES_DELEGATED_CHILD_CONTEXT": "/fenced", "HERMES_KANBAN_WORKSPACES_ROOT": "/ws"}
+        spelled = {p.spelled for p in vf.protected_places(env, "/pw")}
+        self.assertTrue({"/r/.hermes/profiles/w", "/r/.hermes", "/pins/b/kanban.db", "/pins/b", "/h/.hermes",
+                         "/pw/.hermes", "/fenced", "/ws"} <= spelled, spelled)
+        self.assertEqual(vf.fence_facts(env, vf.protected_places(env, "/pw")).root, "/fenced")
+        unfenced = {k: v for k, v in env.items() if k != "HERMES_DELEGATED_CHILD_CONTEXT"}
+        self.assertEqual(vf.fence_facts(unfenced, vf.protected_places(unfenced, "/pw")).root, "/r/.hermes")
+
+    def test_isolated_env_keeps_worker_identity_and_fence_and_moves_every_store(self):
+        live = [vf.Place("root Hermes home", "/u/.hermes", "/u/.hermes", None)]
+        env = {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_WORKSPACE": "/u/.hermes/kanban/workspaces/t_1",
+               "HERMES_DELEGATED_CHILD_CONTEXT": "/u/.hermes", "HERMES_KANBAN_DB": "/u/.hermes/kanban.db",
+               "HERMES_HOME": "/u/.hermes/profiles/factonio", "HERMES_SESSION_ID": "s", "HERMES_KANBAN_HOME": "/k",
+               "HERMES_OTHER_DIR": "/u/.hermes/x", "HERMES_QUIET": "1", "PATH": "/u/.hermes/bin:/usr/bin",
+               "TMPDIR": "/u/.hermes/profiles/factonio/cache/scratch", "HERMES_PROFILE_NAME": "owner"}
+        out = vf.isolated_env(env, Path("/run"), live, vf.Fence("/u/.hermes", "/u/.hermes", ()))
+        for key in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_DELEGATED_CHILD_CONTEXT", "PATH",
+                    "HERMES_QUIET"):
+            self.assertEqual(out[key], env[key], key)
+        for key in ("HERMES_KANBAN_DB", "HERMES_SESSION_ID", "HERMES_KANBAN_HOME", "HERMES_OTHER_DIR",
+                    "HERMES_PROFILE_NAME"):
+            self.assertNotIn(key, out)
+        self.assertEqual((out["HERMES_HOME"], out["HOME"], out["TMPDIR"], out["HERMES_PROFILE"]),
+                         ("/run/hermes", "/run/home", "/run/tmp", "factonio"))
+        self.assertTrue(all(out[k].startswith("/run/") for k in ("XDG_CACHE_HOME", "HERMES_KANBAN_WORKSPACES_ROOT")))
+        bare = vf.isolated_env({}, Path("/run"), live, vf.Fence("", "/u/.hermes", ()))
+        self.assertEqual(bare["HERMES_DELEGATED_CHILD_CONTEXT"], "/u/.hermes")  # fence added on the protected root
+        self.assertEqual(vf.isolated_env({}, Path("/run"), [], vf.Fence("", None, ()))[
+            "HERMES_DELEGATED_CHILD_CONTEXT"], "1")
+
+    def test_only_the_documented_routes_are_served(self):
+        p = vf.API_PREFIX
+        for method, path in (("GET", "/status"), ("GET", "/cards"), ("GET", "/trail"), ("GET", "/v2/workstreams"),
+                             ("GET", "/v2/workstreams/w"), ("POST", "/workstreams/w/pause"),
+                             ("POST", "/workstreams/w/resume")):
+            self.assertTrue(vf.route_allowed(method, p + path), path)
+        for method, path in (("POST", p + "/status"), ("GET", p + "/doctor"), ("POST", p + "/workstreams/w/done"),
+                             ("POST", p + "/trail/decisions"), ("GET", p + "/v2/workstreams/w/x"), ("GET", "/docs"),
+                             ("GET", p + "/workstreams/w/pause"), ("GET", p)):
+            self.assertFalse(vf.route_allowed(method, path), path)
+
+    def test_default_parent_is_the_user_cache_else_the_user_home(self):
+        with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as tmp:
+            self.assertEqual(vf.default_parent(tmp), tmp)
+            os.mkdir(os.path.join(tmp, ".cache"))
+            self.assertEqual(vf.default_parent(tmp), os.path.join(tmp, ".cache"))
+
+
+class TestFilesystemFacts(unittest.TestCase):
+    def test_aliases_equivalent_spellings_and_symlinks_into_a_protected_home_are_unsafe(self):
+        with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as tmp:
+            base = Path(tmp)
+            live = base / "u" / ".hermes" / "profiles" / "factonio"
+            (live / "cache").mkdir(parents=True)
+            (base / "alias").symlink_to(base / "u" / ".hermes")
+            (base / "ok").mkdir(mode=0o700)
+            protected = vf.protected_places({"HERMES_HOME": str(live)}, str(base / "pw"))
+            for raw in (f"{base}/alias/profiles", f"{base}//u/./.hermes", str(live / "cache"),
+                        f"{base}/ok/../u/.hermes"):
+                with self.subTest(raw=raw), self.assertRaisesRegex(vf.Refused, "^unsafe"):
+                    vf.admit_parent(vf.parent_facts(raw), protected, NO_FENCE)
+            vf.admit_parent(vf.parent_facts(str(base / "ok")), protected, NO_FENCE)
+            os.chmod(base / "ok", 0o777)
+            with self.assertRaisesRegex(vf.Refused, "writable by others"):
+                vf.admit_parent(vf.parent_facts(str(base / "ok")), protected, NO_FENCE)
+
+    def test_owned_dir_never_removes_a_substituted_entry(self):
+        with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as tmp:
+            parent = Path(tmp) / "parent"
+            victim = Path(tmp) / "victim"
+            parent.mkdir(mode=0o700)
+            victim.mkdir()
+            (victim / "keep").write_text("x")
+            owned = vf.OwnedDir(vf.parent_facts(str(parent)), "factonio-verify-test")
+            self.assertEqual(stat.S_IMODE(os.stat(owned.path).st_mode), 0o700)
+            self.assertTrue(owned.intact())
+            with self.assertRaises(FileExistsError):
+                vf.OwnedDir(vf.parent_facts(str(parent)), "factonio-verify-test").remove()
+            owned.path.rename(Path(tmp) / "moved")
+            owned.path.symlink_to(victim)
+            self.assertFalse(owned.intact())
+            owned.remove()
+            self.assertEqual((victim / "keep").read_text(), "x")
+            self.assertTrue(owned.path.is_symlink())
+
+
+# --- the real session -------------------------------------------------------------------------------------------
+
+def _inventory(root: Path) -> dict[str, str]:
+    out = {}
+    for path in sorted(root.rglob("*")):
+        rel = str(path.relative_to(root))
+        out[rel] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() and not path.is_symlink() else "d"
+    return out
+
+
+@contextlib.contextmanager
+def _tree() -> Iterator[dict[str, Any]]:
+    """A synthetic live tree (a root home with sentinel stores, a worker profile with scratch under it), a safe parent
+    and a worker environment pinned to that tree, like a dispatched worker's."""
+    with tempfile.TemporaryDirectory(prefix="vf-", dir=profile_free_temp_root()) as tmp:
+        base = Path(tmp)
+        live = base / "user" / ".hermes"
+        profile = live / "profiles" / "factonio"
+        scratch = profile / "cache" / "scratch"
+        scratch.mkdir(parents=True)
+        (live / "plugin-data" / "factonio").mkdir(parents=True)
+        (live / "kanban.db").write_bytes(b"SENTINEL BOARD")
+        (live / "plugin-data" / "factonio" / "trail.db").write_bytes(b"SENTINEL TRAIL")
+        (profile / "config.yaml").write_text("model: owner\n")
+        (base / "parent").mkdir(mode=0o700)
+        (base / "alias").symlink_to(live)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_", "XDG_"))}
+        env.update({"HOME": str(base / "user"), "HERMES_HOME": str(profile), "HERMES_PROFILE": "factonio",
+                    "HERMES_KANBAN_DB": str(live / "kanban.db"), "HERMES_KANBAN_BOARD": "default",
+                    "HERMES_KANBAN_WORKSPACES_ROOT": str(live / "kanban" / "workspaces"),
+                    "HERMES_DELEGATED_CHILD_CONTEXT": str(live), "HERMES_KANBAN_TASK": "t_fixture",
+                    "HERMES_KANBAN_WORKSPACE": str(base), "TMPDIR": str(scratch),
+                    "XDG_CACHE_HOME": str(profile / "cache")})
+        before = _inventory(live)
+        yield {"base": base, "live": live, "profile": profile, "parent": base / "parent", "env": env}
+        assert _inventory(live) == before, "the protected tree changed"
+
+
+def _launch(env: dict[str, str], *args: str) -> subprocess.Popen[str]:
+    return subprocess.Popen([sys.executable, "-B", str(TOOL), *args], env=env, cwd=str(PLUGIN_ROOT), text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def _ready(proc: subprocess.Popen[str], timeout: float = 120.0) -> dict[str, Any]:
+    assert proc.stdout is not None
+    readable, _, _ = select.select([proc.stdout], [], [], timeout)
+    line = proc.stdout.readline() if readable else ""
+    if not line:
+        proc.kill()
+        _, err = proc.communicate()
+        raise AssertionError(f"no ready record (exit {proc.returncode}): {err}")
+    return json.loads(line)
+
+
+def _stop(proc: subprocess.Popen[str], sig: int = signal.SIGTERM) -> tuple[int, str, str]:
+    proc.send_signal(sig)
+    out, err = proc.communicate(timeout=60)
+    return proc.returncode, out, err
+
+
+def _header(ready: dict[str, Any]) -> str:
+    return Path(ready["header_file"]).read_text(encoding="ascii").strip()
+
+
+def _call(ready: dict[str, Any], path: str, header: Optional[str] = "own", body: Any = None) -> tuple[int, Any]:
+    host, _, rest = ready["base_url"].removeprefix("http://").partition("/")
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    if header:
+        name, _, value = (_header(ready) if header == "own" else header).partition(":")
+        headers[name] = value.strip()
+    conn = http.client.HTTPConnection(host, timeout=60)
+    try:
+        conn.request("POST" if body is not None else "GET", f"/{rest}{path}",
+                     body=None if body is None else json.dumps(body), headers=headers)
+        res = conn.getresponse()
+        return res.status, json.loads(res.read() or b"null")
+    finally:
+        conn.close()
+
+
+def _snapshot(ready: dict[str, Any], ws: str) -> tuple[Any, ...]:
+    cards = _call(ready, f"/cards?workstream={ws}")[1]["cards"]
+    decisions = _call(ready, f"/trail?workstream={ws}")[1]["decisions"]
+    detail = _call(ready, f"/v2/workstreams/{ws}")[1]
+    return ([(c["id"], c["status"]) for c in cards], [(d["id"], d["decision"]) for d in decisions], detail["paused"])
+
+
+def _port_closed(ready: dict[str, Any]) -> bool:
+    port = int(ready["base_url"].split(":")[2].split("/")[0])
+    with socket.socket() as sock:
+        return sock.connect_ex(("127.0.0.1", port)) != 0
+
+
+class TestSession(unittest.TestCase):
+    def test_help_documents_startup_requests_refusals_and_cleanup(self):
+        res = subprocess.run([sys.executable, "-B", str(TOOL), "--help"], capture_output=True, text=True, timeout=60,
+                             check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for needle in ("--workstream verify-demo --workstream verify-second", "base_url", "header_file", "cards",
+                       "curl -q --noproxy '*' -si -H \"@$H\" \"$B/status\"", "401", "403, owner-only", "--parent",
+                       "paused\": false", "start_workstream", "Ctrl-C", "removed", "unsafe"):
+            self.assertIn(needle, res.stdout)
+
+    def _assert_populated(self, ready: dict[str, Any], names: list[str]) -> None:
+        self.assertEqual(sorted(ready["cards"]), sorted(names))
+        status, body = _call(ready, "/status")
+        self.assertEqual((status, body["ok"]), (200, True))
+        listed = _call(ready, "/v2/workstreams")[1]["workstreams"]
+        self.assertEqual(sorted(w["workstream"] for w in listed), sorted(names))
+        for ws in names:
+            cards, decisions, paused = _snapshot(ready, ws)
+            self.assertEqual((cards, [d for _, d in decisions], paused),
+                             ([(ready["cards"][ws], "ready")], ["start_workstream"], False))
+
+    def _assert_owner_only(self, ready: dict[str, Any], ws: str) -> None:
+        before = _snapshot(ready, ws)
+        for action in ("pause", "resume"):
+            status, body = _call(ready, f"/workstreams/{ws}/{action}", body={"confirmed": True})
+            self.assertEqual(status, 403, body)
+            self.assertIn("owner-only", body["detail"])
+        self.assertEqual(_snapshot(ready, ws), before)
+
+    def test_concurrent_sessions_serve_populated_isolated_worker_reads_then_tear_down(self):
+        with _tree() as t:
+            first = _launch(t["env"], "--workstream", "verify-demo", "--workstream", "verify-second",
+                            "--parent", str(t["parent"]))
+            second = _launch(t["env"], "--parent", str(t["parent"]))
+            try:
+                a, b = _ready(first), _ready(second)
+            except BaseException:
+                for proc in (first, second):
+                    proc.kill()
+                    proc.communicate()
+                raise
+            self._assert_populated(a, ["verify-demo", "verify-second"])
+            self._assert_populated(b, ["verify-demo"])
+            self.assertNotEqual(a["cards"]["verify-demo"], b["cards"]["verify-demo"])
+            for ready in (a, b):
+                home = Path(ready["home"])
+                self.assertEqual(home.parent.parent.resolve(), t["parent"].resolve())
+                self.assertFalse(home.resolve().is_relative_to(t["live"].resolve()))
+                self.assertEqual(stat.S_IMODE(os.stat(ready["header_file"]).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(home.parent).st_mode), 0o700)
+                self.assertTrue((home / "kanban.db").is_file())
+                self.assertTrue((home / "plugin-data" / "factonio" / "trail.db").is_file())
+            self.assertNotEqual((a["home"], a["base_url"], _header(a)), (b["home"], b["base_url"], _header(b)))
+            for header in (None, "Authorization: Bearer invalid", _header(b)):
+                status, body = _call(a, "/status", header=header)
+                self.assertEqual((status, body), (401, {"detail": "Unauthorized"}), header)
+            self.assertEqual(_call(a, "/doctor")[0], 404)
+            self._assert_owner_only(a, "verify-second")
+            self._assert_owner_only(b, "verify-demo")
+            tokens = [_header(a).split()[-1], _header(b).split()[-1]]
+            results = [_stop(first, signal.SIGTERM), _stop(second, signal.SIGINT)]
+            for (code, out, err), ready in zip(results, (a, b), strict=True):
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out, "")
+                self.assertFalse(os.path.lexists(Path(ready["home"]).parent))
+                self.assertTrue(_port_closed(ready))
+                self.assertFalse([tok for tok in tokens if tok in out + err])
+            self.assertEqual(list(t["parent"].iterdir()), [])
+
+    def test_a_non_worker_invoker_still_reaches_only_worker_authority(self):
+        with _tree() as t:
+            env = {k: v for k, v in t["env"].items() if k not in WORKER_KEYS and k != "HERMES_KANBAN_DB"}
+            proc = _launch(env, "--parent", str(t["parent"]))
+            ready = _ready(proc)
+            try:
+                self._assert_owner_only(ready, "verify-demo")
+            finally:
+                code, _, err = _stop(proc)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(list(t["parent"].iterdir()), [])
+
+    def test_protected_invalid_and_deny_all_launches_fail_closed_without_side_effects(self):
+        with _tree() as t:
+            env, live = t["env"], t["live"]
+            cases = [
+                (env, ["--parent", str(t["base"] / "alias" / "profiles")], 2, "unsafe"),
+                (env, ["--parent", str(t["profile"] / "cache" / "scratch")], 2, "unsafe"),
+                (env, ["--parent", str(live / "plugin-data")], 2, "unsafe"),
+                ({**env, "HERMES_HOME": str(live)}, ["--parent", str(live / "profiles")], 2, "unsafe"),
+                (env, ["--parent", str(t["parent"]), "--workstream", "a", "--workstream", "a"], 2, "duplicate"),
+                (env, ["--parent", str(t["parent"]), "--workstream", "../x"], 2, "invalid"),
+                (env, ["--parent", str(t["base"] / "missing")], 2, "not an existing directory"),
+                ({**env, "HERMES_DELEGATED_CHILD_CONTEXT": "1"}, ["--parent", str(t["parent"])], 1, "setup failed"),
+            ]
+            for case_env, args, want, needle in cases:
+                with self.subTest(args=args, want=want):
+                    started = time.monotonic()
+                    res = subprocess.run([sys.executable, "-B", str(TOOL), *args], env=case_env, cwd=str(PLUGIN_ROOT),
+                                         capture_output=True, text=True, timeout=120, check=False)
+                    self.assertEqual((res.returncode, res.stdout), (want, ""), res.stderr)
+                    self.assertIn(needle, res.stderr)
+                    self.assertLess(time.monotonic() - started, 120)
+                    self.assertEqual(list(t["parent"].iterdir()), [])
+                    self.assertEqual(sorted(p.name for p in live.iterdir()), ["kanban.db", "plugin-data", "profiles"])
+
+
+class TestDiscovery(unittest.TestCase):
+    def _bodies(self, repo_path: Path) -> list[str]:
+        from factonio.orchestrator.verify_cards import blackbox_card_body
+
+        common: dict[str, Any] = {
+            "full_repo": "omnim-ai/factonio", "repo_path": str(repo_path), "pr_ref": "omnim-ai/factonio#1",
+            "pr_number": 1, "sha_line": f"- Expected HEAD SHA: `{'a' * 40}`\n", "workstream": "w",
+            "spec_path": Path("/runs/w/spec.md"), "design_dir": None, "holdout_dir": Path("/runs/w/holdout"),
+            "hint_section": ""}
+        local = {"branch": "feat", "base_branch": "main", "head_sha": "a" * 40}
+        return [blackbox_card_body(**common), blackbox_card_body(**common, panel_line="- Verification panel: `vp_1`\n"),
+                blackbox_card_body(**common, local=local)]
+
+    def test_the_behavior_brief_points_to_the_fixture_only_on_factonio_itself(self):
+        for body in self._bodies(PLUGIN_ROOT):
+            self.assertIn("`python3 -B tools/verify_fixture.py`", body)
+            self.assertIn("local and Panel", body)
+        with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as other:
+            (Path(other) / "tools").mkdir()
+            (Path(other) / "tools" / "verify_fixture.py").write_text("")
+            for body in self._bodies(Path(other)):
+                self.assertNotIn("verify_fixture", body)
+
+    def test_the_verify_skills_link_the_public_help(self):
+        for skill in ("verify-behavior", "verify-specialist"):
+            text = (PLUGIN_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("`python3 -B tools/verify_fixture.py --help`", text, skill)
+
+
+if __name__ == "__main__":
+    unittest.main()
