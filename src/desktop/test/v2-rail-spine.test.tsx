@@ -314,6 +314,30 @@ describe('unit Signal Spine', () => {
     expect([findAll(lanes, byAttr('data-glyph', 'spinner')).map(h => h.node.props['aria-hidden']), findAll(lanes, byAttr('data-glyph', 'run')).length]).toEqual([['true'], 0])
   })
 
+  test('a served record_retry_decision never renders on the rail: not on the stack row, its opened item or the unit strip, also when the inbox does not hold it', () => {
+    const RETRY = { ...LAND, kind: 'record_retry_decision', label: 'Choose one more Build', confirmation: 'confirm', endpoint: '/retry-decision', accepts_idempotency_key: false,
+      pins: { repo: 'acme', workstream: 'alpha', unit: 'u1', assessment_card_id: 't_as', choice: 'complete_fix' }, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
+    const decide = item('retry:1', 'retry_limit_decision', true, { unit_key: 'pr:1', sentence: 'Retry limit: choose what happens next', actions: [RETRY, { ...RETRY, label: 'Choose a verification fix' }] })
+    const base = DETAIL(NOW - 30_000)
+    const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [RETRY, LAND] } : u)) }
+    const retryKinds = (t: unknown) => findAll(t, n => n.props['data-kind'] === 'record_retry_decision' || normText(n) === 'Choose one more Build').length
+    // With the item in the stack, and with an inbox that does not hold it (the unit's own actions are then stray).
+    for (const held of [true, false]) {
+      const items = held ? [decide, ...SESSION_INBOX.items] : SESSION_INBOX.items
+      const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': detail, [`inbox/session/${S}`]: { ...SESSION_INBOX, items } }) })
+      m.render()
+      toggle(m, 'pr:1')
+      const tree = m.render()
+      expect([retryKinds(tree), findAll(tree, n => n.props['data-kind'] === 'land_change').length > 0]).toEqual([0, true])
+      const row = find(tree, byAttr('data-id', 'retry:1'))
+      expect(row !== null).toBe(held)
+      if (row !== null) {
+        fire(find(row.node, hasCls('fc2-item-head')))
+        expect(retryKinds(m.render())).toBe(0)
+      }
+    }
+  })
+
   test('served Refresh gate (Merge Gate) runs in place; Re-check panel stays in the Inspector (never in the rail); nothing navigates', async () => {
     const none = { enabled: true, disabled_reason: null, method: 'POST', inputs: [], confirmation: 'none', accepts_idempotency_key: false }
     const REFRESH = { ...none, kind: 'refresh_gate', label: 'Refresh gate', consequence_label: 'Re-reads the CI and review state of change 41 from the forge.', endpoint: '/changes/acme/41/refresh-gate', pins: { expected_head_sha: 'abcdef1234567890', workstream: 'alpha' } }

@@ -37,7 +37,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import no_duplicate_keys
 from ..harness.approval import APPROVALS_FILE
-from ..trail.store import query_trail_ro, trail_db_exists
+from ..trail.store import enrich as enrich, query_trail_ro, trail_db_exists as trail_db_exists
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 512

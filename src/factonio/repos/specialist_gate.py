@@ -28,7 +28,9 @@ from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
 from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
-from ..foundation.validators import FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number
+from ..foundation.validators import (
+    FULL_SHA_LOWER_PATTERN, is_full_sha, validate_branch_field, validate_full_sha, validate_pr_number,
+)
 from ..trail.audit import ACTIVE_DV_SQL, evidence_rowids
 from ..trail.countersign import (
     SPECIALIST_COUNTERSIGN_DECISION,
@@ -53,6 +55,7 @@ from ..verification.panel import (
     card_targets, deferral_ci_status, deferred_kinds, local_target_from_body, parse_json_dict,
 )
 from ..verification.deferred_criteria import store_loss_refusal
+from ..verification.findings_ledger import card_target_head
 from ..verification.panel_parts.stamps import (
     BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp,
 )
@@ -895,11 +898,22 @@ def _round_cards(row: Optional[Mapping[str, Any]]) -> frozenset[str]:
                      for k in keys if isinstance(src.get(k), str) and src[k].strip())
 
 
+def _card_head(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[str]:
+    """The head a PR-target Verification card ran at: its header ``- Expected HEAD SHA:`` stamp (`card_target_head`; a
+    malformed or conflicting stamp is unknown), else its latest run's ``head_sha``; ``None`` when unknown."""
+    if "- Expected HEAD SHA:" in card_header_block(task.get("body")):
+        return card_target_head(task.get("body"))
+    head = parse_json_dict((runs[-1] if runs else {}).get("metadata")).get("head_sha")
+    return str(head).lower() if is_full_sha(head) else None
+
+
 def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: Target, head_sha: Optional[str],
            links: Mapping[str, list[tuple[str, str]]]) -> bool:
     """Whether a Verification card is bound to the landed ``target``: a local branch's card (at exactly ``head_sha``
-    unless it is ``None``); a numbered Change's PR-target card, or a local-target card at a ``(head_sha, base_branch)``
-    a ``published`` ``publish_change`` row links to it (`_published_branches`, the rule `target_rounds` applies)."""
+    unless it is ``None``); a numbered Change's PR-target card unless its recorded head (`_card_head`) is
+    known and differs from a given ``head_sha`` (an unknown head stays bound: fail closed), or a local-target card at a
+    ``(head_sha, base_branch)`` a ``published`` ``publish_change`` row links to it (`_published_branches`, the rule
+    `target_rounds` applies)."""
     try:
         pr, local = card_targets(task, runs)
     except (TypeError, ValueError):
@@ -910,7 +924,8 @@ def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: T
         return local is not None and local["branch"] == target["branch"] and head_sha in (None, local["head_sha"])
     if local is not None:
         return (local["head_sha"], local["base_branch"]) in links.get(local["branch"], [])
-    return pr is not None and str(pr.get("repo") or "").lower() == key and pr.get("number") == target["pr_number"]
+    return (pr is not None and str(pr.get("repo") or "").lower() == key and pr.get("number") == target["pr_number"]
+            and (not head_sha or _card_head(task, runs) in (None, head_sha)))
 
 
 def land_store_health() -> dict[str, Optional[str]]:

@@ -1065,6 +1065,68 @@ ${IDLE}::after {
 @container (max-width: 640px) { .fc2-pause-groups { grid-template-columns: minmax(0, 1fr); } }
 @media (forced-colors: active) { .fc2-pause { border-color: CanvasText; } }
 
+/* == fc2:retry-limit == The Retry assessment step (a served retry_limit): its rail stage row (a recorded decision
+   reads primary, never a status colour; a closed row's hidden dashboard icon takes no width and, from a 300 px rail,
+   name and state keep one 24 px line, a state too long for it cut with an ellipsis; narrower, it wraps under the name), the closed Unit's 18 px head line
+   and the opened row's blocks; the Inspector panel, History entry and the owner's decision rows (232 px buttons). */
+.fc2-item[data-variant="rail"] .fc2-item-main > .fc2-links { padding: 0 8px 4px 27px; }
+.fc2-sp-stage[data-tone="said"] .fc2-sp-name, .fc2-sp-stage:is([data-tone="said"], [data-tone="live"]) .fc2-sp-state { color: var(--fc2-fg-0); font-weight: 500; }
+.fc2-sp-stage[data-stage="retry_limit"] .fc2-sp-state { white-space: normal; text-align: right; overflow-wrap: anywhere; }
+.fc2-sp-stage[data-stage="retry_limit"][data-open="false"] > .fc2-sp-hd:not(:hover, :focus-within) > .fc2-dash-ic { display: none; }
+@container fc2rail (min-width: 300px) {
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-name { flex-wrap: nowrap; column-gap: 2px; }
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-name > span:first-child { flex: none; }
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-state { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
+.fc2-sp-stage[data-stage="retry_limit"][data-tone="warn"] .fc2-sp-state, .fc2-rl[data-tone="warn"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-warn) 45%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
+.fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
+.fc2-rl > .fc2-spine-step { justify-self: center; height: 16px; }
+.fc2-rl-l { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fc2-rl b { color: var(--fc2-fg-0); font-weight: 500; }
+.fc2-rl-w { color: var(--fc2-fg-0); }
+.fc2-rl[data-tone="idle"] .fc2-rl-w { color: var(--fc2-fg-1); }
+.fc2-rl:is([data-tone="said"], [data-tone="live"]) .fc2-rl-w { font-weight: 500; }
+.fc2-rl-b { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.fc2-rl-k { margin: 0; color: var(--fc2-fg-1); font-weight: 500; line-height: 17px; }
+.fc2-rl-t { margin: 0; color: var(--fc2-fg-0); line-height: 16px; overflow-wrap: anywhere; text-wrap: pretty; }
+:is(.fc2-rl-t, .fc2-rl-inv span)[data-clamp] { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
+:is(.fc2-rl-t, .fc2-rl-inv span)[data-clamp="2"] { -webkit-line-clamp: 2; }
+.fc2-rl-t[data-clamp="3"] { -webkit-line-clamp: 3; }
+.fc2-rl-t[data-clamp="6"] { -webkit-line-clamp: 6; }
+.fc2-rl-inv { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; list-style: none; color: var(--fc2-fg-0); line-height: 16px; }
+.fc2-rl-inv li { display: grid; grid-template-columns: 7px minmax(0, 1fr); gap: 0 4px; overflow-wrap: anywhere; }
+.fc2-rl-inv li::before { content: "•"; color: var(--fc2-fg-1); }
+.fc2-rl-inv b { font-weight: 600; }
+.fc2-step[data-stage="retry_limit"] :is(.fc2-step-sub, .fc2-timer) { color: var(--fc2-fg-1); }
+.fc2-ra-lead, .fc2-ra-text { margin: 0; max-width: 72ch; text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-iv > .fc2-ra-decide-sec { max-width: none; gap: 8px; }
+.fc2-ra-decide { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.fc2-ra-decide > .fc2-ra-act { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 0 16px; align-items: start; }
+.fc2-ra-act > .fc2-btn { width: 100%; }
+.fc2-ra-cons { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-top: 4px; max-width: 66ch; }
+.fc2-ra-cons > p { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-ra-cons .fc2-iv-rec { color: var(--fc2-fg-0); font-size: inherit; font-weight: 600; line-height: inherit; }
+.fc2-ra-decide > .fc2-confirm { width: min(72ch, 100%); }
+.fc2-ra-decide > .fc2-confirm > .fc2-field { align-self: stretch; }
+.fc2-ra-decide > :is(.fc2-help, .fc2-err) { margin: 0; }
+.fc2-iv > .fc2-ra-other { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; width: 100%; max-width: none; padding-top: 12px; border-top: 1px solid var(--fc2-line); }
+.fc2-ra-inv { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); line-height: 20px; }
+.fc2-ra-inv th { padding: 2px 20px 4px 0; border-bottom: 1px solid var(--fc2-line); color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 500; text-align: left; white-space: nowrap; }
+.fc2-ra-inv td { padding: 6px 20px 6px 0; border-bottom: 1px solid var(--fc2-line); vertical-align: top; overflow-wrap: anywhere; }
+.fc2-ra-inv tr:last-child td { border-bottom: 0; }
+.fc2-ra-inv :is(th, td):last-child { padding-right: 0; }
+.fc2-ra-inv :is(th, td):first-child { width: 1%; white-space: nowrap; color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
+.fc2-ra-ids { display: flex; flex-direction: column; gap: 2px; margin: 0; padding-left: 22px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 18px; overflow-wrap: anywhere; }
+.fc2-ra-outs { display: flex; flex-direction: column; gap: 8px; max-width: 72ch; margin: 0; padding: 0; list-style: none; }
+.fc2-ra-outs li { display: flex; flex-direction: column; gap: 1px; }
+.fc2-ra-outs b { font-weight: 600; }
+.fc2-ra-outs span { color: var(--fc2-fg-1); text-wrap: pretty; }
+.fc2-ra-entry .fc2-round-name { font-weight: 600; }
+:is(.fc2-stage-panel[data-stage="retry_limit"], .fc2-ra-entry) .fc2-timer[data-live="true"] { color: var(--fc2-fg-0); }
+@container (max-width: 640px) { .fc2-ra-decide > .fc2-ra-act { grid-template-columns: minmax(0, 1fr); } }
+@media (forced-colors: active) { .fc2-iv > .fc2-ra-other, .fc2-ra-inv th, .fc2-ra-inv td { border-color: CanvasText; } }
+
 /* == fc2:a11y == */
 @media (forced-colors: active) {
   .fc2-page, .fc2-beacon-wrap, .fc2-root { --fc2-ok: CanvasText; --fc2-bad: CanvasText; --fc2-warn: CanvasText; --fc2-info: CanvasText; --fc2-muted: CanvasText; --fc2-focus: Highlight; }

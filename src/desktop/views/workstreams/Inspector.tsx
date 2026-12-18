@@ -1,33 +1,36 @@
 // The routed Unit Inspector (`?tab=work&ws=<ws>[&unit=<key>][&stage=<stage>]`, `GET /v2/workstreams/{ws}`): breadcrumb,
-// header, the owner action block, merged recap line, the stepper (Define, Design, then the unit's stages) and its
-// panel, an investigation's report, rounds history and unit decisions.
+// header, the owner action block, merged recap line, the stepper (Define, Design, then the unit's stages, with a served
+// Retry assessment before the Merge Gate) and its panel, an investigation's report, rounds history and unit decisions.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { useRoute } from '../../api/routes'
+import { RETRY_KIND, RETRY_STAGE, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
 import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
 import type { ReportResponse } from '../../api/v2'
 import { Badge, pausedGlyph } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
-import { Glyph } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
 import { FramingGlyph, Spine, framingStepView, legacyFramingStatus } from '../../components/Spine'
 import { shortSha } from '../../pure/formatters'
 import type { ActionV2, FramingStepV2, InboxItemV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
+import { LaneGlyph } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
 import { UnitDecisionPages } from '../rail/Decisions'
 import { StepTime, framingStepsOf } from '../rail/FramingRows'
 import { AuditLink } from '../rail/NavLink'
+import { RETRY_NAME, servedRetryDetail } from '../rail/RetryStage'
 import { domId } from '../rail/UnitSpine'
 import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
 import { useTaxonomy, useWorkstreamDetail } from './data'
 import { PauseBlock, PauseButton, PausedNote, usePausePanel } from './PauseSummary'
 import type { PausePanel } from './PauseSummary'
 import type { Go, WsRoute } from './route'
+import { DECISION_KIND, RetryDecisionBlock } from './RetryDecision'
+import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
 import { SpecialistReviews } from './SpecialistReviews'
 import { Actions, STAGE_ACTION_KINDS, StagePanel, stageSub } from './StagePanels'
@@ -55,15 +58,29 @@ function FramingSub({ step }: { step: FramingStepV2 }) {
   return timed ? [`${word} · `, <StepTime key="t" step={step} />] : word
 }
 
-/** Define, Design, then the unit's served `stage_flow` (oldest → newest). */
+/** The served Retry assessment step, when the unit serves one. */
+function retryStep(unit: UnitDetailV2 | null): Step[] {
+  const r = unit === null ? null : servedRetryDetail(unit)
+  if (r === null) return []
+  return [{ stage: RETRY_STAGE, label: RETRY_NAME, reached: !QUIET.has(r.status), sub: <RetryStepSub r={r} />, glyph: <RetryStepGlyph r={r} /> }]
+}
+
+/** Define, Design, then the unit's served `stage_flow` (oldest → newest), a served Retry assessment before the Merge
+ * Gate. */
 function stepsOf(framing: readonly FramingStepV2[], unit: UnitDetailV2 | null): Step[] {
   return [
     ...framing.map(s => ({ stage: s.phase, label: s.label, reached: !QUIET.has(s.status), sub: <FramingSub step={s} />,
       glyph: <span className="fc2-spine"><FramingGlyph status={s.status} label={s.label} /></span> })),
-    ...(unit?.stage_flow ?? []).map(s => ({ stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: stageSub(s),
-      glyph: <Spine states={[s.status]} labels={[s.label]} /> })),
+    ...(unit?.stage_flow ?? []).flatMap(s => [
+      ...(s.stage === 'merge_gate' ? retryStep(unit) : []),
+      { stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: stageSub(s), glyph: <Spine states={[s.status]} labels={[s.label]} /> },
+    ]),
   ]
 }
+
+/** The step a unit features: its served Retry assessment while that is what it waits on, else `featured_stage`. */
+const featuredOf = (unit: UnitDetailV2 | null): string | undefined =>
+  (unit === null ? undefined : servedRetryDetail(unit)?.featured === true ? RETRY_STAGE : unit.featured_stage)
 
 /** The routed stage when it exists here; else the served `featured_stage`; else the last step reached; else Define. */
 function selectedStage(steps: readonly Step[], routed: string | null, featured: string | undefined): string {
@@ -174,8 +191,8 @@ interface ActProps { ctx: PluginContext; actions: readonly ActionV2[]; item: Inb
 function QuietAct({ ctx, item, acts }: { ctx: PluginContext; item: InboxItemV2 | undefined; acts: readonly ActionV2[] }) {
   const reason = laneReason(item)
   return <div className="fc2-insp-act" data-lane={laneOf(item)} role="region" aria-label="Owner action">
-    {reason === null ? null : <p key="r" className="fc2-lane-reason"><span key="g" className="fc2-tone" data-tone="muted"><Glyph kind="dash" label="Maintenance" /></span><span key="t">{reason}</span></p>}
-    {acts.length === 0 && item !== undefined ? <p key="s">{item.sentence}</p> : null}
+    {reason === null || item === undefined ? null : <p key="r" className="fc2-lane-reason"><LaneGlyph key="g" item={item} /><span key="t">{reason}</span></p>}
+    {acts.length === 0 && item !== undefined && item.sentence !== reason ? <p key="s">{item.sentence}</p> : null}
     {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} /> : null}
   </div>
 }
@@ -213,11 +230,18 @@ function ReviewsPointer({ ctx, item, acts, onReviews }: { ctx: PluginContext; it
   </div>
 }
 
-interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined; onReviews: () => void }
+interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined
+  retry: InboxItemV2 | undefined; onReviews: () => void }
 
-/** The action block of a unit (its served actions) or of a workstream (whose served actions live in the Design step). */
-const UnitAction = ({ ctx, detail, unit, item, onReviews }: UnitActionProps) =>
-  <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} onReviews={onReviews} />
+/** The action block of a unit (its served actions; a Retry-limit decision, served on the unit or needing you in the
+ * inbox (`retry`): its own block, whatever the inbox read's state) or of a workstream (whose served actions live in
+ * the Design step). */
+function UnitAction({ ctx, detail, unit, item, retry, onReviews }: UnitActionProps) {
+  if (unit !== null && (retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
+    return <RetryDecisionBlock ctx={ctx} item={retry} unit={unit} actions={unit.actions.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
+  }
+  return <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} onReviews={onReviews} />
+}
 
 /** A design awaiting approval: its decision lives in the Design step; elsewhere the block points there. */
 function DesignPointer({ item, stage, go }: { item: InboxItemV2 | undefined; stage: string; go: Go }) {
@@ -324,7 +348,7 @@ function UnitSections({ ctx, detail, unit, jump }: { ctx: PluginContext; detail:
   const review = served ? unit.specialist_review ?? null : null
   return <>
     {review === null ? null : <SpecialistReviews key="sr" ctx={ctx} review={review} focus={jump} routed={routed} />}
-    <RoundsHistory key="hist" rounds={unit.rounds} />
+    <RoundsHistory key="hist" rounds={unit.rounds} entry={retryHistory(unit)} />
     <UnitDecisions key="dec" ctx={ctx} ws={detail.workstream} unit={unit} />
   </>
 }
@@ -350,16 +374,19 @@ function InspectorContent({ ctx, detail, route, go }: ContentProps) {
   const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const panel = usePausePanel()
   if (route.unit !== null && unit === null) return <NotHere title="That unit is not in this workstream" go={go} />
-  const item = items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
+  // The unit's served need names its item; else its first item in the served order.
+  const item = items.find(i => unit?.need != null && i.id === unit.need.item_id)
+    ?? items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
+  const retry = unit === null ? undefined : items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
   const steps = stepsOf(framing, unit)
-  const stage = selectedStage(steps, route.stage, unit === null ? undefined : unit.featured_stage)
+  const stage = selectedStage(steps, route.stage, featuredOf(unit))
   const onReviews = () => setJump(n => n + 1)
   return <>
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
     <Header key="h" ctx={ctx} detail={detail} unit={unit} panel={panel} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
-    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} onReviews={onReviews} />}
+    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} onReviews={onReviews} />}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
       ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} labels={unitStageLabels(taxonomy)} />

@@ -52,7 +52,7 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, insightsScene, interventionScene, laneScene, qaOverflow, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, insightsScene, interventionScene, laneScene, qaOverflow, retryLimitScene, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
@@ -64,7 +64,10 @@ DASHBOARD_HTML = f"""<!doctype html>
     // `?tab=insights&scene=insights-legacy|loading|empty|calls-unavailable|error|refresh-error`: Insights from an older backend,
     // a pending, empty, call-less or failing (retryable) performance answer, or a live refresh that fails over loaded plots
     // (`insightsScene`). Requests: `window.__harnessRequests`.
-    const lanes = cards?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene'));
+    // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|all` opens the Retry assessment Unit in the
+    // Inspector (`retryLimitScene`); the owner scene's `POST /retry-decision` succeeds once, then serves the decision.
+    const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard');
+    const lanes = cards?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
     // drafts it (`ready` with a model, `partial` the model timed out, `unconfigured` no evidence model).
@@ -89,7 +92,7 @@ DASHBOARD_HTML = f"""<!doctype html>
 
     // dashboard.png is the Work tab with PR #352 open in the Inspector beside the list, unless the URL names a tab
     // (`?tab=work&item=` is inbox.png: the selected gate). The status-bar Beacon reads GET /status.attention.
-    if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (cards || qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
+    if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards || qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
     if (drafting && !new URLSearchParams(location.search).has('preset')) history.replaceState(null, '', `${{location.pathname}}${{location.search}}&preset=flagged`);
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
@@ -196,7 +199,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, cardsScene, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, cardsScene, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -213,7 +216,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     // `?scene=cards` serves the Workstream and Unit card states the default sidebar never shows together (`cardsScene`);
     // `?scene=retry-1`…`retry-7` serve the approved retry / rerun / Specialist reviews cases, `retry-all` all seven and
     // `retry-fallback` Cases 1, 3 and 6 as an older backend serves them, `retry-reruns` Case 1 with Behavior Check run
-    // three times (`retryScene`);
+    // three times (`retryScene`); `?scene=retry-limit-all|owner|today|running|not-started|disabled|unknown` serve the Retry
+    // assessment step's Cases (`retryLimitScene`);
     // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
     // (`interventionScene`; `&check=present|unavailable` on `recovery`);
     // `?scene=mark-done` advertises `workstream_done`: the workstream menu offers `Mark Done`, whose POST succeeds, or
@@ -224,7 +228,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const verify = verifyScene(qs.get('scene'));
     const cards = interventionScene(qs.get('scene'), 'sidebar', qs.get('check') ?? undefined);
     const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
-    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene'));
+    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene'));
     const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{
       const base = window.__fcV2Scene;

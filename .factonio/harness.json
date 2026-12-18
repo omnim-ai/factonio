@@ -758,6 +758,7 @@
       "POST /publish-change",
       "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
+      "POST /retry-decision",
       "POST /trail/decisions",
       "POST /v2/inbox/{item_id}/recheck",
       "POST /v2/refresh",

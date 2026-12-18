@@ -114,6 +114,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "record_decision": ("POST", "/trail/decisions"),
     "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),
     "repo_settings": ("PATCH", "/repos/{slug}"),
+    "retry_decision": ("POST", "/retry-decision"),
     "trail_audit": ("GET", "/trail/audit"),
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_done": ("POST", "/workstreams/{workstream}/done"),
@@ -702,24 +703,8 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
     registered = _v2_registry()
     if decision == "correction":
         _v2_reject_override_target(str(fields["supersedes_id"]))
-    try:
-        row, replayed = _trail.log_decision_idempotent(
-            decision, actor="human", reject_reserved=True, idempotency_key=key, **fields,
-        )
-    except _trail.IdempotencyConflictError:
-        raise _v2_error(409, "conflict", "idempotency_key was already used for a different decision.") from None
-    except _trail.DecisionNotFoundError:
-        raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.") from None
-    except ValueError as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
-    except (sqlite3.Error, OSError):
-        raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the decision was not recorded.") from None
-    try:
-        item = _projection_ledger.load_item(str(row["id"]), registered)
-    except _projection_watermark.StoreUnavailableError as exc:
-        raise _v2_error(503, "store_unavailable", str(exc)) from None
-    if item is None:
-        raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
+    row, replayed = _v2_writes.log_human_decision(decision, fields, key, _v2_error)
+    item = _v2_writes.recorded_item(str(row["id"]), registered, _v2_error)
     response.status_code = 200 if replayed else 201
     return _v2_public(_schemas.TrailDecisionResponseV2, {"ok": True, "decision": item, "replayed": replayed})
 
@@ -978,6 +963,19 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     except _control_actions.RecheckRefused as exc:
         raise _v2_error(exc.status, exc.code, exc.message) from None
     return _v2_public(_schemas.InterventionRecheckResponse, body)
+
+
+@router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{
+    code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}},
+    dependencies=[Depends(lambda: _v2_writes.refuse_retry_worker(_v2_error))])  # 403 before the body is read
+def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)):
+    """The owner's one Retry-limit decision (`v2_writes.retry_decision`, actor ``human``): ``201``; ``403`` worker
+    (checked first), ``409`` decided, ``422`` malformed / unconfirmed / refused, ``503``; refusals write nothing."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        body = _v2_writes.retry_decision(payload, _v2_error)
+    model = _schemas.RetryDecisionResponseV2.model_validate(_validation.scrub_public(body))
+    return model.model_dump(mode="json", exclude_unset=True)
 
 
 @router.get("/v2/workstreams/{workstream}", responses=_v2_openapi(_schemas.WorkstreamDetailResponse))

@@ -30,7 +30,7 @@ from ..harness import (
 from ..repos.issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
 from ..metrics import capture_metrics_snapshot
 from ..orchestrator import define_guardrails, spawn_build_card
-from ..orchestrator.retry_limit import RetryLimitReached
+from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
 from ..repos import inspect_change_gate, inspect_stack_gate, land_change, publish_pr, restack_pr, restack_stack
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
 from ..foundation.vocabulary import contains_holdout_reference, scrub_public
@@ -132,8 +132,7 @@ def _domain_trail_kwargs(args: dict[str, Any], plugin_ctx: Any = None) -> dict[s
 def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "allow_retry_overflow" in args:
         raise ValueError("allow_retry_overflow is no longer accepted: past the Retry limit the owner records a "
-                         "Retry-limit decision (`hermes factonio retry-decision` or factonio_record_retry_decision); "
-                         "nothing was created.")
+                         f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")
     # repro_test_path passes through raw so spawn_build_card fails closed on bad input.
     extra = {**passthrough(args, "repro_test_path", "unit"), **present(args, "allow_closed_workstream")}
     try:
