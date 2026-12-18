@@ -366,7 +366,8 @@ class TestLedgerRules(unittest.TestCase):
     def test_malformed_inputs_yield_an_empty_ledger(self):
         for tasks, runs, rows in ((None, None, None), ([None, {"title": "x"}], "runs", "rows"),
                                   ([card("t_c1", "code", 0)], {"t_c1": "oops"}, [{"id": 3}])):
-            self.assertEqual(fl.build_findings_ledger(tasks, runs, rows, unit="u1"), {"unit": "u1", "entries": []})
+            self.assertEqual(fl.build_findings_ledger(tasks, runs, rows, unit="u1"),
+                             {"unit": "u1", "entries": [], "history": []})
 
 
 class TestUnitRounds(unittest.TestCase):
@@ -1751,6 +1752,18 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                 "t_b": [{**run("pass", [], prior_findings=[status("t_a#1", "fixed")]), "id": reporter[1],
                          "ended_at": 100 + reporter[0] + 1}]}
         return by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_a#1"]
+
+    def test_retry_evidence_history_holds_only_ids_past_the_selected_runs_findings(self):
+        tasks = [card("t_b1", "build", 0), card("t_a", "code", 1),
+                 card("t_b", "code", 6, header="- Prior findings: `t_a#1`=code/blocking `t_a#2`=code/blocking\n")]
+        runs = {"t_a": [{**run("reject", [CODE, {**CODE, "issue": "TWO"}]), "id": 5, "ended_at": 105},
+                        {**run("reject", [CODE]), "id": 9, "ended_at": 150}],
+                "t_b": [{**run("reject", [], prior_findings=[status("t_a#1", "open"), status("t_a#2", "open")]),
+                         "id": 7, "ended_at": 160}]}
+        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+        self.assertEqual(([e["id"] for e in ledger["entries"]], [h["id"] for h in ledger["history"]]),
+                         (["t_a#1"], ["t_a#2"]))  # one record per id: the rerun's finding, or history, never both
+        self.assertEqual(ledger["history"][0]["status_reports"][0]["observed"]["fields"]["issue"], "TWO")
 
     def test_retry_evidence_an_outcome_only_verdict_run_stays_the_run_an_earlier_report_saw(self):
         key = {"code": "issue", "behavior": "input"}

@@ -20,8 +20,8 @@ from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
-    BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, WS, _bodies, _register, _seed, _spawn_rows, card, meta,
-    round_one, run, status,
+    BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, WS, _bodies, _register, _seed, _spawn_rows, by_id, card,
+    meta, round_one, run, status,
 )
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
@@ -1093,6 +1093,178 @@ class TestRetryEvidenceGoverningRun(unittest.TestCase):
             body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
             self.assert_governing(body, _run_ids())
         self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1", "t_l#1"])
+
+
+SHA_3 = "3" * 40
+STAMP_12 = "- Prior findings: `{0}#1`=code/blocking `{0}#2`=code/blocking\n"
+PROOF = {1: ("ONE", "fixed", "ONE tested"), 2: ("TWO", "open", "TWO still fails")}
+
+
+def _found(*labels: str) -> list[dict[str, Any]]:
+    return [{**CODE, **SYMPTOMS, "issue": label, "input": label} for label in labels]
+
+
+def _shrink(lane: str, current: list[str], *, reported: Optional[list[Any]] = None, reader: tuple[int, int] = (6, 7)
+            ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """``t_a`` run 5 (head 1…) records ONE and TWO; ``t_b`` (created ``100 + reader[0]``, run ``reader[1]``, head 2…)
+    reports `PROOF` (or ``reported``); then ``t_a`` reruns as run 9 (head 3…, ended 150) recording ``current``."""
+    extra = SPECIALIST_REQUIRED if lane == "specialist" else ""
+    items = reported if reported is not None else [{"id": f"t_a#{n}", "status": s, "evidence": e}
+                                                   for n, (_, s, e) in PROOF.items()]
+    tasks = [card("t_b1", "build", 0), card("t_a", lane, 1, header=extra),
+             card("t_b", lane, reader[0], header=extra + STAMP_12.format("t_a"))]
+    runs = {"t_a": [{**run("reject", _found("ONE", "TWO"), head_sha=SHA_1), "id": 5, "ended_at": 105},
+                    {**run("reject" if current else "pass", _found(*current), head_sha=SHA_3), "id": 9, "ended_at": 150}],
+            "t_b": [{**run("reject", [], head_sha=SHA_2, prior_findings=items), "id": reader[1], "ended_at": 160}]}
+    return tasks, runs
+
+
+def _all(ledger: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {**by_id(ledger), **{h["id"]: h for h in ledger["history"]}}
+
+
+class TestRetryEvidenceHistory(unittest.TestCase):
+    """A report on a finding its Card's rerun no longer records stays history: whatever the rerun's count or order,
+    bound to the run it saw, never an entry, a count, a status or a repair."""
+
+    def test_retry_evidence_history_keeps_every_reported_finding_whatever_the_rerun_records(self):
+        for lane, key in LANE_KEY.items():
+            for current in ([], ["CUR1"], ["CUR1", "CUR2"], ["CUR1", "CUR2", "CUR3"]):  # zero, fewer, equal, more
+                with self.subTest(lane=lane, current=len(current)):
+                    tasks, runs = _shrink(lane, current)
+                    ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
+                    ids = [f"t_a#{n}" for n in range(1, len(current) + 1)]
+                    self.assertEqual([e["id"] for e in ledger["entries"]], ids)  # the rerun's findings, once each
+                    self.assertEqual([h["id"] for h in ledger["history"]], [f"t_a#{n}" for n in range(len(ids) + 1, 3)])
+                    self.assertEqual({e["status"] for e in ledger["entries"]}, {"open"} if ids else set())
+                    for n, (label, mark, proof) in PROOF.items():
+                        (r,) = _all(ledger)[f"t_a#{n}"]["status_reports"]
+                        self.assertEqual((r["card_id"], r["run_id"], r["head_sha"], r["status"], r["relation"]),
+                                         ("t_b", "7", SHA_2, mark, "earlier"))
+                        self.assertEqual(r["evidence"], fl.WITHHELD_BEHAVIOR_STATUS if lane == "behavior" else proof)
+                        self.assertEqual((r["observed"]["run_id"], r["observed"]["head_sha"],
+                                          r["observed"]["fields"][key]), ("5", SHA_1, label))
+                    self.assertEqual([e["id"] for e in fl.ledger_groups(ledger)[fl.GROUP_OPEN_CODE]], ids)
+                    if lane != "specialist":  # the next Verify Card lists the rerun's findings only
+                        recorded = fl.recorded_findings(tasks, runs, unit="u1")
+                        self.assertEqual([e["id"] for e in fl.prior_findings(ledger, lane, recorded)], ids)
+                    text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
+                    self.assertIn(f"Counts: open code {len(ids)}, open non-code 0, fixed 0;", text)
+                    ev = _evidence(text)
+                    for n, (label, mark, _) in PROOF.items():
+                        e = ev[f"t_a#{n}"]
+                        self.assertEqual(e["group"], fl.GROUP_OPEN_CODE if n <= len(ids) else fl.GROUP_HISTORY)
+                        self.assertEqual((e["observed"][key], e["earlier_head"]), (label, f"`{SHA_1}`"))
+                        self.assertTrue(e["reports"][0][0].endswith(f"head `{SHA_2}`: `{mark}`"), e["reports"])
+                    lane_id = "specialist:sec" if lane == "specialist" else lane
+                    for n in range(len(ids) + 1, 3):
+                        self.assertEqual(ev[f"t_a#{n}"]["source"], 'Card `t_a`, run "9" (selected), which records no '
+                                         f"such finding; lane `{lane_id}`, round 1, head `{SHA_3}`")
+                        self.assertNotIn("recorded as", ev[f"t_a#{n}"])
+
+    def test_retry_evidence_history_binds_each_report_to_its_own_run_and_marks_what_is_not_established(self):
+        def history(lane: str = "code", current: Optional[list[str]] = None, **kw: Any) -> dict[str, Any]:
+            return _all(fl.build_findings_ledger(*_shrink(lane, current or [], **kw), [], unit="u1"))
+
+        reordered = history(current=["TWO", "ONE"])
+        self.assertEqual([(reordered[f"t_a#{n}"]["evidence"]["issue"], reordered[f"t_a#{n}"]["status"],
+                           reordered[f"t_a#{n}"]["status_reports"][0]["observed"]["fields"]["issue"]) for n in (1, 2)],
+                         [("TWO", "open", "ONE"), ("ONE", "open", "TWO")])  # each report stays on what it saw
+        tied = history(reader=(5, 7))["t_a#2"]["status_reports"][0]  # created as run 5 ended: not established
+        self.assertEqual((tied["status"], tied["observed"]), ("open", {"run_id": None, "head_sha": fl.UNSEEN_HEAD,
+                                                                       "fields": {}}))
+        twice = history(reported=[status("t_a#2", "open"), status("t_a#2", "fixed")])["t_a#2"]["status_reports"][0]
+        self.assertEqual((twice["status"], twice["evidence"], twice["observed"]["fields"]["issue"]),
+                         ("ambiguous", "unavailable: the report lists this id 2 times", "TWO"))
+        absent = history(reported=[status("t_a#3", "fixed")])
+        self.assertEqual((list(absent), absent["t_a#3"]["status_reports"][0]["observed"]["fields"]),
+                         (["t_a#3"], {"finding": "unavailable: that run recorded no finding 3"}))
+        after = history(current=["CUR1"], reader=(60, 30))  # created after the rerun: it saw run 9
+        self.assertEqual((after["t_a#1"]["status"], after["t_a#2"]["status_reports"][0]["relation"]), ("fixed", "bound"))
+        text = fl.render_finding_evidence({"entries": [], "history": [after["t_a#2"]]})
+        self.assertIn("  - reported on: the selected run (no such finding); it decides nothing\n", text + "\n")
+        self.assertNotIn("earlier run head", text)
+        hidden = fl.build_findings_ledger(*_shrink("behavior", []), [], unit="u1", restricted_names=["two"])
+        self.assertEqual([h["status_reports"][0]["observed"]["fields"]["input"] for h in hidden["history"]],
+                         ["ONE", fl.WITHHELD_BARRIER])
+        tasks, runs = _shrink("code", [], reported=[status(i, "open") for i in ("t_a#0", "t_ab#2", "t_a#2x", " t_a#2")]
+                              + [{"id": 2, "status": "open"}, "t_a#2"])
+        tasks += [card("t_x", "behavior", 7, header=STAMP_12.format("t_a")),
+                  card("t_y", "code", 8, status="running", header=STAMP_12.format("t_a"))]
+        runs["t_x"] = runs["t_y"] = [run("reject", [], prior_findings=[status("t_a#2", "open")])]
+        self.assertEqual(fl.build_findings_ledger(tasks, runs, [], unit="u1")["history"], [])  # no foreign source
+
+    def test_retry_evidence_history_keeps_reports_on_each_earlier_run_across_repeated_reruns(self):
+        tasks, runs = _shrink("code", ["CUR1"], reported=[status("t_a#2", "open")])
+        tasks.append(card("t_c", "code", 12, header=STAMP_12.format("t_a")))
+        runs["t_a"].insert(1, {**run("reject", _found("X1", "X2"), head_sha=SHA_2), "id": 8, "ended_at": 110})
+        runs["t_c"] = [{**run("pass", [], prior_findings=[status("t_a#2", "fixed")]), "id": 11, "ended_at": 160}]
+        (h,) = fl.build_findings_ledger(tasks, runs, [], unit="u1")["history"]
+        self.assertEqual([(r["card_id"], r["status"], r["observed"]["run_id"], r["observed"]["head_sha"],
+                           r["observed"]["fields"]["issue"]) for r in h["status_reports"]],
+                         [("t_b", "open", "5", SHA_1, "TWO"), ("t_c", "fixed", "8", SHA_2, "X2")])
+
+
+def _history_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Per lane, ``t_sN`` and ``t_zN`` record ONE and TWO; their readers (``…r``, round 2) report `PROOF`; then
+    ``t_sN`` reruns with one finding (CUR) and ``t_zN`` with none."""
+    tasks, runs = [card("t_b1", "build", 0), card("t_b2", "build", 8)], {"t_b1": [run(head_sha=SHA_1)],
+                                                                         "t_b2": [run(head_sha=SHA_2)]}
+    for n, lane in enumerate(LANE_KEY, start=1):
+        extra = SPECIALIST_REQUIRED if lane == "specialist" else ""
+        for cid, rerun in ((f"t_s{n}", [f"CUR-{lane}"]), (f"t_z{n}", [])):
+            tasks += [card(cid, lane, n, header=extra), card(f"{cid}r", lane, 10 + n, header=extra + STAMP_12.format(cid))]
+            runs[cid] = [{**run("reject", _found(f"ONE-{lane}", f"TWO-{lane}"), head_sha=SHA_1), "ended_at": 105},
+                         {**run("reject" if rerun else "pass", _found(*rerun), head_sha=SHA_3), "ended_at": 150}]
+            proof = {**PROOF, 2: (*PROOF[2][:2], "BEHAVIOR-STATUS-SENTINEL" if lane == "behavior" else PROOF[2][2])}
+            runs[f"{cid}r"] = [run("reject", [], head_sha=SHA_2, prior_findings=[
+                {"id": f"{cid}#{k}", "status": s, "evidence": e} for k, (_, s, e) in proof.items()])]
+    return sorted(tasks, key=lambda c: c["created_at"]), runs
+
+
+class TestRetryEvidenceHistoryThroughCards(unittest.TestCase):
+    """Persisted Retry and assessment Cards: a finding a rerun no longer records stays recoverable as history in every
+    lane, apart from the repairs owed."""
+
+    def assert_history(self, body: str, runs: dict[str, list[str]]) -> None:
+        ev = _evidence(body)
+        for n, (lane, key) in enumerate(LANE_KEY.items(), start=1):
+            lane_id = "specialist:sec" if lane == "specialist" else lane
+            for cid, kept in ((f"t_s{n}", 1), (f"t_z{n}", 0)):
+                for k, (label, mark, proof) in PROOF.items():
+                    with self.subTest(lane=lane, finding=f"{cid}#{k}"):
+                        e = ev[f"{cid}#{k}"]
+                        self.assertEqual(e["group"], fl.GROUP_OPEN_CODE if k <= kept else fl.GROUP_HISTORY)
+                        self.assertEqual((e["observed"][key], e["earlier_head"]), (f"{label}-{lane}", f"`{SHA_1}`"))
+                        self.assertIn(f'(run "{runs[cid][0]}")', e["reported_on"])
+                        self.assertEqual(e["reports"], [(f'Card `{cid}r`, run "{runs[cid + "r"][0]}"; lane `{lane_id}`, '
+                                                         f"round 2, head `{SHA_2}`: `{mark}`",
+                                                         fl.WITHHELD_BEHAVIOR_STATUS if lane == "behavior" else proof)])
+                        where = f"lane `{lane_id}`, round 1, head `{SHA_3}`"
+                        self.assertEqual(e["source"], f'Card `{cid}`, run "{runs[cid][1]}"' + (
+                            f", finding {k}; {where}" if k <= kept else f" (selected), which records no such finding; {where}"))
+        self.assertNotIn("BEHAVIOR-STATUS-SENTINEL", body)
+        self.assertIn("Counts: open code 3, open non-code 0, fixed 0;", body)
+
+    def test_retry_evidence_history_survives_fewer_findings_in_a_persisted_retry(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=5)
+            _seed(*_history_board())
+            self.assert_history(_build_body(), _run_ids())
+
+    def test_retry_evidence_history_survives_fewer_findings_in_a_persisted_assessment(self):
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import RetryLimitReached
+        from factonio.verification.retry_assessment import ledger_open_code_ids
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            _seed(*_history_board())
+            with self.assertRaises(RetryLimitReached) as caught:
+                spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
+            body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
+            self.assert_history(body, _run_ids())
+        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1"])
 
 
 if __name__ == "__main__":
