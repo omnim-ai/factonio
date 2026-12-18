@@ -65,6 +65,7 @@ REPRO_MODES = ("checkout", "inline", "trace")
 REPRO_DETAIL_FIELDS = ("mode", "inputs", "observed", "source", "reason")
 REPRO_CONTRACT_STAMP = "- Verdict report contract: `repro_detail`"
 UNSEEN_HEAD = "unavailable: which run it saw is not established"
+CLASS_NOT_RECORDED, CLASS_INVALID = "unavailable: not recorded", "unavailable: not a value its lane records"
 NO_HEAD = "unavailable: no full head SHA in its Card's target stamp or run metadata (missing, malformed or conflicting)"
 REPRO_NOT_RECORDED = ("unavailable: not recorded (the report has no repro_detail: it predates that contract or omitted "
                       "it), so only the repro text exists and nothing was verified")
@@ -73,8 +74,7 @@ GROUP_OPEN_CODE = "Open: fix in this Change"
 GROUP_OPEN_NON_CODE = "Open: routed to a scenario or verification fix (change no code for these)"
 GROUP_OPEN_ADVISORY = "Open advisories: optional, no repair owed (they stay listed until a Verdict reports them fixed)"
 GROUP_FIXED = "Fixed in earlier rounds (keep fixed)"
-GROUP_HISTORY = ("History: an id later reports named that its Card's selected run does not record (no current finding: "
-                 "no repair owed, never counted or decided; each report says which run it saw)")
+GROUP_HISTORY = "History: a reported id its Card's selected run does not record (no repair owed, never counted or decided)"
 NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or CLI flag that the Specification does "
                           "not ask for.")
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
@@ -138,10 +138,6 @@ def _verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], li
     return None, None, listed
 
 
-def _str_or_none(value: Any) -> Optional[str]:
-    return None if value is None else str(value)
-
-
 def _full_sha(value: Any) -> Optional[str]:
     return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value.lower()) else None
 
@@ -168,7 +164,8 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
             continue
         panel, meta = parse_panel_tag(card.get("body")), parse_json_dict(run.get("metadata"))
         others = [r for r in listed if r is not run and explicit_verify_verdict([r])]  # any Verdict form
-        out.append({"index": index, "card_id": str(card["id"]), "run_id": _str_or_none(run.get("id")), "lane": lane,
+        out.append({"index": index, "card_id": str(card["id"]), "lane": lane,
+                    "run_id": None if run.get("id") is None else str(run["id"]),
                     "verdict": verdict, "meta": meta, "run": run, "other_runs": others,
                     "created": card.get("created_at"), "prior": _card_prior(card.get("body")),
                     "round": rounds[str(card["id"])], "panel_id": panel["panel_id"] if panel else None,
@@ -381,14 +378,20 @@ def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], he
 
 def _observed(run: Optional[Mapping[str, Any]], source: Mapping[str, Any], n: int, hide: Optional[Sequence[str]]
               ) -> dict[str, Any]:
-    """Finding ``n`` of an earlier ``run`` of ``source``'s Card: safe fields and that run's own head (the live rule)."""
+    """Finding ``n`` of ``run``, an earlier run of ``source``'s Card: safe fields, own head (the live rule), own ``kind``
+    (`LANE_KINDS`, specialist: `FINDING_KINDS`) and `SEVERITIES` value, each missing or invalid one unavailable."""
     meta = parse_json_dict(run.get("metadata")) if run is not None else {}
     item = _findings(meta)[n - 1] if n <= len(_findings(meta)) else None
+    rec = item if isinstance(item, Mapping) else {}
     hidden = hidden_names(item, hide) if source["lane"] == "behavior" else ()
-    fields = {} if run is None else {"finding": f"unavailable: that run recorded no finding {n}"} if item is None \
+    lost = UNSEEN_HEAD if run is None else f"unavailable: that run recorded no finding {n}" if item is None else None
+    fields = {} if run is None else {"finding": lost} if item is None \
         else {"rule": _full_rule(item, hidden), **_fields(source["lane"], item, hidden)}
     head = UNSEEN_HEAD if run is None else source["target"] or _full_sha(meta.get("head_sha")) or NO_HEAD
-    return {"run_id": None if run is None else _str_or_none(run.get("id")), "head_sha": head, "fields": fields}
+    return {"run_id": None if run is None or run.get("id") is None else str(run["id"]), "head_sha": head,
+            "fields": fields, "classification": {
+        k: lost or (rec[k] if rec.get(k) in ok else CLASS_INVALID if k in rec else CLASS_NOT_RECORDED)
+        for k, ok in (("kind", LANE_KINDS.get(source["lane"], FINDING_KINDS)), ("severity", SEVERITIES))}}
 
 
 def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
@@ -404,12 +407,11 @@ def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequen
         evidence = (f"unavailable: the report lists this id {len(mine)} times" if len(mine) > 1
                     else "unavailable: no evidence recorded" if not _nonblank(one.get("evidence"))
                     else WITHHELD_BEHAVIOR_STATUS if v["lane"] == "behavior" else _barrier(one["evidence"]))
-        relation, run = _seen(v, source)
-        observed = _observed(run, source, int(finding_id.rsplit("#", 1)[1]), restricted_names) \
-            if relation == "earlier" else None
+        relation, run = _seen(v, source)  # not the selected run: what that run (unknown: nothing) recorded
         out += [{"card_id": v["card_id"], "run_id": v["run_id"], "lane": v["lane"], "round": v["round"],
                  "head_sha": v["head_sha"], "status": status, "evidence": evidence, "relation": relation,
-                 "observed": observed}] if mine else []
+                 "observed": None if relation == "bound" else _observed(run, source, int(finding_id.rsplit("#", 1)[1]),
+                                                                         restricted_names)}] if mine else []
     return out
 
 
@@ -611,26 +613,26 @@ def _revision(ref: Mapping[str, Any]) -> str:
 
 def _evidence_block(group: str, entry: Mapping[str, Any]) -> str:
     history = "status" not in entry  # `_history`: the selected run records no such finding, so no shape or evidence
-    where = " (selected), which records no such finding" if history else ""
-    lines = [f"#### `{entry['id']}`", f"- group: {group}",
-             f"- source: {_source_ref(entry['source'])}{where}; {_revision(entry)}"]
+    lines = [f"#### `{entry['id']}`", f"- group: {group}", f"- source: {_source_ref(entry['source'])}"
+             f"{' (selected), which records no such finding' if history else ''}; {_revision(entry)}"]
     lines += [] if history else [
         f"- recorded as: kind `{entry['kind']}`, severity `{entry['severity']}`; status `{entry['status']}`",
         *(f"- {inert_literal(k)}: {inert_literal(v)}" for k, v in entry["evidence"].items())]
     for r in entry["status_reports"]:  # one the selected source run did not get: say so, and what it saw instead
         lines.append(f"- status report: {_source_ref(r)}; {_revision(r)}: "
                      f"`{r['status']}`, evidence {inert_literal(r['evidence'])}")
-        seen: Mapping[str, Any] = r.get("observed") or {"run_id": None, "head_sha": UNSEEN_HEAD, "fields": {}}
-        card = f"Card `{entry['source'].get('card_id')}`"
-        run = "run unknown" if seen["run_id"] is None else f"run {inert_literal(seen['run_id'])}"
         if r.get("relation", "bound") == "bound":
             lines += ["  - reported on: the selected run (no such finding); it decides nothing"] if history else []
             continue
+        seen, card = r["observed"], f"Card `{entry['source'].get('card_id')}`"
+        run = "run unknown" if seen["run_id"] is None else f"run {inert_literal(seen['run_id'])}"
         lines += [
             "  - reported on: " + (f"an earlier run of {card} ({run})" if r["relation"] == "earlier" else
                                    f"unknown: {card} recorded several reports and which one it saw is not established")
             + ", not this finding's run; it decides nothing for this finding",
             "  - earlier run head: " + (f"`{seen['head_sha']}`" if _full_sha(seen["head_sha"]) else seen["head_sha"]),
+            "  - earlier run classification: " + ", ".join(f"{k} `{v}`" if v in (*FINDING_KINDS, *SEVERITIES)
+                                                            else f"{k} ({v})" for k, v in seen["classification"].items()),
             *(f"  - observed {inert_literal(k)}: {inert_literal(v)}" for k, v in seen["fields"].items())]
     return "\n".join(lines if entry["status_reports"] else [*lines, "- status reports: none recorded"])
 

@@ -20,8 +20,8 @@ from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
-    BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, WS, _bodies, _register, _seed, _spawn_rows, by_id, card,
-    meta, round_one, run, status,
+    BEHAVIOR_FINDING, CODE, COVERAGE, HIDDEN, REPO, SYMPTOMS, UNSEEN_OBSERVED, WS, _bodies, _register, _seed,
+    _spawn_rows, VARIANTS, by_id, card, meta, orig, round_one, run, status,
 )
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
@@ -652,6 +652,8 @@ def _evidence(body: str) -> dict[str, dict[str, Any]]:
                 entry["reported_on"] = line[len("  - reported on: "):]
             elif line.startswith("  - earlier run head: "):
                 entry["earlier_head"] = line[len("  - earlier run head: "):]
+            elif line.startswith("  - earlier run classification: "):
+                entry["earlier_class"] = line[len("  - earlier run classification: "):]
             elif line.startswith("  - observed "):
                 key, tail = _decode_after(line, "  - observed ")
                 entry.setdefault("observed", {})[key] = _decode_after(tail, ": ")[0]
@@ -1171,8 +1173,7 @@ class TestRetryEvidenceHistory(unittest.TestCase):
                            reordered[f"t_a#{n}"]["status_reports"][0]["observed"]["fields"]["issue"]) for n in (1, 2)],
                          [("TWO", "open", "ONE"), ("ONE", "open", "TWO")])  # each report stays on what it saw
         tied = history(reader=(5, 7))["t_a#2"]["status_reports"][0]  # created as run 5 ended: not established
-        self.assertEqual((tied["status"], tied["observed"]), ("open", {"run_id": None, "head_sha": fl.UNSEEN_HEAD,
-                                                                       "fields": {}}))
+        self.assertEqual((tied["status"], tied["observed"]), ("open", UNSEEN_OBSERVED))
         twice = history(reported=[status("t_a#2", "open"), status("t_a#2", "fixed")])["t_a#2"]["status_reports"][0]
         self.assertEqual((twice["status"], twice["evidence"], twice["observed"]["fields"]["issue"]),
                          ("ambiguous", "unavailable: the report lists this id 2 times", "TWO"))
@@ -1265,6 +1266,99 @@ class TestRetryEvidenceHistoryThroughCards(unittest.TestCase):
             body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
             self.assert_history(body, _run_ids())
         self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1"])
+
+
+CLASSIFIED = [(lane, kind, sev, size) for lane, pairs in VARIANTS.items() for kind, sev in pairs for size in range(4)]
+INVALID = {"rule": "r", "kind": "SECRET-KIND", **SYMPTOMS, "input": "INVALID"}
+
+
+def _classified_board(rerun: bool) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Per `CLASSIFIED` lane, recorded classification and current size, ``t_c<i>`` records ORIG-<i> (with private
+    extra fields, head 1…, ended 140); reader ``t_c<i>r`` (round 2, head 2…) reports it open; with ``rerun`` the source
+    reruns (head 3…) recording ``size`` code/blocking findings. ``t_inv`` records an invalid Behavior classification."""
+    tasks, runs = [card("t_b1", "build", 0), card("t_b2", "build", 60)], {"t_b1": [run(head_sha=SHA_1)],
+                                                                          "t_b2": [run(head_sha=SHA_2)]}
+    for i, (lane, kind, sev, size) in enumerate([*CLASSIFIED, ("behavior", "code", "blocking", 0)], start=1):
+        cid, extra = f"t_c{i}" if i <= len(CLASSIFIED) else "t_inv", SPECIALIST_REQUIRED if lane == "specialist" else ""
+        tasks += [card(cid, lane, i, header=extra),
+                  card(f"{cid}r", lane, 60 + i, header=f"{extra}- Prior findings: `{cid}#1`={kind}/{sev}\n")]
+        found = orig(lane, f"ORIG-{i}", kind, sev) if cid != "t_inv" else INVALID
+        current = [{**CODE, **SYMPTOMS, "issue": f"CUR-{i}-{k}", "input": f"CUR-{i}-{k}"} for k in range(size)]
+        runs[cid] = [{**run("reject", [found], head_sha=SHA_1), "ended_at": 140}] + (
+            [{**run("reject" if current else "pass", current, head_sha=SHA_3), "ended_at": 300}] if rerun else [])
+        runs[f"{cid}r"] = [run("reject", [], head_sha=SHA_2, prior_findings=[
+            {"id": f"{cid}#1", "status": "open", "evidence": "STATUS-SENTINEL" if lane == "behavior" else f"P-{i}"}])]
+    return sorted(tasks, key=lambda c: c["created_at"]), runs
+
+
+class TestRetryEvidenceClassificationThroughCards(unittest.TestCase):
+    """Fresh persisted Retry and assessment Cards before and after the reruns: every permitted field of each earlier
+    finding (run, head, safe fields, kind, severity, status report) is unchanged, apart from the current findings."""
+
+    def _bodies(self, *, assessment: bool) -> dict[bool, tuple[str, dict[str, list[str]]]]:
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import RetryLimitReached
+
+        out = {}
+        for rerun in (False, True):
+            with isolated_hermes_home() as home:
+                _register(home, max_retries=1 if assessment else 5)
+                _seed(*_classified_board(rerun))
+                if assessment:
+                    with self.assertRaises(RetryLimitReached) as caught:
+                        spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
+                    task_id = caught.exception.retry_limit["assessment_task_id"]
+                else:
+                    task_id = spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")["task_id"]
+                out[rerun] = (_bodies()[task_id], _run_ids())
+        return out
+
+    def assert_unchanged(self, bodies: dict[bool, tuple[str, dict[str, list[str]]]]) -> None:
+        (before, runs_b), (after, runs_a) = bodies[False], bodies[True]
+        evb, eva = _evidence(before), _evidence(after)
+        for i, (lane, kind, sev, size) in enumerate(CLASSIFIED, start=1):
+            with self.subTest(lane=lane, kind=kind, severity=sev, current=size):
+                cid, key = f"t_c{i}", LANE_KEY[lane]
+                b, a = evb[f"{cid}#1"], eva[f"{cid}#1"]
+                self.assertEqual((a["observed"], a["earlier_class"], a["earlier_head"]),
+                                 (b["fields"], f"kind `{kind}`, severity `{sev}`", f"`{SHA_1}`"))
+                self.assertEqual(b["fields"][key], f"ORIG-{i}")
+                if lane != "specialist":  # a specialist's entry is blocking by policy, not by record
+                    self.assertEqual(b["recorded as"], f"kind `{kind}`, severity `{sev}`; status `open`")
+                self.assertTrue(b["source"].startswith(f'Card `{cid}`, run "{runs_b[cid][0]}", finding 1;'))
+                self.assertTrue(b["source"].endswith(f"head `{SHA_1}`"), b["source"])
+                self.assertIn(f'an earlier run of Card `{cid}` (run "{runs_a[cid][0]}")', a["reported_on"])
+                self.assertEqual([(r[0].split("; ", 1)[1], r[1]) for r in a["reports"]],
+                                 [(r[0].split("; ", 1)[1], r[1]) for r in b["reports"]])
+                self.assertEqual(a["group"], fl.GROUP_OPEN_CODE if size else fl.GROUP_HISTORY)
+                self.assertTrue(a["source"].endswith(f"head `{SHA_3}`") and a["reports"][0][0].endswith(
+                    f"head `{SHA_2}`: `open`"), a)  # source, reader and current heads stay apart
+                if size:  # the replacement keeps its own classification and text; the earlier one stays observed
+                    self.assertEqual((a["recorded as"], a["fields"][key]),
+                                     ("kind `code`, severity `blocking`; status `open`", f"CUR-{i}-0"))
+        inv_b, inv_a = evb["t_inv#1"], eva["t_inv#1"]
+        self.assertEqual(inv_b["recorded as"], "kind `code`, severity `blocking`; status `open`")  # routing default
+        self.assertEqual((inv_a["observed"]["input"], inv_a["earlier_class"]),
+                         ("INVALID", f"kind ({fl.CLASS_INVALID}), severity ({fl.CLASS_NOT_RECORDED})"))
+        owed = sum(size for *_, size in CLASSIFIED)
+        self.assertIn(f"Counts: open code {owed}, open non-code 0, fixed 0;", after)
+        self.assertIn("Open advisories (no repair owed): 0.", after)
+        self.assertEqual(sorted(eva), sorted([f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1)
+                                              for k in range(1, max(c[3], 1) + 1)] + ["t_inv#1"]))
+        for body in (before, after):
+            for private in ("PRIVATE-ATTACHMENT", "PRIVATE-SCRIPT", "STATUS-SENTINEL", "SECRET-KIND"):
+                self.assertNotIn(private, body)
+
+    def test_retry_evidence_classification_survives_reruns_in_a_persisted_retry(self):
+        self.assert_unchanged(self._bodies(assessment=False))
+
+    def test_retry_evidence_classification_survives_reruns_in_a_persisted_assessment(self):
+        from factonio.verification.retry_assessment import ledger_open_code_ids
+
+        bodies = self._bodies(assessment=True)
+        self.assert_unchanged(bodies)
+        self.assertEqual(ledger_open_code_ids(bodies[True][0]), [f"t_c{i}#{k}" for i, c in enumerate(CLASSIFIED, start=1)
+                                                                 for k in range(1, c[3] + 1)])
 
 
 if __name__ == "__main__":
