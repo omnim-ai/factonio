@@ -199,6 +199,17 @@ describe('Inspector', () => {
     expect(findAll(hist, n => n.type === 'li' && (n.props['data-round'] !== undefined || n.props['data-entry'] !== undefined)).map(h => h.node.props['data-round'] ?? h.node.props['data-entry'])).toEqual(['1', '2', 'retry-assessment'])
   })
 
+  test('a completed assessment keeps the count of briefs it read once the Build it allowed starts (capture Case 3)', () => {
+    const rounds = Array.from({ length: 11 }, (_, i) => round(i + 1))
+    const decision = { id: 'd_1', choice: 'complete_fix', choice_label: 'One more Build', why: 'One cause.', decided_ms: NOW - 60_000 }
+    serve({ state: 'build_allowed', status: 'pass', label: 'You chose: one more Build', sentence: 'This is the one Build your decision allows.', featured: false,
+      assessment: { ...ASSESSMENT, after_round: 10 }, decision, amendment: null }, [], { rounds, need: null })
+    const m = page()
+    const p = normText(stagePanel(atLocation(`${INSPECT}&stage=retry_limit`, () => again(m))))
+    expect(p).toContain('Read The Specification, Change #571 and the 10 earlier Build briefs')
+    expect(p).not.toContain('11 earlier Build briefs')
+  })
+
   test('the owner block: four served choices, only the recommended one primary, each confirm-gated with its consequence', () => {
     serve({ ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: null })
     const m = page()
@@ -220,7 +231,7 @@ describe('Inspector', () => {
     const form = get(decide(tree), n => n.props['data-choice'] === 'different_approach' && hasCls('fc2-confirm')(n))
     expect(normText(form)).toContain('Choose different_approach. Consequence of different_approach. Your decision is recorded once on the Decision Trail and cannot be changed.')
     expect(m.focusLog.at(-1)).toBe('fc2-ra-different_approach-in')
-    keydown(form, 'Escape')
+    expect(keydown(form, 'Escape')).toEqual({ stopped: true, prevented: true })
     tree = again(m)
     expect(find(decide(tree), hasCls('fc2-confirm'))).toBeNull()
     expect(m.focusLog.at(-1)).toBe('Choose different_approach')
@@ -341,6 +352,9 @@ describe('Inspector decision: one assessment snapshot', () => {
     const tree = again(m)
     expect(findAll(decide(tree), n => n.type === 'textarea').map(h => h.node.props['value'])).toEqual(['My in-flight decision.'])
     expect(get(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')).props['disabled']).toBe(true)
+    // Escape while it posts is not consumed and keeps the form.
+    expect(keydown(get(decide(tree), hasCls('fc2-confirm')), 'Escape')).toEqual({ stopped: false, prevented: false })
+    expect(findAll(decide(again(m)), n => n.type === 'textarea')).toHaveLength(1)
     fire(find(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')))
     fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
     expect(posts(m).length).toBe(1)

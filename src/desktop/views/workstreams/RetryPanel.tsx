@@ -41,12 +41,14 @@ const PHASE: Readonly<Record<string, Phase>> = {
 }
 const READS: Readonly<Record<Phase, readonly [string, string]>> = { future: ['Will read', 'Will change'], running: ['Reads', 'Changes'], done: ['Read', 'Changed'] }
 
-/** What it reads (the served Change number and round count) and that it changes nothing. */
-function readRows(unit: UnitDetailV2, phase: Phase): [string, ReactNode][] {
+/** What it reads (the served Change number and the Build briefs: today's count before a result, the briefs up to the
+ * served round it ran after once it has one) and that it changes nothing. */
+function readRows(unit: UnitDetailV2, phase: Phase, a: RetryAssessmentV2 | null): [string, ReactNode][] {
   const n = unit.change?.change_id
   const change = typeof n === 'number' ? `Change #${n}` : 'the Change'
   const [read, change_] = READS[phase]
-  return [[read, `The Specification, ${change} and the ${unit.rounds.length} earlier Build briefs`], [change_, 'Nothing. A Retry assessment is read-only.']]
+  const briefs = phase !== 'done' ? unit.rounds.length : a?.after_round ?? null
+  return [[read, `The Specification, ${change} and the ${briefs === null ? '' : `${briefs} `}earlier Build briefs`], [change_, 'Nothing. A Retry assessment is read-only.']]
 }
 
 const OUTCOMES: readonly (readonly [string, string])[] = [
@@ -103,7 +105,7 @@ export function RetryPanel({ unit }: { unit: UnitDetailV2 }) {
   const a = r.assessment
   return <>
     <p key="lead" className="fc2-ra-lead" data-part="lead"><b key="l">{`${r.label}.`}</b>{` ${r.sentence}`}</p>
-    {phase === undefined ? null : <KeyValue key="kv" rows={readRows(unit, phase)} />}
+    {phase === undefined ? null : <KeyValue key="kv" rows={readRows(unit, phase, a)} />}
     {a === null || phase === undefined ? null : <Group key="card" title="Card"><AssessmentCard a={a} /></Group>}
     {phase === 'future' || phase === 'running' ? <Outcomes key="o" /> : null}
     {phase === 'done' ? <Result key="r" r={r} a={a} id={`fc2-ra-${unit.key.replace(/[^A-Za-z0-9_-]+/g, '-')}`} /> : null}
