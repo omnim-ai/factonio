@@ -923,5 +923,93 @@ class TestRetryEvidenceAcrossReruns(unittest.TestCase):
         self.assert_bound_and_safe(body, runs)
         self.assertEqual(ledger_open_code_ids(body), ["t_a#1", "t_h#1"])
 
+
+# Late unsafe text no fixed root list or token mask catches: a rooted path anywhere and multiword credential values,
+# quoted, escaped, unterminated or on the next line. The HTTP request line stays: it is observable route evidence.
+LATE = (" /data/private/SYNTHETIC_PRIVATE.json C:/Users/p/SYNTHETIC_WIN.json password=\"first SYNTHETIC_QUOTED\" "
+        "GET /v2/cards/ROUTE-KEPT {\"api_key\": \"a SYNTHETIC_JSON\"} ")
+UNCERTAIN = {"code": 'api_key=\\"a SYNTHETIC_ESCAPED\\" AFTER-SENTINEL', "behavior": 'token="a SYNTHETIC_OPEN AFTER-SENTINEL',
+             "specialist": "secret:\n  SYNTHETIC_MULTILINE AFTER-SENTINEL", "mechanical": "cookie=`a SYNTHETIC_TICK` AFTER-SENTINEL"}
+KEPT = "p" * 900 + " " + " ".join([fl.WITHHELD_SENSITIVE] * 3) + ' GET /v2/cards/ROUTE-KEPT {"' + \
+    fl.WITHHELD_SENSITIVE + "} " + fl.WITHHELD_SENSITIVE
+
+
+def _late_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Code and Behavior Checks record FIRST in an outcome-only run (legacy Verdict form), a round-2 pass reports it
+    fixed, then each reruns with an explicit reject; every lane's text carries `LATE` past the preview cut."""
+    def late(lane: str) -> str:
+        return "p" * 900 + LATE + UNCERTAIN[lane]
+
+    first = {**CODE, "issue": "FIRST" + LATE, "repro_detail": {**REPRO_DETAIL, "observed": late("code")}}
+    beh = {"rule": "r", "kind": "code", "input": "FIRST-B", "observed": late("behavior"), "expected": "200"}
+    tasks = [card("t_b1", "build", 0), card("t_a", "code", 2), card("t_h", "behavior", 3),
+             card("t_s", "specialist", 4, header=SPECIALIST_REQUIRED), card("t_b2", "build", 5),
+             card("t_a2", "code", 6, header="- Prior findings: `t_a#1`=code/blocking\n"),
+             card("t_h2", "behavior", 7, header="- Prior findings: `t_h#1`=code/blocking\n")]
+    tasks[5]["parents"] = ("t_b2",)
+    legacy = {"outcome": "changes_requested", "ended_at": 103}
+    runs = {"t_b1": [run(head_sha=SHA_1)], "t_b2": [run(head_sha=SHA_2)],
+            "t_a": [{**run(None, [first], head_sha=SHA_1), **legacy},
+                    {**run("reject", [{**first, "issue": late("code")}], head_sha=SHA_1), "ended_at": 120}],
+            "t_h": [{**run(None, [beh], head_sha=SHA_1), **legacy},
+                    {**run("reject", [{**beh, "input": "DIFF-B"}], head_sha=SHA_1), "ended_at": 121}],
+            "t_s": [run("reject", [{"issue": late("specialist")}])],
+            "t_a2": [run("pass", [], head_sha=SHA_2, prior_findings=[{"id": "t_a#1", "status": "fixed",
+                                                                      "evidence": late("code")}])],
+            "t_h2": [run("pass", [], head_sha=SHA_2, prior_findings=[{"id": "t_h#1", "status": "fixed",
+                                                                      "evidence": "BEHAVIOR-STATUS-SENTINEL"}])]}
+    return tasks, runs
+
+
+class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
+    """Persisted Retry and assessment Cards: every lane, preview and history withholds late unsafe text in full, and
+    a legacy outcome-only run keeps its own report."""
+
+    def assert_withheld(self, body: str, runs: dict[str, list[str]]) -> None:
+        from factonio import trail
+
+        ev = _evidence(body)
+        mech = next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50) if r["decision"] == "mechanical_verify")
+        self.assertEqual({k: ev[k]["fields"][f] for k, f in (("t_a#1", "issue"), ("t_a#1", "repro_detail.observed"),
+                                                              ("t_h#1", "observed"), ("t_s#1", "issue"),
+                                                              (f"{mech}#1", "finding"))},
+                         {"t_a#1": KEPT, "t_h#1": KEPT, "t_s#1": KEPT, f"{mech}#1": KEPT})
+        a = ev["t_a#1"]
+        self.assertEqual((a["group"], a["reports"][0][1]), (fl.GROUP_OPEN_CODE, KEPT))
+        self.assertEqual(a["reported_on"], f'an earlier run of Card `t_a` (run "{runs["t_a"][0]}"), not this '
+                                           "finding's run; it decides nothing for this finding")
+        self.assertEqual(a["observed"]["issue"], "FIRST " + " ".join([fl.WITHHELD_SENSITIVE] * 3) +
+                         ' GET /v2/cards/ROUTE-KEPT {"' + fl.WITHHELD_SENSITIVE + "} ")
+        self.assertEqual((ev["t_h#1"]["group"], ev["t_h#1"]["observed"]["input"]), (fl.GROUP_OPEN_CODE, "FIRST-B"))
+        for leaked in ("SYNTHETIC", "/data/private", "C:/Users", "BEHAVIOR-STATUS-SENTINEL", "AFTER-SENTINEL"):
+            self.assertFalse(leaked in body, leaked)
+        self.assertEqual(body.count("ROUTE-KEPT"), 9)  # every full field, snapshot and report; previews end before it
+
+    def _board(self, max_retries: int) -> None:
+        from factonio import trail
+
+        _seed(*_late_board())
+        trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
+                           evidence={"status": "fail", "public_errors": ["p" * 900 + LATE + UNCERTAIN["mechanical"]],
+                                     "unit": "u1"})
+
+    def test_retry_evidence_late_unsafe_text_is_withheld_in_a_persisted_retry(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=5)
+            self._board(5)
+            retry = _build_body()
+            self.assert_withheld(retry, _run_ids())
+
+    def test_retry_evidence_late_unsafe_text_is_withheld_in_a_persisted_assessment(self):
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import RetryLimitReached
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            self._board(1)
+            with self.assertRaises(RetryLimitReached) as caught:
+                spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
+            self.assert_withheld(_bodies()[caught.exception.retry_limit["assessment_task_id"]], _run_ids())
+
 if __name__ == "__main__":
     unittest.main()

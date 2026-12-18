@@ -1710,5 +1710,64 @@ class TestRetryEvidenceSafety(unittest.TestCase):
         single = {"t_a": [run("reject", [CODE])], "t_b": [run("pass", [], prior_findings=[status("t_a#1", "fixed")])]}
         self.assertEqual(status_of(tasks, single, "t_a#1"), "fixed")  # one recorded report: nothing to confuse
 
+    def test_retry_evidence_barrier_withholds_any_rooted_path_and_whole_credentials_but_keeps_http_routes(self):
+        w = fl.WITHHELD_SENSITIVE
+        cases = [("x /data/private/S.json y", f"x {w} y"), ('see "/srv2/a.b" ok', f'see "{w} ok'),
+                 ("C:/Users/p/S.json, C:\\x\\y and \\\\host\\share\\f", f"{w} {w} and {w}"),
+                 ("PATH=x:/data/p", f"PATH={w}"), ("`/opt/x` (/data)", f"`{w} ({w}"), ("route /v2/cards", f"route {w}"),
+                 ("GET /v2/cards?x=1 then POST /login, DELETE /cards/7", "GET /v2/cards?x=1 then POST /login, DELETE "
+                  "/cards/7"), ("GET /home/u/x", f"GET {w}"), ("a/b and/or 3/4 $PWD/src src/a.py:3", "a/b and/or 3/4 "
+                                                                                          "$PWD/src src/a.py:3"),
+                 ('password="first SECRET_TAIL" next', f"{w} next"), ("Bearer abc next", f"{w} next"),
+                 ('{"password": "first SECRET_TAIL"} next', '{"' + w + "} next"),
+                 ("Authorization: Basic abc next", f"{w} next"), ("token => 5 next", f"{w} next"),
+                 ("secret_key := 'a b' next", f"{w} next"), ("api_key='a b' next", f"{w} next"),
+                 ('safe \\"password\\": \\"a SECRET_TAIL\\" more', f"safe \\\"{w}"),  # escaped: rest withheld
+                 ('safe password="a SECRET_TAIL more', f"safe {w}"), ("safe password=`a SECRET_TAIL` more", f"safe {w}"),
+                 ("safe secret:\n  SECRET_TAIL more", f"safe {w}"), ('safe secret="a\\"b SECRET_TAIL" more', f"safe {w}"),
+                 ("safe token=a\"b SECRET_TAIL\" more", f"safe {w}"), ("safe passwd=\n", f"safe {w}")]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(fl._barrier(text), expected)
+        for long in ("/" * 200000, "password=" + "a" * 200000 + '"', "GET " * 50000, "\\" * 100000):  # linear
+            self.assertLessEqual(len(fl._barrier(long)), len(long))
+
+    def _legacy(self, lane: str, runs_a: list[Any], *, reporter: tuple[int, int] = (6, 7)) -> dict[str, Any]:
+        """``t_a``'s ``runs_a`` (``(id, ended_at, verdict form, issue)``), then ``t_b`` (created ``100 + n``, run id)
+        reporting ``t_a#1`` fixed with proof for FIRST."""
+        def a_run(rid: int, ended: Any, form: str, issue: str) -> dict[str, Any]:
+            item = {**CODE, "issue": issue, **SYMPTOMS, "input": issue}
+            data = run(None if form == "outcome" else form, [item])
+            return {**data, "id": rid, "ended_at": ended, "outcome": "changes_requested" if form == "outcome" else
+                    "completed"}
+        tasks = [card("t_b1", "build", 0), card("t_a", lane, 1),
+                 card("t_b", lane, reporter[0], header="- Prior findings: `t_a#1`=code/blocking\n")]
+        runs = {"t_a": [a_run(*r) for r in runs_a],
+                "t_b": [{**run("pass", [], prior_findings=[status("t_a#1", "fixed")]), "id": reporter[1],
+                         "ended_at": 100 + reporter[0] + 1}]}
+        return by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_a#1"]
+
+    def test_retry_evidence_an_outcome_only_verdict_run_stays_the_run_an_earlier_report_saw(self):
+        key = {"code": "issue", "behavior": "input"}
+        first, rerun = (5, 105, "outcome", "FIRST"), (9, 110, "reject", "DIFFERENT")
+        for lane in ("code", "behavior"):
+            with self.subTest(lane=lane):
+                e = self._legacy(lane, [first, rerun])  # t_b is created at 106, between the two runs
+                report = e["status_reports"][0]
+                self.assertEqual((e["evidence"][key[lane]], e["status"], e["source"]["run_id"]), ("DIFFERENT", "open", "9"))
+                self.assertEqual((report["status"], report["relation"], report["observed"]["run_id"],
+                                  report["observed"]["fields"][key[lane]]), ("fixed", "earlier", "5", "FIRST"))
+                many = self._legacy(lane, [(3, 103, "outcome", "ZERO"), first, (8, 108, "inconclusive", "MID"), rerun])
+                self.assertEqual((many["status"], many["status_reports"][0]["observed"]["run_id"]), ("open", "5"))
+                after = self._legacy(lane, [first, rerun], reporter=(11, 12))  # created after the rerun ended: valid
+                self.assertEqual((after["status"], after["status_reports"][0]["relation"]), ("fixed", "bound"))
+                untimed = self._legacy(lane, [(5, None, "outcome", "FIRST"), (9, None, "reject", "DIFFERENT")])
+                self.assertEqual((untimed["status"], untimed["status_reports"][0]["observed"]["run_id"]), ("open", "5"))
+                tied = self._legacy(lane, [first, (9, 106, "reject", "DIFFERENT")], reporter=(6, 10))
+                self.assertEqual((tied["status"], tied["status_reports"][0]["relation"]), ("open", "unknown"))
+                governs = self._legacy(lane, [(5, 105, "reject", "FIRST"), (9, 110, "outcome", "DIFFERENT")])
+                self.assertEqual((governs["evidence"][key[lane]], governs["status"], governs["source"]["run_id"],
+                                  governs["status_reports"][0]["relation"]), ("FIRST", "fixed", "5", "bound"))
+
 if __name__ == "__main__":
     unittest.main()

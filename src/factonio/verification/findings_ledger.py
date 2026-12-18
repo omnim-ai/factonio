@@ -25,8 +25,8 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   ``expected``; else ``rule``, ``severity``, `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's
   ``repro_detail`` fields); other fields are counted, never shown. Text that mentions a holdout is withheld, as is a
   Behavior field containing the basename of a restricted scenario file (the shell's listing of the Workstream's hidden
-  scenarios, plus every file a holdout path in the finding names; with no listing, ``None``, every one); a secret, URL,
-  host path or traversal is cut out. All of it applies to the full text before any preview, cut with a marker.
+  scenarios, plus every file a holdout path in the finding names; with no listing, ``None``, every one); each
+  `SENSITIVE_TEXT_RE` match is cut out. All of it applies to the full text before any preview, cut with a marker.
 - **Evidence** (`render_finding_evidence`): each entry's full barrier-checked text, its source (Card, selected Verdict
   run and finding ordinal, or receipt and error ordinal) and later same-lane status reports (Behavior: status only),
   as inert JSON string literals; a missing or malformed ``repro_detail`` is unavailable with its reason, never guessed.
@@ -160,7 +160,7 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
         if verdict is None:
             continue
         panel, run, meta = parse_panel_tag(card.get("body")), listed[at], parse_json_dict(listed[at].get("metadata"))
-        others = [r for i, r in enumerate(listed) if i != at and explicit_verify_verdict([{**r, "outcome": None}])]
+        others = [r for i, r in enumerate(listed) if i != at and explicit_verify_verdict([r])]  # any Verdict form
         out.append({"index": index, "card_id": str(card["id"]), "run_id": _str_or_none(run.get("id")), "lane": lane,
                     "verdict": verdict, "meta": meta, "run": run, "other_runs": others,
                     "created": card.get("created_at"), "prior": _card_prior(card.get("body")),
@@ -270,7 +270,7 @@ def _mechanical_status(position: int, receipts: Sequence[Mapping[str, Any]]) -> 
 
 def _barrier(text: str, hidden: Optional[Collection[str]] = ()) -> str:
     """``text`` in full: withheld when it mentions a holdout or contains a casefolded ``hidden`` name (``None``:
-    always); else each secret, URL, host path or traversal in it (`SENSITIVE_TEXT_RE`) is `WITHHELD_SENSITIVE`."""
+    always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is `WITHHELD_SENSITIVE`."""
     if hidden is None or contains_holdout_reference(text) or any(name in text.casefold() for name in hidden):
         return WITHHELD_BARRIER
     return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
