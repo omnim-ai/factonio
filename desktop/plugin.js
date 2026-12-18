@@ -6007,7 +6007,7 @@ function WorkerHead({ perf, filters, onFilters }) {
     ]
   });
 }
-function useSelection(scope, buckets, zoomed) {
+function useSelection(scope, buckets, restore) {
   const [sel, setSel] = useState(null);
   const [back, setBack] = useState(null);
   const seqRef = useRef(0);
@@ -6015,15 +6015,23 @@ function useSelection(scope, buckets, zoomed) {
     if (back !== null)
       setBack(null);
   }, [back]);
+  useEffect(() => {
+    if (restore === null)
+      return;
+    restore.taken();
+    if (restore.sel.scope === scope)
+      setSel(restore.sel);
+  }, [restore, scope]);
   const i = sel === null || sel.scope !== scope ? -1 : buckets.findIndex((b) => b.start_ms === sel.start);
   const at = sel !== null && i >= 0 ? { ...sel, i } : null;
-  const drop = sel !== null && at === null && !(zoomed && sel.scope !== scope);
+  const drop = sel !== null && at === null;
   useEffect(() => {
     if (drop)
       setSel(null);
   }, [drop]);
   return {
     at,
+    saved: () => sel,
     select: (j, metric, from) => {
       const b = buckets[j];
       if (b !== undefined)
@@ -6064,9 +6072,11 @@ function rowsWithDetail({ rows, section, selection, source, buckets, nowMs, onZo
 }
 function Performance(props) {
   const { perf, buckets, detail } = props;
-  const selection = useSelection(props.scope, buckets, props.day !== null);
+  const selection = useSelection(props.scope, buckets, props.restore ?? null);
+  const zoomTo = props.onZoom;
+  const onZoom = zoomTo === null ? null : (day) => zoomTo(day, selection.saved());
   const source = detail === null ? null : { ...detail, snapshot: perf.snapshot, units: unitsOf(perf) };
-  const group = { selection, source, buckets, nowMs: props.nowMs, onZoom: props.onZoom };
+  const group = { selection, source, buckets, nowMs: props.nowMs, onZoom };
   const workers = rowsOf(perf, "workers");
   const checks = rowsOf(perf, "checks");
   return /* @__PURE__ */ jsxs17("section", {
@@ -6230,6 +6240,7 @@ var sameScope = (a, b) => a.range === b.range && a.repo === b.repo;
 function usePerfState(scope, apply) {
   const [kept, setKept] = useState({ repo: scope.repo, filters: ALL });
   const [zoom, setZoom] = useState(null);
+  const [restored, setRestored] = useState(null);
   if (kept.repo !== scope.repo)
     setKept({ repo: scope.repo, filters: ALL });
   if (zoom !== null && !sameScope(zoom.origin, scope))
@@ -6239,14 +6250,24 @@ function usePerfState(scope, apply) {
   return {
     filters,
     zoom: z,
-    setFilters: (next) => setKept({ repo: scope.repo, filters: next }),
-    zoomTo: (day) => setZoom({ day, origin: scope, filters }),
+    restore: restored === null ? null : { sel: restored, taken: () => setRestored(null) },
+    setFilters: (next) => {
+      setRestored(null);
+      setKept({ repo: scope.repo, filters: next });
+    },
+    zoomTo: (day, selection) => {
+      setRestored(null);
+      setZoom({ day, origin: scope, filters, selection });
+    },
     back: () => {
-      if (z !== null)
+      if (z !== null) {
         setKept({ repo: scope.repo, filters: z.filters });
+        setRestored(z.selection);
+      }
       setZoom(null);
     },
     navigate: (next) => {
+      setRestored(null);
       setZoom(null);
       apply(next);
     }
@@ -6542,6 +6563,7 @@ function PerfSection({ data, state, scope, detail }) {
     onFilters: state.setFilters,
     onZoom: zoom === null && scope.range !== "24h" ? state.zoomTo : null,
     day: zoom === null ? null : zoom.day,
+    restore: state.restore,
     detail: detail === null ? null : { ...detail, query }
   });
 }

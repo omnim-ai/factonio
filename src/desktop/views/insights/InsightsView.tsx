@@ -13,7 +13,7 @@ import type { InsightsBucket, InsightsPhaseDuration, InsightsResponse, InsightsT
 import { NavLink } from '../rail/NavLink'
 import type { DetailApi } from './Inspect'
 import { Performance } from './Performance'
-import type { PerfFilters } from './Performance'
+import type { PerfFilters, Restore, SavedSelection } from './Performance'
 import { performanceOf } from './perf'
 import { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tilePrevious, tileValue } from './tiles'
 
@@ -41,27 +41,34 @@ function useScope() {
 
 const ALL: PerfFilters = { phase: '', route: '' }
 
-/** The hourly view of `day`, opened from the `origin` window with its worker `filters` (restored by Back). */
-interface Zoom { readonly day: string; readonly origin: Scope; readonly filters: PerfFilters }
+/** The hourly view of `day`, opened from the `origin` window with its worker `filters` and point `selection`. Back
+ * restores all three together, so the selection only ever returns to the exact scope it was made in. */
+interface Zoom { readonly day: string; readonly origin: Scope; readonly filters: PerfFilters; readonly selection: SavedSelection | null }
 
 const sameScope = (a: Scope, b: Scope) => a.range === b.range && a.repo === b.repo
 
 /** The worker filters (kept per repository) and the hourly zoom (kept per window). A scope move (control, link or
- * history) drops them instead of hiding them, so returning to the old scope never revives them; only Back restores. */
+ * history) drops them instead of hiding them, so returning to the old scope never revives them; only Back restores,
+ * handing its saved selection to Performance once (any filter, range or repository change first discards it). */
 function usePerfState(scope: Scope, apply: (next: Scope) => void) {
   const [kept, setKept] = useState<{ readonly repo: string; readonly filters: PerfFilters }>({ repo: scope.repo, filters: ALL })
   const [zoom, setZoom] = useState<Zoom | null>(null)
+  const [restored, setRestored] = useState<SavedSelection | null>(null)
   if (kept.repo !== scope.repo) setKept({ repo: scope.repo, filters: ALL })
   if (zoom !== null && !sameScope(zoom.origin, scope)) setZoom(null)
   const filters = kept.repo === scope.repo ? kept.filters : ALL
   const z = zoom !== null && sameScope(zoom.origin, scope) ? zoom : null
   return {
     filters, zoom: z,
-    setFilters: (next: PerfFilters) => setKept({ repo: scope.repo, filters: next }),
-    zoomTo: (day: string) => setZoom({ day, origin: scope, filters }),
-    back: () => { if (z !== null) setKept({ repo: scope.repo, filters: z.filters }); setZoom(null) },
+    restore: restored === null ? null : { sel: restored, taken: () => setRestored(null) } satisfies Restore,
+    setFilters: (next: PerfFilters) => { setRestored(null); setKept({ repo: scope.repo, filters: next }) },
+    zoomTo: (day: string, selection: SavedSelection | null) => { setRestored(null); setZoom({ day, origin: scope, filters, selection }) },
+    back: () => {
+      if (z !== null) { setKept({ repo: scope.repo, filters: z.filters }); setRestored(z.selection) }
+      setZoom(null)
+    },
     /** A shared range / repository choice, even the zoom origin's own range, leaves the hourly view. */
-    navigate: (next: Scope) => { setZoom(null); apply(next) },
+    navigate: (next: Scope) => { setRestored(null); setZoom(null); apply(next) },
   }
 }
 type PerfState = ReturnType<typeof usePerfState>
@@ -194,7 +201,7 @@ function PerfSection({ data, state, scope, detail }: PerfSectionProps) {
   const { performance: _, ...query } = insightsQuery(scope, state)
   return <Performance scope={JSON.stringify(query)} perf={perf} buckets={data.buckets} nowMs={data.generated_ms}
     filters={state.filters} onFilters={state.setFilters} onZoom={zoom === null && scope.range !== '24h' ? state.zoomTo : null}
-    day={zoom === null ? null : zoom.day} detail={detail === null ? null : { ...detail, query }} />
+    day={zoom === null ? null : zoom.day} restore={state.restore} detail={detail === null ? null : { ...detail, query }} />
 }
 
 function scopeTitle(scope: Scope, zoom: Zoom | null): string {

@@ -440,6 +440,39 @@ describe('Insights inline comparison: guards, selection lifetime and left reads'
     expect([find(tree, hasCls('fc2-ins-detail')), find(tree, hasCls('fc2-ins-selband')), detailQueries()]).toEqual([null, null, []])
   })
 
+  for (const [field, value] of [['phase', 'build'], ['route', 'anthropic']] as const) {
+    test(`hourly: a ${field} change clears the hourly selection for good; Back restores only the day's origin selection`, () => {
+      v2Env(served)
+      const m = mount()
+      const choose = (v: string) => (get(m.at(), byAttr('name', field)).props['onChange'] as (e: unknown) => void)({ target: { value: v } })
+      const heading = () => normText(get(panel(m.at()), n => n.type === 'h5'))
+      click(hit(m.at(), 'output_tokens_per_call', 2))
+      click(act(m.at(), 'view-hourly'))
+      expect(find(m.at(), hasCls('fc2-ins-detail'))).toBeNull()
+      click(hit(m.at(), 'call_seconds', 3))
+      expect(heading()).toBe('2026-12-04 · Model call duration')
+      choose(value)
+      expect(find(m.at(), hasCls('fc2-ins-detail'))).toBeNull()
+      choose('')
+      env.queries = []
+      const tree = m.at()
+      expect([find(tree, hasCls('fc2-ins-detail')), find(tree, hasCls('fc2-ins-selband')), detailQueries()]).toEqual([null, null, []])
+      click(act(tree, 'zoom-back'))
+      expect([heading(), sent('day')]).toEqual(['2026-12-03 · Output tokens per call', [undefined]])
+    })
+  }
+
+  test('leaving the hourly view by any range choice, even the origin’s own, never revives the origin selection', () => {
+    v2Env(served)
+    const m = mount()
+    click(hit(m.at(), 'output_tokens_per_call', 2))
+    click(act(m.at(), 'view-hourly'))
+    click(get(m.at(), n => n.props['data-value'] === '30d'))
+    env.queries = []
+    const tree = m.at()
+    expect([find(tree, hasCls('fc2-ins-detail')), find(tree, byAttr('data-action', 'zoom-back')), detailQueries()]).toEqual([null, null, []])
+  })
+
   test('a refresh shifting the buckets keeps the comparison on its period; once that period is gone it closes', () => {
     let buckets = DAILY
     v2Env(served, { summary: () => ok({ ...summary('p1.a'), buckets }) })

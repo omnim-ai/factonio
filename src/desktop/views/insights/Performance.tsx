@@ -20,8 +20,11 @@ export interface PerformanceProps {
   readonly nowMs: number
   readonly filters: PerfFilters
   readonly onFilters: (next: PerfFilters) => void
-  /** Open the hourly view of one UTC day (`YYYY-MM-DD`); absent while already hourly. */
-  readonly onZoom: ((day: string) => void) | null
+  /** Open the hourly view of one UTC day (`YYYY-MM-DD`), saving the selection it was opened from for Back; absent while
+   * already hourly. */
+  readonly onZoom: ((day: string, origin: SavedSelection | null) => void) | null
+  /** The selection Back just restored (saved by `onZoom`), taken once; absent or null otherwise. */
+  readonly restore?: Restore | null
   /** The UTC day of the hourly view (its Back lives with the page scope), or null when not zoomed. */
   readonly day: string | null
   /** Bucket details (`v2_insights_detail`), or null when this backend serves none: selection then only marks a period. */
@@ -170,7 +173,7 @@ type Origin = 'plot' | 'table'
 interface ZoomProps {
   readonly bucket: InsightsBucket
   readonly nowMs: number
-  readonly onZoom: PerformanceProps['onZoom']
+  readonly onZoom: ((day: string) => void) | null
 }
 
 /** The hourly view of the selected day (or, from a wider bucket, of one of its days). */
@@ -242,22 +245,31 @@ function WorkerHead({ perf, filters, onFilters }: Pick<PerformanceProps, 'perf' 
 
 /** The selected point: its period (by `start_ms`), the metric whose comparison is open, where it was made and a sequence. */
 interface Sel { readonly scope: string; readonly start: number; readonly metric: string; readonly from: Origin; readonly n: number }
+/** A selection saved by View hourly; only Back hands it back (as `restore`). */
+export type SavedSelection = Sel
+export interface Restore { readonly sel: SavedSelection; readonly taken: () => void }
 
-/** The point selection of one scope and period, and where its Close returns focus. A scope change, or a refresh whose
- * buckets no longer hold the selected period, clears it (so it never reopens, nor moves to another period); only the
- * hourly view of a day (`zoomed`) keeps its origin's selection for Back. */
-function useSelection(scope: string, buckets: readonly InsightsBucket[], zoomed: boolean) {
+/** The point selection of one scope and period, and where its Close returns focus. Any scope change (even into or out of
+ * the hourly view), or a refresh whose buckets no longer hold the selected period, clears it, so it never reopens nor
+ * moves to another period. Only `restore` (Back) reinstates a saved selection, and only in the scope it was made in. */
+function useSelection(scope: string, buckets: readonly InsightsBucket[], restore: Restore | null) {
   const [sel, setSel] = useState<Sel | null>(null)
   const [back, setBack] = useState<{ readonly target: string; readonly n: number } | null>(null)
   const seqRef = useRef(0)
   // One focus return per Close: once its target took focus, a later (re)mounted plot or table cell never takes it again.
   useEffect(() => { if (back !== null) setBack(null) }, [back])
+  useEffect(() => {
+    if (restore === null) return
+    restore.taken()
+    if (restore.sel.scope === scope) setSel(restore.sel)
+  }, [restore, scope])
   const i = sel === null || sel.scope !== scope ? -1 : buckets.findIndex(b => b.start_ms === sel.start)
   const at = sel !== null && i >= 0 ? { ...sel, i } : null
-  const drop = sel !== null && at === null && !(zoomed && sel.scope !== scope)
+  const drop = sel !== null && at === null
   useEffect(() => { if (drop) setSel(null) }, [drop])
   return {
     at,
+    saved: (): SavedSelection | null => sel,
     select: (j: number, metric: string, from: Origin) => {
       const b = buckets[j]
       if (b !== undefined) setSel({ scope, start: b.start_ms, metric, from, n: ++seqRef.current })
@@ -273,7 +285,8 @@ type Selection = ReturnType<typeof useSelection>
 
 const unitsOf = (perf: InsightsPerformance): Record<string, string> => Object.fromEntries(perf.series.map(s => [s.metric, s.unit]))
 
-interface GroupProps extends Pick<PerformanceProps, 'buckets' | 'nowMs' | 'onZoom'> {
+interface GroupProps extends Pick<PerformanceProps, 'buckets' | 'nowMs'> {
+  readonly onZoom: ZoomProps['onZoom']
   readonly rows: readonly MetricRow[]
   readonly section: PerfSection
   readonly selection: Selection
@@ -296,9 +309,11 @@ function rowsWithDetail({ rows, section, selection, source, buckets, nowMs, onZo
  * point marks its period in every plot and opens that metric's comparison inline. */
 export function Performance(props: PerformanceProps) {
   const { perf, buckets, detail } = props
-  const selection = useSelection(props.scope, buckets, props.day !== null)
+  const selection = useSelection(props.scope, buckets, props.restore ?? null)
+  const zoomTo = props.onZoom
+  const onZoom = zoomTo === null ? null : (day: string) => zoomTo(day, selection.saved())
   const source: DetailSource | null = detail === null ? null : { ...detail, snapshot: perf.snapshot, units: unitsOf(perf) }
-  const group = { selection, source, buckets, nowMs: props.nowMs, onZoom: props.onZoom }
+  const group = { selection, source, buckets, nowMs: props.nowMs, onZoom }
   const workers = rowsOf(perf, 'workers')
   const checks = rowsOf(perf, 'checks')
   return <section className="fc2-ins-perf" aria-labelledby="fc2-ins-perf-h" data-grain={grainOf(buckets[0])}>
