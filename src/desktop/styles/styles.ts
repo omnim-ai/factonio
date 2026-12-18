@@ -1054,11 +1054,18 @@ ${IDLE}::after {
 @media (forced-colors: active) { .fc2-pause { border-color: CanvasText; } }
 
 /* == fc2:retry-limit == The Retry assessment step (a served retry_limit): its rail stage row (a recorded decision
-   reads primary, never a status colour; a long state phrase wraps under the name), the closed Unit's 18 px head line
+   reads primary, never a status colour; a closed row's hidden dashboard icon takes no width and, from a 300 px rail,
+   name and state keep one 24 px line, a state too long for it cut with an ellipsis; narrower, it wraps under the name), the closed Unit's 18 px head line
    and the opened row's blocks; the Inspector panel, History entry and the owner's decision rows (232 px buttons). */
 .fc2-item[data-variant="rail"] .fc2-item-main > .fc2-links { padding: 0 8px 4px 27px; }
 .fc2-sp-stage[data-tone="said"] .fc2-sp-name, .fc2-sp-stage:is([data-tone="said"], [data-tone="live"]) .fc2-sp-state { color: var(--fc2-fg-0); font-weight: 500; }
 .fc2-sp-stage[data-stage="retry_limit"] .fc2-sp-state { white-space: normal; text-align: right; overflow-wrap: anywhere; }
+.fc2-sp-stage[data-stage="retry_limit"][data-open="false"] > .fc2-sp-hd:not(:hover, :focus-within) > .fc2-dash-ic { display: none; }
+@container fc2rail (min-width: 300px) {
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-name { flex-wrap: nowrap; column-gap: 2px; }
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-name > span:first-child { flex: none; }
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-state { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
 .fc2-sp-stage[data-stage="retry_limit"][data-tone="warn"] .fc2-sp-state, .fc2-rl[data-tone="warn"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-warn) 45%, var(--fc2-fg-0)); font-weight: 500; }
 .fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
 .fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }

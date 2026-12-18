@@ -1,6 +1,8 @@
 """A closed Unit's Retry assessment head line laid out by headless Chromium with the host's real React reconciler: one
 18 px line in every served state at the 260, 320 and 560 px sidebar, light and dark. A label too long for the pane is
-cut with an ellipsis; the line keeps the full `Retry assessment · {label}` as its text and its title."""
+cut with an ellipsis; the line keeps the full `Retry assessment · {label}` as its text and its title. An open Unit's
+folded stage row keeps its name and state on one 24 px line at 320 and 560 px and, with the reference two-line sentence,
+adds 60 px before any extra content (the running amendment's Card row); at 260 px the state wraps under the name."""
 
 from __future__ import annotations
 
@@ -23,6 +25,60 @@ HEAD_LINES_JS = r"""(() => [...document.querySelectorAll('.fc2-rl[data-part="ret
     cut: text !== null && text.scrollWidth > text.clientWidth + 0.5,
     overflow: p.getBoundingClientRect().right > p.closest('.fc2-rail, .hd-pane-mount').getBoundingClientRect().right + 0.5 };
 }))()"""
+
+
+# Per open Unit's folded Retry row: its heading, its chevron's offset from the row's top, the sentence's height, the extra
+# content above the sentence, and how far the next stage (the Merge Gate) moves up once the row is removed.
+STAGE_ROWS_JS = r"""(() => {
+  const rows = [...document.querySelectorAll('.fc2-sp-stage[data-stage="retry_limit"][data-open="false"]')];
+  const box = e => e.getBoundingClientRect();
+  const seen = rows.map(li => {
+    const hd = li.querySelector('.fc2-sp-hd'), live = li.querySelector('.fc2-sp-live'), say = li.querySelector('[data-part="retry-sentence"]');
+    const next = li.nextElementSibling;
+    return { state: li.querySelector('.fc2-spine-step').dataset.state, heading: box(hd).height,
+      chevron: box(li.querySelector('.fc2-chev')).top - box(hd).top, sentence: box(say).height, extra: box(say).top - box(live).top,
+      next: next.dataset.stage, list: li.parentElement, nextEl: next, before: box(next).top - box(li.parentElement).top };
+  });
+  rows.forEach(li => li.remove());
+  return seen.map(({ list, nextEl, before, ...r }) => ({ ...r, added: before - (box(nextEl).top - box(list).top) }));
+})()"""
+
+DECIDED = ("owner_decision", "build_allowed", "amendment")
+
+
+class TestRetryStageRowInChromium(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        def run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            out: dict[Any, Any] = {}
+            for theme in THEMES:
+                for pane in PANES:
+                    page.goto(f"{base}/__harness/sidebar.html?scene=retry-limit-all&pane={pane}&theme={theme}")
+                    page.settle(200)
+                    out[(theme, pane)] = {r["state"]: r for r in page.evaluate(STAGE_ROWS_JS)}
+            return out
+
+        cls.rows = _probe("real", run)
+
+    def test_at_320px_the_folded_row_is_one_24px_line_adding_60px_with_its_two_line_sentence(self):
+        for theme in THEMES:
+            rows = self.rows[(theme, 320)]
+            self.assertTrue(set(DECIDED) <= set(rows), rows)
+            for state in DECIDED:
+                with self.subTest(theme=theme, state=state):
+                    r = rows[state]
+                    self.assertEqual((r["next"], r["heading"], r["sentence"]), ("merge_gate", 24, 32))
+                    self.assertEqual(r["added"] - r["extra"], 60)
+            # The running amendment's Card row is the extra content; the others have none.
+            self.assertEqual([rows[s]["extra"] > 0 for s in DECIDED], [False, False, True])
+
+    def test_the_heading_is_one_line_at_560px_and_its_state_wraps_only_at_260px_under_a_first_line_chevron(self):
+        for theme in THEMES:
+            for state in DECIDED:
+                with self.subTest(theme=theme, state=state):
+                    self.assertEqual(self.rows[(theme, 560)][state]["heading"], 24)
+                    narrow = self.rows[(theme, 260)][state]
+                    self.assertEqual((narrow["heading"], narrow["chevron"]), (44, 7))
 
 
 class TestRetryHeadLineInChromium(unittest.TestCase):
