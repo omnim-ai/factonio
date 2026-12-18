@@ -46,7 +46,7 @@ const RL_ASSESS = 't_417e5c9f';
 const rlActions = (ws, unit, card, disabled = []) => Object.keys(RL_CHOOSE).map(choice => v2Action({ kind: 'record_retry_decision', label: RL_CHOOSE[choice],
   consequence_label: RL_CONSEQUENCE[choice], enabled: !disabled.includes(choice), endpoint: '/retry-decision',
   disabled_reason: disabled.includes(choice) ? `${RL_NAMES[choice]} cannot be chosen: the assessment lists no complete fix inventory.` : null,
-  pins: { repo: V2_REPO, workstream: ws, unit, assessment_card_id: card, choice }, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }));
+  pins: { repo: V2_REPO, workstream: ws, unit, assessment_card_id: card, expected_run_id: 7, choice }, inputs: [] }));
 const rlCard = (id, phase, status, secs, title) => rtCard(phase, status, null, secs, { id, title, model_short: 'claude-opus-5-5' });
 const rlAssessed = (status = 'done', outcome = 'complete_fix', o = {}) => {
   const done = status === 'done';
@@ -202,7 +202,8 @@ export function retryLimitScene(scene, page = 'sidebar') {
       if (name !== 'owner' || decided) return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'A decision is already recorded on this Retry assessment.' } } });
       decided = true;
       state = rlState(name, decided);
-      return { ok: true, decision_id: 'd_complete12', choice: 'complete_fix', assessment_card_id: RL_ASSESS, workstream: RL_INSIGHTS, unit: 'performance-detail' };
+      return { ok: true, decision_id: 'd_complete12', choice: 'complete_fix', assessment_card_id: RL_ASSESS, workstream: RL_INSIGHTS, unit: 'performance-detail', notified: true,
+        message: "Decision recorded. The Workstream's session was asked to continue with it." };
     }
     if (route === '/v2/meta/taxonomy') return RL_TAXONOMY;
     if (route === '/v2/workstreams') return q.has('status') ? railList('global', []) : state.list;

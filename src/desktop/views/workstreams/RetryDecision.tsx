@@ -6,14 +6,20 @@
 // the Unit's served assessment Card, its choices, and the inbox item only while it names that same Card and agrees on
 // which choices are available. Drafts, the in-flight lock and a recorded decision are kept per assessment Card for this
 // plugin context, so a refresh, a remount or the inbox arriving late neither erases a draft, revives a choice no longer
-// served nor posts twice. The server revalidates every POST: placement and availability here are never authorization.
+// served nor posts twice. No reason is typed: the server records the assessment's recommendation as the why. A POST
+// whose answer leaves it unknown whether it recorded (no HTTP answer, 405, 5xx) locks every choice of that Card until
+// one direct read of the Workstream (`GET /v2/workstreams/{workstream}`) answers; a cache refresh is never that
+// evidence. The server revalidates every POST: placement and availability here are never authorization.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { actionExecutorFor, actionId } from '../../api/actions'
+import type { ActionOutcome } from '../../api/actions'
 import { useFocusWhen } from '../../api/host'
 import { contextMapFor, usePendingLocks, useRefusals } from '../../api/locks'
+import type { PendingLocks } from '../../api/locks'
 import { RETRY_KIND } from '../../api/routes'
-import { useQueryClient, useState } from '../../api/runtime'
-import { InputField } from '../../components/ActionControl'
+import { host, useQueryClient, useState } from '../../api/runtime'
+import { V2_KEY, getWorkstream, parseV2Error } from '../../api/v2'
+import type { V2ClientError } from '../../api/v2'
 import type { ActionV2, InboxItemV2, UnitDetailV2 } from '../../types/api.generated'
 import { InterventionCard } from '../inbox/InterventionCard'
 import type { DecisionSlot } from '../inbox/InterventionCard'
@@ -25,11 +31,21 @@ export const DECISION_KIND = 'record_retry_decision'
 const LOCK = 'retry-decision'
 /** Assessment Cards this context recorded a decision on: never offered again (the server consumed them). */
 const RECORDED = 'retry-decision-recorded'
+/** Assessment Cards whose last POST may or may not have recorded: no choice until a direct read answers. */
+const UNKNOWN = 'retry-decision-unknown'
+/** Assessment Cards a direct read showed no longer take a choice (decided, replaced or gone). */
+const CLOSED = 'retry-decision-closed'
+/** The server's message after a recorded decision, per assessment Card. */
+const RESULT = 'retry-decision-result'
 export const TRAIL_NOTICE = 'Your decision is recorded once on the Decision Trail and cannot be changed.'
 const RECOMMENDED = 'Recommended by the Retry assessment.'
 export const OTHER_ASSESSMENT = 'The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.'
 export const DISAGREE = 'The Unit and the inbox disagree on which choices are available. No choice is offered until both reads agree.'
 export const AWAITING = 'Your decision is recorded. The Unit refreshes in a moment.'
+export const CHECKING = 'Checking whether your decision was recorded. No choice is offered until that read answers.'
+export const UNCHECKED = 'Couldn\u2019t check state: Refresh before choosing again.'
+export const CLOSED_NOTE = 'This Retry assessment no longer takes a choice. The Unit refreshes in a moment.'
+const READ_TIMEOUT_MS = 15_000
 
 /** The served assessment Card a choice records on (its pin). */
 const cardOf = (a: ActionV2): string => String(a.pins['assessment_card_id'] ?? '')
@@ -43,6 +59,9 @@ const domSafe = (s: string) => s.replace(/[^A-Za-z0-9_-]+/g, '-')
  */
 export interface RetrySnapshot {
   readonly card: string
+  /** The Workstream and Unit key the choices belong to (the direct state read after an unknown answer). */
+  readonly workstream: string
+  readonly unitKey: string
   readonly choices: readonly ActionV2[]
   readonly held: string | null
   readonly recommended: string | null
@@ -71,12 +90,13 @@ export function retrySnapshot(unit: UnitDetailV2, item: InboxItemV2 | undefined)
   const choices = unit.actions.filter(a => a.kind === DECISION_KIND)
   const card = servedRetryDetail(unit)?.assessment?.card.id ?? ''
   const recommended = names(item, card) ? item.intervention?.recommendation?.option_id ?? null : null
-  return { card, choices, held: heldReason(choices, card, item), recommended }
+  const workstream = String(choices[0]?.pins['workstream'] ?? '')
+  return { card, workstream, unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended }
 }
 
-/** One assessment Card's drafts: the open choice (its action id) and each choice's typed text. */
-interface Draft { readonly open: string | null; readonly text: Readonly<Record<string, string>> }
-const EMPTY: Draft = { open: null, text: {} }
+/** One assessment Card's draft: the open choice (its action id). */
+interface Draft { readonly open: string | null }
+const EMPTY: Draft = { open: null }
 const drafts = new WeakMap<object, Map<string, Draft>>()
 
 /** The assessment Card's drafts, kept for this plugin context beyond this mount (a refresh, a remount). */
@@ -88,8 +108,6 @@ function useDraft(ctx: object, card: string): [Draft, (next: Draft) => void] {
   }
   return [draft, set]
 }
-
-type Focusable = HTMLButtonElement & HTMLInputElement & HTMLTextAreaElement
 
 interface RowProps { a: ActionV2; recommended: boolean; locked: boolean; onOpen: () => void; focus: unknown }
 
@@ -107,88 +125,182 @@ function ChoiceRow({ a, recommended, locked, onOpen, focus }: RowProps) {
     </div>
   </div>
 }
-interface FormProps { a: ActionV2; text: string; busy: boolean; error: string | undefined; onText: (v: string) => void; onConfirm: () => void; onCancel: () => void; focus: unknown }
+interface FormProps { a: ActionV2; busy: boolean; onConfirm: () => void; onCancel: () => void; focus: unknown }
 
-/** A pressed choice: the shipped confirm form in place of its row; Escape or Cancel restores the row. */
-function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }: FormProps) {
-  const ref = useFocusWhen<Focusable>(focus)
-  const input = a.inputs[0]
+/** A pressed choice: the shipped confirm form in place of its row (no reason to type); Escape or Cancel restores the
+ * row. */
+function ChoiceForm({ a, busy, onConfirm, onCancel, focus }: FormProps) {
+  const ref = useFocusWhen<HTMLButtonElement>(focus)
   return <div className="fc2-act fc2-confirm" data-kind={a.kind} data-choice={choiceOf(a)} data-confirmation="confirm" role="group" aria-label={a.label}
     onKeyDown={busy ? undefined : closeOnEscape(onCancel)}>
     <p key="c" className="fc2-act-consequence">{`${a.label}. ${a.consequence_label} ${TRAIL_NOTICE}`}</p>
-    {input === undefined ? null : <InputField key="i" id={`fc2-ra-${domSafe(choiceOf(a))}-in`} input={input} value={text} error={error} onChange={onText} inputRef={ref} />}
     <div key="row" className="fc2-act-row">
-      <button key="ok" type="button" className="fc2-btn fc2-btn--pri" data-action="confirm" disabled={busy} aria-busy={busy ? 'true' : 'false'} onClick={onConfirm}>{'Confirm'}</button>
+      <button key="ok" ref={ref} type="button" className="fc2-btn fc2-btn--pri" data-action="confirm" disabled={busy} aria-busy={busy ? 'true' : 'false'} onClick={onConfirm}>{'Confirm'}</button>
       <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={busy} onClick={onCancel}>{'Cancel'}</button>
     </div>
   </div>
 }
 
+/** What one confirmation came to (`useSubmit`). */
+type SubmitResult = 'recorded' | 'unknown' | 'refused'
+
+/** An answer that leaves it unknown whether the POST recorded: no HTTP answer, 405 (an older server) or 5xx. */
+export const isUnknownOutcome = (error: Pick<V2ClientError, 'status'>): boolean =>
+  error.status === null || error.status === 405 || error.status >= 500
+
+/** What one direct read of the Workstream says about assessment Card `card` of Unit `unitKey`: `open` while it still
+ * serves an enabled choice on that Card, `closed` when it serves none (decided, replaced, or the Unit or Workstream is
+ * gone), `null` when the read failed or its body is not a Workstream detail (nothing is known). */
+export function stateFromRead(body: unknown, unitKey: string, card: string): 'open' | 'closed' | null {
+  if (typeof body !== 'object' || body === null || !Array.isArray((body as { units?: unknown }).units)) return null
+  const units = (body as { units: unknown[] }).units
+  const unit = units.find((u): u is UnitDetailV2 => typeof u === 'object' && u !== null && (u as UnitDetailV2).key === unitKey)
+  if (unit === undefined) return 'closed'
+  if (!Array.isArray(unit.actions)) return null
+  return unit.actions.some(a => a.kind === DECISION_KIND && cardOf(a) === card && a.enabled === true) ? 'open' : 'closed'
+}
+
+/** One direct read of `workstream` (never the query cache): `stateFromRead`, `closed` on a 404 (no live Workstream),
+ * `null` on any other failure. */
+async function readState(ctx: Pick<PluginContext, 'rest'>, workstream: string, unitKey: string, card: string): Promise<'open' | 'closed' | null> {
+  try {
+    return stateFromRead(await getWorkstream(ctx, workstream, { timeoutMs: READ_TIMEOUT_MS }), unitKey, card)
+  } catch (err) {
+    return parseV2Error(err).status === 404 ? 'closed' : null
+  }
+}
+
+const messageOf = (result: unknown): { message: string; notified: boolean } | null => {
+  const r = result as { message?: unknown; notified?: unknown } | null
+  return r !== null && typeof r === 'object' && typeof r.message === 'string' && typeof r.notified === 'boolean'
+    ? { message: r.message, notified: r.notified } : null
+}
+
+interface Stores {
+  readonly recorded: PendingLocks; readonly unknown: PendingLocks
+  readonly refusals: ReturnType<typeof useRefusals>; readonly results: ReturnType<typeof useRefusals>
+}
+
+/** Settle one POST's outcome on `card`: `recorded` (its message kept, a warning when no session was woken), `unknown`
+ * (locked until a read answers) or `refused` (skipped, or a definite refusal kept to show). */
+function settle(out: ActionOutcome, card: string, { recorded, unknown, refusals, results }: Stores): SubmitResult {
+  if (out.ok) {
+    recorded.claim(card)
+    const said = messageOf(out.result)
+    if (said !== null) results.set(card, said.message)
+    if (said?.notified === false) host.notify({ kind: 'warning', message: said.message })
+    return 'recorded'
+  }
+  if ('skipped' in out) return 'refused'
+  if (!isUnknownOutcome(out.error)) {
+    refusals.set(card, out.error.message)
+    return 'refused'
+  }
+  unknown.claim(card)
+  return 'unknown'
+}
+
 /** Posting one choice: single-flight per assessment Card across every mount; a success marks the Card recorded for
- * good (never offered again); a refusal is kept until the next try. */
-function useSubmit(ctx: PluginContext, card: string) {
+ * good (never offered again) and keeps the server's message; a refusal is kept until the next try; an unknown answer
+ * locks the Card until a direct read answers (`recheck`, also the Refresh button). */
+function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
+  const { card, workstream, unitKey } = snap
   const client = useQueryClient()
   const locks = usePendingLocks(ctx, LOCK)
   const recorded = usePendingLocks(ctx, RECORDED)
+  const unknown = usePendingLocks(ctx, UNKNOWN)
+  const closed = usePendingLocks(ctx, CLOSED)
   const refusals = useRefusals(ctx, LOCK)
-  const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
-  const submit = async (a: ActionV2, values: Readonly<Record<string, string>>): Promise<boolean> => {
-    if (recorded.has(card) || !locks.claim(card)) return false
+  const results = useRefusals(ctx, RESULT)
+  const recheck = async (): Promise<void> => {
+    if (!unknown.has(card) || !locks.claim(card)) return
     refusals.set(card, null)
     try {
-      const out = await actionExecutorFor(ctx).run(a, values, client)
-      if (out.ok) {
-        recorded.claim(card)
-        return true
+      const state = await readState(ctx, workstream, unitKey, card)
+      if (state === null) {
+        refusals.set(card, UNCHECKED)
+        return
       }
-      if ('skipped' in out) return false
-      if (out.fields !== undefined) setFields(out.fields)
-      else refusals.set(card, out.error.message)
-      return false
+      if (state === 'closed') closed.claim(card)
+      unknown.release(card)
+      client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)  // the lists catch up; never evidence
     } finally {
       locks.release(card)
     }
   }
-  return { busy: locks.has(card), recorded: recorded.has(card), error: refusals.get(card), fields, setFields, submit }
+  const submit = async (a: ActionV2): Promise<SubmitResult> => {
+    if (recorded.has(card) || closed.has(card) || unknown.has(card) || !locks.claim(card)) return 'refused'
+    refusals.set(card, null)
+    let result: SubmitResult = 'refused'
+    try {
+      result = settle(await actionExecutorFor(ctx).run(a, {}, client), card, { recorded, unknown, refusals, results })
+      return result
+    } finally {
+      locks.release(card)
+      if (result === 'unknown') void recheck()
+    }
+  }
+  return {
+    busy: locks.has(card), recorded: recorded.has(card), unknown: unknown.has(card), closed: closed.has(card),
+    unchecked: unknown.has(card) && refusals.get(card) === UNCHECKED, error: refusals.get(card), result: results.get(card),
+    submit, recheck,
+  }
 }
 
 /** Recorded here: no row while either read still serves the Card as open, or the two reads still disagree. */
 const awaitingRefresh = (snap: RetrySnapshot, recorded: boolean): boolean => recorded && (snap.held !== null || snap.choices.some(a => a.enabled))
 
+/** The note over the choices: the server's message once recorded, the unknown-answer check, a closed Card, or why the
+ * snapshot is held. */
+function noteOf(s: ReturnType<typeof useSubmit>, awaiting: boolean, held: string | null): string | null {
+  if (awaiting) return s.result ?? AWAITING
+  if (s.unknown) return s.unchecked ? null : CHECKING
+  if (s.closed) return CLOSED_NOTE
+  return held
+}
+
 /** `Your decision`: one row per served choice, or the open choice's confirm form; the guidance line under them. While
- * the snapshot is held every row is inert under its reason; once recorded, no row until the reads show it consumed. */
+ * the snapshot is held, a POST's answer is unknown or the Card is closed every row is inert under its reason; once
+ * recorded, no row until the reads show it consumed. */
 export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySnapshot }) {
   const { card, choices, held, recommended } = snap
   const [draft, setDraft] = useDraft(ctx, card)
-  const s = useSubmit(ctx, card)
-  // Bumped to move focus: to the opened form's field, or back to a cancelled choice's button.
+  const s = useSubmit(ctx, snap)
+  // Bumped to move focus: to the opened form's Confirm, or back to a cancelled choice's button.
   const [moved, setMoved] = useState<{ readonly to: string; readonly n: number }>({ to: '', n: 0 })
   const awaiting = awaitingRefresh(snap, s.recorded)
-  const offered = held === null && !s.recorded
+  const offered = held === null && !(s.recorded || s.unknown || s.closed)
   const open = offered ? choices.find(a => a.enabled && actionId(a) === draft.open) : undefined
   const move = (to: string) => setMoved(m => ({ to, n: m.n + 1 }))
   const press = (a: ActionV2) => {
     if (!offered || !a.enabled || s.busy) return
-    setDraft({ ...draft, open: actionId(a) }); s.setFields({}); move(actionId(a))
+    setDraft({ open: actionId(a) }); move(actionId(a))
   }
-  const cancel = (a: ActionV2) => { setDraft({ ...draft, open: null }); s.setFields({}); move(`back:${actionId(a)}`) }
+  const cancel = (a: ActionV2) => { setDraft(EMPTY); move(`back:${actionId(a)}`) }
   const confirm = async (a: ActionV2) => {
-    const name = a.inputs[0]?.name
-    const ok = await s.submit(a, name === undefined ? {} : { [name]: draft.text[actionId(a)] ?? '' })
-    if (ok) setDraft(EMPTY)
-    else move(actionId(a))
+    const out = await s.submit(a)
+    if (out === 'refused') move(actionId(a))
+    else setDraft(EMPTY)  // recorded, or unknown: once a read answers, a choice starts from its button again
   }
   const focusFor = (to: string) => (moved.to === to ? moved : undefined)
-  const note = awaiting ? AWAITING : held
-  return <div className="fc2-ra-decide" data-part="choices" data-held={note === null ? undefined : 'true'}>
+  const note = noteOf(s, awaiting, held)
+  const row = (a: ActionV2) => (a === open
+    ? <ChoiceForm key={actionId(a)} a={a} busy={s.busy} focus={focusFor(actionId(a))} onConfirm={() => { void confirm(a) }} onCancel={() => cancel(a)} />
+    : <ChoiceRow key={actionId(a)} a={a} recommended={recommended !== null && choiceOf(a) === recommended} locked={!offered || s.busy} onOpen={() => press(a)} focus={focusFor(`back:${actionId(a)}`)} />)
+  return <div className="fc2-ra-decide" data-part="choices" data-held={note === null && !s.unchecked ? undefined : 'true'}>
     {note === null ? null : <p key="n" className="fc2-note" role="status" data-part="held">{note}</p>}
-    {awaiting ? null : choices.map(a => (a === open
-      ? <ChoiceForm key={actionId(a)} a={a} text={draft.text[actionId(a)] ?? ''} busy={s.busy} error={s.fields[a.inputs[0]?.name ?? '']} focus={focusFor(actionId(a))}
-        onText={v => setDraft({ ...draft, text: { ...draft.text, [actionId(a)]: v } })} onConfirm={() => { void confirm(a) }} onCancel={() => cancel(a)} />
-      : <ChoiceRow key={actionId(a)} a={a} recommended={recommended !== null && choiceOf(a) === recommended} locked={!offered || s.busy} onOpen={() => press(a)} focus={focusFor(`back:${actionId(a)}`)} />))}
-    {s.error === null ? null : <p key="e" className="fc2-err" role="alert">{s.error}</p>}
-    {awaiting ? null : <p key="h" className="fc2-help" data-part="effect">{'Each choice asks for your reason and a confirmation before anything is recorded.'}</p>}
+    {awaiting ? null : choices.map(row)}
+    <ChoicesFooter key="f" s={s} awaiting={awaiting} />
   </div>
+}
+
+/** Under the choices: the kept refusal, `Refresh` while a read has not answered, and the guidance line. */
+function ChoicesFooter({ s, awaiting }: { s: ReturnType<typeof useSubmit>; awaiting: boolean }) {
+  return [
+    s.error === null ? null : <p key="e" className="fc2-err" role="alert">{s.error}</p>,
+    s.unchecked ? <button key="r" type="button" className="fc2-btn" data-action="recheck" disabled={s.busy} aria-busy={s.busy ? 'true' : 'false'} onClick={() => { void s.recheck() }}>{'Refresh'}</button> : null,
+    awaiting ? null : <p key="h" className="fc2-help" data-part="effect">{'Each choice asks for a confirmation before anything is recorded. The Retry assessment\u2019s recommendation is recorded as the reason.'}</p>,
+  ]
 }
 
 /** The block's actions: `Your decision`, then `Other actions on this Unit` (served, without emphasis). */

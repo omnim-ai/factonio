@@ -39,7 +39,7 @@ const DECIDE = { state: 'owner_decision', status: 'warn', label: 'Recommends one
 const CHOICES = ['complete_fix', 'different_approach', 'spec_conflict', 'verification_problem']
 const choice = (c: string, o: Rec = {}) => ({
   kind: 'record_retry_decision', label: `Choose ${c}`, consequence_label: `Consequence of ${c}.`, enabled: true, disabled_reason: null, endpoint: '/retry-decision', method: 'POST',
-  pins: { workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', choice: c }, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }],
+  pins: { workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', expected_run_id: 3, choice: c }, inputs: [],
   confirmation: 'confirm', accepts_idempotency_key: false, ...o,
 })
 const ACTIONS = CHOICES.map(c => choice(c))
@@ -225,7 +225,7 @@ describe('Inspector', () => {
     expect(m.posts().filter(p => p.path === '/retry-decision').length).toBe(0)
   })
 
-  test('a press opens the confirm form with focus on Why; Escape cancels to its button; Confirm posts once with the reason', async () => {
+  test('a press opens the confirm form with focus on Confirm (no reason to type); Escape cancels to its button; Confirm posts the pins once', async () => {
     serve({ ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: null })
     const posted: unknown[] = []
     const m = page(p => { posted.push(p); return { ok: true, decision_id: 'd1', choice: 'complete_fix', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' } })
@@ -234,22 +234,20 @@ describe('Inspector', () => {
     let tree = again(m)
     const form = get(decide(tree), n => n.props['data-choice'] === 'different_approach' && hasCls('fc2-confirm')(n))
     expect(normText(form)).toContain('Choose different_approach. Consequence of different_approach. Your decision is recorded once on the Decision Trail and cannot be changed.')
-    expect(m.focusLog.at(-1)).toBe('fc2-ra-different_approach-in')
+    expect(find(form, n => n.type === 'textarea' || n.type === 'input')).toBeNull()
+    expect(m.focusLog.at(-1)).toBe('Confirm')
     expect(keydown(form, 'Escape')).toEqual({ stopped: true, prevented: true })
     tree = again(m)
     expect(find(decide(tree), hasCls('fc2-confirm'))).toBeNull()
     expect(m.focusLog.at(-1)).toBe('Choose different_approach')
     fire(find(choiceRow(tree, 'complete_fix'), byAttr('data-action', 'open-confirm')))
     tree = again(m)
-    const field = get(decide(tree), n => n.type === 'textarea')
-    ;(field.props['onChange'] as (e: unknown) => void)({ target: { value: 'One narrow Build covers it.' } })
-    tree = again(m)
     fire(find(decide(tree), byAttr('data-action', 'confirm')))
     fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
     for (let i = 0; i < 5; i++) await tick()
     const posts = m.posts().filter(p => p.path === '/retry-decision')
     expect(posts.length).toBe(1)
-    expect([posts[0]?.path, posts[0]?.opts?.body]).toEqual(['/retry-decision', { workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', choice: 'complete_fix', why: 'One narrow Build covers it.', confirmed: true }])
+    expect([posts[0]?.path, posts[0]?.opts?.body]).toEqual(['/retry-decision', { workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', expected_run_id: 3, choice: 'complete_fix', confirmed: true }])
   })
 
   test('a disabled choice is inert with its served reason; while the assessment runs the block is quiet and has no choice', () => {
@@ -356,11 +354,10 @@ const OWNER = { ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: nu
 const posts = (m: Mounted) => m.posts().filter(p => p.path === '/retry-decision')
 const held = (tree: unknown) => find(decide(tree), n => n.props['data-part'] === 'held')?.node ?? null
 const offered = (tree: unknown) => CHOICES.filter(c => get(choiceRow(tree, c), byAttr('data-action', 'open-confirm')).props['disabled'] !== true)
-const write = (tree: unknown, text: string) => (get(decide(tree), n => n.type === 'textarea').props['onChange'] as (e: unknown) => void)({ target: { value: text } })
-/** Open `c`'s confirm form, type `text`, Confirm. */
-function decideOn(m: Mounted, c: string, text: string) {
+const confirmForm = (tree: unknown) => find(decide(tree), hasCls('fc2-confirm'))
+/** Open `c`'s confirm form, then Confirm. */
+function decideOn(m: Mounted, c: string) {
   fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
-  write(again(m), text)
   fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
 }
 
@@ -372,7 +369,7 @@ describe('Inspector decision: one assessment snapshot', () => {
     const tree = atLocation(INSPECT, () => again(m))
     expect([offered(tree), normText(held(tree))]).toEqual([[], 'The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.'])
     fire(find(choiceRow(tree, 'complete_fix'), byAttr('data-action', 'open-confirm')))
-    expect(find(decide(again(m)), n => n.type === 'textarea')).toBeNull()
+    expect(confirmForm(again(m))).toBeNull()
     for (let i = 0; i < 3; i++) await tick()
     expect(posts(m).length).toBe(0)
   })
@@ -414,15 +411,15 @@ describe('Inspector decision: one assessment snapshot', () => {
     let finish: (v: unknown) => void = () => {}
     const m = page(() => new Promise(resolve => { finish = resolve }))
     atLocation(INSPECT, () => again(m))
-    decideOn(m, 'complete_fix', 'My in-flight decision.')
+    decideOn(m, 'complete_fix')
     await tick()
     serve(OWNER)
     const tree = again(m)
-    expect(findAll(decide(tree), n => n.type === 'textarea').map(h => h.node.props['value'])).toEqual(['My in-flight decision.'])
+    expect(confirmForm(tree)?.node.props['data-choice']).toBe('complete_fix')
     expect(get(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')).props['disabled']).toBe(true)
     // Escape while it posts is not consumed and keeps the form.
     expect(keydown(get(decide(tree), hasCls('fc2-confirm')), 'Escape')).toEqual({ stopped: false, prevented: false })
-    expect(findAll(decide(again(m)), n => n.type === 'textarea')).toHaveLength(1)
+    expect(confirmForm(again(m))?.node.props['data-choice']).toBe('complete_fix')
     fire(find(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')))
     fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
     expect(posts(m).length).toBe(1)
@@ -434,7 +431,7 @@ describe('Inspector decision: one assessment snapshot', () => {
     serveInbox(OWNER, LOADING)
     const m = page(() => ({ ok: true, decision_id: 'd1', choice: 'complete_fix', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' }))
     atLocation(INSPECT, () => again(m))
-    decideOn(m, 'complete_fix', 'My decision.')
+    decideOn(m, 'complete_fix')
     for (let i = 0; i < 5; i++) await tick()
     let tree = again(m)
     expect([normText(held(tree)), find(decide(tree), byAttr('data-action', 'open-confirm'))]).toEqual(['Your decision is recorded. The Unit refreshes in a moment.', null])
@@ -449,6 +446,106 @@ describe('Inspector decision: one assessment snapshot', () => {
     serve(OWNER, [], { actions: consumed })
     tree = again(m)
     expect([held(tree), offered(tree)]).toEqual([null, []])
+  })
+})
+
+describe('Inspector decision: an answer that leaves it unknown whether it recorded', () => {
+  const DETAIL_PATH = `/v2/workstreams/${WS}`
+  const consumed = ACTIONS.map(a => ({ ...a, enabled: false, disabled_reason: 'A decision is already recorded on this Retry assessment.' }))
+  const NETWORK = () => Promise.reject(new TypeError('fetch failed'))
+  const http = (status: number) => () => Promise.reject({ status, body: { detail: { code: 'server_error', message: 'Bad gateway.' } } })
+  const reads = (m: Mounted) => m.rests.filter(r => r.path === DETAIL_PATH && r.opts?.method === undefined)
+  const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
+  const recheck = (tree: unknown) => find(decide(tree), byAttr('data-action', 'recheck'))
+  const err = (tree: unknown) => { const h = find(decide(tree), hasCls('fc2-err')); return h === null ? null : normText(h.node) }
+  /** A page whose POST answers `post` and whose direct Workstream reads answer `gets` in turn (the last repeats). */
+  function mount(post: () => unknown, gets: (() => unknown)[]) {
+    let n = 0
+    return page((path: string, o?: { method?: string }) => {
+      if (o?.method === 'POST') return post()
+      if (path === DETAIL_PATH) return (gets[Math.min(n++, gets.length - 1)] ?? (() => ({})))()
+      return {}
+    })
+  }
+
+  for (const [name, post] of [['no HTTP answer', NETWORK], ['405 (an older server)', http(405)], ['500', http(500)], ['502', http(502)]] as const) {
+    test(`${name}, then a failed read: every choice stays locked under Refresh; no second POST before a read answers`, async () => {
+      serve(OWNER)
+      const m = mount(post, [NETWORK, http(503), () => ({ not: 'a detail' }), () => detail(OWNER)])
+      atLocation(INSPECT, () => again(m))
+      decideOn(m, 'complete_fix')
+      await settle()
+      let tree = again(m)
+      expect([offered(tree), err(tree), reads(m).length]).toEqual([[], 'Couldn\u2019t check state: Refresh before choosing again.', 1])
+      expect(reads(m)[0]?.opts).toEqual({ timeoutMs: 15_000 })
+      fire(find(choiceRow(tree, 'different_approach'), byAttr('data-action', 'open-confirm')))
+      expect(confirmForm(again(m))).toBeNull()
+      for (const failing of [1, 2]) {  // 503, then a malformed body: still nothing known
+        fire(recheck(again(m)))
+        await settle()
+        tree = again(m)
+        expect([offered(tree), reads(m).length, recheck(tree) !== null]).toEqual([[], 1 + failing, true])
+      }
+      fire(recheck(again(m)))  // a read that answers with the Card still open releases the choices
+      await settle()
+      tree = again(m)
+      expect([offered(tree), recheck(tree), err(tree)]).toEqual([CHOICES, null, null])
+      expect(posts(m).length).toBe(1)
+      expect(env.notifications.some(n => /refreshed/i.test(String((n as Rec)['message'])))).toBe(false)
+    })
+  }
+
+  test('a read showing the Card consumed closes it with a plain note; a 404 (no live Workstream) closes it too', async () => {
+    for (const read of [() => detail(OWNER, { actions: consumed }), () => detail(OWNER, { key: 'pr:999' }), http(404)]) {
+      serve(OWNER)
+      const m = mount(http(500), [read])
+      atLocation(INSPECT, () => again(m))
+      decideOn(m, 'different_approach')
+      await settle()
+      const tree = again(m)
+      expect([offered(tree), normText(held(tree)), reads(m).length, posts(m).length]).toEqual([[], 'This Retry assessment no longer takes a choice. The Unit refreshes in a moment.', 1, 1])
+      fire(find(choiceRow(tree, 'spec_conflict'), byAttr('data-action', 'open-confirm')))
+      expect(confirmForm(again(m))).toBeNull()
+    }
+  })
+
+  test('while the read is in flight nothing is offered and the note says the state is being checked', async () => {
+    serve(OWNER)
+    let answer: (v: unknown) => void = () => {}
+    const m = mount(NETWORK, [() => new Promise(resolve => { answer = resolve })])
+    atLocation(INSPECT, () => again(m))
+    decideOn(m, 'complete_fix')
+    await settle()
+    const tree = again(m)
+    expect([offered(tree), normText(held(tree))]).toEqual([[], 'Checking whether your decision was recorded. No choice is offered until that read answers.'])
+    answer(detail(OWNER))
+    await settle()
+    expect(offered(again(m))).toEqual(CHOICES)
+  })
+
+  test('a 409 or 422 is a definite refusal: its message shows and no state read is made', async () => {
+    for (const status of [409, 422]) {
+      serve(OWNER)
+      const m = mount(() => Promise.reject({ status, body: { detail: { code: 'conflict', message: 'Refused.' } } }), [])
+      atLocation(INSPECT, () => again(m))
+      decideOn(m, 'complete_fix')
+      await settle()
+      expect([reads(m).length, err(again(m))]).toEqual([0, 'Refused.'])
+    }
+  })
+
+  test('a recorded decision shows the server message; without a wake it also warns to tell the session to continue', async () => {
+    const said = 'Decision recorded, but Factonio could not wake the Workstream\u2019s session: tell the Workstream\u2019s session to continue.'
+    for (const [notified, message] of [[false, said], [true, 'Decision recorded. The Workstream\u2019s session was asked to continue with it.']] as const) {
+      serveInbox(OWNER, LOADING)
+      env.notifications.length = 0
+      const m = mount(() => ({ ok: true, decision_id: 'd1', choice: 'complete_fix', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf', notified, message }), [])
+      atLocation(INSPECT, () => again(m))
+      decideOn(m, 'complete_fix')
+      await settle()
+      expect(normText(held(again(m)))).toBe(message)
+      expect(env.notifications.filter(n => (n as Rec)['kind'] === 'warning')).toEqual(notified ? [] : [{ kind: 'warning', message }])
+    }
   })
 })
 

@@ -92,6 +92,13 @@ def assessment_metadata(runs: Any) -> dict[str, Any]:
     return parse_json_dict(rows[-1].get("metadata")) if rows else {}
 
 
+def newest_run_id(runs: Any) -> Optional[int]:
+    """The id of a Card's newest run (``runs`` oldest first) when it is a positive integer, else ``None``."""
+    rows = [r for r in runs if isinstance(r, Mapping)] if isinstance(runs, (list, tuple)) else []
+    rid = rows[-1].get("id") if rows else None
+    return rid if type(rid) is int and rid > 0 else None
+
+
 def change_diff_command(pr: Optional[Mapping[str, Any]], local: Optional[Mapping[str, Any]], *, forge: str,
                         repo_path: str, default_branch: str) -> str:
     """The command printing the cumulative diff of a Build Card's Change (PR / MR, else ``git diff base...head``)."""
@@ -377,3 +384,39 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
         "any `holdout/` files. Change nothing: no commit, push, Change, Card or Decision Trail row.\n"
         f"{ledger}"
     )
+
+
+# --- Waking the driving session ----------------------------------------------------------------------------------
+
+# What the woken session resumes under each choice: only the recorded action, never a second policy.
+RESUME: dict[str, str] = {
+    "complete_fix": "request the one Build this decision allows (`factonio_spawn_build`) once, unless it already exists",
+    "different_approach": "arrange the amendment Card stamped `- Amendment for decision:` with it; no Build before that "
+                          "Card is done",
+    "spec_conflict": "arrange the Define amendment Card stamped `- Amendment for decision:` with it; no Build before "
+                     "that Card is done",
+    "verification_problem": "fix verification; no Build follows this decision",
+}
+
+
+def wake_session_key(session_id: Any, subs: Sequence[Any], profile: Optional[str]) -> Optional[str]:
+    """The one keyed Desktop / TUI session that drives an assessment Card, else ``None``: the Card's stamped creator
+    ``session_id`` with exactly one TUI subscription on the Card, for that session, in ``profile`` and on no thread.
+    A messaging chat id is no session key, and any other or ambiguous subscriber wakes nobody."""
+    key = session_id.strip() if isinstance(session_id, str) else ""
+    tui = [s for s in subs if isinstance(s, Mapping) and s.get("platform") == "tui"]
+    if not key or len(tui) != 1 or not profile:
+        return None
+    sub = tui[0]
+    return key if sub.get("chat_id") == key and sub.get("notifier_profile") == profile and not sub.get("thread_id") \
+        else None
+
+
+def wake_notice(row: Mapping[str, Any]) -> str:
+    """The continuation request of a recorded decision ``row`` (`record_retry_decision`'s result): safe identity, the
+    decision id and choice only, never worker prose or client routing."""
+    unit = f", Unit `{row['unit']}`" if row.get("unit") else ""
+    return (f"[Factonio] The owner recorded Retry-limit decision `{row['decision_id']}` ({row['choice']}) on assessment "
+            f"Card `{row['assessment_card_id']}` of Workstream `{row['workstream']}`{unit}. Check that decision and the "
+            f"work already started, respect pause and every other gate, then resume only the recorded action: "
+            f"{RESUME[row['choice']]}.")

@@ -23,7 +23,7 @@ from ..verification.panel import (
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
     assessment_metadata, assessment_stamps, bound_decision, can_assess, ledger_open_code_ids, newest_assessment,
-    parse_amendment_stamp, parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
+    newest_run_id, parse_amendment_stamp, parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
 from . import actions
@@ -237,12 +237,13 @@ def decision_actions(ctx: _Ctx, unit: Optional[str], card: Card, result: _Result
     choice the recorder would refuse is served disabled with its plain reason. Never authorization: `POST
     /retry-decision` revalidates everything."""
     slug, cid = (ctx.inp.repo or {}).get("slug"), safe_card_id(card.get("id"))
-    if not isinstance(slug, str) or cid is None:
+    run_id = newest_run_id(ctx.inp.runs.get(cid)) if cid is not None else None
+    if not isinstance(slug, str) or cid is None or run_id is None:
         return []
     newest = newest_assessment(ctx.inp.tasks, unit)
     is_newest = newest is not None and str(newest["id"]) == cid
     return [actions.record_retry_decision_action(
-        repo=slug, workstream=ctx.workstream, unit=unit, assessment_card_id=cid, choice=choice,
+        repo=slug, workstream=ctx.workstream, unit=unit, assessment_card_id=cid, expected_run_id=run_id, choice=choice,
         label=CHOICE_LABELS[choice],
         consequence=CONSEQUENCES[choice].format(n=result.violations, limit=ctx.inp.max_retries),
         disabled_reason=_choice_reason(choice, result, is_newest)) for choice in OUTCOMES]

@@ -1673,7 +1673,7 @@ var getStatus = (ctx) => ctx.rest("/status");
 var getTaxonomy = (ctx) => ctx.rest("/v2/meta/taxonomy");
 var getEvents = (ctx, query, opts) => ctx.rest(withQuery("/v2/events", QUERY_PARAMS.events, query), opts);
 var getWorkstreams = (ctx, query) => ctx.rest(withQuery("/v2/workstreams", QUERY_PARAMS.workstreams, query));
-var getWorkstream = (ctx, workstream) => ctx.rest(`/v2/workstreams/${seg(workstream)}`);
+var getWorkstream = (ctx, workstream, opts) => ctx.rest(`/v2/workstreams/${seg(workstream)}`, opts);
 var getInbox = (ctx, query) => ctx.rest(withQuery("/v2/inbox", QUERY_PARAMS.inbox, query));
 var getInboxItem = (ctx, itemId, query) => ctx.rest(withQuery(`/v2/inbox/${seg(itemId)}`, QUERY_PARAMS.inboxItem, query)).then((d) => isRecord(d) ? { ...d, message: messageOf(d["message"]) } : d);
 function messageOf(raw) {
@@ -15367,11 +15367,18 @@ import { jsx as jsx57, jsxs as jsxs50 } from "react/jsx-runtime";
 var DECISION_KIND = "record_retry_decision";
 var LOCK = "retry-decision";
 var RECORDED = "retry-decision-recorded";
+var UNKNOWN = "retry-decision-unknown";
+var CLOSED = "retry-decision-closed";
+var RESULT = "retry-decision-result";
 var TRAIL_NOTICE = "Your decision is recorded once on the Decision Trail and cannot be changed.";
 var RECOMMENDED = "Recommended by the Retry assessment.";
 var OTHER_ASSESSMENT = "The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.";
 var DISAGREE = "The Unit and the inbox disagree on which choices are available. No choice is offered until both reads agree.";
 var AWAITING = "Your decision is recorded. The Unit refreshes in a moment.";
+var CHECKING = "Checking whether your decision was recorded. No choice is offered until that read answers.";
+var UNCHECKED = "Couldn’t check state: Refresh before choosing again.";
+var CLOSED_NOTE = "This Retry assessment no longer takes a choice. The Unit refreshes in a moment.";
+var READ_TIMEOUT_MS = 15000;
 var cardOf = (a) => String(a.pins["assessment_card_id"] ?? "");
 var choiceOf = (a) => String(a.pins["choice"] ?? "");
 var domSafe2 = (s) => s.replace(/[^A-Za-z0-9_-]+/g, "-");
@@ -15393,9 +15400,10 @@ function retrySnapshot(unit, item) {
   const choices = unit.actions.filter((a) => a.kind === DECISION_KIND);
   const card = servedRetryDetail(unit)?.assessment?.card.id ?? "";
   const recommended = names(item, card) ? item.intervention?.recommendation?.option_id ?? null : null;
-  return { card, choices, held: heldReason(choices, card, item), recommended };
+  const workstream = String(choices[0]?.pins["workstream"] ?? "");
+  return { card, workstream, unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended };
 }
-var EMPTY2 = { open: null, text: {} };
+var EMPTY2 = { open: null };
 var drafts = new WeakMap;
 function useDraft(ctx, card) {
   const [draft, setDraft] = useState(() => contextMapFor(drafts, ctx).get(card) ?? EMPTY2);
@@ -15451,9 +15459,8 @@ function ChoiceRow({ a, recommended, locked, onOpen, focus }) {
     ]
   });
 }
-function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }) {
+function ChoiceForm({ a, busy, onConfirm, onCancel, focus }) {
   const ref = useFocusWhen(focus);
-  const input = a.inputs[0];
   return /* @__PURE__ */ jsxs50("div", {
     className: "fc2-act fc2-confirm",
     "data-kind": a.kind,
@@ -15467,18 +15474,11 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
         className: "fc2-act-consequence",
         children: `${a.label}. ${a.consequence_label} ${TRAIL_NOTICE}`
       }, "c"),
-      input === undefined ? null : /* @__PURE__ */ jsx57(InputField, {
-        id: `fc2-ra-${domSafe2(choiceOf(a))}-in`,
-        input,
-        value: text,
-        error,
-        onChange: onText,
-        inputRef: ref
-      }, "i"),
       /* @__PURE__ */ jsxs50("div", {
         className: "fc2-act-row",
         children: [
           /* @__PURE__ */ jsx57("button", {
+            ref,
             type: "button",
             className: "fc2-btn fc2-btn--pri",
             "data-action": "confirm",
@@ -15500,71 +15500,160 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
     ]
   });
 }
-function useSubmit(ctx, card) {
+var isUnknownOutcome = (error) => error.status === null || error.status === 405 || error.status >= 500;
+function stateFromRead(body, unitKey, card) {
+  if (typeof body !== "object" || body === null || !Array.isArray(body.units))
+    return null;
+  const units = body.units;
+  const unit = units.find((u) => typeof u === "object" && u !== null && u.key === unitKey);
+  if (unit === undefined)
+    return "closed";
+  if (!Array.isArray(unit.actions))
+    return null;
+  return unit.actions.some((a) => a.kind === DECISION_KIND && cardOf(a) === card && a.enabled === true) ? "open" : "closed";
+}
+async function readState(ctx, workstream, unitKey, card) {
+  try {
+    return stateFromRead(await getWorkstream(ctx, workstream, { timeoutMs: READ_TIMEOUT_MS }), unitKey, card);
+  } catch (err) {
+    return parseV2Error(err).status === 404 ? "closed" : null;
+  }
+}
+var messageOf2 = (result) => {
+  const r = result;
+  return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
+};
+function settle(out, card, { recorded, unknown, refusals, results }) {
+  if (out.ok) {
+    recorded.claim(card);
+    const said = messageOf2(out.result);
+    if (said !== null)
+      results.set(card, said.message);
+    if (said?.notified === false)
+      host.notify({ kind: "warning", message: said.message });
+    return "recorded";
+  }
+  if ("skipped" in out)
+    return "refused";
+  if (!isUnknownOutcome(out.error)) {
+    refusals.set(card, out.error.message);
+    return "refused";
+  }
+  unknown.claim(card);
+  return "unknown";
+}
+function useSubmit(ctx, snap) {
+  const { card, workstream, unitKey } = snap;
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, LOCK);
   const recorded = usePendingLocks(ctx, RECORDED);
+  const unknown = usePendingLocks(ctx, UNKNOWN);
+  const closed = usePendingLocks(ctx, CLOSED);
   const refusals = useRefusals(ctx, LOCK);
-  const [fields, setFields] = useState({});
-  const submit = async (a, values) => {
-    if (recorded.has(card) || !locks.claim(card))
-      return false;
+  const results = useRefusals(ctx, RESULT);
+  const recheck = async () => {
+    if (!unknown.has(card) || !locks.claim(card))
+      return;
     refusals.set(card, null);
     try {
-      const out = await actionExecutorFor(ctx).run(a, values, client);
-      if (out.ok) {
-        recorded.claim(card);
-        return true;
+      const state = await readState(ctx, workstream, unitKey, card);
+      if (state === null) {
+        refusals.set(card, UNCHECKED);
+        return;
       }
-      if ("skipped" in out)
-        return false;
-      if (out.fields !== undefined)
-        setFields(out.fields);
-      else
-        refusals.set(card, out.error.message);
-      return false;
+      if (state === "closed")
+        closed.claim(card);
+      unknown.release(card);
+      client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
+        return;
+      });
     } finally {
       locks.release(card);
     }
   };
-  return { busy: locks.has(card), recorded: recorded.has(card), error: refusals.get(card), fields, setFields, submit };
+  const submit = async (a) => {
+    if (recorded.has(card) || closed.has(card) || unknown.has(card) || !locks.claim(card))
+      return "refused";
+    refusals.set(card, null);
+    let result = "refused";
+    try {
+      result = settle(await actionExecutorFor(ctx).run(a, {}, client), card, { recorded, unknown, refusals, results });
+      return result;
+    } finally {
+      locks.release(card);
+      if (result === "unknown")
+        recheck();
+    }
+  };
+  return {
+    busy: locks.has(card),
+    recorded: recorded.has(card),
+    unknown: unknown.has(card),
+    closed: closed.has(card),
+    unchecked: unknown.has(card) && refusals.get(card) === UNCHECKED,
+    error: refusals.get(card),
+    result: results.get(card),
+    submit,
+    recheck
+  };
 }
 var awaitingRefresh = (snap, recorded) => recorded && (snap.held !== null || snap.choices.some((a) => a.enabled));
+function noteOf(s, awaiting, held) {
+  if (awaiting)
+    return s.result ?? AWAITING;
+  if (s.unknown)
+    return s.unchecked ? null : CHECKING;
+  if (s.closed)
+    return CLOSED_NOTE;
+  return held;
+}
 function RetryChoices({ ctx, snap }) {
   const { card, choices, held, recommended } = snap;
   const [draft, setDraft] = useDraft(ctx, card);
-  const s = useSubmit(ctx, card);
+  const s = useSubmit(ctx, snap);
   const [moved, setMoved] = useState({ to: "", n: 0 });
   const awaiting = awaitingRefresh(snap, s.recorded);
-  const offered = held === null && !s.recorded;
+  const offered = held === null && !(s.recorded || s.unknown || s.closed);
   const open = offered ? choices.find((a) => a.enabled && actionId(a) === draft.open) : undefined;
   const move = (to) => setMoved((m) => ({ to, n: m.n + 1 }));
   const press = (a) => {
     if (!offered || !a.enabled || s.busy)
       return;
-    setDraft({ ...draft, open: actionId(a) });
-    s.setFields({});
+    setDraft({ open: actionId(a) });
     move(actionId(a));
   };
   const cancel = (a) => {
-    setDraft({ ...draft, open: null });
-    s.setFields({});
+    setDraft(EMPTY2);
     move(`back:${actionId(a)}`);
   };
   const confirm = async (a) => {
-    const name = a.inputs[0]?.name;
-    const ok = await s.submit(a, name === undefined ? {} : { [name]: draft.text[actionId(a)] ?? "" });
-    if (ok)
-      setDraft(EMPTY2);
-    else
+    const out = await s.submit(a);
+    if (out === "refused")
       move(actionId(a));
+    else
+      setDraft(EMPTY2);
   };
   const focusFor = (to) => moved.to === to ? moved : undefined;
-  const note = awaiting ? AWAITING : held;
+  const note = noteOf(s, awaiting, held);
+  const row = (a) => a === open ? /* @__PURE__ */ jsx57(ChoiceForm, {
+    a,
+    busy: s.busy,
+    focus: focusFor(actionId(a)),
+    onConfirm: () => {
+      confirm(a);
+    },
+    onCancel: () => cancel(a)
+  }, actionId(a)) : /* @__PURE__ */ jsx57(ChoiceRow, {
+    a,
+    recommended: recommended !== null && choiceOf(a) === recommended,
+    locked: !offered || s.busy,
+    onOpen: () => press(a),
+    focus: focusFor(`back:${actionId(a)}`)
+  }, actionId(a));
   return /* @__PURE__ */ jsxs50("div", {
     className: "fc2-ra-decide",
     "data-part": "choices",
-    "data-held": note === null ? undefined : "true",
+    "data-held": note === null && !s.unchecked ? undefined : "true",
     children: [
       note === null ? null : /* @__PURE__ */ jsx57("p", {
         className: "fc2-note",
@@ -15572,36 +15661,38 @@ function RetryChoices({ ctx, snap }) {
         "data-part": "held",
         children: note
       }, "n"),
-      awaiting ? null : choices.map((a) => a === open ? /* @__PURE__ */ jsx57(ChoiceForm, {
-        a,
-        text: draft.text[actionId(a)] ?? "",
-        busy: s.busy,
-        error: s.fields[a.inputs[0]?.name ?? ""],
-        focus: focusFor(actionId(a)),
-        onText: (v) => setDraft({ ...draft, text: { ...draft.text, [actionId(a)]: v } }),
-        onConfirm: () => {
-          confirm(a);
-        },
-        onCancel: () => cancel(a)
-      }, actionId(a)) : /* @__PURE__ */ jsx57(ChoiceRow, {
-        a,
-        recommended: recommended !== null && choiceOf(a) === recommended,
-        locked: !offered || s.busy,
-        onOpen: () => press(a),
-        focus: focusFor(`back:${actionId(a)}`)
-      }, actionId(a))),
-      s.error === null ? null : /* @__PURE__ */ jsx57("p", {
-        className: "fc2-err",
-        role: "alert",
-        children: s.error
-      }, "e"),
-      awaiting ? null : /* @__PURE__ */ jsx57("p", {
-        className: "fc2-help",
-        "data-part": "effect",
-        children: "Each choice asks for your reason and a confirmation before anything is recorded."
-      }, "h")
+      awaiting ? null : choices.map(row),
+      /* @__PURE__ */ jsx57(ChoicesFooter, {
+        s,
+        awaiting
+      }, "f")
     ]
   });
+}
+function ChoicesFooter({ s, awaiting }) {
+  return [
+    s.error === null ? null : /* @__PURE__ */ jsx57("p", {
+      className: "fc2-err",
+      role: "alert",
+      children: s.error
+    }, "e"),
+    s.unchecked ? /* @__PURE__ */ jsx57("button", {
+      type: "button",
+      className: "fc2-btn",
+      "data-action": "recheck",
+      disabled: s.busy,
+      "aria-busy": s.busy ? "true" : "false",
+      onClick: () => {
+        s.recheck();
+      },
+      children: "Refresh"
+    }, "r") : null,
+    awaiting ? null : /* @__PURE__ */ jsx57("p", {
+      className: "fc2-help",
+      "data-part": "effect",
+      children: "Each choice asks for a confirmation before anything is recorded. The Retry assessment’s recommendation is recorded as the reason."
+    }, "h")
+  ];
 }
 function Decide({ ctx, snap, others }) {
   const decides = snap.choices.length > 0 || snap.held !== null;

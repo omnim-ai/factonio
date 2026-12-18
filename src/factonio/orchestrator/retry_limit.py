@@ -14,7 +14,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE
-from ..trail import log_decision_once, query_decisions_in_append_order, record_transition
+from ..trail import log_decision_once, query_decisions_in_append_order, record_transition, retry_decided_id
 from ..verification.findings_ledger import (
     build_findings_ledger, newest_round_has_evidence, newest_round_passed, open_advisories_only, render_findings_ledger,
     unfinished_verify_cards, unit_builds,
@@ -27,7 +27,7 @@ from ..verification.retry_assessment import (
     assessment_idempotency_key,
     assessment_metadata, bound_decision, can_assess, change_diff_command, decision_binding_failures,
     ledger_open_code_ids,
-    newest_assessment, render_assessment_card, render_fix_inventory, retry_allowance,
+    newest_assessment, newest_run_id, render_assessment_card, render_fix_inventory, retry_allowance,
     retry_choice_failures,
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
@@ -39,7 +39,8 @@ OWNER_SURFACES = ("the dashboard (the Unit's Retry assessment step), `hermes fac
 
 
 class RetryDecisionConflict(ValueError):
-    """The owner already decided on this assessment Card (it is decided once); nothing was recorded."""
+    """The owner already decided on this assessment Card (it is decided once), or a newer assessment or run replaced
+    the one decided on; nothing was recorded."""
 
 
 class RetryStoreUnavailable(ValueError):
@@ -191,29 +192,32 @@ def load_assessment_card(card_id: str) -> Optional[dict[str, Any]]:
     return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
 
 
-def _decision_inputs(workstream: Any, unit: Any, assessment_card_id: Any, choice: Any, why: Any
-                     ) -> tuple[Optional[str], str, str]:
+def _decision_inputs(workstream: Any, unit: Any, assessment_card_id: Any, choice: Any, why: Any,
+                     *, why_from_run: bool = False) -> tuple[Optional[str], str, str]:
     validate_workstream_slug(workstream)
     clean_unit = optional_unit(unit)
     if choice not in OUTCOMES:
         raise ValueError(f"choice must be exactly one of {', '.join(OUTCOMES)}")
-    if not isinstance(why, str) or not why.strip():
+    if not why_from_run and (not isinstance(why, str) or not why.strip()):
         raise ValueError("why must be a non-blank string")
     if not isinstance(assessment_card_id, str) or not assessment_card_id.strip():
         raise ValueError("assessment_card_id must be a non-blank Card id")
-    return clean_unit, assessment_card_id.strip(), why.strip()
+    return clean_unit, assessment_card_id.strip(), why.strip() if isinstance(why, str) else ""
 
 
 def _require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], unit: Optional[str], card_id: str,
-                       choice: str) -> None:
+                       choice: str, expected_run_id: Optional[int] = None) -> None:
     """``ValueError`` unless ``card_id`` is the Unit's newest assessment Card, ``done``, with a valid outcome that
-    backs ``choice`` (`retry_choice_failures`)."""
+    backs ``choice`` (`retry_choice_failures`) and, given ``expected_run_id``, that run as its newest."""
     card = newest_assessment(tasks, unit)
     if card is None or str(card["id"]) != card_id:
         newest = card["id"] if card else "none"
         raise ValueError(f"{card_id} is not the newest assessment Card of {unit_label(unit)} (newest: {newest})")
     if str(card.get("status") or "").strip().lower() != "done":
         raise ValueError(f"assessment Card {card_id} is not done (status {card.get('status')!r})")
+    if expected_run_id is not None and newest_run_id(runs.get(card["id"])) != expected_run_id:
+        raise RetryDecisionConflict(f"assessment Card {card_id} was re-run since run {expected_run_id}; refresh and "
+                                    "decide on its newest outcome")
     failures = retry_choice_failures(assessment_metadata(runs.get(card["id"])), ledger_open_code_ids(card.get("body")),
                                      choice)
     if failures:
@@ -222,30 +226,37 @@ def _require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], uni
 
 def _not_yet_decided(card_id: str) -> Any:
     def existing(conn: sqlite3.Connection) -> Optional[str]:
-        row = conn.execute("SELECT id FROM decisions WHERE decision = ? AND card_id = ? LIMIT 1",
-                           (RETRY_LIMIT_DECISION, card_id)).fetchone()
-        if row is not None:
-            raise RetryDecisionConflict(f"the owner already decided on assessment Card {card_id} ({row[0]}); it is "
+        decided = retry_decided_id(conn, card_id)
+        if decided is not None:
+            raise RetryDecisionConflict(f"the owner already decided on assessment Card {card_id} ({decided}); it is "
                                         "decided once")
         return None
     return existing
 
 
 def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment_card_id: Any, choice: Any,
-                            why: Any, *, board: Optional[str] = None) -> dict[str, Any]:
+                            why: Any, *, board: Optional[str] = None, expected_run_id: Optional[int] = None
+                            ) -> dict[str, Any]:
     """The ``retry_limit_decision`` row the owner would record (``repo_slug``, ``why``, ``evidence``), read-only.
 
     ``ValueError`` unless it names the Unit's newest ``done`` assessment Card and binds exactly to the Repository,
     Workstream and Unit that Card is stamped for, with a choice its outcome backs (`decision_binding_failures`).
+    With ``expected_run_id`` and ``why`` ``None`` (the dashboard: no typed reason), the why is that run's
+    recommendation, read with every other rule from one board read.
     """
-    clean_unit, card_id, clean_why = _decision_inputs(workstream, unit, assessment_card_id, choice, why)
+    why_from_run = why is None and expected_run_id is not None
+    clean_unit, card_id, clean_why = _decision_inputs(workstream, unit, assessment_card_id, choice, why,
+                                                      why_from_run=why_from_run)
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
-    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
-    if status != "ok":
-        raise RetryStoreUnavailable(f"kanban.db is {status}; the assessment Card cannot be read.")
-    _require_decidable(tasks, runs, clean_unit, card_id, choice)
+    tasks, runs = _board(workstream, board)
+    _require_decidable(tasks, runs, clean_unit, card_id, choice, expected_run_id)
+    if why_from_run:
+        recommendation = assessment_metadata(runs.get(card_id)).get("recommendation")
+        if not isinstance(recommendation, str) or not recommendation.strip():
+            raise ValueError(f"assessment Card {card_id} holds no recommendation to record as the why")
+        clean_why = recommendation.strip()
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(clean_unit)
     row = {"id": "pending", "decision": RETRY_LIMIT_DECISION, "repo_slug": str(repo["slug"]), "why": clean_why,
@@ -257,16 +268,29 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
     return row
 
 
+def _board(workstream: Any, board: Optional[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)
+    if status != "ok":
+        raise RetryStoreUnavailable(f"kanban.db is {status}; the assessment Card cannot be read.")
+    return tasks, runs
+
+
+def _owner_only() -> None:
+    if in_worker_context():
+        raise PermissionError(f"the Retry-limit decision is owner-only and refused in the factonio worker profile and "
+                              f"Kanban worker runs; the owner uses {OWNER_SURFACES}.")
+
+
 def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment_card_id: Any, choice: Any, why: Any,
-                          *, actor: str, board: Optional[str] = None) -> dict[str, Any]:
+                          *, actor: str, board: Optional[str] = None, expected_run_id: Optional[int] = None
+                          ) -> dict[str, Any]:
     """Record the owner's one ``retry_limit_decision`` that `validate_retry_decision` accepts.
 
     Owner-only (``PermissionError`` in a worker); every refusal (``ValueError``) writes nothing.
     """
-    if in_worker_context():
-        raise PermissionError(f"the Retry-limit decision is owner-only and refused in the factonio worker profile and "
-                              f"Kanban worker runs; the owner uses {OWNER_SURFACES}.")
-    pending = validate_retry_decision(repo_spec, workstream, unit, assessment_card_id, choice, why, board=board)
+    _owner_only()
+    pending = validate_retry_decision(repo_spec, workstream, unit, assessment_card_id, choice, why, board=board,
+                                      expected_run_id=expected_run_id)
     evidence = pending["evidence"]
     card_id, clean_unit = evidence["assessment_card_id"], evidence["unit"]
     row, _ = log_decision_once(RETRY_LIMIT_DECISION, existing=_not_yet_decided(card_id), workstream=workstream,
@@ -274,3 +298,12 @@ def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment
                                why=pending["why"], evidence=evidence, result="recorded")
     return {"ok": True, "decision_id": row["id"], "choice": choice, "assessment_card_id": card_id,
             "workstream": workstream, **unit_field(clean_unit)}
+
+
+def record_dashboard_decision(repo_slug: str, workstream: str, unit: Optional[str], assessment_card_id: str,
+                              choice: str, *, expected_run_id: int, board: Optional[str] = None) -> dict[str, Any]:
+    """The dashboard's `record_retry_decision` (``actor="human"``): no typed reason, so the why recorded is the full
+    recommendation of the assessed run ``expected_run_id``, which must still be the Card's newest run
+    (`RetryDecisionConflict` otherwise). Owner-only; every refusal writes nothing."""
+    return record_retry_decision(repo_slug, workstream, unit, assessment_card_id, choice, None, actor="human",
+                                 board=board, expected_run_id=expected_run_id)
