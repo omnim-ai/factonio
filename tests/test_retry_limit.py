@@ -919,6 +919,10 @@ class TestAmendmentCore(unittest.TestCase):
                                             assessment={}, ledger="")
         self.assertIn("## Owner Decision\nnone: a `scenario_fix` amendment", scenario)
         self.assertNotIn("## Retry-limit Assessment", scenario)
+        self.assertIn("A `scenario_fix` amendment unlocks no Build", scenario)
+        self.assertNotIn("Build continues on the Current Change", scenario)
+        self.assertIn("Build continues on the Current Change", body)
+        self.assertIn("--approve-promise <amendment card_id>", body)
 
     def test_the_define_handoff_refuses_a_changed_promise_on_a_digest_stamped_card(self):
         def failures(spec: Optional[str], stamps: str, *, approved: bool = False) -> list[str]:
@@ -961,6 +965,46 @@ class TestAmendmentCore(unittest.TestCase):
         self.assertEqual(ra.amendment_stamps(f"## H\n{good}\n## Brief\n- Amendment: `x`\n"),
                          (True, ("approach", D1, digest)))
         self.assertEqual(ra.amendment_stamps("## H\n- Unit: `u1`\n\n## Brief\n- Amendment: `x`\n"), (False, None))
+
+    def test_only_a_pending_digest_stamped_amendment_of_this_unit_can_be_approved(self):
+        def refused(card: Optional[dict[str, Any]], **bound: Any) -> str:
+            return "; ".join(ra.promise_approval_failures(card, **{"repo_full": REPO, "workstream": WS, "unit": "u1",
+                                                                    **bound}))
+
+        amend = amendment_card(D1, "approach")
+        amend["body"] = amend["body"].replace("Card\n", f"Card\n- Repository: `{REPO}`\n", 1)
+        self.assertEqual(refused(amend), "")
+        self.assertEqual(refused({**amend, "status": "running"}), "")
+        for status in ("done", "archived", " Done "):
+            with self.subTest(status=status):
+                self.assertIn("already handed off", refused({**amend, "status": status}))
+        self.assertIn("no Card of Workstream", refused(None))
+        self.assertIn("not stamped for Repository", refused(amend, repo_full="other/repo"))
+        self.assertIn("Unit 'u1'", refused(amend, unit="u2"))
+        self.assertIn(f"Workstream {WS!r}", refused(amend, workstream="w2"))
+        self.assertIn("is no Define Card", refused({**amend, "skills": json.dumps(["factonio:build"]), "title": "[build] x"}))
+        conflict = amendment_card(D2, "spec_conflict")
+        self.assertIn("one well-formed promise digest", refused(conflict))
+        self.assertIn("one well-formed promise digest", refused({**amend, "body": "## H\n- Unit: `u1`\n"}))
+
+    def test_a_done_amendment_counts_only_for_its_decision_reason_and_unit(self):
+        gov = {"id": D1, "choice": "different_approach"}
+        done = amendment_card(D1, "approach", status="done")
+        self.assertTrue(ra.amendment_done([done], gov, WS, "u1"))
+        self.assertEqual([c["id"] for c in ra.bound_amendments([done], gov, WS, "u1")], ["t_am"])
+        for name, tasks, decision, unit in (
+                ("not done", [amendment_card(D1, "approach")], gov, "u1"), ("other unit", [done], gov, "u2"),
+                ("no decision", [done], None, "u1"), ("complete_fix", [done], {**gov, "choice": "complete_fix"}, "u1"),
+                ("other reason", [amendment_card(D1, "spec_conflict", status="done")], gov, "u1"),
+                ("other decision", [amendment_card(D2, "approach", status="done")], gov, "u1"),
+                ("other workstream", [amendment_card(D1, "approach", status="done", workstream="w2")], gov, "u1")):
+            with self.subTest(name=name):
+                self.assertFalse(ra.amendment_done(tasks, decision, WS, unit))
+        self.assertTrue(ra.amendment_done([amendment_card(D2, "spec_conflict", status="done")],
+                                          {"id": D2, "choice": "spec_conflict"}, WS, "u1"))
+        self.assertEqual(ra.amendment_idempotency_key(WS, "u1", None), None)
+        self.assertEqual(ra.amendment_idempotency_key(WS, None, None, "k"), f"spawn-amendment:{WS}:-:scenario_fix:k")
+        self.assertEqual(ra.amendment_idempotency_key(WS, "u1", D1, "k"), f"spawn-amendment:{WS}:u1:{D1}")
 
     def test_a_promise_approval_binds_to_exactly_one_card_unit_workstream_and_digest(self):
         ev = {"schema": 1, "amendment_card_id": "t_am", "workstream": WS, "unit": "u1", "promise_digest": DIGEST}
@@ -1034,7 +1078,7 @@ def _handoff_directive(card_id: str) -> Optional[dict[str, Any]]:
         return agent_tools.completion_directive(None, "kanban_complete", {"summary": "amended"})
 
 
-class TestAmendmentCard(unittest.TestCase):
+class TestAmendmentSpawning(unittest.TestCase):
     def setUp(self) -> None:
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)

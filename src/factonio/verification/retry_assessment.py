@@ -166,8 +166,10 @@ def bound_amendments(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]]
                      unit: Optional[str]) -> list[dict[str, Any]]:
     """The Define amendment Cards of ``tasks`` stamped for exactly ``decision``, its reason, ``workstream`` and
     ``unit`` (`amendment_binding_failures`), in Kanban Card order."""
-    reason = next((r for r, c in _REASON_CHOICE.items() if decision and c == decision["choice"]), None)
-    if decision is None or reason is None:
+    if decision is None:
+        return []
+    reason = next((r for r, c in _REASON_CHOICE.items() if c == decision["choice"]), None)
+    if reason is None:
         return []
     return board_order([t for t in tasks if isinstance(t, Mapping) and not amendment_binding_failures(
         t, workstream=workstream, unit=unit, reason=reason, decision_id=decision["id"])])
