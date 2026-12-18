@@ -73,3 +73,16 @@ def with_needs(steps: Sequence[Mapping[str, Any]], framing_cards: Sequence[Mappi
         item = next((i for i in items if phase_of.get(i.get("card_id")) == step["phase"]), None)
         out.append({**step, "need": None if item is None else {"item_id": item["item_id"], "kind": item["kind"]}})
     return out
+
+
+def active(cards: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """The newest running Define / Design card of the served ``framing_cards`` as ``{phase, label, vendor,
+    model_short, active_seconds, anchor_epoch_ms}``, else ``None``."""
+    labels = dict(FRAMING_PHASES)
+    running = [c for c in cards if c["status"] == "running" and c["phase"] in labels]
+    if not running:
+        return None
+    card = running[-1]
+    return {"phase": card["phase"], "label": labels[card["phase"]], "vendor": card["vendor"],
+            "model_short": card["model_short"], "active_seconds": card["active_seconds"],
+            "anchor_epoch_ms": card["anchor_epoch_ms"]}

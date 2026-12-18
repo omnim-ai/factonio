@@ -2371,6 +2371,8 @@ var refusals = new WeakMap;
 var useRefusals = (ctx, kind) => useSubscribed(storeFor(refusals, ctx, kind, () => new Refusals));
 
 // src/desktop/api/actions.ts
+var INSPECTOR_ONLY_ACTIONS = new Set(["record_retry_decision"]);
+var rowActions = (actions) => actions.filter((a) => !INSPECTOR_ONLY_ACTIONS.has(a.kind));
 var valueOf = (values, name) => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined;
   return typeof v === "string" ? v.trim() : "";
@@ -11615,7 +11617,7 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef, taxonomy
   });
 }
 var onRow = () => [];
-var railActions = (item) => laneOf(item) === "needs_you" ? item.actions : [];
+var railActions = (item) => laneOf(item) === "needs_you" ? rowActions(item.actions) : [];
 function RailDetail({ ctx, item, onShowUnit, focus }) {
   const { workstream, unit_key: unitKey } = item;
   const lane = laneOf(item);
@@ -11647,7 +11649,7 @@ function RailDetail({ ctx, item, onShowUnit, focus }) {
     ]
   });
 }
-var hasActionControl = (item) => item.actions.length > 0;
+var hasActionControl = (item) => rowActions(item.actions).length > 0;
 var showsActions = (item, rail, open) => !rail || laneOf(item) === "needs_you" && !open;
 function headTakesReveal(item, rail, open) {
   if (rail && open)
@@ -11661,7 +11663,7 @@ function ItemActions({ ctx, item, rail, focus }) {
   const target = rail ? item.title : undefined;
   return /* @__PURE__ */ jsx42("div", {
     className: "fc2-item-act",
-    children: item.actions.map((a, i) => /* @__PURE__ */ jsx42(ActionControl, {
+    children: rowActions(item.actions).map((a, i) => /* @__PURE__ */ jsx42(ActionControl, {
       ctx,
       action: a,
       density,
@@ -13397,7 +13399,7 @@ function SpecialistStage({ workstream, unit, review, ...p }) {
 }
 var strayActions = (unit, item) => {
   const shown = new Set((item?.actions ?? []).map((a) => a.kind));
-  return (unit.actions ?? []).filter((a) => a.enabled && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind));
+  return rowActions(unit.actions ?? []).filter((a) => a.enabled && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind));
 };
 var stackItem = (item) => item !== undefined && laneOf(item) === "needs_you" ? item : undefined;
 function NeedLine({ unit, item }) {

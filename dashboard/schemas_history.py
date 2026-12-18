@@ -1,4 +1,5 @@
-# The additive /v2 retry-history wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like it).
+# The additive /v2 retry-history and Retry-limit wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like
+# it): a Unit's served `retry_limit` step (Design §8.1) and the `POST /retry-decision` result are at the end.
 #
 # Never imported: `dashboard/schemas.py` is loaded by file path, so it runs this file in its own namespace after its
 # shared bases (``_Wire``, ``_FINITE_WIRE``, ``StageStatusV2``, ``ToneV2``, ``_non_blank_text``) and before the models
@@ -57,3 +58,53 @@ class CardV2(_Wire):
 class RoundV2(_Wire):
     index: int; started_ms: Optional[int]; ended_ms: Optional[int]; duration_seconds: Optional[int]
     verdicts: dict[str, str]; cards: list[CardV2]; mechanical: Optional[MechanicalRoundV2] = None  # the round's governing receipt; absent from an older backend
+
+
+RetryOutcomeV2 = Literal["complete_fix", "different_approach", "spec_conflict", "verification_problem"]
+RetryLimitStateV2 = Literal["verify", "not_started", "assessment", "owner_decision", "build_allowed", "amendment",
+                            "stopped"]
+_DECIDED = ("build_allowed", "amendment", "stopped")
+_NO_CARD = ("verify", "not_started")
+
+
+class RetryLimitV2(_Wire):  # the served step: state words (<= 40) and one sentence (<= 160), composed by the server
+    state: RetryLimitStateV2; status: StageStatusV2; label: str = Field(max_length=40); sentence: str = Field(max_length=160)
+    featured: bool  # true while this step is what the Unit waits on
+    _text = field_validator("label", "sentence")(staticmethod(_non_blank_text))
+
+
+class RetryInventoryItemV2(_Wire):  # one fix-inventory row, each text field scrubbed and capped at 240 characters
+    finding_ids: list[str] = Field(min_length=1); location: str = Field(max_length=240)
+    violation: str = Field(max_length=240); fix: str = Field(max_length=240)
+
+
+class RetryAssessmentV2(_Wire):  # outcome, why, recommendation and inventory only from a valid handoff
+    card: CardV2; after_round: Optional[int] = Field(ge=1); outcome: Optional[RetryOutcomeV2]; outcome_label: Optional[str]
+    why: Optional[str] = Field(max_length=600); recommendation: Optional[str] = Field(max_length=600)
+    inventory: list[RetryInventoryItemV2] = Field(max_length=12); text_truncated: bool  # anything was cut
+
+    @model_validator(mode="after")
+    def _result(self) -> "RetryAssessmentV2":
+        return _ensure(self, (self.outcome is None) == (self.outcome_label is None) == (self.recommendation is None)
+                       and (self.outcome is not None or (self.why is None and not self.inventory)),
+                       "outcome, its label, why, recommendation and inventory are served together, from a valid result")
+
+
+class RetryDecisionV2(_Wire):  # the governing owner decision (Decision Trail row)
+    id: str; choice: RetryOutcomeV2; choice_label: str; why: str = Field(max_length=4000); decided_ms: Optional[int]
+
+
+class RetryLimitDetailV2(RetryLimitV2):  # the detail adds the assessment, the decision and the amendment Card
+    assessment: Optional[RetryAssessmentV2]; decision: Optional[RetryDecisionV2]; amendment: Optional[CardV2]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "RetryLimitDetailV2":
+        decided, carded = self.state in _DECIDED, self.state not in _NO_CARD
+        return _ensure(self, (self.decision is not None) == decided and (self.assessment is not None or not carded
+                       and self.assessment is None) and (self.amendment is None or decided),
+                       "decision iff a decided state; no assessment before its Card; an amendment only after a decision")
+
+
+class RetryDecisionResponseV2(_Wire):  # `POST /retry-decision` 201: the one recorded human decision
+    ok: Literal[True]; decision_id: str; choice: RetryOutcomeV2; assessment_card_id: str; workstream: str
+    unit: Optional[str] = None  # the explicit Unit; absent for the implicit one

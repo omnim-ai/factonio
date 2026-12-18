@@ -7,7 +7,7 @@
 // the Inspector.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
-import { actionId } from '../../api/actions'
+import { actionId, rowActions } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { gateHref, inspectorHref, specialistsHref } from '../../api/routes'
@@ -300,7 +300,7 @@ function SpecialistStage({ workstream, unit, review, ...p }: SpecialistProps) {
 /** Enabled served unit actions that neither the need item nor a stage detail already renders. */
 const strayActions = (unit: UnitDetailV2, item: InboxItemV2 | undefined): ActionV2[] => {
   const shown = new Set((item?.actions ?? []).map(a => a.kind))
-  return (unit.actions ?? []).filter(a => a.enabled && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind))
+  return rowActions(unit.actions ?? []).filter(a => a.enabled && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind))
 }
 
 interface NeedProps { ctx: PluginContext; unit: UnitDetailV2; item: InboxItemV2 | undefined }

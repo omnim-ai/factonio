@@ -192,6 +192,7 @@ class WorkstreamFacts:
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
     runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
+    retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
 
     @cached_property
     def evidence(self) -> UnitEvidence:
@@ -588,7 +589,8 @@ def settled_cards(units: Sequence[Mapping[str, Any]], snapshots: Any) -> set[int
 
 MERGE_STATE_LABELS: dict[str, str] = dict(taxonomy.MERGE_STATES)
 UNIT_BADGES: tuple[str, ...] = ("Queued", "Building", "Verifying", "Rejected", "Inconclusive", "Blocked", "Needs reply",
-                                "Ready to publish", "Checking", "Held", "Ready to merge", "Merged", "Closed")
+                                "Ready to publish", "Checking", "Held", "Ready to merge", "Merged", "Closed",
+                                "Assessing", "Amending")  # the last two: a running Retry assessment / amendment Card
 UNIT_ACTIVITIES: tuple[str, ...] = ("needs_you", "attention", "running", "waiting", "queued", "merged", "closed")
 _KEPT_BADGES = frozenset(UNIT_BADGES[:8])  # served as `build_unit` decided them; every other word is remapped
 _BADGE_TONES = {"Merged": "ok", "Closed": "muted", "Checking": "info", "Held": "warn", "Ready to merge": "info",
@@ -633,11 +635,13 @@ def unit_word(badge: Any, tone: Optional[str], state: str, change_state: Optiona
 
 
 def unit_activity(unit: Mapping[str, Any]) -> str:
-    """The served unit's coarse `UNIT_ACTIVITIES` code: ``merged``, ``needs_you`` (a needs-you ``need``, a
-    publishable or needs-input unit), then the live unit ``state`` (``attention``, ``running`` for running or waiting
+    """The served unit's coarse `UNIT_ACTIVITIES` code: ``merged``, ``waiting`` at a stopped Retry limit,
+    ``needs_you`` (a needs-you ``need``, a publishable or needs-input unit), then the live unit ``state`` (``attention``, ``running`` for running or waiting
     on CI, ``queued``) over a ``closed`` unmerged Change, else ``waiting`` (verified or countersigned, not merged)."""
     if unit["merge_state"] == "merged":
         return "merged"
+    if (unit.get("retry_limit") or {}).get("state") == "stopped":
+        return "waiting"  # the owner chose a verification fix: no Build follows, nothing is asked of them
     if unit["need"] is not None or unit["state"] in ("human", "needs_input"):
         return "needs_you"
     if live := _STATE_ACTIVITY.get(str(unit["state"])):
