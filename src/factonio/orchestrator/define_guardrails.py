@@ -5,7 +5,7 @@ declared outputs before `kanban_complete`.
 Core: `define_card_from_row`, `define_handoff_failures`, `handoff_message`, `copy_matches` and the `role_drift_*`
 formatters are pure. Shell: `load_define_card` reads the Card row once per process (read-only),
 `registered_root_files` reads each registered Repository's root files once per process, `read_handoff_state` reads
-the declared output paths and `role_drift_findings` walks the Card's directories and runs read-only `git status`.
+the declared outputs and `promise_approval` rows, `role_drift_findings` walks the Card's dirs and runs `git status`.
 """
 
 from __future__ import annotations
@@ -30,10 +30,11 @@ from ..foundation.store_kanban import (
     task_workstream,
 )
 from ..foundation.vocabulary import SPEC_MODES, contains_holdout_reference
-from ..verification.panel import classify_phase, parse_arena_tag, parse_workstream_mode
+from ..verification.panel import classify_phase, parse_arena_tag, parse_unit_slug, parse_workstream_mode
 from ..verification.panel_parts.stamps import card_header_block, parse_json_list
-from ..verification.retry_assessment import parse_amendment_reason, parse_promise_digest, promise_changed_failures
+from ..verification.retry_assessment import AmendmentStamps, amendment_stamps, promise_changed_failures
 from ..verification.use_cases import USE_CASE_SHAPE, has_use_cases
+from .guards import promise_approval_recorded
 
 INVESTIGATE_MODE = "investigate"
 DEFINE_SKILL = "factonio:define"
@@ -90,8 +91,9 @@ class DefineCard:
     acceptance_path: Optional[Path]
     scenario_dir: Optional[Path]
     report_path: Optional[Path]
-    amendment: Optional[str] = None  # the `- Amendment:` reason of an amendment Card
-    promise_digest: Optional[str] = None  # its `- Promise digest:` stamp
+    amendment_stamped: bool = False  # the header carries any amendment stamp line (`amendment_stamps`)
+    amendment: Optional[AmendmentStamps] = None  # its well-formed stamps; None when stamped ones fail closed
+    unit: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,7 @@ class HandoffState:
     acceptance_text: Optional[str]
     report_ok: bool
     scenario_entries: tuple[tuple[str, str], ...]
+    promise_approved: bool = False  # the owner approved this amendment Card's promise change (`promise_approved`)
 
 
 def declared_outputs(body: Any) -> dict[str, Optional[Path]]:
@@ -125,6 +128,7 @@ def define_card_from_row(row: Mapping[str, Any], *, scratch_root: Path) -> Optio
     mode_info = parse_workstream_mode(row)
     outputs = declared_outputs(row.get("body"))
     workspace = row.get("workspace_path")
+    stamped, stamps = amendment_stamps(row.get("body"))
     return DefineCard(
         card_id=card_id,
         workstream=task_workstream(row),
@@ -137,8 +141,9 @@ def define_card_from_row(row: Mapping[str, Any], *, scratch_root: Path) -> Optio
         acceptance_path=outputs.get(ACCEPTANCE_LABEL),
         scenario_dir=outputs.get(SCENARIO_LABEL),
         report_path=outputs.get(REPORT_LABEL),
-        amendment=parse_amendment_reason(row.get("body")),
-        promise_digest=parse_promise_digest(row.get("body")),
+        amendment_stamped=stamped,
+        amendment=stamps,
+        unit=parse_unit_slug(row.get("body")),
     )
 
 
@@ -252,7 +257,8 @@ def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str,
             "report_missing: the investigation report is missing or empty at the Investigation report path.",)
     assert card.scenario_dir is not None  # narrowed by _undeclared
     failures = _spec_failures(card.scenario_dir, state)
-    failures += promise_changed_failures(card.amendment, card.promise_digest, state.spec_text)
+    failures += promise_changed_failures(card.amendment_stamped, card.amendment, state.spec_text,
+                                         approved=state.promise_approved)
     if state.acceptance_text is None:
         failures.append("acceptance_missing: acceptance.md is missing or empty at the Acceptance Contract output path.")
     else:
@@ -342,6 +348,7 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
         acceptance_text=_read_text(card.acceptance_path),
         report_ok=_nonempty_readable(card.report_path),
         scenario_entries=_scan_scenarios(card.scenario_dir),
+        promise_approved=promise_approval_recorded(card.card_id, card.workstream, card.unit, card.amendment),
     )
 
 

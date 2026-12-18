@@ -260,7 +260,7 @@ The Dashboard/API scrub any string naming a restricted scenario path or term to 
 
 ## Amendment Cards (long form)
 
-An `[amend]` Card (`- Amendment:` stamp) amends the outputs it declares; its hidden scenario directory is the Unit's. With a `- Promise digest:` stamp, `kanban_complete` is refused with `promise_changed` unless the `## Goals and acceptance criteria` and `## Non-goals` of `spec.md` keep that digest (trailing whitespace aside). A promise that must change goes to the owner (`needs_input`), who approves it by recording `spec_conflict` on the assessment. Complete as §4 with the whole Task DAG's `planned_units`.
+An `[amend]` Card (`- Amendment:` stamp) amends the outputs it declares; its hidden scenario directory is the Unit's. With a `- Promise digest:` stamp, `kanban_complete` is refused with `promise_changed` unless the `## Goals and acceptance criteria` and `## Non-goals` of `spec.md` keep that digest (trailing whitespace aside). A promise that must change goes to the owner (`needs_input`), who approves it for this Card only (`retry-decision --approve-promise <card_id>`); duplicated or malformed stamps never hand off. Complete as §4 with the whole Task DAG's `planned_units`.
 
 ## Error handling (long form)
 

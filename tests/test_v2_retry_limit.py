@@ -21,7 +21,9 @@ from factonio.projections import memo  # noqa: E402
 from factonio.projections import retry_limit as rl  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
-from tests.test_retry_limit import REVIEW, _cards, _complete, _db, _full_fix, _rows, at_limit, item  # noqa: E402
+from tests.test_retry_limit import (  # noqa: E402
+    REVIEW, _cards, _complete, _db, _full_fix, _rows, amendment_card, at_limit, item,
+)
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
 SLUG = REPO.replace("/", "-")
@@ -373,10 +375,7 @@ class TestDecidedStates(unittest.TestCase):
             limit = api.unit()["retry_limit"]
             self.assertEqual((limit["state"], limit["label"], limit["amendment"]),
                              ("amendment", "You chose: a Specification change", None))
-            amend = card("t_am", "build", 20, status="todo")
-            amend.update(title="[define] [amend] x", skills=json.dumps(["factonio:define"]),
-                         body=f"## Factonio Define Card\n- Amendment for decision: `{decision_id}`\n\n## Brief\nx\n")
-            _seed([amend], {})
+            _seed([amendment_card(decision_id, "spec_conflict")], {})
             _set("t_am", "running", started=1_790_000_100.0)
             unit = api.unit()
             self.assertEqual((unit["badge"], unit["state"], unit["tone"], unit["live_anchors_ms"]),

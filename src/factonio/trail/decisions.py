@@ -87,8 +87,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
     "countersign_rejection", "countersign_specialist",
     # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
-    # `retry-decision` CLI / approval-gated `factonio_record_retry_decision`; the Retry-limit Card spawns.
-    "update_specialist_policy", "retry_limit_decision", "spawn_assessment", "spawn_amendment",
+    # `retry-decision` CLI (also `--approve-promise`) / approval-gated `factonio_record_retry_decision`; Card spawns.
+    "update_specialist_policy", "retry_limit_decision", "promise_approval", "spawn_assessment", "spawn_amendment",
     # Owner-only: written by `hermes factonio harness approve --accept-journey-loosening`, never by an agent tool.
     JOURNEY_ACCEPTANCE_DECISION,
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).

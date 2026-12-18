@@ -20,7 +20,10 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   governing ``different_approach`` / ``spec_conflict`` decision, a ``scenario_fix`` an open non-code ledger finding.
   ``approach`` and ``scenario_fix`` Cards carry the `promise_digest` of the Specification's promise (Goals and
   Non-goals), which the Define handoff gate compares with the amended ``spec.md``.
-- **Stamps** are read only from `card_header_block`, so text below the header can never forge one.
+- **Promise approval** (`promise_approved`): the owner's ``promise_approval`` row authorizes exactly one amendment
+  Card (id, Workstream, Unit, stamped digest) to hand off a changed promise, and nothing else.
+- **Stamps** are read only from `card_header_block`, so text below the header can never forge one; a header whose
+  amendment stamps are duplicated or malformed fails closed (`amendment_stamps`).
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ import hashlib
 import json
 import re
 import shlex
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import ASSESS_PHASE, contains_holdout_reference
 from .findings_ledger import GROUP_OPEN_CODE, LEDGER_HEADING, WITHHELD_BARRIER
@@ -57,7 +60,12 @@ DIGEST_REASONS: tuple[str, ...] = ("approach", "scenario_fix")
 _REASON_CHOICE = {"approach": "different_approach", "spec_conflict": "spec_conflict"}
 _AMENDMENT_REASON_RE = re.compile(rf"^- Amendment: `({'|'.join(AMENDMENT_REASONS)})`[ \t]*$", re.MULTILINE)
 _PROMISE_DIGEST_RE = re.compile(r"^- Promise digest: `([0-9a-f]{64})`[ \t]*$", re.MULTILINE)
+# Any amendment stamp line, well formed or not: a header carrying one is an amendment Card's, whatever it parses to.
+_AMENDMENT_LABEL_RE = re.compile(r"^- (?:Amendment|Amendment for decision|Promise digest):", re.MULTILINE)
 NON_GOALS_TITLE = "Non-goals"
+PROMISE_APPROVAL_DECISION = "promise_approval"
+PROMISE_APPROVAL_SURFACE = ("`hermes factonio retry-decision <repo> --workstream W [--unit U] --approve-promise "
+                            "<amendment card_id> --why <text> --confirm`")
 
 
 # --- Trusted header stamps ---------------------------------------------------------------------------------------
@@ -154,11 +162,22 @@ def assessment_stamps(body: Any) -> tuple[Optional[str], Optional[str], Optional
     return _one(REPO_LINE_RE, body), _one(_WORKSTREAM_RE, body), parse_unit_slug(body)
 
 
-def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]]) -> bool:
-    """Does a ``done`` Card carry ``decision``'s ``- Amendment for decision:`` stamp?"""
-    return decision is not None and any(
-        isinstance(t, Mapping) and str(t.get("status") or "").strip().lower() == "done"
-        and parse_amendment_stamp(t.get("body")) == decision["id"] for t in tasks)
+def bound_amendments(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], workstream: str,
+                     unit: Optional[str]) -> list[dict[str, Any]]:
+    """The Define amendment Cards of ``tasks`` stamped for exactly ``decision``, its reason, ``workstream`` and
+    ``unit`` (`amendment_binding_failures`), in Kanban Card order."""
+    reason = next((r for r, c in _REASON_CHOICE.items() if decision and c == decision["choice"]), None)
+    if decision is None or reason is None:
+        return []
+    return board_order([t for t in tasks if isinstance(t, Mapping) and not amendment_binding_failures(
+        t, workstream=workstream, unit=unit, reason=reason, decision_id=decision["id"])])
+
+
+def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], workstream: str,
+                   unit: Optional[str]) -> bool:
+    """Is one of ``decision``'s `bound_amendments` ``done``?"""
+    return any(str(t.get("status") or "").strip().lower() == "done"
+               for t in bound_amendments(tasks, decision, workstream, unit))
 
 
 def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
@@ -405,21 +424,63 @@ def parse_promise_digest(body: Any) -> Optional[str]:
     return _one(_PROMISE_DIGEST_RE, body)
 
 
+class AmendmentStamps(NamedTuple):
+    reason: str
+    decision_id: Optional[str]
+    digest: Optional[str]
+
+
+def amendment_stamps(body: Any) -> tuple[bool, Optional[AmendmentStamps]]:
+    """``(stamped, stamps)``: ``stamped`` when the trusted header carries any amendment stamp line; ``stamps`` only
+    when those lines are exactly one well-formed set (each label once, the reason with exactly the decision and the
+    digest it needs), else ``None``: a duplicated, malformed or inconsistent set fails closed."""
+    found = len(_AMENDMENT_LABEL_RE.findall(card_header_block(body)))
+    if not found:
+        return False, None
+    reason = parse_amendment_reason(body)
+    stamps = AmendmentStamps(reason or "", parse_amendment_stamp(body), parse_promise_digest(body))
+    present = (stamps.decision_id is not None, stamps.digest is not None)
+    if reason is None or found != 1 + sum(present) or present != (reason in _REASON_CHOICE, reason in DIGEST_REASONS):
+        return True, None
+    return True, stamps
+
+
 def amendment_stamp_lines(reason: str, decision_id: Optional[str], digest: Optional[str]) -> str:
-    """The amendment header lines; ``ValueError`` unless each parses back and the reason carries exactly the decision
-    (``approach`` / ``spec_conflict``) and the digest (``approach`` / ``scenario_fix``) it needs."""
+    """The amendment header lines; ``ValueError`` unless they parse back (`amendment_stamps`) as exactly the reason
+    with the decision (``approach`` / ``spec_conflict``) and the digest (``approach`` / ``scenario_fix``) it needs."""
     lines = (f"- Amendment: `{reason}`\n" + (f"- Amendment for decision: `{decision_id}`\n" if decision_id else "")
              + (f"- Promise digest: `{digest}`\n" if digest else ""))
-    parsed = (parse_amendment_reason(lines), parse_amendment_stamp(lines), parse_promise_digest(lines))
-    needs = (reason in _REASON_CHOICE, reason in DIGEST_REASONS)
-    if parsed != (reason, decision_id, digest) or needs != (decision_id is not None, digest is not None):
+    parsed = amendment_stamps(lines)
+    if parsed != (True, (reason, decision_id, digest)):
         raise ValueError(f"amendment stamps for {reason!r} do not parse back: {parsed!r}")
     return lines
 
 
-def amendment_idempotency_key(workstream: str, unit: Optional[str], decision_id: str) -> str:
-    """One amendment Card per owner decision: the Workstream, the Unit (``-``: implicit) and the decision id."""
-    return f"spawn-amendment:{workstream}:{unit or '-'}:{decision_id}"
+def amendment_idempotency_key(workstream: str, unit: Optional[str], decision_id: Optional[str],
+                              client_key: Optional[str] = None) -> Optional[str]:
+    """The replay key of an amendment Card, always scoped to its Workstream and Unit (``-``: implicit): one Card per
+    owner decision, or per ``client_key`` of a ``scenario_fix`` (``None`` without either: no replay)."""
+    scope = f"spawn-amendment:{workstream}:{unit or '-'}"
+    if decision_id is not None:
+        return f"{scope}:{decision_id}"
+    return None if client_key is None else f"{scope}:scenario_fix:{client_key}"
+
+
+def amendment_binding_failures(card: Optional[Mapping[str, Any]], *, workstream: str, unit: Optional[str],
+                               reason: str, decision_id: Optional[str]) -> list[str]:
+    """Why ``card`` is not the Define amendment Card of ``reason`` (and ``decision_id``) for ``unit`` in
+    ``workstream``: its trusted header must be stamped for exactly them (``[]``: it binds)."""
+    if card is None:
+        return [f"no Card of Workstream {workstream}"]
+    body = card.get("body")
+    out = [] if classify_phase_from_card(card) == "define" else [f"{card.get('id')} is no Define Card"]
+    stamps = amendment_stamps(body)[1]
+    got = (_one(_WORKSTREAM_RE, body), parse_unit_slug(body), stamps.reason if stamps else None,
+           stamps.decision_id if stamps else None)
+    if got != (workstream, unit, reason, decision_id):
+        out.append(f"{card.get('id')} is stamped for Workstream {got[0]!r}, Unit {got[1]!r}, amendment {got[2]!r} "
+                   f"and decision {got[3]!r}, not {workstream!r}, {unit!r}, {reason!r}, {decision_id!r}")
+    return out
 
 
 def amendment_refusal(reason: Any, decision: Optional[Mapping[str, Any]], open_non_code_ids: Sequence[str]
@@ -463,19 +524,57 @@ def promise_digest(spec_text: str) -> Optional[str]:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def promise_changed_failures(reason: Optional[str], stamped: Optional[str], spec_text: Optional[str]) -> list[str]:
-    """The Define handoff's ``promise_changed`` line when an amendment Card stamped with a promise digest (or whose
-    ``reason`` needs one) hands off a ``spec.md`` whose promise differs, or cannot be compared; ``[]`` otherwise."""
-    if spec_text is None or (stamped is None and reason not in DIGEST_REASONS):
+def promise_approval_failures(card: Optional[Mapping[str, Any]], *, repo_full: str, workstream: str,
+                              unit: Optional[str]) -> list[str]:
+    """Why the owner cannot approve a promise change for ``card`` (``[]``: they can): it must be a not yet ``done``
+    Define amendment Card of ``repo_full`` / ``workstream`` / ``unit`` whose well-formed stamps carry a promise
+    digest (a ``spec_conflict`` amendment needs no approval)."""
+    if card is None:
+        return [f"no Card of Workstream {workstream}"]
+    stamps = amendment_stamps(card.get("body"))[1]
+    if stamps is None or stamps.digest is None:
+        return [f"{card.get('id')} is no amendment Card with one well-formed promise digest stamp"]
+    out = amendment_binding_failures(card, workstream=workstream, unit=unit, reason=stamps.reason,
+                                     decision_id=stamps.decision_id)
+    if _one(REPO_LINE_RE, card.get("body")) != repo_full:
+        out.append(f"{card.get('id')} is not stamped for Repository {repo_full!r}")
+    if str(card.get("status") or "").strip().lower() in ("done", "archived"):
+        out.append(f"{card.get('id')} has already handed off (status {card.get('status')!r})")
+    return out
+
+
+def promise_approved(rows: Sequence[Any], *, card_id: str, workstream: str, unit: Optional[str],
+                     digest: Optional[str]) -> bool:
+    """Does an owner ``promise_approval`` row bind to exactly this amendment Card: its id, Workstream, Unit and the
+    promise digest it is stamped with?"""
+    want = {"schema": 1, "amendment_card_id": card_id, "workstream": workstream, "unit": unit, "promise_digest": digest}
+    return digest is not None and any(
+        isinstance(r, Mapping) and r.get("decision") == PROMISE_APPROVAL_DECISION and r.get("card_id") == card_id
+        and isinstance(r.get("evidence"), Mapping) and {k: r["evidence"].get(k) for k in want} == want for r in rows)
+
+
+def promise_changed_failures(stamped: bool, stamps: Optional[AmendmentStamps], spec_text: Optional[str], *,
+                             approved: bool) -> list[str]:
+    """The Define handoff's amendment lines (`amendment_stamps`): ``amendment_stamps_invalid`` for a stamped Card
+    whose stamps fail closed, ``promise_changed`` when a digest-stamped Card hands off a ``spec.md`` whose promise
+    differs or cannot be compared, unless the owner ``approved`` this Card's promise change; ``[]`` otherwise."""
+    if not stamped:
+        return []
+    if stamps is None:
+        return ["amendment_stamps_invalid: the Card header's `- Amendment:`, `- Amendment for decision:` or "
+                "`- Promise digest:` stamps are duplicated, malformed or inconsistent, so the promise cannot be checked. "
+                "Call kanban_block with kind \"needs_input\"; this Card cannot hand off."]
+    if spec_text is None or stamps.digest is None or approved:
         return []
     try:
-        kept = stamped is not None and promise_digest(spec_text) == stamped
+        kept = promise_digest(spec_text) == stamps.digest
     except ImportError:  # fail closed: without the CommonMark parser the promise cannot be compared
         kept = False
     return [] if kept else [
         "promise_changed: spec.md's `## Goals and acceptance criteria` or `## Non-goals` differ from the promise this "
         "amendment Card was stamped with (or cannot be compared). Changing promised behaviour needs the owner's "
-        "approval: restore them, or call kanban_block with kind \"needs_input\" asking the owner to approve it."]
+        "promise approval for this Card: restore them, or call kanban_block with kind \"needs_input\" asking the "
+        f"owner to approve it with {PROMISE_APPROVAL_SURFACE}."]
 
 
 def _folded(value: Any) -> str:
@@ -488,8 +587,14 @@ def _promise_rule(reason: str) -> str:
                 "Non-goals only as far as the owner's why requires.")
     return ("Promised behaviour stays unchanged: `kanban_complete` is refused with `promise_changed` unless the "
             "`## Goals and acceptance criteria` and `## Non-goals` of spec.md keep the promise digest above. When the "
-            "promise must change, call `kanban_block` with kind `needs_input`: the owner approves that by recording "
-            "`spec_conflict` on the assessment.")
+            "promise must change, call `kanban_block` with kind `needs_input`: the owner approves it for this Card "
+            f"only with {PROMISE_APPROVAL_SURFACE}.")
+
+
+def _continuation(reason: str) -> str:
+    if reason == "scenario_fix":
+        return "A `scenario_fix` amendment unlocks no Build; no new Workstream."
+    return "Build continues on the Current Change; no new Workstream."
 
 
 def _decision_section(decision: Optional[Mapping[str, Any]], assessment: Mapping[str, Any]) -> str:
@@ -528,7 +633,7 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
         "## Amendment\n"
         "Follow the Amendment section of `factonio:define`: amend the existing Specification, Acceptance Contract and "
         "this Unit's hidden scenarios (paths above) together so they stay consistent with each other, and keep every "
-        f"other Unit's content. {_promise_rule(h['reason'])} Build continues on the Current Change; no new Workstream. "
+        f"other Unit's content. {_promise_rule(h['reason'])} {_continuation(h['reason'])} "
         "Complete as §4, with `planned_units` counting the whole Task DAG.\n\n"
         f"{_decision_section(decision, assessment)}"
         f"## Brief\n{brief.strip()}\n"
