@@ -26,7 +26,7 @@ from factonio.verification.panel import summarize_unit_retries  # noqa: E402
 
 REPO = "acme/svc"
 WS = "acme-svc-ledger"
-SHA1, SHA2 = "1" * 40, "2" * 40
+SHA1, SHA2, SHA3, SHA4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
 HIDDEN = "/home/x/plugin-data/factonio/runs/ws/holdout/u1/login.md"
 SKILLS = {"build": "factonio:build", "code": "factonio:verify-code", "behavior": "factonio:verify-behavior",
           "specialist": "factonio:verify-specialist"}
@@ -1796,7 +1796,63 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                     self.assertEqual((e["evidence"][key], e["status"], report["relation"]), ("CURRENT", "open", "earlier"))
                     self.assertEqual(report["observed"]["fields"].get(key), seen)
                     if seen is None:
-                        self.assertEqual(report["observed"], {"run_id": None, "fields": {}})
+                        self.assertEqual(report["observed"], {"run_id": None, "head_sha": fl.UNSEEN_HEAD, "fields": {}})
+
+    def _revisions(self, lane: str, *, header: str = "", first: Any = SHA1, ended: int = 105, rerun: bool = True
+                   ) -> dict[str, Any]:
+        """``t_a`` run 5 (head ``first``) records ACTUAL, reader ``t_b`` run 7 (head 2…) reports it fixed, then (with
+        ``rerun``) ``t_a`` reruns as run 9 (head 3…) with CURRENT; ``header`` is ``t_a``'s extra Card header."""
+        extra = SPECIALIST.format(role="required") if lane == "specialist" else ""
+        tasks = [card("t_b1", "build", 0), card("t_a", lane, 1, header=extra + header),
+                 card("t_b", lane, 6, header=extra + "- Prior findings: `t_a#1`=code/blocking\n")]
+        def found(label: str) -> list[dict[str, Any]]:
+            return [{**CODE, **SYMPTOMS, "issue": label, "input": label}]
+
+        actual = run("reject", found("ACTUAL"), **({"head_sha": first} if first else {}))
+        runs = {"t_a": [{**actual, "id": 5, "ended_at": ended},
+                        {**run("reject", found("CURRENT"), head_sha=SHA3), "id": 9, "ended_at": 150}][:2 if rerun else 1],
+                "t_b": [{**run("pass", [], head_sha=SHA2, prior_findings=[status("t_a#1", "fixed")]), "id": 7,
+                         "ended_at": 107}]}
+        return by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))["t_a#1"]
+
+    def test_retry_evidence_history_keeps_the_earlier_runs_own_revision_beside_the_reader_and_current_heads(self):
+        key = {"code": "issue", "behavior": "input", "specialist": "issue"}
+        for lane in key:
+            with self.subTest(lane=lane):
+                before = self._revisions(lane, rerun=False)  # what a recipient got before the rerun: ACTUAL at 1…
+                self.assertEqual((before["evidence"][key[lane]], before["status"], before["head_sha"]),
+                                 ("ACTUAL", "fixed", SHA1))
+                e = self._revisions(lane)
+                report = e["status_reports"][0]
+                self.assertEqual((e["evidence"][key[lane]], e["status"], e["source"]["run_id"], e["head_sha"]),
+                                 ("CURRENT", "open", "9", SHA3))
+                self.assertEqual((report["run_id"], report["head_sha"], report["relation"]), ("7", SHA2, "earlier"))
+                seen = report["observed"]
+                self.assertEqual((seen["run_id"], seen["head_sha"], seen["fields"][key[lane]]), ("5", SHA1, "ACTUAL"))
+                text = fl.render_finding_evidence({"entries": [e]})
+                self.assertIn(f"head `{SHA3}`", text.split("- status report:")[0])
+                self.assertIn(f"`{SHA2}`: `fixed`", text)
+                self.assertIn(f"  - reported on: an earlier run of Card `t_a` (run \"5\"), not this finding's run; it "
+                              f"decides nothing for this finding\n  - earlier run head: `{SHA1}`\n", text)
+
+    def test_retry_evidence_an_earlier_runs_revision_follows_the_live_rule_and_never_borrows_another_head(self):
+        stamp = f"- Expected HEAD SHA: `{SHA4}`\n"
+        cases = {"metadata only": ({}, SHA1), "the Card's target wins": ({"header": stamp}, SHA4),
+                 "target, no metadata": ({"header": stamp, "first": None}, SHA4),
+                 "conflicting stamps fall back": ({"header": stamp + f"- Expected HEAD SHA: `{SHA2}`\n"}, SHA1),
+                 "missing": ({"first": None}, fl.NO_HEAD), "malformed": ({"first": "1" * 12}, fl.NO_HEAD),
+                 "upper-case": ({"first": "A" * 40}, "a" * 40),
+                 "conflicting stamps, no metadata": ({"header": stamp + f"- Expected HEAD SHA: `{SHA2}`\n",
+                                                      "first": None}, fl.NO_HEAD),
+                 "unknown run": ({"ended": 106}, fl.UNSEEN_HEAD)}  # tied with the reader's creation: not established
+        for lane in ("code", "behavior", "specialist"):
+            for name, (kwargs, head) in cases.items():
+                with self.subTest(lane=lane, case=name):
+                    e = self._revisions(lane, **kwargs)
+                    self.assertEqual(e["status_reports"][0]["observed"]["head_sha"], head)
+                    text = fl.render_finding_evidence({"entries": [e]})
+                    shown = f"`{head}`" if len(head) == 40 else head
+                    self.assertIn(f"  - earlier run head: {shown}\n", text)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   after the finding's Card (re-verifying the same Build counts), never by a sibling of its own panel. Fail closed: a
   Card linked to a Build older than the one the finding's Card verified (its **round**, `unit_rounds`) may set the
   finding ``open`` but never ``fixed``.
-- **Head** is the one the Verify Card was created to verify (its target stamp); Verdict metadata only fills a gap.
+- **Head**: the target stamp the Verify Card was created with, else its run's metadata (history: the earlier run's).
 - **Status** is exactly ``fixed`` or ``open`` (`_verify_status`, `_mechanical_status`); a required
   specialist's finding follows the same Card-order rule per reviewer, ``fixed`` only by that reviewer's ``pass``. A
   Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence; a stamped
@@ -62,6 +62,8 @@ EVIDENCE_HEADING = "### Finding Evidence"
 REPRO_MODES = ("checkout", "inline", "trace")
 REPRO_DETAIL_FIELDS = ("mode", "inputs", "observed", "source", "reason")
 REPRO_CONTRACT_STAMP = "- Verdict report contract: `repro_detail`"
+UNSEEN_HEAD = "unavailable: which run it saw is not established"
+NO_HEAD = "unavailable: no full head SHA in its Card's target stamp or run metadata (missing, malformed or conflicting)"
 REPRO_NOT_RECORDED = ("unavailable: not recorded (the report has no repro_detail: it predates that contract or omitted "
                       "it), so only the repro text exists and nothing was verified")
 WITHHELD_BEHAVIOR_STATUS = "[withheld: Behavior Check status text stays in its lane]"
@@ -165,7 +167,8 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
                     "verdict": verdict, "meta": meta, "run": run, "other_runs": others,
                     "created": card.get("created_at"), "prior": _card_prior(card.get("body")),
                     "round": rounds[str(card["id"])], "panel_id": panel["panel_id"] if panel else None,
-                    "head_sha": card_target_head(card.get("body")) or _full_sha(meta.get("head_sha")),
+                    "target": (target := card_target_head(card.get("body"))),
+                    "head_sha": target or _full_sha(meta.get("head_sha")),
                     "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES})
     return out
 
@@ -282,13 +285,11 @@ def _preview(text: str, finding_id: str) -> str:
 
 
 def _kind(item: Any) -> str:
-    kind = item.get("kind") if isinstance(item, Mapping) else None
-    return kind if kind in FINDING_KINDS else "code"
+    return item["kind"] if isinstance(item, Mapping) and item.get("kind") in FINDING_KINDS else "code"
 
 
 def _full_rule(item: Any, hidden: Optional[Collection[str]] = ()) -> str:
-    rule = item.get("rule") if isinstance(item, Mapping) else None
-    return _barrier(rule, hidden) if isinstance(rule, str) and rule.strip() else RULE_NOT_STATED
+    return _barrier(item["rule"], hidden) if isinstance(item, Mapping) and _nonblank(item.get("rule")) else RULE_NOT_STATED
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -378,14 +379,16 @@ def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], he
             "evidence": {"rule": rule, **fields}, "status_reports": list(reports)}
 
 
-def _observed(run: Optional[Mapping[str, Any]], lane: str, n: int, hide: Optional[Sequence[str]]) -> dict[str, Any]:
-    """Finding ``n`` of an earlier ``run`` of a ``lane`` Card, as safe fields (``None``: unknown run, no fields)."""
-    items = _findings(parse_json_dict(run.get("metadata"))) if run is not None else []
-    item = items[n - 1] if n <= len(items) else None
-    hidden = hidden_names(item, hide) if lane == "behavior" else ()
+def _observed(run: Optional[Mapping[str, Any]], source: Mapping[str, Any], n: int, hide: Optional[Sequence[str]]
+              ) -> dict[str, Any]:
+    """Finding ``n`` of an earlier ``run`` of ``source``'s Card: safe fields and that run's own head (the live rule)."""
+    meta = parse_json_dict(run.get("metadata")) if run is not None else {}
+    item = _findings(meta)[n - 1] if n <= len(_findings(meta)) else None
+    hidden = hidden_names(item, hide) if source["lane"] == "behavior" else ()
     fields = {} if run is None else {"finding": f"unavailable: that run recorded no finding {n}"} if item is None \
-        else {"rule": _full_rule(item, hidden), **_fields(lane, item, hidden)}
-    return {"run_id": None if run is None else _str_or_none(run.get("id")), "fields": fields}
+        else {"rule": _full_rule(item, hidden), **_fields(source["lane"], item, hidden)}
+    head = UNSEEN_HEAD if run is None else source["target"] or _full_sha(meta.get("head_sha")) or NO_HEAD
+    return {"run_id": None if run is None else _str_or_none(run.get("id")), "head_sha": head, "fields": fields}
 
 
 def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
@@ -403,7 +406,7 @@ def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequen
                     else "unavailable: no evidence recorded" if not _nonblank(one.get("evidence"))
                     else WITHHELD_BEHAVIOR_STATUS if v["lane"] == "behavior" else _barrier(one["evidence"]))
         relation, run = _seen(v, source)
-        observed = _observed(run, v["lane"], int(finding_id.rsplit("#", 1)[1]), restricted_names) \
+        observed = _observed(run, source, int(finding_id.rsplit("#", 1)[1]), restricted_names) \
             if relation == "earlier" else None
         out += [{"card_id": v["card_id"], "run_id": v["run_id"], "lane": v["lane"], "round": v["round"],
                  "head_sha": v["head_sha"], "status": status, "evidence": evidence, "relation": relation,
@@ -435,8 +438,7 @@ def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any
 
 
 def _receipt_evidence(row: Mapping[str, Any]) -> Mapping[str, Any]:
-    evidence = row.get("evidence")
-    return evidence if isinstance(evidence, Mapping) else {}
+    return row["evidence"] if isinstance(row.get("evidence"), Mapping) else {}
 
 
 def unit_receipts(receipts: Any, unit: Optional[str]) -> list[Mapping[str, Any]]:
@@ -476,8 +478,7 @@ def _receipt_entries(receipts: Sequence[Mapping[str, Any]], cards: Sequence[Mapp
     for position, row in enumerate(receipts):
         evidence = _receipt_evidence(row)
         errors = evidence.get("public_errors")
-        round_no = _receipt_round(row, cards, rounds, heads)
-        status = _mechanical_status(position, receipts)
+        round_no, status = _receipt_round(row, cards, rounds, heads), _mechanical_status(position, receipts)
         for n, item in enumerate(errors if isinstance(errors, list) else [], start=1):
             out.append(_entry(f"{row['id']}#{n}", "mechanical", item, round_no=round_no,
                               head_sha=_full_sha(evidence.get("head_sha")), status=status,
@@ -605,13 +606,14 @@ def _evidence_block(group: str, entry: Mapping[str, Any]) -> str:
     for r in entry["status_reports"]:  # one the selected source run did not get: say so, and what it saw instead
         lines.append(f"- status report: {_source_ref(r)}; {_revision(r['lane'], r['round'], r['head_sha'])}: "
                      f"`{r['status']}`, evidence {inert_literal(r['evidence'])}")
-        seen: Mapping[str, Any] = r.get("observed") or {"run_id": None, "fields": {}}
+        seen: Mapping[str, Any] = r.get("observed") or {"run_id": None, "head_sha": UNSEEN_HEAD, "fields": {}}
         card = f"Card `{entry['source'].get('card_id')}`"
         run = "run unknown" if seen["run_id"] is None else f"run {inert_literal(seen['run_id'])}"
         lines += [] if r.get("relation", "bound") == "bound" else [
             "  - reported on: " + (f"an earlier run of {card} ({run})" if r["relation"] == "earlier" else
                                    f"unknown: {card} recorded several reports and which one it saw is not established")
             + ", not this finding's run; it decides nothing for this finding",
+            "  - earlier run head: " + (f"`{seen['head_sha']}`" if _full_sha(seen["head_sha"]) else seen["head_sha"]),
             *(f"  - observed {inert_literal(k)}: {inert_literal(v)}" for k, v in seen["fields"].items())]
     return "\n".join(lines if entry["status_reports"] else [*lines, "- status reports: none recorded"])
 
@@ -671,9 +673,8 @@ _PRIOR_STAMP_RE = re.compile(rf"`({_FINDING_ID})`=({'|'.join(FINDING_KINDS)})/({
 
 def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> frozenset[str]:
     """The ledger lanes in which ``unit`` already has a completed (``done`` / ``archived``) Verdict."""
-    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
-    cards = board_order(unit_cards(tasks, unit))
-    return frozenset(v["lane"] for v in _verdicts(cards, runs, _round_numbers(cards)) if v["completed"])
+    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
+    return frozenset(v["lane"] for v in _verdicts(cards, runs, rounds) if v["completed"])
 
 
 def build_card_count(tasks: Any, unit: Optional[str]) -> int:
@@ -684,9 +685,8 @@ def build_card_count(tasks: Any, unit: Optional[str]) -> int:
 def recorded_findings(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> dict[str, Any]:
     """``{finding id: the finding exactly as its Verdict recorded it}`` for every Verify Card Verdict of ``unit`` (the
     same Verdicts and ids as `build_findings_ledger`, before any barrier projection: Verify lanes only)."""
-    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
-    cards = board_order(unit_cards(tasks, unit))
-    return {f"{v['card_id']}#{n}": item for v in _verdicts(cards, runs, _round_numbers(cards))
+    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
+    return {f"{v['card_id']}#{n}": item for v in _verdicts(cards, runs, rounds)
             for n, item in enumerate(_findings(v["meta"]), start=1)}
 
 

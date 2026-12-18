@@ -650,6 +650,8 @@ def _evidence(body: str) -> dict[str, dict[str, Any]]:
                 entry["reports"].append((head[len("- status report: "):], json.loads(literal)))
             elif line.startswith("  - reported on: "):
                 entry["reported_on"] = line[len("  - reported on: "):]
+            elif line.startswith("  - earlier run head: "):
+                entry["earlier_head"] = line[len("  - earlier run head: "):]
             elif line.startswith("  - observed "):
                 key, tail = _decode_after(line, "  - observed ")
                 entry.setdefault("observed", {})[key] = _decode_after(tail, ": ")[0]
@@ -1013,20 +1015,25 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
 
 
 LANE_KEY = {"code": "issue", "behavior": "input", "specialist": "issue"}
+HEADS = {label: str(n) * 40 for n, label in enumerate(("ACTUAL", "NON_GOVERNING", "RERUN", "LATER", "CURRENT"), start=5)}
 
 
 def _governing_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Per lane, source ``t_sN`` records an explicit ACTUAL (ended 104) then an outcome-only NON_GOVERNING (105); its
     reader ``t_rN`` (created after both) reports ``t_sN#1`` fixed; then the source reruns: explicit RERUN (130),
-    outcome-only LATER (131), explicit CURRENT (132). Control ``t_l``: only an outcome-only LEGACY before its reader."""
+    outcome-only LATER (131), explicit CURRENT (132). Control ``t_l``: only an outcome-only LEGACY before its reader.
+    Each run records its own head (`HEADS`; LEGACY none), the reader ``SHA_2``."""
     def finding(label: str) -> dict[str, Any]:
         return {**CODE, "issue": label, "input": label, "observed": "500", "expected": "200"}
 
     def ran(verdict: Optional[str], label: str, ended: int) -> dict[str, Any]:
-        return {**run(verdict, [finding(label)]), "ended_at": ended, **({} if verdict else {"outcome": "changes_requested"})}
+        head = {"head_sha": HEADS[label.split("-")[0]]} if label != "LEGACY" else {}
+        return {**run(verdict, [finding(label)], **head), "ended_at": ended,
+                **({} if verdict else {"outcome": "changes_requested"})}
 
     def fixed(cid: str) -> dict[str, Any]:
-        return run("pass", [], prior_findings=[{"id": f"{cid}#1", "status": "fixed", "evidence": f"tested {cid}"}])
+        return run("pass", [], head_sha=SHA_2,
+                   prior_findings=[{"id": f"{cid}#1", "status": "fixed", "evidence": f"tested {cid}"}])
 
     tasks, runs = [card("t_b1", "build", 0), card("t_b2", "build", 8)], {"t_b1": [run(head_sha=SHA_1)],
                                                                          "t_b2": [run(head_sha=SHA_2)]}
@@ -1057,10 +1064,14 @@ class TestRetryEvidenceGoverningRun(unittest.TestCase):
                 self.assertTrue(e["source"].startswith(f'Card `{cid}`, run "{runs[cid][4]}", finding 1;'), e["source"])
                 self.assertEqual(e["reported_on"], f'an earlier run of Card `{cid}` (run "{runs[cid][0]}"), not this '
                                                    "finding's run; it decides nothing for this finding")
+                self.assertTrue(e["source"].endswith(f"head `{HEADS['CURRENT']}`"), e["source"])  # three heads, apart
+                self.assertTrue(e["reports"][0][0].endswith(f"head `{SHA_2}`: `fixed`"), e["reports"])
+                self.assertEqual(e["earlier_head"], f"`{HEADS['ACTUAL']}`")
         legacy = ev["t_l#1"]
         self.assertEqual((legacy["group"], legacy["observed"]["issue"]), (fl.GROUP_OPEN_CODE, "LEGACY"))
+        self.assertEqual(legacy["earlier_head"], fl.NO_HEAD)  # none recorded: said so, never the reader's or current
         self.assertIn(f'(run "{runs["t_l"][0]}")', legacy["reported_on"])
-        for never in ("NON_GOVERNING", "LATER", "RERUN"):
+        for never in ("NON_GOVERNING", "LATER", "RERUN", HEADS["NON_GOVERNING"], HEADS["RERUN"], HEADS["LATER"]):
             self.assertNotIn(never, body)
 
     def test_retry_evidence_a_report_keeps_its_governing_run_in_a_persisted_retry(self):
