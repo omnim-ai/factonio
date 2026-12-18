@@ -419,6 +419,14 @@ export function useQueryClient() {
       }
       __rerender();
       return Promise.resolve();
+    },
+    // Like the host's: matching queries leave the cache, so their next read fetches anew.
+    removeQueries({ queryKey } = {}) {
+      const prefix = queryKey ? JSON.stringify(queryKey).slice(0, -1) : '';
+      for (const k of [...cache.keys()]) {
+        if (k.startsWith(prefix)) cache.delete(k);
+      }
+      __rerender();
     }
   };
 }

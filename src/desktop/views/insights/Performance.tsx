@@ -1,6 +1,8 @@
 import type { ChangeEvent, KeyboardEvent } from 'react'
-import { useState } from '../../api/runtime'
+import { useEffect, useRef, useState } from '../../api/runtime'
 import type { InsightsBucket, InsightsPerformance, InsightsPerformancePoint } from '../../types/api.generated'
+import { Inspect, useFocusOn } from './Inspect'
+import type { DetailApi, DetailSource } from './Inspect'
 import type { Grain, MetricRow, PerfSection, Trace } from './perf'
 import {
   PLOT, bucketX, changeText, countText, daysIn, grainOf, periodLabel, perfValue, plotTop, rowsOf, tickIndexes, tickLabel,
@@ -18,10 +20,15 @@ export interface PerformanceProps {
   readonly nowMs: number
   readonly filters: PerfFilters
   readonly onFilters: (next: PerfFilters) => void
-  /** Open the hourly view of one UTC day (`YYYY-MM-DD`); absent while already hourly. */
-  readonly onZoom: ((day: string) => void) | null
+  /** Open the hourly view of one UTC day (`YYYY-MM-DD`), saving the selection it was opened from for Back; absent while
+   * already hourly. */
+  readonly onZoom: ((day: string, origin: SavedSelection | null) => void) | null
+  /** The selection Back just restored (saved by `onZoom`), taken once; absent or null otherwise. */
+  readonly restore?: Restore | null
   /** The UTC day of the hourly view (its Back lives with the page scope), or null when not zoomed. */
   readonly day: string | null
+  /** Bucket details (`v2_insights_detail`), or null when this backend serves none: selection then only marks a period. */
+  readonly detail: DetailApi | null
 }
 
 const GRAIN_TEXT: Readonly<Record<Grain, string>> = { hourly: 'Hourly', daily: 'Daily', wide: 'Multi-day buckets' }
@@ -49,7 +56,7 @@ function Legend() {
 
 function Period({ grain, day, zoomable }: { grain: Grain; day: string | null; zoomable: boolean }) {
   return <p className="fc2-help fc2-ins-period" data-field="period">
-    {`${GRAIN_TEXT[grain]}${day === null ? '' : ` · ${day}`} · UTC · Median change against the previous period.${zoomable ? ' Select a period to view it hourly.' : ''}`}
+    {`${GRAIN_TEXT[grain]}${day === null ? '' : ` · ${day}`} · UTC · Median change against the previous period. Select a point to compare its samples${zoomable ? ' or view it hourly' : ''}.`}
   </p>
 }
 
@@ -71,7 +78,7 @@ function Marks({ points, trace, top }: { points: readonly InsightsPerformancePoi
   </g>
 }
 
-/** Arrow keys, Home and End move the selected period; the selection is shared by every plot. */
+/** Arrow keys, Home and End move the selected period (shared by every plot); Escape closes it. */
 function stepKey(key: string, sel: number | null, n: number): number | null {
   const last = n - 1
   if (key === 'Home') return 0
@@ -81,9 +88,17 @@ function stepKey(key: string, sel: number | null, n: number): number | null {
   return null
 }
 
-interface PlotProps { readonly row: MetricRow; readonly buckets: readonly InsightsBucket[]; readonly sel: number | null; readonly onSelect: (i: number) => void }
+interface PlotProps {
+  readonly row: MetricRow
+  readonly buckets: readonly InsightsBucket[]
+  readonly sel: number | null
+  readonly onSelect: (i: number, metric: string, from: Origin) => void
+  readonly onClose: () => void
+  /** Focus the plot each time this changes (the comparison it opened closed). */
+  readonly refocus: (target: string) => number | null
+}
 
-function valueText({ row, buckets, sel }: Omit<PlotProps, 'onSelect'>): string {
+function valueText({ row, buckets, sel }: Pick<PlotProps, 'row' | 'buckets' | 'sel'>): string {
   const p = sel === null ? undefined : row.series.points[sel]
   const b = sel === null ? undefined : buckets[sel]
   if (p === undefined || b === undefined) return 'No period selected'
@@ -92,17 +107,20 @@ function valueText({ row, buckets, sel }: Omit<PlotProps, 'onSelect'>): string {
 }
 
 function Plot(props: PlotProps) {
-  const { row, sel, onSelect } = props
+  const { row, sel, onClose } = props
   const points = row.series.points
   const n = points.length
   const top = plotTop(points)
+  const ref = useFocusOn<SVGSVGElement>(props.refocus(`plot:${row.view.id}`))
   if (top === null) return <p className="fc2-help fc2-ins-none" data-field="none">{row.series.state === 'unavailable' ? 'Unavailable: these measurements could not be read.' : 'No measured samples in this range.'}</p>
+  const onSelect = (i: number) => props.onSelect(i, row.view.id, 'plot')
   const onKeyDown = (e: KeyboardEvent) => {
     const next = stepKey(e.key, sel, n)
     if (next !== null) { e.preventDefault(); onSelect(next) }
+    if (e.key === 'Escape' && sel !== null) { e.preventDefault(); onClose() }
   }
   const slot = PLOT.W / n
-  return <svg className="fc2-ins-plot" viewBox={`0 0 ${PLOT.W} ${PLOT.H}`} preserveAspectRatio="none" role="slider" tabIndex={0} data-points={n}
+  return <svg ref={ref} className="fc2-ins-plot" viewBox={`0 0 ${PLOT.W} ${PLOT.H}`} preserveAspectRatio="none" role="slider" tabIndex={0} data-points={n}
     aria-label={`${row.view.label} per period`} aria-valuemin={0} aria-valuemax={n - 1} aria-valuenow={sel ?? undefined} aria-valuetext={valueText(props)} onKeyDown={onKeyDown}>
     <line key="b" className="fc2-ins-base" x1={0} x2={PLOT.W} y1={PLOT.H - PLOT.PB} y2={PLOT.H - PLOT.PB} />
     {sel === null ? null : <rect key="s" className="fc2-ins-selband" x={sel * slot} y={0} width={slot} height={PLOT.H} />}
@@ -149,33 +167,47 @@ function Row({ row, section, ...plot }: PlotProps & { section: PerfSection }) {
   </article>
 }
 
-interface SelectionProps {
+/** Where a selection was made: its comparison's Close returns focus there. */
+type Origin = 'plot' | 'table'
+
+interface ZoomProps {
   readonly bucket: InsightsBucket
   readonly nowMs: number
-  readonly onZoom: PerformanceProps['onZoom']
-  readonly onClear: () => void
+  readonly onZoom: ((day: string) => void) | null
 }
 
-/** The selected period (marked in every plot) and, from a day or a wider bucket, its hourly view. */
-function Selection({ bucket, nowMs, onZoom, onClear }: SelectionProps) {
+/** The hourly view of the selected day (or, from a wider bucket, of one of its days). */
+function ZoomPick({ bucket, nowMs, onZoom }: ZoomProps) {
   const grain = grainOf(bucket)
   const days = onZoom === null || grain === 'hourly' ? [] : daysIn(bucket, nowMs)
   const [day, setDay] = useState('')
   const chosen = days.includes(day) ? day : (days[0] ?? '')
-  return <div className="fc2-ins-selbar" data-field="selection">
-    <span key="l">{`Selected ${periodLabel(bucket)}`}</span>
-    {days.length > 1 ? <Choice key="d" name="day" label="Day to view hourly" all={null} value={chosen} choices={days} onChange={setDay} /> : null}
-    {onZoom === null || chosen === '' ? null
-      : <button key="z" type="button" className="fc2-btn fc2-btn--sm" data-action="view-hourly" onClick={() => onZoom(chosen)}>{'View hourly'}</button>}
-    <button key="c" type="button" className="fc2-btn fc2-btn--sm" data-action="clear-selection" onClick={onClear}>{'Clear'}</button>
-  </div>
+  return [
+    days.length > 1 ? <Choice key="d" name="day" label="Day to view hourly" all={null} value={chosen} choices={days} onChange={setDay} /> : null,
+    onZoom === null || chosen === '' ? null
+      : <button key="z" type="button" className="fc2-btn fc2-btn--sm" data-action="view-hourly" onClick={() => onZoom(chosen)}>{'View hourly'}</button>,
+  ]
 }
 
 const cell = (row: MetricRow, i: number, field: 'median' | 'p90') => perfValue(row.series.unit, row.series.points[i]?.[field])
 
-function PerfTable({ rows, buckets }: { rows: readonly MetricRow[]; buckets: readonly InsightsBucket[] }) {
+interface TableProps {
+  readonly rows: readonly MetricRow[]
+  readonly buckets: readonly InsightsBucket[]
+  readonly onSelect: PlotProps['onSelect']
+  readonly refocus: PlotProps['refocus']
+}
+
+/** A period's median in the table: the button that selects that point (focused again when its comparison closes). */
+function MedianCell({ row, i, label, onSelect, refocus }: Omit<TableProps, 'rows' | 'buckets'> & { row: MetricRow; i: number; label: string }) {
+  const ref = useFocusOn<HTMLButtonElement>(refocus(`cell:${row.view.id}:${i}`))
+  return <button ref={ref} type="button" className="fc2-btn fc2-btn--sm fc2-btn--ghost fc2-ins-cell" data-action="inspect" aria-label={`Compare ${row.view.label}, ${label}`}
+    onClick={() => onSelect(i, row.view.id, 'table')}>{cell(row, i, 'median')}</button>
+}
+
+function PerfTable({ rows, buckets, ...act }: TableProps) {
   return <table className="fc2-ins-table" data-table="performance">
-    <caption key="c" className="fc2-sr-only">{'Performance per UTC period: median, P90 and sample count of each measurement'}</caption>
+    <caption key="c" className="fc2-sr-only">{'Performance per UTC period: median, P90 and sample count of each measurement; select a median to compare its samples'}</caption>
     <thead key="h">
       <tr key="1"><th key="p" scope="col" rowSpan={2}>{'Period (UTC)'}</th>{rows.map(r => <th key={r.view.id} scope="colgroup" colSpan={3}>{r.view.label}</th>)}</tr>
       <tr key="2">{rows.flatMap(r => [['m', 'Median'], ['9', 'P90'], ['n', 'Samples']].map(([k, t]) => <th key={`${r.view.id}${k}`} scope="col" className="fc2-num">{t}</th>))}</tr>
@@ -184,7 +216,7 @@ function PerfTable({ rows, buckets }: { rows: readonly MetricRow[]; buckets: rea
       {buckets.map((b, i) => <tr key={String(b.start_ms)}>
         <th key="p" scope="row">{periodLabel(b)}</th>
         {rows.flatMap(r => [
-          <td key={`${r.view.id}m`} className="fc2-num">{cell(r, i, 'median')}</td>,
+          <td key={`${r.view.id}m`} className="fc2-num"><MedianCell row={r} i={i} label={periodLabel(b)} {...act} /></td>,
           <td key={`${r.view.id}9`} className="fc2-num">{cell(r, i, 'p90')}</td>,
           <td key={`${r.view.id}n`} className="fc2-num">{String(r.series.points[i]?.count ?? '—')}</td>,
         ])}
@@ -193,13 +225,13 @@ function PerfTable({ rows, buckets }: { rows: readonly MetricRow[]; buckets: rea
   </table>
 }
 
-function TableToggle({ rows, buckets }: { rows: readonly MetricRow[]; buckets: readonly InsightsBucket[] }) {
+function TableToggle(props: TableProps) {
   const [open, setOpen] = useState(false)
   return <div className="fc2-ins-sec">
     <button key="b" type="button" className="fc2-btn fc2-btn--sm" data-action="toggle-perf-table" aria-expanded={open ? 'true' : 'false'} aria-controls="fc2-ins-perf-table" onClick={() => setOpen(o => !o)}>
       {open ? 'Hide the performance table' : 'Show the performance table'}
     </button>
-    <div key="t" id="fc2-ins-perf-table" role="region" aria-label="Performance table" tabIndex={open ? 0 : undefined} hidden={!open}>{open ? <PerfTable rows={rows} buckets={buckets} /> : null}</div>
+    <div key="t" id="fc2-ins-perf-table" role="region" aria-label="Performance table" tabIndex={open ? 0 : undefined} hidden={!open}>{open ? <PerfTable {...props} /> : null}</div>
   </div>
 }
 
@@ -211,27 +243,91 @@ function WorkerHead({ perf, filters, onFilters }: Pick<PerformanceProps, 'perf' 
   </div>
 }
 
-/** Performance (served `performance`): aligned worker-run and Verification plots over the page's buckets. */
+/** The selected point: its period (by `start_ms`), the metric whose comparison is open, where it was made and a sequence. */
+interface Sel { readonly scope: string; readonly start: number; readonly metric: string; readonly from: Origin; readonly n: number }
+/** A selection saved by View hourly; only Back hands it back (as `restore`). */
+export type SavedSelection = Sel
+export interface Restore { readonly sel: SavedSelection; readonly taken: () => void }
+
+/** The point selection of one scope and period, and where its Close returns focus. Any scope change (even into or out of
+ * the hourly view), or a refresh whose buckets no longer hold the selected period, clears it, so it never reopens nor
+ * moves to another period. Only `restore` (Back) reinstates a saved selection, and only in the scope it was made in. */
+function useSelection(scope: string, buckets: readonly InsightsBucket[], restore: Restore | null) {
+  const [sel, setSel] = useState<Sel | null>(null)
+  const [back, setBack] = useState<{ readonly target: string; readonly n: number } | null>(null)
+  const seqRef = useRef(0)
+  // One focus return per Close: once its target took focus, a later (re)mounted plot or table cell never takes it again.
+  useEffect(() => { if (back !== null) setBack(null) }, [back])
+  useEffect(() => {
+    if (restore === null) return
+    restore.taken()
+    if (restore.sel.scope === scope) setSel(restore.sel)
+  }, [restore, scope])
+  const i = sel === null || sel.scope !== scope ? -1 : buckets.findIndex(b => b.start_ms === sel.start)
+  const at = sel !== null && i >= 0 ? { ...sel, i } : null
+  const drop = sel !== null && at === null
+  useEffect(() => { if (drop) setSel(null) }, [drop])
+  return {
+    at,
+    saved: (): SavedSelection | null => sel,
+    select: (j: number, metric: string, from: Origin) => {
+      const b = buckets[j]
+      if (b !== undefined) setSel({ scope, start: b.start_ms, metric, from, n: ++seqRef.current })
+    },
+    close: () => {
+      if (at !== null) setBack({ target: at.from === 'plot' ? `plot:${at.metric}` : `cell:${at.metric}:${at.i}`, n: ++seqRef.current })
+      setSel(null)
+    },
+    refocus: (target: string) => (back !== null && back.target === target ? back.n : null),
+  }
+}
+type Selection = ReturnType<typeof useSelection>
+
+const unitsOf = (perf: InsightsPerformance): Record<string, string> => Object.fromEntries(perf.series.map(s => [s.metric, s.unit]))
+
+interface GroupProps extends Pick<PerformanceProps, 'buckets' | 'nowMs'> {
+  readonly onZoom: ZoomProps['onZoom']
+  readonly rows: readonly MetricRow[]
+  readonly section: PerfSection
+  readonly selection: Selection
+  readonly source: DetailSource | null
+}
+
+/** The rows of one section, the selected metric's inline comparison right under its row. */
+function rowsWithDetail({ rows, section, selection, source, buckets, nowMs, onZoom }: GroupProps) {
+  const at = selection.at
+  const plot = { buckets, sel: at?.i ?? null, onSelect: selection.select, onClose: selection.close, refocus: selection.refocus }
+  return rows.flatMap(row => [
+    <Row key={row.view.id} row={row} section={section} {...plot} />,
+    at === null || at.metric !== row.view.id ? null
+      : <Inspect key={`${row.view.id}-detail`} view={row.view} section={section} bucket={buckets[at.i] as InsightsBucket} source={source}
+        focusToken={at.from === 'table' ? at.n : null} zoom={<ZoomPick bucket={buckets[at.i] as InsightsBucket} nowMs={nowMs} onZoom={onZoom} />} onClose={selection.close} />,
+  ])
+}
+
+/** Performance (served `performance`): aligned worker-run and Verification plots over the page's buckets; selecting a
+ * point marks its period in every plot and opens that metric's comparison inline. */
 export function Performance(props: PerformanceProps) {
-  const { perf, buckets, nowMs, onZoom } = props
-  const [sel, setSel] = useState<{ readonly scope: string; readonly i: number } | null>(null)
-  const at = sel !== null && sel.scope === props.scope && sel.i < buckets.length ? sel.i : null
-  const plot = { buckets, sel: at, onSelect: (i: number) => setSel({ scope: props.scope, i }) }
+  const { perf, buckets, detail } = props
+  const selection = useSelection(props.scope, buckets, props.restore ?? null)
+  const zoomTo = props.onZoom
+  const onZoom = zoomTo === null ? null : (day: string) => zoomTo(day, selection.saved())
+  const source: DetailSource | null = detail === null ? null : { ...detail, snapshot: perf.snapshot, units: unitsOf(perf) }
+  const group = { selection, source, buckets, nowMs: props.nowMs, onZoom }
   const workers = rowsOf(perf, 'workers')
   const checks = rowsOf(perf, 'checks')
   return <section className="fc2-ins-perf" aria-labelledby="fc2-ins-perf-h" data-grain={grainOf(buckets[0])}>
     <div key="h" className="fc2-ins-pgroup-head"><h3 key="h" id="fc2-ins-perf-h" className="fc2-ins-h">{'Performance'}</h3><Legend key="l" /></div>
-    <Period key="p" grain={grainOf(buckets[0])} day={props.day} zoomable={onZoom !== null} />
-    {at === null ? null : <Selection key="s" bucket={buckets[at] as InsightsBucket} nowMs={nowMs} onZoom={onZoom} onClear={() => setSel(null)} />}
+    <Period key="p" grain={grainOf(buckets[0])} day={props.day} zoomable={props.onZoom !== null} />
     <div key="w" className="fc2-ins-pgroup" data-section="workers">
       <WorkerHead key="h" perf={perf} filters={props.filters} onFilters={props.onFilters} />
-      {workers.map(row => <Row key={row.view.id} row={row} section="workers" {...plot} />)}
+      {rowsWithDetail({ ...group, rows: workers, section: 'workers' })}
     </div>
     {checks.length === 0 ? null : <div key="c" className="fc2-ins-pgroup" data-section="checks">
       <div key="h" className="fc2-ins-pgroup-head"><h4 key="h" className="fc2-ins-h">{'Verification'}</h4><span key="s" className="fc2-help">{'Successful Mechanical Verification receipts'}</span></div>
-      {checks.map(row => <Row key={row.view.id} row={row} section="checks" {...plot} />)}
+      {rowsWithDetail({ ...group, rows: checks, section: 'checks' })}
       <p key="n" className="fc2-help" data-field="formal-note">{'Formal hook time is part of the Mechanical wall time, never added to it.'}</p>
     </div>}
-    <TableToggle key="t" rows={[...workers, ...checks]} buckets={buckets} />
+    <TableToggle key="t" rows={[...workers, ...checks]} buckets={buckets} onSelect={selection.select} refocus={selection.refocus} />
   </section>
 }

@@ -113,11 +113,23 @@ DASHBOARD_HTML = f"""<!doctype html>
       for (let i = 0; qs.get('scene') === 'insights-refresh-error' && i < 50 && !document.querySelector('.fc2-ins .fc2-content > .fc2-note'); i++) {{
         await new Promise(r => setTimeout(r, 100));
       }}
+      // `&inspect=<metric>`: select that metric's newest point from the keyboard (its inline comparison opens) and, with
+      // `&open=1`, open its first contributor in place.
+      const plot = qs.get('inspect') && document.querySelector(`.fc2-ins-prow[data-metric="${{qs.get('inspect')}}"] .fc2-ins-plot`);
+      if (plot) {{
+        plot.focus();
+        plot.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'End', bubbles: true }}));
+        for (let i = 0; i < 50 && !document.querySelector('.fc2-ins-detail [data-action="open-contributor"]'); i++) await new Promise(r => setTimeout(r, 40));
+        if (qs.get('open') === '1') document.querySelector('.fc2-ins-detail [data-action="open-contributor"]')?.click();
+        await new Promise(r => setTimeout(r, 120));
+      }}
       // Insights: controls clipped by the view and a horizontally scrolling view or page (`fc2-ins:missing`: not rendered).
       const found = await qaOverflow(['.fc2-ins'], () => new Promise(r => setTimeout(r, 80)));
       if (!document.querySelector('.fc2-ins')) found.push('fc2-ins:missing');
       if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1) found.push('page:scroll-x');
       document.body.dataset.qaOverflow = found.join(',');
+      // Last, once nothing re-renders: the selected row at the top of the view (a re-render would reset the scroll).
+      document.querySelector(`.fc2-ins-prow[data-metric="${{qs.get('inspect')}}"]`)?.scrollIntoView({{ block: 'start' }});
     }}
     window.__ready = true;
   </script>

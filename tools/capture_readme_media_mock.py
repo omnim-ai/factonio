@@ -36,7 +36,7 @@ const LAND = v2Action({
 export const V2_CAPABILITIES = [
   'arena_evaluate', 'countersign', 'harness_approve', 'harness_audit', 'land_change', 'metrics_history', 'panel_evaluate', 'publish_change',
   'record_decision', 'refresh_gate', 'repo_settings', 'trail_audit', 'workstream_archive', 'workstream_report', 'v2_events', 'v2_inbox',
-  'v2_insights', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions',
+  'v2_insights', 'v2_insights_detail', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions',
   'v2_workstreams',
 ];
 export const V2_ATTENTION = {
@@ -342,7 +342,7 @@ export function v2Insights(query = '') {
   const legacy = { ...V2_INSIGHTS, range, repo: q.get('repo'), buckets: edges.map(qualityBucket) };
   if (q.get('performance') !== '1') return legacy;
   const scale = (PERF_PHASES[q.get('phase')] ?? 1) * (PERF_ROUTES[q.get('route')] ?? 1);
-  const series = PERF_METRICS.map((m, k) => perfSeries(m, k, edges, scale)).map((s, k) => (range === 'all' || s.median === null ? s
+  const series = PERF_METRICS.map((m, k) => detailSeries(perfSeries(m, k, edges, scale), edges, q)).map((s, k) => (range === 'all' || s.median === null ? s
     : { ...s, previous_median: round1(s.median / (1 + [8, 12, -6, 15, 4, -9, 3][k] / 100)), change_pct: [8, 12, -6, 15, 4, -9, 3][k] }));
   return { ...legacy, performance: { snapshot: `p1.${V2_NOW}.synthetic`, phase: q.get('phase'), route: q.get('route'),
     phases: Object.keys(PERF_PHASES), routes: Object.keys(PERF_ROUTES), series } };
@@ -811,7 +811,7 @@ const V2_ROUTES = {
   '/status': () => V2_STATUS, '/v2/meta/taxonomy': () => V2_TAXONOMY, '/v2/refresh': () => V2_REFRESH, '/v2/inbox': () => V2_INBOX,
   '/v2/workstreams': () => V2_WORKSTREAMS, [`/v2/workstreams/${V2_WS}`]: () => V2_WORKSTREAM_DETAIL,
   [`/v2/workstreams/${V2_WS_RATE}`]: () => V2_WORKSTREAM_DETAIL_RATE, '/v2/trail': () => V2_TRAIL,
-  '/v2/insights': v2Insights, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
+  '/v2/insights': v2Insights, '/v2/insights/detail': v2InsightsDetail, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
 };
 /** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store)
  * unless the scene answers it. */
