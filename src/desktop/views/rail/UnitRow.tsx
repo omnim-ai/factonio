@@ -12,6 +12,7 @@ import type { ChangeV2, InboxItemV2, TaxonomyResponse, UnitDetailV2, UnitSummary
 import { DashLink } from './NavLink'
 import { liveSeconds, stageId, stageLabels, stageOpenRule } from './railData'
 import { RetryLine } from './RetryLine'
+import { RetryHeadLine } from './RetryStage'
 import { domId, UnitSpine } from './UnitSpine'
 import type { StageDisclosure } from './UnitSpine'
 
@@ -128,7 +129,8 @@ const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageD
 }
 
 /**
- * A unit disclosure row rendered from the list summary alone, with line 2 and its retry line under it: a click opens
+ * A unit disclosure row rendered from the list summary alone, with line 2 and its retry line under it (closed, the
+ * served `Retry assessment` line too; open, its stage row is the step's one home): a click opens
  * or closes its Signal Spine in place and never navigates, at any width. Only the open-in-dashboard icons change the
  * main canvas; `#<n> ↗` opens the forge outside the app.
  */
@@ -148,6 +150,7 @@ export function UnitRow(p: UnitRowProps) {
     </button>
     <Line2 key="l2" ctx={p.ctx} unit={p.unit} taxonomy={p.taxonomy} href={inspectorHref(p.workstream, key, null)} current={shown} />
     <RetryLine key="rt" unit={p.unit} detail={live} />
+    {p.open ? null : <RetryHeadLine key="rl" unit={p.unit} />}
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>
       {() => (live === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
         : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} taxonomy={p.taxonomy} stages={stageDisclosure(p.disclosure, p.id, p.unit)} bodyId={bodyId} />)}

@@ -1,5 +1,6 @@
 // Build rounds and their cards: vendor chips and live / final timers from the served `active_seconds` +
 // `anchor_epoch_ms` (live = active + now − anchor, ticking on the shared 1 s card clock).
+import type { ReactNode } from 'react'
 import { useCardClock } from '../../api/clock'
 import { Badge } from '../../components/Badge'
 import { fmtDur, plural } from '../../pure/formatters'
@@ -48,23 +49,30 @@ function RoundHead({ round }: { round: RoundV2 }) {
   </div>
 }
 
-/** Rounds oldest → newest (served order), each with the cards `keep` selects. */
-export function RoundList({ rounds, keep = () => true }: { rounds: readonly RoundV2[]; keep?: (card: CardV2) => boolean }) {
-  return <ol className="fc2-rounds">
-    {rounds.map(r => <li key={String(r.index)} className="fc2-round" data-round={String(r.index)}>
-      <RoundHead key="h" round={r} />
-      <ul key="c" className="fc2-cards">{r.cards.filter(keep).map(c => <CardRow key={c.id} card={c} />)}</ul>
-    </li>)}
-  </ol>
+/** An entry that is not a round (the Retry assessment), placed just after round `after` (unknown: after the newest). */
+export interface Entry { readonly after: number | null; readonly node: ReactNode }
+
+/** Rounds oldest → newest (served order), each with the cards `keep` selects; `entry` between them. */
+export function RoundList({ rounds, keep = () => true, entry = null }: { rounds: readonly RoundV2[]; keep?: (card: CardV2) => boolean; entry?: Entry | null }) {
+  const items: ReactNode[] = rounds.map(r => <li key={String(r.index)} className="fc2-round" data-round={String(r.index)}>
+    <RoundHead key="h" round={r} />
+    <ul key="c" className="fc2-cards">{r.cards.filter(keep).map(c => <CardRow key={c.id} card={c} />)}</ul>
+  </li>)
+  if (entry !== null) {
+    const at = rounds.findIndex(r => r.index === entry.after)
+    items.splice(at < 0 ? items.length : at + 1, 0, entry.node)
+  }
+  return <ol className="fc2-rounds">{items}</ol>
 }
 
-/** Every round of the unit, oldest to newest. */
-export function RoundsHistory({ rounds }: { rounds: readonly RoundV2[] }) {
+/** Every round of the unit, oldest to newest, and its Retry assessment `entry` when one is served. */
+export function RoundsHistory({ rounds, entry = null }: { rounds: readonly RoundV2[]; entry?: Entry | null }) {
+  const counted = plural(rounds.length, 'round', 'rounds')
   return <section className="fc2-sec" aria-labelledby="fc2-hist-h" data-section="history">
     <div key="h" className="fc2-sec-head">
       <h3 key="t" id="fc2-hist-h">{'History'}</h3>
-      <span key="m" className="fc2-sec-note">{`${plural(rounds.length, 'round', 'rounds')}, oldest to newest`}</span>
+      <span key="m" className="fc2-sec-note">{`${entry === null ? counted : `${counted} and 1 Retry assessment`}, oldest to newest`}</span>
     </div>
-    {rounds.length > 0 ? <RoundList key="r" rounds={rounds} /> : <p key="r" className="fc2-help">{'No cards yet. Cards appear when Build starts.'}</p>}
+    {rounds.length > 0 || entry !== null ? <RoundList key="r" rounds={rounds} entry={entry} /> : <p key="r" className="fc2-help">{'No cards yet. Cards appear when Build starts.'}</p>}
   </section>
 }

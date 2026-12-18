@@ -2,6 +2,7 @@
 // is served) with flat stage details under their rows, in one column at every width. Build, Mechanical Verification
 // and AI Verification share one grammar: current rows (live without a click while running or in trouble), then on
 // open one hairline and the earlier rounds. Each stage row carries a 24×24 open-in-dashboard icon beside its chevron.
+// A served `retry_limit` adds the `Retry assessment` row before the Merge Gate (closed by default; no decision control).
 // Running stages, checks, lanes and reviewers carry the spinner.
 // Renders served fields and served actions only (no client tally); full logs, models and the panel re-check stay in
 // the Inspector.
@@ -10,7 +11,7 @@ import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId, rowActions } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { laneOf } from '../../api/lanes'
-import { gateHref, inspectorHref, specialistsHref } from '../../api/routes'
+import { RETRY_KIND, RETRY_STAGE, gateHref, inspectorHref, specialistsHref } from '../../api/routes'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
@@ -19,8 +20,9 @@ import { CopyCommand } from '../../components/CopyCommand'
 import { Glyph } from '../../components/Glyph'
 import { GATE_SETTLED, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
-import type { ActionV2, CheckV2, InboxItemV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
+import type { ActionV2, CheckV2, InboxItemV2, RetryLimitDetailV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
 import { DashLink, NavLink } from './NavLink'
+import { RETRY_NAME, RetryDetail, RetryLive, RetryMark, retryView, servedRetryDetail } from './RetryStage'
 import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasNonGreen, specialistView } from './Specialists'
 import { LaneRow, aiLanes, cardLane, isBuild, isVerify, newestCards } from './SpineLanes'
 import type { Tax } from './SpineLanes'
@@ -297,6 +299,17 @@ function SpecialistStage({ workstream, unit, review, ...p }: SpecialistProps) {
     chips={[]} href={specialistsHref(workstream, unit.key)} live={live} detail={detail} />
 }
 
+type RetryProps = Wiring & { workstream: string; unit: UnitDetailV2; retry: RetryLimitDetailV2; taxonomy: Tax }
+
+/** `Retry assessment`: the served label as its word and the served sentence under it, open or closed; opened, the
+ * rest of the step (`RetryDetail`). Its dashboard icon opens the Inspector's `Retry assessment` step. */
+function RetryLimitStage({ workstream, unit, retry, taxonomy, ...p }: RetryProps) {
+  const glyph = <RetryMark r={retry} label={`${RETRY_NAME} ${retry.label}`} />
+  return <StageShell {...p} code={RETRY_STAGE} label={RETRY_NAME} status={retry.status} view={{ glyph, word: retry.label, tone: retryView(retry).tone }} chips={[]}
+    href={inspectorHref(workstream, unit.key, RETRY_STAGE)} live={<RetryLive retry={retry} taxonomy={taxonomy} />}
+    detail={<RetryDetail unit={unit} retry={retry} taxonomy={taxonomy} />} />
+}
+
 /** Enabled served unit actions that neither the need item nor a stage detail already renders. */
 const strayActions = (unit: UnitDetailV2, item: InboxItemV2 | undefined): ActionV2[] => {
   const shown = new Set((item?.actions ?? []).map(a => a.kind))
@@ -312,9 +325,11 @@ const stackItem = (item: InboxItemV2 | undefined) => (item !== undefined && lane
  * The unit's served need when the pinned `Needs you` stack does not hold it (one action control per screen): one line,
  * `Action in dashboard ↗` to its gate; nothing without a need or while the stack holds it.
  */
-function NeedLine({ unit, item }: Omit<NeedProps, 'ctx'>) {
+function NeedLine({ unit, item, workstream }: Omit<NeedProps, 'ctx'> & { workstream: string }) {
   if (stackItem(item) !== undefined || !unit.need) return null
-  return <p className="fc2-u-pointer" data-id={unit.need.item_id}><NavLink href={gateHref(unit.need.item_id)}>{'Action in dashboard'}</NavLink></p>
+  // A Retry-limit decision is made in its Unit's Inspector step, never at a gate.
+  const href = unit.need.kind === RETRY_KIND ? inspectorHref(workstream, unit.key, RETRY_STAGE) : gateHref(unit.need.item_id)
+  return <p className="fc2-u-pointer" data-id={unit.need.item_id}><NavLink href={href}>{'Action in dashboard'}</NavLink></p>
 }
 
 /** Enabled served unit actions that neither the need item nor a stage detail renders, inline. */
@@ -366,12 +381,16 @@ export function UnitSpine(p: SpineProps) {
   const specialists = review === null ? null
     : <SpecialistStage key={SPECIALISTS} workstream={p.workstream} unit={p.unit} review={review} {...wiring(SPECIALISTS, review.state)} />
   const common = { ctx: p.ctx, unit: p.unit, taxonomy: p.taxonomy, workstream: p.workstream }
+  const retry = servedRetryDetail(p.unit)
+  const retryRow = retry === null ? null
+    : <RetryLimitStage key={RETRY_STAGE} workstream={p.workstream} unit={p.unit} retry={retry} taxonomy={p.taxonomy} {...wiring(RETRY_STAGE, retry.state)} />
   return <div className="fc2-u-body" id={p.bodyId}>
-    <NeedLine key="p" unit={p.unit} item={p.item} />
+    <NeedLine key="p" unit={p.unit} item={p.item} workstream={p.workstream} />
     <NeedStrip key="n" ctx={p.ctx} unit={p.unit} item={p.item} />
     <ol key="sp" className="fc2-sp" aria-label="Stages, oldest to newest">
       {p.unit.stage_flow.flatMap(s => [
         s.stage === 'merge_gate' ? specialists : null,
+        s.stage === 'merge_gate' ? retryRow : null,
         <StageRow key={s.stage} {...common} stage={s} {...wiring(s.stage, s.status)} />,
       ])}
     </ol>
