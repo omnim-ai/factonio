@@ -114,7 +114,7 @@ describe('rail', () => {
     expect(normText(row?.node)).toContain('Recommends one more Build')
   })
 
-  test('opened: the recommendation, the first four violations then a count, where you decide; no decision control on the rail', () => {
+  test('opened: the recommendation, the first four violations then a pointer, where you decide; no decision control on the rail', () => {
     serve({ ...DECIDE, assessment: ASSESSMENT, decision: null, amendment: null })
     const m = rail()
     again(m)
@@ -124,9 +124,11 @@ describe('rail', () => {
     const said = normText(row)
     expect(said).toContain('Ran after Round 2 · took 2m 13s')
     expect(said).toContain('Recommendation Authorize one narrow Build.')
-    expect(said).toContain('To fix · 5 violations')
+    expect(said).toContain('To fix Where 1.')
+    expect(said).not.toMatch(/To fix \u00b7/)
     expect(findAll(row, n => n.type === 'li' && n.props['data-clamp'] === undefined && normText(n).startsWith('Where')).length).toBe(4)
-    expect(said).toContain('1 more in the Inspector')
+    expect(said).toContain('More in the Inspector')
+    expect(said).not.toContain('1 more in the Inspector')
     expect(said).toContain('You decide in the dashboard.')
     expect(said).not.toContain('t_c1#1')
     const everywhere = again(m)
@@ -191,7 +193,9 @@ describe('Inspector', () => {
     expect(p).toContain(`Recommends one more Build. ${DECIDE.sentence}`)
     expect(p).toContain('Read The Specification, Change #571 and the 2 earlier Build briefs')
     expect(p).toContain('Why the assessment concluded this One cause explains every finding.')
-    expect(p).toContain('Fix inventory · 5 violations')
+    expect(p).toContain('Fix inventory # Where Violation Fix')
+    expect(p).not.toMatch(/Fix inventory \u00b7/)
+    expect(p).not.toContain('The list is shortened.')
     const ids = get(stagePanel(tree), n => n.type === 'button' && normText(n) === 'Finding ids')
     expect(ids.props['aria-expanded']).toBe('false')
     const hist = get(tree, byAttr('data-section', 'history'))
@@ -275,6 +279,70 @@ describe('Inspector', () => {
     m = page()
     tree = atLocation(`${INSPECT}&stage=retry_limit`, () => again(m))
     expect(normText(stagePanel(tree))).toBe('Retry assessment Reconciling. A newer step.')
+  })
+})
+
+/** The served list is capped at 12 rows (`text_truncated`); only the served sentence states the full count. */
+describe('a clipped fix inventory never shows its length as the total', () => {
+  const CLIPPED = { ...ASSESSMENT, text_truncated: true, inventory: Array.from({ length: 12 }, (_, i) => ({ finding_ids: [`t_c${i}#1`], location: `Where ${i + 1}`, violation: `Violation ${i + 1}`, fix: `Fix ${i + 1}` })) }
+  const SHORT = { ...ASSESSMENT, inventory: INVENTORY.slice(0, 2) }
+  const decided = (choice: string, choice_label: string) => ({ id: 'd1', choice, choice_label, why: 'One cause.', decided_ms: NOW - 60_000 })
+  const STATES: readonly [string, Rec, Rec][] = [
+    ['owner_decision', { ...DECIDE, sentence: 'It lists 13 violations for that Build to fix. No Build starts until you decide.', decision: null, amendment: null }, {}],
+    ['build_allowed', { state: 'build_allowed', status: 'pass', label: 'You chose: one more Build', sentence: 'This is the one Build your decision allows. It must fix all 13 listed violations.', featured: true,
+      decision: decided('complete_fix', 'One more Build'), amendment: null }, { need: null }],
+    ['amendment', { state: 'amendment', status: 'pending', label: 'You chose: a different approach', sentence: 'No Build starts until the amendment is done. It lists 13 violations.', featured: true,
+      decision: decided('different_approach', 'A different approach'), amendment: card('t_am', 'define') }, { need: null }],
+    ['stopped', { state: 'stopped', status: 'skipped', label: 'You chose: a verification fix', sentence: 'No Build follows your decision. It lists 13 violations.', featured: true,
+      decision: decided('verification_problem', 'A verification fix'), amendment: null }, { need: null }],
+  ]
+  const NOTE = 'The list is shortened. The assessment Card holds the full list. t_417e5c9f'
+  /** The opened rail row's text and the whole rail's, for `retry` served with assessment `a`. */
+  function railText(retry: Rec, a: Rec, o: Rec): [string, string] {
+    serve({ ...retry, assessment: a }, retry['state'] === 'owner_decision' ? [ITEM_ROW] : [], o)
+    const m = rail()
+    again(m)
+    toggleUnit(m)
+    fire(find(retryRow(again(m))?.node, byAttr('data-action', 'stage')))
+    const tree = again(m)
+    return [normText(retryRow(tree)?.node), normText(tree)]
+  }
+  function panelText(retry: Rec, a: Rec, o: Rec): [string, string] {
+    serve({ ...retry, assessment: a }, retry['state'] === 'owner_decision' ? [ITEM_ROW] : [], o)
+    const m = page()
+    const tree = atLocation(`${INSPECT}&stage=retry_limit`, () => again(m))
+    return [normText(stagePanel(tree)), normText(tree)]
+  }
+
+  for (const [state, retry, o] of STATES) {
+    test(`${state}: rail and Inspector say only the served 13, the Inspector says the list is shortened`, () => {
+      const [row, wholeRail] = railText(retry, CLIPPED, o)
+      expect(row).toContain(String(retry['sentence']))
+      expect(wholeRail).not.toMatch(/12 violations|\d+ more in the Inspector/)
+      if (state === 'owner_decision' || state === 'build_allowed') {
+        expect(row).toContain('To fix Where 1.')
+        expect(row).toContain('More in the Inspector')
+      } else expect(row).not.toContain('To fix')
+      const [panel, wholePage] = panelText(retry, CLIPPED, o)
+      expect(panel).toContain(String(retry['sentence']))
+      expect(panel).toContain('Fix inventory # Where Violation Fix')
+      expect(panel).toContain(NOTE)
+      expect(panel).not.toContain('Some of the assessment')
+      expect(wholePage).not.toMatch(/12 violations/)
+    })
+
+    test(`${state}: a short unclipped list has no shortened-list note and no pointer`, () => {
+      const [row] = railText(retry, SHORT, o)
+      expect(row).not.toContain('More in the Inspector')
+      const [panel] = panelText(retry, SHORT, o)
+      expect(panel).toContain('Fix inventory # Where Violation Fix 1 Where 1 Violation 1 Fix 1 2 Where 2')
+      expect(panel).not.toContain('shortened')
+    })
+  }
+
+  test('a short list the server shortened still points the rail at the Inspector', () => {
+    const [row] = railText(STATES[0]?.[1] ?? {}, { ...SHORT, text_truncated: true }, {})
+    expect(row).toContain('More in the Inspector')
   })
 })
 

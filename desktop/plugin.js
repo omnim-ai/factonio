@@ -12906,14 +12906,13 @@ function Inventory({ a }) {
   const rows = a.inventory;
   if (rows.length === 0)
     return null;
-  const more = rows.length - INVENTORY_MAX;
   return /* @__PURE__ */ jsxs42("div", {
     className: "fc2-rl-b",
     "data-part": "To fix",
     children: [
       /* @__PURE__ */ jsx49("p", {
         className: "fc2-rl-k",
-        children: `To fix · ${plural(rows.length, "violation", "violations")}`
+        children: "To fix"
       }, "k"),
       /* @__PURE__ */ jsx49("ul", {
         className: "fc2-rl-inv",
@@ -12929,9 +12928,9 @@ function Inventory({ a }) {
           })
         }, String(n)))
       }, "l"),
-      more > 0 ? /* @__PURE__ */ jsx49("p", {
+      rows.length > INVENTORY_MAX || a.text_truncated ? /* @__PURE__ */ jsx49("p", {
         className: "fc2-rl-more",
-        children: `${more} more in the Inspector`
+        children: "More in the Inspector"
       }, "m") : null
     ]
   });
@@ -14814,6 +14813,17 @@ function FixInventory({ a, id }) {
           })
         ]
       }, "t"),
+      a.text_truncated ? /* @__PURE__ */ jsxs48("p", {
+        className: "fc2-help",
+        "data-part": "truncated",
+        children: [
+          "The list is shortened. The assessment Card holds the full list. ",
+          /* @__PURE__ */ jsx55("code", {
+            className: "fc2-mono",
+            children: a.card.id
+          }, "c")
+        ]
+      }, "cut") : null,
       /* @__PURE__ */ jsx55(Disclosure, {
         id: `${id}-ids`,
         summary: "Finding ids",
@@ -14851,13 +14861,12 @@ function Result({ r, a, id }) {
         })
       }, "w") : null,
       a !== null && a.inventory.length > 0 ? /* @__PURE__ */ jsx55(Group2, {
-        title: `Fix inventory · ${plural(a.inventory.length, "violation", "violations")}`,
+        title: "Fix inventory",
         children: /* @__PURE__ */ jsx55(FixInventory, {
           a,
           id
         })
-      }, "i") : null,
-      a?.text_truncated ? /* @__PURE__ */ jsx55("p", {
+      }, "i") : a?.text_truncated ? /* @__PURE__ */ jsx55("p", {
         className: "fc2-help",
         "data-part": "truncated",
         children: "Some of the assessment’s text is shortened here."

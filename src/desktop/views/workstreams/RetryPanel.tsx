@@ -6,7 +6,7 @@ import type { ReactNode } from 'react'
 import { Disclosure } from '../../components/Disclosure'
 import { KeyValue } from '../../components/KeyValue'
 import { Spine } from '../../components/Spine'
-import { fmtAgo, plural } from '../../pure/formatters'
+import { fmtAgo } from '../../pure/formatters'
 import type { CardV2, RetryAssessmentV2, RetryDecisionV2, RetryLimitDetailV2, UnitDetailV2 } from '../../types/api.generated'
 import { RETRY_NAME, servedRetryDetail } from '../rail/RetryStage'
 import { CardRow, CardTime } from './Rounds'
@@ -75,6 +75,7 @@ function FixInventory({ a, id }: { a: RetryAssessmentV2; id: string }) {
       <thead><tr><th scope="col" aria-label="Row">{'#'}</th><th scope="col">{'Where'}</th><th scope="col">{'Violation'}</th><th scope="col">{'Fix'}</th></tr></thead>
       <tbody>{a.inventory.map((r, i) => <tr key={String(i)}><td>{String(i + 1)}</td><td>{r.location}</td><td>{r.violation}</td><td>{r.fix}</td></tr>)}</tbody>
     </table>
+    {a.text_truncated ? <p key="cut" className="fc2-help" data-part="truncated">{'The list is shortened. The assessment Card holds the full list. '}<code key="c" className="fc2-mono">{a.card.id}</code></p> : null}
     <Disclosure key="ids" id={`${id}-ids`} summary="Finding ids">
       <ol className="fc2-ra-ids">{a.inventory.map((r, i) => <li key={String(i)}><code className="fc2-mono">{r.finding_ids.join(', ')}</code></li>)}</ol>
     </Disclosure>
@@ -91,8 +92,8 @@ function Result({ r, a, id }: { r: RetryLimitDetailV2; a: RetryAssessmentV2 | nu
   return <>
     {a?.why ? <Group key="w" title="Why the assessment concluded this"><p className="fc2-ra-text">{a.why}</p></Group> : null}
     {a !== null && a.inventory.length > 0
-      ? <Group key="i" title={`Fix inventory \u00b7 ${plural(a.inventory.length, 'violation', 'violations')}`}><FixInventory a={a} id={id} /></Group> : null}
-    {a?.text_truncated ? <p key="cut" className="fc2-help" data-part="truncated">{'Some of the assessment\u2019s text is shortened here.'}</p> : null}
+      ? <Group key="i" title="Fix inventory"><FixInventory a={a} id={id} /></Group>
+      : a?.text_truncated ? <p key="cut" className="fc2-help" data-part="truncated">{'Some of the assessment\u2019s text is shortened here.'}</p> : null}
     {r.decision === null ? null : <Decided key="d" d={r.decision} />}
   </>
 }

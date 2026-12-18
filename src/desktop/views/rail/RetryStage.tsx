@@ -6,7 +6,7 @@ import type { ReactNode } from 'react'
 import { RETRY_KIND } from '../../api/routes'
 import { Glyph } from '../../components/Glyph'
 import type { GlyphKind } from '../../components/Glyph'
-import { fmtAgo, fmtDur, plural } from '../../pure/formatters'
+import { fmtAgo, fmtDur } from '../../pure/formatters'
 import type { CardV2, RetryAssessmentV2, RetryLimitDetailV2, RetryLimitV2, UnitDetailV2, UnitSummaryV2 } from '../../types/api.generated'
 import { LaneRow, cardLane } from './SpineLanes'
 import type { Tax } from './SpineLanes'
@@ -121,16 +121,16 @@ const Block = ({ k, clamp, children }: { k: string; clamp?: number; children: Re
 /** Rows the opened row lists before pointing at the Inspector. */
 export const INVENTORY_MAX = 4
 
-/** `To fix · N violations`: the first four (`Where.` and the violation, two lines each, no finding ids), then how many
- * more the Inspector lists. */
+/** `To fix`: the first four (`Where.` and the violation, two lines each, no finding ids), then `More in the Inspector`
+ * when it lists more or the server shortened the list. No count: the served list is capped (12 rows), so only the
+ * served sentence states the total. */
 function Inventory({ a }: { a: RetryAssessmentV2 }) {
   const rows = a.inventory
   if (rows.length === 0) return null
-  const more = rows.length - INVENTORY_MAX
   return <div className="fc2-rl-b" data-part="To fix">
-    <p key="k" className="fc2-rl-k">{`To fix \u00b7 ${plural(rows.length, 'violation', 'violations')}`}</p>
+    <p key="k" className="fc2-rl-k">{'To fix'}</p>
     <ul key="l" className="fc2-rl-inv">{rows.slice(0, INVENTORY_MAX).map((i, n) => <li key={String(n)}><span data-clamp={2}><b key="w">{`${i.location}.`}</b>{` ${i.violation}`}</span></li>)}</ul>
-    {more > 0 ? <p key="m" className="fc2-rl-more">{`${more} more in the Inspector`}</p> : null}
+    {rows.length > INVENTORY_MAX || a.text_truncated ? <p key="m" className="fc2-rl-more">{'More in the Inspector'}</p> : null}
   </div>
 }
 
