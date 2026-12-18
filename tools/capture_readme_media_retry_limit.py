@@ -157,7 +157,9 @@ const RL_LAYOUT = {
 function rlCase(name, n, decided) {
   const made = n === 2 && name === 'disabled' ? RL_CASES[2]('different_approach') : n === 2 && decided ? RL_CASES[3]() : RL_CASES[n]();
   const c = name === 'today' ? rlToday(made) : name === 'unknown' ? rlUnknown(made) : made;
-  return RL_LAYOUT[name][0][3].length > 1 && c.ws === RL_INSIGHTS && n !== 2 ? { ...c, key: `${c.key}-case${n}` } : c;
+  if (RL_LAYOUT[name][0][3].length === 1 || c.ws !== RL_INSIGHTS || n === 2) return c;
+  const key = `${c.key}-case${n}`;
+  return { ...c, key, ...(c.item ? { item: { ...c.item, unit_key: key } } : {}) };
 }
 const rlSummaryOf = (step) => step == null ? step : { state: step.state, status: step.status, label: step.label, sentence: step.sentence, featured: step.featured };
 
