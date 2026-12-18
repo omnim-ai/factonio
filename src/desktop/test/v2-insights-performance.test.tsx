@@ -77,6 +77,13 @@ const change = (n: HostNode, value: string) => (n.props['onChange'] as (e: unkno
 const row = (tree: unknown, metric: string) => get(tree, n => n.type === 'article' && n.props['data-metric'] === metric, metric)
 const field = (n: HostNode, f: string) => normText(get(n, byAttr('data-field', f), f))
 const hits = (n: HostNode) => findAll(n, hasCls('fc2-ins-hit')).map(h => h.node)
+const plotOf = (tree: unknown, metric: string) => get(row(tree, metric), n => n.type === 'svg' && n.props['role'] === 'slider')
+const hover = (tree: unknown, metric: string, i: number) => (must(hits(row(tree, metric))[i]).props['onPointerEnter'] as () => void)()
+const leave = (tree: unknown, metric: string) => (plotOf(tree, metric).props['onPointerLeave'] as () => void)()
+const readoutOf = (tree: unknown, metric: string) => get(row(tree, metric), hasCls('fc2-ins-readout'))
+/** The readout line's text, or null while it is empty. */
+const tipText = (tree: unknown, metric: string) => normText(readoutOf(tree, metric)) || null
+const active = (tree: unknown, metric: string) => findAll(row(tree, metric), n => n.props['data-active'] === 'true').map(h => [h.anc.at(-1)?.props['data-trace'], h.node.props['d']])
 
 beforeEach(() => { env.navigations.length = 0 })
 afterEach(() => { env.queryData = {} })
@@ -101,11 +108,45 @@ describe('performance presentation (served values only)', () => {
     expect(perf.plotTop([point(DAILY[0] as InsightsBucket, null)])).toBeNull()
     expect([perf.grainOf(bucket(T0, HOUR)), perf.grainOf(bucket(T0)), perf.grainOf(bucket(T0, 3 * DAY))]).toEqual(['hourly', 'daily', 'wide'])
     expect([perf.periodLabel(bucket(T0 + 14 * HOUR, HOUR)), perf.periodLabel(bucket(T0)), perf.periodLabel(bucket(T0, 3 * DAY))])
-      .toEqual(['2026-12-01 14:00 UTC', '2026-12-01', '2026-12-01 to 2026-12-03'])
+      .toEqual(['2026-12-01 14:00–15:00 UTC', '2026-12-01', '2026-12-01 to 2026-12-03'])
     expect([perf.tickLabel(T0 + 14 * HOUR, 'hourly'), perf.tickLabel(T0, 'daily')]).toEqual(['14:00', 'Dec 1'])
     expect([perf.tickIndexes(3), perf.tickIndexes(24), perf.tickIndexes(30)]).toEqual([[0, 1, 2], [0, 6, 12, 18, 23], [0, 8, 16, 24, 29]])
     expect(perf.daysIn(bucket(T0, 3 * DAY), T0 + DAY + 5)).toEqual(['2026-12-01', '2026-12-02'])
     expect(perf.daysIn(bucket(T0, 3 * DAY), T0 - 1)).toEqual([])
+  })
+
+  test('a plot scale tops at a readable duration: 1s, 2s, 5s, 10s, 15s, 30s, 1m, 2m, 5m, … (sub-second 1/2/5, beyond a day whole days)', () => {
+    const tops = [[0.003, 0.005], [0.03, 0.05], [0.15, 0.2], [0.7, 1], [1, 1], [1.4, 2], [3, 5], [7, 10], [12, 15], [20, 30], [45, 60], [61, 120], [250, 300],
+      [301, 600], [600, 600], [700, 900], [1000, 1800], [2000, 3600], [5000, 7200], [8000, 10_800], [20_000, 21_600], [40_000, 43_200], [86_400, 86_400], [86_401, 172_800], [172_801, 432_000]]
+    expect(tops.map(([max]) => [max, perf.scaleTop('seconds', max as number)])).toEqual(tops)
+    expect([0, -1, Number.NaN, Number.POSITIVE_INFINITY].map(v => perf.scaleTop('seconds', v))).toEqual([1, 1, 1, 1])
+  })
+
+  test('a count or token scale tops at 1, 2, 2.5 or 5 × 10^k', () => {
+    const tops = [[0.3, 0.5], [0.22, 0.25], [1, 1], [1.2, 2], [2.2, 2.5], [3, 5], [7, 10], [14.5, 20], [24, 25], [26, 50], [1234, 2000], [2600, 5000], [240_000, 250_000]]
+    expect(tops.map(([max]) => [max, perf.scaleTop('calls', max as number)])).toEqual(tops)
+    expect(tops.map(([max]) => perf.scaleTop('tokens', max as number))).toEqual(tops.map(([, top]) => top as number))
+    expect([perf.scaleTop('calls', 0), perf.scaleTop('tokens', 0)]).toEqual([1, 1])
+  })
+
+  test('each plot scale labels 0, half and top in its unit at its gridline height; equal, single, zero, tiny and gapped values', () => {
+    const scale = (unit: string, values: (number | null)[]) => {
+      const s = must(perf.plotScale(unit, values.map((v, i) => point(DAILY[i] as InsightsBucket, v))))
+      return [s.top, s.ticks.map(t => t.label + t.unit), s.ticks.map(t => t.y)]
+    }
+    expect(scale('seconds', [600, null, 1400])).toEqual([1800, ['0', '15m', '30m'], [58, 32, 6]])
+    expect(scale('seconds', [600, 600, 600])).toEqual([600, ['0', '5m', '10m'], [58, 32, 6]])
+    expect(scale('seconds', [null, 7, null])).toEqual([10, ['0', '5s', '10s'], [58, 32, 6]])
+    expect(scale('seconds', [0, 0])).toEqual([1, ['0', '0.5s', '1s'], [58, 32, 6]])
+    expect(scale('seconds', [0.02, 0.03])).toEqual([0.05, ['0', '0.025s', '0.05s'], [58, 32, 6]])
+    expect(scale('seconds', [5000])[1]).toEqual(['0', '1h', '2h'])
+    expect(scale('seconds', [700])[1]).toEqual(['0', '7m 30s', '15m'])
+    expect(scale('calls', [2.2, null, 1])).toEqual([2.5, ['0', '1.25 calls', '2.5 calls'], [58, 32, 6]])
+    expect(scale('calls', [0, 0])[1]).toEqual(['0', '0.5 calls', '1 calls'])
+    expect(scale('tokens', [2600, 2600])[1]).toEqual(['0', '2.5K tokens', '5K tokens'])
+    expect(scale('tokens', [0.3])[1]).toEqual(['0', '0.25 tokens', '0.5 tokens'])
+    expect(perf.plotScale('seconds', [point(DAILY[0] as InsightsBucket, null)])).toBeNull()
+    expect(perf.tracePoints([point(DAILY[0] as InsightsBucket, 600)], 'median', 600)).toEqual([[300, 6]])
   })
 })
 
@@ -270,6 +311,91 @@ describe('Insights Performance section', () => {
     click(get(tree, byAttr('data-action', 'view-hourly')))
     m.at()
     expect(await request(m)).toBe('/v2/insights?range=24h&performance=1&day=2026-12-02')
+  })
+
+  test('each plot labels its own 0, half and top beside the plot, each label at its gridline height', () => {
+    v2Env()
+    const tree = mountInsights().at()
+    const scales = (metric: string) => {
+      const r = row(tree, metric)
+      const lines = findAll(plotOf(tree, metric), n => n.type === 'line').map(h => h.node)
+      const labels = findAll(get(r, hasCls('fc2-ins-scale')), n => n.type === 'span' && n.props['data-tick'] !== undefined).map(h => h.node)
+      expect(labels.map(l => (l.props['style'] as { top: string }).top)).toEqual(lines.map(l => `${((Number(l.props['y1']) / perf.PLOT.H) * 100).toFixed(2)}%`))
+      expect(lines.map(l => [l.props['className'], l.props['y1'], l.props['y2'], l.props['x1'], l.props['x2']]))
+        .toEqual([['fc2-ins-base', 58, 58, 0, 600], ['fc2-ins-grid', 32, 32, 0, 600], ['fc2-ins-grid', 6, 6, 0, 600]])
+      return labels.map(l => normText(l))
+    }
+    expect(scales('run_seconds')).toEqual(['0', '15m', '30m'])
+    expect(scales('calls_per_run')).toEqual(['0', '25 calls', '50 calls'])
+    expect(findAll(row(tree, 'calls_per_run'), hasCls('fc2-ins-scale-u')).map(h => normText(h.node))).toEqual(['calls', 'calls'])
+    expect(scales('mechanical_seconds')).toEqual(['0', '5m', '10m'])
+    expect(find(row(tree, 'formal_seconds'), hasCls('fc2-ins-scale'))).toBeNull()
+    expect(findAll(tree, hasCls('fc2-ins-plot')).every(h => h.anc.at(-1)?.props['className'] === 'fc2-ins-pplot')).toBe(true)
+  })
+
+  test('hover shows a period readout with its band and dots, the same words as the slider, and never selects', () => {
+    v2Env()
+    const m = mountInsights()
+    let tree = m.at()
+    expect([tipText(tree, 'run_seconds'), find(tree, hasCls('fc2-ins-hoverband'))]).toEqual([null, null])
+    hover(tree, 'run_seconds', 2)
+    tree = m.at()
+    expect(tipText(tree, 'run_seconds')).toBe('2026-12-03: median 11m 40s, P90 23m 20s, 3 samples')
+    expect(get(row(tree, 'run_seconds'), hasCls('fc2-ins-hoverband')).props['x']).toBe(240)
+    expect(active(tree, 'run_seconds')).toEqual([['p90', 'M300,17.6h0'], ['median', 'M300,37.8h0']])
+    expect([tipText(tree, 'step_seconds'), find(tree, hasCls('fc2-ins-selband')), find(tree, byAttr('data-field', 'selection')), plotOf(tree, 'run_seconds').props['aria-valuenow']])
+      .toEqual([null, null, null, undefined])
+    hover(tree, 'run_seconds', 1)
+    tree = m.at()
+    expect([tipText(tree, 'run_seconds'), active(tree, 'run_seconds')]).toEqual(['2026-12-02: no samples', []])
+    leave(tree, 'run_seconds')
+    tree = m.at()
+    expect([tipText(tree, 'run_seconds'), find(tree, hasCls('fc2-ins-hoverband')), active(tree, 'run_seconds')]).toEqual([null, null, []])
+    click(must(hits(row(tree, 'run_seconds'))[2]))
+    tree = m.at()
+    expect(tipText(tree, 'run_seconds')).toBe(String(plotOf(tree, 'run_seconds').props['aria-valuetext']))
+    expect(env.navigations).toEqual([])
+  })
+
+  test('the readout is one reserved line under the x axis: empty without a period, the full text in its title', () => {
+    v2Env()
+    const m = mountInsights()
+    const parts = (tree: unknown) => {
+      const box = get(row(tree, 'calls_per_run'), hasCls('fc2-ins-pplot'))
+      return findAll(box, () => true).filter(h => h.anc.at(-1) === box).map(h => h.node.props['className'])
+    }
+    const line = (tree: unknown) => {
+      const r = readoutOf(tree, 'calls_per_run')
+      return [r.props['data-index'], r.props['title'], r.props['aria-hidden'], normText(r)]
+    }
+    let tree = m.at()
+    expect(parts(tree)).toEqual(['fc2-ins-scale', 'fc2-ins-plot', 'fc2-ins-axis', 'fc2-ins-readout'])
+    expect(line(tree)).toEqual([undefined, undefined, 'true', ''])
+    hover(tree, 'calls_per_run', 4)
+    tree = m.at()
+    const full = '2026-12-05: median 14 calls, P90 28 calls, 3 samples'
+    expect([parts(tree), line(tree)]).toEqual([['fc2-ins-scale', 'fc2-ins-plot', 'fc2-ins-axis', 'fc2-ins-readout'], [4, full, 'true', full]])
+  })
+
+  test('a keyboard or click selection shows its readout in every plot; hover reads another period until the pointer leaves', () => {
+    v2Env()
+    const m = mountInsights()
+    let tree = m.at()
+    expect(keydown(plotOf(tree, 'run_seconds'), 'End').prevented).toBe(true)
+    tree = m.at()
+    expect([tipText(tree, 'run_seconds'), tipText(tree, 'calls_per_run'), tipText(tree, 'mechanical_seconds')])
+      .toEqual(['2026-12-05: median 10m 50s, P90 21m 40s, 3 samples', '2026-12-05: median 14 calls, P90 28 calls, 3 samples', '2026-12-05: median 3m 25s, P90 6m 50s, 3 samples'])
+    expect(tipText(tree, 'run_seconds')).toBe(String(plotOf(tree, 'run_seconds').props['aria-valuetext']))
+    expect(active(tree, 'run_seconds').length).toBe(2)
+    keydown(plotOf(tree, 'run_seconds'), 'ArrowLeft')
+    tree = m.at()
+    expect([tipText(tree, 'run_seconds'), active(tree, 'run_seconds')]).toEqual(['2026-12-04: no samples', []])
+    hover(tree, 'run_seconds', 0)
+    tree = m.at()
+    expect([tipText(tree, 'run_seconds'), plotOf(tree, 'run_seconds').props['aria-valuenow']]).toEqual(['2026-12-01: median 10m 0s, P90 20m 0s, 3 samples', 3])
+    leave(tree, 'run_seconds')
+    tree = m.at()
+    expect([tipText(tree, 'run_seconds'), get(row(tree, 'run_seconds'), hasCls('fc2-ins-selband')).props['x']]).toEqual(['2026-12-04: no samples', 360])
   })
 
   test('the performance table holds the same served values per UTC period', () => {

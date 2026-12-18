@@ -3,10 +3,10 @@ import { useEffect, useRef, useState } from '../../api/runtime'
 import type { InsightsBucket, InsightsPerformance, InsightsPerformancePoint } from '../../types/api.generated'
 import { Inspect, useFocusOn } from './Inspect'
 import type { DetailApi, DetailSource } from './Inspect'
-import type { Grain, MetricRow, PerfSection, Trace } from './perf'
+import type { Grain, MetricRow, PerfSection, PlotScale, Trace } from './perf'
 import {
-  PLOT, bucketX, changeText, countText, daysIn, grainOf, periodLabel, perfValue, plotTop, rowsOf, tickIndexes, tickLabel,
-  tracePath, tracePoints,
+  PLOT, bucketX, changeText, countText, daysIn, grainOf, periodLabel, perfValue, plotScale, rowsOf, tickIndexes,
+  tickLabel, tracePath, tracePoints,
 } from './perf'
 
 /** The worker-only narrowing: `''` is every served choice. */
@@ -70,11 +70,11 @@ function Choice({ name, label, all, value, choices, onChange }: ChoiceProps) {
   </select>
 }
 
-function Marks({ points, trace, top }: { points: readonly InsightsPerformancePoint[]; trace: Trace; top: number }) {
+function Marks({ points, trace, top, active }: { points: readonly InsightsPerformancePoint[]; trace: Trace; top: number; active: number | null }) {
   const at = tracePoints(points, trace, top)
   return <g className="fc2-ins-trace" data-trace={trace}>
     <path key="l" className="fc2-ins-tline" d={tracePath(at)} />
-    {at.map((p, i) => (p === null ? null : <path key={String(i)} className="fc2-ins-tdot" d={`M${p[0]},${p[1]}h0`} />))}
+    {at.map((p, i) => (p === null ? null : <path key={String(i)} className="fc2-ins-tdot" data-active={i === active ? 'true' : undefined} d={`M${p[0]},${p[1]}h0`} />))}
   </g>
 }
 
@@ -98,21 +98,50 @@ interface PlotProps {
   readonly refocus: (target: string) => number | null
 }
 
-function valueText({ row, buckets, sel }: Pick<PlotProps, 'row' | 'buckets' | 'sel'>): string {
-  const p = sel === null ? undefined : row.series.points[sel]
-  const b = sel === null ? undefined : buckets[sel]
-  if (p === undefined || b === undefined) return 'No period selected'
+/** Period `i`'s readout: its UTC label and served values in the metric's unit. */
+interface Readout { readonly i: number; readonly head: string; readonly body: string }
+
+/** The readout of period `i`, or null when there is no such period. */
+function readout(row: MetricRow, buckets: readonly InsightsBucket[], i: number | null): Readout | null {
+  const p = i === null ? undefined : row.series.points[i]
+  const b = i === null ? undefined : buckets[i]
+  if (i === null || p === undefined || b === undefined) return null
   const unit = row.series.unit
-  return `${periodLabel(b)}: ${p.count === 0 ? 'no samples' : `median ${perfValue(unit, p.median)}, P90 ${perfValue(unit, p.p90)}, ${p.count} samples`}`
+  return { i, head: periodLabel(b), body: p.count === 0 ? 'no samples' : `median ${perfValue(unit, p.median)}, P90 ${perfValue(unit, p.p90)}, ${p.count} samples` }
 }
 
-function Plot(props: PlotProps) {
-  const { row, sel, onClose } = props
+/** The slider's `aria-valuetext`: the same words the visible readout shows. */
+const valueText = (r: Readout | null) => (r === null ? 'No period selected' : `${r.head}: ${r.body}`)
+
+const pct = (v: number, of: number) => `${((v / of) * 100).toFixed(2)}%`
+
+/** The y scale labels beside the plot (HTML, so they never stretch), each at its gridline's height. */
+function Scale({ scale }: { scale: PlotScale }) {
+  return <div className="fc2-ins-scale" aria-hidden="true">
+    {scale.ticks.map((t, i) => <span key={String(i)} data-tick={i} style={{ top: pct(t.y, PLOT.H) }}>
+      {t.label}{t.unit === '' ? null : <span key="u" className="fc2-ins-scale-u">{t.unit}</span>}
+    </span>)}
+  </div>
+}
+
+/** The readout line under the x axis: one fixed-height line (ellipsis; the full text in its `title`), empty when no period
+ * is hovered or selected, so the plot never shifts. */
+function ReadoutLine({ r }: { r: Readout | null }) {
+  const text = r === null ? '' : valueText(r)
+  return <p className="fc2-ins-readout" data-field="readout" data-index={r?.i} title={text === '' ? undefined : text} aria-hidden="true">{text}</p>
+}
+
+interface SvgProps extends PlotProps {
+  readonly svgRef: ReturnType<typeof useFocusOn<SVGSVGElement>>
+  readonly scale: PlotScale
+  readonly hover: number | null
+  readonly onHover: (i: number | null) => void
+}
+
+function PlotSvg(props: SvgProps) {
+  const { row, sel, hover, scale, onClose, onHover } = props
   const points = row.series.points
   const n = points.length
-  const top = plotTop(points)
-  const ref = useFocusOn<SVGSVGElement>(props.refocus(`plot:${row.view.id}`))
-  if (top === null) return <p className="fc2-help fc2-ins-none" data-field="none">{row.series.state === 'unavailable' ? 'Unavailable: these measurements could not be read.' : 'No measured samples in this range.'}</p>
   const onSelect = (i: number) => props.onSelect(i, row.view.id, 'plot')
   const onKeyDown = (e: KeyboardEvent) => {
     const next = stepKey(e.key, sel, n)
@@ -120,15 +149,37 @@ function Plot(props: PlotProps) {
     if (e.key === 'Escape' && sel !== null) { e.preventDefault(); onClose() }
   }
   const slot = PLOT.W / n
-  return <svg ref={ref} className="fc2-ins-plot" viewBox={`0 0 ${PLOT.W} ${PLOT.H}`} preserveAspectRatio="none" role="slider" tabIndex={0} data-points={n}
-    aria-label={`${row.view.label} per period`} aria-valuemin={0} aria-valuemax={n - 1} aria-valuenow={sel ?? undefined} aria-valuetext={valueText(props)} onKeyDown={onKeyDown}>
-    <line key="b" className="fc2-ins-base" x1={0} x2={PLOT.W} y1={PLOT.H - PLOT.PB} y2={PLOT.H - PLOT.PB} />
-    {sel === null ? null : <rect key="s" className="fc2-ins-selband" x={sel * slot} y={0} width={slot} height={PLOT.H} />}
+  const band = (cls: string, i: number | null) => (i === null ? null : <rect key={cls} className={cls} x={i * slot} y={0} width={slot} height={PLOT.H} />)
+  return <svg ref={props.svgRef} className="fc2-ins-plot" viewBox={`0 0 ${PLOT.W} ${PLOT.H}`} preserveAspectRatio="none" role="slider" tabIndex={0} data-points={n}
+    aria-label={`${row.view.label} per period`} aria-valuemin={0} aria-valuemax={n - 1} aria-valuenow={sel ?? undefined} aria-valuetext={valueText(readout(row, props.buckets, sel))}
+    onKeyDown={onKeyDown} onPointerLeave={() => onHover(null)}>
+    {scale.ticks.map((t, i) => <line key={`t${i}`} className={t.value === 0 ? 'fc2-ins-base' : 'fc2-ins-grid'} data-tick={i} x1={0} x2={PLOT.W} y1={t.y} y2={t.y} />)}
+    {band('fc2-ins-selband', sel)}
+    {band('fc2-ins-hoverband', hover)}
     {points.map((p, i) => (p.count === 0 ? <path key={`g${i}`} className="fc2-ins-gap" data-gap={i} d={`M${(i * slot + 2).toFixed(1)},${PLOT.H - 2}H${((i + 1) * slot - 2).toFixed(1)}`} /> : null))}
-    <Marks key="p" points={points} trace="p90" top={top} />
-    <Marks key="m" points={points} trace="median" top={top} />
-    {points.map((_, i) => <rect key={`h${i}`} className="fc2-ins-hit" data-index={i} x={i * slot} y={0} width={slot} height={PLOT.H} onClick={() => onSelect(i)} />)}
+    <Marks key="p" points={points} trace="p90" top={scale.top} active={hover ?? sel} />
+    <Marks key="m" points={points} trace="median" top={scale.top} active={hover ?? sel} />
+    {points.map((_, i) => <rect key={`h${i}`} className="fc2-ins-hit" data-index={i} x={i * slot} y={0} width={slot} height={PLOT.H}
+      onClick={() => onSelect(i)} onPointerEnter={() => onHover(i)} />)}
   </svg>
+}
+
+/** One metric's plot: its own y scale, its x axis, and the readout line of the hovered period, else of the selected
+ * one. Hover never selects; pointer leave restores the selected period's readout. */
+function Plot(props: PlotProps) {
+  const { row, sel } = props
+  const ref = useFocusOn<SVGSVGElement>(props.refocus(`plot:${row.view.id}`))
+  const [hovered, setHover] = useState<number | null>(null)
+  const scale = plotScale(row.series.unit, row.series.points)
+  if (scale === null) return <p className="fc2-help fc2-ins-none" data-field="none">{row.series.state === 'unavailable' ? 'Unavailable: these measurements could not be read.' : 'No measured samples in this range.'}</p>
+  // A refresh with fewer periods drops a hover past the end.
+  const hover = hovered !== null && hovered < row.series.points.length ? hovered : null
+  return [
+    <Scale key="s" scale={scale} />,
+    <PlotSvg key="p" {...props} svgRef={ref} scale={scale} hover={hover} onHover={setHover} />,
+    <Axis key="a" buckets={props.buckets} />,
+    <ReadoutLine key="r" r={readout(row, props.buckets, hover ?? sel)} />,
+  ]
 }
 
 function Axis({ buckets }: { buckets: readonly InsightsBucket[] }) {
@@ -136,7 +187,7 @@ function Axis({ buckets }: { buckets: readonly InsightsBucket[] }) {
   const grain = grainOf(buckets[0])
   return <div className="fc2-ins-axis" aria-hidden="true">
     {tickIndexes(n).map(i => <span key={String(i)} data-edge={i === 0 ? 'start' : i === n - 1 ? 'end' : undefined}
-      style={{ left: `${((bucketX(i, n) / PLOT.W) * 100).toFixed(2)}%` }}>{tickLabel((buckets[i] as InsightsBucket).start_ms, grain)}</span>)}
+      style={{ left: pct(bucketX(i, n), PLOT.W) }}>{tickLabel((buckets[i] as InsightsBucket).start_ms, grain)}</span>)}
   </div>
 }
 
@@ -162,7 +213,6 @@ function Row({ row, section, ...plot }: PlotProps & { section: PerfSection }) {
     </div>
     <div key="p" className="fc2-ins-pplot">
       <Plot key="p" row={row} {...plot} />
-      {plotTop(series.points) === null ? null : <Axis key="a" buckets={plot.buckets} />}
     </div>
   </article>
 }
