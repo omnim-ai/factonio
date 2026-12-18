@@ -1153,6 +1153,60 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         res, gh, _ = self._merge()
         self._refused(res, gh, "deferred_criteria is malformed")
 
+    def test_a_pr_card_binds_only_at_the_landed_head(self):
+        old = self.PR_CARD.replace(SHA, OTHER)
+        self._age(_deferring_card(old, deferred_criteria=["CI concludes success."]),  # malformed, superseded head
+                  _deferring_card(old, deferred_criteria=FORGE_CHECKS))
+        _deferring_card(self.PR_CARD)  # the exact-head re-verification defers nothing
+        res, gh, _ = self._merge([])
+        self.assertTrue(res["merged"], res)
+        card = _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)
+        self._refused(*self._merge([])[:2], "forge_checks")
+        self._archive(card)
+        _deferring_card(self.PR_CARD, deferred_criteria=["CI concludes success."])
+        self._refused(*self._merge()[:2], "deferred_criteria is malformed")
+
+    def test_a_pr_card_whose_head_is_unknown_stays_bound(self):
+        from factonio.repos.specialist_gate import bound_deferral
+
+        unstamped = self.PR_CARD.split("- Expected")[0]
+        _deferring_card(unstamped, head_sha=OTHER, deferred_criteria=["x"])  # the run's head is proven superseded
+        self.assertEqual(bound_deferral(REPO, {"pr_number": 21}, SHA), frozenset())
+        for body, meta in ((self.PR_CARD, {"head_sha": OTHER}),  # the orchestrator stamp wins over the run
+                           (unstamped, {}), (unstamped, {"head_sha": SHA.upper()}),
+                           (self.PR_CARD.replace(SHA, "not-a-sha"), {"head_sha": OTHER}),  # malformed stamp: unknown
+                           (self.PR_CARD + f"- Expected HEAD SHA: `{OTHER}`\n", {})):  # conflicting stamps: unknown
+            with self.subTest(body=body, meta=meta):
+                card = _deferring_card(body, deferred_criteria=FORGE_REVIEW, **meta)
+                self.assertEqual(bound_deferral(REPO, {"pr_number": 21}, SHA), frozenset({"forge_review"}))
+                self._archive(card)
+        self.assertIsNone(bound_deferral(REPO, {"pr_number": 21}, OTHER))  # at OTHER the malformed card binds
+
+    def test_a_local_branch_card_binds_only_at_the_landed_head_as_before(self):
+        from factonio.repos.specialist_gate import bound_deferral
+
+        _deferring_card(LOCAL_A.replace(SHA, OTHER), deferred_criteria=["malformed"])
+        _deferring_card(LOCAL_A.replace("feat/a", "feat/b"), deferred_criteria=FORGE_REVIEW)
+        self.assertEqual(bound_deferral(REPO, {"branch": "feat/a"}, SHA), frozenset())
+        _deferring_card(LOCAL_A, deferred_criteria=FORGE_CHECKS)
+        self.assertEqual(bound_deferral(REPO, {"branch": "feat/a"}, SHA.upper()), frozenset({"forge_checks"}))
+        self.assertIsNone(bound_deferral(REPO, {"branch": "feat/a"}, OTHER))
+
+    @staticmethod
+    def _age(*cards: str) -> None:
+        """Make ``cards`` older than every other card, as a superseded head's round is."""
+        with closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
+            conn.executemany("UPDATE tasks SET created_at = created_at - 3600 WHERE id = ?", [(c,) for c in cards])
+
+    @staticmethod
+    def _archive(*cards: str) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            for card in cards:
+                assert kb.archive_task(conn, card), card
+
     def test_forge_adapter_forge_checks_needs_raw_success_and_refuses_a_lost_store(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter, check_from_job
         from factonio.foundation.ports import ChangeState, LandResult
