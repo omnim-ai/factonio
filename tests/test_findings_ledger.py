@@ -1661,7 +1661,8 @@ class TestRetryEvidenceSafety(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(run_seen(*args), expected)
 
-    def _rerun(self, lane: str, *, ended: Any = 110, reporter_run: Any = 7) -> dict[str, Any]:
+    def _rerun(self, lane: str, *, ended: Any = 110, reporter_run: Any = 7, hidden: tuple[str, ...] = ()
+               ) -> dict[str, Any]:
         """t_a run 5 records FIRST, t_b (run 7) reports t_a#1 fixed, then t_a reruns as run 9: DIFFERENT at #1."""
         tasks = [card("t_b1", "build", 0), card("t_a", lane, 1),
                  card("t_b", lane, 6, header="- Prior findings: `t_a#1`=code/blocking\n")]
@@ -1672,7 +1673,7 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                         {**run("reject", [different, first]), "id": 9, "ended_at": ended}],
                 "t_b": [{**run("pass", [], prior_findings=[status("t_a#1", "fixed")]), "id": reporter_run,
                          "ended_at": 107}]}
-        return by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))
+        return by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1", restricted_names=list(hidden)))
 
     def test_retry_evidence_never_binds_an_earlier_runs_status_to_a_rerun_finding(self):
         for lane, key in (("code", "issue"), ("behavior", "input")):
@@ -1689,6 +1690,8 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                               "decides nothing for this finding\n", text)
                 self.assertIn(f'  - observed "{key}": "FIRST"', text)
                 self.assertIn(e, fl.ledger_groups({"entries": list(entries.values())})[fl.GROUP_OPEN_CODE])
+                seen = self._rerun(lane, hidden=("first",))["t_a#1"]["status_reports"][0]["observed"]["fields"][key]
+                self.assertEqual(seen, fl.WITHHELD_BARRIER if lane == "behavior" else "FIRST")  # the earlier run too
 
     def test_retry_evidence_binds_a_report_made_after_the_rerun_and_fails_closed_when_unknown(self):
         bound = self._rerun("code", ended=104, reporter_run=11)  # the rerun ended before t_b was created
