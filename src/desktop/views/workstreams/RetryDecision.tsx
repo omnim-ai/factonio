@@ -8,7 +8,6 @@
 // plugin context, so a refresh, a remount or the inbox arriving late neither erases a draft, revives a choice no longer
 // served nor posts twice. The server revalidates every POST: placement and availability here are never authorization.
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { KeyboardEvent } from 'react'
 import { actionExecutorFor, actionId } from '../../api/actions'
 import { useFocusWhen } from '../../api/host'
 import { contextMapFor, usePendingLocks, useRefusals } from '../../api/locks'
@@ -19,6 +18,7 @@ import type { ActionV2, InboxItemV2, UnitDetailV2 } from '../../types/api.genera
 import { InterventionCard } from '../inbox/InterventionCard'
 import type { DecisionSlot } from '../inbox/InterventionCard'
 import { servedRetryDetail } from '../rail/RetryStage'
+import { closeOnEscape } from '../repos/EditorBars'
 import { Actions } from './StagePanels'
 
 export const DECISION_KIND = 'record_retry_decision'
@@ -113,13 +113,8 @@ interface FormProps { a: ActionV2; text: string; busy: boolean; error: string | 
 function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }: FormProps) {
   const ref = useFocusWhen<Focusable>(focus)
   const input = a.inputs[0]
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key !== 'Escape' || busy) return
-    e.preventDefault()
-    e.stopPropagation()
-    onCancel()
-  }
-  return <div className="fc2-act fc2-confirm" data-kind={a.kind} data-choice={choiceOf(a)} data-confirmation="confirm" role="group" aria-label={a.label} onKeyDown={onKeyDown}>
+  return <div className="fc2-act fc2-confirm" data-kind={a.kind} data-choice={choiceOf(a)} data-confirmation="confirm" role="group" aria-label={a.label}
+    onKeyDown={busy ? undefined : closeOnEscape(onCancel)}>
     <p key="c" className="fc2-act-consequence">{`${a.label}. ${a.consequence_label} ${TRAIL_NOTICE}`}</p>
     {input === undefined ? null : <InputField key="i" id={`fc2-ra-${domSafe(choiceOf(a))}-in`} input={input} value={text} error={error} onChange={onText} inputRef={ref} />}
     <div key="row" className="fc2-act-row">
