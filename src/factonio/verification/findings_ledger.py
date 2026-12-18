@@ -17,14 +17,16 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence; a stamped
   Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass`` without
   a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only that one
-  evidenced ``fixed`` status fixes: a pass is never itself a fix.
+  evidenced ``fixed`` status fixes: a pass is never itself a fix. Only a Card that saw the finding's own run decides
+  (`rounds.run_seen`): one that saw a run its Card's rerun replaced decides nothing; its report stays as history.
 - **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``. It may
   stay ``open`` beside a ``pass``, is listed apart from the repairs a Retry owes and never counts toward them.
-- **Barrier:** a Behavior Check entry carries only ``rule``, ``input``, ``observed`` and ``expected``; any of them that
-  mentions a holdout, or contains the basename of a restricted scenario file (the shell's listing of the Workstream's
-  hidden scenarios, plus every file a holdout path in the finding names), is withheld; with no listing (``None``)
-  every one is. The barrier applies to the full text before any preview: over-long preview text is cut with a visible
-  marker naming the finding id.
+- **Barrier:** an entry carries explicit text fields only (Behavior Check: ``rule``, ``input``, ``observed``,
+  ``expected``; else ``rule``, ``severity``, `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's
+  ``repro_detail`` fields); other fields are counted, never shown. Text that mentions a holdout is withheld, as is a
+  Behavior field containing the basename of a restricted scenario file (the shell's listing of the Workstream's hidden
+  scenarios, plus every file a holdout path in the finding names; with no listing, ``None``, every one); a secret, URL,
+  host path or traversal is cut out. All of it applies to the full text before any preview, cut with a marker.
 - **Evidence** (`render_finding_evidence`): each entry's full barrier-checked text, its source (Card, selected Verdict
   run and finding ordinal, or receipt and error ordinal) and later same-lane status reports (Behavior: status only),
   as inert JSON string literals; a missing or malformed ``repro_detail`` is unavailable with its reason, never guessed.
@@ -36,13 +38,14 @@ import json
 import re
 from typing import Any, Callable, Collection, Iterator, Mapping, Optional, Sequence
 
-# Foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
+from ..foundation.vocabulary import SENSITIVE_TEXT_RE
+# Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
     explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
-from .rounds import board_order, unit_rounds
+from .rounds import board_order, run_seen, unit_rounds
 
 LEDGER_HEADING = "## Findings Ledger"
 FINDING_KINDS = ("code", "scenario", "verification")
@@ -52,6 +55,8 @@ CODE_EVIDENCE = ("location", "issue", "repro", "attribution", "fix")
 RULE_NOT_STATED = "(not stated)"
 WITHHELD_BARRIER = "[withheld: barrier]"
 WITHHELD_UNSTRUCTURED = "[withheld: unstructured Behavior Check finding]"
+WITHHELD_SENSITIVE = "[withheld: secret or unsafe reference]"
+NOT_TEXT = "[withheld: recorded as a structure, not text]"
 MAX_TEXT_CHARS = 800
 EVIDENCE_HEADING = "### Finding Evidence"
 REPRO_MODES = ("checkout", "inline", "trace")
@@ -113,18 +118,21 @@ def _round_numbers(cards: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {str(card.get("id")): number for number, rnd in enumerate(unit_rounds(cards), start=1) for card in rnd}
 
 
-def _verdict_run(runs: Any) -> tuple[Optional[str], dict[str, Any], Optional[str]]:
-    """``(verdict, metadata, run id)`` of the newest run with an explicit ``metadata.verdict``; only when no run has
-    one, of the newest run whose outcome alone carries a verdict (so an outcome-only run never replaces a recorded
-    Verdict); else ``(None, {}, None)``. A run without an id has id ``None`` (unknown provenance)."""
-    newest_first = [dict(r) for r in reversed(runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+def _verdict_run(runs: Any) -> tuple[Optional[str], int, list[dict[str, Any]]]:
+    """``(verdict, index, runs)`` of the newest run with an explicit ``metadata.verdict``; only when none has one, of
+    the newest whose outcome alone carries one (an outcome-only run never replaces a recorded Verdict)."""
+    listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
     for strip_outcome in (True, False):
-        for run in newest_first:
+        for index in reversed(range(len(listed))):
+            run = listed[index]
             verdict = explicit_verify_verdict([{**run, "outcome": None} if strip_outcome else run])
             if verdict:
-                run_id = run.get("id")
-                return verdict, parse_json_dict(run.get("metadata")), None if run_id is None else str(run_id)
-    return None, {}, None
+                return verdict, index, listed
+    return None, -1, listed
+
+
+def _str_or_none(value: Any) -> Optional[str]:
+    return None if value is None else str(value)
 
 
 def _full_sha(value: Any) -> Optional[str]:
@@ -148,13 +156,14 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
     out = []
     for index, card in enumerate(cards):
         lane = card_lane(card) if card["phase"] != "build" else None
-        verdict, meta, run_id = _verdict_run(runs_by_task.get(card["id"])) if lane else (None, {}, None)
+        verdict, at, listed = _verdict_run(runs_by_task.get(card["id"])) if lane else (None, -1, [])
         if verdict is None:
             continue
-        panel = parse_panel_tag(card.get("body"))
-        out.append({"index": index, "card_id": str(card["id"]), "run_id": run_id, "lane": lane, "verdict": verdict,
-                    "meta": meta,
-                    "prior": _card_prior(card.get("body")),
+        panel, run, meta = parse_panel_tag(card.get("body")), listed[at], parse_json_dict(listed[at].get("metadata"))
+        others = [r for i, r in enumerate(listed) if i != at and explicit_verify_verdict([{**r, "outcome": None}])]
+        out.append({"index": index, "card_id": str(card["id"]), "run_id": _str_or_none(run.get("id")), "lane": lane,
+                    "verdict": verdict, "meta": meta, "run": run, "other_runs": others,
+                    "created": card.get("created_at"), "prior": _card_prior(card.get("body")),
                     "round": rounds[str(card["id"])], "panel_id": panel["panel_id"] if panel else None,
                     "head_sha": card_target_head(card.get("body")) or _full_sha(meta.get("head_sha")),
                     "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES})
@@ -230,18 +239,24 @@ def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]],
     return "fixed" if all(v["verdict"] == "pass" for v in deciding) else "open"
 
 
+def _seen(report: Mapping[str, Any], source: Mapping[str, Any]) -> tuple[str, Optional[Mapping[str, Any]]]:
+    """Which run of ``source``'s Card ``report``'s Card saw (`run_seen`): only ``bound`` decides its findings."""
+    return run_seen(source["run"], source["other_runs"], {"created_at": report["created"], "id": report["run"].get("id")})
+
+
 def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
                    outcome_of: Callable[[str, Sequence[Mapping[str, Any]], bool], Optional[str]],
                    advisory: bool) -> str:
     """The newest completed deciding Verdict (Card order) decides, together with every completed lane of its panel
     (even one created before ``source``'s Card); one that decides nothing, or a ``fixed`` outcome from a Card on an
     older Build, is skipped for the next older decider. With none: ``open``."""
-    later = [v for v in verdicts if v["completed"] and _decides_after(v, source)]
+    later = [v for v in verdicts if v["completed"] and _decides_after(v, source) and _seen(v, source)[0] == "bound"]
     for decider in sorted(later, key=lambda v: v["index"], reverse=True):
         deciding = [v for v in verdicts if v["completed"] and v["lane"] == decider["lane"]
                     and v["panel_id"] == decider["panel_id"]] if decider["panel_id"] else [decider]
         outcome = outcome_of(finding_id, deciding, advisory)
-        if outcome == "open" or (outcome == "fixed" and all(v["round"] >= source["round"] for v in deciding)):
+        if outcome == "open" or (outcome == "fixed" and all(v["round"] >= source["round"]
+                                                            and _seen(v, source)[0] == "bound" for v in deciding)):
             return outcome
     return "open"
 
@@ -253,26 +268,16 @@ def _mechanical_status(position: int, receipts: Sequence[Mapping[str, Any]]) -> 
 # --- Entry projection --------------------------------------------------------------------------------------------
 
 
-def _text(value: Any) -> str:
-    return value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
-
-
-def _barrier(value: Any, hidden: Optional[Collection[str]] = ()) -> str:
-    """``value`` as full text, withheld when it mentions a holdout or contains a casefolded ``hidden`` name (``None``:
-    always)."""
-    text = _text(value)
+def _barrier(text: str, hidden: Optional[Collection[str]] = ()) -> str:
+    """``text`` in full: withheld when it mentions a holdout or contains a casefolded ``hidden`` name (``None``:
+    always); else each secret, URL, host path or traversal in it (`SENSITIVE_TEXT_RE`) is `WITHHELD_SENSITIVE`."""
     if hidden is None or contains_holdout_reference(text) or any(name in text.casefold() for name in hidden):
         return WITHHELD_BARRIER
-    return text
+    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
 
 
 def _preview(text: str, finding_id: str) -> str:
     return f"{text[:MAX_TEXT_CHARS]} [truncated: {finding_id}]" if len(text) > MAX_TEXT_CHARS else text
-
-
-def _safe(value: Any, finding_id: str, hidden: Optional[Collection[str]] = ()) -> str:
-    """``value`` through the barrier (`_barrier`, on the full text), then cut with a visible marker when over-long."""
-    return _preview(_barrier(value, hidden), finding_id)
 
 
 def _kind(item: Any) -> str:
@@ -320,30 +325,6 @@ def _behavior_fields(item: Any, hidden: Optional[Collection[str]]) -> dict[str, 
             for k in BEHAVIOR_SYMPTOMS}
 
 
-def behavior_details(item: Any, finding_id: str, hidden: Optional[Collection[str]] = ()) -> dict[str, str]:
-    """The Behavior Check symptom projection: only ``input`` / ``observed`` / ``expected``, never another key."""
-    return {k: _preview(v, finding_id) for k, v in _behavior_fields(item, hidden).items()}
-
-
-def _labelled(pairs: Iterator[tuple[str, str]]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for key, value in pairs:
-        label, n = key, 1
-        while label in out:  # two withheld or cut keys stay two visible details
-            n += 1
-            label = f"{key} ({n})"
-        out[label] = value
-    return out
-
-
-def recorded_details(item: Any, finding_id: str) -> dict[str, str]:
-    """Code Check, Mechanical and specialist details as recorded (keys and values barrier-checked, length-capped)."""
-    if not isinstance(item, Mapping):
-        return {"finding": _safe(item, finding_id)}
-    return _labelled((_safe(str(k), finding_id), _safe(v, finding_id)) for k, v in item.items()
-                     if k not in ("rule", "kind"))
-
-
 def repro_detail_failures(value: Any) -> list[str]:
     """Why ``value`` is not a ``repro_detail`` object, each line a suffix of ``repro_detail`` naming fields only
     (``[]``: it is one). Only text fields: no file, URL or attachment loader."""
@@ -359,49 +340,57 @@ def repro_detail_failures(value: Any) -> list[str]:
                    "URL)"] if extra else [])
 
 
-def _code_fields(item: Mapping[str, Any]) -> list[tuple[str, str]]:
-    """A Code Check finding in full: recorded fields as text, ``repro_detail`` as its explicit text fields only, or
-    unavailable with its reason (a blocking finding that has none)."""
-    pairs = [(str(k), _text(v)) for k, v in item.items() if k not in ("rule", "kind", "repro_detail")]
-    detail = item.get("repro_detail")
-    if "repro_detail" in item:
-        if isinstance(detail, Mapping):
-            pairs += [(f"repro_detail.{k}", detail[k]) for k in REPRO_DETAIL_FIELDS if _nonblank(detail.get(k))]
-        problems = repro_detail_failures(detail)
-        if problems:
-            pairs.append(("repro_detail", f"unavailable: malformed ({'; '.join('repro_detail' + p for p in problems)})"))
-    elif recorded_severity(item) == "blocking":
-        pairs.append(("repro_detail", REPRO_NOT_RECORDED))
-    return pairs
+def _repro_fields(item: Mapping[str, Any]) -> dict[str, str]:
+    """``repro_detail`` as its explicit text fields, or why it is unavailable (malformed, or missing on a blocker)."""
+    if "repro_detail" not in item:
+        return {"repro_detail": REPRO_NOT_RECORDED} if recorded_severity(item) == "blocking" else {}
+    detail, problems = item["repro_detail"], repro_detail_failures(item["repro_detail"])
+    out = {f"repro_detail.{k}": _barrier(detail[k]) for k in REPRO_DETAIL_FIELDS
+           if isinstance(detail, Mapping) and _nonblank(detail.get(k))}
+    return {**out, "repro_detail": f"unavailable: malformed ({'; '.join('repro_detail' + p for p in problems)})"} \
+        if problems else out
 
 
-def _full_fields(lane: str, item: Any, hidden: Optional[Collection[str]]) -> dict[str, str]:
-    """The entry's complete text behind its previews, through the same barrier (Behavior: symptoms only)."""
+def _fields(lane: str, item: Any, hidden: Optional[Collection[str]]) -> dict[str, str]:
+    """A finding's explicit fields in full through `_barrier`, never another key or a structure: Behavior symptoms;
+    else the text fields (Code Check: and ``repro_detail``) and how many others were withheld."""
     if lane == "behavior":
         return _behavior_fields(item, hidden)
     if not isinstance(item, Mapping):
-        return {"finding": _barrier(item)}
-    pairs = _code_fields(item) if lane == "code" else [(str(k), _text(v)) for k, v in item.items()
-                                                       if k not in ("rule", "kind")]
-    return _labelled((_barrier(k), _barrier(v)) for k, v in pairs)
+        return {"finding": _barrier(item) if isinstance(item, str) else NOT_TEXT}
+    names = ("severity", *CODE_EVIDENCE, *(() if lane == "code" else ("message",)))
+    out = {k: _barrier(item[k]) if isinstance(item[k], str) else NOT_TEXT for k in names if k in item}
+    out.update(_repro_fields(item) if lane == "code" else {})
+    extra = sum(1 for k in item if k not in (*names, "rule", "kind", *(("repro_detail",) if lane == "code" else ())))
+    return {**out, "withheld": f"{extra} field(s) outside {', '.join(names)}: never forwarded"} if extra else out
 
 
 def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], head_sha: Optional[str],
            status: str, source: Mapping[str, Any], reports: Sequence[Mapping[str, Any]] = (),
            restricted_names: Optional[Sequence[str]] = ()) -> dict[str, Any]:
     hidden = hidden_names(item, restricted_names) if lane == "behavior" else ()
-    details = behavior_details(item, finding_id, hidden) if lane == "behavior" else recorded_details(item, finding_id)
-    rule = _full_rule(item, hidden)
+    rule, fields = _full_rule(item, hidden), _fields(lane, item, hidden)
     return {"id": finding_id, "lane": lane, "round": round_no, "head_sha": head_sha, "kind": _kind(item),
             "severity": recorded_severity(item) if lane in VERIFY_LANES else "blocking",
-            "rule": _preview(rule, finding_id), "status": status, "details": details, "source": dict(source),
-            "evidence": {"rule": rule, **_full_fields(lane, item, hidden)}, "status_reports": list(reports)}
+            "rule": _preview(rule, finding_id), "status": status, "source": dict(source),
+            "details": {k: _preview(v, finding_id) for k, v in fields.items() if not k.startswith("repro_detail")},
+            "evidence": {"rule": rule, **fields}, "status_reports": list(reports)}
 
 
-def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]]
-                    ) -> list[dict[str, Any]]:
+def _observed(run: Optional[Mapping[str, Any]], lane: str, n: int, hide: Optional[Sequence[str]]) -> dict[str, Any]:
+    """Finding ``n`` of an earlier ``run`` of a ``lane`` Card, as safe fields (``None``: unknown run, no fields)."""
+    items = _findings(parse_json_dict(run.get("metadata"))) if run is not None else []
+    item = items[n - 1] if n <= len(items) else None
+    hidden = hidden_names(item, hide) if lane == "behavior" else ()
+    fields = {} if run is None else {"finding": f"unavailable: that run recorded no finding {n}"} if item is None \
+        else {"rule": _full_rule(item, hidden), **_fields(lane, item, hidden)}
+    return {"run_id": None if run is None else _str_or_none(run.get("id")), "fields": fields}
+
+
+def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
+                    restricted_names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
     """Every completed later same-lane Verdict's ``prior_findings`` report on ``finding_id`` (Card order, outside its
-    panel), bound to that Verdict's run: a repeated id is ambiguous and a Behavior report keeps no free text."""
+    panel) with the source run it saw (`_seen`): a repeated id is ambiguous, a Behavior report has no free text."""
     out = []
     for v in (v for v in verdicts if v["completed"] and _decides_after(v, source)):
         items = v["meta"].get("prior_findings")
@@ -412,8 +401,12 @@ def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequen
         evidence = (f"unavailable: the report lists this id {len(mine)} times" if len(mine) > 1
                     else "unavailable: no evidence recorded" if not _nonblank(one.get("evidence"))
                     else WITHHELD_BEHAVIOR_STATUS if v["lane"] == "behavior" else _barrier(one["evidence"]))
+        relation, run = _seen(v, source)
+        observed = _observed(run, v["lane"], int(finding_id.rsplit("#", 1)[1]), restricted_names) \
+            if relation == "earlier" else None
         out += [{"card_id": v["card_id"], "run_id": v["run_id"], "lane": v["lane"], "round": v["round"],
-                 "head_sha": v["head_sha"], "status": status, "evidence": evidence}] if mine else []
+                 "head_sha": v["head_sha"], "status": status, "evidence": evidence, "relation": relation,
+                 "observed": observed}] if mine else []
     return out
 
 
@@ -424,17 +417,15 @@ def _findings(meta: Mapping[str, Any]) -> list[Any]:
 
 def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], rounds: Mapping[str, int],
                   restricted_names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
-    lane = source["lane"]
-    head = source["head_sha"]
-    out = []
+    lane, out = source["lane"], []
     for n, item in enumerate(_findings(source["meta"]), start=1):
         fid = f"{source['card_id']}#{n}"
         status = _verify_status(fid, source, verdicts,
                                 _specialist_outcome if lane.startswith("specialist:") else _outcome,
                                 is_advisory(lane, item))
         where = {"card_id": source["card_id"], "run_id": source["run_id"], "ordinal": n}
-        out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=head, status=status,
-                          source=where, reports=_status_reports(fid, source, verdicts),
+        out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=source["head_sha"],
+                          status=status, source=where, reports=_status_reports(fid, source, verdicts, restricted_names),
                           restricted_names=restricted_names))
     return out
 
@@ -610,10 +601,18 @@ def _evidence_block(group: str, entry: Mapping[str, Any]) -> str:
              f"- source: {_source_ref(entry['source'])}; {_revision(entry['lane'], entry['round'], entry['head_sha'])}",
              f"- recorded as: kind `{entry['kind']}`, severity `{entry['severity']}`; status `{entry['status']}`"]
     lines += [f"- {inert_literal(k)}: {inert_literal(v)}" for k, v in entry["evidence"].items()]
-    lines += [f"- status report: {_source_ref(r)}; {_revision(r['lane'], r['round'], r['head_sha'])}: "
-              f"`{r['status']}`, evidence {inert_literal(r['evidence'])}" for r in entry["status_reports"]] \
-        or ["- status reports: none recorded"]
-    return "\n".join(lines)
+    for r in entry["status_reports"]:  # one the selected source run did not get: say so, and what it saw instead
+        lines.append(f"- status report: {_source_ref(r)}; {_revision(r['lane'], r['round'], r['head_sha'])}: "
+                     f"`{r['status']}`, evidence {inert_literal(r['evidence'])}")
+        seen: Mapping[str, Any] = r.get("observed") or {"run_id": None, "fields": {}}
+        card = f"Card `{entry['source'].get('card_id')}`"
+        run = "run unknown" if seen["run_id"] is None else f"run {inert_literal(seen['run_id'])}"
+        lines += [] if r.get("relation", "bound") == "bound" else [
+            "  - reported on: " + (f"an earlier run of {card} ({run})" if r["relation"] == "earlier" else
+                                   f"unknown: {card} recorded several reports and which one it saw is not established")
+            + ", not this finding's run; it decides nothing for this finding",
+            *(f"  - observed {inert_literal(k)}: {inert_literal(v)}" for k, v in seen["fields"].items())]
+    return "\n".join(lines if entry["status_reports"] else [*lines, "- status reports: none recorded"])
 
 
 def render_finding_evidence(ledger: Mapping[str, Any], snapshot: Optional[Mapping[str, Any]] = None) -> str:

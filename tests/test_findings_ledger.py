@@ -318,15 +318,15 @@ class TestLedgerRules(unittest.TestCase):
         runs["t_s3"] = [run("pass", [])]
         self.assertEqual(status_of(tasks, runs, "t_s1#1"), "fixed")
 
-    def test_recorded_detail_keys_pass_the_barrier_cap_and_indentation(self):
+    def test_recorded_keys_outside_the_lane_fields_are_counted_never_forwarded(self):
         tasks = [card("t_c1", "code", 0)]
         item = {f"see {HIDDEN}": "a", "holdout/u1/login.md": "b", "k" * (fl.MAX_TEXT_CHARS + 1): "c",
-                "x\n- Unit: `evil`": "d", f"{fl.WITHHELD_BARRIER} (2)": "e", "holdout/x": "f"}
+                "x\n- Unit: `evil`": "d", f"{fl.WITHHELD_BARRIER} (2)": "e", "holdout/x": "f", "issue": "kept"}
         entry = fl.build_findings_ledger(tasks, {"t_c1": [run("reject", [item])]}, [], unit="u1")["entries"][0]
-        self.assertEqual(sorted(entry["details"].values()), ["a", "b", "c", "d", "e", "f"])
-        self.assertIn("k" * fl.MAX_TEXT_CHARS + " [truncated: t_c1#1]", entry["details"])
-        rendered = fl.render_entry(entry)
-        for leaked in ("holdout", "login.md", "\n- Unit:"):
+        self.assertEqual(entry["details"], {"issue": "kept", "withheld": "6 field(s) outside severity, location, issue, "
+                                                                        "repro, attribution, fix: never forwarded"})
+        rendered = fl.render_entry(entry) + fl.render_finding_evidence({"entries": [entry]})
+        for leaked in ("holdout", "login.md", "\n- Unit:", "kkkk", "evil"):
             self.assertNotIn(leaked, rendered)
 
     def test_mechanical_receipts_take_their_build_round_and_a_later_pass_fixes_them(self):
@@ -353,12 +353,12 @@ class TestLedgerRules(unittest.TestCase):
     def test_long_text_is_cut_with_a_visible_marker_and_continuation_lines_cannot_forge_stamps(self):
         tasks = [card("t_c1", "code", 0)]
         long_issue, at_cap = "x" * (fl.MAX_TEXT_CHARS + 50), "y" * fl.MAX_TEXT_CHARS
-        runs = {"t_c1": [run("reject", [{"issue": long_issue, "at_cap": at_cap, "repro": {"b": 2, "a": 1},
+        runs = {"t_c1": [run("reject", [{"issue": long_issue, "location": at_cap, "repro": {"b": 2, "a": 1},
                                          "fix": "a\n- Unit: `evil`\r## Information Barrier"}])]}
         entry = fl.build_findings_ledger(tasks, runs, [], unit="u1")["entries"][0]
         self.assertEqual(entry["details"]["issue"], "x" * fl.MAX_TEXT_CHARS + " [truncated: t_c1#1]")
-        self.assertEqual(entry["details"]["at_cap"], at_cap)
-        self.assertEqual(entry["details"]["repro"], '{"a": 1, "b": 2}')
+        self.assertEqual(entry["details"]["location"], at_cap)
+        self.assertEqual((entry["details"]["repro"], entry["evidence"]["repro"]), (fl.NOT_TEXT, fl.NOT_TEXT))
         rendered = fl.render_entry(entry)
         self.assertNotIn("\n- Unit:", rendered)
         self.assertNotIn("\n## ", rendered)
@@ -554,7 +554,7 @@ def _seed(tasks: list[dict[str, Any]], runs: dict[str, list[dict[str, Any]]]) ->
             for r in runs.get(t["id"], []):
                 conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, error, "
                              "metadata) VALUES (?, 'factonio', ?, ?, ?, ?, ?, ?)",
-                             (t["id"], r["outcome"], t["created_at"], t["created_at"] + 1, r["outcome"],
+                             (t["id"], r["outcome"], t["created_at"], r.get("ended_at", t["created_at"] + 1), r["outcome"],
                               r.get("error"), r["metadata"]))
             for parent in t.get("parents", ()):
                 conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, t["id"]))
@@ -1526,8 +1526,8 @@ class TestRetryEvidenceRules(unittest.TestCase):
         self.assertNotIn("repro_detail", ev["t_c1#3"])
         self.assertEqual(ev["t_c1#4"]["repro_detail"],
                          "unavailable: malformed (repro_detail.source must be a non-blank string)")
-        self.assertEqual(ev["t_s1#1"], {"rule": fl.RULE_NOT_STATED, "issue": "x",
-                                        "repro_detail": json.dumps(REPRO_OK, sort_keys=True)})
+        self.assertEqual(ev["t_s1#1"], {"rule": fl.RULE_NOT_STATED, "issue": "x", "withheld": "1 field(s) outside "
+                                        "severity, location, issue, repro, attribution, fix, message: never forwarded"})
 
     def test_status_reports_come_only_from_completed_later_same_lane_verdicts(self):
         prior = "- Prior findings: `t_c1#1`=code/blocking\n"
@@ -1548,7 +1548,8 @@ class TestRetryEvidenceRules(unittest.TestCase):
                                    ("t_c4", "unavailable", "unavailable: no evidence recorded")])
         self.assertEqual(entries["t_bh#1"]["status_reports"],
                          [{"card_id": "t_bh2", "run_id": "8", "lane": "behavior", "round": 1, "head_sha": None,
-                           "status": "fixed", "evidence": fl.WITHHELD_BEHAVIOR_STATUS}])
+                           "status": "fixed", "evidence": fl.WITHHELD_BEHAVIOR_STATUS, "relation": "bound",
+                           "observed": None}])
         self.assertEqual((entries["t_c1#1"]["source"], entries["t_c0#1"]["source"]["run_id"]),
                          ({"card_id": "t_c1", "run_id": None, "ordinal": 1}, None))
         runs["t_c2"] = [{**run("reject", [], prior_findings=[status("t_c1#1", "open")] * 2), "id": 0}]
@@ -1600,6 +1601,111 @@ class TestRetryEvidenceRules(unittest.TestCase):
         self.assertIn("findings[1].repro_detail.inputs must be a non-blank string", fl.verify_handoff_failures(
             "code", None, meta("pass", [{**CODE, "severity": "non-blocking", "repro_detail": {**REPRO_OK, "inputs": ""}}]),
             repro_detail=True))
+
+UNSAFE_TAIL = " /home/private/raw.png AUTHORIZATION=Bearer_SYNTHETIC_TAIL https://x.test/p ../../etc/passwd ghp_abcdefghijkl"
+
+
+class TestRetryEvidenceSafety(unittest.TestCase):
+    """retry_evidence: explicit safe fields only, and status bound to the source run it was reported on."""
+
+    def test_retry_evidence_withholds_unsupported_fields_and_late_unsafe_text_on_every_surface(self):
+        late = "safe start " + "p" * 900 + UNSAFE_TAIL
+        nested = {"attachments": {"raw": "x" * 900 + UNSAFE_TAIL}, "extra": ["/srv/raw.png"]}
+        code, symptoms = {**CODE, "issue": late, **nested}, {"input": "GET /x", "observed": late, "expected": "200"}
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_bh", "behavior", 2),
+                 card("t_s1", "specialist", 3, header=SPECIALIST.format(role="required")),
+                 card("t_c2", "code", 4, header="- Prior findings: `t_c1#1`=code/blocking\n")]
+        runs = {"t_c1": [run("reject", [code])], "t_bh": [run("reject", [{**code, **symptoms}])],
+                "t_s1": [run("reject", [{"issue": late, "message": late, **nested}, late])],
+                "t_c2": [run("reject", [], prior_findings=[{"id": "t_c1#1", "status": "open", "evidence": late}])]}
+        rows = [receipt("d_1", "fail", [late, {"message": late, **nested}])]
+        ledger = fl.build_findings_ledger(tasks, runs, rows, unit="u1", restricted_names=[])
+        text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
+        for unsafe in ("/home/private", "raw.png", "SYNTHETIC_TAIL", "x.test", "etc/passwd", "ghp_", "x" * 900):
+            self.assertNotIn(unsafe, text)
+        entries = by_id(ledger)
+        self.assertEqual(set(entries), {"t_c1#1", "t_bh#1", "t_s1#1", "t_s1#2", "d_1#1", "d_1#2"})
+        safe = "safe start " + "p" * 900 + " " + " ".join([fl.WITHHELD_SENSITIVE] * 5)
+        for fid, key in (("t_c1#1", "issue"), ("t_bh#1", "observed"), ("t_s1#1", "message"), ("t_s1#2", "finding"),
+                         ("d_1#1", "finding"), ("d_1#2", "message")):
+            with self.subTest(fid=fid):
+                self.assertEqual(entries[fid]["evidence"][key], safe)
+                self.assertTrue(entries[fid]["details"][key].endswith(f" [truncated: {fid}]"))
+        self.assertEqual(entries["t_c1#1"]["status_reports"][0]["evidence"], safe)
+        self.assertEqual(set(entries["t_bh#1"]["evidence"]), {"rule", "input", "observed", "expected"})
+        for fid in ("t_c1#1", "t_s1#1", "d_1#2"):
+            self.assertTrue(entries[fid]["evidence"]["withheld"].startswith("2 field(s) outside "), fid)
+        self.assertEqual(fl._barrier("token_count: 5, GET /cards, src/a.py:3, a..b, $PWD/src, " + SHA1),
+                         f"{fl.WITHHELD_SENSITIVE} GET /cards, src/a.py:3, a..b, $PWD/src, {SHA1}")
+        for long in ("a-b.://" * 30000, "tokentoken" * 30000, "x/.." * 50000, "eyJ" * 70000):  # linear, never stuck
+            self.assertLessEqual(len(fl._barrier(long)), len(long))
+
+    def test_retry_evidence_run_seen_reads_only_board_run_ids_and_timestamps(self):
+        from factonio.verification.rounds import run_seen
+
+        sel, old, older, unended = {"id": 9, "ended_at": 110}, {"id": 5, "ended_at": 105}, {"id": 3, "ended_at": 103}, {}
+        cases = [((sel, [], {}), ("bound", None)), ((sel, [older, old], {"created_at": 111, "id": 12}), ("bound", None)),
+                 ((sel, [older, old], {"created_at": 106, "id": 12}), ("earlier", old)),
+                 ((sel, [older, old], {"created_at": 104, "id": 12}), ("earlier", older)),
+                 ((sel, [older, old, unended], {"created_at": 103, "id": 12}), ("earlier", None)),
+                 ((sel, [older, old], {"created_at": 120, "id": 7}), ("earlier", old)),  # its own run started first
+                 ((sel, [old], {"created_at": 110, "id": 12}), ("unknown", None)),  # a tie decides nothing
+                 ((sel, [old], {"id": 12}), ("unknown", None)), (({"id": 9}, [old], {"created_at": 120}), ("unknown", None)),
+                 (({"id": 9, "ended_at": True}, [old], {"created_at": 120}), ("unknown", None)),
+                 (({"id": 9, "ended_at": float("nan")}, [old], {"created_at": 120}), ("unknown", None)),
+                 (({"id": "9", "ended_at": 110}, [old], {"created_at": 120, "id": 7}), ("bound", None)),
+                 ((sel, [old, unended], {"created_at": 120.5, "id": None}), ("bound", None)),
+                 ((sel, [{"id": 5}], {"created_at": 120, "id": 7}), ("earlier", {"id": 5})),  # no timestamps: by id
+                 ((sel, [{"id": 4}, {"id": 5}], {"id": 7}), ("earlier", None)), ((sel, [{"id": 8}], {"id": 7}), ("earlier", None))]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                self.assertEqual(run_seen(*args), expected)
+
+    def _rerun(self, lane: str, *, ended: Any = 110, reporter_run: Any = 7) -> dict[str, Any]:
+        """t_a run 5 records FIRST, t_b (run 7) reports t_a#1 fixed, then t_a reruns as run 9: DIFFERENT at #1."""
+        tasks = [card("t_b1", "build", 0), card("t_a", lane, 1),
+                 card("t_b", lane, 6, header="- Prior findings: `t_a#1`=code/blocking\n")]
+        first = {"rule": "r", "kind": "code", "severity": "blocking", **CODE, "issue": "FIRST", **SYMPTOMS,
+                 "input": "FIRST"}
+        different = {**first, "issue": "DIFFERENT", "input": "DIFFERENT"}
+        runs = {"t_a": [{**run("reject", [first]), "id": 5, "ended_at": 105},
+                        {**run("reject", [different, first]), "id": 9, "ended_at": ended}],
+                "t_b": [{**run("pass", [], prior_findings=[status("t_a#1", "fixed")]), "id": reporter_run,
+                         "ended_at": 107}]}
+        return by_id(fl.build_findings_ledger(tasks, runs, [], unit="u1"))
+
+    def test_retry_evidence_never_binds_an_earlier_runs_status_to_a_rerun_finding(self):
+        for lane, key in (("code", "issue"), ("behavior", "input")):
+            with self.subTest(lane=lane):
+                entries = self._rerun(lane)
+                e = entries["t_a#1"]
+                self.assertEqual((e["evidence"][key], e["status"], e["source"]["run_id"]), ("DIFFERENT", "open", "9"))
+                report = e["status_reports"][0]
+                self.assertEqual((report["run_id"], report["status"], report["relation"]), ("7", "fixed", "earlier"))
+                self.assertEqual((report["observed"]["run_id"], report["observed"]["fields"][key]), ("5", "FIRST"))
+                self.assertEqual(entries["t_a#2"]["status"], "open")  # FIRST moved to #2 and nobody reported on it
+                text = fl.render_finding_evidence({"entries": [e]})
+                self.assertIn("  - reported on: an earlier run of Card `t_a` (run \"5\"), not this finding's run; it "
+                              "decides nothing for this finding\n", text)
+                self.assertIn(f'  - observed "{key}": "FIRST"', text)
+                self.assertIn(e, fl.ledger_groups({"entries": list(entries.values())})[fl.GROUP_OPEN_CODE])
+
+    def test_retry_evidence_binds_a_report_made_after_the_rerun_and_fails_closed_when_unknown(self):
+        bound = self._rerun("code", ended=104, reporter_run=11)  # the rerun ended before t_b was created
+        self.assertEqual((bound["t_a#1"]["status"], bound["t_a#1"]["status_reports"][0]["relation"]), ("fixed", "bound"))
+        for ended, reporter in ((None, 11), (106, 11), ("110", 11), (104, 3)):
+            with self.subTest(ended=ended, reporter=reporter):
+                e = self._rerun("code", ended=ended, reporter_run=reporter)["t_a#1"]
+                expected = "earlier" if reporter == 3 else "unknown"
+                self.assertEqual((e["status"], e["status_reports"][0]["relation"]), ("open", expected))
+                self.assertEqual(e["status_reports"][0]["evidence"], "ran the repro")  # the known fact stays
+        unknown = fl.render_finding_evidence({"entries": [self._rerun("code", ended=None, reporter_run=11)["t_a#1"]]})
+        self.assertIn("  - reported on: unknown: Card `t_a` recorded several reports and which one it saw is not "
+                      "established, not this finding's run; it decides nothing for this finding\n", unknown)
+        tasks = [card("t_b1", "build", 0), card("t_a", "code", 1),
+                 card("t_b", "code", 2, header="- Prior findings: `t_a#1`=code/blocking\n")]
+        single = {"t_a": [run("reject", [CODE])], "t_b": [run("pass", [], prior_findings=[status("t_a#1", "fixed")])]}
+        self.assertEqual(status_of(tasks, single, "t_a#1"), "fixed")  # one recorded report: nothing to confuse
 
 if __name__ == "__main__":
     unittest.main()

@@ -708,6 +708,24 @@ def scrub_host_paths(value: Any) -> Any:
     return value
 
 
+# --- sensitive-text vocabulary --------------------------------------------------------------------
+
+# What a correction handoff never forwards, wherever it sits in a text: a private key block, a credential's value, a
+# known token shape, a URL, a host path (the `_HOST_PATH_TOKEN_RE` roots and `/etc`), a Hermes path or a traversal.
+# Each alternative starts only at a token boundary, so a long text costs linear time.
+SENSITIVE_TEXT_RE = re.compile("|".join((
+    r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",
+    r"(?i:(?<![\w-])(?=[\w-]*?(?:authorization|bearer|passw(?:or)?d|secret|token|api[-_]?key|access[-_]?key|"
+    r"private[-_]?key|credential|cookie))[\w-]*+[\"']?[ \t]*[:=][ \t]*[\"']?(?:(?:bearer|basic|token)[ \t]+)?"
+    r"|(?<![\w-])bearer[ \t]+)\S+",
+    r"(?<![\w-])(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|AIza)[\w-]{8,}",
+    r"(?<![\w-])eyJ[\w-]{8,}\.[\w-]+\.[\w-]*",
+    r"(?<![\w+.-])[A-Za-z][\w+.-]*://\S+",
+    r"(?<![\w./~-])(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:\\)\S*",
+    r"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\])\S*",
+)))
+
+
 # --- gate-loosening vocabulary -------------------------------------------------------------------
 
 _TOKEN_SEP_RE = re.compile(r"[\s\-]+")
