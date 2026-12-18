@@ -995,11 +995,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-pplot { display: grid; grid-template-columns: 76px minmax(0, 1fr); column-gap: 6px; min-width: 0; }
 .fc2-ins-pplot > .fc2-ins-none { grid-column: 1 / -1; }
 .fc2-ins-pplot > .fc2-ins-axis { grid-column: 2; }
+.fc2-ins-readout { grid-column: 2; height: 16px; margin: 2px 0 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; }
 .fc2-ins-scale { position: relative; height: 72px; color: var(--fc2-fg-2); font-size: var(--fc2-t11); line-height: 14px; font-variant-numeric: tabular-nums; }
 .fc2-ins-scale > span { position: absolute; right: 0; transform: translateY(-50%); white-space: nowrap; }
-.fc2-ins-pbox { position: relative; min-width: 0; }
-.fc2-ins-tip { position: absolute; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 0 8px; width: max-content; padding: 4px 8px; overflow-wrap: anywhere; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r1); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); box-shadow: 0 4px 12px light-dark(color-mix(in srgb, var(--ui-text-primary) 14%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 42%, transparent)); color: var(--fc2-fg-0); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; pointer-events: none; }
-.fc2-ins-tip-h { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-ins-plot { display: block; width: 100%; height: 72px; overflow: visible; border-radius: var(--fc2-r1); }
 .fc2-ins-plot:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 .fc2-ins-trace { color: var(--fc2-ins-c); }
@@ -1023,11 +1021,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 @container (max-width: 420px) {
   .fc2-ins-axis > span:not([data-edge]), .fc2-ins-scale-u { display: none; }
   .fc2-ins-pplot { grid-template-columns: 40px minmax(0, 1fr); }
-  /* Too narrow to float beside the dots: the readout reads under the axis, its full width (over the inline float room). */
-  .fc2-ins-pbox { display: contents; }
-  .fc2-ins-tip { position: static; order: 1; grid-column: 1 / -1; width: auto; max-width: none !important; margin-top: 4px; box-shadow: none; }
+  .fc2-ins-readout { grid-column: 1 / -1; }
 }
-@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } .fc2-ins-tip { border-color: CanvasText; } }
+@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } }
 
 /* == fc2:repos == */
 .fc2-repos-tab { display: flex; flex-direction: column; gap: 16px; padding-top: 12px; font-size: var(--fc2-t13); color: var(--fc2-fg-0); }
@@ -5761,26 +5757,15 @@ function Scale({ scale }) {
     }, String(i)))
   });
 }
-function Tip({ r, n }) {
-  const x = bucketX(r.i, n);
-  const side = x < PLOT.W / 2 ? "right" : "left";
-  const [edge, room] = side === "right" ? ["left", pct(x, PLOT.W)] : ["right", pct(PLOT.W - x, PLOT.W)];
-  const style = { [edge]: `calc(${room} + 14px)`, maxWidth: `calc(100% - ${room} - 14px)` };
-  return /* @__PURE__ */ jsxs17("div", {
-    className: "fc2-ins-tip",
-    "data-side": side,
-    "data-index": r.i,
+function ReadoutLine({ r }) {
+  const text = r === null ? "" : valueText(r);
+  return /* @__PURE__ */ jsx22("p", {
+    className: "fc2-ins-readout",
+    "data-field": "readout",
+    "data-index": r?.i,
+    title: text === "" ? undefined : text,
     "aria-hidden": "true",
-    style,
-    children: [
-      /* @__PURE__ */ jsx22("span", {
-        className: "fc2-ins-tip-h",
-        children: r.head
-      }, "h"),
-      /* @__PURE__ */ jsx22("span", {
-        children: r.body
-      }, "b")
-    ]
+    children: text
   });
 }
 function PlotSvg(props) {
@@ -5875,27 +5860,23 @@ function Plot(props) {
       children: row.series.state === "unavailable" ? "Unavailable: these measurements could not be read." : "No measured samples in this range."
     });
   const hover = hovered !== null && hovered < row.series.points.length ? hovered : null;
-  const shown = readout(row, props.buckets, hover ?? sel);
   return [
     /* @__PURE__ */ jsx22(Scale, {
       scale
     }, "s"),
-    /* @__PURE__ */ jsxs17("div", {
-      className: "fc2-ins-pbox",
-      children: [
-        /* @__PURE__ */ jsx22(PlotSvg, {
-          ...props,
-          svgRef: ref,
-          scale,
-          hover,
-          onHover: setHover
-        }, "p"),
-        shown === null ? null : /* @__PURE__ */ jsx22(Tip, {
-          r: shown,
-          n: row.series.points.length
-        }, "t")
-      ]
-    }, "b")
+    /* @__PURE__ */ jsx22(PlotSvg, {
+      ...props,
+      svgRef: ref,
+      scale,
+      hover,
+      onHover: setHover
+    }, "p"),
+    /* @__PURE__ */ jsx22(Axis, {
+      buckets: props.buckets
+    }, "a"),
+    /* @__PURE__ */ jsx22(ReadoutLine, {
+      r: readout(row, props.buckets, hover ?? sel)
+    }, "r")
   ];
 }
 function Axis({ buckets }) {
@@ -5963,17 +5944,12 @@ function Row({ row, section, ...plot }) {
           }, "n")
         ]
       }, "s"),
-      /* @__PURE__ */ jsxs17("div", {
+      /* @__PURE__ */ jsx22("div", {
         className: "fc2-ins-pplot",
-        children: [
-          /* @__PURE__ */ jsx22(Plot, {
-            row,
-            ...plot
-          }, "p"),
-          plotTop(series.points) === null ? null : /* @__PURE__ */ jsx22(Axis, {
-            buckets: plot.buckets
-          }, "a")
-        ]
+        children: /* @__PURE__ */ jsx22(Plot, {
+          row,
+          ...plot
+        }, "p")
       }, "p")
     ]
   });

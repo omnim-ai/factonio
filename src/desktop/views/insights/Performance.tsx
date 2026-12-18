@@ -5,7 +5,7 @@ import { Inspect, useFocusOn } from './Inspect'
 import type { DetailApi, DetailSource } from './Inspect'
 import type { Grain, MetricRow, PerfSection, PlotScale, Trace } from './perf'
 import {
-  PLOT, bucketX, changeText, countText, daysIn, grainOf, periodLabel, perfValue, plotScale, plotTop, rowsOf, tickIndexes,
+  PLOT, bucketX, changeText, countText, daysIn, grainOf, periodLabel, perfValue, plotScale, rowsOf, tickIndexes,
   tickLabel, tracePath, tracePoints,
 } from './perf'
 
@@ -124,16 +124,11 @@ function Scale({ scale }: { scale: PlotScale }) {
   </div>
 }
 
-/** The shown period's readout beside its dots: right of them in the left half of the plot, left of them in the right. */
-function Tip({ r, n }: { r: Readout; n: number }) {
-  const x = bucketX(r.i, n)
-  const side = x < PLOT.W / 2 ? 'right' : 'left'
-  const [edge, room] = side === 'right' ? ['left', pct(x, PLOT.W)] : ['right', pct(PLOT.W - x, PLOT.W)]
-  const style = { [edge]: `calc(${room} + 14px)`, maxWidth: `calc(100% - ${room} - 14px)` }
-  return <div className="fc2-ins-tip" data-side={side} data-index={r.i} aria-hidden="true" style={style}>
-    <span key="h" className="fc2-ins-tip-h">{r.head}</span>
-    <span key="b">{r.body}</span>
-  </div>
+/** The readout line under the x axis: one fixed-height line (ellipsis; the full text in its `title`), empty when no period
+ * is hovered or selected, so the plot never shifts. */
+function ReadoutLine({ r }: { r: Readout | null }) {
+  const text = r === null ? '' : valueText(r)
+  return <p className="fc2-ins-readout" data-field="readout" data-index={r?.i} title={text === '' ? undefined : text} aria-hidden="true">{text}</p>
 }
 
 interface SvgProps extends PlotProps {
@@ -169,8 +164,8 @@ function PlotSvg(props: SvgProps) {
   </svg>
 }
 
-/** One metric's plot: its own y scale, and the readout of the hovered period, else of the selected one. Hover never
- * selects; pointer leave restores the selected period's readout. */
+/** One metric's plot: its own y scale, its x axis, and the readout line of the hovered period, else of the selected
+ * one. Hover never selects; pointer leave restores the selected period's readout. */
 function Plot(props: PlotProps) {
   const { row, sel } = props
   const ref = useFocusOn<SVGSVGElement>(props.refocus(`plot:${row.view.id}`))
@@ -179,13 +174,11 @@ function Plot(props: PlotProps) {
   if (scale === null) return <p className="fc2-help fc2-ins-none" data-field="none">{row.series.state === 'unavailable' ? 'Unavailable: these measurements could not be read.' : 'No measured samples in this range.'}</p>
   // A refresh with fewer periods drops a hover past the end.
   const hover = hovered !== null && hovered < row.series.points.length ? hovered : null
-  const shown = readout(row, props.buckets, hover ?? sel)
   return [
     <Scale key="s" scale={scale} />,
-    <div key="b" className="fc2-ins-pbox">
-      <PlotSvg key="p" {...props} svgRef={ref} scale={scale} hover={hover} onHover={setHover} />
-      {shown === null ? null : <Tip key="t" r={shown} n={row.series.points.length} />}
-    </div>,
+    <PlotSvg key="p" {...props} svgRef={ref} scale={scale} hover={hover} onHover={setHover} />,
+    <Axis key="a" buckets={props.buckets} />,
+    <ReadoutLine key="r" r={readout(row, props.buckets, hover ?? sel)} />,
   ]
 }
 
@@ -220,7 +213,6 @@ function Row({ row, section, ...plot }: PlotProps & { section: PerfSection }) {
     </div>
     <div key="p" className="fc2-ins-pplot">
       <Plot key="p" row={row} {...plot} />
-      {plotTop(series.points) === null ? null : <Axis key="a" buckets={plot.buckets} />}
     </div>
   </article>
 }

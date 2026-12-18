@@ -80,11 +80,9 @@ const hits = (n: HostNode) => findAll(n, hasCls('fc2-ins-hit')).map(h => h.node)
 const plotOf = (tree: unknown, metric: string) => get(row(tree, metric), n => n.type === 'svg' && n.props['role'] === 'slider')
 const hover = (tree: unknown, metric: string, i: number) => (must(hits(row(tree, metric))[i]).props['onPointerEnter'] as () => void)()
 const leave = (tree: unknown, metric: string) => (plotOf(tree, metric).props['onPointerLeave'] as () => void)()
-const tip = (tree: unknown, metric: string) => find(row(tree, metric), hasCls('fc2-ins-tip'))?.node ?? null
-const tipText = (tree: unknown, metric: string) => {
-  const t = tip(tree, metric)
-  return t === null ? null : findAll(t, n => n.type === 'span').map(h => normText(h.node)).join(': ')
-}
+const readoutOf = (tree: unknown, metric: string) => get(row(tree, metric), hasCls('fc2-ins-readout'))
+/** The readout line's text, or null while it is empty. */
+const tipText = (tree: unknown, metric: string) => normText(readoutOf(tree, metric)) || null
 const active = (tree: unknown, metric: string) => findAll(row(tree, metric), n => n.props['data-active'] === 'true').map(h => [h.anc.at(-1)?.props['data-trace'], h.node.props['d']])
 
 beforeEach(() => { env.navigations.length = 0 })
@@ -332,45 +330,51 @@ describe('Insights Performance section', () => {
     expect(findAll(row(tree, 'calls_per_run'), hasCls('fc2-ins-scale-u')).map(h => normText(h.node))).toEqual(['calls', 'calls'])
     expect(scales('mechanical_seconds')).toEqual(['0', '5m', '10m'])
     expect(find(row(tree, 'formal_seconds'), hasCls('fc2-ins-scale'))).toBeNull()
-    expect(findAll(tree, hasCls('fc2-ins-plot')).every(h => h.anc.at(-1)?.props['className'] === 'fc2-ins-pbox')).toBe(true)
+    expect(findAll(tree, hasCls('fc2-ins-plot')).every(h => h.anc.at(-1)?.props['className'] === 'fc2-ins-pplot')).toBe(true)
   })
 
   test('hover shows a period readout with its band and dots, the same words as the slider, and never selects', () => {
     v2Env()
     const m = mountInsights()
     let tree = m.at()
-    expect([tip(tree, 'run_seconds'), find(tree, hasCls('fc2-ins-hoverband'))]).toEqual([null, null])
+    expect([tipText(tree, 'run_seconds'), find(tree, hasCls('fc2-ins-hoverband'))]).toEqual([null, null])
     hover(tree, 'run_seconds', 2)
     tree = m.at()
     expect(tipText(tree, 'run_seconds')).toBe('2026-12-03: median 11m 40s, P90 23m 20s, 3 samples')
     expect(get(row(tree, 'run_seconds'), hasCls('fc2-ins-hoverband')).props['x']).toBe(240)
     expect(active(tree, 'run_seconds')).toEqual([['p90', 'M300,17.6h0'], ['median', 'M300,37.8h0']])
-    expect([tip(tree, 'step_seconds'), find(tree, hasCls('fc2-ins-selband')), find(tree, byAttr('data-field', 'selection')), plotOf(tree, 'run_seconds').props['aria-valuenow']])
+    expect([tipText(tree, 'step_seconds'), find(tree, hasCls('fc2-ins-selband')), find(tree, byAttr('data-field', 'selection')), plotOf(tree, 'run_seconds').props['aria-valuenow']])
       .toEqual([null, null, null, undefined])
     hover(tree, 'run_seconds', 1)
     tree = m.at()
     expect([tipText(tree, 'run_seconds'), active(tree, 'run_seconds')]).toEqual(['2026-12-02: no samples', []])
     leave(tree, 'run_seconds')
     tree = m.at()
-    expect([tip(tree, 'run_seconds'), find(tree, hasCls('fc2-ins-hoverband')), active(tree, 'run_seconds')]).toEqual([null, null, []])
+    expect([tipText(tree, 'run_seconds'), find(tree, hasCls('fc2-ins-hoverband')), active(tree, 'run_seconds')]).toEqual([null, null, []])
     click(must(hits(row(tree, 'run_seconds'))[2]))
     tree = m.at()
     expect(tipText(tree, 'run_seconds')).toBe(String(plotOf(tree, 'run_seconds').props['aria-valuetext']))
     expect(env.navigations).toEqual([])
   })
 
-  test('the readout sits beside the dots, flipping to their left in the right half of the plot', () => {
+  test('the readout is one reserved line under the x axis: empty without a period, the full text in its title', () => {
     v2Env()
     const m = mountInsights()
-    const at = (i: number) => {
-      hover(m.at(), 'calls_per_run', i)
-      const t = must(tip(m.at(), 'calls_per_run'))
-      return [t.props['data-index'], t.props['data-side'], t.props['style']]
+    const parts = (tree: unknown) => {
+      const box = get(row(tree, 'calls_per_run'), hasCls('fc2-ins-pplot'))
+      return findAll(box, () => true).filter(h => h.anc.at(-1) === box).map(h => h.node.props['className'])
     }
-    expect([at(0), at(1), at(2), at(4)]).toEqual([
-      [0, 'right', { left: 'calc(10.00% + 14px)', maxWidth: 'calc(100% - 10.00% - 14px)' }], [1, 'right', { left: 'calc(30.00% + 14px)', maxWidth: 'calc(100% - 30.00% - 14px)' }],
-      [2, 'left', { right: 'calc(50.00% + 14px)', maxWidth: 'calc(100% - 50.00% - 14px)' }], [4, 'left', { right: 'calc(10.00% + 14px)', maxWidth: 'calc(100% - 10.00% - 14px)' }],
-    ])
+    const line = (tree: unknown) => {
+      const r = readoutOf(tree, 'calls_per_run')
+      return [r.props['data-index'], r.props['title'], r.props['aria-hidden'], normText(r)]
+    }
+    let tree = m.at()
+    expect(parts(tree)).toEqual(['fc2-ins-scale', 'fc2-ins-plot', 'fc2-ins-axis', 'fc2-ins-readout'])
+    expect(line(tree)).toEqual([undefined, undefined, 'true', ''])
+    hover(tree, 'calls_per_run', 4)
+    tree = m.at()
+    const full = '2026-12-05: median 14 calls, P90 28 calls, 3 samples'
+    expect([parts(tree), line(tree)]).toEqual([['fc2-ins-scale', 'fc2-ins-plot', 'fc2-ins-axis', 'fc2-ins-readout'], [4, full, 'true', full]])
   })
 
   test('a keyboard or click selection shows its readout in every plot; hover reads another period until the pointer leaves', () => {

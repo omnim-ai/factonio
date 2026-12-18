@@ -542,11 +542,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-pplot { display: grid; grid-template-columns: 76px minmax(0, 1fr); column-gap: 6px; min-width: 0; }
 .fc2-ins-pplot > .fc2-ins-none { grid-column: 1 / -1; }
 .fc2-ins-pplot > .fc2-ins-axis { grid-column: 2; }
+.fc2-ins-readout { grid-column: 2; height: 16px; margin: 2px 0 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; }
 .fc2-ins-scale { position: relative; height: 72px; color: var(--fc2-fg-2); font-size: var(--fc2-t11); line-height: 14px; font-variant-numeric: tabular-nums; }
 .fc2-ins-scale > span { position: absolute; right: 0; transform: translateY(-50%); white-space: nowrap; }
-.fc2-ins-pbox { position: relative; min-width: 0; }
-.fc2-ins-tip { position: absolute; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 0 8px; width: max-content; padding: 4px 8px; overflow-wrap: anywhere; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r1); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); box-shadow: 0 4px 12px light-dark(color-mix(in srgb, var(--ui-text-primary) 14%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 42%, transparent)); color: var(--fc2-fg-0); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; pointer-events: none; }
-.fc2-ins-tip-h { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-ins-plot { display: block; width: 100%; height: 72px; overflow: visible; border-radius: var(--fc2-r1); }
 .fc2-ins-plot:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 .fc2-ins-trace { color: var(--fc2-ins-c); }
@@ -570,11 +568,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 @container (max-width: 420px) {
   .fc2-ins-axis > span:not([data-edge]), .fc2-ins-scale-u { display: none; }
   .fc2-ins-pplot { grid-template-columns: 40px minmax(0, 1fr); }
-  /* Too narrow to float beside the dots: the readout reads under the axis, its full width (over the inline float room). */
-  .fc2-ins-pbox { display: contents; }
-  .fc2-ins-tip { position: static; order: 1; grid-column: 1 / -1; width: auto; max-width: none !important; margin-top: 4px; box-shadow: none; }
+  .fc2-ins-readout { grid-column: 1 / -1; }
 }
-@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } .fc2-ins-tip { border-color: CanvasText; } }
+@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } }
 
 /* == fc2:repos == */
 .fc2-repos-tab { display: flex; flex-direction: column; gap: 16px; padding-top: 12px; font-size: var(--fc2-t13); color: var(--fc2-fg-0); }

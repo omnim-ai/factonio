@@ -52,6 +52,20 @@ window.__fcV2Scene = (route, query = '') => {
   window.__heldOnce = true;
   return import('/__harness/mock-data.js').then(m => new Promise(resolve => window.__held.push(() => resolve(m.v2InsightsDetail(query)))));
 };"""
+# Each plot's readout line against its row: the line's box, the plot's, its x axis's and the row's, the text, the slider's
+# `aria-valuetext` / `aria-valuenow` and the readout's period index.
+READOUT_JS = """(() => Object.fromEntries({metrics}.map(m => {{
+  const row = document.querySelector(`.fc2-ins-prow[data-metric=${{m}}]`), box = (s) => {{ const r = row.querySelector(s).getBoundingClientRect();
+    return {{ top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height }} }}, line = row.querySelector('.fc2-ins-readout'), svg = row.querySelector('.fc2-ins-plot');
+  return [m, {{ line: box('.fc2-ins-readout'), plot: box('.fc2-ins-plot'), axis: box('.fc2-ins-axis'), row: box('.fc2-ins-pplot'), text: line.innerText,
+    title: line.title, index: line.dataset.index ?? null, valuetext: svg.getAttribute('aria-valuetext'), selected: svg.getAttribute('aria-valuenow') }}];
+}})))()"""
+# The viewport center of `metric`'s hit area `i` (scrolled into view), for a real pointer move.
+HIT_AT_JS = """(() => {{ const h = document.querySelectorAll('.fc2-ins-prow[data-metric={metric}] .fc2-ins-hit')[{i}]; h.scrollIntoView({{ block: 'center' }});
+  const r = h.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()"""
+# Hourly token, duration and call plots: the units whose readouts are longest.
+GEOMETRY_METRICS = ("output_tokens_per_call", "run_seconds", "calls_per_run")
+GEOMETRY_WIDTHS = (375, 420, 660, 1440)
 
 
 def _key(metric: str, key: str = "End") -> str:
@@ -80,6 +94,26 @@ def _media() -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _readout_geometry(page: Any, base: str, width: int) -> dict[str, Any]:
+    """At viewport `width`: an hourly view's selected period readouts, then each plot's readout under a real pointer."""
+    page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
+    page.goto(f"{base}/__harness/dashboard.html?tab=insights")
+    page.settle(300)
+    for js in (_hit("run_seconds", 15), _click("view-hourly"), _hit("run_seconds", 12)):
+        page.evaluate(js)
+        page.settle(300)
+    probe = READOUT_JS.format(metrics=json.dumps(list(GEOMETRY_METRICS)))
+    selected, hovered = page.evaluate(probe), {}
+    for metric in GEOMETRY_METRICS:
+        x, y = page.evaluate(HIT_AT_JS.format(metric=metric, i=3))
+        page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        page.settle(150)
+        hovered[metric] = page.evaluate(probe)[metric]
+    page.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 0, "y": 0})
+    page.send("Emulation.clearDeviceMetricsOverride")
+    return {"selected": selected, "hovered": hovered}
 
 
 def _run_scenes() -> dict[str, Any]:
@@ -120,6 +154,7 @@ def _run_scenes() -> dict[str, Any]:
             out["late"] = visit("", LATE_JS, _hit("output_tokens_per_call", -2), _hit("output_tokens_per_call", -1), "window.__release()", probe=DETAIL_JS)
             out["stale"] = visit("insights-stale", _key("output_tokens_per_call"), "window.__release()", probe=DETAIL_JS)
             out["plots-only"] = visit("insights-plots-only", _key("output_tokens_per_call"), probe=DETAIL_JS)
+            out["geometry"] = {w: _readout_geometry(page, base, w) for w in GEOMETRY_WIDTHS}
         finally:
             page.close()
     finally:
@@ -231,6 +266,23 @@ class TestInsightsScenesInChromium(unittest.TestCase):
         _, run = self.runs["plots-only"]
         self.assertEqual((run["bands"], run["unsupported"]), (7, "Comparing the samples of a period needs a newer Factonio backend."))
         self.assertEqual([p for p in run["sent"] if "detail" in p], [])
+
+    def test_each_hourly_readout_is_one_line_below_its_x_axis_inside_its_row_at_every_width_for_hover_and_selection(self):
+        for width, run in self.runs["geometry"].items():
+            for mode, rows in (("selected", run["selected"]), ("hovered", run["hovered"])):
+                for metric, r in rows.items():
+                    with self.subTest(width=width, mode=mode, metric=metric):
+                        line, plot, axis, box = r["line"], r["plot"], r["axis"], r["row"]
+                        self.assertEqual(r["index"], "12" if mode == "selected" else "3")
+                        self.assertRegex(r["text"], r"^\d{4}-\d{2}-\d{2} \d{2}:00–\d{2}:00 UTC: ")
+                        self.assertEqual((r["title"], r["selected"]), (r["text"], "12"))
+                        if mode == "selected":
+                            self.assertEqual(r["text"], r["valuetext"])
+                        self.assertEqual(line["height"], 16)
+                        self.assertGreaterEqual(line["top"], max(axis["bottom"], plot["bottom"]))
+                        self.assertLessEqual(line["bottom"], box["bottom"])
+                        self.assertGreaterEqual(line["left"], box["left"])
+                        self.assertLessEqual(line["right"], box["right"])
 
     def test_every_insights_scene_reads_clean_in_the_qa_overflow_report(self):
         self.assertEqual(self.runs["qa"], {name: "" for name, *_ in _media().media.INSIGHTS_QA["dashboard"]})
