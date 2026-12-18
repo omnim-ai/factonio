@@ -8,7 +8,6 @@ license: MIT
 
 ## When to Use
 
-- Modes: `feature`, `bug`, `refactor`, `perf`, `investigate` (§1c).
 - Reference: `skill_view(name="factonio:define", file_path="references/spec-and-modes-reference.md")`.
 
 ## Inputs
@@ -19,14 +18,18 @@ The Card body names the Repository, mode and output paths: `spec.md`, `acceptanc
 
 Define is done when Build can start without guessing product requirements and Code Check and Behavior Check can each decide whether the result meets them. The method is yours: each step names a required output.
 
+## Amendment
+
+An `[amend]` Card delivers `spec.md`, `acceptance.md` and the Unit's scenarios amended consistently, other Units' content kept, promised behaviour unchanged unless the Card says the owner approved it.
+
 ## Core Principles
 
-- **Evidence over ritual:** support each consequential decision with evidence; supplied evidence stands unless contradicted. A small change needs no invented alternative, probe or extra Unit.
+- **Evidence over ritual:** support each consequential decision with evidence; supplied evidence stands unless contradicted.
 - **Boundary discipline:** each Unit owns its state behind a narrow interface; validate at the boundary.
-- **Smallest change, deletion bias:** reuse beats a parallel path; new abstractions need a second concrete caller.
+- **Smallest change, deletion bias:** reuse beats a parallel path; a new abstraction needs a second caller.
 - **Build the Lever:** a recurring manual check may earn a test or Harness hook.
 - **Idempotency:** every Unit is safe to re-run.
-- **Minimize Reader Load:** `spec.md` for a zero-context reader: short sections, concrete paths, each rule stated as its target behaviour (a prohibition only as a hard guardrail, paired with its target).
+- **Minimize Reader Load:** `spec.md` for a zero-context reader: short sections, concrete paths, each rule stated as its target behaviour.
 - **"No is an acceptable answer":** for an unsafe, solved, contradicted or not-worth-its-cost request, say so with evidence and an alternative (`needs_input`).
 
 ## Procedure
@@ -73,7 +76,7 @@ Never mention or leak `holdout/` scenarios inside `spec.md`.
 
 **Task DAG:** each Unit is an independently verifiable, mergeable delivery; `depends on` lists only real dependencies, so independent Units run in parallel. Sharing a file alone does not force a separate Unit.
 
-**Rigor:** mark Units touching security, auth, data migrations, money movement, or a public API contract `rigor: high recommended`.
+**Rigor:** mark Units touching security, auth, migrations, money or a public API contract `rigor: high recommended`.
 
 **Merge Gate criteria:** local Verify cannot run a criterion needing a published Change, so list it under `### Merge Gate criteria` in Goals (`spec.md`, `acceptance.md`): `` - [ ] `<kind>`: <criterion> ``, kind `forge_checks` / `forge_review`, GitHub / GitLab only (`deferred_criteria`, `inconclusive_cause`: reference). Keep others locally checkable.
 

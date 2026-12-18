@@ -22,7 +22,7 @@ from ..verification.panel import (
 )
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
-    assessment_metadata, assessment_stamps, bound_decision, can_assess, ledger_open_code_ids, newest_assessment,
+    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, ledger_open_code_ids, newest_assessment,
     parse_amendment_stamp, parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
@@ -255,10 +255,10 @@ def _decision(ctx: _Ctx, decision: Mapping[str, Any]) -> dict[str, Any]:
             "why": why or "", "decided_ms": epoch_ms(row.get("ts"))}
 
 
-def _amendment(ctx: _Ctx, decision: Optional[Mapping[str, Any]]) -> Optional[Card]:
+def _amendment(ctx: _Ctx, decision: Optional[Mapping[str, Any]], unit: Optional[str]) -> Optional[Card]:
     if decision is None:
         return None
-    stamped = board_order([t for t in ctx.inp.tasks if parse_amendment_stamp(t.get("body")) == decision["id"]])
+    stamped = bound_amendments(ctx.inp.tasks, decision, ctx.workstream, unit)
     return stamped[-1] if stamped else None
 
 
@@ -268,7 +268,7 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
     inp, limit = ctx.inp, ctx.inp.max_retries
     decision = bound_decision(inp.decisions or (), repo=inp.repo, workstream=ctx.workstream, unit=unit,
                               tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
-    verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision),
+    verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=inp.runs)
     if verdict["awaiting"] in ("none", "amendment"):
         return ("stopped" if verdict["awaiting"] == "none" else "amendment"), decision, None
@@ -299,11 +299,11 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
         card = next((t for t in ctx.inp.tasks if str(t.get("id")) == decision["assessment_card_id"]), None)
     else:
         decision = None
-    amendment = _amendment(ctx, decision)
+    amendment = _amendment(ctx, decision, unit)
     result = _result(ctx, card, builds) if card is not None else None
     used, limit = int((entry or {}).get("retries") or 0), ctx.inp.max_retries
     status, label, sentence = _words(state, card=card, result=result, decision=decision, used=used, limit=limit,
-                                     amended=amendment_done(ctx.inp.tasks, decision))
+                                     amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit))
     detail = {"state": state, "status": status, "label": label, "sentence": sentence, "featured": state in FEATURED,
               "assessment": result.served if result is not None else None,
               "decision": _decision(ctx, decision) if decision is not None else None,
