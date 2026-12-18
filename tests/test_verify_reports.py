@@ -1011,5 +1011,78 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
                 spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
             self.assert_withheld(_bodies()[caught.exception.retry_limit["assessment_task_id"]], _run_ids())
 
+
+LANE_KEY = {"code": "issue", "behavior": "input", "specialist": "issue"}
+
+
+def _governing_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Per lane, source ``t_sN`` records an explicit ACTUAL (ended 104) then an outcome-only NON_GOVERNING (105); its
+    reader ``t_rN`` (created after both) reports ``t_sN#1`` fixed; then the source reruns: explicit RERUN (130),
+    outcome-only LATER (131), explicit CURRENT (132). Control ``t_l``: only an outcome-only LEGACY before its reader."""
+    def finding(label: str) -> dict[str, Any]:
+        return {**CODE, "issue": label, "input": label, "observed": "500", "expected": "200"}
+
+    def ran(verdict: Optional[str], label: str, ended: int) -> dict[str, Any]:
+        return {**run(verdict, [finding(label)]), "ended_at": ended, **({} if verdict else {"outcome": "changes_requested"})}
+
+    def fixed(cid: str) -> dict[str, Any]:
+        return run("pass", [], prior_findings=[{"id": f"{cid}#1", "status": "fixed", "evidence": f"tested {cid}"}])
+
+    tasks, runs = [card("t_b1", "build", 0), card("t_b2", "build", 8)], {"t_b1": [run(head_sha=SHA_1)],
+                                                                         "t_b2": [run(head_sha=SHA_2)]}
+    for n, lane in enumerate(LANE_KEY, start=1):
+        extra = SPECIALIST_REQUIRED if lane == "specialist" else ""
+        tasks += [card(f"t_s{n}", lane, n, header=extra),
+                  card(f"t_r{n}", lane, 10 + n, header=f"{extra}- Prior findings: `t_s{n}#1`=code/blocking\n")]
+        runs[f"t_s{n}"] = [ran("reject", f"ACTUAL-{lane}", 104), ran(None, f"NON_GOVERNING-{lane}", 105),
+                           ran("reject", f"RERUN-{lane}", 130), ran(None, f"LATER-{lane}", 131),
+                           ran("reject", f"CURRENT-{lane}", 132)]
+        runs[f"t_r{n}"] = [fixed(f"t_s{n}")]
+    tasks += [card("t_l", "code", 4), card("t_rl", "code", 14, header="- Prior findings: `t_l#1`=code/blocking\n")]
+    runs["t_l"], runs["t_rl"] = [ran(None, "LEGACY", 105), ran("reject", "CURRENT-legacy", 130)], [fixed("t_l")]
+    return sorted(tasks, key=lambda c: c["created_at"]), runs
+
+
+class TestRetryEvidenceGoverningRun(unittest.TestCase):
+    """Persisted Retry and assessment Cards: a report stays on the run live selection gave its reader, whatever
+    reruns follow, in every lane; an outcome-only run is that run only when no explicit Verdict was recorded."""
+
+    def assert_governing(self, body: str, runs: dict[str, list[str]]) -> None:
+        ev = _evidence(body)
+        for n, (lane, key) in enumerate(LANE_KEY.items(), start=1):
+            with self.subTest(lane=lane):
+                e, cid = ev[f"t_s{n}#1"], f"t_s{n}"
+                self.assertEqual((e["group"], e["fields"][key], e["observed"][key]),
+                                 (fl.GROUP_OPEN_CODE, f"CURRENT-{lane}", f"ACTUAL-{lane}"))
+                self.assertTrue(e["source"].startswith(f'Card `{cid}`, run "{runs[cid][4]}", finding 1;'), e["source"])
+                self.assertEqual(e["reported_on"], f'an earlier run of Card `{cid}` (run "{runs[cid][0]}"), not this '
+                                                   "finding's run; it decides nothing for this finding")
+        legacy = ev["t_l#1"]
+        self.assertEqual((legacy["group"], legacy["observed"]["issue"]), (fl.GROUP_OPEN_CODE, "LEGACY"))
+        self.assertIn(f'(run "{runs["t_l"][0]}")', legacy["reported_on"])
+        for never in ("NON_GOVERNING", "LATER", "RERUN"):
+            self.assertNotIn(never, body)
+
+    def test_retry_evidence_a_report_keeps_its_governing_run_in_a_persisted_retry(self):
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=5)
+            _seed(*_governing_board())
+            self.assert_governing(_build_body(), _run_ids())
+
+    def test_retry_evidence_a_report_keeps_its_governing_run_in_a_persisted_assessment(self):
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import RetryLimitReached
+        from factonio.verification.retry_assessment import ledger_open_code_ids
+
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            _seed(*_governing_board())
+            with self.assertRaises(RetryLimitReached) as caught:
+                spawn_build_card(REPO, WS, "Again", "Fix", unit="u1")
+            body = _bodies()[caught.exception.retry_limit["assessment_task_id"]]
+            self.assert_governing(body, _run_ids())
+        self.assertEqual(ledger_open_code_ids(body), ["t_s1#1", "t_s2#1", "t_s3#1", "t_l#1"])
+
+
 if __name__ == "__main__":
     unittest.main()

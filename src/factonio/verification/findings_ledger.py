@@ -118,17 +118,17 @@ def _round_numbers(cards: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {str(card.get("id")): number for number, rnd in enumerate(unit_rounds(cards), start=1) for card in rnd}
 
 
-def _verdict_run(runs: Any) -> tuple[Optional[str], int, list[dict[str, Any]]]:
-    """``(verdict, index, runs)`` of the newest run with an explicit ``metadata.verdict``; only when none has one, of
-    the newest whose outcome alone carries one (an outcome-only run never replaces a recorded Verdict)."""
+def _verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], list[dict[str, Any]]]:
+    """``(verdict, run, runs)`` of the newest run with an explicit ``metadata.verdict``, else of the newest whose
+    outcome alone carries one: the one precedence rule, for the live run and the run a later Card saw (`_seen`)."""
     listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
     for strip_outcome in (True, False):
         for index in reversed(range(len(listed))):
             run = listed[index]
             verdict = explicit_verify_verdict([{**run, "outcome": None} if strip_outcome else run])
             if verdict:
-                return verdict, index, listed
-    return None, -1, listed
+                return verdict, run, listed
+    return None, None, listed
 
 
 def _str_or_none(value: Any) -> Optional[str]:
@@ -156,11 +156,11 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
     out = []
     for index, card in enumerate(cards):
         lane = card_lane(card) if card["phase"] != "build" else None
-        verdict, at, listed = _verdict_run(runs_by_task.get(card["id"])) if lane else (None, -1, [])
-        if verdict is None:
+        verdict, run, listed = _verdict_run(runs_by_task.get(card["id"])) if lane else (None, None, [])
+        if run is None:
             continue
-        panel, run, meta = parse_panel_tag(card.get("body")), listed[at], parse_json_dict(listed[at].get("metadata"))
-        others = [r for i, r in enumerate(listed) if i != at and explicit_verify_verdict([r])]  # any Verdict form
+        panel, meta = parse_panel_tag(card.get("body")), parse_json_dict(run.get("metadata"))
+        others = [r for r in listed if r is not run and explicit_verify_verdict([r])]  # any Verdict form
         out.append({"index": index, "card_id": str(card["id"]), "run_id": _str_or_none(run.get("id")), "lane": lane,
                     "verdict": verdict, "meta": meta, "run": run, "other_runs": others,
                     "created": card.get("created_at"), "prior": _card_prior(card.get("body")),
@@ -240,8 +240,9 @@ def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]],
 
 
 def _seen(report: Mapping[str, Any], source: Mapping[str, Any]) -> tuple[str, Optional[Mapping[str, Any]]]:
-    """Which run of ``source``'s Card ``report``'s Card saw (`run_seen`): only ``bound`` decides its findings."""
-    return run_seen(source["run"], source["other_runs"], {"created_at": report["created"], "id": report["run"].get("id")})
+    """Which run of ``source``'s Card ``report``'s Card saw (`run_seen`, `_verdict_run`): only ``bound`` decides."""
+    return run_seen(source["run"], source["other_runs"], {"created_at": report["created"], "id": report["run"].get("id")},
+                    lambda runs: _verdict_run(runs)[1])
 
 
 def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],

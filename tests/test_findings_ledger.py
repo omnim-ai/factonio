@@ -1657,9 +1657,13 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                  ((sel, [old, unended], {"created_at": 120.5, "id": None}), ("bound", None)),
                  ((sel, [{"id": 5}], {"created_at": 120, "id": 7}), ("earlier", {"id": 5})),  # no timestamps: by id
                  ((sel, [{"id": 4}, {"id": 5}], {"id": 7}), ("earlier", None)), ((sel, [{"id": 8}], {"id": 7}), ("earlier", None))]
+        cases += [((sel, [older, old], {"created_at": 105, "id": 12}), ("earlier", None)),  # a tied end: ambiguous
+                  ((sel, [older, unended], {"created_at": 106, "id": 12}), ("earlier", None))]  # a missing end too
         for args, expected in cases:
             with self.subTest(args=args):
-                self.assertEqual(run_seen(*args), expected)
+                self.assertEqual(run_seen(*args, lambda runs: runs[-1]), expected)
+        govern = run_seen(sel, [older, old], {"created_at": 106, "id": 12}, lambda runs: runs[0])
+        self.assertEqual(govern, ("earlier", older))  # the Card's selection rule picks among what was there
 
     def _rerun(self, lane: str, *, ended: Any = 110, reporter_run: Any = 7, hidden: tuple[str, ...] = ()
                ) -> dict[str, Any]:
@@ -1740,8 +1744,9 @@ class TestRetryEvidenceSafety(unittest.TestCase):
             data = run(None if form == "outcome" else form, [item])
             return {**data, "id": rid, "ended_at": ended, "outcome": "changes_requested" if form == "outcome" else
                     "completed"}
-        tasks = [card("t_b1", "build", 0), card("t_a", lane, 1),
-                 card("t_b", lane, reporter[0], header="- Prior findings: `t_a#1`=code/blocking\n")]
+        extra = SPECIALIST.format(role="required") if lane == "specialist" else ""
+        tasks = [card("t_b1", "build", 0), card("t_a", lane, 1, header=extra),
+                 card("t_b", lane, reporter[0], header=extra + "- Prior findings: `t_a#1`=code/blocking\n")]
         runs = {"t_a": [a_run(*r) for r in runs_a],
                 "t_b": [{**run("pass", [], prior_findings=[status("t_a#1", "fixed")]), "id": reporter[1],
                          "ended_at": 100 + reporter[0] + 1}]}
@@ -1768,6 +1773,31 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                 governs = self._legacy(lane, [(5, 105, "reject", "FIRST"), (9, 110, "outcome", "DIFFERENT")])
                 self.assertEqual((governs["evidence"][key[lane]], governs["status"], governs["source"]["run_id"],
                                   governs["status_reports"][0]["relation"]), ("FIRST", "fixed", "5", "bound"))
+
+    def test_retry_evidence_history_keeps_the_run_live_selection_gave_the_reader_whatever_reruns_follow(self):
+        actual, fallback, rerun = (5, 105, "reject", "ACTUAL"), (6, 110, "outcome", "NON_GOVERNING"), \
+            (30, 150, "reject", "CURRENT")
+        orderings = {"explicit, fallback, reader, explicit": ([actual, fallback, rerun], "ACTUAL"),
+                     "fallbacks around the explicit": ([(4, 104, "outcome", "OLD"), actual, fallback, rerun], "ACTUAL"),
+                     "repeated reruns": ([actual, fallback, (30, 150, "reject", "RERUN"), (31, 160, "outcome", "LATER"),
+                                          (32, 170, "reject", "CURRENT")], "ACTUAL"),
+                     "explicit after a fallback": ([fallback, (7, 111, "reject", "ACTUAL"), rerun], "ACTUAL"),
+                     "only fallbacks before": ([(4, 104, "outcome", "OLD"), fallback, rerun], "NON_GOVERNING"),
+                     "unknown end": ([actual, (6, None, "outcome", "NON_GOVERNING"), rerun], None),
+                     "tied end": ([actual, (6, 120, "outcome", "NON_GOVERNING"), rerun], None)}
+        for lane, key in (("code", "issue"), ("behavior", "input"), ("specialist", "issue")):
+            for name, (runs_a, seen) in orderings.items():
+                with self.subTest(lane=lane, ordering=name):
+                    if seen == "ACTUAL":  # with only the runs its reader saw, the report decides ACTUAL's finding
+                        before = self._legacy(lane, [r for r in runs_a if r[1] < 120], reporter=(20, 21))
+                        self.assertEqual((before["evidence"][key], before["status"]), ("ACTUAL", "fixed"))
+                    e = self._legacy(lane, runs_a, reporter=(20, 21))  # t_b created at 120, run 21
+                    report = e["status_reports"][0]
+                    self.assertEqual((e["evidence"][key], e["status"], report["relation"]), ("CURRENT", "open", "earlier"))
+                    self.assertEqual(report["observed"]["fields"].get(key), seen)
+                    if seen is None:
+                        self.assertEqual(report["observed"], {"run_id": None, "fields": {}})
+
 
 if __name__ == "__main__":
     unittest.main()

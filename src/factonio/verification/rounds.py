@@ -7,7 +7,7 @@ and the ledger reads `run_seen` for which recorded run of a Card a later Card sa
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..foundation.vocabulary import normalize_card_phase
@@ -77,14 +77,16 @@ def _instant(value: Any) -> Any:
     return value if type(value) is int or (type(value) is float and math.isfinite(value)) else None
 
 
-def run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, Any]], reader: Mapping[str, Any]
+def run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, Any]], reader: Mapping[str, Any],
+             govern: Callable[[Sequence[Mapping[str, Any]]], Optional[Mapping[str, Any]]]
              ) -> tuple[str, Optional[Mapping[str, Any]]]:
     """Which recorded run of a Card a later Card ``reader`` (its ``created_at`` and its own run's ``id``) read when it
     was created, from the board's run ids and timestamps alone: ``("bound", None)``, the ``selected`` run (in force
     now), when there is no ``other`` run or ``selected`` ended before ``reader`` was created; ``("earlier", run)``
-    when ``reader``'s run started first or ``reader`` was created before ``selected`` ended, with the newest of
-    ``others`` (board order) that ended before ``reader`` was created (without their timestamps: the only one that
-    started before ``reader``'s run; ``None``: unknown); else ``("unknown", None)`` (missing or tied timestamps)."""
+    when ``reader``'s run started first or ``reader`` was created before ``selected`` ended, with the run ``govern``
+    (the Card's live run selection) picks from the ``others`` that ended before ``reader`` was created (without their
+    timestamps: the only one that started before ``reader``'s run; ``None``: unknown, also when any of ``others``
+    has a missing or tied end); else ``("unknown", None)`` (missing or tied timestamps)."""
     if not others:
         return "bound", None
     made, own, sel = _instant(reader.get("created_at")), _instant(reader.get("id")), _instant(selected.get("id"))
@@ -94,7 +96,9 @@ def run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, Any]], r
             return "unknown", None
         if end < made:
             return "bound", None
-    timed = made is not None and any(_instant(r.get("ended_at")) is not None for r in others)
-    seen = [r for r in others if (at := _instant(r.get("ended_at"))) is not None and at < made] if timed else \
-        [r for r in others if own is not None and (rid := _instant(r.get("id"))) is not None and rid < own]
-    return "earlier", seen[-1] if seen and (timed or len(seen) == 1) else None
+    ends = [_instant(r.get("ended_at")) for r in others]
+    if made is not None and any(at is not None for at in ends):
+        seen = [r for r, at in zip(others, ends, strict=True) if at is not None and at < made]
+        return "earlier", None if not seen or any(at is None or at == made for at in ends) else govern(seen)
+    seen = [r for r in others if own is not None and (rid := _instant(r.get("id"))) is not None and rid < own]
+    return "earlier", govern(seen) if len(seen) == 1 else None
