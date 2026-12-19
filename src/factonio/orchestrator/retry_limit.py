@@ -24,7 +24,7 @@ from ..verification.panel import (
 )
 from ..verification.retry_assessment import (
     ASSESS_SKILL, OUTCOMES, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, advisory_only_retry, amendment_done,
-    assessment_awaiting, assessment_idempotency_key, assessment_metadata, bound_decision, can_assess,
+    assessment_awaiting, assessment_idempotency_key, assessment_metadata, assessment_trigger, bound_decision, can_assess,
     change_diff_command, decision_binding_failures, early_assessment_due, ledger_open_code_ids, newest_assessment,
     newest_run_id, recurrence_links, render_assessment_card, render_fix_inventory, render_recurrence, retry_allowance,
     retry_choice_failures,
@@ -99,6 +99,12 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     if verdict["limit"] or links:
         payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, links))
     reason = _repeat_reason(links, payload, decision) if links else verdict["reason"]
+    if payload["trigger"] == RETRY_LIMIT and links:
+        reason = (f"{reason}; the newest Build's Retry-limit assessment Card {payload['assessment_task_id']}, created "
+                  "before, answers it (one assessment per Build)")
+    elif payload["trigger"] == REPEATED_DEFECT and not links:
+        reason = (f"{reason}; the newest Build's repeated-defect assessment Card {payload['assessment_task_id']}, "
+                  "created before, answers it with its diagnosis (one assessment per Build)")
     raise RetryLimitReached(_refusal_message(unit, reason, payload), payload)
 
 
@@ -157,12 +163,13 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
 def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
                       payload: Mapping[str, Any], links: list[dict[str, Any]]) -> dict[str, Any]:
-    """``{awaiting, assessment_task_id}`` at the limit or a repeat (``links``): ``verify`` with nothing to assess yet,
-    else the one Card of the newest Build (one key, so a repeat and the limit never assess it twice)."""
+    """``{awaiting, assessment_task_id, trigger}`` at the limit or a repeat (``links``): ``verify`` with nothing to
+    assess yet, else the one Card of the newest Build (one key, so a repeat and the limit never assess it twice). A
+    reused Card keeps the trigger it was created for (`assessment_trigger`), whatever the Retry limit is now."""
     linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
     newest = builds[-1] if builds else None
-    if newest is None or not can_assess(newest, has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit),
-                                        unfinished=unfinished_verify_cards(tasks, unit)):
+    if newest is None or not can_assess(newest, runs=runs.get(newest["id"]), unfinished=unfinished_verify_cards(
+            tasks, unit), has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit)):
         return {"awaiting": "verify"}
     key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
     card_id = find_idempotent_task(resolve_kanban_db_path(board), key)
@@ -176,8 +183,10 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
                                        known_ids={str(e["id"]) for e in history["entries"]}) if links else ""
         card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger + recurrence, key, payload,
                                     links)
-    status = next((t.get("status") for t in tasks if str(t.get("id")) == card_id), None)
-    return {"awaiting": assessment_awaiting(status), "assessment_task_id": card_id}
+        return {"awaiting": assessment_awaiting(None), "assessment_task_id": card_id}
+    card = next((t for t in tasks if str(t.get("id")) == card_id), {})
+    return {"awaiting": assessment_awaiting(card.get("status")), "assessment_task_id": card_id,
+            "trigger": assessment_trigger(card.get("body")) if card else payload["trigger"]}
 
 
 def _repairs(builds: list[dict[str, Any]], runs: Mapping[str, Any], links: list[dict[str, Any]]

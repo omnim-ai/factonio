@@ -43,7 +43,7 @@ from .findings_ledger import (
 )
 from .panel import (
     FULL_SHA_RE, card_targets, check_unit_retry_budget, classify_phase_from_card, extract_pr_ref,
-    local_target_from_body, local_target_from_metadata, parse_json_dict, parse_unit_slug, summarize_unit_retries,
+    local_target_from_body, parse_json_dict, parse_unit_slug, summarize_unit_retries,
 )
 from .review_correction import CORRECTION_FIELDS, build_corrections, parse_linkable
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
@@ -172,8 +172,7 @@ def assessment_stamps(body: Any) -> tuple[Optional[str], Optional[str], Optional
 def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]]) -> bool:
     """Does a ``done`` Card carry ``decision``'s ``- Amendment for decision:`` stamp?"""
     return decision is not None and any(
-        isinstance(t, Mapping) and str(t.get("status") or "").strip().lower() == "done"
-        and parse_amendment_stamp(t.get("body")) == decision["id"] for t in tasks)
+        isinstance(t, Mapping) and is_done(t) and parse_amendment_stamp(t.get("body")) == decision["id"] for t in tasks)
 
 
 def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
@@ -268,11 +267,24 @@ def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[i
     return _decision_allowance(builds, runs, max_retries, decision, amendment_done)
 
 
-def can_assess(newest_build: Optional[Mapping[str, Any]], *, has_evidence: bool, unfinished: Sequence[str]) -> bool:
-    """Is there something to assess: the newest Build ``done`` with a completed Verdict or Mechanical Verification
-    receipt of its round, and no unfinished Verify Card of the Unit?"""
-    return newest_build is not None and str(newest_build.get("status") or "").strip().lower() == "done" \
-        and has_evidence and not unfinished
+def is_done(card: Mapping[str, Any]) -> bool:
+    """Is the Card ``done`` (``cancelled``, ``archived`` or unfinished is not)?"""
+    return str(card.get("status") or "").strip().lower() == "done"
+
+
+def completed_round(build: Mapping[str, Any], runs: Any) -> bool:
+    """Did the Build Card complete its round: ``done``, or ``archived`` after its newest run ``completed`` (archiving
+    keeps that history)? A ``cancelled``, unfinished, or mid-run archived Build did not."""
+    status = str(build.get("status") or "").strip().lower()
+    listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    return status == "done" or status == "archived" and bool(listed) and listed[-1].get("outcome") == "completed"
+
+
+def can_assess(newest_build: Optional[Mapping[str, Any]], *, runs: Any, has_evidence: bool,
+               unfinished: Sequence[str]) -> bool:
+    """Is there something to assess: the newest Build a `completed_round` (its ``runs``) with a completed Verdict or
+    Mechanical Verification receipt of its round, and no unfinished Verify Card of the Unit?"""
+    return newest_build is not None and completed_round(newest_build, runs) and has_evidence and not unfinished
 
 
 def advisory_only_retry(advisory_ids: Sequence[str], builds: Sequence[Mapping[str, Any]], *, round_passed: bool,
@@ -448,21 +460,55 @@ def _pr_key(pr: Optional[Mapping[str, Any]]) -> Optional[tuple[Any, ...]]:
     return ("pr", str(pr["repo"]).casefold(), pr["number"]) if pr else None
 
 
+def _declared(meta: Mapping[str, Any]) -> Optional[set[tuple[Any, ...]]]:
+    """Every Change identity a run's ``meta`` supplies, each supported reference read on its own: ``published_pr``
+    and ``pr_url`` (one PR / MR URL each), ``repo`` with ``pr_number``, and a bare ``repo`` (``("repo", name)``).
+    ``None`` when any supplied one is malformed: disagreeing references are never settled by preferring one."""
+    out: set[Optional[tuple[Any, ...]]] = set()
+    for field in ("published_pr", "pr_url"):
+        value = meta.get(field)
+        if value is not None:
+            out.add(_pr_key(extract_pr_ref({}, [{"metadata": {field: value}}])) if isinstance(value, str) else None)
+    repo, number = meta.get("repo"), meta.get("pr_number")
+    name = repo.casefold() if isinstance(repo, str) and repo and repo == repo.strip() else None
+    if repo is not None:
+        out.add(("repo", name) if name else None)
+    if number is not None:
+        out.add(("pr", name, number) if name and type(number) is int and number > 0 else None)
+    return None if None in out else {k for k in out if k is not None}
+
+
+def _one_change(keys: set[Any]) -> Optional[tuple[Any, ...]]:
+    """The one Change ``keys`` name, any bare ``repo`` agreeing with its PR; ``None`` for none, two or a conflict."""
+    changes = {k for k in keys if k is None or k[0] != "repo"}
+    key = next(iter(changes)) if len(changes) == 1 else None
+    repos = {k[1] for k in keys if k is not None and k[0] == "repo"}
+    return key if key is not None and (key[0] == "local" or repos <= {key[1]}) else None
+
+
 def build_pin(build: Mapping[str, Any], runs: Any) -> Optional[Pin]:
-    """The Change and revision a Build round pinned: its `card_targets` (one PR, or its local branch and head) and,
-    for a PR, the head its newest run reporting a full ``head_sha`` names; ``None`` when either is missing."""
+    """The Change and revision a Build round pinned: its `card_targets` (one PR, or its local branch and head), which
+    every Change identity any of its runs supplies (`_declared`) must agree with, and for a PR the head its newest run
+    reporting a ``head_sha`` names; ``None`` when either is missing, malformed or conflicting."""
     listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
     pr, local = card_targets(dict(build), listed)
-    heads = [h for r in listed if (h := _sha(parse_json_dict(r.get("metadata")).get("head_sha")))]
-    key, head = (("local", local["branch"]), _sha(local["head_sha"])) if local else \
-        (_pr_key(pr), heads[-1] if heads else None)
+    metas = [parse_json_dict(r.get("metadata")) for r in listed]
+    keys: set[Any] = {("local", local["branch"]) if local else _pr_key(pr)}
+    for meta in metas:
+        declared = _declared(meta)
+        if declared is None:
+            return None
+        keys |= declared
+    heads = [m["head_sha"] for m in metas if m.get("head_sha") is not None]
+    key, head = _one_change(keys), _sha(local["head_sha"] if local else heads[-1] if heads else None)
     return (key, head) if key and head else None
 
 
 def verify_pin(body: Any, meta: Mapping[str, Any]) -> Optional[Pin]:
     """The one Change and revision a Verify report claims to have checked: its Card's trusted header stamps
-    (``- Local branch target:``, or ``- Pull Request:`` with ``- Expected HEAD SHA:``) and the identity its selected
-    run's metadata reports. ``None`` when none is stamped, any is malformed, or two disagree (fail closed)."""
+    (``- Local branch target:``, or ``- Pull Request:`` with ``- Expected HEAD SHA:``) and every identity its selected
+    run's metadata supplies (`_declared`, and a local report's ``branch``). ``None`` when none is stamped, any is
+    malformed, or two disagree (fail closed)."""
     header = card_header_block(body)
     local = local_target_from_body(header)
     keys: set[Any] = {("local", local["branch"])} if local else set()
@@ -472,13 +518,16 @@ def verify_pin(body: Any, meta: Mapping[str, Any]) -> Optional[Pin]:
     keys |= {("pr", m[1].casefold(), int(m[2])) if m else None for m in stamps}
     if _HEAD_LABEL in header:
         heads.add(card_target_head(body))
-    if not keys:
+    reported = _declared(meta)
+    if not keys or reported is None:
         return None
-    reported, branch = _pr_key(extract_pr_ref({}, [{"metadata": meta}])), local_target_from_metadata(meta)
-    keys |= {k for k in (reported, ("local", branch["branch"]) if local and branch else None) if k}
+    branch = meta.get("branch") if local else None
+    if branch is not None:
+        keys.add(("local", branch) if isinstance(branch, str) and branch and not any(
+            c.isspace() or c == "`" for c in branch) else None)
     if "head_sha" in meta:
         heads.add(_sha(meta["head_sha"]))
-    key, head = (keys.pop(), heads.pop()) if len(keys) == 1 and len(heads) == 1 else (None, None)
+    key, head = _one_change(keys | reported), heads.pop() if len(heads) == 1 else None
     return (key, head) if key and head else None
 
 
@@ -500,8 +549,9 @@ class _Round:
         self.by_id = {e["id"]: e for e in entries}
 
     def bound(self, report: Mapping[str, Any], round_no: int) -> Optional[Pin]:
-        """Round ``round_no``'s Build pin when ``report`` (a governing member) verified exactly it: the same Change
-        and revision by its Card stamps, its selected run and its recorded head; else ``None``."""
+        """Round ``round_no``'s Build pin when that Build completed and ``report`` (a governing member) verified
+        exactly it: the same Change and revision by its Card stamps, its selected run and its recorded head; else
+        ``None``."""
         pin = self.pins.get(round_no)
         claimed = verify_pin(self.bodies.get(report["card_id"]), report["metadata"])
         return pin if pin is not None and claimed == pin and report["head_sha"] == pin[1] else None
@@ -569,7 +619,8 @@ def repeat_links(entries: Sequence[Mapping[str, Any]], reports: Sequence[Mapping
     rejection (``[]``: none), each ``{lane, via, earlier, current, evidence}``.
 
     ``entries`` are the Unit's `build_findings_ledger` entries, ``reports`` its `review_reports`, ``bodies`` its Card
-    bodies by id and ``pins`` each Build round's `build_pin`, by round number.
+    bodies by id and ``pins`` each Build round's `build_pin` by round number, ``None`` for a round whose Build did not
+    complete (`completed_round`): such a round never establishes a repeat, as the earlier or the newest one.
     """
     facts = _Round(entries, reports, bodies, pins, newest_round)
     return [link for lane in VERIFY_LANES for m in facts.rejecting.get((newest_round, lane), [])
@@ -580,7 +631,8 @@ def recurrence_links(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> l
     """`repeat_links` of ``unit`` from the Workstream's Cards (with their Kanban ``parents``) and runs."""
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     builds = unit_builds(tasks, unit)
-    pins = {n: build_pin(b, runs.get(b["id"])) for n, b in enumerate(builds, start=1)}
+    pins = {n: build_pin(b, runs.get(b["id"])) if completed_round(b, runs.get(b["id"])) else None
+            for n, b in enumerate(builds, start=1)}
     bodies = {str(t.get("id")): t.get("body") for t in tasks if isinstance(t, Mapping)} \
         if isinstance(tasks, (list, tuple)) else {}
     return repeat_links(build_findings_ledger(tasks, runs, [], unit=unit)["entries"],
@@ -604,6 +656,12 @@ def requires_diagnosis(body: Any) -> bool:
     return TRIGGER_STAMP in (line.strip() for line in card_header_block(body).splitlines())
 
 
+def assessment_trigger(body: Any) -> str:
+    """The trigger an existing assessment Card was created for, from its stamped contract: `REPEATED_DEFECT` (it owes
+    a diagnosis) or `RETRY_LIMIT`. A reused Card keeps it whatever the Retry limit is now."""
+    return REPEATED_DEFECT if requires_diagnosis(body) else RETRY_LIMIT
+
+
 def recurrence_handoff_failures(metadata: Any) -> list[str]:
     """Why a repeated-defect assessment's completion ``metadata`` lacks its diagnosis (``[]``: it has one)."""
     meta = metadata if isinstance(metadata, Mapping) else {}
@@ -618,15 +676,19 @@ def _where(ref: Mapping[str, Any]) -> str:
 UNAVAILABLE_ID = "an unavailable id (not a finding id of this Unit)"
 UNAVAILABLE_CLAIM = "unavailable: not recorded as a string"
 UNAVAILABLE_ENTRY = "unavailable: a correction entry that is not an object"
+UNAVAILABLE_LISTING = "unavailable: the restricted names could not be read, so no claimed id is shown"
 
 
 def _claimed_ids(value: Any, known: Collection[str], hidden: Optional[Collection[str]]) -> str:
     """A correction's ``finding_ids`` as Card text: each known, unrestricted id in backticks, anything else
-    `UNAVAILABLE_ID`; never the worker's own text."""
+    `UNAVAILABLE_ID`; never the worker's own text. With the restricted names unreadable (``hidden`` ``None``) no id
+    can be shown safely, known or not: `UNAVAILABLE_LISTING`."""
     if not isinstance(value, list) or not value:
         return "unavailable: no finding_ids list recorded"
-    return ", ".join(f"`{f}`" if isinstance(f, str) and f in known and not names_any(f, hidden or ()) else
-                     UNAVAILABLE_ID for f in value)
+    if hidden is None:
+        return UNAVAILABLE_LISTING
+    return ", ".join(f"`{f}`" if isinstance(f, str) and f in known and not names_any(f, hidden) else UNAVAILABLE_ID
+                     for f in value)
 
 
 def render_recurrence(links: Sequence[Mapping[str, Any]], repairs: Sequence[tuple[str, Any]],
@@ -635,7 +697,8 @@ def render_recurrence(links: Sequence[Mapping[str, Any]], repairs: Sequence[tupl
     evidence (Behavior Check: withheld, it stays in its lane), then the correction claims of each repair Build
     ``(card id, runs)`` after the earlier round, all as inert JSON string literals after the Information Barrier.
     A claimed finding id shows only when it is one of the Unit's ``known_ids`` (its ledger's finding ids) and names
-    nothing restricted; any other claimed id, list or entry is untrusted worker text and shows as unavailable."""
+    nothing restricted, which needs a readable restricted-name listing; any other claimed id, list or entry is
+    untrusted worker text and shows as unavailable."""
     hidden = hidden_names([[link["evidence"] for link in links], [r for _, r in repairs]], restricted_names)
     lines = []
     for link in links:

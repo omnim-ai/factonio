@@ -288,9 +288,8 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
     newest = builds[-1]
     if verdict["allowed"] and not _repeat_due(ctx, unit, builds, decision):
         return ("build_allowed" if decision is not None else None), decision, None
-    assessable = can_assess(newest, has_evidence=newest_round_has_evidence(inp.tasks, inp.runs, inp.receipts or (),
-                                                                           unit=unit),
-                            unfinished=unfinished_verify_cards(inp.tasks, unit))
+    assessable = can_assess(newest, runs=inp.runs.get(newest["id"]),
+                            unfinished=unfinished_verify_cards(inp.tasks, unit), has_evidence=newest_round_has_evidence(inp.tasks, inp.runs, inp.receipts or (), unit=unit))
     if not assessable:
         spent_fix = decision is not None and decision["choice"] == "complete_fix" \
             and parse_retry_decision_stamp(newest.get("body")) == decision["id"]
@@ -330,16 +329,18 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
             "repeated": requires_diagnosis(card.get("body")),
             "recommendation": result.served["recommendation"] if result else None} \
         if card is not None and state in ("assessment", "owner_decision") else None
-    return {"build_id": str(builds[-1]["id"]), "detail": detail, "actions": acts, "item": item,
+    served = [str(b["id"]) for b in builds if str(b["id"]) in ctx.cards] or [str(builds[-1]["id"])]
+    return {"build_id": served[-1], "detail": detail, "actions": acts, "item": item,
             "live": None if live is None else {"badge": "Assessing" if state == "assessment" else "Amending",
                                                "card_id": str(live["id"])}}
 
 
 def unit_views(inp: Optional[RetryInputs], workstream: str, cards: Sequence[Card], attempts: Mapping[str, Attempt],
                roots: Sequence[str] = ()) -> dict[str, dict[str, Any]]:
-    """Each stamped Unit's (the implicit one too) Retry-limit view, keyed by its newest Build Card id (the served
-    Unit holding that Card carries it): ``{build_id, detail, actions, item, live}``. Empty without inputs or while the
-    Decision Trail is unreadable (unknown evidence authorizes nothing)."""
+    """Each stamped Unit's (the implicit one too) Retry-limit view, keyed by its newest served Build Card id (the
+    served Unit holding that Card carries it; an archived newest Build is not served, but its assessment still is):
+    ``{build_id, detail, actions, item, live}``. Empty without inputs or while the Decision Trail is unreadable
+    (unknown evidence authorizes nothing)."""
     if inp is None or inp.decisions is None or inp.receipts is None:
         return {}
     ctx = _Ctx(inp, workstream, {str(c.get("id")): c for c in cards}, attempts, roots)
@@ -355,7 +356,7 @@ LIVE_LINES: dict[str, str] = {"Assessing": "Retry assessment · Running", "Amend
 
 def view_of(views: Mapping[str, Mapping[str, Any]], cards: Sequence[Card], terminal: bool
             ) -> Optional[Mapping[str, Any]]:
-    """The view of the served Unit holding a view's newest Build Card; ``None`` once it is merged or closed."""
+    """The view of the served Unit holding a view's newest served Build Card; ``None`` once it is merged or closed."""
     ids = {str(c.get("id")) for c in cards}
     return None if terminal else next((v for k, v in views.items() if k in ids), None)
 

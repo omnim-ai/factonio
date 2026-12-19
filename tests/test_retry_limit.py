@@ -152,12 +152,19 @@ class TestRetryAllowance(unittest.TestCase):
                 self.assertTrue(self.allowance([build(D2)], decision(D1, choice), True, runs={"b": [crashed] * 3})["allowed"])
 
     def test_assessment_needs_a_done_newest_build_with_evidence_and_no_unfinished_verify(self):
-        done = {"id": "b", "status": " Done "}
-        self.assertTrue(ra.can_assess(done, has_evidence=True, unfinished=[]))
-        self.assertFalse(ra.can_assess(None, has_evidence=True, unfinished=[]))
-        self.assertFalse(ra.can_assess({"status": "running"}, has_evidence=True, unfinished=[]))
-        self.assertFalse(ra.can_assess(done, has_evidence=False, unfinished=[]))
-        self.assertFalse(ra.can_assess(done, has_evidence=True, unfinished=["t_v"]))
+        done, ran = {"id": "b", "status": " Done "}, [run()]
+        self.assertTrue(ra.can_assess(done, runs=ran, has_evidence=True, unfinished=[]))
+        self.assertFalse(ra.can_assess(None, runs=ran, has_evidence=True, unfinished=[]))
+        self.assertFalse(ra.can_assess({"status": "running"}, runs=ran, has_evidence=True, unfinished=[]))
+        self.assertFalse(ra.can_assess(done, runs=ran, has_evidence=False, unfinished=[]))
+        self.assertFalse(ra.can_assess(done, runs=ran, has_evidence=True, unfinished=["t_v"]))
+        archived = {"id": "b", "status": "archived"}  # archiving a completed round keeps it assessable
+        self.assertTrue(ra.can_assess(archived, runs=ran, has_evidence=True, unfinished=[]))
+        for status, runs in (("archived", [run(), {**run(), "outcome": "reclaimed"}]), ("archived", []),
+                             ("cancelled", ran), ("blocked", ran)):
+            with self.subTest(status=status, runs=len(runs)):
+                self.assertFalse(ra.completed_round({"status": status}, runs))
+                self.assertFalse(ra.can_assess({"status": status}, runs=runs, has_evidence=True, unfinished=[]))
         self.assertEqual((ra.assessment_awaiting("done"), ra.assessment_awaiting("running"),
                           ra.assessment_awaiting(None)), ("owner_decision", "assessment", "assessment"))
 
@@ -1092,11 +1099,13 @@ UNSAFE_CORRECTIONS = [
 
 def assert_safe_recurrence(case: unittest.TestCase, text: str, listing: Optional[list[str]]) -> None:
     """The recurrence evidence of `UNSAFE_CORRECTIONS`:
-    the known id, inert evidence, every other claim unavailable, nothing restricted or forged."""
+    the known id (only with a readable restricted-name ``listing``), inert evidence, every other claim unavailable,
+    nothing restricted or forged."""
     lines = text.splitlines()
     claims = [line for line in lines
               if line.startswith("  - ") and "scope" in line or line == f"  - {ra.UNAVAILABLE_ENTRY}"]
-    case.assertEqual(claims[0].split(": scope")[0], "  - `t_v1#1`, " + ", ".join([ra.UNAVAILABLE_ID] * 5))
+    case.assertEqual(claims[0].split(": scope")[0], "  - `t_v1#1`, " + ", ".join([ra.UNAVAILABLE_ID] * 5) if listing
+                     else f"  - {ra.UNAVAILABLE_LISTING}")  # unreadable restricted names: even a known id is withheld
     case.assertTrue(claims[1].startswith("  - unavailable: no finding_ids list recorded: scope "))
     case.assertEqual(claims[2], f"  - {ra.UNAVAILABLE_ENTRY}")
     safe = json.dumps("pytest -k join\npasses at the head")
@@ -1215,6 +1224,40 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
         agreeing = meta(meta(repeat_round(REOPENED), "t_v2", pr_number=7, repo=REPO.upper()), "t_v1",
                         published_pr=f"https://github.com/{REPO}/pull/7")
         self.assertEqual(len(links_of(agreeing)), 1)  # matching run evidence in any form still binds
+
+    def test_early_assessment_needs_two_completed_builds_and_every_supplied_identity_to_agree(self):
+        url = f"https://github.com/{REPO}/pull/"
+        controls: dict[str, dict[str, Any]] = {
+            "done": {}, "archived after it completed": {"status": "archived"},
+            "consistent redundant references": {"published_pr": url + "7", "pr_url": url + "7", "repo": REPO.upper(),
+                                                "pr_number": 7}}
+        faults: dict[str, dict[str, Any]] = {
+            "cancelled": {"status": "cancelled"}, "running": {"status": "running"}, "blocked": {"status": "blocked"},
+            "archived mid-run": {"status": "archived", "outcome": "reclaimed"},
+            "a URL and a number disagree": {"published_pr": url + "7", "repo": REPO, "pr_number": 8},
+            "two URLs disagree": {"published_pr": url + "7", "pr_url": url + "8"},
+            "a URL and a bare repo disagree": {"published_pr": url + "7", "repo": "acme/other"},
+            "a malformed URL beside a matching number": {"published_pr": "#7", "repo": REPO, "pr_number": 7},
+            "a malformed number": {"repo": REPO, "pr_number": "7"}}
+        lifecycle = {"status", "outcome"}
+
+        def edit(board: Any, card_id: str, change: dict[str, Any]) -> Any:
+            tasks, runs = board
+            for task in tasks:
+                task["status"] = change.get("status", task["status"]) if task["id"] == card_id else task["status"]
+            extra = {k: v for k, v in change.items() if k not in lifecycle}
+            runs[card_id] = [{**r, "outcome": change.get("outcome", r["outcome"]),
+                              "metadata": json.dumps({**json.loads(r["metadata"]), **extra})} for r in runs[card_id]]
+            return board
+
+        for lane, second, side in itertools.product(("code", "behavior"), (REOPENED, LINKED), ("1", "2")):
+            via = "reported_open" if second is REOPENED else "related_prior"
+            for name, change in {**controls, **faults}.items():
+                # a lifecycle fact belongs to the round's Build; identity evidence to its Build run and Verify report
+                for card_id in (f"t_b{side}",) if lifecycle >= set(change) and change else (f"t_b{side}", f"t_v{side}"):
+                    with self.subTest(lane=lane, via=via, card=card_id, case=name):
+                        links = links_of(edit(repeat_round(second, lane=lane), card_id, change))
+                        self.assertEqual(len(links), 1 if name in controls else 0)
 
     def test_early_assessment_build_and_verify_pins(self):
         build = {"id": "t_b", "title": "[build] x", "body": "## H\n\n## B\n", "skills": json.dumps(["factonio:build"])}
@@ -1347,6 +1390,16 @@ def repeat_board(second: dict[str, Any], *, corrections: Optional[list[Any]] = N
     _seed(tasks[2:], {k: runs[k] for k in ("t_b2", "t_v2")})
 
 
+def _amend(card_id: str, *, status: Optional[str] = None, outcome: Optional[str] = None, **meta: Any) -> None:
+    """Change a seeded Card's ``status``, its runs' ``outcome`` and add ``meta`` to their metadata, on the board."""
+    with contextlib.closing(_db()) as conn, conn:
+        if status is not None:
+            conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
+        for row in conn.execute("SELECT id, outcome, metadata FROM task_runs WHERE task_id = ?", (card_id,)).fetchall():
+            conn.execute("UPDATE task_runs SET outcome = ?, metadata = ? WHERE id = ?",
+                         (outcome or row["outcome"], json.dumps({**json.loads(row["metadata"]), **meta}), row["id"]))
+
+
 DIAGNOSIS = {"diagnosis": "incomplete_correction", "recurrence": "the join fix covered a.py only",
              "disproof": "b.py passing pytest -k join would disprove it"}
 
@@ -1462,6 +1515,86 @@ class TestEarlyAssessmentFlow(unittest.TestCase):
                 out = _spawn(tools)
                 self.assertEqual((out.get("retry_limit") or {}).get("trigger"), "repeated_defect" if stops else None)
                 self.assertEqual((len(_rows("spawn_assessment")), len(_rows("spawn_build"))), (stops, 1 - stops))
+
+    def test_early_assessment_an_unfinished_round_or_conflicting_identity_keeps_normal_routing(self):
+        tools, url = _tools(), f"https://github.com/{REPO}/pull/"
+        cases: dict[str, tuple[Optional[str], dict[str, Any], int]] = {
+            "control": (None, {}, 1), "an earlier Build archived after completing": ("t_b1", {"status": "archived"}, 1),
+            "a cancelled earlier Build": ("t_b1", {"status": "cancelled"}, 0),
+            "a blocked earlier Build": ("t_b1", {"status": "blocked"}, 0),
+            "a current Build archived mid-run": ("t_b2", {"status": "archived", "outcome": "reclaimed"}, 0),
+            "a current report naming two PRs": ("t_v2", {"published_pr": url + "7", "repo": REPO, "pr_number": 8}, 0),
+            "an earlier report with two PR URLs": ("t_v1", {"published_pr": url + "7", "pr_url": url + "8"}, 0),
+            "a current Build run naming two PRs": ("t_b2", {"published_pr": url + "8"}, 0)}
+        for lane, second, (name, (card_id, change, stops)) in itertools.product(
+                ("code", "behavior"), (REOPENED, LINKED), cases.items()):
+            with self.subTest(lane=lane, via=second["prior_findings"][0]["status"], case=name), \
+                    isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                repeat_board(second, lane=lane)
+                if card_id is not None:
+                    _amend(card_id, **change)
+                out = _spawn(tools)
+                self.assertEqual((out.get("retry_limit") or {}).get("trigger"), "repeated_defect" if stops else None)
+                self.assertEqual((len(_rows("spawn_assessment")), len(_rows("spawn_build"))), (stops, 1 - stops))
+
+    def test_early_assessment_an_archived_completed_newest_build_is_assessed_not_left_awaiting_verify(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        for limit, trigger in ((3, ra.REPEATED_DEFECT), (1, ra.RETRY_LIMIT)):
+            with self.subTest(max_retries=limit), isolated_hermes_home() as home:
+                _register(home, max_retries=limit)
+                repeat_board(REOPENED)
+                _amend("t_b2", status="archived")  # its Verify round already completed
+                first, again = _spawn(tools)["retry_limit"], _spawn(tools)["retry_limit"]
+                self.assertEqual((first["trigger"], first["awaiting"]), (trigger, "assessment"))
+                self.assertEqual(again, first)  # a replay: the same Card, nothing spent
+                self.assertEqual(ra.requires_diagnosis(_cards()[first["assessment_task_id"]]["body"]),
+                                 trigger == ra.REPEATED_DEFECT)
+                self.assertEqual((len(_rows("spawn_assessment")), _rows("spawn_build")), (1, []))
+                self.assertEqual(api.unit()["retry_limit"]["state"], "assessment")
+        with isolated_hermes_home() as home:  # archived before its round completed: no repeat, the normal budget
+            _register(home, max_retries=3)
+            repeat_board(REOPENED)
+            _amend("t_b2", status="archived", outcome="reclaimed")
+            out = _spawn(tools)
+            self.assertIs(out["ok"], True, out)
+            self.assertEqual((len(_rows("spawn_build")), _rows("spawn_assessment")), (1, []))
+
+    def test_early_assessment_a_reused_card_keeps_its_trigger_and_diagnosis_when_the_limit_changes(self):
+        from factonio.entrypoints.agent_tools import make_pre_tool_call_hook
+        from factonio.projections import retry_limit as rl
+        from factonio.repos import update_repo
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        for first, then, trigger, says in ((1, 3, ra.RETRY_LIMIT, "Retry-limit assessment Card"),
+                                           (3, 1, ra.REPEATED_DEFECT, "repeated-defect assessment Card")):
+            with self.subTest(first=first, then=then), isolated_hermes_home() as home:
+                _register(home, max_retries=first)
+                repeat_board(REOPENED)
+                created = _spawn(tools)["retry_limit"]
+                card_id = created["assessment_task_id"]
+                self.assertEqual(created["trigger"], trigger)
+                update_repo(REPO, max_retries=then)
+                out = _spawn(tools)
+                again = out["retry_limit"]
+                self.assertEqual((again["assessment_task_id"], again["trigger"], again["max_retries"]),
+                                 (card_id, trigger, then))
+                self.assertIn(f"{says} {card_id}, created before, answers it", out["error"])
+                self.assertEqual(len(_rows("spawn_assessment")), 1)
+                self.assertEqual(ra.requires_diagnosis(_cards()[card_id]["body"]), trigger == ra.REPEATED_DEFECT)
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id}):
+                    gate = make_pre_tool_call_hook(None)(tool_name="kanban_complete",
+                                                         args={"metadata": _full_fix(card_id)})
+                self.assertEqual(gate is not None and "metadata.diagnosis" in gate["message"],
+                                 trigger == ra.REPEATED_DEFECT)
+                _complete(card_id, {**_full_fix(card_id), **DIAGNOSIS})
+                [item_] = api.inbox()
+                self.assertEqual(item_["intervention"]["headline"],
+                                 rl.REPEAT_HEADLINE if trigger == ra.REPEATED_DEFECT else rl.HEADLINE)
+                self.assertEqual(_spawn(tools)["retry_limit"]["trigger"], trigger)
 
     def test_early_assessment_card_shows_only_safe_correction_evidence(self):
         for listing in ([SENTINEL], None):
