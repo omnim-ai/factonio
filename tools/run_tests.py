@@ -73,7 +73,11 @@ _EXPAND_MODULES: frozenset[str] = frozenset({
     "tests.test_harness_gates_and_baselines",
     "tests.test_verify_harness",
     "tests.test_watchdog_metrics_api",
+    "tests.test_absorbed_stack",
 })
+# shortcut: listed and timed before PR #624 adds the module, so main's plan applies to #624's merge ref;
+# drop this set (keep the _EXPAND_MODULES entry) once tests/test_absorbed_stack.py lands on main.
+_PENDING_MODULES: frozenset[str] = frozenset({"tests.test_absorbed_stack"})
 
 # Keep proposal, strict-bound, codec and restart checks in everyday discovery.
 _FULL_ONLY = frozenset({

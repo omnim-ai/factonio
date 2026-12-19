@@ -289,11 +289,14 @@ class TestClassLevelExpansion(unittest.TestCase):
     def test_real_oversized_modules_expand_and_the_duration_table_names_real_targets(self):
         modules = rt.discover_modules(ROOT)
         targets, counts = rt.expand_targets(ROOT, modules)
-        self.assertTrue(rt._EXPAND_MODULES <= set(modules))
+        # Only a named pending module may be absent, and then only its own duration entries are excused.
+        self.assertTrue(rt._PENDING_MODULES <= rt._EXPAND_MODULES)
+        absent = rt._PENDING_MODULES - set(modules)
+        self.assertTrue(rt._EXPAND_MODULES - absent <= set(modules))
         self.assertFalse(rt._EXPAND_MODULES & set(targets), "an oversized module silently fell back")
         self.assertEqual(set(counts), {t for t in targets if t.rsplit(".", 1)[0] in rt._EXPAND_MODULES})
         self.assertEqual(len(targets), len(set(targets)))
-        table = rt.load_durations()
+        table = {t: s for t, s in rt.load_durations().items() if t.rsplit(".", 1)[0] not in absent}
         self.assertEqual(sorted(set(table) - set(targets)), [], "stale test_durations.json entries")
         # Every split dogfood class is measured, and no target needs more than half the 900 s CI shard job timeout.
         dogfood = [t for t in targets if t.startswith("tests.test_journey_dogfood.")]

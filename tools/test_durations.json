@@ -1,5 +1,9 @@
 {
  "seconds": {
+  "tests.test_absorbed_stack.TestAbsorbedStack": 7.8,
+  "tests.test_absorbed_stack.TestAttribution": 514.8,
+  "tests.test_absorbed_stack.TestCoverage": 41.7,
+  "tests.test_absorbed_stack.TestMixedStack": 153.4,
   "tests.test_architecture_invariants": 200.4,
   "tests.test_arena": 35.2,
   "tests.test_build_progress": 34.3,
