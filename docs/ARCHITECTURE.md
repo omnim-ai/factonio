@@ -279,7 +279,9 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
   decided by the server) and `POST /v2/refresh`. `api/ciRefresh.ts` is the one visible-only CI refresh seam. An
   expanded rail Unit and an open Inspector share one schedule per plugin context and Workstream. It wakes at the
   served `refresh_at_ms`, posts the Workstream-scoped refresh under the 60 s throttle of `api/v2.ts` and re-reads
-  while evidence stays due. A hidden document, the last subscriber leaving or disposal stops it. It also picks the one
+  while evidence stays due. Deadlines only schedule: a rejected request qualifies the observations it was about (by
+  Unit, Change, revision and observation) until a newer one replaces them, and a 202 is never an observation. A hidden
+  document, the last subscriber leaving or disposal stops it. It also picks the one
   pane that announces a Change's CI evidence. `api/locks.ts` keeps one context-wide single-flight lock and the last
   server refusal per target and mutation kind, so a row remounted by the refetch a `409` triggers keeps both.
 - The rail's open/closed choices are one status-keyed `ctx.storage` override store (`rail.disclosure`,
