@@ -108,3 +108,5 @@ class RetryLimitDetailV2(RetryLimitV2):  # the detail adds the assessment, the d
 class RetryDecisionResponseV2(_Wire):  # `POST /retry-decision` 201: the one recorded human decision
     ok: Literal[True]; decision_id: str; choice: RetryOutcomeV2; assessment_card_id: str; workstream: str
     unit: Optional[str] = None  # the explicit Unit; absent for the implicit one
+    notified: bool  # the host accepted the wake of the Workstream's driving session (never proof of a Build)
+    message: str  # what the owner reads: recorded, and whether to tell the Workstream's session to continue
