@@ -8,6 +8,7 @@ import subprocess
 import threading
 import unittest
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from unittest import mock
@@ -288,21 +289,26 @@ def _add_run(task_id: str, metadata: Optional[str], *, older: bool) -> None:
 
 
 # Another Workstream's ownership record of child #7: ``(kind, recorded base branch, its Workstream)``; a blank
-# Workstream is an unknown owner. Each refuses whatever base it records and whether it is older or newer.
-_RIVALS = [*(("build", base, "acme-sample-rival") for base in ("main", "feat/other", "feat/parent")),
-           *(("publication", base, "acme-sample-rival") for base in ("feat/parent", "main", "feat/other")),
-           ("publication", "feat/parent", "")]
+# Workstream (NULL, empty or whitespace) is an unknown owner. Each refuses whatever base it records and whether it is
+# older or newer.
+_BASES = ("feat/parent", "main", "feat/other")
+_RIVALS: list[tuple[str, str, Optional[str]]] = [
+    *(("build", base, "acme-sample-rival") for base in _BASES),
+    *(("publication", base, "acme-sample-rival") for base in _BASES),
+    ("publication", "feat/parent", ""),
+    *(("build", base, owner) for owner in (None, "", "  ") for base in _BASES)]
 
 
-def _rival(kind: str, base: str, workstream: str, url: str = CANONICAL) -> None:
-    """Record ``workstream``'s claim on child #7 of ``REPO`` (identity agreeing in every field): a done Build Card,
-    or a successful publication with no Build Card."""
+def _rival(kind: str, base: str, workstream: Optional[str], url: str = CANONICAL, change: int = 7) -> None:
+    """Record ``workstream``'s claim on child ``change`` of ``REPO`` (identity agreeing in every field): a done
+    Build Card whose Workstream column holds exactly ``workstream`` (``None`` is NULL), or a successful publication
+    with no Build Card."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio import trail
 
-    if workstream:
+    if workstream and workstream.strip():
         known_workstream(workstream)
     if kind == "publication":
         trail.log_decision("publish_change", workstream=workstream, repo_slug="acme-sample", phase="publish",
@@ -314,8 +320,15 @@ def _rival(kind: str, base: str, workstream: str, url: str = CANONICAL) -> None:
         task = kb.create_task(conn, title="[build] child", body=f"- Repository: `{REPO}`\n- Unit: `child`\n"
                               f"- Target base branch: `{base}`\n", assignee="factonio", tenant=workstream,
                               skills=["factonio:build"])
+        conn.execute("UPDATE tasks SET tenant = ? WHERE id = ?", (workstream, task))
+        conn.commit()
     _complete(task, None, repo=REPO, unit="child", branch="feat/child", base_branch=base, head_sha=SHA_C,
-              pr_number=7, published_pr=url)
+              pr_number=change, published_pr=url)
+
+
+def _unrelated_unscoped_build(ids: dict[str, str], url: str = f"https://github.com/{REPO}/pull/8") -> None:
+    """A NULL-Workstream Build of another Change (#8) on the same base: no claim on child #7."""
+    _rival("build", "feat/parent", None, url, change=8)
 
 
 class _Case(unittest.TestCase):
@@ -723,10 +736,11 @@ class TestAttribution(_Case):
                         home, seeded=None if older else lambda ids, a=(kind, base, workstream): _rival(*a))
                     self.assertEqual(rc, 0, res)
                     self.assert_unsettled(stack, res)
-        with _world() as home:
-            stack, rc, res = self.run_stack(home, seeded=lambda ids: _rival("publication", "main", WS))
-            self.assertEqual((rc, len(_merged_rows(5)), len(_merged_rows(7))), (0, 1, 1), res)
-            self.assertEqual((stack.detail()["status"], stack.detail()["done_units"]), ("done", 2))
+        for control in (lambda ids: _rival("publication", "main", WS), _unrelated_unscoped_build):
+            with self.subTest(control=control), _world() as home:
+                stack, rc, res = self.run_stack(home, seeded=control)
+                self.assertEqual((rc, len(_merged_rows(5)), len(_merged_rows(7))), (0, 1, 1), res)
+                self.assertEqual((stack.detail()["status"], stack.detail()["done_units"]), ("done", 2))
 
 
 def _register_gitlab(local: Path) -> None:
@@ -859,9 +873,12 @@ class TestMixedStack(_Case):
                         home, {}, seeded=None if older else lambda ids, a=(kind, base, workstream): _rival(*a, url))
                     self.assertEqual((res["merged"], len(_merged_rows(5)), _merged_rows(7)), (True, 1, []), res)
                     self.assertEqual((stack.detail()["status"], stack.detail()["done_units"]), ("waiting", 1))
-        with _world() as home:
-            stack, res = self.land_gitlab(home, {}, seeded=lambda ids: _rival("publication", "main", WS, url))
-            self.assertEqual((len(_merged_rows(5)), len(_merged_rows(7)), stack.detail()["done_units"]), (1, 1, 2))
+        unrelated = partial(_unrelated_unscoped_build, url=f"https://gitlab.com/{REPO}/-/merge_requests/8")
+        for control in (lambda ids: _rival("publication", "main", WS, url), unrelated):
+            with self.subTest(control=control), _world() as home:
+                stack, res = self.land_gitlab(home, {}, seeded=control)
+                self.assertEqual((len(_merged_rows(5)), len(_merged_rows(7)), stack.detail()["done_units"]),
+                                 (1, 1, 2))
 
     def test_open_closed_and_unreadable_siblings_keep_their_rules(self) -> None:
         from factonio.repos import restack_stack
