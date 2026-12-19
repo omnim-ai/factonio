@@ -504,5 +504,51 @@ class TestJourneyHookRulesHardening(unittest.TestCase):
             hs.validate_hooks([first, clash])
 
 
+class TestBatchScheduleSchemaHardening(unittest.TestCase):
+    """Schema-v5 ``batch`` rules in the `harness.schema` facade: exact errors and the subset / dense switch."""
+
+    @staticmethod
+    def _hook(name: str, *batch: int) -> dict[str, Any]:
+        return {"name": name, "kind": "custom", "command": "x", **({"batch": batch[0]} if batch else {})}
+
+    def test_full_plans_are_dense_and_subsets_only_complete(self) -> None:
+        gapped = [self._hook("a", 1), self._hook("b", 3)]
+        self.assertEqual([h["batch"] for h in hs.validate_hooks([self._hook("b", 2), self._hook("a", 1)])], [2, 1])
+        with self.assertRaisesRegex(ValueError, "^hook batches must be numbered 1..N without gaps"):
+            hs.validate_hooks(gapped)
+        self.assertEqual([h["batch"] for h in hs.validate_hooks(gapped, subset=True)], [1, 3])
+        for subset in (False, True):
+            with self.subTest(subset=subset), self.assertRaisesRegex(ValueError, "^partial batch schedule"):
+                hs.validate_hooks([self._hook("a", 1), self._hook("b")], subset=subset)
+        self.assertEqual(len(hs.validate_hooks([self._hook("a"), self._hook("b")])), 2)
+
+    def test_batch_version_errors_are_exact(self) -> None:
+        hooks = [self._hook("a", 1), self._hook("b")]
+        self.assertEqual(hs.batch_version_errors(5, hooks, "L"),
+                         ["L[1].batch is required in a schema_version 5 harness.json"])
+        for version in (3, 4, None, "5", 5.0, True):
+            with self.subTest(version=version):
+                self.assertEqual(hs.batch_version_errors(version, hooks, "L"),
+                                 ["L[0].batch requires a schema_version 5 harness.json"])
+        self.assertEqual(hs.hook_report_version_errors({"schema_version": 5}, hooks[:1]), [])
+        self.assertTrue(hs.is_v4_plus_version(5) and hs.is_v4_plus_version(4))
+        self.assertFalse(any(hs.is_v4_plus_version(v) for v in (3, 6, True, 4.0, "4")))
+
+    def test_v5_declares_its_own_hooks_and_migrates_unchanged(self) -> None:
+        base = {"schema_version": 5, "phases": {k: [] for k in hs.PHASE_KEYS}, "feature_map": []}
+        self.assertEqual(validate_manifest({**base, "hooks": [self._hook("a", 1)]}), [])
+        self.assertEqual(validate_manifest({**base, "hooks": []}), [])
+        need = ("harness.json schema_version 5 must declare `hooks` (each with a `batch`); verify.md hooks cannot "
+                "carry a batch schedule")
+        self.assertEqual(validate_manifest(base), [need])
+        self.assertEqual(validate_manifest({**base, "hooks": None}), [need])
+        self.assertEqual(validate_manifest({**base, "schema_version": 4}), [])
+        v5 = {**base, "hooks": [self._hook("a", 1)]}
+        self.assertEqual(hs.migrate_manifest(v5), v5)
+        self.assertEqual(hs.migrate_manifest({**base, "schema_version": 3})["schema_version"], 4)
+        with self.assertRaisesRegex(ValueError, "declares `batch` more than once"):
+            hs.validate_hooks('[{"name": "a", "kind": "custom", "command": "x", "batch": 1, "batch": 1}]')
+
+
 if __name__ == "__main__":
     unittest.main()

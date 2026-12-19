@@ -14,7 +14,7 @@ from ..markdown import effective_hooks_and_phases, split_sections
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, hook_report_version_errors, is_str_list,
-    schema_deprecation_error, validate_hooks, validate_sensitivity_probes, sanitize_mutation_paths,
+    reject_duplicate_batch, schema_deprecation_error, validate_hooks, validate_sensitivity_probes, sanitize_mutation_paths,
     setup_command_errors, version_key_errors,
 )
 from .fs_primitives import ABSENT_ERRNOS, path_is_file, read_confined_file
@@ -147,7 +147,7 @@ def read_harness_file(root: Path, name: str) -> Optional[str]:
 
 def _load_manifest(text: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     try:
-        loaded = json.loads(text)
+        loaded = json.loads(text, object_pairs_hook=reject_duplicate_batch)
     except (ValueError, RecursionError) as exc:
         return None, f"harness.json is not valid JSON: {exc}"
     if isinstance(loaded, dict):
@@ -294,13 +294,16 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
 
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
                     kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
-    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``. A hook
-    declaring ``report``, ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else
-    ``manifest``: explicit ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json
-    (`hook_report_version_errors`)."""
+    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds`` after the whole
+    plan validated (each keeps its ``batch``, so `batch_groups` omits emptied batches). A hook declaring ``report``,
+    ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else ``manifest``: explicit
+    ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json, and ``batch`` unless it is
+    schema v5 (`hook_report_version_errors`). Explicit ``hooks`` may be a subset of the approved schedule (owner
+    approval binds each one's batch membership)."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
+    explicit = hooks is not None
     if hooks is None:
         info = discover_harness_dir(root)
         if info["schema_error"]:
@@ -309,5 +312,5 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     version_errors = hook_report_version_errors(manifest, hooks)
     if version_errors:
         raise ValueError(version_errors[0])
-    hook_list = validate_hooks(hooks)
+    hook_list = validate_hooks(hooks, subset=explicit)
     return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]

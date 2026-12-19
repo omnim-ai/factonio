@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 import stat
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 
 def validate_command(command: Any, label: str) -> Any:
@@ -25,13 +25,15 @@ def validate_hook_command(command: Any, idx: int) -> Any:
     return validate_command(command, f"hooks[{idx}].command")
 
 
-def parse_hooks_input(hooks: Any) -> list[Any]:
-    """``hooks`` as a list: ``None`` is empty and a string is parsed as a JSON list."""
+def parse_hooks_input(hooks: Any, object_pairs_hook: Optional[Callable[[list[tuple[str, Any]]], Any]] = None
+                      ) -> list[Any]:
+    """``hooks`` as a list: ``None`` is empty and a string is parsed as a JSON list (each object through
+    ``object_pairs_hook`` when given)."""
     if hooks is None:
         return []
     if isinstance(hooks, str):
         try:
-            hooks = json.loads(hooks)
+            hooks = json.loads(hooks, object_pairs_hook=object_pairs_hook)
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"hooks must be a JSON list of objects: {exc}") from exc
     if not isinstance(hooks, list):

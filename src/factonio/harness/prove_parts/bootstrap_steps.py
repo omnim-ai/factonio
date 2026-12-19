@@ -22,7 +22,8 @@ from ..runtime_parts.fs_primitives import atomic_write, facade, restore_tree, sn
 from ..runtime_parts.harness_files import harness_paths, load_json
 from ..runtime_parts.git_repo import head_commit, is_git_repo_path, resolve_repo
 from ..schema import (
-    HARNESS_DIR_NAME, HARNESS_JSON_NAME, HARNESS_SCHEMA_VERSION, V3_ONLY_MANIFEST_KEYS, V4_ONLY_MANIFEST_KEYS,
+    BATCH_KEY, HARNESS_DIR_NAME, HARNESS_JSON_NAME, HARNESS_SCHEMA_VERSION, V3_ONLY_MANIFEST_KEYS,
+    V4_ONLY_MANIFEST_KEYS, V5_SCHEMA_VERSION, parse_hooks_list,
     VERIFY_MD_NAME, is_str_list, migrate_manifest, normalize_setup_steps, schema_deprecation_error, validate_hooks,
     setup_command_errors, stack_keeping_carried_packs, validate_sensitivity_probes, schema_version_errors,
     version_key_errors,
@@ -58,7 +59,8 @@ def refused(base: dict[str, Any], existing: list[str]) -> dict[str, Any]:
 
 
 def prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
-    """The committed harness's valid hooks (``[]`` when malformed), refusing a deprecated schema v1 harness."""
+    """The committed harness's valid hooks (``[]`` when malformed), refusing a deprecated schema v1 harness and an
+    invalid batch schedule (dropping it would silently flatten the ordered checks)."""
     prior = load_json(harness_json)
     # discover_harness also sees deprecated kinds in the effective verify.md hooks (md-only / hybrid harness).
     deprecated = schema_deprecation_error(prior) or discover_harness(repo_path)["schema_error"]
@@ -67,14 +69,17 @@ def prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
         raise ValueError(f"Refusing to regenerate over a deprecated harness: {deprecated}; pass explicit hooks")
     try:
         return validate_hooks(prior.get("hooks"))
-    except ValueError:
+    except ValueError as exc:
+        if any(isinstance(h, dict) and BATCH_KEY in h for h in parse_hooks_list(prior.get("hooks"))):
+            raise ValueError(f"Refusing to regenerate over an invalid batch schedule: {exc}; pass explicit hooks") from exc
         return []
 
 
 def bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[str, Any],
                         hook_list: list[dict[str, Any]], probes: list[dict[str, Any]]) -> dict[str, Any]:
     manifest = {
-        "schema_version": HARNESS_SCHEMA_VERSION,
+        # Batched hooks opt in to schema v5; everything else keeps the default.
+        "schema_version": V5_SCHEMA_VERSION if any(BATCH_KEY in h for h in hook_list) else HARNESS_SCHEMA_VERSION,
         "repo": target["repo"],
         "generated_at": now_iso(),
         "base_commit": head_commit(repo_path) if is_git_repo_path(repo_path) else None,
@@ -137,7 +142,8 @@ def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[di
 def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any]:
     """The committed harness's opt-in setup (a v2 ``setup_command`` carried forward as v3 ``setup_steps``),
     ``setup_timeout``, other schema-v3 fields and the schema-v4 ``toolkit`` / ``gap_waivers`` (kept verbatim on
-    ``--force``); an invalid value fails closed instead of being silently dropped."""
+    ``--force``), plus a prior schema v5 (never downgraded: unbatched hooks then fail validation); an invalid value
+    fails closed instead of being silently dropped."""
     if not existing or not harness_json.is_file():
         return {}
     prior = load_json(harness_json)
@@ -155,7 +161,8 @@ def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any
     carried = {key: prior[key] for key in ("setup_timeout", *sorted(V3_ONLY_MANIFEST_KEYS), *sorted(V4_ONLY_MANIFEST_KEYS))
                if key in prior}
     steps = normalize_setup_steps(prior)
-    return {**carried, **({"setup_steps": steps} if steps else {})}
+    v5 = prior.get("schema_version") == V5_SCHEMA_VERSION
+    return {**carried, **({"setup_steps": steps} if steps else {}), **({"schema_version": V5_SCHEMA_VERSION} if v5 else {})}
 
 
 def dry_run_proof_manifest(manifest: dict[str, Any], planned: dict[str, str], repo_path: Path,
@@ -352,17 +359,17 @@ def migrate_harness(repo_spec: str, *, dry_run: bool = False, workstream: Option
     """Idempotently upgrade a valid schema v2 or v3 `.factonio/harness.json` to schema v4 (`migrate_manifest`: every
     key and value kept verbatim, a v2 ``setup_command`` converted to one root ``setup_steps`` entry) and set only the
     generated ``(schema_version N)`` header line of `verify.md` (hand-edited prose is kept byte-for-byte). An
-    already-v4 manifest writes nothing (``already_current``); ``dry_run`` returns the migrated manifest without
+    already-v4 or v5 manifest writes nothing (``already_current``; v5 is never downgraded); ``dry_run`` returns the migrated manifest without
     writing. A write records ``harness_migrate`` in ``trail.db``. ``approval_reminder`` tells the owner to
     re-approve only when the owner approval digest changes (``None`` when it is equal, e.g. v3 -> v4).
     ``ValueError`` on an invalid or unreadable harness."""
     target = resolve_repo(repo_spec)
     harness_json, verify_md, manifest, md = _migration_source(target)
     version = manifest.get("schema_version")
+    migrated = migrate_manifest(manifest)
     base = {"ok": True, "repo": target["repo"], "repo_path": str(target["path"]), "harness_json": str(harness_json),
             "verify_md": str(verify_md), "dry_run": bool(dry_run), "from_schema_version": version,
-            "schema_version": HARNESS_SCHEMA_VERSION, "written": False}
-    migrated = migrate_manifest(manifest)
+            "schema_version": migrated["schema_version"], "written": False}
     if migrated == manifest:
         return {**base, "already_current": True, "changed": False, "manifest": migrated, "approval_reminder": None}
     md_text = md.decode("utf-8") if md is not None else None

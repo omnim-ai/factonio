@@ -31,7 +31,8 @@ from .schema_parts.constants import (
     EXPLICIT_NULL_META, FLAKE_META_KEYS, FORMAL_SPEC_META_KEYS, HOOK_META_KEYS, LEGACY_V1_SCHEMA_VERSION,
     LEGACY_V2_SCHEMA_VERSION, MAX_HOOK_TIMEOUT, META_OWNERS, MIGRATE_HINT, PHASE_KEYS, SCHEMA_MIGRATION_HINT,
     SCHEMA_V2_RETIRED_ERROR, SUPPORTED_HARNESS_SCHEMA_VERSIONS, V1_MIGRATION_HINT, V3_MANIFEST_KEYS,
-    V3_ONLY_HOOK_KEYS, V3_ONLY_MANIFEST_KEYS, V4_MANIFEST_KEYS, V4_ONLY_MANIFEST_KEYS, V4_SCHEMA_VERSION, as_dict,
+    V3_ONLY_HOOK_KEYS, V3_ONLY_MANIFEST_KEYS, V4_MANIFEST_KEYS, V4_ONLY_MANIFEST_KEYS, V4_SCHEMA_VERSION,
+    V5_SCHEMA_VERSION as V5_SCHEMA_VERSION, as_dict, is_v4_plus_version as is_v4_plus_version,
     deprecated_kind_error, reject_unknown_hook_keys, schema_version_errors, str_list, validate_flake_runs_meta,
     validate_timeout, CODE_HEALTH_META_KEYS as CODE_HEALTH_META_KEYS, DEFAULT_HOOK_TIMEOUT as DEFAULT_HOOK_TIMEOUT,
     EXTRA_SECTIONS as EXTRA_SECTIONS, FLAKE_RUN_KINDS as FLAKE_RUN_KINDS,
@@ -47,6 +48,11 @@ from .schema_parts.constants import (
     resolve_dead_globs as resolve_dead_globs, safe_ref as safe_ref, slug_id as slug_id, unique_id as unique_id,
     unverified_globs_warning as unverified_globs_warning, valid_flake_runs as valid_flake_runs,
     validate_ref as validate_ref,
+)
+from .schema_parts.batches import (
+    batch_partition_error, validate_batch, BATCH_KEY as BATCH_KEY, batch_groups as batch_groups, blocked_names as blocked_names,
+    declared_batch as declared_batch, lost_batch_prerequisites as lost_batch_prerequisites,
+    reject_duplicate_batch as reject_duplicate_batch, stops_after as stops_after,
 )
 from .schema_parts.glob_fields import (
     feature_map_errors, gap_waiver_paths, glob_closure, glob_step, is_str_list, merge_stars, nfa_glob_match,
@@ -119,6 +125,8 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
         hook["description"] = str(raw["description"])
     if hook_flag(raw, idx, "exclusive"):  # an explicit `false` normalizes away: such hooks stay byte-identical
         hook["exclusive"] = True
+    if BATCH_KEY in raw:
+        hook[BATCH_KEY] = validate_batch(raw[BATCH_KEY], f"hooks[{idx}] ({name})")
     reject_unknown_hook_keys(raw, f"hooks[{idx}] ({name})")
     hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
     if "report" in raw:
@@ -141,19 +149,24 @@ def validate_hook_report(value: Any, kind: str, label: str) -> dict[str, Any]:
         raise ValueError(f"{label}.report is invalid: {exc}") from None
 
 
-def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
+def validate_hooks(hooks: Any, *, subset: bool = False) -> list[dict[str, Any]]:
     """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry, a report path that
-    two hooks share or a journey contract on an optional hook or declared twice (`claim_journeys`)."""
+    two hooks share, a journey contract on an optional hook or declared twice (`claim_journeys`), or an incomplete
+    ``batch`` schedule (`batch_partition_error`; a ``subset`` of an already validated plan, e.g. its required hooks,
+    may skip batch numbers but never mix batched and unbatched hooks)."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     report_paths: dict[str, str] = {}
     journey_ids: dict[str, str] = {}
-    for idx, raw in enumerate(parse_hooks_input(hooks)):
+    for idx, raw in enumerate(parse_hooks_input(hooks, reject_duplicate_batch)):
         hook = _validate_single_hook(raw, idx, seen)
         seen.add(hook["name"])
         claim_report_path(hook, report_paths)
         claim_journeys(hook, idx, journey_ids)
         out.append(hook)
+    error = batch_partition_error(out, dense=not subset)
+    if error is not None:
+        raise ValueError(error)
     return out
 
 
@@ -167,16 +180,26 @@ def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") 
         for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict)
         for key in (*V3_ONLY_HOOK_KEYS, *FLAKE_META_KEYS) if key in hook]
     version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
-    v4 = type(version) is int and version == V4_SCHEMA_VERSION
     return (report_errors + reserved_kind_version_errors(manifest, hooks, label)
-            + journey_hook_errors(parse_hooks_list(hooks), v4, label))
+            + journey_hook_errors(parse_hooks_list(hooks), is_v4_plus_version(version), label)
+            + batch_version_errors(version, hooks, label))
+
+
+def batch_version_errors(version: Any, hooks: Any, label: str = "hooks") -> list[str]:
+    """One error per hook of ``hooks`` declaring ``batch`` unless ``version`` is 5, and per hook omitting it when it is
+    (a schema-v5 schedule is never partly implicit)."""
+    v5 = type(version) is int and version == V5_SCHEMA_VERSION
+    return [f"{label}[{idx}].{BATCH_KEY} is required in a schema_version 5 harness.json" if v5
+            else f"{label}[{idx}].{BATCH_KEY} requires a schema_version 5 harness.json"
+            for idx, hook in enumerate(parse_hooks_list(hooks))
+            if isinstance(hook, dict) and (BATCH_KEY in hook) is not v5]
 
 
 def reserved_kind_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
     """One error per hook of ``hooks`` whose ``kind`` is a `V4_ONLY_HOOK_KINDS` kind unless ``manifest`` is a
-    schema-v4 harness.json (a v2/v3, unsupported or absent manifest, i.e. a verify.md-only Harness, never runs one)."""
+    schema-v4+ harness.json (a v2/v3, unsupported or absent manifest, i.e. a verify.md-only Harness, never runs one)."""
     version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
-    if type(version) is int and version == V4_SCHEMA_VERSION:
+    if is_v4_plus_version(version):
         return []
     return [f"{label}[{idx}].kind {hook['kind']!r} requires a schema_version 4 harness.json"
             for idx, hook in enumerate(parse_hooks_list(hooks))
@@ -403,10 +426,14 @@ V4_FIELD_VALIDATORS: dict[str, Callable[[Any, Collection[str]], Any]] = {
 
 
 def _v3_plus_key_errors(manifest: Mapping[str, Any], version: int) -> list[str]:
-    """Key errors of a schema v3 or v4 manifest against its version's allowlist (`V3_MANIFEST_KEYS` /
-    `V4_MANIFEST_KEYS`); a v3 manifest declaring a `V4_ONLY_MANIFEST_KEYS` key is told to migrate."""
+    """Key errors of a schema v3, v4 or v5 manifest against its version's allowlist (`V3_MANIFEST_KEYS` /
+    `V4_MANIFEST_KEYS`, which v5 shares); a v3 manifest declaring a `V4_ONLY_MANIFEST_KEYS` key is told to migrate,
+    and a v5 manifest must declare its batched ``hooks`` itself (verify.md hooks cannot carry a schedule)."""
     errors: list[str] = []
-    v4 = version == V4_SCHEMA_VERSION
+    v4 = is_v4_plus_version(version)
+    if version == V5_SCHEMA_VERSION and manifest.get("hooks") is None:
+        errors.append(f"harness.json schema_version 5 must declare `hooks` (each with a `{BATCH_KEY}`); verify.md "
+                      "hooks cannot carry a batch schedule")
     if "setup_command" in manifest:
         errors.append(f"harness.json `setup_command` is not allowed in schema_version {version}; declare `setup_steps`")
     allowed = V4_MANIFEST_KEYS if v4 else V3_MANIFEST_KEYS
@@ -447,8 +474,8 @@ def version_key_errors(manifest: Mapping[str, Any]) -> list[str]:
     """Schema-version-dependent key errors: a v2 manifest may declare no `V3_ONLY_MANIFEST_KEYS` /
     `V4_ONLY_MANIFEST_KEYS`; a v3 / v4 manifest no ``setup_command`` nor any key outside `V3_MANIFEST_KEYS` /
     `V4_MANIFEST_KEYS`, and its fields must validate (an explicit ``null`` fails); a hook may declare a v3-only key or
-    a reserved kind only in the schema version that allows it (`hook_report_version_errors`). ``[]`` for a
-    ``schema_version`` other than 2 (migration input), 3 or 4 (`schema_version_errors` reports it)."""
+    a reserved kind or ``batch`` only in the schema version that allows it (`hook_report_version_errors`). ``[]``
+    for a ``schema_version`` other than 2 (migration input), 3, 4 or 5 (`schema_version_errors` reports it)."""
     version = manifest.get("schema_version")
     if type(version) is not int or version not in (LEGACY_V2_SCHEMA_VERSION, *SUPPORTED_HARNESS_SCHEMA_VERSIONS):
         return []
@@ -474,7 +501,8 @@ def normalize_setup_steps(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
 def migrate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     """A valid schema v2, v3 or v4 manifest as schema v4 (a deep copy, every key and value kept verbatim, in order):
     only ``schema_version`` becomes 4 and, for v2, ``setup_command`` becomes one root ``setup_steps`` entry and the
-    implicit host runner an explicit ``runtime: {"runner": "host"}`` when absent. An invalid or v1 manifest, or a key
+    implicit host runner an explicit ``runtime: {"runner": "host"}`` when absent. A valid v5 manifest is already
+    current and comes back unchanged (never downgraded, its batch schedule kept). An invalid or v1 manifest, or a key
     v4 does not allow, raises ``ValueError`` (nothing is ever dropped silently)."""
     errors = validate_manifest(dict(manifest), allow_legacy_v2=True)
     if errors:
@@ -489,7 +517,7 @@ def migrate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
             out["setup_steps"] = [{"cwd": ".", "argv": copy.deepcopy(value)}]
         else:
             out[key] = copy.deepcopy(value)
-    out["schema_version"] = V4_SCHEMA_VERSION
+    out["schema_version"] = V5_SCHEMA_VERSION if manifest.get("schema_version") == V5_SCHEMA_VERSION else V4_SCHEMA_VERSION
     if legacy and "runtime" not in out:
         out["runtime"] = {"runner": "host"}
     return out

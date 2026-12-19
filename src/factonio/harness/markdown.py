@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from ..foundation.vocabulary import HOOK_KINDS
 from .schema import (
+    BATCH_KEY,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
     HARNESS_SCHEMA_VERSION,
@@ -30,10 +31,15 @@ HOOK_LINE_RE = re.compile(
 )
 
 
+# The hook keys `verify.md` renders and parses back: kind metadata plus the schema-v5 `batch`, so a rendered schedule
+# is never silently dropped (a verify.md-only Harness then fails the schema-v5 `batch` version check).
+MD_META_KEYS: tuple[str, ...] = (*HOOK_META_KEYS, BATCH_KEY)
+
+
 def hook_metadata_md(hook: dict[str, Any]) -> str:
     """Trailing ` [covers: `a/**`; sync_commit: `abc`]` rendered after a hook's backticked command."""
     parts: list[str] = []
-    for key in HOOK_META_KEYS:
+    for key in MD_META_KEYS:
         value = hook.get(key)
         if value is None:
             continue
@@ -66,14 +72,15 @@ def parse_report_md(text: str) -> Any:
 
 # Built from every key `hook_metadata_md` renders, so a rendered key is never silently dropped on parse.
 HOOK_META_RE = re.compile(
-    r"\b(" + "|".join((*HOOK_META_KEYS, "report")) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"\b(" + "|".join((*MD_META_KEYS, "report")) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
 
 MD_LIST_KEYS = frozenset({"covers", "baseline_paths"})
 MD_BOOL_KEYS = frozenset({"frozen_baseline", "changed_only"})
-MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent", "min_kill_rate", "max_mutants", "flake_runs"})
+MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent", "min_kill_rate", "max_mutants", "flake_runs",
+                            BATCH_KEY})
 
 
 def md_number(text: str) -> Any:

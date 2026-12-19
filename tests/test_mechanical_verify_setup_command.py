@@ -32,7 +32,7 @@ PY = sys.executable
 DEP_CACHE_OFF = {"status": "disabled", "reason": None, "trees": 0, "hydrated": 0, "sealed": 0}
 SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0,
            "dep_cache": DEP_CACHE_OFF}
-V2_RETIRED = ("harness.json schema_version 2 is retired (schema_version must be 3 or 4): "
+V2_RETIRED = ("harness.json schema_version 2 is retired (schema_version must be 3, 4 or 5): "
               "run `hermes factonio harness migrate <repo>`")
 INVALID_COMMANDS: tuple[Any, ...] = (
     None, "pip install -r requirements.txt", True, 3, 1.5, {"argv": ["true"]}, [], ["true", 1], ["true", None],

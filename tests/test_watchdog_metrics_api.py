@@ -1421,7 +1421,7 @@ class TestHarnessSummary(unittest.TestCase):
             for label, manifest, raw in (
                 ("invalid json", None, "{not json"),
                 ("non-object", ["x"], None),
-                ("schema_version", {"schema_version": 5, "hooks": []}, None),
+                ("schema_version", {"schema_version": 6, "hooks": []}, None),
                 ("deprecated schema v1", {"schema_version": 1, "hooks": [_HOOKS[0]]}, None),
                 ("deprecated invariant kind", {"schema_version": 3, "hooks": [
                     {"name": "old", "kind": "invariant", "command": "true"}]}, None),

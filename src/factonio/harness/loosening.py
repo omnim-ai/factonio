@@ -25,7 +25,7 @@ from .runtime import (
     UNREADABLE_HARNESS_ERROR,
 )
 from .schema import (
-    HARNESS_DIR_NAME, HARNESS_JSON_NAME, SKIP_DIRS, V4_SCHEMA_VERSION, VERIFY_MD_NAME, formal_spec_hooks,
+    HARNESS_DIR_NAME, HARNESS_JSON_NAME, SKIP_DIRS, VERIFY_MD_NAME, formal_spec_hooks, is_v4_plus_version,
     frozen_baseline_globs, gap_waiver_label, is_str_list, pruned_path_filter, str_list, unchecked_gate,
     validate_gap_waivers, validate_ref, watched_file_matches,
 )
@@ -35,7 +35,8 @@ from .stateful_core import (
 )
 from .storage import storage_commands, storage_repo_facts, warm_cache_facts
 from .loosening_parts.gate_rules import (
-    canonical_runtime, canonical_setup, dep_tree_loosening, gate_code_health_hook_findings, gate_doctor_findings,
+    canonical_runtime, canonical_setup, dep_tree_loosening, gate_batch_findings, gate_code_health_hook_findings,
+    gate_doctor_findings,
     journey_pinned_paths, gate_flake_runs_findings, gate_formal_hook_findings, gate_hook_command_findings, gate_journey_findings,
     gate_mutation_hook_findings,
     gate_report_hook_findings, gate_required_hook_findings, gate_runtime_findings, gate_sensitivity_probe_findings,
@@ -199,9 +200,9 @@ def _is_formal_label(label: str) -> bool:
 
 def _attributable_gap_waivers(manifest: Any) -> Optional[list[dict[str, Any]]]:
     """The `canonical_gap_waivers` of ``manifest`` (``[]`` when absent), or ``None`` for an invalid list or a
-    non-empty one outside schema v4."""
+    non-empty one outside schema v4 / v5."""
     canon = canonical_gap_waivers(manifest)
-    if isinstance(canon, tuple) or (canon and manifest.get("schema_version") != V4_SCHEMA_VERSION):
+    if isinstance(canon, tuple) or (canon and not is_v4_plus_version(manifest.get("schema_version"))):
         return None
     return canon
 
@@ -431,6 +432,7 @@ def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], li
     gate_mutation_hook_findings(result, hooks, live_by_name, short)
     gate_report_hook_findings(result, hooks, live_by_name, short)
     gate_flake_runs_findings(result, hooks, live_by_name, short)
+    gate_batch_findings(result, hooks, live["hooks"], short)
     gate_sensitivity_probe_findings(result, baseline["sensitivity_probes"],
                                      (live["manifest"] or {}).get("sensitivity_probes"), short)
     if baseline["source"] != "live":

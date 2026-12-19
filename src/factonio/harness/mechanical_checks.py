@@ -211,6 +211,22 @@ def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths:
     return required, results
 
 
+NOT_RUN_ERROR = "Not run (a required hook failed in an earlier batch)"
+
+
+def not_run_hooks(chk: Mapping[str, Any]) -> list[str]:
+    """The hook names a required failure in an earlier schema-v5 batch kept from starting (`run_harness_hooks`
+    ``not_run``, manifest order), ``[]`` when nothing was blocked: never results, so never evidence."""
+    names = (chk.get("hook_results") or {}).get("not_run")
+    return [str(name) for name in names] if isinstance(names, list) else []
+
+
+def not_run_fields(chk: Mapping[str, Any]) -> dict[str, Any]:
+    """``{"not_run_hooks": [...]}`` only on a batch stop (`not_run_hooks`), else ``{}`` (unchanged legacy result)."""
+    names = not_run_hooks(chk)
+    return {"not_run_hooks": names} if names else {}
+
+
 MAX_REPORT_VIOLATIONS = 5
 
 
@@ -392,4 +408,5 @@ def run_mechanical_checks(
         "errors": [public_error(str(e), hidden) for e in chk.get("errors") or []],
         **({} if clean_unit is None else {"unit": clean_unit}),
         **({"gate_loosening": gate} if "loosened_journeys" in gate else {}),
+        **not_run_fields(chk),
     }

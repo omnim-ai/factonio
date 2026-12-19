@@ -397,6 +397,51 @@ class TestOwnerContextCli(unittest.TestCase):
             code, status = h.run("status", "--workstream", "acme-ws")
             self.assertEqual((code, status["paused"]), (0, False), status)
 
+    def test_batched_schedule_approve_run_stop_edit_refuse_reapprove(self) -> None:
+        with _hermes() as h:
+            marks = h.home / "marks"
+            marks.mkdir()
+
+            def hook(name: str, batch: int, fail_if: str = "") -> dict[str, Any]:
+                code = (f"import os, sys; open({str(marks / name)!r}, 'w').close(); "
+                        f"sys.exit(1 if {fail_if!r} and os.path.exists({fail_if!r}) else 0)")
+                return {"name": name, "kind": "custom", "command": [sys.executable, "-c", code], "batch": batch}
+
+            path = h.repo / ".factonio" / "harness.json"
+            hooks = [hook("lint", 1, "fail-lint"), hook("db", 2), hook("pw", 2)]
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "schema_version": 5,
+                                        "hooks": hooks}, indent=2) + "\n", encoding="utf-8")
+            _commit_all(h.repo, "v5 schedule")
+            code, res = h.run("harness", "approve", h.slug)
+            self.assertEqual((code, res["approved"]), (0, True), res)
+            self.assertEqual([e["batch"] for e in res["commands"]["hook_batches"]], [1, 2, 2])
+            code, check = h.run("harness", "check", h.slug, "--run-hooks", "--parallel-hooks")
+            self.assertEqual((code, check["hook_results"]["ran"]), (0, 3), check)
+
+            (h.repo / "fail-lint").write_text("", encoding="utf-8")
+            for name in ("lint", "db", "pw"):
+                (marks / name).unlink()
+            code, check = h.run("harness", "check", h.slug, "--run-hooks", "--parallel-hooks")
+            hooks_res = check["hook_results"]
+            self.assertEqual((code, hooks_res["failed_required"], hooks_res["not_run"]), (1, ["lint"], ["db", "pw"]))
+            self.assertEqual(sorted(p.name for p in marks.iterdir()), ["lint"])
+            (h.repo / "fail-lint").unlink()
+
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")),
+                                        "hooks": [*hooks[:2], {**hooks[2], "batch": 3}]}, indent=2) + "\n",
+                            encoding="utf-8")
+            _commit_all(h.repo, "split suites")
+            (marks / "lint").unlink()
+            code, stale = h.run("harness", "check", h.slug, "--run-hooks")
+            self.assertEqual((code, stale["hook_results"]), (1, None), stale)
+            self.assertEqual(list(marks.iterdir()), [])
+            code, refused = h.via_worker_ancestor("harness", "approve", h.slug)
+            self.assertNotEqual(code, 0, refused)
+            code, res = h.run("harness", "approve", h.slug)
+            self.assertEqual((code, [e["batch"] for e in res["commands"]["hook_batches"]]), (0, [1, 2, 3]), res)
+            code, check = h.run("harness", "check", h.slug, "--run-hooks")
+            self.assertEqual((code, check["hook_results"]["ran"]), (0, 3), check)
+
 
 if __name__ == "__main__":
     unittest.main()
