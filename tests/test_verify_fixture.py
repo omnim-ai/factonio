@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import http.client
 import importlib.util
 import io
 import json
@@ -245,19 +244,8 @@ def _header(ready: dict[str, Any]) -> str:
 
 
 def _call(ready: dict[str, Any], path: str, header: Optional[str] = "own", body: Any = None) -> tuple[int, Any]:
-    host, _, rest = ready["base_url"].removeprefix("http://").partition("/")
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    if header:
-        name, _, value = (_header(ready) if header == "own" else header).partition(":")
-        headers[name] = value.strip()
-    conn = http.client.HTTPConnection(host, timeout=60)
-    try:
-        conn.request("POST" if body is not None else "GET", f"/{rest}{path}",
-                     body=None if body is None else json.dumps(body), headers=headers)
-        res = conn.getresponse()
-        return res.status, json.loads(res.read() or b"null")
-    finally:
-        conn.close()
+    chosen = _header(ready) if header == "own" else header
+    return vf.fetch(ready["base_url"], path, chosen, None if body is None else json.dumps(body).encode())
 
 
 def _snapshot(ready: dict[str, Any], ws: str) -> tuple[Any, ...]:
@@ -397,6 +385,34 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
                     self.assertIn(needle, err)
                     self.assertEqual(list(t["parent"].iterdir()), [])
                     self.assertEqual(sorted(p.name for p in live.iterdir()), ["kanban.db", "plugin-data", "profiles"])
+
+    def test_a_signal_or_failure_right_after_allocation_leaves_no_run_directory(self):
+        real_mkdir, real_stat = os.mkdir, os.stat
+
+        def allocate_then(after: Any) -> Any:
+            def mkdir(path: Any, mode: int = 0o777, *, dir_fd: Optional[int] = None) -> None:
+                real_mkdir(path, mode, dir_fd=dir_fd)
+                if dir_fd is not None and str(path).startswith(vf.RUN_PREFIX):
+                    after()
+            return mkdir
+
+        def failing_stat(path: Any, *a: Any, dir_fd: Optional[int] = None, **k: Any) -> Any:
+            if dir_fd is not None and str(path).startswith(vf.RUN_PREFIX):
+                raise PermissionError("stat refused")
+            return real_stat(path, *a, dir_fd=dir_fd, **k)
+
+        with _tree() as t:
+            args = ["--parent", str(t["parent"])]
+            cases = [(sig.name, allocate_then(lambda s=sig: signal.raise_signal(s)), "interrupted before the session")
+                     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
+            cases.append(("stat", allocate_then(lambda: setattr(vf.os, "stat", failing_stat)), "setup failed"))
+            for label, mkdir, needle in cases:
+                with self.subTest(label), mock.patch.object(vf.os, "mkdir", mkdir), \
+                        mock.patch.object(vf.os, "stat", real_stat):
+                    code, ready, err = _main_in_process(t["env"], args)
+                    self.assertEqual((code, ready), (1, None), err)
+                    self.assertIn(needle, err)
+                    self.assertEqual(list(t["parent"].iterdir()), [])
 
     def test_readiness_refuses_every_unobservable_read(self):
         cards = {"w": "t_1"}

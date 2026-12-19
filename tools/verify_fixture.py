@@ -12,6 +12,7 @@ home; Ctrl-C or SIGTERM stops the listener and removes this run's files.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hmac
 import http.client
@@ -316,7 +317,13 @@ class OwnedDir:
         except (Refused, OSError):
             os.close(self.parent_fd)
             raise
-        mine = os.stat(name, dir_fd=self.parent_fd, follow_symlinks=False)
+        try:
+            mine = os.stat(name, dir_fd=self.parent_fd, follow_symlinks=False)
+        except OSError:
+            with contextlib.suppress(OSError):  # still empty: rmdir never removes content
+                os.rmdir(name, dir_fd=self.parent_fd)
+            os.close(self.parent_fd)
+            raise
         self.identity: Identity = (mine.st_dev, mine.st_ino)
 
     def intact(self) -> bool:
@@ -510,8 +517,27 @@ def _read_problems(base: str, header: str, ws: str, card: str) -> list[str]:
     return problems
 
 
+# Signals that arrived while allocation was in flight (None: not deferring): raised once cleanup is owned.
+_held: Optional[list[int]] = None
+
+
 def _on_signal(signum: int, frame: Any) -> None:
+    if _held is not None:
+        _held.append(signum)
+        return
     raise Interrupted(signum)
+
+
+def _hold_signals() -> None:
+    global _held
+    _held = []
+
+
+def _release_signals() -> None:
+    global _held
+    pending, _held = _held, None
+    if pending:
+        raise Interrupted(pending[0])
 
 
 def _ignore_signals() -> None:
@@ -583,10 +609,17 @@ def run(args: argparse.Namespace) -> int:
 
     names = admit_workstreams(requested, validate_workstream_slug)
     admit_parent(parent, protected, fence)
-    owned = OwnedDir(parent, name)
+    _hold_signals()  # a handled signal before `owned` exists and its cleanup is armed would leak the directory
     try:
+        owned = OwnedDir(parent, name)
+    except BaseException:
+        _release_signals()
+        raise
+    try:
+        _release_signals()
         return serve(planned, owned, names, fence)
     finally:
+        _ignore_signals()
         owned.remove()
 
 
