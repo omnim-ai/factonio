@@ -267,7 +267,7 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
             self.assertEqual(reject(beh_id, behs, "t_beh#2", "inconclusive")["action"], "block")
 
     def test_a_behavior_report_needs_well_formed_deferred_criteria_on_every_verdict_and_lane(self):
-        from factonio.verification import deferred_criteria as dc
+        from factonio.foundation.vocabulary import DEFERRED_CRITERIA_CONTRACT
         from tests.test_verify_panel import TWO_VENDORS
 
         good = [{"kind": "forge_checks", "criterion": "CI concludes success at the published head."}]
@@ -278,9 +278,7 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
                {"kind": "forge_review", "criterion": leak}, [*good, None]]
         found = {"pass": [], "reject": [{"rule": "r", "kind": "code", "severity": "blocking", **SYMPTOMS}],
                  "inconclusive": [{"rule": "r", "kind": "scenario", "severity": "non-blocking", **SYMPTOMS}]}
-        shape = fl.verify_handoff_message(dc.deferral_handoff_failures({"deferred_criteria": None}))
-        cause = fl.verify_handoff_message(dc.deferral_handoff_failures({"inconclusive_cause": "deferred_criteria"}))
-        self.assertNotEqual(shape, cause)
+        shape = cause = fl.verify_handoff_message([DEFERRED_CRITERIA_CONTRACT])
         for spawn in ({}, {"rigor": "high", "panel_models": TWO_VENDORS}):
             with contextlib.ExitStack() as stack:
                 home = stack.enter_context(isolated_hermes_home())

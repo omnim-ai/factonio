@@ -13,7 +13,8 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Optional, Sequence
 
-DEFERRED_CRITERIA_KINDS = ("forge_checks", "forge_review")
+from ..foundation.vocabulary import DEFERRED_CRITERIA_KINDS as DEFERRED_CRITERIA_KINDS
+
 DEFERRED_CRITERIA_FIELD = "deferred_criteria"
 INCONCLUSIVE_CAUSE_FIELD = "inconclusive_cause"
 INCONCLUSIVE_CAUSE_DEFERRED = "deferred_criteria"
@@ -51,19 +52,6 @@ def deferred_kinds(metadata: Any) -> Optional[frozenset[str]]:
     if not isinstance(raw, list) or not all(_criterion_ok(e) for e in raw) or (cause and not raw):
         return None
     return frozenset(e["kind"] for e in raw)
-
-
-def deferral_handoff_failures(metadata: Mapping[str, Any]) -> list[str]:
-    """Why a Behavior Check report's ``deferred_criteria`` cannot be handed off (`deferred_kinds` is ``None``), one
-    line naming the field and the expected shape; never a submitted value."""
-    if deferred_kinds(metadata) is not None:
-        return []
-    if deferred_kinds({k: v for k, v in metadata.items() if k != INCONCLUSIVE_CAUSE_FIELD}) is not None:
-        return [f"{INCONCLUSIVE_CAUSE_FIELD} {INCONCLUSIVE_CAUSE_DEFERRED} needs a non-empty {DEFERRED_CRITERIA_FIELD} "
-                "list naming each deferred criterion"]
-    return [f'{DEFERRED_CRITERIA_FIELD} must be a list of {{"kind", "criterion"}} objects with exactly those keys (kind '
-            f'{" | ".join(DEFERRED_CRITERIA_KINDS)}; criterion non-blank text without NUL), or omitted / an empty '
-            "list when nothing is deferred"]
 
 
 def _created_at(lane: Mapping[str, Any]) -> Optional[float]:
