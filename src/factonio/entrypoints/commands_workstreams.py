@@ -300,6 +300,8 @@ def _print_verify(res: dict[str, Any]) -> None:
         print(f"Verification: diff_mode={mode.get('diff_mode')} blackbox_mode={res.get('blackbox_mode')}")
     if res.get("blocked_by"):
         print("Blocked: no Verify Cards were spawned.")
+    elif res.get("round_reused") is True:
+        print("Reused the active Verify round (no new Cards): " + ", ".join(res.get("spawned_cards") or []))
     elif res.get("spawned_cards"):
         print("Spawned: " + ", ".join(res["spawned_cards"]))
     for reviewer in (res.get("specialists") or {}).get("reviewers") or []:
