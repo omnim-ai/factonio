@@ -1,0 +1,164 @@
+"""Issue #639 Unit 1: a newer round of the same stamped Unit retires an older rejection even when the two rounds were
+grouped apart (an untargeted retry, a new Change). While the newer Build is queued or running the old
+``review_rejection`` / ``specialist_rejection`` is ``handled`` with its Countersign disabled by the retry; once that
+Build stops, the old one asks for nothing. Pure `workstreams.project_view` + `inbox.workstream_items`: the detail's
+``needs_you_count`` and the inbox items agree for every case."""
+
+from __future__ import annotations
+
+import unittest
+from typing import Any
+
+from tests import test_v2_workstreams as fx
+from factonio.projections import inbox
+from factonio.projections import workstreams as ws
+
+T0, SHA = fx.T0, fx.SHA
+HEAD8 = "8" * 40
+KEY7 = "pr:acme/api#7"
+
+
+def _gate(number: int, head: str = SHA, repo: str = "acme/api") -> dict[str, Any]:
+    return {**fx._gate(head, repo=repo), "change_id": number}
+
+
+def _rejected(unit: str = "u1", number: int = 7, at: float = T0, prefix: str = "t", repo: str = "acme/api",
+              head: str = SHA) -> list[dict[str, Any]]:
+    pr = {"repo": repo, "number": number, "head_sha": head}
+    return [fx._card(f"{prefix}_b", "build", "done", at, pr=pr, unit=unit),
+            fx._card(f"{prefix}_vc", "verify-code", "done", at + 10, pr=pr, parents=[f"{prefix}_b"], verdict="reject",
+                     unit=unit),
+            fx._card(f"{prefix}_vb", "verify-behavior", "done", at + 11, pr=pr, parents=[f"{prefix}_b"],
+                     verdict="pass", unit=unit)]
+
+
+def _retry(status: str = "running", at: float = T0 + 100, unit: Any = "u1", cid: str = "t_r", **kw: Any
+           ) -> dict[str, Any]:
+    return fx._card(cid, "build", status, at, unit=unit, **kw)
+
+
+def _view(cards: list[dict[str, Any]], gates: list[dict[str, Any]] | None = None, **kw: Any) -> ws.WorkstreamView:
+    return ws.project_view(fx._facts(cards, meta={"change_gates": gates if gates is not None else [_gate(7)]}, **kw))
+
+
+def _rejections(view: ws.WorkstreamView, kind: str = "review_rejection") -> dict[Any, dict[str, Any]]:
+    items = inbox.workstream_items(view)
+    assert view[0]["needs_you_count"] == sum(1 for i in items if i["needs_you"])  # list / detail / inbox agree
+    return {i["unit_key"]: i for i in items if i["kind"] == kind}
+
+
+def _sign(item: dict[str, Any], kind: str = "countersign") -> dict[str, Any]:
+    [sign] = [a for a in item["actions"] if a["kind"] == kind]
+    return sign
+
+
+class TestReviewRejectionRetirement(unittest.TestCase):
+    def assert_handled(self, item: dict[str, Any], reason: str, kind: str = "countersign") -> None:
+        sign = _sign(item, kind)
+        self.assertEqual((item["lane"], item["needs_you"], sign["enabled"], sign["disabled_reason"]),
+                         ("handled", False, False, reason))
+        self.assertEqual((item["lane_reason"], item["sentence"]), (f"{reason}.", f"{reason}."))
+
+    def test_an_untargeted_queued_or_running_retry_of_the_unit_retires_the_rejection(self):
+        [item] = _rejections(_view(_rejected())).values()
+        self.assertEqual((item["lane"], _sign(item)["enabled"]), ("needs_you", True))
+        pins = _sign(item)["pins"]
+        for status in ("todo", "ready", "running"):
+            with self.subTest(status):
+                view = _view([*_rejected(), _retry(status)])
+                item = _rejections(view)[KEY7]
+                self.assert_handled(item, "Retry 2 of 4 is running")
+                self.assertEqual(_sign(item)["pins"], pins)  # the exact round it would have signed
+                self.assertEqual((view[0]["needs_you_count"], view[0]["status"]), (0, "attention"))
+
+    def test_once_a_newer_round_exists_the_older_rejection_never_asks_again(self):
+        stopped = {"stopped build": [_retry("blocked", block_kind="transient")],
+                   "untargeted finish": [_retry("done")],
+                   "archived build": [_retry("archived")]}
+        for name, extra in stopped.items():
+            with self.subTest(name):
+                view = _view([*_rejected(), *extra])
+                self.assertEqual(_rejections(view), {})
+                self.assertEqual(view[0]["needs_you_count"], 0)
+                [unit] = [u for u in view[0]["units"] if u["key"] == KEY7]
+                self.assertEqual([a["kind"] for a in unit["actions"] if a["kind"] == "countersign"], [])
+                self.assertEqual(len(unit["rounds"]), 1)  # history stays
+
+    def test_a_new_change_retires_the_old_one_and_its_own_rejection_prompts_only_for_its_round(self):
+        gates = [_gate(7), _gate(8, HEAD8)]
+        new = _rejected(number=8, at=T0 + 100, prefix="t_n", head=HEAD8)
+        items = _rejections(_view([*_rejected(), *new], gates))
+        self.assertEqual(list(items), ["pr:acme/api#8"])
+        self.assertEqual((items["pr:acme/api#8"]["lane"], _sign(items["pr:acme/api#8"])["pins"]["change_id"]),
+                         ("needs_you", 8))
+        passed = [*new[:2], {**new[1], "id": "t_n_vc2", "created_at": T0 + 120, "verdict": "pass"}, new[2]]
+        view = _view([*_rejected(), *passed], gates)
+        self.assertEqual(_rejections(view), {})  # the new review passed: the old rejection stays retired
+        self.assertEqual([i["kind"] for i in inbox.workstream_items(view) if i["needs_you"]], ["land_change"])
+        running = _view([*_rejected(), *new, _retry(at=T0 + 200)], gates)
+        self.assertEqual({k: i["lane"] for k, i in _rejections(running).items()},
+                         {KEY7: "handled", "pr:acme/api#8": "handled"})
+        self.assertEqual(_sign(_rejections(running)[KEY7])["disabled_reason"], "Retry 3 of 4 is running")
+
+    def test_other_units_and_unrelated_or_older_builds_stay_independent(self):
+        other = _rejected(unit="u2", number=9, at=T0 + 50, prefix="t_o")
+        gates = [_gate(7), _gate(9)]
+        items = _rejections(_view([*_rejected(), *other, _retry()], gates))
+        self.assertEqual({k: i["lane"] for k, i in items.items()}, {KEY7: "handled", "pr:acme/api#9": "needs_you"})
+        controls = {"unstamped retry": [_retry(unit=None)], "another unit's retry": [_retry(unit="u3")],
+                    "older build": [_retry(at=T0 - 100)]}
+        for name, extra in controls.items():
+            with self.subTest(name):
+                [item] = _rejections(_view([*_rejected(), *extra])).values()
+                self.assertEqual((item["lane"], _sign(item)["enabled"]), ("needs_you", True))
+        conflicting = [*_rejected(), {**_rejected()[2], "id": "t_vx", "created_at": T0 + 12, "unit": "u9"}]
+        [item] = _rejections(_view([*conflicting, _retry()])).values()
+        self.assertEqual(item["lane"], "needs_you")  # conflicting stamps never bridge
+        foreign = _rejected(repo="acme/other")
+        policies = {"acme/other": ("ask", "squash", "acme-other")}
+        [item] = _rejections(_view([*foreign, _retry()], [_gate(7, repo="acme/other")],
+                                   repo_policies=policies)).values()
+        self.assertEqual(item["lane"], "needs_you")  # an untargeted retry is the Workstream Repository's
+
+    def test_board_insertion_order_breaks_a_same_second_tie(self):
+        cards = [{**c, "seq": i} for i, c in enumerate(_rejected())]
+        later = _retry(at=T0, seq=5)
+        self.assertEqual(_rejections(_view([*cards, later]))[KEY7]["lane"], "handled")
+        cards[0]["seq"] = 6
+        self.assertEqual(_rejections(_view([*cards, later]))[KEY7]["lane"], "needs_you")
+
+    def test_closed_merged_and_unconfirmed_changes_keep_their_protections(self):
+        for name, gates, lane in (("closed", [{**_gate(7), "state": "closed"}], "maintenance"),
+                                  ("merged", [{**_gate(7), "state": "merged"}], "maintenance"),
+                                  ("unconfirmed", [], "handled")):
+            with self.subTest(name):
+                [item] = _rejections(_view([*_rejected(), _retry()], gates)).values()
+                self.assertEqual((item["lane"], item["needs_you"]), (lane, False))
+
+
+def _review_facts() -> dict[str, Any]:
+    review = {"state": "blocked", "reason": "A required reviewer rejected.", "countersignable": True,
+              "failing_reviewer_ids": ["sec"], "policy_revision": "e" * 64, "countersign_id": None, "round": None,
+              "history": [], "reviewers": [{"id": "sec", "name": "Security", "role": "required", "state": "reject"}]}
+    return {KEY7: {"repo": "acme/api", "target": {"pr_number": 7}, "change_id": 7, "live_head": SHA,
+                   "target_base": "main", "lifecycle": "open", "review": review}}
+
+
+class TestSpecialistRejectionRetirement(unittest.TestCase):
+    def test_a_required_specialist_rejection_follows_the_same_retirement(self):
+        passed = [{**c, "verdict": "pass"} for c in _rejected()]
+        reviews = _review_facts()
+        [item] = _rejections(_view(passed, specialist_reviews=reviews), "specialist_rejection").values()
+        self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["enabled"]), ("needs_you", True))
+        item = _rejections(_view([*passed, _retry("ready")], specialist_reviews=reviews), "specialist_rejection")[KEY7]
+        sign = _sign(item, "countersign_specialists")
+        self.assertEqual((item["lane"], item["needs_you"], sign["enabled"], sign["disabled_reason"]),
+                         ("handled", False, False, "Retry 2 of 4 is running"))
+        view = _view([*passed, _retry("done")], specialist_reviews=reviews)
+        self.assertEqual((_rejections(view, "specialist_rejection"), view[0]["needs_you_count"]), ({}, 0))
+        [unit] = [u for u in view[0]["units"] if u["key"] == KEY7]
+        self.assertEqual((unit["specialist_review"]["state"], unit["specialist_review"]["actions"]), ("blocked", []))
+
+
+if __name__ == "__main__":
+    unittest.main()

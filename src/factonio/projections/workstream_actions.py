@@ -4,6 +4,7 @@ eligibility and the reasons a unit cannot land. Zero I/O.
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import Any, Mapping, Optional, Sequence
 
 from ..metrics.workstream_summary import (
@@ -18,9 +19,11 @@ from ..metrics.workstream_summary import (
     unit_head,
     unit_rounds,
 )
+from ..metrics.workstream_summary.core import unit_slug
 from . import actions
 from .served import served_text
-from .workstream_units import Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold
+from .workstream_units import (Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold,
+                               unit_plan)
 
 
 _PENDING_STATUSES = frozenset({"running", "ready", "todo"})
@@ -113,6 +116,57 @@ def retry_view(cards: Sequence[Card], max_retries: Any, rounds: Optional[Sequenc
     return None if index is None else {"round": index, "max_rounds": max_rounds(max_retries)}
 
 
+Retirements = Mapping[str, Optional[str]]  # Unit key -> retry reason while a newer round runs, ``None`` once superseded
+NO_RETIREMENTS: Retirements = MappingProxyType({})
+
+
+def _logical_unit(unit: Mapping[str, Any], home: Any) -> Optional[tuple[str, str]]:
+    """``(Unit stamp, lowercase repository)`` of one delivery group: its cards' one trusted ``- Unit:`` stamp (none or
+    conflicting stamps: ``None``) and its Change's repository, an untargeted group's the Workstream's (``home``).
+    shortcut: an untargeted Build's own ``- Repository:`` stamp is not on the card; carry it once multi-repository
+    Workstreams reuse one Unit slug."""
+    slugs = {s for c in unit["cards"] if (s := unit_slug(c))}
+    change = unit_change(str(unit["key"]), unit["cards"])
+    repo = change[0] if change is not None else home
+    if len(slugs) != 1 or not isinstance(repo, str) or not repo.strip():
+        return None
+    return slugs.pop(), repo.strip().lower()
+
+
+def retirements(units: Sequence[Mapping[str, Any]], rounds: Sequence[Sequence[Sequence[Card]]],
+                facts: WorkstreamFacts) -> dict[str, Optional[str]]:
+    """Each delivery group whose latest round a newer Build of the same logical Unit (`_logical_unit`) in another
+    group follows, in board creation order (`chrono_key`): the `retry_reason` while any such Build is queued or
+    running, else ``None`` (superseded). Groups split by target (an untargeted retry, a new Change) are related for
+    attention only; their evidence never merges. ``rounds``: each unit's `unit_rounds`."""
+    home = facts.meta.get("repo")
+    idents = [_logical_unit(u, home) for u in units]
+    builds: dict[tuple[str, str], list[Card]] = {}
+    for unit, ident in zip(units, idents, strict=True):
+        if ident is not None:
+            builds.setdefault(ident, []).extend(c for c in unit["cards"] if norm_phase(c) == "build")
+    out: dict[str, Optional[str]] = {}
+    for unit, ident, unit_rnds in zip(units, idents, rounds, strict=True):
+        if ident is None or not unit_rnds:
+            continue
+        own, start = {id(c) for c in unit["cards"]}, chrono_key(unit_rnds[-1][0])
+        newer = [b for b in builds[ident] if id(b) not in own and chrono_key(b) > start]
+        pending = [chrono_key(b) for b in newer if b.get("status") in _PENDING_STATUSES]
+        if pending:
+            index = sum(1 for b in builds[ident] if chrono_key(b) <= max(pending))
+            out[str(unit["key"])] = retry_reason(index, facts.meta.get("max_retries"))
+        elif newer:
+            out[str(unit["key"])] = None
+    return out
+
+
+def unit_round_facts(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts
+                     ) -> tuple[list[list[list[Card]]], dict[str, Optional[str]]]:
+    """``(rounds, retired)``: each unit's rounds (`unit_plan`: its actions and detail) and their `retirements`."""
+    rounds = [[list(r.cards) for r in unit_plan(u)] for u in units]
+    return rounds, retirements(units, rounds, facts)
+
+
 def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
     """Registered slug of a Change's own repository (a local unit's ``repo`` is empty, so `unit_policy` of the unit
     would fall back to the workstream repository), else ``None``."""
@@ -120,11 +174,14 @@ def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
 
 
 def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
-                 rounds: Optional[Sequence[Sequence[Card]]] = None) -> list[dict[str, Any]]:
+                 rounds: Optional[Sequence[Sequence[Card]]] = None, retired: Retirements = NO_RETIREMENTS
+                 ) -> list[dict[str, Any]]:
     """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge),
     pinned to the registered slug of the target's repository (none when it is unregistered); while a Build retry is
-    queued or running it pins the previous rounds and is disabled."""
-    if unit["countersigned"]:
+    queued or running it pins the previous rounds and is disabled (a retry in another group of the same Unit:
+    ``retired``, `retirements`), and none once a newer round superseded it."""
+    key = str(unit["key"])
+    if unit["countersigned"] or (key in retired and retired[key] is None):
         return []
     rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
     retry = retry_round(unit["cards"], rounds)
@@ -133,7 +190,7 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
     slug = _change_slug(target["repo"], facts) if target is not None else None
     if target is None or slug is None:
         return []
-    reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
+    reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else retired.get(key)
     return [actions.countersign_action(
         repo=slug, change_id=target["change_id"], expected_head_sha=target["head_sha"],
         verify_card_ids=target["verify_card_ids"], panel_id=target["panel_id"], workstream=facts.workstream,
@@ -180,13 +237,15 @@ def _recheck_panel(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any)
 
 
 def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: WorkstreamFacts,
-                 panels: Any, rounds: Optional[Sequence[Sequence[Card]]] = None) -> list[dict[str, Any]]:
-    """The unit's `ActionV2` list: land, publish, countersign (disabled while a Build retry runs), revoke, refresh
-    gate and re-check panel; none once merged (``rounds``: the unit's `unit_rounds`, when already computed)."""
+                 panels: Any, rounds: Optional[Sequence[Sequence[Card]]] = None,
+                 retired: Retirements = NO_RETIREMENTS) -> list[dict[str, Any]]:
+    """The unit's `ActionV2` list: land, publish, countersign (disabled while a Build retry runs, none once
+    superseded: ``retired``), revoke, refresh gate and re-check panel; none once merged (``rounds``: the unit's
+    `unit_rounds`, when already computed)."""
     if unit["merged"]:
         return []
     return [*_land(unit, gate, facts), *_publish(unit, facts.cards, facts, panels),
-            *_countersign(unit, facts, panels, rounds),
+            *_countersign(unit, facts, panels, rounds, retired),
             *_revoke(unit, facts), *_refresh_gate(unit, facts), *_recheck_panel(unit, facts, panels)]
 
 

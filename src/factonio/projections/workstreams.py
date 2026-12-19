@@ -116,7 +116,6 @@ from .workstream_units import (
     stage_flow,
     stage_row,
     unit_activity,
-    unit_plan,
     unit_word,
     vendor_of as vendor_of,
     workstream_title,
@@ -130,6 +129,7 @@ from .workstream_actions import (
     retry_view,
     unit_actions,
     unit_policy,
+    unit_round_facts,
 )
 
 
@@ -440,13 +440,13 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     summary, units, panels = workstream_projection(facts.workstream, facts.cards,
                                                    {**facts.meta, UNIT_EVIDENCE: facts.evidence}, rows,
                                                    arenas=facts.arenas)
-    rounds = [[list(r.cards) for r in unit_plan(u)] for u in units]  # each unit's rounds: its actions and detail
-    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts)} for u in units]  # holds its land action
+    rounds, retired = unit_round_facts(units, facts)  # one retirement decision: both countersigns, counts, items
+    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, retired)} for u in units]  # holds land
     views = retry_limit.unit_views(facts.retry, facts.workstream, facts.cards, facts.attempts, facts.host_roots)
     retry = [retry_limit.view_of(views, u["cards"], lifecycle_unit(u, facts)["merged"] or change_lifecycle(
         u, facts.meta.get("change_gates")) == "closed") for u in reviewed]
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": [*unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r), *(v["actions"] if v else ())]}
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r, retired), *(v["actions"] if v else ())]}
         for u, r, v in zip(reviewed, rounds, retry, strict=True)]
     closed = summary["closed"] is True
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
