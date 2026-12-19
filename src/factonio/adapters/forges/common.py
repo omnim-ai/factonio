@@ -58,14 +58,6 @@ def dict_field(data: Mapping[str, Any], key: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def full_sha_or_none(value: Any) -> Optional[str]:
-    """``value`` when it is one full commit SHA (`validators.validate_full_sha`), else ``None`` (never coerced)."""
-    try:
-        return validate_full_sha(value)
-    except ValueError:
-        return None
-
-
 def list_field(data: Mapping[str, Any], key: str) -> list[Any]:
     value = data.get(key)
     return value if isinstance(value, list) else []

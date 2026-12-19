@@ -43,6 +43,7 @@ from ...foundation.validators import (
     require_clean_str,
     validate_branch_field,
     validate_change_id,
+    full_sha_or_none,
     validate_full_sha,
 )
 from ...foundation.vocabulary import duration_or_none
@@ -50,7 +51,6 @@ from .common import (
     close_outcome,
     command_error,
     dict_field,
-    full_sha_or_none,
     json_list,
     json_object,
     list_field,
