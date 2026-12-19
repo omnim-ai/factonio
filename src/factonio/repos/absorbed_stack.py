@@ -103,9 +103,10 @@ def _published_locator(row: Mapping[str, Any], full_repo: str, head_branch: str)
 def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
     """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of the registered
     ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a published row (a locator only:
-    the forge proves the merge). A Change tracked by several Workstreams is dropped, and so is one whose identity
-    evidence disagrees (`absorption.identity_refusal`): every run handoff of every Build Card and every active
-    publication row naming or locating it (`absorption.names_change`), read raw, never deduplicated."""
+    the forge proves the merge). A Change is dropped unless every ownership record of it (every Build Card and every
+    active publication row naming or locating it, `absorption.names_change`, whatever base it recorded) is scoped to
+    one known Workstream, and unless all their identity evidence agrees (`absorption.identity_refusal`): read raw,
+    never deduplicated."""
     full_repo = str(entry["repo"])
     builds, runs = board_builds()
     cards = [(b, r, _build_change(b, r)) for b in builds for r in [list(runs.get(b["id"]) or [])]]
@@ -117,21 +118,26 @@ def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: 
     workstreams = {task_workstream(b) for b in builds}
     for row in publications:
         number, row_ws = _published_locator(row, full_repo, head_branch), str(row["workstream"] or "").strip()
-        if number is not None:
-            for workstream in ({row_ws} & workstreams) if row_ws else workstreams:
-                found.setdefault(number, {}).setdefault(workstream, "")
+        if number is not None and row_ws in workstreams:
+            found.setdefault(number, {}).setdefault(row_ws, "")
 
-    def agrees(number: int) -> bool:
-        evidence = [rec for rec in map(_publication_record, publications) if names_change(rec, full_repo, number)]
+    def settles(number: int) -> bool:
+        evidence: list[IdentityRecord] = []
+        owners: set[str] = set()
+        for row in publications:
+            if names_change(record := _publication_record(row), full_repo, number):
+                evidence.append(record)
+                owners.add(str(row["workstream"] or "").strip())
         for build, build_runs, change in cards:
             records, card_repo = _run_records(build_runs), card_stamps(build.get("body"))[0]
             if (change is not None and change[0].lower() == full_repo.lower() and change[1] == number) \
                     or any(names_change(rec, full_repo, number, card_repo) for rec in records):
                 evidence.extend(records)
-        return identity_refusal(change_url(entry, number), full_repo, number, evidence) is None
+                owners.add(task_workstream(build))
+        return len(owners) == 1 and "" not in owners \
+            and identity_refusal(change_url(entry, number), full_repo, number, evidence) is None
 
-    return {n: next(iter(by_ws.items())) for n, by_ws in found.items()
-            if len(by_ws) == 1 and n != parent_change and agrees(n)}
+    return {n: next(iter(by_ws.items())) for n, by_ws in found.items() if n != parent_change and settles(n)}
 
 
 def merge_in_head(entry: Mapping[str, Any], parent_change: int, merge_sha: str, head_sha: str) -> Optional[bool]:

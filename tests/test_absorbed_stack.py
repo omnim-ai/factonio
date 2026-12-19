@@ -287,6 +287,37 @@ def _add_run(task_id: str, metadata: Optional[str], *, older: bool) -> None:
         conn.commit()
 
 
+# Another Workstream's ownership record of child #7: ``(kind, recorded base branch, its Workstream)``; a blank
+# Workstream is an unknown owner. Each refuses whatever base it records and whether it is older or newer.
+_RIVALS = [*(("build", base, "acme-sample-rival") for base in ("main", "feat/other", "feat/parent")),
+           *(("publication", base, "acme-sample-rival") for base in ("feat/parent", "main", "feat/other")),
+           ("publication", "feat/parent", "")]
+
+
+def _rival(kind: str, base: str, workstream: str, url: str = CANONICAL) -> None:
+    """Record ``workstream``'s claim on child #7 of ``REPO`` (identity agreeing in every field): a done Build Card,
+    or a successful publication with no Build Card."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from factonio import trail
+
+    if workstream:
+        known_workstream(workstream)
+    if kind == "publication":
+        trail.log_decision("publish_change", workstream=workstream, repo_slug="acme-sample", phase="publish",
+                           why="published", result="published",
+                           evidence={"repo": REPO, "change_id": 7, "head_sha": SHA_C, "branch": "feat/child",
+                                     "base_branch": base, "url": url})
+        return
+    with connect_closing() as conn:
+        task = kb.create_task(conn, title="[build] child", body=f"- Repository: `{REPO}`\n- Unit: `child`\n"
+                              f"- Target base branch: `{base}`\n", assignee="factonio", tenant=workstream,
+                              skills=["factonio:build"])
+    _complete(task, None, repo=REPO, unit="child", branch="feat/child", base_branch=base, head_sha=SHA_C,
+              pr_number=7, published_pr=url)
+
+
 class _Case(unittest.TestCase):
     def run_stack(self, home: Path, *, setup: Optional[Callable[[_Stack], Any]] = None, follow_up: bool = True,
                   seeded: Optional[Callable[[dict[str, str]], Any]] = None,
@@ -679,6 +710,24 @@ class TestAttribution(_Case):
                 else:
                     self.assert_unsettled(stack, res)
 
+    def test_another_workstreams_claim_on_the_child_refuses_it_whatever_its_base_or_order(self) -> None:
+        """A Build or a Build-less publication of another (or an unknown) Workstream naming child #7, older or newer
+        than the locator's records and whatever base it recorded: the parent lands alone and the plan stays
+        waiting. The same Workstream's publication against another base still settles the child once."""
+        for kind, base, workstream in _RIVALS:
+            for older in (True, False):
+                with self.subTest(kind=kind, base=base, workstream=workstream, older=older), _world() as home:
+                    if older:
+                        _rival(kind, base, workstream)
+                    stack, rc, res = self.run_stack(
+                        home, seeded=None if older else lambda ids, a=(kind, base, workstream): _rival(*a))
+                    self.assertEqual(rc, 0, res)
+                    self.assert_unsettled(stack, res)
+        with _world() as home:
+            stack, rc, res = self.run_stack(home, seeded=lambda ids: _rival("publication", "main", WS))
+            self.assertEqual((rc, len(_merged_rows(5)), len(_merged_rows(7))), (0, 1, 1), res)
+            self.assertEqual((stack.detail()["status"], stack.detail()["done_units"]), ("done", 2))
+
 
 def _register_gitlab(local: Path) -> None:
     from factonio.repos import add_repo
@@ -798,6 +847,21 @@ class TestMixedStack(_Case):
         with _world() as home:  # a legacy Verify that records no head lands the merge request alone
             stack, res = self.land_gitlab(home, {}, verify="legacy")
             self.assertEqual((res["merged"], res["verified_head_sha"], _merged_rows(7)), (True, None, []), res)
+
+    def test_another_workstreams_claim_on_a_gitlab_child_refuses_it(self) -> None:
+        url = f"https://gitlab.com/{REPO}/-/merge_requests/7"
+        for kind, base, workstream in _RIVALS:
+            for older in (True, False):
+                with self.subTest(kind=kind, base=base, workstream=workstream, older=older), _world() as home:
+                    if older:
+                        _rival(kind, base, workstream, url)
+                    stack, res = self.land_gitlab(
+                        home, {}, seeded=None if older else lambda ids, a=(kind, base, workstream): _rival(*a, url))
+                    self.assertEqual((res["merged"], len(_merged_rows(5)), _merged_rows(7)), (True, 1, []), res)
+                    self.assertEqual((stack.detail()["status"], stack.detail()["done_units"]), ("waiting", 1))
+        with _world() as home:
+            stack, res = self.land_gitlab(home, {}, seeded=lambda ids: _rival("publication", "main", WS, url))
+            self.assertEqual((len(_merged_rows(5)), len(_merged_rows(7)), stack.detail()["done_units"]), (1, 1, 2))
 
     def test_open_closed_and_unreadable_siblings_keep_their_rules(self) -> None:
         from factonio.repos import restack_stack
