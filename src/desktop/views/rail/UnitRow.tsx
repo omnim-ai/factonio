@@ -149,6 +149,9 @@ const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageD
   }
 }
 
+/** The reason `Why?` shows inline (no `Dependencies` row to open), while shown. */
+const WhyReason = ({ why }: { why: WhyProps | null }) => (why?.shown ? <div className="fc2-dep" id={why.id}>{why.why.reason}</div> : null)
+
 /** The card's `Why?`: with no `Dependencies` row to open, it shows or hides the reason inline (this card only). */
 function useWhy(p: UnitRowProps): WhyProps | null {
   const [shown, setShown] = useState(false)
@@ -179,7 +182,7 @@ export function UnitRow(p: UnitRowProps) {
       <RightSlot key="r" unit={p.unit} />
     </button>
     <Line2 key="l2" ctx={p.ctx} unit={p.unit} taxonomy={p.taxonomy} href={inspectorHref(p.workstream, key, null)} current={shown} why={why} />
-    {why?.shown ? <div key="w" className="fc2-dep" id={why.id}>{why.why.reason}</div> : null}
+    <WhyReason key="w" why={why} />
     {p.deps}
     <RetryLine key="rt" unit={p.unit} detail={live} />
     {p.open ? null : <RetryHeadLine key="rl" unit={p.unit} />}

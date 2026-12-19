@@ -119,6 +119,15 @@ function useDeps(ws: WorkstreamSummaryV2, reveal: GoTo): DepsState {
   }
 }
 
+/** A collapsed `Done · N` opens when `key` is one of its cards (a dependency link to it). */
+function openDoneAt(p: SectionProps, key: string) {
+  if (p.ws.units.some(u => u.key === key && isDone(u))) p.open.set(doneId(p.ws.workstream), ...doneOpenRule(p.ws), true)
+}
+
+/** What an open `Dependencies` row controls: each shown unit list, then the planned group (`plannedId`, '' without). */
+const depsControls = (visible: readonly UnitSummaryV2[], ids: ListIds, plannedId: string) =>
+  [visible.some(u => !isDone(u)) ? ids.rest : '', visible.some(isDone) ? ids.done : '', plannedId].filter(Boolean).join(' ')
+
 /**
  * An open section, from the list summary: Define and Design, the unit rows or the empty copy, then its Decisions. The
  * one workstream detail query (shared by its rows) is enabled only while one of its visible units (a collapsed Done
@@ -130,15 +139,13 @@ function Body(p: SectionProps) {
   const visible = doneShown ? p.ws.units : p.ws.units.filter(u => !isDone(u))
   const anyOpen = framing !== null || visible.some(u => unitOpen(p.open, p.ws.workstream, u))
   const { query, paused } = useWorkstreamDetail(p.ctx, p.ws.workstream, anyOpen)
-  const deps = useDeps(p.ws, key => {
-    if (!doneShown && p.ws.units.some(u => u.key === key && isDone(u))) p.open.set(doneId(p.ws.workstream), ...doneOpenRule(p.ws), true)
-  })
+  const deps = useDeps(p.ws, key => { if (!doneShown) openDoneAt(p, key) })
   const listIds = { rest: domId('wu', p.ws.workstream), done: domId('wud', p.ws.workstream) }
   const plannedId = domId('wp', p.ws.workstream)
   return <div className="fc2-rws-body">
     <FramingRows key="r" ws={p.ws} items={p.items} taxonomy={p.taxonomy} detail={query.data} open={framing} onOpen={setFraming} />
     {deps.plan === null ? null : <DependenciesRow key="dr" plan={deps.plan} open={deps.open} onToggle={deps.toggle}
-      controls={[visible.some(u => !isDone(u)) ? listIds.rest : '', visible.some(isDone) ? listIds.done : '', plannedNodes(deps.plan).length > 0 ? plannedId : ''].filter(Boolean).join(' ')} />}
+      controls={depsControls(visible, listIds, plannedNodes(deps.plan).length > 0 ? plannedId : '')} />}
     {p.ws.units.length > 0 ? <UnitGroups key="u" {...p} detail={query} paused={paused} deps={deps} listIds={listIds} />
       : framingRunning(p.ws) ? null : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>}
     {deps.open && deps.plan !== null ? <PlannedGroup key="pg" plan={deps.plan} units={p.ws.units} onGo={deps.onGo} id={plannedId} /> : null}

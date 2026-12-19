@@ -17899,6 +17899,11 @@ var stageDisclosure = (d, id, unit) => {
     set: (code, status, open) => d.set(...rule(code, status), open)
   };
 };
+var WhyReason = ({ why }) => why?.shown ? /* @__PURE__ */ jsx67("div", {
+  className: "fc2-dep",
+  id: why.id,
+  children: why.why.reason
+}) : null;
 function useWhy(p) {
   const [shown, setShown] = useState(false);
   if (p.why === null)
@@ -17958,11 +17963,9 @@ function UnitRow2(p) {
         current: shown,
         why
       }, "l2"),
-      why?.shown ? /* @__PURE__ */ jsx67("div", {
-        className: "fc2-dep",
-        id: why.id,
-        children: why.why.reason
-      }, "w") : null,
+      /* @__PURE__ */ jsx67(WhyReason, {
+        why
+      }, "w"),
       p.deps,
       /* @__PURE__ */ jsx67(RetryLine, {
         unit: p.unit,
@@ -18126,6 +18129,11 @@ function useDeps(ws, reveal) {
     }
   };
 }
+function openDoneAt(p, key) {
+  if (p.ws.units.some((u) => u.key === key && isDone(u)))
+    p.open.set(doneId(p.ws.workstream), ...doneOpenRule(p.ws), true);
+}
+var depsControls = (visible, ids, plannedId) => [visible.some((u) => !isDone(u)) ? ids.rest : "", visible.some(isDone) ? ids.done : "", plannedId].filter(Boolean).join(" ");
 function Body2(p) {
   const [framing, setFraming] = useState(null);
   const doneShown = p.open.isOpen(doneId(p.ws.workstream), ...doneOpenRule(p.ws));
@@ -18133,8 +18141,8 @@ function Body2(p) {
   const anyOpen = framing !== null || visible.some((u) => unitOpen(p.open, p.ws.workstream, u));
   const { query, paused } = useWorkstreamDetail2(p.ctx, p.ws.workstream, anyOpen);
   const deps = useDeps(p.ws, (key) => {
-    if (!doneShown && p.ws.units.some((u) => u.key === key && isDone(u)))
-      p.open.set(doneId(p.ws.workstream), ...doneOpenRule(p.ws), true);
+    if (!doneShown)
+      openDoneAt(p, key);
   });
   const listIds = { rest: domId2("wu", p.ws.workstream), done: domId2("wud", p.ws.workstream) };
   const plannedId = domId2("wp", p.ws.workstream);
@@ -18153,7 +18161,7 @@ function Body2(p) {
         plan: deps.plan,
         open: deps.open,
         onToggle: deps.toggle,
-        controls: [visible.some((u) => !isDone(u)) ? listIds.rest : "", visible.some(isDone) ? listIds.done : "", plannedNodes(deps.plan).length > 0 ? plannedId : ""].filter(Boolean).join(" ")
+        controls: depsControls(visible, listIds, plannedNodes(deps.plan).length > 0 ? plannedId : "")
       }, "dr"),
       p.ws.units.length > 0 ? /* @__PURE__ */ jsx68(UnitGroups, {
         ...p,
