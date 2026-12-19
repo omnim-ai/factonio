@@ -10,11 +10,12 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import holdout_dir_path
 from ..verification.formal import evaluate_verification_fast_path
-from ..foundation.git_cli import run_git
+from ..foundation.git_cli import run_git, run_git_ro
 from ..harness import HOOK_KINDS, REQUIRED_SECTIONS, resolve_holdout_scope
 from ..repos.forge import repo_forge, repo_identity
 from ..repos.git_ops import is_local_only_repo
 from ..foundation.validators import (
+    is_full_sha,
     require_clean_str,
     stamp_token,
     validate_branch_field,
@@ -197,6 +198,28 @@ def acceptance_result(acceptance_path: Optional[Path]) -> dict[str, Any]:
     return {} if acceptance_path is None else {"acceptance_path": str(acceptance_path)}
 
 
+FIXTURE_ENTRYPOINT = "tools/verify_fixture.py"
+_FIXTURE_USE = ("for populated stores or the authenticated Dashboard API (local and Panel lanes alike), launch "
+                "`python3 -B tools/verify_fixture.py` from your checkout; its `--help` documents the session. It keeps "
+                "worker authority.\n")
+
+
+def _git_has(root: Path, obj: str) -> bool:
+    return run_git_ro(["cat-file", "-e", obj], cwd=root, capture_errors=True).returncode == 0
+
+
+def factonio_fixture_line(repo_path: str | Path, head_sha: Optional[str]) -> str:
+    """Behavior brief pointer to the disposable Dashboard fixture, only when the Repository is Factonio itself. It is
+    decided at the exact target ``head_sha`` in the registered checkout; when that commit is not available there, the
+    pointer is conditional on the worker's checkout containing the entrypoint."""
+    root = Path(repo_path)
+    if not (root / "src" / "factonio" / "__init__.py").is_file():
+        return ""
+    if is_full_sha(head_sha) and _git_has(root, f"{head_sha}^{{commit}}"):
+        return f"- Factonio Dashboard fixture: {_FIXTURE_USE}" if _git_has(root, f"{head_sha}:{FIXTURE_ENTRYPOINT}") else ""
+    return f"- Factonio Dashboard fixture (only if your checkout contains `{FIXTURE_ENTRYPOINT}`): {_FIXTURE_USE}"
+
+
 def blackbox_card_body(
     *,
     full_repo: str,
@@ -214,12 +237,14 @@ def blackbox_card_body(
     acceptance_path: Optional[Path] = None,
     unit_line: str = "",
     prior_line: str = "",
+    head_sha: Optional[str] = None,
 ) -> str:
     # Behavior Check: sees acceptance criteria + approved design previews (if any) + holdout + built app;
     # FORBIDDEN from reading git diff or source files. A linked acceptance.md replaces spec.md entirely.
     acceptance_line = bb_acceptance_line(spec_path, acceptance_path)
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
     design_note = f", comparing rendered UI fidelity against `{design_dir}`" if design_dir else ""
+    fixture_line = factonio_fixture_line(repo_path, local["head_sha"] if local is not None else head_sha)
     if local is not None:
         branch, base, sha = local["branch"], local["base_branch"], local["head_sha"]
         cmds = local_verify_commands(repo_path, local)
@@ -235,6 +260,7 @@ def blackbox_card_body(
             f"{acceptance_line}"
             f"{design_line}"
             f"- Hidden Holdout directory: `{holdout_dir}`\n"
+            f"{fixture_line}"
             f"{hint_section}\n"
             f"## Local Target (unpublished; no pull request)\n"
             f"Build an isolated scratch checkout of the exact commit from the local repository (no network, no PR):\n"
@@ -260,6 +286,7 @@ def blackbox_card_body(
         f"{acceptance_line}"
         f"{design_line}"
         f"- Hidden Holdout directory: `{holdout_dir}`\n"
+        f"{fixture_line}"
         f"{hint_section}\n"
         f"## Information Barrier\n"
         f"Verify observable behavior only by building/running the PR branch in a fresh checkout or test harness "
