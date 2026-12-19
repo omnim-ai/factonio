@@ -5,6 +5,8 @@ import { openExternalUrl, useFocusWhen, useRevealWhen } from '../../api/host'
 import type { Disclosure } from '../../api/host'
 import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
 import { useState } from '../../api/runtime'
+import { ciDerived, compactWord, spineOf, useCiView } from '../../components/CiEvidence'
+import type { CiView } from '../../components/CiEvidence'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
 import { ScreenState } from '../../components/ScreenState'
@@ -83,16 +85,17 @@ function Badge({ badge, tone, line, why }: BadgeProps) {
     aria-controls={why.why.open === null && why.shown ? why.id : undefined} onClick={why.why.open ?? why.onToggle}>{badge}</button>
 }
 
-interface Line2Props { ctx: PluginContext; unit: UnitSummaryV2; taxonomy: TaxonomyResponse | null; href: string; current: boolean; why: WhyProps | null }
+interface Line2Props { ctx: PluginContext; unit: UnitSummaryV2; taxonomy: TaxonomyResponse | null; href: string; current: boolean; why: WhyProps | null; ci: CiView | null }
 
 /** Line 2, on every unit: the four-stage spine, the served badge word (the reason's control with a served reason),
  * the change and the served merge date, then the unit's open-in-dashboard icon at its right (a closed unit's too). */
-function Line2({ ctx, unit, taxonomy, href, current, why }: Line2Props) {
-  const badge = text(unit.badge)
+function Line2({ ctx, unit, taxonomy, href, current, why, ci }: Line2Props) {
+  const served = text(unit.badge)
+  const badge = served === '' ? '' : compactWord(unit, ci, served)
   return <div className="fc2-urow-sub">
     <span key="m" className="fc2-urow-meta">
-      <Spine key="s" states={unit.spine} labels={stageLabels(taxonomy)} />
-      {badge === '' ? null : <Badge key="b" badge={badge} tone={unit.tone ?? undefined} line={text(unit.status_line)} why={why} />}
+      <Spine key="s" states={spineOf(unit.spine, ci)} labels={stageLabels(taxonomy)} />
+      {badge === '' ? null : <Badge key="b" badge={badge} tone={ci?.word != null && ciDerived(unit) ? 'warn' : unit.tone ?? undefined} line={text(unit.status_line)} why={why} />}
       {unit.change ? <ChangeRef key="c" ctx={ctx} change={unit.change} title={unit.title} /> : null}
       <MergedOn key="d" ms={unit.change?.merged_ms} />
     </span>
@@ -178,6 +181,8 @@ export function UnitRow(p: UnitRowProps) {
   const bodyId = domId('ub', p.workstream, key)
   const shown = inInspector(route, p.workstream, key)
   const live = p.open ? servedUnit(p.detail.data, key) : undefined
+  // An expanded Unit (its gate folded or not) asks for its Workstream's due CI refresh while it is mounted and visible.
+  const ci = useCiView(p.ctx, p.workstream, live ?? p.unit, p.open).view
   return <li ref={card} className="fc2-u" data-unit={key} data-state={p.unit.state} data-activity={p.unit.activity} data-open={p.open ? 'true' : 'false'} data-lit={p.lit ? 'true' : undefined}>
     <button key="row" ref={ref} type="button" className="fc2-urow" data-action="toggle-unit" data-unit={key} data-state={p.unit.state}
       aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={() => p.onOpen(!p.open)}>
@@ -185,7 +190,7 @@ export function UnitRow(p: UnitRowProps) {
       <span key="t" className="fc2-urow-title">{isComplete(p.unit) ? <StateGlyph key="d" state="pass" label="Completed" /> : null}{p.unit.title}</span>
       <RightSlot key="r" unit={p.unit} />
     </button>
-    <Line2 key="l2" ctx={p.ctx} unit={p.unit} taxonomy={p.taxonomy} href={inspectorHref(p.workstream, key, null)} current={shown} why={why} />
+    <Line2 key="l2" ctx={p.ctx} unit={p.unit} taxonomy={p.taxonomy} href={inspectorHref(p.workstream, key, null)} current={shown} why={why} ci={ci} />
     <WhyReason key="w" why={why} />
     {p.deps}
     <RetryLine key="rt" unit={p.unit} detail={live} />

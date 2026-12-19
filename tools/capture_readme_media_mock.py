@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from capture_readme_media_cards import CARDS_SCENE_JS
+from capture_readme_media_ci_freshness import CI_FRESHNESS_SCENE_JS
 from capture_readme_media_dependencies import DEPENDENCIES_SCENE_JS
 from capture_readme_media_insights import INSIGHTS_SCENES_JS
 from capture_readme_media_interventions import INTERVENTION_SCENES_JS
@@ -794,8 +795,12 @@ const KIND_REASON = { land_change: 'Merge Gate ready: land #352', approve_design
 const fixtureLandable = (u) => u.landable ?? u.merge_gate?.ready_to_land ?? u.need?.kind === 'land_change';
 const fixtureMergeState = (u, merged, change) => merged ? 'merged' : !change ? 'not_started' : u.spine[2] !== 'pass' ? 'held'
   : u.spine[3] === 'running' ? 'checking' : fixtureLandable(u) ? 'ready' : 'held';
+/** A current server's `ci_freshness` of a fixture unit: an open numbered remote Change observed fresh for the whole
+ * capture (a day), else none (local, merged or closed work has no automatic target). */
+const fixtureFreshness = (u) => (u.change && ['github', 'gitlab'].includes(u.change.forge) && typeof u.change.change_id === 'number'
+  && u.change.state === 'open' && u.state !== 'merged' ? { state: 'fresh', last_ok_ms: u.merge_gate?.snapshot_ms ?? V2_NOW, refresh_at_ms: V2_NOW + 86400000 } : null);
 const servedUnit = (fixture) => {
-  if ('merge_state' in fixture) return fixture;
+  if ('merge_state' in fixture) return 'ci_freshness' in fixture || fixture.older_backend ? fixture : { ...fixture, ci_freshness: fixtureFreshness(fixture) };
   const { landable: _landable, older_backend: older, ...u } = fixture;
   if (older) return u;
   const merged = u.state === 'merged' || u.change?.state === 'merged';
@@ -809,6 +814,7 @@ const servedUnit = (fixture) => {
   const activity = merged ? 'merged' : u.need || ['human', 'needs_input'].includes(u.state) ? 'needs_you'
     : STATE_ACTIVITY[u.state] ?? (change?.state === 'closed' ? 'closed' : 'waiting');
   return { ...u, spine: [...u.spine.slice(0, 3), last], badge, tone: merged ? 'ok' : u.tone === 'ok' ? 'info' : u.tone, change, merge_state, activity,
+    ci_freshness: 'ci_freshness' in u ? u.ci_freshness : fixtureFreshness({ ...u, change }),
     ...(u.stage_flow ? { stage_flow: u.stage_flow.map((s, i) => (i === 3 ? { ...s, status: last, ...(last === 'pending' ? { ended_ms: null } : {}) } : s)) } : {}),
     ...(u.merge_gate ? { merge_gate: { ...u.merge_gate, state: merged ? 'pass' : u.merge_gate.state === 'pass' ? 'pending' : u.merge_gate.state } } : {}) };
 };
@@ -940,4 +946,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS

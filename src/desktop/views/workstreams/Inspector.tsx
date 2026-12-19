@@ -4,17 +4,21 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId } from '../../api/actions'
+import { earliestDue, useCiClock } from '../../api/ciRefresh'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { RETRY_KIND, RETRY_STAGE, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
+import type { CiClock } from '../../api/ciRefresh'
 import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
 import type { ReportResponse } from '../../api/v2'
 import { Badge, pausedGlyph } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
+import { ciDerived, ciView, compactWord, spineOf } from '../../components/CiEvidence'
+import type { CiView } from '../../components/CiEvidence'
 import { ScreenState } from '../../components/ScreenState'
 import { FramingGlyph, Spine, framingStepView, legacyFramingStatus } from '../../components/Spine'
 import { shortSha } from '../../pure/formatters'
-import type { ActionV2, FramingStepV2, InboxItemV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
+import type { ActionV2, FramingStepV2, InboxItemV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
@@ -66,13 +70,16 @@ function retryStep(unit: UnitDetailV2 | null): Step[] {
 
 /** Define, Design, then the unit's served `stage_flow` (oldest → newest), a served Retry assessment before the Merge
  * Gate. */
-function stepsOf(framing: readonly FramingStepV2[], unit: UnitDetailV2 | null): Step[] {
+function stepsOf(framing: readonly FramingStepV2[], unit: UnitDetailV2 | null, ci: CiView | null): Step[] {
+  // Historical CI evidence: the Merge Gate step is a static ring, `Unconfirmed` (never running or a verdict).
+  const old = (s: StageV2) => s.stage === 'merge_gate' && ci?.historical === true
   return [
     ...framing.map(s => ({ stage: s.phase, label: s.label, reached: !QUIET.has(s.status), sub: <FramingSub step={s} />,
       glyph: <span className="fc2-spine"><FramingGlyph status={s.status} label={s.label} /></span> })),
     ...(unit?.stage_flow ?? []).flatMap(s => [
       ...(s.stage === 'merge_gate' ? retryStep(unit) : []),
-      { stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: stageSub(s), glyph: <Spine states={[s.status]} labels={[s.label]} /> },
+      { stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: old(s) ? 'Unconfirmed' : stageSub(s),
+        glyph: <Spine states={old(s) ? spineOf([s.status], ci) : [s.status]} labels={[s.label]} /> },
     ]),
   ]
 }
@@ -271,7 +278,7 @@ function ChangeState({ unit }: { unit: UnitDetailV2 }) {
 
 /** Unit header: badge (and, beside it, the served `Paused` workstream status while paused), change (and its served
  * `merged` / `closed` state), repo. Workstream header: badge, repo, audit link, `Pause` and the workstream menu. */
-function Header({ ctx, detail, unit, panel }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; panel: PausePanel }) {
+function Header({ ctx, detail, unit, panel, ci }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; panel: PausePanel; ci: CiView | null }) {
   const repo = <span key="r" className="fc2-help">{detail.repo ?? 'No repository'}</span>
   return <header className="fc2-view-head fc2-insp-head">
     <h2 key="t" className="fc2-view-title">{unit?.title ?? detail.title}</h2>
@@ -284,7 +291,7 @@ function Header({ ctx, detail, unit, panel }: { ctx: PluginContext; detail: Work
         <WorkstreamMenu key={`menu:${detail.workstream}`} ctx={ctx} ws={detail} inWorkstreams onPause={panel.open} />
       </div>
       : <div key="m" className="fc2-insp-meta">
-        <Badge key="b" tone={unit.tone ?? 'muted'}>{unit.badge}</Badge>
+        <Badge key="b" tone={ci?.word != null && ciDerived(unit) ? 'warn' : unit.tone ?? 'muted'}>{compactWord(unit, ci, unit.badge)}</Badge>
         {detail.paused === true ? <Badge key="p" tone={detail.tone} glyph="pause">{detail.status_label}</Badge> : null}
         <ChangeLink key="c" ctx={ctx} unit={unit} />
         <ChangeState key="cs" unit={unit} />
@@ -347,8 +354,9 @@ function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, i
   return { framing, awaiting, designItem }
 }
 
-function InspectorContent({ ctx, detail, route, go }: ContentProps) {
+function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { clock: CiClock }) {
   const unit = detail.units.find(u => u.key === route.unit) ?? null
+  const ci = ciView(unit, clock)
   const taxonomy = useTaxonomy(ctx)
   // Counts `Go to Specialist reviews` presses: each one scrolls to and focuses the section.
   const [jump, setJump] = useState(0)
@@ -360,12 +368,12 @@ function InspectorContent({ ctx, detail, route, go }: ContentProps) {
     ?? items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
   const retry = unit === null ? undefined : items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
-  const steps = stepsOf(framing, unit)
+  const steps = stepsOf(framing, unit, ci)
   const stage = selectedStage(steps, route.stage, featuredOf(unit))
   const onReviews = () => setJump(n => n + 1)
   return <>
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
-    <Header key="h" ctx={ctx} detail={detail} unit={unit} panel={panel} />
+    <Header key="h" ctx={ctx} detail={detail} unit={unit} panel={panel} ci={ci} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
     {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} onReviews={onReviews} />}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
@@ -381,9 +389,13 @@ function InspectorBody({ ctx, ws, route, go }: { ctx: PluginContext; ws: string;
   const statusData = status.data
   // Opening the Inspector kicks the server's Merge Gate / summary refresh (throttled to once per 60 s per workstream).
   useEffect(() => { refreshWorkstream(ctx, statusData, ws) }, [ctx, statusData, ws])
+  // While open and visible it asks for the shown Unit's (else every Unit's) due CI refresh: one shared schedule.
+  const units = query.data?.units ?? []
+  const shown = units.filter(u => u.key === route.unit)
+  const clock = useCiClock(ctx, statusData, ws, earliestDue(shown.length > 0 ? shown : units), true)
   if (query.data === undefined && query.isError && parseV2Error(query.error).status === 404) return <NotHere title="That workstream is not here" go={go} />
   return <ScreenState query={query} paused={paused}>
-    {detail => <InspectorContent key={`${detail.workstream}\u0000${route.unit ?? ''}`} ctx={ctx} detail={detail} route={route} go={go} />}
+    {detail => <InspectorContent key={`${detail.workstream}\u0000${route.unit ?? ''}`} ctx={ctx} detail={detail} route={route} go={go} clock={clock} />}
   </ScreenState>
 }
 

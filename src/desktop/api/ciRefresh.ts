@@ -1,0 +1,215 @@
+// Visible-only, Workstream-scoped CI refresh demand shared by the rail and the Inspector. An expanded rail Unit and
+// an open Inspector each subscribe their Workstream with the earliest served `ci_freshness.refresh_at_ms` they show
+// (null: they only watch its request state). One schedule per plugin context and Workstream wakes at that served
+// deadline (so the presentation expires then, even while a POST must wait) and, while evidence stays due, requests
+// `POST /v2/refresh {workstream}` under the shared 60 s throttle and re-reads the Workstream at most every
+// `CI_RECHECK_MS`, so a quiet or interrupted feed still picks up a persisted result. A hidden document, the last
+// subscriber leaving or disposal stops it; becoming visible re-evaluates overdue work. Deadlines are always served.
+import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
+import type { StatusResponse } from '../types/api.generated'
+import { useEffect, useQueryClient, useRef, useState } from './runtime'
+import { hasCapability, requestWorkstreamRefresh, v2Key, workstreamRefreshAt } from './v2'
+
+/** While evidence stays due, the Workstream is re-read (GET only) at most this often. */
+export const CI_RECHECK_MS = 15_000
+
+/** The Workstream's scoped request: one outstanding (`requesting`), and whether the last one was rejected or lost. */
+export interface CiRequest { readonly requesting: boolean; readonly failed: boolean }
+/** What a subscriber renders from: the request state and the time the schedule last woke. */
+export interface CiClock { readonly request: CiRequest; readonly nowMs: number }
+export const CI_IDLE: CiRequest = { requesting: false, failed: false }
+
+type Status = Pick<StatusResponse, 'capabilities'> | null | undefined
+interface Sub { due: number | null; readonly listener: (clock: CiClock) => void }
+interface Env { readonly ctx: PluginContext; readonly client: QueryClient; readonly status: Status }
+
+const doc = (): Document | undefined => (globalThis as { document?: Document }).document
+const visible = (): boolean => doc()?.visibilityState !== 'hidden'
+
+export class CiSchedule {
+  private readonly subs = new Set<Sub>()
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private wakeAt: number | null = null
+  /** The next re-read while due; a due streak's first wake only requests. */
+  private recheckAt = 0
+  /** While due and throttled: when the throttle next accepts this Workstream's request (else null). */
+  private postAt: number | null = null
+  private streak = false
+  private request: CiRequest = CI_IDLE
+  /** Bumped on stop: a late reply of an earlier subscription never changes the state shown. */
+  private generation = 0
+  private env: Env | null = null
+  private readonly onVisibility = () => this.plan()
+
+  constructor(private readonly workstream: string) {}
+
+  subscribe(sub: Sub): () => void {
+    if (this.subs.size === 0) doc()?.addEventListener?.('visibilitychange', this.onVisibility)
+    this.subs.add(sub)
+    sub.listener({ request: this.request, nowMs: Date.now() })
+    this.plan()
+    return () => {
+      if (!this.subs.delete(sub)) return
+      if (this.subs.size === 0) this.stop()
+      else this.plan()
+    }
+  }
+
+  /** A subscriber's deadline or the capabilities changed. */
+  update(env: Env): void {
+    this.env = env
+    this.plan()
+  }
+
+  dispose(): void {
+    this.subs.clear()
+    this.stop()
+  }
+
+  private stop(): void {
+    doc()?.removeEventListener?.('visibilitychange', this.onVisibility)
+    this.cancel()
+    this.generation++
+    this.streak = false
+    this.recheckAt = 0
+    this.postAt = null
+    this.request = CI_IDLE
+  }
+
+  private cancel(): void {
+    if (this.timer !== null) clearTimeout(this.timer)
+    this.timer = null
+    this.wakeAt = null
+  }
+
+  private due(): number | null {
+    let due: number | null = null
+    for (const s of this.subs) if (s.due !== null && (due === null || s.due < due)) due = s.due
+    return due
+  }
+
+  private plan(): void {
+    const due = this.due()
+    if (due === null || !visible()) {
+      this.cancel()
+      this.streak = false
+      return
+    }
+    const now = Date.now()
+    if (due > now) {
+      this.streak = false
+      if (this.request.failed && !this.request.requesting) this.setRequest(CI_IDLE)  // a newer served observation
+    }
+    const at = due > now ? due : Math.max(now, Math.min(this.recheckAt, this.postAt ?? this.recheckAt))
+    if (this.timer !== null && this.wakeAt === at) return
+    this.cancel()
+    this.wakeAt = at
+    this.timer = setTimeout(() => this.wake(), at - now)
+  }
+
+  private wake(): void {
+    this.timer = null
+    this.wakeAt = null
+    const now = Date.now()
+    const due = this.due()
+    if (due !== null && due <= now && visible()) this.act(now)
+    this.emit(now)
+    this.plan()
+  }
+
+  private act(now: number): void {
+    if (this.streak) this.reread()
+    this.streak = true
+    this.recheckAt = now + CI_RECHECK_MS
+    if (this.request.requesting) this.postAt = null
+    else this.post(now)
+  }
+
+  private reread(): void {
+    const client = this.env?.client
+    for (const queryKey of [v2Key('workstream', this.workstream), v2Key('workstreams')]) {
+      client?.invalidateQueries({ queryKey }).catch(() => undefined)
+    }
+  }
+
+  private post(now: number): void {
+    const env = this.env
+    const sent = env === null ? null : requestWorkstreamRefresh(env.ctx, env.status, this.workstream, now)
+    const throttled = env !== null && hasCapability(env.status, 'v2_refresh') && workstreamRefreshAt(env.ctx, this.workstream) > now
+    this.postAt = sent === null && throttled && env !== null ? workstreamRefreshAt(env.ctx, this.workstream) : null
+    if (sent === null) return
+    const generation = this.generation
+    this.setRequest({ requesting: true, failed: this.request.failed })
+    const settle = (failed: boolean) => { if (generation === this.generation) this.setRequest({ requesting: false, failed }) }
+    sent.then(() => settle(false), () => settle(true))
+  }
+
+  private setRequest(next: CiRequest): void {
+    this.request = next
+    this.emit(Date.now())
+  }
+
+  private emit(nowMs: number): void {
+    for (const s of [...this.subs]) s.listener({ request: this.request, nowMs })
+  }
+}
+
+const schedules = new WeakMap<object, Map<string, CiSchedule>>()
+
+/** The one schedule of `workstream` in this plugin context, disposed with it. */
+export function ciScheduleFor(ctx: PluginContext, workstream: string): CiSchedule {
+  let byWs = schedules.get(ctx)
+  if (byWs === undefined) {
+    const created = new Map<string, CiSchedule>()
+    schedules.set(ctx, created)
+    ctx.onDispose(() => { for (const s of created.values()) s.dispose() })
+    byWs = created
+  }
+  let schedule = byWs.get(workstream)
+  if (schedule === undefined) {
+    schedule = new CiSchedule(workstream)
+    byWs.set(workstream, schedule)
+  }
+  return schedule
+}
+
+/** The earliest served refresh deadline of `units` (their `ci_freshness`), else null (nothing to demand). */
+export function earliestDue(units: readonly { ci_freshness?: { refresh_at_ms: number } | null }[]): number | null {
+  let due: number | null = null
+  for (const u of units) {
+    const at = u.ci_freshness?.refresh_at_ms
+    if (typeof at === 'number' && Number.isFinite(at) && (due === null || at < due)) due = at
+  }
+  return due
+}
+
+/** Subscribe `workstream`'s schedule while mounted; with `demand`, ask for a refresh once `at` (the earliest served
+ * deadline shown) is due, else only watch. Re-renders at `at` either way, so a shown observation expires on time. */
+export function useCiClock(ctx: PluginContext, status: Status, workstream: string, at: number | null, demand: boolean): CiClock {
+  const client = useQueryClient()
+  const [clock, setClock] = useState<CiClock>(() => ({ request: CI_IDLE, nowMs: Date.now() }))
+  const [expiredAt, setExpiredAt] = useState(0)
+  const schedule = ciScheduleFor(ctx, workstream)
+  const subRef = useRef<Sub | null>(null)
+  useEffect(() => {
+    const own: Sub = { due: null, listener: setClock }
+    subRef.current = own
+    const leave = schedule.subscribe(own)
+    return () => {
+      subRef.current = null
+      leave()
+    }
+  }, [schedule])
+  useEffect(() => {
+    const own = subRef.current
+    if (own === null) return
+    own.due = demand ? at : null
+    schedule.update({ ctx, client, status })
+  }, [schedule, at, demand, status, ctx, client])
+  useEffect(() => {
+    if (at === null) return undefined
+    const timer = setTimeout(() => setExpiredAt(Date.now()), Math.max(0, at - Date.now()))
+    return () => clearTimeout(timer)
+  }, [at])
+  return expiredAt > clock.nowMs ? { ...clock, nowMs: expiredAt } : clock
+}

@@ -956,6 +956,14 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp-more { margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 20px; }
 .fc2-facts > span + span::before { content: "\\00b7"; margin-right: 6px; color: var(--fc2-fg-2); }
+/* CI evidence: the last successful observation (tabular UTC), historical facts (fg-1, no verdict colour) and the
+   request / state lines, each on its own line; wraps instead of clipping at the 260px rail. */
+.fc2-ci-time { margin: 0 0 6px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; }
+.fc2-ci-time time { color: var(--fc2-fg-0); font-variant-numeric: tabular-nums; }
+.fc2-ci-note { display: flex; flex-direction: column; gap: 2px; text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-ci-last { color: var(--fc2-fg-1); }
+.fc2-cell[data-tone="muted"] > .fc2-cell-v { color: var(--fc2-fg-1); white-space: normal; }
+.fc2-u-body :is(.fc2-ci-time, .fc2-ci-note) { font-size: var(--fc2-t11); }
 /* Lanes: one grid across every check group (glyph / name / word / end-aligned duration), so durations line up. */
 .fc2-lanes { display: grid; grid-template-columns: 11px minmax(0, 1fr) fit-content(40%) max-content; gap: 0 6px; align-items: center; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-lanes > .fc2-lanes-l { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; }
@@ -975,6 +983,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp-peek .fc2-act > .fc2-help { color: var(--fc2-fg-1); }
 .fc2-ck { display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; gap: 0 6px; align-items: center; min-height: 20px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-ck > code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-ck > .fc2-ci-last { grid-row: 2; grid-column: 2 / -1; }
 .fc2-ck-x { display: inline-flex; align-items: center; gap: 6px; color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
 .fc2-ck-x .fc2-link { min-height: 20px; font-size: var(--fc2-t12); }
 .fc2-sp-peek .fc2-cmd { align-self: flex-start; }

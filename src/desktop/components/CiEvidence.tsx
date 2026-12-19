@@ -1,0 +1,126 @@
+// CI evidence presentation for the rail and the Inspector: a Unit's served `ci_freshness` (state, last successful
+// observation, served refresh deadline) at the schedule's clock, overlaid with the Workstream's scoped request state.
+// Words only: the server decides every state and deadline; past its served deadline a `fresh` observation reads as
+// expired, and anything but fresh evidence is historical (static, qualified `Last:`, never a live or verdict glyph).
+import type { PluginContext } from '@hermes/plugin-sdk'
+import { earliestDue, useCiClock } from '../api/ciRefresh'
+import type { CiClock } from '../api/ciRefresh'
+import { useStatusQuery } from '../api/live'
+import type { CiFreshnessV2, ChangeV2, UnitSummaryV2 } from '../types/api.generated'
+
+export type CiShown = CiFreshnessV2['state'] | 'failed' | 'unconfirmed'
+
+export interface CiView {
+  readonly shown: CiShown
+  /** Not current evidence: facts read `Last: …` with no live, verdict or spinning glyph. */
+  readonly historical: boolean
+  /** The compact word for CI-derived status (null: fresh, the served word stands). */
+  readonly word: string | null
+  /** The detail sentence (null: none). */
+  readonly note: string | null
+  /** A scoped `POST /v2/refresh` of this Workstream is outstanding. */
+  readonly requesting: boolean
+  /** The last successful observation (epoch ms), never a failed attempt; null when unknown. */
+  readonly lastOk: number | null
+}
+
+const WORDS: Readonly<Record<Exclude<CiShown, 'fresh'>, string>> = {
+  expired: 'CI data expired', unavailable: 'CI unavailable', outdated: 'CI outdated', missing: 'No CI data',
+  failed: 'CI refresh failed', unconfirmed: 'CI unconfirmed',
+}
+const NOTES: Readonly<Partial<Record<CiShown, string>>> = {
+  unavailable: 'Could not read CI.', outdated: 'Not valid for this Build or revision.', missing: 'No observation yet.',
+  failed: 'Could not refresh.', unconfirmed: 'Observation time unknown.',
+}
+export const REQUESTING = 'Requesting refresh'
+/** A stale snapshot without served freshness (no automatic target): stale, with no claim that a refresh runs. */
+export const STALE_GATE = 'This Merge Gate snapshot is stale.'
+export const REQUESTING_NOTE = 'Requesting Workstream refresh\u2026'
+
+type FreshUnit = Pick<UnitSummaryV2, 'merge_state' | 'featured_stage' | 'change'>
+
+/** A unit's served freshness: `undefined` from an older backend (no field), null without an automatic target. */
+export const freshnessOf = (unit: object): CiFreshnessV2 | null | undefined => (unit as { ci_freshness?: CiFreshnessV2 | null }).ci_freshness
+
+/** A served open, numbered GitHub / GitLab Change. */
+const OPEN_REMOTE = (c: ChangeV2 | null | undefined) => c != null && (c.forge === 'github' || c.forge === 'gitlab') && typeof c.change_id === 'number' && c.state === 'open'
+
+/** An older backend serves no freshness: open remote work has CI of unknown age (no schedule, no request invented). */
+const legacyView = (unit: FreshUnit): CiView | null => (OPEN_REMOTE(unit.change)
+  ? { shown: 'unconfirmed', historical: true, word: WORDS.unconfirmed, note: NOTES.unconfirmed ?? null, requesting: false, lastOk: null } : null)
+
+/** The served state at `nowMs`: past its served deadline a `fresh` observation is expired. */
+const stateAt = (f: CiFreshnessV2, nowMs: number): CiFreshnessV2['state'] => (f.state === 'fresh' && nowMs >= f.refresh_at_ms ? 'expired' : f.state)
+
+/** The CI evidence of one unit at `clock`; null when the server serves no CI to qualify (no target, merged, local). */
+export function ciView(unit: FreshUnit | null, clock: CiClock): CiView | null {
+  const f = unit === null ? null : freshnessOf(unit)
+  if (unit === null || f === null || unit.merge_state === 'merged') return null
+  if (f === undefined) return legacyView(unit)
+  const shown: CiShown = clock.request.failed ? 'failed' : stateAt(f, clock.nowMs)
+  return {
+    shown, historical: shown !== 'fresh', word: shown === 'fresh' ? null : WORDS[shown], note: NOTES[shown] ?? null,
+    requesting: clock.request.requesting, lastOk: f.last_ok_ms ?? null,
+  }
+}
+
+/** Whether the unit's compact status is CI-derived (its Merge Gate is checking, ready, or not started at the gate): only
+ * then the CI word replaces it; every other hold, action and lifecycle word stands. */
+export const ciDerived = (unit: FreshUnit) =>
+  unit.merge_state === 'checking' || unit.merge_state === 'ready' || (unit.merge_state === 'not_started' && unit.featured_stage === 'merge_gate')
+
+/** The compact status: the CI word for CI-derived status (else `served`), plus `· Requesting refresh` while requested. */
+export function compactWord(unit: FreshUnit, view: CiView | null, served: string): string {
+  if (view === null) return served
+  const word = view.word !== null && ciDerived(unit) ? view.word : served
+  return view.requesting ? `${word} \u00b7 ${REQUESTING}` : word
+}
+
+/** A historical fact keeps its word, qualified. */
+export const lastOf = (view: CiView | null, value: string): string => (view?.historical === true ? `Last: ${value}` : value)
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const two = (n: number) => String(n).padStart(2, '0')
+
+/** `18 Dec 05:52:54 UTC`, or `18 Dec 2025 05:52:54 UTC` with `year`. */
+export function utcStamp(ms: number, year: boolean): string {
+  const d = new Date(ms)
+  const time = `${two(d.getUTCHours())}:${two(d.getUTCMinutes())}:${two(d.getUTCSeconds())}`
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()] ?? ''}${year ? ` ${d.getUTCFullYear()}` : ''} ${time} UTC`
+}
+
+/** `Last checked <time>` of the last successful observation (its year outside `nowMs`'s UTC year; the full UTC date
+ * is its accessible name); nothing when none is known. */
+export function LastChecked({ view, nowMs }: { view: CiView | null; nowMs: number }) {
+  if (view === null || view.lastOk === null) return null
+  const at = new Date(view.lastOk)
+  const full = utcStamp(view.lastOk, true)
+  return <p className="fc2-ci-time">{'Last checked '}
+    <time dateTime={at.toISOString()} title={full} aria-label={full}>{utcStamp(view.lastOk, at.getUTCFullYear() !== new Date(nowMs).getUTCFullYear())}</time>
+  </p>
+}
+
+/** The request line, then the state's sentence (polite, announced when its words change). */
+export function CiNote({ view }: { view: CiView | null }) {
+  if (view === null || (view.note === null && !view.requesting)) return null
+  const tone = view.shown === 'outdated' || view.shown === 'unconfirmed' ? 'muted' : 'warn'
+  return <p className="fc2-note fc2-ci-note" data-tone={tone} data-ci={view.shown} role="status">
+    {view.requesting ? <span key="r" className="fc2-ci-req">{REQUESTING_NOTE}</span> : null}
+    {view.note === null ? null : <span key="n">{view.note}</span>}
+  </p>
+}
+
+/** A unit's CI evidence where it renders. */
+export interface CiShownAt { readonly view: CiView | null; readonly nowMs: number }
+
+/** The unit's CI evidence at its Workstream schedule's clock; `demand`: this view also asks for its due refresh
+ * (an expanded rail Unit, an open Inspector), else it only watches. */
+export function useCiView(ctx: PluginContext, workstream: string, unit: FreshUnit & { ci_freshness?: CiFreshnessV2 | null }, demand: boolean): CiShownAt {
+  const { status } = useStatusQuery(ctx)
+  const clock = useCiClock(ctx, status.data, workstream, earliestDue([unit]), demand)
+  return { view: ciView(unit, clock), nowMs: clock.nowMs }
+}
+
+/** The micro-spine's states with a historical Merge Gate as a static waiting ring (never running or a verdict). */
+export const spineOf = <S extends string>(states: readonly S[], view: CiView | null): readonly (S | 'pending')[] =>
+  (view?.historical === true ? states.map((s, i) => (i === states.length - 1 ? 'pending' : s)) : states)
