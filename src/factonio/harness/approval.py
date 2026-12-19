@@ -499,12 +499,23 @@ def _load_store(*, strict: bool, raise_unreadable: bool = False) -> dict[str, An
         if strict:
             raise ValueError(f"{APPROVALS_FILE} has an unsupported store_version; nothing was written")
         return {}
-    approvals = data.get("approvals") if isinstance(data, dict) else None
-    if isinstance(approvals, dict):
+    approvals: Any = data.get("approvals") if isinstance(data, dict) else None
+    problem = _container_problem(data, approvals)
+    if problem is None:
         return dict(approvals)
     if strict:
-        raise ValueError(f"{APPROVALS_FILE} has no approvals object; fix or remove it and re-approve")
+        raise ValueError(f"{APPROVALS_FILE} {problem}")
     return {}
+
+
+def _container_problem(data: Any, approvals: Any) -> Optional[str]:
+    """Why a supported-version store's ``approvals`` cannot be read, else None: it must be an object, and an explicitly
+    v1 store holds only singleton records (a v2 ``grants`` container contradicts its tag)."""
+    if not isinstance(approvals, dict):
+        return "has no approvals object; fix or remove it and re-approve"
+    if data.get("store_version") == 1 and any(isinstance(e, dict) and "grants" in e for e in approvals.values()):
+        return "is a v1 store holding v2 grants; nothing was written"
+    return None
 
 
 def _write_store(approvals: dict[str, Any]) -> None:

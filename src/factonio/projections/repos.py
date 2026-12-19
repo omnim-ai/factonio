@@ -320,7 +320,8 @@ def _harness_state(facts: HarnessFacts, record: Optional[dict[str, Any]]) -> tup
 def harness_actions(slug: str, *, live_digest: Optional[str], approved: bool, approved_digest: Optional[str],
                     worker: bool) -> list[dict[str, Any]]:
     """``approve_harness`` (pinning the live digest) while unapproved, ``revoke_harness`` (clearing every grant)
-    while any approval is recorded; both disabled in a worker context (owner-only)."""
+    while any approval is recorded (none for a missing checkout, which cannot be revoked); both disabled in a worker
+    context (owner-only)."""
     reason = approval.OWNER_ONLY_ERROR if worker else None
     out = []
     try:
@@ -355,8 +356,8 @@ def harness_view(slug: str, facts: HarnessFacts, *, worker: bool, aliases: Itera
         "added_commands": _command_texts((c for c in live if approval.command_key(c) not in granted_keys), aliases),
         "removed_commands": _command_texts((c for c in granted if approval.command_key(c) not in live_keys),
                                            aliases),
-        "actions": harness_actions(slug, live_digest=live_digest, approved=approved, approved_digest=approved_digest,
-                                   worker=worker),
+        "actions": harness_actions(slug, live_digest=live_digest, approved=approved, worker=worker,
+                                   approved_digest=approved_digest if facts.checkout else None),
     }
 
 
@@ -542,11 +543,11 @@ def read_approval_grants() -> dict[str, list[dict[str, Any]]]:
 def read_harness_facts(slug: str, entry: Mapping[str, Any], grants: Mapping[str, list[dict[str, Any]]]
                        ) -> HarnessFacts:
     """Direct file reads only (`approval.read_live_harness`) plus ``repo:<slug>``'s ``grants`` of the batch's
-    `read_approval_grants`: no git, no subprocess, nothing written."""
+    `read_approval_grants` (kept when the checkout is missing): no git, no subprocess, nothing written."""
+    granted = tuple(grants.get(f"repo:{slug}") or ())
     root = _checkout(entry)
     if root is None or not root.is_dir():
-        return HarnessFacts(checkout=False)
-    granted = tuple(grants.get(f"repo:{slug}") or ())
+        return HarnessFacts(checkout=False, grants=granted)
     try:
         manifest, md = approval.read_live_harness(root)
     except OSError:  # `HarnessApprovalError`: an unreadable `.factonio/` file
