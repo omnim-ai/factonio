@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from capture_readme_media_cards import CARDS_SCENE_JS
+from capture_readme_media_dependencies import DEPENDENCIES_SCENE_JS
 from capture_readme_media_insights import INSIGHTS_SCENES_JS
 from capture_readme_media_interventions import INTERVENTION_SCENES_JS
 from capture_readme_media_retry import RETRY_SCENES_JS
@@ -540,9 +541,14 @@ export const RAIL_WORKSTREAMS = railList('session', [
       status_line: 'AI Verification · Code 1/1 · Behavior 0/1', change: { forge: 'github', change_id: 354, url: 'https://github.com/omnim-ai/factonio/pull/354', head_sha: V2_HEAD, state: 'open' } }),
     railUnit('pr:355', 'Ledger and Insights', 'running', ['running', 'pending', 'pending', 'pending'], { live: 610,
       status_line: 'Build · claude-sonnet-5-5' }),
-    railUnit('branch:repos', 'Repositories and policy', 'queued', ['pending', 'pending', 'pending', 'pending'], { badge: 'Queued', tone: 'muted' }),
+    railUnit('branch:repos', 'Repositories and policy', 'queued', ['pending', 'pending', 'pending', 'pending'], { badge: 'Queued', tone: 'muted',
+      queue_reason: { kind: 'upstream_unit', sentence: 'Waiting for this Unit to finish its Build:', on: ['pr:355'] } }),
   ], { needs_you_count: 1, needs: [{ item_id: RAIL_LAND_ID, kind: 'land_change', title: 'PR #352 is ready to land', unit_key: 'pr:352' }],
-    human_decision_count: 3 }),
+    human_decision_count: 3, dependency_plan: { outside_unit_keys: [], nodes: [
+      { number: 1, title: 'Client foundation: live feed and executor', unit_key: 'pr:352', depends_on: [] },
+      { number: 2, title: 'Session watch rail and Beacon popover', unit_key: 'pr:354', depends_on: [1] },
+      { number: 3, title: 'Ledger and Insights', unit_key: 'pr:355', depends_on: [1] },
+      { number: 4, title: 'Repositories and policy', unit_key: 'branch:repos', depends_on: [1, 3] }] } }),
   railWs(RW_PILL, 'Status-bar pill redesign', 'needs_you', [], { framing: { define: 'done', design: 'awaiting' }, planned_units: null,
     needs_you_count: 1, needs: [{ item_id: RAIL_DESIGN_ID, kind: 'approve_design', title: 'Status-bar pill design', unit_key: null }],
     framing_need: { item_id: RAIL_DESIGN_ID, kind: 'approve_design' }, human_decision_count: 1, framing_steps: [
@@ -915,4 +921,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS
