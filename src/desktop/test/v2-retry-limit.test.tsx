@@ -549,6 +549,34 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
   })
 })
 
+describe('Inspector decision: an older server that still serves a required Why', () => {
+  const OLD = ACTIONS.map(a => ({ ...a, pins: { workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', choice: String(a.pins['choice']) }, inputs: [{ name: 'why', label: 'Why', type: 'multiline' as const, required: true, max_length: 4000 }] }))
+  const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
+  for (const c of CHOICES) {
+    test(`${c}: the Why field is served and required; a blank Confirm posts nothing and makes no state read; a typed one posts once with it`, async () => {
+      serve(OWNER, [{ ...ITEM_ROW, actions: OLD }], { actions: OLD })
+      const m = page(() => ({ ok: true, decision_id: 'd1', choice: c, assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf' }))
+      atLocation(INSPECT, () => again(m))
+      fire(find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm')))
+      const field = get(decide(again(m)), n => n.type === 'textarea')
+      expect(m.focusLog.at(-1)).toBe(`fc2-ra-${c}-in`)
+      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
+      await settle()
+      let tree = again(m)
+      expect([posts(m).length, m.rests.filter(r => r.path.startsWith('/v2/workstreams/')).length, find(decide(tree), byAttr('data-action', 'recheck'))]).toEqual([0, 0, null])
+      expect(confirmForm(tree)?.node.props['data-choice']).toBe(c)
+      expect(normText(decide(tree))).toContain('Why is required.')
+      ;(get(decide(tree), n => n.type === 'textarea').props['onChange'] as (e: unknown) => void)({ target: { value: 'My reason.' } })
+      fire(find(decide(again(m)), byAttr('data-action', 'confirm')))
+      await settle()
+      expect(posts(m).map(p => p.opts?.body)).toEqual([{ workstream: WS, unit: 'perf', assessment_card_id: 't_417e5c9f', choice: c, why: 'My reason.', confirmed: true }])
+      expect(field).not.toBeNull()
+      tree = again(m)
+      expect(normText(decide(tree))).not.toContain('recommendation is recorded as the reason')
+    })
+  }
+})
+
 test('contextMapFor: one map per plugin context, created on first use and shared by every later caller', () => {
   const registry = new WeakMap<object, Map<string, number>>()
   const [a, b] = [{}, {}]

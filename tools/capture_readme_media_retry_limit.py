@@ -8,13 +8,15 @@ chosen, 4 a different approach with its amendment running, 5 a verification fix 
 whose `POST /retry-decision` succeeds and then serves the decision as recorded. `retry-limit-today` serves the eight
 Cases as an older backend does (no step, item or decision action), `retry-limit-running` Case 1,
 `retry-limit-not-started` Case 8, `retry-limit-disabled` Case 2 recommending a different approach without an inventory
-(one more Build served disabled) and `retry-limit-unknown` Case 2 with a newer server's unknown state and badge. Not a
-production route and not a README capture.
+(one more Build served disabled), `retry-limit-unknown` Case 2 with a newer server's unknown state and badge,
+`retry-limit-decide` Case 2 recommending a Specification change (one more Build served disabled) whose
+`POST /retry-decision` records but wakes no session (`notified: false`), and `retry-limit-older` Case 2 as an older
+server serves it (each choice still requires a typed Why). Not a production route and not a README capture.
 """
 
 from __future__ import annotations
 
-RETRY_LIMIT_SCENES = ("all", "owner", "today", "running", "not-started", "disabled", "unknown")
+RETRY_LIMIT_SCENES = ("all", "owner", "today", "running", "not-started", "disabled", "unknown", "decide", "older")
 
 RETRY_LIMIT_SCENES_JS = r"""
 // ===== v2 fixtures: `?scene=retry-limit-<name>` (the Retry assessment step) =====
@@ -151,12 +153,22 @@ const RL_LAYOUT = {
   'not-started': [[RL_INSIGHTS, 'Insights performance', 'attention', [8]]],
   disabled: [[RL_INSIGHTS, 'Insights performance', 'needs_you', [2]]],
   unknown: [[RL_INSIGHTS, 'Insights performance', 'attention', [2]]],
+  decide: [[RL_INSIGHTS, 'Insights performance', 'needs_you', [2]]],
+  older: [[RL_INSIGHTS, 'Insights performance', 'needs_you', [2]]],
+};
+const RL_WHY_INPUT = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }];
+/** An older server's Case 2: each choice pins no assessed run and still requires a typed Why. */
+const rlOlder = (c) => {
+  const old = (a) => (a.kind === 'record_retry_decision'
+    ? { ...a, pins: Object.fromEntries(Object.entries(a.pins).filter(([k]) => k !== 'expected_run_id')), inputs: RL_WHY_INPUT } : a);
+  return { ...c, actions: c.actions.map(old), item: { ...c.item, actions: c.item.actions.map(old) } };
 };
 
 /** One Case of `name`, with its unique key in `retry-limit-all` (Cases 8, 1, 2 and 3 are one Unit at four moments). */
 function rlCase(name, n, decided) {
-  const made = n === 2 && name === 'disabled' ? RL_CASES[2]('different_approach') : n === 2 && decided ? RL_CASES[3]() : RL_CASES[n]();
-  const c = name === 'today' ? rlToday(made) : name === 'unknown' ? rlUnknown(made) : made;
+  const made = n === 2 && name === 'disabled' ? RL_CASES[2]('different_approach') : n === 2 && name === 'decide' ? RL_CASES[2]('spec_conflict')
+    : n === 2 && decided && name === 'owner' ? RL_CASES[3]() : RL_CASES[n]();
+  const c = name === 'today' ? rlToday(made) : name === 'unknown' ? rlUnknown(made) : name === 'older' ? rlOlder(made) : made;
   if (RL_LAYOUT[name][0][3].length === 1 || c.ws !== RL_INSIGHTS || n === 2) return c;
   const key = `${c.key}-case${n}`;
   return { ...c, key, ...(c.item ? { item: { ...c.item, unit_key: key } } : {}) };
@@ -199,11 +211,14 @@ export function retryLimitScene(scene, page = 'sidebar') {
   const answer = (route, query = '') => {
     const q = new URLSearchParams(query);
     if (route === '/retry-decision') {
-      if (name !== 'owner' || decided) return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'A decision is already recorded on this Retry assessment.' } } });
+      if (!['owner', 'decide', 'older'].includes(name) || decided) return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'A decision is already recorded on this Retry assessment.' } } });
       decided = true;
       state = rlState(name, decided);
-      return { ok: true, decision_id: 'd_complete12', choice: 'complete_fix', assessment_card_id: RL_ASSESS, workstream: RL_INSIGHTS, unit: 'performance-detail', notified: true,
-        message: "Decision recorded. The Workstream's session was asked to continue with it." };
+      const base = { ok: true, decision_id: 'd_complete12', choice: 'complete_fix', assessment_card_id: RL_ASSESS, workstream: RL_INSIGHTS, unit: 'performance-detail' };
+      if (name === 'older') return base;
+      return name === 'decide'
+        ? { ...base, choice: 'spec_conflict', notified: false, message: "Decision recorded, but Factonio could not wake the Workstream's session: tell the Workstream's session to continue." }
+        : { ...base, notified: true, message: "Decision recorded. The Workstream's session was asked to continue with it." };
     }
     if (route === '/v2/meta/taxonomy') return RL_TAXONOMY;
     if (route === '/v2/workstreams') return q.has('status') ? railList('global', []) : state.list;

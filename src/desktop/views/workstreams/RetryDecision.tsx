@@ -17,6 +17,7 @@ import { useFocusWhen } from '../../api/host'
 import { contextMapFor, usePendingLocks, useRefusals } from '../../api/locks'
 import type { PendingLocks } from '../../api/locks'
 import { RETRY_KIND } from '../../api/routes'
+import { InputField } from '../../components/ActionControl'
 import { host, useQueryClient, useState } from '../../api/runtime'
 import { V2_KEY, getWorkstream, parseV2Error } from '../../api/v2'
 import type { V2ClientError } from '../../api/v2'
@@ -94,9 +95,10 @@ export function retrySnapshot(unit: UnitDetailV2, item: InboxItemV2 | undefined)
   return { card, workstream, unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended }
 }
 
-/** One assessment Card's draft: the open choice (its action id). */
-interface Draft { readonly open: string | null }
-const EMPTY: Draft = { open: null }
+/** One assessment Card's drafts: the open choice (its action id) and, for an older server that still serves a `why`
+ * input, each choice's typed text. */
+interface Draft { readonly open: string | null; readonly text: Readonly<Record<string, string>> }
+const EMPTY: Draft = { open: null, text: {} }
 const drafts = new WeakMap<object, Map<string, Draft>>()
 
 /** The assessment Card's drafts, kept for this plugin context beyond this mount (a refresh, a remount). */
@@ -125,17 +127,21 @@ function ChoiceRow({ a, recommended, locked, onOpen, focus }: RowProps) {
     </div>
   </div>
 }
-interface FormProps { a: ActionV2; busy: boolean; onConfirm: () => void; onCancel: () => void; focus: unknown }
+interface FormProps { a: ActionV2; text: string; busy: boolean; error: string | undefined; onText: (v: string) => void; onConfirm: () => void; onCancel: () => void; focus: unknown }
 
-/** A pressed choice: the shipped confirm form in place of its row (no reason to type); Escape or Cancel restores the
- * row. */
-function ChoiceForm({ a, busy, onConfirm, onCancel, focus }: FormProps) {
-  const ref = useFocusWhen<HTMLButtonElement>(focus)
+type Focusable = HTMLButtonElement & HTMLInputElement & HTMLTextAreaElement
+
+/** A pressed choice: the shipped confirm form in place of its row; Escape or Cancel restores the row. A current server
+ * serves no input (no reason to type: focus lands on Confirm); an older one still serves its `why` field. */
+function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }: FormProps) {
+  const ref = useFocusWhen<Focusable>(focus)
+  const input = a.inputs[0]
   return <div className="fc2-act fc2-confirm" data-kind={a.kind} data-choice={choiceOf(a)} data-confirmation="confirm" role="group" aria-label={a.label}
     onKeyDown={busy ? undefined : closeOnEscape(onCancel)}>
     <p key="c" className="fc2-act-consequence">{`${a.label}. ${a.consequence_label} ${TRAIL_NOTICE}`}</p>
+    {input === undefined ? null : <InputField key="i" id={`fc2-ra-${domSafe(choiceOf(a))}-in`} input={input} value={text} error={error} onChange={onText} inputRef={ref} />}
     <div key="row" className="fc2-act-row">
-      <button key="ok" ref={ref} type="button" className="fc2-btn fc2-btn--pri" data-action="confirm" disabled={busy} aria-busy={busy ? 'true' : 'false'} onClick={onConfirm}>{'Confirm'}</button>
+      <button key="ok" ref={input === undefined ? ref : undefined} type="button" className="fc2-btn fc2-btn--pri" data-action="confirm" disabled={busy} aria-busy={busy ? 'true' : 'false'} onClick={onConfirm}>{'Confirm'}</button>
       <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={busy} onClick={onCancel}>{'Cancel'}</button>
     </div>
   </div>
@@ -144,9 +150,11 @@ function ChoiceForm({ a, busy, onConfirm, onCancel, focus }: FormProps) {
 /** What one confirmation came to (`useSubmit`). */
 type SubmitResult = 'recorded' | 'unknown' | 'refused'
 
-/** An answer that leaves it unknown whether the POST recorded: no HTTP answer, 405 (an older server) or 5xx. */
-export const isUnknownOutcome = (error: Pick<V2ClientError, 'status'>): boolean =>
-  error.status === null || error.status === 405 || error.status >= 500
+/** An answer that leaves it unknown whether the POST recorded: a sent request with no HTTP answer (`network`), 405
+ * (an older server) or 5xx. A refusal before sending (disabled, unsafe endpoint, a field left blank: `status` null
+ * with another code) wrote nothing and is never unknown. */
+export const isUnknownOutcome = (error: Pick<V2ClientError, 'status' | 'code'>): boolean =>
+  error.status === null ? error.code === 'network' : error.status === 405 || error.status >= 500
 
 /** What one direct read of the Workstream says about assessment Card `card` of Unit `unitKey`: `open` while it still
  * serves an enabled choice on that Card, `closed` when it serves none (decided, replaced, or the Unit or Workstream is
@@ -179,11 +187,12 @@ const messageOf = (result: unknown): { message: string; notified: boolean } | nu
 interface Stores {
   readonly recorded: PendingLocks; readonly unknown: PendingLocks
   readonly refusals: ReturnType<typeof useRefusals>; readonly results: ReturnType<typeof useRefusals>
+  readonly setFields: (fields: Readonly<Record<string, string>>) => void
 }
 
 /** Settle one POST's outcome on `card`: `recorded` (its message kept, a warning when no session was woken), `unknown`
  * (locked until a read answers) or `refused` (skipped, or a definite refusal kept to show). */
-function settle(out: ActionOutcome, card: string, { recorded, unknown, refusals, results }: Stores): SubmitResult {
+function settle(out: ActionOutcome, card: string, { recorded, unknown, refusals, results, setFields }: Stores): SubmitResult {
   if (out.ok) {
     recorded.claim(card)
     const said = messageOf(out.result)
@@ -192,6 +201,10 @@ function settle(out: ActionOutcome, card: string, { recorded, unknown, refusals,
     return 'recorded'
   }
   if ('skipped' in out) return 'refused'
+  if (out.fields !== undefined) {
+    setFields(out.fields)
+    return 'refused'
+  }
   if (!isUnknownOutcome(out.error)) {
     refusals.set(card, out.error.message)
     return 'refused'
@@ -212,6 +225,7 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
   const closed = usePendingLocks(ctx, CLOSED)
   const refusals = useRefusals(ctx, LOCK)
   const results = useRefusals(ctx, RESULT)
+  const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
   const recheck = async (): Promise<void> => {
     if (!unknown.has(card) || !locks.claim(card)) return
     refusals.set(card, null)
@@ -228,12 +242,12 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
       locks.release(card)
     }
   }
-  const submit = async (a: ActionV2): Promise<SubmitResult> => {
+  const submit = async (a: ActionV2, values: Readonly<Record<string, string>>): Promise<SubmitResult> => {
     if (recorded.has(card) || closed.has(card) || unknown.has(card) || !locks.claim(card)) return 'refused'
     refusals.set(card, null)
     let result: SubmitResult = 'refused'
     try {
-      result = settle(await actionExecutorFor(ctx).run(a, {}, client), card, { recorded, unknown, refusals, results })
+      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, refusals, results, setFields })
       return result
     } finally {
       locks.release(card)
@@ -243,7 +257,7 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
   return {
     busy: locks.has(card), recorded: recorded.has(card), unknown: unknown.has(card), closed: closed.has(card),
     unchecked: unknown.has(card) && refusals.get(card) === UNCHECKED, error: refusals.get(card), result: results.get(card),
-    submit, recheck,
+    fields, setFields, submit, recheck,
   }
 }
 
@@ -274,32 +288,35 @@ export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySna
   const move = (to: string) => setMoved(m => ({ to, n: m.n + 1 }))
   const press = (a: ActionV2) => {
     if (!offered || !a.enabled || s.busy) return
-    setDraft({ open: actionId(a) }); move(actionId(a))
+    setDraft({ ...draft, open: actionId(a) }); s.setFields({}); move(actionId(a))
   }
-  const cancel = (a: ActionV2) => { setDraft(EMPTY); move(`back:${actionId(a)}`) }
+  const cancel = (a: ActionV2) => { setDraft({ ...draft, open: null }); s.setFields({}); move(`back:${actionId(a)}`) }
   const confirm = async (a: ActionV2) => {
-    const out = await s.submit(a)
+    const name = a.inputs[0]?.name
+    const out = await s.submit(a, name === undefined ? {} : { [name]: draft.text[actionId(a)] ?? '' })
     if (out === 'refused') move(actionId(a))
     else setDraft(EMPTY)  // recorded, or unknown: once a read answers, a choice starts from its button again
   }
   const focusFor = (to: string) => (moved.to === to ? moved : undefined)
   const note = noteOf(s, awaiting, held)
   const row = (a: ActionV2) => (a === open
-    ? <ChoiceForm key={actionId(a)} a={a} busy={s.busy} focus={focusFor(actionId(a))} onConfirm={() => { void confirm(a) }} onCancel={() => cancel(a)} />
+    ? <ChoiceForm key={actionId(a)} a={a} text={draft.text[actionId(a)] ?? ''} busy={s.busy} error={s.fields[a.inputs[0]?.name ?? '']} focus={focusFor(actionId(a))}
+      onText={v => setDraft({ ...draft, text: { ...draft.text, [actionId(a)]: v } })} onConfirm={() => { void confirm(a) }} onCancel={() => cancel(a)} />
     : <ChoiceRow key={actionId(a)} a={a} recommended={recommended !== null && choiceOf(a) === recommended} locked={!offered || s.busy} onOpen={() => press(a)} focus={focusFor(`back:${actionId(a)}`)} />)
   return <div className="fc2-ra-decide" data-part="choices" data-held={note === null && !s.unchecked ? undefined : 'true'}>
     {note === null ? null : <p key="n" className="fc2-note" role="status" data-part="held">{note}</p>}
     {awaiting ? null : choices.map(row)}
-    <ChoicesFooter key="f" s={s} awaiting={awaiting} />
+    <ChoicesFooter key="f" s={s} awaiting={awaiting} typed={choices.some(a => a.inputs.length > 0)} />
   </div>
 }
 
 /** Under the choices: the kept refusal, `Refresh` while a read has not answered, and the guidance line. */
-function ChoicesFooter({ s, awaiting }: { s: ReturnType<typeof useSubmit>; awaiting: boolean }) {
+function ChoicesFooter({ s, awaiting, typed }: { s: ReturnType<typeof useSubmit>; awaiting: boolean; typed: boolean }) {
   return [
     s.error === null ? null : <p key="e" className="fc2-err" role="alert">{s.error}</p>,
     s.unchecked ? <button key="r" type="button" className="fc2-btn" data-action="recheck" disabled={s.busy} aria-busy={s.busy ? 'true' : 'false'} onClick={() => { void s.recheck() }}>{'Refresh'}</button> : null,
-    awaiting ? null : <p key="h" className="fc2-help" data-part="effect">{'Each choice asks for a confirmation before anything is recorded. The Retry assessment\u2019s recommendation is recorded as the reason.'}</p>,
+    awaiting ? null : <p key="h" className="fc2-help" data-part="effect">{typed ? 'Each choice asks for your reason and a confirmation before anything is recorded.'
+      : 'Each choice asks for a confirmation before anything is recorded. The Retry assessment\u2019s recommendation is recorded as the reason.'}</p>,
   ]
 }
 

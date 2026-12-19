@@ -15403,7 +15403,7 @@ function retrySnapshot(unit, item) {
   const workstream = String(choices[0]?.pins["workstream"] ?? "");
   return { card, workstream, unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended };
 }
-var EMPTY2 = { open: null };
+var EMPTY2 = { open: null, text: {} };
 var drafts = new WeakMap;
 function useDraft(ctx, card) {
   const [draft, setDraft] = useState(() => contextMapFor(drafts, ctx).get(card) ?? EMPTY2);
@@ -15459,8 +15459,9 @@ function ChoiceRow({ a, recommended, locked, onOpen, focus }) {
     ]
   });
 }
-function ChoiceForm({ a, busy, onConfirm, onCancel, focus }) {
+function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }) {
   const ref = useFocusWhen(focus);
+  const input = a.inputs[0];
   return /* @__PURE__ */ jsxs50("div", {
     className: "fc2-act fc2-confirm",
     "data-kind": a.kind,
@@ -15474,11 +15475,19 @@ function ChoiceForm({ a, busy, onConfirm, onCancel, focus }) {
         className: "fc2-act-consequence",
         children: `${a.label}. ${a.consequence_label} ${TRAIL_NOTICE}`
       }, "c"),
+      input === undefined ? null : /* @__PURE__ */ jsx57(InputField, {
+        id: `fc2-ra-${domSafe2(choiceOf(a))}-in`,
+        input,
+        value: text,
+        error,
+        onChange: onText,
+        inputRef: ref
+      }, "i"),
       /* @__PURE__ */ jsxs50("div", {
         className: "fc2-act-row",
         children: [
           /* @__PURE__ */ jsx57("button", {
-            ref,
+            ref: input === undefined ? ref : undefined,
             type: "button",
             className: "fc2-btn fc2-btn--pri",
             "data-action": "confirm",
@@ -15500,7 +15509,7 @@ function ChoiceForm({ a, busy, onConfirm, onCancel, focus }) {
     ]
   });
 }
-var isUnknownOutcome = (error) => error.status === null || error.status === 405 || error.status >= 500;
+var isUnknownOutcome = (error) => error.status === null ? error.code === "network" : error.status === 405 || error.status >= 500;
 function stateFromRead(body, unitKey, card) {
   if (typeof body !== "object" || body === null || !Array.isArray(body.units))
     return null;
@@ -15523,7 +15532,7 @@ var messageOf2 = (result) => {
   const r = result;
   return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
 };
-function settle(out, card, { recorded, unknown, refusals, results }) {
+function settle(out, card, { recorded, unknown, refusals, results, setFields }) {
   if (out.ok) {
     recorded.claim(card);
     const said = messageOf2(out.result);
@@ -15535,6 +15544,10 @@ function settle(out, card, { recorded, unknown, refusals, results }) {
   }
   if ("skipped" in out)
     return "refused";
+  if (out.fields !== undefined) {
+    setFields(out.fields);
+    return "refused";
+  }
   if (!isUnknownOutcome(out.error)) {
     refusals.set(card, out.error.message);
     return "refused";
@@ -15551,6 +15564,7 @@ function useSubmit(ctx, snap) {
   const closed = usePendingLocks(ctx, CLOSED);
   const refusals = useRefusals(ctx, LOCK);
   const results = useRefusals(ctx, RESULT);
+  const [fields, setFields] = useState({});
   const recheck = async () => {
     if (!unknown.has(card) || !locks.claim(card))
       return;
@@ -15571,13 +15585,13 @@ function useSubmit(ctx, snap) {
       locks.release(card);
     }
   };
-  const submit = async (a) => {
+  const submit = async (a, values) => {
     if (recorded.has(card) || closed.has(card) || unknown.has(card) || !locks.claim(card))
       return "refused";
     refusals.set(card, null);
     let result = "refused";
     try {
-      result = settle(await actionExecutorFor(ctx).run(a, {}, client), card, { recorded, unknown, refusals, results });
+      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, refusals, results, setFields });
       return result;
     } finally {
       locks.release(card);
@@ -15593,6 +15607,8 @@ function useSubmit(ctx, snap) {
     unchecked: unknown.has(card) && refusals.get(card) === UNCHECKED,
     error: refusals.get(card),
     result: results.get(card),
+    fields,
+    setFields,
     submit,
     recheck
   };
@@ -15619,15 +15635,18 @@ function RetryChoices({ ctx, snap }) {
   const press = (a) => {
     if (!offered || !a.enabled || s.busy)
       return;
-    setDraft({ open: actionId(a) });
+    setDraft({ ...draft, open: actionId(a) });
+    s.setFields({});
     move(actionId(a));
   };
   const cancel = (a) => {
-    setDraft(EMPTY2);
+    setDraft({ ...draft, open: null });
+    s.setFields({});
     move(`back:${actionId(a)}`);
   };
   const confirm = async (a) => {
-    const out = await s.submit(a);
+    const name = a.inputs[0]?.name;
+    const out = await s.submit(a, name === undefined ? {} : { [name]: draft.text[actionId(a)] ?? "" });
     if (out === "refused")
       move(actionId(a));
     else
@@ -15637,8 +15656,11 @@ function RetryChoices({ ctx, snap }) {
   const note = noteOf(s, awaiting, held);
   const row = (a) => a === open ? /* @__PURE__ */ jsx57(ChoiceForm, {
     a,
+    text: draft.text[actionId(a)] ?? "",
     busy: s.busy,
+    error: s.fields[a.inputs[0]?.name ?? ""],
     focus: focusFor(actionId(a)),
+    onText: (v) => setDraft({ ...draft, text: { ...draft.text, [actionId(a)]: v } }),
     onConfirm: () => {
       confirm(a);
     },
@@ -15664,12 +15686,13 @@ function RetryChoices({ ctx, snap }) {
       awaiting ? null : choices.map(row),
       /* @__PURE__ */ jsx57(ChoicesFooter, {
         s,
-        awaiting
+        awaiting,
+        typed: choices.some((a) => a.inputs.length > 0)
       }, "f")
     ]
   });
 }
-function ChoicesFooter({ s, awaiting }) {
+function ChoicesFooter({ s, awaiting, typed }) {
   return [
     s.error === null ? null : /* @__PURE__ */ jsx57("p", {
       className: "fc2-err",
@@ -15690,7 +15713,7 @@ function ChoicesFooter({ s, awaiting }) {
     awaiting ? null : /* @__PURE__ */ jsx57("p", {
       className: "fc2-help",
       "data-part": "effect",
-      children: "Each choice asks for a confirmation before anything is recorded. The Retry assessment’s recommendation is recorded as the reason."
+      children: typed ? "Each choice asks for your reason and a confirmation before anything is recorded." : "Each choice asks for a confirmation before anything is recorded. The Retry assessment’s recommendation is recorded as the reason."
     }, "h")
   ];
 }
