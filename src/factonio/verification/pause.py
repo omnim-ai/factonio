@@ -258,8 +258,8 @@ def verification_key(fact: Mapping[str, Any], head: Any) -> Optional[tuple[Any, 
 # Version of the `round_identity` digest a ``spawn_verify`` row records: a new identity fact means a new version, and
 # a row of another version is compared like an unkeyed one (never as a wildcard). v2 adds the pinned base revision,
 # the specialist policy revision and each reviewer's model selection; v3 requires the base revision resolved at request
-# time and a `card_binding` of every named Card (`CARD_BINDINGS_FIELD`).
-ROUND_IDENTITY_VERSION = 3
+# time and a `card_binding` of every named Card (`CARD_BINDINGS_FIELD`); v4 binds each Card's whole definition.
+ROUND_IDENTITY_VERSION = 4
 ROUND_IDENTITY_FIELD = "round_identity"
 CARD_BINDINGS_FIELD = "card_bindings"
 JOURNEY_BASE_KEY = "journey_base_sha"
@@ -360,32 +360,44 @@ def _expected_cards(evidence: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 _PR_LINE_RE = re.compile(r"^- Pull Request: `([^`\n]+)`[ \t]*$", re.MULTILINE)
-# A Card's executable binding: everything it was created with that decides what it reviews and how it runs (its title,
-# body stamps, skills, Workstream and runtime provider / model / effort, ``None`` = the profile default).
-CARD_BINDING_COLUMNS = ("title", "body", "skills", "workstream", "provider_override", "model_override",
-                        "reasoning_effort")
+# The ``tasks`` columns Hermes rewrites as a Card runs (status, claim, run, worker, heartbeat, failure and block
+# bookkeeping, outcome, timestamps, and the legacy names of the failure counters). Every other stored column defines or
+# dispatches the Card, so `card_binding` covers a column Hermes adds later by default.
+CARD_LIFECYCLE_COLUMNS = frozenset({
+    "status", "created_at", "started_at", "completed_at", "claim_lock", "claim_expires", "result", "current_run_id",
+    "worker_pid", "worker_started_at", "last_heartbeat_at", "consecutive_failures", "last_failure_error",
+    "spawn_failures", "last_spawn_error", "block_kind", "block_recurrences", "scheduled_until",
+})
+_SCRATCH, _WORKSPACE_PATH = "scratch", "workspace_path"
 
 
-def card_binding(task: Mapping[str, Any], parents: Iterable[str]) -> str:
-    """A digest of a Card's `CARD_BINDING_COLUMNS` and its non-hold ``parents``: the round records it at creation and
-    reuse recomputes it, so any later change to a named Card refuses reuse."""
-    facts = {**{k: task.get(k) for k in CARD_BINDING_COLUMNS}, "skills": parse_json_list(task.get("skills")),
-             "parents": sorted(parents)}
-    digest = hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(",", ":"), default=str).encode())
+def card_binding(task: Mapping[str, Any], parents: Iterable[str], scratch_path: Optional[str] = None) -> str:
+    """A digest of a Card's complete stored definition: its whole ``tasks`` row except `CARD_LIFECYCLE_COLUMNS`, and
+    its non-hold ``parents``. The round records it at creation and reuse recomputes it from the live row, so any later
+    change to a named Card's definition (assignee, title, body, skills, overrides, tenant, workspace, ...) refuses
+    reuse. ``scratch_path`` is the scratch directory the dispatcher allocates when it claims a scratch Card created
+    without one: that path reads as the unset path it replaced."""
+    row = {str(k): v for k, v in task.items() if k not in CARD_LIFECYCLE_COLUMNS}
+    if row.get("workspace_kind") == _SCRATCH and scratch_path is not None and row.get(_WORKSPACE_PATH) == scratch_path:
+        row[_WORKSPACE_PATH] = None
+    facts = {"row": row, "parents": sorted(parents)}
+    digest = hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(",", ":"), default=repr).encode())
     return f"sha256:{digest.hexdigest()}"
 
 
-def card_facts(task: Mapping[str, Any], parents: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
-    """The facts `round_decision` checks of one board Card (``id``, ``status``, `CARD_BINDING_COLUMNS`) and its
-    ``parents`` (each ``id``, ``idempotency_key``, ``assignee``), read only from what the orchestrator wrote: status
-    and Workstream, its phase (`card_phase`), the trusted header's Unit, ``- Pull Request:`` reference, local target,
-    pinned head (`card_target_head`), panel id, specialist stamp, its parents other than a pause hold Card (the
-    owner's resume holds its round there) and its `card_binding`."""
+def card_facts(task: Mapping[str, Any], parents: Iterable[Mapping[str, Any]] = (), *, workstream: Any = None,
+               scratch_path: Optional[str] = None) -> dict[str, Any]:
+    """The facts `round_decision` checks of one board Card (its whole ``tasks`` row, whose ``tenant`` is the
+    ``workstream``) and its ``parents`` (each ``id``, ``idempotency_key``, ``assignee``), read only from what the
+    orchestrator wrote: status and Workstream, its phase (`card_phase`), the trusted header's Unit, ``- Pull
+    Request:`` reference, local target, pinned head (`card_target_head`), panel id, specialist stamp, its parents
+    other than a pause hold Card (the owner's resume holds its round there) and its `card_binding`."""
     body = task.get("body")
     refs = _PR_LINE_RE.findall(card_header_block(body))
     local, panel = local_target_from_body(body), parse_panel_tag(body)
     owners = sorted({str(p["id"]) for p in parents if not is_hold(p)})
-    return {"binding": card_binding(task, owners),"status": task.get("status"), "workstream": task.get("workstream"), "phase": card_phase(task),
+    return {"binding": card_binding(task, owners, scratch_path), "status": task.get("status"), "workstream": workstream,
+            "phase": card_phase(task),
             "unit": parse_unit_slug(body), "head_sha": card_target_head(body),
             "pr_ref": refs[0] if len(refs) == 1 else None,
             "local": None if local is None else {"branch": local["branch"], "base_branch": local["base_branch"]},
@@ -491,17 +503,19 @@ def round_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
 
     ``{"action": "reuse", "row": row}`` for the one unsuperseded row with the same identity key whose roster is
     still unfinished (any Card neither done nor archived) and proven whole, each Card bound to this round's check,
-    Unit, target, head, panel, reviewer and Build and unchanged since creation (`card_binding`);
+    Unit, target, head, panel, reviewer and Build and its whole definition unchanged since creation (`card_binding`);
     ``{"action": "create"}`` when no such round exists (retired, uncommitted, unrelated or unkeyed history never
     locks); ``{"action": "refuse", "why"}`` when it cannot be decided safely: two active matches, a contradictory or
     malformed matching roster, a Card whose own facts contradict it, a live unkeyed (or older-version) round at the
-    same target, Unit and head, an orphaned matching Card, or a round of another Build. A request without an identity
-    (`_unidentified_decision`) never reuses."""
+    same target, Unit and head, an orphaned matching Card, or a round of another Build. A request whose identity
+    could not be fully resolved (``None``: e.g. its live base is unreadable) always refuses: it can neither be told
+    apart from an active round nor prove that no orphaned one exists."""
     identity = request.get("identity")
     key = identity.get("key") if isinstance(identity, Mapping) else None
+    if not isinstance(key, str) or not key:
+        return {"action": "refuse", "why": "this request's identity (its target, head or actual base revision) could "
+                                           "not be fully resolved"}
     legacy = verification_key({k: request.get(k) for k in ("pr_number", "branch", "unit")}, request.get("head_sha"))
-    if key is None:
-        return _unidentified_decision(request, rows, cards, legacy)
     verdicts = [(row, *_row_verdict(row, key, legacy, cards, request)) for row in rows]
     for row, _, problem in verdicts:
         if problem is not None:
@@ -522,20 +536,6 @@ def round_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
         return {"action": "refuse", "why": f"the active Verify round {active[0].get('id')} at this head belongs to "
                                            f"Build {owner or '(none)'}, not {build}"}
     return {"action": "reuse", "row": active[0]}
-
-
-def _unidentified_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
-                           cards: Mapping[str, Mapping[str, Any]], legacy: Optional[tuple[Any, ...]]) -> dict[str, Any]:
-    """A request without a `round_identity` (its base revision or head could not be resolved) never matches: it
-    creates, unless an unfinished round exists at its target, Unit and head, which it cannot tell apart (refuse)."""
-    workstream = str(request.get("workstream"))
-    live = [row for row in rows if not row.get("is_superseded") and isinstance(row.get("evidence"), Mapping)
-            and legacy is not None and verification_key(row["evidence"], row["evidence"].get("head_sha")) == legacy
-            and _round_state(row["evidence"], cards, workstream) in ("live", "contradictory")]
-    if live:
-        return {"action": "refuse", "why": f"the base revision of this request could not be resolved, so the active "
-                                           f"Verify round {live[0].get('id')} at this head cannot be told apart"}
-    return {"action": "create"}
 
 
 def _text(value: Any) -> Optional[str]:

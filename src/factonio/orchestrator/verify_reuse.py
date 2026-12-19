@@ -5,6 +5,7 @@ reused round in the fresh round's response shape. The decision itself is pure.""
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from ..config.config.specialists import brief_sha256, model_selection
@@ -18,6 +19,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import StateUnknown
 from ..metrics import load_card_parents
+from ..repos.worktree_ownership import kanban_workspaces_root
 from ..trail import query_decisions_in_append_order
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, parse_unit_slug
 from ..verification.pause import (
@@ -79,23 +81,28 @@ def actual_base_sha(repo: Mapping[str, Any], local: Optional[Mapping[str, Any]],
     return live if pinned is None or pinned == live else None
 
 
-def _cards(conn: sqlite3.Connection, ids: list[str]) -> dict[str, dict[str, Any]]:
-    """`card_facts` of every named Card that exists (completed and archived included), with its parents."""
+def _cards(conn: sqlite3.Connection, ids: list[str], scratch_root: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """`card_facts` of every named Card that exists (completed and archived included): its whole ``tasks`` row and
+    parents. ``scratch_root`` is the board's scratch workspace root the dispatcher allocates a claimed Card's
+    directory under (``None`` as a round is created: none is claimed yet)."""
     if not ids:
         return {}
     links = load_card_parents(conn, ids, strict=True)
     parent_ids = sorted({p for found in links.values() for p in found})
     parents = {str(t["id"]): dict(t) for t in chunked_in_query(
         conn, "SELECT id, idempotency_key, assignee FROM tasks WHERE id IN ({placeholders})", parent_ids)}
-    query = (f"SELECT id, status, {KANBAN_WORKSTREAM_COLUMN} AS workstream, title, skills, body, provider_override, "
-             f"model_override, reasoning_effort FROM tasks WHERE id IN ({{placeholders}})")
-    return {str(t["id"]): card_facts(dict(t), [parents.get(p, {"id": p}) for p in links.get(str(t["id"]), ())])
-            for t in chunked_in_query(conn, query, ids)}
+    out = {}
+    for t in chunked_in_query(conn, "SELECT * FROM tasks WHERE id IN ({placeholders})", ids):
+        task, card = dict(t), str(t["id"])
+        out[card] = card_facts(task, [parents.get(p, {"id": p}) for p in links.get(card, ())],
+                               workstream=task.get(KANBAN_WORKSTREAM_COLUMN),
+                               scratch_path=None if scratch_root is None else str(scratch_root / card))
+    return out
 
 
 def card_bindings(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, str]:
     """Card id -> `card_binding` of each Card a round names, read on the round's own board connection as it is
-    created (the ``spawn_verify`` row records them; reuse recomputes them)."""
+    created (the ``spawn_verify`` row records them; reuse recomputes them from the live rows)."""
     return {i: facts["binding"] for i, facts in _cards(conn, list(ids)).items()}
 
 
@@ -113,7 +120,7 @@ def decide_round(ctx: Mapping[str, Any], identity: Optional[Mapping[str, Any]]) 
     ids = sorted({i for r in rows if isinstance(r.get("evidence"), Mapping) for i in round_lane_ids(r["evidence"])})
     try:
         with open_board_ro(ctx["board"]) as conn:
-            cards = _cards(conn, ids)
+            cards = _cards(conn, ids, kanban_workspaces_root(ctx["board"]))
             live = [{"id": t["id"], "phase": card_phase(dict(t)), "unit": parse_unit_slug(t["body"]), "body": t["body"]}
                     for t in conn.execute(f"SELECT id, title, skills, body, status FROM tasks WHERE "
                                           f"{KANBAN_WORKSTREAM_COLUMN} = ?", (workstream,))

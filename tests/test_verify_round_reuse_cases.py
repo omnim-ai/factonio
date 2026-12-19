@@ -3,6 +3,7 @@ CLI / tool surfaces for repeats, real differences, retired rounds and unreadable
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import subprocess
@@ -16,7 +17,9 @@ from tests._repo_fixtures import TWO_VENDORS, _cli, _complete, _tools, _trail_ro
 
 from factonio.verification.pause import (
     CARD_BINDINGS_FIELD,
+    CARD_LIFECYCLE_COLUMNS,
     ROUND_IDENTITY_FIELD,
+    card_binding,
     pinned_base_sha,
     round_decision,
     round_identity,
@@ -75,7 +78,7 @@ def _decide(rows: list[dict[str, Any]], cards: dict[str, dict[str, Any]], live: 
 class TestRoundIdentity(unittest.TestCase):
     def test_equivalent_spellings_match_and_any_real_difference_does_not(self):
         assert KEY is not None
-        self.assertTrue(KEY["key"].startswith("v3:"))
+        self.assertTrue(KEY["key"].startswith("v4:"))
         self.assertEqual((KEY["base_branch"], KEY["base_sha"]), ("main", BASE))
         self.assertEqual(round_identity({**FACTS, "repo": "ACME/svc", "head_sha": HEAD.upper(),
                                          "base_branch": " main "}), KEY)
@@ -118,10 +121,21 @@ class TestRoundDecision(unittest.TestCase):
         self.assertEqual(_decide([live], _cards(c1="done", b1="running"))["action"], "reuse")
         self.assertEqual(_decide([live], _cards("done", b1="archived")), {"action": "create"})
         self.assertEqual(_decide([live], {}), {"action": "create"}, "a receipt without its Cards never committed")
-        self.assertEqual(_decide([live], _cards(), identity=None)["action"], "refuse",
-                         "a request whose base cannot be resolved never matches nor duplicates a live round")
-        self.assertEqual(_decide([live], _cards("done"), identity=None), {"action": "create"})
-        self.assertEqual(_decide([_row("d2", head_sha="b" * 40)], _cards(), identity=None), {"action": "create"})
+
+    def test_a_request_without_an_identity_always_refuses(self):
+        """An unresolvable identity can neither be told apart from a live round nor rule out an orphaned one."""
+        orphan = {"id": "o1", "phase": "verify-code", "unit": "api", "body": f"- Expected HEAD SHA: `{HEAD}`"}
+        for name, (rows, cards, live) in {
+            "no history": ([], {}, ()), "live round": ([_row("d1")], _cards(), ()),
+            "retired round": ([_row("d1")], _cards("done"), ()),
+            "retired round and a ready orphan": ([_row("d1")], _cards("done"), (orphan,)),
+            "another head": ([_row("d2", head_sha="b" * 40)], _cards(), ()),
+        }.items():
+            for identity in (None, {}, {"key": None}, {"key": ""}):
+                with self.subTest(name, identity=identity):
+                    decision = _decide(rows, cards, live, identity=identity)
+                    self.assertEqual(decision["action"], "refuse", decision)
+                    self.assertIn("could not be fully resolved", decision["why"])
 
     def test_unrelated_superseded_and_retired_history_never_locks(self):
         other = _row("d0", key=round_identity({**FACTS, "rigor": "high"}))
@@ -265,6 +279,49 @@ class TestRoundDecision(unittest.TestCase):
             with self.subTest(change=change):
                 cards = {**pr_cards, "c1": {**pr_cards["c1"], **change}}
                 self.assertEqual(round_decision(request, [row], cards)["action"], "refuse")
+
+
+class TestCardBinding(unittest.TestCase):
+    """`card_binding` covers a Card's whole stored definition, built from an exclude-list of lifecycle columns."""
+
+    ROW = {"id": "c1", "title": "Code Check", "body": "- Unit: `api`", "assignee": "factonio", "status": "ready",
+           "priority": 0, "created_by": "factonio", "created_at": 1, "started_at": None, "completed_at": None,
+           "workspace_kind": "scratch", "workspace_path": None, "branch_name": None, "project_id": None,
+           "claim_lock": None, "claim_expires": None, "tenant": WS, "result": None, "idempotency_key": None,
+           "consecutive_failures": 0, "worker_pid": None, "worker_started_at": None, "last_failure_error": None,
+           "max_runtime_seconds": None, "last_heartbeat_at": None, "current_run_id": None,
+           "workflow_template_id": None, "current_step_key": None, "skills": '["factonio:verify-code"]',
+           "model_override": None, "provider_override": None, "reasoning_effort": None, "max_retries": None,
+           "goal_mode": 0, "goal_max_turns": None, "session_id": None, "block_kind": None, "block_recurrences": 0,
+           "scheduled_until": None, "completion_contract": None}
+    SCRATCH = "/boards/default/workspaces/c1"
+
+    def test_lifecycle_changes_keep_it_and_every_definition_change_alters_it(self):
+        bound = card_binding(self.ROW, ["t_build"])
+        for column in sorted(CARD_LIFECYCLE_COLUMNS):
+            with self.subTest(lifecycle=column):
+                self.assertEqual(card_binding({**self.ROW, column: "changed"}, ["t_build"]), bound)
+        definition = [c for c in self.ROW if c not in CARD_LIFECYCLE_COLUMNS] + ["a_column_hermes_adds_later"]
+        self.assertIn("assignee", definition)
+        for column in definition:
+            for value in ("changed", None, 7):
+                if self.ROW.get(column, "absent") == value:
+                    continue
+                with self.subTest(definition=column, value=value):
+                    self.assertNotEqual(card_binding({**self.ROW, column: value}, ["t_build"]), bound)
+        for parents in ([], ["t_other"], ["t_build", "t_other"]):
+            with self.subTest(parents=parents):
+                self.assertNotEqual(card_binding(self.ROW, parents), bound)
+
+    def test_only_the_dispatcher_allocated_scratch_dir_reads_as_unset(self):
+        bound = card_binding(self.ROW, [], self.SCRATCH)
+        self.assertEqual(card_binding({**self.ROW, "workspace_path": self.SCRATCH}, [], self.SCRATCH), bound)
+        for path, scratch in (("/elsewhere/c1", self.SCRATCH), (self.SCRATCH, None)):
+            with self.subTest(path=path, scratch=scratch):
+                self.assertNotEqual(card_binding({**self.ROW, "workspace_path": path}, [], scratch), bound)
+        directory = {**self.ROW, "workspace_kind": "dir"}
+        self.assertNotEqual(card_binding({**directory, "workspace_path": self.SCRATCH}, [], self.SCRATCH),
+                            card_binding(directory, [], self.SCRATCH), "a dir Card's path is its own definition")
 
 
 class TestVerifyRoundSurfaces(unittest.TestCase):
@@ -573,6 +630,109 @@ class TestVerifyRoundFacts(unittest.TestCase):
                 self.assertIs(intact.get("round_reused"), True, intact)
                 self.assertEqual((intact["spawned_cards"], intact["specialist_cards"]),
                                  (first["spawned_cards"], first["specialist_cards"]))
+
+    def specialist_round(self, home: Any, rigor: str) -> tuple[Any, dict[str, Any]]:
+        """A round with a required specialist and no pinned built-in model (``None`` runtime overrides; the high
+        rigor panel pins its members' models)."""
+        from factonio.config.config import list_repos, save_repos_store, save_settings
+
+        repo, _, head = _feature_repo(home, harness=False)
+        _register_repo(repo, specs=(WS,))
+        save_settings({"verify_panel": TWO_VENDORS})
+        repos = list_repos()
+        repos["acme-svc"]["specialist_reviewers"] = [
+            {"id": "maint", "name": "Maintenance", "role": "required", "brief": "Flag duplication.", "model": None}]
+        save_repos_store(repos)
+        spawn = _tools()["factonio_spawn_verify"]["handler"]
+        args = {"repo": "acme/svc", "workstream": WS, "unit": "api", "branch": "feat", "head_sha": head, "rigor": rigor}
+        first = json.loads(spawn(args))
+        self.assertTrue(first.get("ok"), first)
+        return (lambda: json.loads(spawn(args))), first
+
+    def test_any_definition_change_refuses_and_lifecycle_changes_reuse(self):
+        """Assignee, and separately priority, of every named built-in, panel and specialist Card (a completed member
+        too, while another runs) refuse reuse with no new Card or creation row; restored, and through dispatch-time
+        claim, scratch workspace, heartbeat and completion, the intact roster still reuses."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_workspace as kbw
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        for rigor in ("standard", "high"):
+            with self.subTest(rigor=rigor), isolated_hermes_home(stores=True) as home:
+                again, first = self.specialist_round(home, rigor)
+                members = first["spawned_cards"] + first["specialist_cards"]
+                self.assertEqual(len(members), 5 if rigor == "high" else 3)
+                _complete(members[0], "pass")
+                with connect_closing() as conn:
+                    self.assertIsNotNone(kb.claim_task(conn, members[1]), "another member runs")
+                before = self.board_count()
+                for card in members:
+                    for column, value in (("assignee", "other-worker"), ("priority", 5)):
+                        with self.subTest(card=card, column=column), connect_closing() as conn:
+                            saved = conn.execute(f"SELECT {column} FROM tasks WHERE id=?", (card,)).fetchone()[0]
+                            conn.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (value, card))
+                            conn.commit()
+                            res = again()
+                            conn.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (saved, card))
+                            conn.commit()
+                            self.assertIs(res["ok"], False, res)
+                            self.assertEqual(res["blocked_by"], "state_unknown")
+                            self.assertNotIn("round_reused", res)
+                            self.assertIn(f"Card {card} changed since its round was created", res["error"])
+                            self.assertEqual((self.board_count(), len(_trail_rows("spawn_verify", WS))), (before, 1))
+                with connect_closing() as conn:
+                    kbw.set_workspace_path(conn, members[1], kb.workspaces_root() / members[1])
+                    self.assertTrue(kb.heartbeat_claim(conn, members[1]))
+                    conn.execute("UPDATE tasks SET worker_pid=?, worker_started_at=?, last_heartbeat_at=? WHERE id=?",
+                                 (4242, 1, 2, members[1]))
+                    conn.commit()
+                    self.assertTrue(kb.complete_task(conn, members[2], summary="Reviewed", metadata={"verdict": "pass"}))
+                intact = again()
+                self.assertIs(intact.get("round_reused"), True, intact)
+                self.assertEqual((intact["spawned_cards"], intact.get("specialist_cards")),
+                                 (first["spawned_cards"], first["specialist_cards"]))
+                self.assertEqual((self.board_count(), len(_trail_rows("spawn_verify", WS))), (before, 1))
+
+    def test_an_unresolvable_base_never_creates_a_round(self):
+        """With the live base unreadable, a ready orphan and retired named history (and with no history at all) the
+        request refuses with no new Card or creation row; the orphan stays refused with a resolvable base."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.config.config import save_settings
+
+        unreadable = mock.patch("factonio.orchestrator.verify_reuse.mv_current_base", return_value=None)
+        for rigor in ("standard", "high"):
+            with self.subTest(rigor=rigor), isolated_hermes_home(stores=True) as home:
+                repo, _, head = _feature_repo(home, harness=False)
+                _register_repo(repo, specs=(WS,))
+                save_settings({"verify_panel": TWO_VENDORS})
+                spawn = _tools()["factonio_spawn_verify"]["handler"]
+                args = {"repo": "acme/svc", "workstream": WS, "unit": "api", "branch": "feat", "head_sha": head,
+                        "rigor": rigor}
+                with unreadable:
+                    fresh = json.loads(spawn(args))
+                self.assertEqual((fresh["ok"], fresh["blocked_by"]), (False, "state_unknown"), fresh)
+                self.assertEqual((self.board_count(), len(_trail_rows("spawn_verify", WS))), (0, 0))
+                first = json.loads(spawn(args))
+                self.assertTrue(first.get("ok"), first)
+                with connect_closing() as conn:
+                    template = kb.get_task(conn, first["verify_code_task_id"])
+                    orphan = kb.create_task(conn, title=template.title, body=template.body, skills=template.skills,
+                                            assignee=template.assignee, tenant=WS, created_by="factonio",
+                                            workspace_kind="scratch")
+                for card in first["spawned_cards"]:
+                    _complete(card, "pass")
+                before = self.board_count()
+                for resolvable in (False, True):
+                    with self.subTest(resolvable=resolvable), \
+                            (contextlib.nullcontext() if resolvable else unreadable):
+                        res = json.loads(spawn(args))
+                    self.assertEqual((res["ok"], res["blocked_by"]), (False, "state_unknown"), res)
+                    self.assertNotIn("spawned_cards", res)
+                    self.assertEqual((self.board_count(), len(_trail_rows("spawn_verify", WS))), (before, 1))
+                with connect_closing() as conn:
+                    self.assertEqual(kb.get_task(conn, orphan).status, "ready")
 
     def test_inherit_to_an_explicit_same_model_gets_its_own_round(self):
         from factonio.config.config import list_repos, save_repos_store
