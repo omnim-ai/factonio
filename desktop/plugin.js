@@ -2453,6 +2453,8 @@ var useRefusals = (ctx, kind) => useSubscribed(storeFor(refusals, ctx, kind, () 
 
 // src/desktop/api/actions.ts
 var INSPECTOR_ONLY_ACTIONS = new Set(["record_retry_decision"]);
+var SELF_SETTLED_ACTIONS = new Set(["record_retry_decision"]);
+var refreshesOnStale = (action, error) => isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind);
 var rowActions = (actions) => actions.filter((a) => !INSPECTOR_ONLY_ACTIONS.has(a.kind));
 var valueOf = (values, name) => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined;
@@ -2545,7 +2547,7 @@ class ActionExecutor {
       return { ok: true, result };
     } catch (err) {
       const error = parseV2Error(err);
-      if (isStaleState(error))
+      if (refreshesOnStale(action, error))
         refreshStale(client, error.message);
       return { ok: false, error };
     } finally {
@@ -15510,16 +15512,21 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
   });
 }
 var isUnknownOutcome = (error) => error.status === null ? error.code === "network" : error.status === 405 || error.status >= 500;
+var isObj2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isUnit = (u) => isObj2(u) && typeof u["key"] === "string" && Array.isArray(u["actions"]);
+var isAction = (a) => isObj2(a) && typeof a["kind"] === "string" && typeof a["enabled"] === "boolean" && isObj2(a["pins"]);
 function stateFromRead(body, unitKey, card) {
-  if (typeof body !== "object" || body === null || !Array.isArray(body.units))
+  const raw = isObj2(body) ? body["units"] : undefined;
+  const units = Array.isArray(raw) ? raw.filter(isUnit) : [];
+  if (!Array.isArray(raw) || units.length !== raw.length)
     return null;
-  const units = body.units;
-  const unit = units.find((u) => typeof u === "object" && u !== null && u.key === unitKey);
+  const unit = units.find((u) => u.key === unitKey);
   if (unit === undefined)
     return "closed";
-  if (!Array.isArray(unit.actions))
+  const acts = unit.actions.filter(isAction);
+  if (acts.length !== unit.actions.length)
     return null;
-  return unit.actions.some((a) => a.kind === DECISION_KIND && cardOf(a) === card && a.enabled === true) ? "open" : "closed";
+  return acts.some((a) => a.kind === DECISION_KIND && a.enabled && a.pins["assessment_card_id"] === card) ? "open" : "closed";
 }
 async function readState(ctx, workstream, unitKey, card) {
   try {
@@ -15532,7 +15539,7 @@ var messageOf2 = (result) => {
   const r = result;
   return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
 };
-function settle(out, card, { recorded, unknown, refusals, results, setFields }) {
+function settle(out, card, { recorded, unknown, closed, refusals, results, setFields }) {
   if (out.ok) {
     recorded.claim(card);
     const said = messageOf2(out.result);
@@ -15550,6 +15557,8 @@ function settle(out, card, { recorded, unknown, refusals, results, setFields }) 
   }
   if (!isUnknownOutcome(out.error)) {
     refusals.set(card, out.error.message);
+    if (out.error.status === 409)
+      closed.claim(card);
     return "refused";
   }
   unknown.claim(card);
@@ -15591,7 +15600,7 @@ function useSubmit(ctx, snap) {
     refusals.set(card, null);
     let result = "refused";
     try {
-      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, refusals, results, setFields });
+      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields });
       return result;
     } finally {
       locks.release(card);

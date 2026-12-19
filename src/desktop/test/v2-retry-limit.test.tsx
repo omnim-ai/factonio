@@ -509,6 +509,26 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
     }
   })
 
+  test('a malformed read (a non-Unit entry, a Unit without key or actions, a malformed action) keeps every choice locked under Refresh', async () => {
+    const good = detail(OWNER) as Rec
+    const units = good['units'] as Rec[]
+    const first = units[0] as Rec
+    for (const bad of [{ ...good, units: [null] }, { ...good, units: [42] }, { ...good, units: [{}] }, { ...good, units: [{ key: first['key'] }] },
+      { ...good, units: [{ ...first, actions: [null] }] }, { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: 'yes', pins: {} }] }] }]) {
+      serve(OWNER)
+      const m = mount(http(500), [() => bad, () => detail(OWNER)])
+      atLocation(INSPECT, () => again(m))
+      decideOn(m, 'complete_fix')
+      await settle()
+      let tree = again(m)
+      expect([offered(tree), err(tree), recheck(tree) !== null, held(tree)]).toEqual([[], 'Couldn\u2019t check state: Refresh before choosing again.', true, null])
+      fire(recheck(tree))
+      await settle()
+      tree = again(m)
+      expect([offered(tree), posts(m).length]).toEqual([CHOICES, 1])
+    }
+  })
+
   test('while the read is in flight nothing is offered and the note says the state is being checked', async () => {
     serve(OWNER)
     let answer: (v: unknown) => void = () => {}
@@ -523,14 +543,21 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
     expect(offered(again(m))).toEqual(CHOICES)
   })
 
-  test('a 409 or 422 is a definite refusal: its message shows and no state read is made', async () => {
-    for (const status of [409, 422]) {
-      serve(OWNER)
-      const m = mount(() => Promise.reject({ status, body: { detail: { code: 'conflict', message: 'Refused.' } } }), [])
-      atLocation(INSPECT, () => again(m))
-      decideOn(m, 'complete_fix')
-      await settle()
-      expect([reads(m).length, err(again(m))]).toEqual([0, 'Refused.'])
+  test('a 409 or 422 is a definite refusal: its message shows, nothing is read or refetched; a 409 closes the Card', async () => {
+    for (const [status, closes] of [[409, true], [422, false]] as const) {
+      for (const c of CHOICES) {
+        serve(OWNER)
+        const m = mount(() => Promise.reject({ status, body: { detail: { code: 'conflict', message: 'Refused.' } } }), [])
+        atLocation(INSPECT, () => again(m))
+        const before = m.rests.length
+        decideOn(m, c)
+        await settle()
+        const tree = again(m)
+        const after = m.rests.slice(before).filter(r => r.opts?.method !== 'POST')
+        expect([after, (m.client as unknown as { invalidated: unknown[] }).invalidated ?? [], err(tree)]).toEqual([[], [], 'Refused.'])
+        if (closes) expect([offered(tree), normText(held(tree))]).toEqual([[], 'This Retry assessment no longer takes a choice. The Unit refreshes in a moment.'])
+        else expect(confirmForm(tree)?.node.props['data-choice']).toBe(c)  // a 422 keeps its form open to try again
+      }
     }
   })
 

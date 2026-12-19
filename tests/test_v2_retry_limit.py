@@ -535,6 +535,23 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
             self.assertEqual(res.status_code, 201, res.text)
             self.assertEqual([r["why"] for r in _rows("retry_limit_decision")], ["Amend the spec."])
 
+    def test_a_rerun_still_queued_or_running_is_a_conflict_not_a_not_done_refusal(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id, acts = self._ready(api, tools)
+            pinned = _pins(acts[1])
+            for status in ("running", "ready", "todo"):
+                with self.subTest(status=status):
+                    _set(card_id, status, started=3.0)  # the same Card starts a newer run
+                    res = api.post(pinned)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+            self.assertEqual(_rows("retry_limit_decision"), [])
+            with contextlib.closing(_db()) as conn, conn:  # not done, no re-run since the pin: an ordinary 422
+                conn.execute("DELETE FROM task_runs WHERE task_id = ? AND id > ?", (card_id, pinned["expected_run_id"]))
+                conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (card_id,))
+            res = api.post(pinned)
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
+
     def test_a_read_torn_by_a_concurrent_decision_waits_on_the_trail_lock_and_is_409(self):
         import threading
 

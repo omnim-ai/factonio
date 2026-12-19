@@ -156,16 +156,23 @@ type SubmitResult = 'recorded' | 'unknown' | 'refused'
 export const isUnknownOutcome = (error: Pick<V2ClientError, 'status' | 'code'>): boolean =>
   error.status === null ? error.code === 'network' : error.status === 405 || error.status >= 500
 
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const isUnit = (u: unknown): u is { key: string; actions: unknown[] } => isObj(u) && typeof u['key'] === 'string' && Array.isArray(u['actions'])
+const isAction = (a: unknown): a is { kind: string; enabled: boolean; pins: Record<string, unknown> } =>
+  isObj(a) && typeof a['kind'] === 'string' && typeof a['enabled'] === 'boolean' && isObj(a['pins'])
+
 /** What one direct read of the Workstream says about assessment Card `card` of Unit `unitKey`: `open` while it still
  * serves an enabled choice on that Card, `closed` when it serves none (decided, replaced, or the Unit or Workstream is
- * gone), `null` when the read failed or its body is not a Workstream detail (nothing is known). */
+ * gone), `null` when the read failed or any Unit or action it needs as evidence is malformed (nothing is known). */
 export function stateFromRead(body: unknown, unitKey: string, card: string): 'open' | 'closed' | null {
-  if (typeof body !== 'object' || body === null || !Array.isArray((body as { units?: unknown }).units)) return null
-  const units = (body as { units: unknown[] }).units
-  const unit = units.find((u): u is UnitDetailV2 => typeof u === 'object' && u !== null && (u as UnitDetailV2).key === unitKey)
+  const raw = isObj(body) ? body['units'] : undefined
+  const units = Array.isArray(raw) ? raw.filter(isUnit) : []
+  if (!Array.isArray(raw) || units.length !== raw.length) return null
+  const unit = units.find(u => u.key === unitKey)
   if (unit === undefined) return 'closed'
-  if (!Array.isArray(unit.actions)) return null
-  return unit.actions.some(a => a.kind === DECISION_KIND && cardOf(a) === card && a.enabled === true) ? 'open' : 'closed'
+  const acts = unit.actions.filter(isAction)
+  if (acts.length !== unit.actions.length) return null
+  return acts.some(a => a.kind === DECISION_KIND && a.enabled && a.pins['assessment_card_id'] === card) ? 'open' : 'closed'
 }
 
 /** One direct read of `workstream` (never the query cache): `stateFromRead`, `closed` on a 404 (no live Workstream),
@@ -185,14 +192,14 @@ const messageOf = (result: unknown): { message: string; notified: boolean } | nu
 }
 
 interface Stores {
-  readonly recorded: PendingLocks; readonly unknown: PendingLocks
+  readonly recorded: PendingLocks; readonly unknown: PendingLocks; readonly closed: PendingLocks
   readonly refusals: ReturnType<typeof useRefusals>; readonly results: ReturnType<typeof useRefusals>
   readonly setFields: (fields: Readonly<Record<string, string>>) => void
 }
 
 /** Settle one POST's outcome on `card`: `recorded` (its message kept, a warning when no session was woken), `unknown`
  * (locked until a read answers) or `refused` (skipped, or a definite refusal kept to show). */
-function settle(out: ActionOutcome, card: string, { recorded, unknown, refusals, results, setFields }: Stores): SubmitResult {
+function settle(out: ActionOutcome, card: string, { recorded, unknown, closed, refusals, results, setFields }: Stores): SubmitResult {
   if (out.ok) {
     recorded.claim(card)
     const said = messageOf(out.result)
@@ -205,8 +212,9 @@ function settle(out: ActionOutcome, card: string, { recorded, unknown, refusals,
     setFields(out.fields)
     return 'refused'
   }
-  if (!isUnknownOutcome(out.error)) {
+  if (!isUnknownOutcome(out.error)) {  // definite: its message, and no state read
     refusals.set(card, out.error.message)
+    if (out.error.status === 409) closed.claim(card)  // decided, re-run or replaced: no choice of this Card is offered
     return 'refused'
   }
   unknown.claim(card)
@@ -247,7 +255,7 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
     refusals.set(card, null)
     let result: SubmitResult = 'refused'
     try {
-      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, refusals, results, setFields })
+      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields })
       return result
     } finally {
       locks.release(card)

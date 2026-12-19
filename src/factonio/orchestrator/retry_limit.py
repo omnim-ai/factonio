@@ -33,7 +33,7 @@ from ..verification.retry_assessment import (
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import ledger_snapshot, linked_cards, mechanical_receipts, restricted_scenario_names, unit_label
 
-OWNER_SURFACES = ("the dashboard (the Unit's Retry assessment step), `hermes factonio retry-decision <repo> --workstream W "
+OWNER_SURFACES = ("the Desktop Inbox (the dashboard's Retry assessment step), `hermes factonio retry-decision <repo> --workstream W "
                   "[--unit U] --assessment <card_id> --choice <choice> --why <text> --confirm` or the approval-gated "
                   "`factonio_record_retry_decision` tool")
 
@@ -213,11 +213,14 @@ def _require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], uni
     if card is None or str(card["id"]) != card_id:
         newest = card["id"] if card else "none"
         raise ValueError(f"{card_id} is not the newest assessment Card of {unit_label(unit)} (newest: {newest})")
+    newest_run = newest_run_id(runs.get(card["id"]))
+    if expected_run_id is not None and newest_run is not None and newest_run != expected_run_id:  # before not-done:
+        raise RetryDecisionConflict(f"assessment Card {card_id} was re-run since run {expected_run_id}; refresh and "
+                                    "decide on its newest outcome")  # a re-run still in flight is a conflict too
     if str(card.get("status") or "").strip().lower() != "done":
         raise ValueError(f"assessment Card {card_id} is not done (status {card.get('status')!r})")
-    if expected_run_id is not None and newest_run_id(runs.get(card["id"])) != expected_run_id:
-        raise RetryDecisionConflict(f"assessment Card {card_id} was re-run since run {expected_run_id}; refresh and "
-                                    "decide on its newest outcome")
+    if expected_run_id is not None and newest_run != expected_run_id:
+        raise ValueError(f"assessment Card {card_id} has no run {expected_run_id} to decide on")
     failures = retry_choice_failures(assessment_metadata(runs.get(card["id"])), ledger_open_code_ids(card.get("body")),
                                      choice)
     if failures:
