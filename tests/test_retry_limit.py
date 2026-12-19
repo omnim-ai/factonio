@@ -19,7 +19,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.verification import findings_ledger as fl, retry_assessment as ra  # noqa: E402  (sys.path set above)
+from factonio.verification import findings_ledger as fl, retry_assessment as ra, retry_wake_notice as wn  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 
@@ -39,7 +39,8 @@ def build(stamp: Optional[str] = None, card_id: str = "b") -> dict[str, Any]:
 
 class TestAbsentReasonAndWake(unittest.TestCase):
     """Pure helpers of the dashboard decision (no typed reason: the assessed run's recommendation) and of the wake of
-    the driving session. Named to run first: fast and I/O-free, they kill `retry_assessment` mutants early."""
+    the driving session. Named to run first: fast and I/O-free, they kill `retry_assessment` and `retry_wake_notice`
+    mutants early."""
 
     SUB = {"platform": "tui", "chat_id": "sess-1", "thread_id": None, "notifier_profile": "default"}
 
@@ -51,8 +52,8 @@ class TestAbsentReasonAndWake(unittest.TestCase):
                 self.assertEqual(ra.newest_run_id(runs), 7 if runs == [{"id": 7}, "x"] else None)
 
     def test_only_one_attributable_keyed_session_in_the_owning_profile_is_woken(self):
-        self.assertEqual(ra.wake_session_key("sess-1", [self.SUB], "default"), "sess-1")
-        self.assertEqual(ra.wake_session_key(" sess-1 ", [self.SUB, {"platform": "telegram"}, "x"], "default"), "sess-1")
+        self.assertEqual(wn.wake_session_key("sess-1", [self.SUB], "default"), "sess-1")
+        self.assertEqual(wn.wake_session_key(" sess-1 ", [self.SUB, {"platform": "telegram"}, "x"], "default"), "sess-1")
         refused = {
             "no session stamp": (None, [self.SUB], "default"),
             "blank session stamp": ("  ", [self.SUB], "default"),
@@ -67,17 +68,17 @@ class TestAbsentReasonAndWake(unittest.TestCase):
         }
         for name, args in refused.items():
             with self.subTest(name):
-                self.assertIsNone(ra.wake_session_key(*args))
+                self.assertIsNone(wn.wake_session_key(*args))
 
     def test_the_notice_names_safe_identity_and_only_the_recorded_action(self):
         row = {"decision_id": "d_" + "a" * 12, "choice": "spec_conflict", "assessment_card_id": "t_as", "workstream": WS,
                "unit": "u1"}
-        text = ra.wake_notice(row)
-        for needle in ("d_aaaaaaaaaaaa", "(spec_conflict)", "`t_as`", f"`{WS}`", ", Unit `u1`", ra.RESUME["spec_conflict"]):
+        text = wn.wake_notice(row)
+        for needle in ("d_aaaaaaaaaaaa", "(spec_conflict)", "`t_as`", f"`{WS}`", ", Unit `u1`", wn.RESUME["spec_conflict"]):
             self.assertIn(needle, text)
-        self.assertNotIn("Unit `", ra.wake_notice({**row, "unit": None}))
+        self.assertNotIn("Unit `", wn.wake_notice({**row, "unit": None}))
         for choice in ra.OUTCOMES:
-            self.assertTrue(ra.wake_notice({**row, "choice": choice}).endswith(ra.RESUME[choice] + "."))
+            self.assertTrue(wn.wake_notice({**row, "choice": choice}).endswith(wn.RESUME[choice] + "."))
 
 
 class TestStampsAndDecisions(unittest.TestCase):

@@ -75,7 +75,8 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "harness/flags.py", "harness/o11y_starter.py", "harness/arch_starter.py",
     "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
-    "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py")]
+    "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py",
+    "verification/retry_wake_notice.py")]
 _HARDENING_TARGETS = [*PURE_CORE_TARGETS[1:6], *(p for p in PURE_CORE_TARGETS if "/panel_parts/" in p)]
 # Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles*` only.
 _ARCH_RULES = "tests.test_mutation_hardening_arch_rules"

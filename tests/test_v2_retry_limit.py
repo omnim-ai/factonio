@@ -484,7 +484,7 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
 
     def test_host_acceptance_alone_counts_as_notified(self):
         from factonio.orchestrator import retry_wake
-        from factonio.verification import retry_assessment as ra
+        from factonio.verification import retry_wake_notice as wn
 
         row = {"decision_id": "d_" + "a" * 12, "choice": "complete_fix", "assessment_card_id": "t_as", "workstream": WS,
                "unit": "u1"}
@@ -501,7 +501,7 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
         with mock.patch.object(retry_wake, "get_plugin_host", return_value=mock.Mock(inject_message=inject)), \
                 mock.patch.object(retry_wake, "_driver_key", return_value="sess"):
             retry_wake.wake_driving_session(row)
-        inject.assert_called_once_with(ra.wake_notice(row), role="user", session_key="sess")
+        inject.assert_called_once_with(wn.wake_notice(row), role="user", session_key="sess")
 
     def test_the_driving_session_key_is_read_from_the_assessment_cards_routing_facts(self):
         from hermes_cli import kanban_db_notify as kbn
