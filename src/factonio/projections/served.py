@@ -9,7 +9,7 @@ import functools
 import re
 from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, is_host_path_value
+from ..foundation.vocabulary import HOLDOUT_REDACTED, PLAN_MAX_BYTES, contains_holdout_reference, is_host_path_value
 from ..metrics.workstream_summary.core import clip_line
 
 TITLE_MAX_CHARS = 200
@@ -143,3 +143,13 @@ def serve_path(raw: Any, roots: Sequence[str] = ()) -> Optional[str]:
         return None
     served = encode_path(raw)
     return served if len(served) <= PATH_MAX_CHARS else None
+
+
+def served_plan(text: str, roots: Sequence[str] = ()) -> ServedLines:
+    """A plan (`spec.md`) as served (#472): every unsafe line (barrier, host path, terminal control) withheld."""
+    return served_lines(text, path_markers([*roots, RUNS_MARKER]), max_bytes=PLAN_MAX_BYTES, host_paths=True)
+
+
+def plan_presentable(text: Optional[str], roots: Sequence[str] = ()) -> bool:
+    """Whether a plan can be served whole: text with at least one non-blank line its line policy does not withhold."""
+    return text is not None and bool(safe_lines(served_plan(text, roots)).strip())

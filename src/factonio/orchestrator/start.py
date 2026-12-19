@@ -31,6 +31,7 @@ from ..foundation.validators import make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
 from .run_documents import publish_direct_spec
 from .pause import board_errors, start_board_claim, start_bootstrap
+from .plan_gate import require_direct_start_allowed
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -314,6 +315,8 @@ def start_workstream(
     workstream = validate_workstream_slug(
         make_workstream(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
     go_direct = skip_define or canon_mode == "quick"
+    if go_direct:  # plan ask: no direct Build, refused before any run output, Specification, start row or Card
+        require_direct_start_allowed(repo, workstream)
     publish_policy = resolve_publish_policy(repo=repo)
     phase = "build" if go_direct else "define"
     model_info = phase_model_kwargs(phase, slug)

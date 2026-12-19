@@ -34,12 +34,14 @@ from ...foundation.store_kanban import (
 )
 from ...trail import record_transition
 from ...foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
+from ...foundation.plan_admission import plan_admission_line
 from ...foundation.validators import make_workstream, stamp_token, validate_workstream_slug
 from ...foundation.vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
 from .cards import (
     MANIFEST_JUDGE_KEYS,
     candidate_body,
     create_judge_card,
+    plan_section,
     prepare_candidate_slots,
     subscribe_arena_tasks,
 )
@@ -157,7 +159,7 @@ def _commit_arena_spawn(
             arena_dir=arena_dir,
             request=spec["request"],
             canonical_spec=canonical_spec,
-        )
+        ) + plan_section(manifest_extra.get("plan_line", ""))
         vendor_tag = stamp_token(cand["vendor"], "unknown")
         cand["task_id"] = create_workstream_task(
             conn,
@@ -195,6 +197,7 @@ def _commit_arena_spawn(
             short_title=short_title,
             session_id=session_id,
             board=board,
+            plan_line=manifest_extra.get("plan_line", ""),
         )
     judge_info = {k: judge[k] for k in MANIFEST_JUDGE_KEYS}
     judge_info["task_id"] = judge_task_id
@@ -312,6 +315,9 @@ def spawn_arena(
     workstream_arg = workstream
     workstream = workstream or validate_workstream_slug(make_workstream(slug, label=short_title))
     require_known_state(workstream, board)  # unknown state: refused before any preparation
+    # Design work under plan `ask` waits for the owner's approval of the current plan revision: refused before any
+    # directory or Card exists (the Card creation point re-checks each Card's stamp).
+    plan_line = plan_admission_line(repo, workstream, "Design", board) if canon_target == "design" else ""
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = arena_dir_path(workstream, arena_id)
     manifest_path = arena_dir / MANIFEST_NAME
@@ -355,6 +361,7 @@ def spawn_arena(
                         "canonical": canonical,
                         "canonical_baseline": canonical_baseline,
                         "advisories": advisories,
+                        "plan_line": plan_line,
                     },
                 )
             committed = True
@@ -541,6 +548,7 @@ def _spawn_judge_card_txn(
 
     effective_session_id = resolve_calling_session_id(session_id)
     judge_key = f"arena:{aid}:judge"
+    plan_line = plan_admission_line(repo, arena_workstream, "Design", board) if target == "design" else ""
     try:
         prior_manifest: Optional[bytes] = manifest_path.read_bytes()
     except OSError:
@@ -568,6 +576,7 @@ def _spawn_judge_card_txn(
                     short_title=str(manifest.get("title") or "arena"),
                     session_id=effective_session_id,
                     board=board,
+                    plan_line=plan_line,
                 )
                 row = conn.execute("SELECT status, model_override FROM tasks WHERE id = ?", (judge_id,)).fetchone()
                 if existing is None:

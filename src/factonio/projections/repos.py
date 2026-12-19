@@ -34,6 +34,7 @@ from ..foundation.vocabulary import (
     OPT_IN_DEFAULT,
     OPT_IN_PHASES,
     OVERLAP_REBASE_POLICIES,
+    PLAN_APPROVAL_POLICIES,
     PUBLISH_POLICIES,
     RIGOR_LEVELS,
     is_host_path_value,
@@ -98,6 +99,18 @@ def _design_provider(value: Any) -> str:
     return "hermes" if parsed in LEGACY_DESIGN_PROVIDERS else parsed
 
 
+def _exact_choice(allowed: Iterable[str]) -> Callable[[Any], str]:
+    """Only an exact stored value (`config.config.plan.plan_approval_policy`: no folding, no inherit token)."""
+    options = tuple(allowed)
+
+    def parse(value: Any) -> str:
+        if not isinstance(value, str) or value not in options:
+            raise ValueError(f"must be one of {', '.join(options)}")
+        return value
+
+    return parse
+
+
 def _falsy_inherits(parse: Callable[[Any], str]) -> Callable[[Any], Optional[str]]:
     """A falsy value inherits (`config.resolve_design_provider` reads ``repo.get(key) or settings.get(key)``)."""
     return lambda value: parse(str(value)) if value else None
@@ -132,6 +145,8 @@ POLICY_SPECS: tuple[PolicySpec, ...] = (
                _falsy_inherits(_design_provider)),
     PolicySpec("design_approval", ("design_approval",), ("design_approval",), "ask",
                _falsy_inherits(_choice(DESIGN_APPROVAL_POLICIES)), "ask"),
+    PolicySpec("plan_approval", ("plan_approval",), ("plan_approval",), "auto", _exact_choice(PLAN_APPROVAL_POLICIES),
+               "ask"),
     # Owner-only per-Repository opt-ins: no global level, so an unset repo always inherits the built-in `off`.
     PolicySpec("o11y_check", ("o11y_check",), (), OPT_IN_DEFAULT, partial(validate_opt_in, source="o11y_check"),
                OPT_IN_DEFAULT),

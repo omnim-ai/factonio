@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from . import bootstrap, validation
 
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
+_plan_config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config.plan")
 _harness = importlib.import_module(f"{bootstrap.PKG_NAME}.harness")
 _registries = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.registries")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
@@ -85,10 +86,20 @@ def repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
         "max_retries": _config.resolve_default_max_retries(),
         "design_provider": settings.get("design_provider") or "hermes",
         "design_approval": settings.get("design_approval") or "ask",
+        "plan_approval": _safe_plan_approval(),
         "default_rigor": settings.get("default_rigor") or "standard",
         "overlap_rebase_policy": safe_overlap_rebase_policy(),
         "gate_verify_on_ci": _safe_gate_verify_on_ci(),
     }
+
+
+def _safe_plan_approval(info: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """Effective ``plan_approval`` (`config.config.plan.resolve_plan_approval`: invalid is ``ask``), or None when
+    config.yaml is unreadable (never a guessed ``auto``)."""
+    try:
+        return str(_plan_config.resolve_plan_approval(info)[0])
+    except _plan_config.PlanPolicyUnavailable:
+        return None
 
 
 def _safe_rigor(repo_slug: Optional[str] = None) -> Optional[str]:
@@ -138,6 +149,8 @@ def serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) ->
         "design_approval": explicit_approval,
         "effective_design_provider": effective_provider,
         "effective_design_approval": effective_approval,
+        "plan_approval": info.get("plan_approval") if isinstance(info.get("plan_approval"), str) else None,
+        "effective_plan_approval": _safe_plan_approval(info),
         "resolved_design_provider": resolved_provider,
         "default_rigor": info.get("default_rigor") or None,
         "effective_default_rigor": _safe_rigor(slug),
@@ -218,17 +231,23 @@ def patch_repo(slug: str, payload: Any) -> Any:
             f"Unknown or immutable field(s): {', '.join(unknown)}. "
             f"Editable fields: {', '.join(_repos.EDITABLE_REPO_FIELDS)}"
         )
-    validation.require_confirmed(body)
     fields = {k: v for k, v in body.items() if k != "confirmed"}
+    owner_only = _repos.owner_only_fields_error(fields) if _config.in_worker_context() else None
+    if owner_only:  # 403 before any validation: a worker never edits owner-only policy, even with a bad value
+        raise validation.forbidden(owner_only)
+    validation.require_confirmed(body)
     if not fields:
         raise validation.unprocessable(
             "At least one editable field must be provided: " + ", ".join(_repos.EDITABLE_REPO_FIELDS))
+    validation.registered_repos()  # 503 when repos.json is unreadable, never a 404 or a 422
     try:
         res = _repos.update_repo(slug, actor="human", **fields)
     except _repos.RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=validation.REGISTRY_UNAVAILABLE) from exc
     entry = res["repo"]
     settings = _config.load_settings(use_root=True)
     return {"ok": True, "repo": serialize_repo(str(entry["slug"]), entry, settings)}

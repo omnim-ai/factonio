@@ -1,5 +1,7 @@
 # The additive /v2 retry-history and Retry-limit wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like
-# it): a Unit's served `retry_limit` step (Design §8.1) and the `POST /retry-decision` result are at the end.
+# it): a Unit's served `retry_limit` step (Design §8.1) and the `POST /retry-decision` result, then the owner's plan
+# review after Define (#472): its list-safe summary, its `GET /v2/inbox/{item_id}` detail and the `POST /plan-decision`
+# result.
 #
 # Never imported: `dashboard/schemas.py` is loaded by file path, so it runs this file in its own namespace after its
 # shared bases (``_Wire``, ``_FINITE_WIRE``, ``StageStatusV2``, ``ToneV2``, ``_non_blank_text``) and before the models
@@ -11,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 from pydantic import Field, field_validator, model_validator
 
 if TYPE_CHECKING:
-    from dashboard.schemas import _FINITE_WIRE, StageStatusV2, ToneV2, _non_blank_text, _Wire
+    from dashboard.schemas import _FINITE_WIRE, ActionV2, StageStatusV2, ToneV2, _non_blank_text, _Wire
 
 
 def _ensure(model: Any, ok: bool, message: str) -> Any:  # `model_validator` tail: ``model``, else ValueError
@@ -110,3 +112,32 @@ class RetryDecisionResponseV2(_Wire):  # `POST /retry-decision` 201: the one rec
     unit: Optional[str] = None  # the explicit Unit; absent for the implicit one
     notified: bool  # the host accepted the wake of the Workstream's driving session (never proof of a Build)
     message: str  # what the owner reads: recorded, and whether to tell the Workstream's session to continue
+
+
+PlanReviewStateV2 = Literal["pending", "held", "revision_requested", "approved", "unavailable"]
+PlanChoiceV2 = Literal["approve", "request_changes", "hold"]
+
+
+class PlanReviewSummaryV2(_Wire):  # a Workstream's or Inbox item's plan review: never the plan text
+    state: PlanReviewStateV2; spec_digest: Optional[str] = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class PlanReviewDetailV2(_Wire):  # `GET /v2/inbox/{item_id}` of a ``plan_review`` item: the whole public plan
+    state: PlanReviewStateV2; spec_digest: Optional[str] = Field(pattern=r"^[0-9a-f]{64}$")
+    card_id: Optional[str]; run_id: Optional[int] = Field(ge=1); request_key: Optional[str]
+    unchanged: bool  # the revision came back with the very bytes changes were requested on: no approval offered
+    text: Optional[str]  # every served line; ``null`` when the plan cannot be presented (``unavailable``)
+    redacted: bool; withheld_lines: int = Field(ge=0)  # lines the barrier / host-path policy withheld
+    actions: list[ActionV2]  # this review's choices only; disabled in a worker context
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "PlanReviewDetailV2":
+        unavailable = self.state == "unavailable"
+        return _ensure(self, (self.text is None) == unavailable and not (unavailable and self.actions),
+                       "an unavailable plan serves no text and no action; any other state serves its whole text")
+
+
+class PlanDecisionResponseV2(_Wire):  # `POST /plan-decision` 201: the owner's one recorded plan decision
+    ok: Literal[True]; choice: PlanChoiceV2; workstream: str; spec_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    decision_id: str; revision_card_id: Optional[str]  # the Define revision of ``request_changes``, else null
+    message: str  # the next step; never claims that Design or Build ran

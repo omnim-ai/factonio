@@ -29,6 +29,11 @@ def _slot_name(index: int, vendor: Optional[str]) -> str:
     return f"c{index}-{tail}"
 
 
+def plan_section(plan_line: str) -> str:
+    """The ``## Plan Approval`` section of an Arena Design Card admitted under plan ``ask`` (``""`` under ``auto``)."""
+    return f"\n## Plan Approval\n{plan_line}" if plan_line else ""
+
+
 def candidate_body(
     *,
     target: str,
@@ -182,6 +187,7 @@ def create_judge_card(
     short_title: str,
     session_id: Optional[str],
     board: Optional[str],
+    plan_line: str = "",
 ) -> str:
     canonical_spec = spec_file_path(workstream)
     body = _judge_body(
@@ -201,7 +207,7 @@ def create_judge_card(
     return create_workstream_task(
         conn,
         title=f"[{target}] [arena:judge] {short_title}"[:120],
-        body=body,
+        body=body + plan_section(plan_line),
         assignee=WORKER_PROFILE,
         created_by=PLUGIN_ID,
         workspace_kind="dir",

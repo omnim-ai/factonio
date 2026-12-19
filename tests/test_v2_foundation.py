@@ -122,10 +122,13 @@ class TestActions(unittest.TestCase):
                    "/repos/acme/harness/approve": ("confirmed", "expected_digest", "revoke"),
                    "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS,
                    f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
-                   "/retry-decision": api._v2_writes.RETRY_DECISION_FIELDS}
+                   "/retry-decision": api._v2_writes.RETRY_DECISION_FIELDS,
+                   "/plan-decision": (*api._plan_writes.PIN_FIELDS, "confirmed", "feedback")}
         built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM), actions.record_retry_decision_action(
             repo="acme", workstream="ws-a", unit=None, assessment_card_id="t_as", expected_run_id=4, choice="complete_fix",
-            label="L", consequence="C")]
+            label="L", consequence="C"), actions.record_plan_decision_action(
+            repo="acme", workstream="ws-a", card_id="t_d", expected_run_id=2, spec_digest="e" * 64, request_key="k1",
+            choice="request_changes", label="Request changes", consequence="C")]
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
         for act in built:
             with self.subTest(kind=act["kind"]):
@@ -141,7 +144,8 @@ class TestActions(unittest.TestCase):
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
-                         [False, False, True, True, True, True, False, False, True, False, False, True, False, False])
+                         [False, False, True, True, True, True, False, False, True, False, False, True, False, False,
+                          False])
         self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions"})
         for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
                                   ("/land-change", False), ("/publish-change", False), ("/trail/decisions/x", False),

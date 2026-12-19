@@ -1,0 +1,528 @@
+"""Owner plan review after Define (#472): the pure review core, the strict ``plan_approval`` policy, the revision-bound
+gate at every Build and Design producer and at the Card creation point, the owner's ``plan_decision`` write with its
+one Define revision, and the read models (`/v2` lists, Inbox item and detail, `POST /plan-decision`).
+
+Every integration case runs in an isolated Hermes home with a disposable board and a registered local Git fixture."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Iterator
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.test_workstream_modes import _register, _task, _task_count
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.config.config.plan import plan_approval_policy  # noqa: E402
+from factonio.metrics import plan_review as core  # noqa: E402
+from factonio.metrics.plan_facts import define_facts  # noqa: E402
+
+SPEC = "# Migration plan\n\n## Goals\n- Reversible schema migration.\n\n## Task DAG\n1. migrate\n"
+DIGEST = hashlib.sha256(SPEC.encode()).hexdigest()
+API = "/api/plugins/factonio"
+
+
+def _facts(**kw: Any) -> core.PlanFacts:
+    base: dict[str, Any] = dict(workstream="acme-sample-i47", repo="acme-sample", delivery=True, policy="ask",
+                                defines=(core.DefineFact("t_def", "done", 3),), spec_digest=DIGEST, presentable=True)
+    base.update(kw)
+    return core.PlanFacts(**base)
+
+
+def _row(choice: str, *, run_id: int = 3, digest: str = DIGEST, key: str = "k1", did: str = "d_1",
+         **over: Any) -> dict[str, Any]:
+    evidence = {"schema": 1, "repo": "acme-sample", "workstream": "acme-sample-i47", "card_id": "t_def",
+                "run_id": run_id, "spec_digest": digest, "request_key": key, "choice": choice}
+    row = {"id": did, "decision": "plan_decision", "actor": "human", "phase": "define", "workstream": "acme-sample-i47",
+           "repo_slug": "acme-sample", "card_id": "t_def", "evidence": evidence}
+    row.update(over)
+    return row
+
+
+# --- pure core ------------------------------------------------------------------------------------------------------
+
+
+class TestPlanReviewCore(unittest.TestCase):
+    def test_policy_resolution_matrix_never_resolves_invalid_to_auto(self):
+        cases = [
+            ({}, {}, ("auto", "default")),
+            ({}, {"plan_approval": "ask"}, ("ask", "global")),
+            ({"plan_approval": "auto"}, {"plan_approval": "ask"}, ("auto", "repo")),
+            ({"plan_approval": "ask"}, {"plan_approval": "auto"}, ("ask", "repo")),
+            ({"plan_approval": "AUTO"}, {}, ("ask", "invalid")),
+            ({"plan_approval": None}, {"plan_approval": "auto"}, ("ask", "invalid")),
+            ({"plan_approval": ""}, {}, ("ask", "invalid")),
+            ({}, {"plan_approval": "inherit"}, ("ask", "invalid")),
+            ({}, {"plan_approval": True}, ("ask", "invalid")),
+        ]
+        for entry, settings, want in cases:
+            self.assertEqual(plan_approval_policy(entry, settings), want, (entry, settings))
+
+    def test_states_and_choices_follow_the_governing_decision_of_the_exact_revision(self):
+        self.assertIsNone(core.review(_facts(policy="auto")))
+        self.assertIsNone(core.review(_facts(delivery=False)))  # investigations stay report-only
+        self.assertIsNone(core.review(_facts(defines=())))
+        pending = core.review(_facts())
+        assert pending is not None
+        self.assertEqual((pending["state"], pending["choices"], pending["unchanged"]),
+                         ("pending", ["approve", "request_changes", "hold"], False))
+        key = pending["request_key"]
+        held = core.review(_facts(decisions=(_row("hold", key=key),)))
+        assert held is not None
+        self.assertEqual((held["state"], held["choices"]), ("held", ["approve", "request_changes"]))
+        self.assertNotEqual(held["request_key"], key)  # a hold changes the presentation key
+        approved = core.review(_facts(decisions=(_row("hold", key=key), _row("approve", did="d_2"))))
+        self.assertEqual(approved and approved["state"], "approved")
+        # A Specification-only edit or a new Define run needs a fresh review; an old approval never transfers.
+        for changed in (_facts(spec_digest="e" * 64, decisions=(_row("approve"),)),
+                        _facts(defines=(core.DefineFact("t_def", "done", 4),), decisions=(_row("approve"),))):
+            view = core.review(changed)
+            self.assertEqual(view and view["state"], "pending")
+            self.assertFalse(core.admission(changed).allowed)
+
+    def test_request_changes_gates_until_a_changed_completed_revision(self):
+        asked = _row("request_changes")
+        unfinished = _facts(defines=(core.DefineFact("t_def", "done", 3), core.DefineFact("t_rev", "ready", None)),
+                            decisions=(asked,))
+        self.assertEqual(core.review(unfinished)["state"], "revision_requested")  # type: ignore[index]
+        same = _facts(defines=(core.DefineFact("t_def", "done", 3), core.DefineFact("t_rev", "done", 7)),
+                      decisions=(asked,))
+        view = core.review(same)
+        assert view is not None
+        self.assertEqual((view["state"], view["choices"], view["unchanged"]), ("pending", ["request_changes"], True))
+        changed = core.review(same._replace(spec_digest="a" * 64))
+        self.assertEqual(changed and changed["choices"], list(core.CHOICES))
+
+    def test_only_the_owners_bound_plan_decision_counts(self):
+        forged = [_row("approve", actor="orchestrator"), _row("approve", phase="design"),
+                  _row("approve", decision="approve_design"), _row("approve", workstream="other-i1"),
+                  _row("approve", repo_slug="other"), _row("approve", card_id="t_other"),
+                  {**_row("approve"), "evidence": {**_row("approve")["evidence"], "schema": 2}},
+                  {**_row("approve"), "evidence": {**_row("approve")["evidence"], "run_id": True}},
+                  {**_row("approve"), "evidence": {**_row("approve")["evidence"], "spec_digest": DIGEST.upper()}}]
+        for row in forged:
+            facts = _facts(decisions=(row,))
+            self.assertIsNone(core.binding(row, facts), row)
+            self.assertFalse(core.admission(facts).allowed)
+
+    def test_admission_fails_closed_and_stamps_the_approved_revision(self):
+        for facts in (_facts(policy=None), _facts(repo=None), _facts(spec_digest=None), _facts(presentable=False),
+                      _facts(defines=(core.DefineFact("t_def", "running", 3),))):
+            verdict = core.admission(facts)
+            self.assertFalse(verdict.allowed)
+            self.assertIn("Nothing was created", verdict.refusal or "") if facts.policy is None else \
+                self.assertIn("nothing was created", (verdict.refusal or "").lower())
+        self.assertTrue(core.admission(_facts(policy="auto")).allowed)
+        ok = core.admission(_facts(decisions=(_row("approve"),)))
+        self.assertEqual(ok.stamp, ("d_1", DIGEST))
+        line = core.stamp_line(ok.stamp or ("", ""))
+        self.assertEqual(core.parse_stamp(f"x\n{line}y"), ("d_1", DIGEST))
+        self.assertIsNone(core.parse_stamp(line + line))  # two stamps are no stamp
+        unavailable = core.review(_facts(presentable=False))
+        self.assertEqual((unavailable or {}).get("state"), "unavailable")
+        self.assertIn("1 MiB", core.refusal(_facts(), unavailable, "Build"))
+
+    def test_feedback_is_strict(self):
+        self.assertEqual(core.clean_feedback("  Use a reversible migration.\n"), "Use a reversible migration.")
+        for bad in ("", "   ", None, 3, "x" * 4001, "a\0b", "a\x1b[31m"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                core.clean_feedback(bad)
+
+    def test_arena_candidates_and_foreign_cards_are_never_canonical_defines(self):
+        rows = [("t_c", "[define] [arena:a] X", "done", '["factonio:define"]', "factonio", 2),
+                ("t_j", "[define] [arena:judge] X", "done", '["factonio:define"]', "factonio", 5),
+                ("t_h", "[define] X", "done", '["factonio:define"]', "someone", 6),
+                ("t_x", "[define] X", "archived", '["factonio:define"]', "factonio", 7),
+                ("t_b", "[build] X", "done", '["factonio:build"]', "factonio", 8)]
+        self.assertEqual(define_facts(rows), (core.DefineFact("t_j", "done", 5),))
+
+
+# --- integration ----------------------------------------------------------------------------------------------------
+
+
+def _complete(task_id: str) -> int:
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        assert kb.claim_task(conn, task_id) is not None, task_id
+        assert kb.complete_task(conn, task_id, summary="plan ready"), task_id
+        return int(conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (task_id,)).fetchone()[0])
+
+
+@contextlib.contextmanager
+def _owner_home(policy: str | None = "ask") -> Iterator[Path]:
+    from factonio.projections import memo
+    from factonio.repos import update_repo
+
+    memo.clear()
+    with isolated_hermes_home(stores=True) as home:
+        _register(home)
+        if policy is not None:
+            update_repo("acme-sample", actor="human", plan_approval=policy)
+        yield home
+    memo.clear()
+
+
+def _defined(spec: str = SPEC, issue: int = 47) -> dict[str, Any]:
+    from factonio.config.config import spec_file_path
+    from factonio.orchestrator import start_workstream
+
+    res = start_workstream("acme/sample", "Migration", mode="feature", issue_number=issue)
+    path = spec_file_path(res["workstream"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(spec, encoding="utf-8")
+    res["run_id"] = _complete(res["task_id"])
+    return res
+
+
+def _view(workstream: str) -> dict[str, Any]:
+    from factonio.orchestrator.plan_gate import read_plan
+
+    view = read_plan(workstream)[1]
+    assert view is not None
+    return view
+
+
+def _pins(workstream: str, choice: str, feedback: str | None = None) -> dict[str, Any]:
+    view = _view(workstream)
+    return {"repo": "acme-sample", "workstream": workstream, "card_id": view["card_id"],
+            "expected_run_id": view["run_id"], "spec_digest": view["spec_digest"], "request_key": view["request_key"],
+            "choice": choice, "feedback": feedback}
+
+
+def _build(workstream: str, **kw: Any) -> dict[str, Any]:
+    from factonio.orchestrator import spawn_build_card
+
+    return spawn_build_card("acme/sample", workstream, "Migrate", "Do the migration.", **kw)
+
+
+class TestPlanGate(unittest.TestCase):
+    def test_ask_refuses_every_producer_before_any_side_effect_until_the_owner_approves(self):
+        from factonio.arena.arena import spawn_arena
+        from factonio.orchestrator import spawn_design_card
+        from factonio.orchestrator.plan_decision import record_plan_decision
+        from factonio.orchestrator.plan_gate import PlanApprovalRequired
+        from factonio.trail import query_decisions
+
+        with _owner_home():
+            res = _defined()
+            ws = res["workstream"]
+            before, rows_before = _task_count(), len(query_decisions(workstream=ws))
+            for attempt in (lambda: _build(ws), lambda: _build(ws, unit="migrate"),
+                            lambda: spawn_design_card("acme/sample", ws, title="UI"),
+                            lambda: spawn_design_card("acme/sample", ws, title="UI", provider="off")):
+                with self.assertRaisesRegex(PlanApprovalRequired, "owner reviews the plan"):
+                    attempt()
+            with self.assertRaisesRegex(ValueError, "owner reviews the plan"):
+                spawn_arena("acme/sample", target="design", request="UI", workstream=ws,
+                            candidate_models=["openai/gpt-5", "anthropic/claude-x"], judge_model="google/gemini-x")
+            self.assertEqual((_task_count(), len(query_decisions(workstream=ws))), (before, rows_before))
+            out = record_plan_decision(_pins(ws, "approve"))
+            self.assertEqual((out["choice"], out["revision_card_id"], out["spec_digest"]), ("approve", None, DIGEST))
+            self.assertIn("nothing has started", out["message"])
+            self.assertEqual(_task_count(), before)  # approval starts nothing by itself
+            design = spawn_design_card("acme/sample", ws, title="UI")  # Design runs; its own approval stays
+            self.assertIn(f"- Plan approval: `{out['decision_id']}`", _task(design["task_id"]).body)
+            self.assertIn("- Approval policy: `ask`", _task(design["task_id"]).body)
+            built = _build(ws)
+            body = _task(built["task_id"]).body
+            self.assertIn(f"- Plan approval: `{out['decision_id']}` (spec sha256 `{DIGEST}`)", body)
+            [row] = [r for r in query_decisions(workstream=ws) if r["decision"] == "plan_decision"]
+            self.assertEqual((row["actor"], row["phase"], row["card_id"], row["evidence"]["run_id"]),
+                             ("human", "define", res["task_id"], res["run_id"]))
+            # A Specification change after Unit one ran requires a fresh review before Unit two.
+            from factonio.config.config import spec_file_path
+
+            spec_file_path(ws).write_text(SPEC + "\n2. backfill\n", encoding="utf-8")
+            with self.assertRaises(PlanApprovalRequired):
+                _build(ws, unit="backfill")
+
+    def test_quick_and_skip_define_starts_are_refused_under_ask_and_unchanged_under_auto(self):
+        from factonio.orchestrator import start_workstream
+        from factonio.orchestrator.plan_gate import PlanApprovalRequired
+        from factonio.repos import update_repo
+
+        with _owner_home():
+            before = _task_count()
+            for kw in ({"mode": "quick"}, {"mode": "bug", "skip_define": True}, {"skip_define": True}):
+                with self.assertRaisesRegex(PlanApprovalRequired, "start it with Define"):
+                    start_workstream("acme/sample", "Migration", issue_number=47, **kw)
+            self.assertEqual(_task_count(), before)
+            self.assertEqual(start_workstream("acme/sample", "Migration", issue_number=47)["phase"], "define")
+            self.assertEqual(start_workstream("acme/sample", "Probe", mode="investigate", issue_number=5)["phase"],
+                             "define")
+            update_repo("acme-sample", actor="human", plan_approval="auto")
+            self.assertEqual(start_workstream("acme/sample", "Typo", mode="quick", issue_number=9)["phase"], "build")
+
+    def test_a_missing_unsafe_or_oversized_plan_is_unavailable_never_a_prefix(self):
+        from factonio.config.config import spec_file_path
+        from factonio.orchestrator.plan_decision import PlanDecisionConflict, record_plan_decision
+        from factonio.orchestrator.plan_gate import PlanApprovalRequired
+
+        with _owner_home() as home:
+            ws = _defined()["workstream"]
+            pins, path = _pins(ws, "approve"), spec_file_path(ws)
+            target = home / "elsewhere.md"
+            target.write_text(SPEC, encoding="utf-8")
+            writers = (lambda: None, lambda: path.write_bytes(b""), lambda: path.write_bytes(b"a\0b"),
+                       lambda: path.write_bytes(b"\xff\xfe"), lambda: path.write_text("x" * ((1 << 20) + 1)),
+                       lambda: path.write_text(f"{home}/a\n"), lambda: path.symlink_to(target))
+            for i, write in enumerate(writers):
+                path.unlink(missing_ok=True)
+                write()
+                view = _view(ws)
+                self.assertEqual((view["state"], view["choices"], view["request_key"]), ("unavailable", [], None), i)
+                with self.assertRaisesRegex(PlanApprovalRequired, "cannot be reviewed"):
+                    _build(ws)
+                with self.assertRaises(PlanDecisionConflict):
+                    record_plan_decision(pins)
+
+    def test_tool_refusals_are_ok_false_with_recovery_guidance(self):
+        from factonio.entrypoints.agent_tools import register_tools
+        from tests.test_workstream_modes import _FakeCtx
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            calls = (("factonio_spawn_build", {"repo": "acme/sample", "workstream": ws, "title": "M", "body": "b"}),
+                     ("factonio_spawn_design", {"repo": "acme/sample", "workstream": ws}),
+                     ("factonio_start", {"repo": "acme/sample", "request": "Fix", "mode": "quick", "issue_number": 8}))
+            for name, args in calls:
+                out = json.loads(ctx.tools[name]["handler"](args))
+                self.assertFalse(out["ok"], name)
+                self.assertRegex(out["error"], "Plan approval|plan approval", name)
+                self.assertIn("Define" if name == "factonio_start" else "Needs you", out["error"], name)
+
+    def test_switching_to_auto_applies_only_the_existing_gates_and_fabricates_no_decision(self):
+        from factonio.repos import update_repo
+        from factonio.trail import query_decisions
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            update_repo("acme-sample", actor="human", plan_approval=None)  # inherit -> built-in auto
+            self.assertTrue(_build(ws)["ok"])
+            self.assertEqual([r for r in query_decisions(workstream=ws) if r["decision"] == "plan_decision"], [])
+
+    def test_card_creation_point_refuses_unstamped_or_stale_stamped_build_work(self):
+        from factonio.config.config import kanban_spawn_lock
+        from factonio.foundation.store_kanban import (CardCreationRefused, create_workstream_task, open_board,
+                                                      resolve_kanban_db_path)
+        from factonio.orchestrator.plan_decision import record_plan_decision
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+
+            def create(body: str) -> str:
+                with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board(None) as conn:
+                    return create_workstream_task(conn, title="[build] sneaky", body=body, assignee="factonio",
+                                                  created_by="factonio", workstream=ws, skills=["factonio:build"])
+
+            with self.assertRaisesRegex(CardCreationRefused, "owner reviews the plan"):
+                create("- Repository: `acme/sample`\n")
+            out = record_plan_decision(_pins(ws, "approve"))
+            with self.assertRaisesRegex(CardCreationRefused, "does not carry the current plan approval"):
+                create(core.stamp_line(("d_forged", DIGEST)))
+            self.assertTrue(create(core.stamp_line((out["decision_id"], DIGEST))))
+
+    def test_generic_kanban_create_of_factonio_build_work_is_directed_to_the_guarded_producer(self):
+        from factonio.entrypoints.agent_tools import plan_create_directive
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            for skills in (["factonio:build"], ["factonio:implement"], ["factonio:design"]):
+                verdict = plan_create_directive({"title": "x", "skills": skills, "tenant": ws})
+                self.assertEqual((verdict or {}).get("action"), "block", skills)
+                self.assertIn("factonio_spawn_build", (verdict or {})["message"])
+            self.assertIsNone(plan_create_directive({"title": "Buy milk", "tenant": "groceries"}))
+            self.assertIsNone(plan_create_directive({"title": "[define] x", "skills": ["factonio:define"],
+                                                     "tenant": ws}))
+
+
+class TestPlanDecision(unittest.TestCase):
+    def test_hold_then_request_changes_dispatches_one_revision_with_feedback_and_keeps_work_gated(self):
+        from factonio.orchestrator.plan_decision import PlanDecisionConflict, record_plan_decision
+        from factonio.orchestrator.plan_gate import PlanApprovalRequired
+
+        with _owner_home():
+            res = _defined()
+            ws = res["workstream"]
+            held = record_plan_decision(_pins(ws, "hold"))
+            self.assertIn("not paused", held["message"])
+            with self.assertRaises(PlanDecisionConflict):  # a settled presentation is decided once
+                record_plan_decision({**_pins(ws, "hold"), "request_key": _view(ws)["request_key"], "choice": "hold"})
+            self.assertEqual(_view(ws)["choices"], ["approve", "request_changes"])
+            feedback = "Use a reversible migration with a down step."
+            pins = _pins(ws, "request_changes", feedback)
+            out = record_plan_decision(pins)
+            revision = _task(out["revision_card_id"])
+            self.assertIn(feedback, revision.body)
+            self.assertIn(out["decision_id"], revision.body)
+            self.assertEqual(revision.body.count(feedback), 1)
+            with self.assertRaises(PlanDecisionConflict):  # identical replay: no second revision
+                record_plan_decision(pins)
+            self.assertEqual(_view(ws)["state"], "revision_requested")
+            with self.assertRaises(PlanApprovalRequired):
+                _build(ws)
+            # The revision returns unchanged: only another change request is offered.
+            _complete(out["revision_card_id"])
+            again = _view(ws)
+            self.assertEqual((again["state"], again["choices"], again["unchanged"]),
+                             ("pending", ["request_changes"], True))
+            with self.assertRaises(PlanDecisionConflict):
+                record_plan_decision(_pins(ws, "approve"))
+
+    def test_stale_pins_conflict_and_concurrent_submissions_record_one_decision(self):
+        import threading
+
+        from factonio.config.config import spec_file_path
+        from factonio.orchestrator.plan_decision import PlanDecisionConflict, record_plan_decision
+        from factonio.trail import query_decisions
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            stale = _pins(ws, "approve")
+            spec_file_path(ws).write_text(SPEC + "\nrevised\n", encoding="utf-8")  # same title, new bytes
+            with self.assertRaisesRegex(PlanDecisionConflict, "no longer current"):
+                record_plan_decision(stale)
+            current = _pins(ws, "approve")
+            for bad in ({"expected_run_id": current["expected_run_id"] + 1}, {"card_id": "t_other"},
+                        {"request_key": "kforged"}, {"spec_digest": DIGEST}):
+                with self.assertRaises(PlanDecisionConflict):
+                    record_plan_decision({**_pins(ws, "approve"), **bad})
+            pins, outcomes = _pins(ws, "approve"), []
+
+            def submit() -> None:
+                try:
+                    outcomes.append(record_plan_decision(pins)["decision_id"])
+                except PlanDecisionConflict:
+                    outcomes.append("conflict")
+
+            with mock.patch("factonio.config.config._ancestor_environs", return_value=[]):
+                threads = [threading.Thread(target=submit) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            self.assertEqual(sorted(o == "conflict" for o in outcomes), [False, True, True, True])
+            self.assertEqual(len([r for r in query_decisions(workstream=ws) if r["decision"] == "plan_decision"]), 1)
+
+    def test_interrupted_revision_delivery_is_completed_once_by_the_identical_retry(self):
+        from factonio.orchestrator import plan_decision as pd
+        from factonio.trail import query_decisions
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            pins = _pins(ws, "request_changes", "Split the backfill.")
+            before = _task_count()
+            with mock.patch.object(pd, "create_workstream_task", side_effect=OSError("disk full")):
+                with self.assertRaises(pd.RevisionPending) as caught:
+                    pd.record_plan_decision(pins)
+            self.assertEqual(_task_count(), before)
+            out = pd.record_plan_decision(pins)
+            self.assertEqual(out["decision_id"], caught.exception.decision_id)
+            self.assertEqual(_task_count(), before + 1)
+            with self.assertRaises(pd.PlanDecisionConflict):
+                pd.record_plan_decision(pins)
+            self.assertEqual(_task_count(), before + 1)
+            self.assertEqual(len([r for r in query_decisions(workstream=ws) if r["decision"] == "plan_decision"]), 1)
+
+    def test_workers_can_neither_decide_nor_set_the_policy(self):
+        from factonio.orchestrator.plan_decision import record_plan_decision
+        from factonio.repos import owner_only_fields_error
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            pins = _pins(ws, "approve")
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                with self.assertRaises(PermissionError):
+                    record_plan_decision(pins)
+            for value in ("auto", None, "inherit"):
+                self.assertIn("plan_approval", owner_only_fields_error({"plan_approval": value}) or "")
+            self.assertEqual(_view(ws)["state"], "pending")
+
+
+class TestPlanReviewHttp(unittest.TestCase):
+    def _client(self) -> Any:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+
+        app = FastAPI()
+        app.include_router(plugin_api.router, prefix=API)
+        return TestClient(app)
+
+    def test_lists_detail_and_post_follow_one_review(self):
+        with _owner_home() as home:
+            res = _defined(SPEC + f"\nSee {home}/secret.txt\n")
+            ws, client = res["workstream"], self._client()
+            status = client.get(f"{API}/status").json()
+            self.assertIn("plan_review", status["capabilities"])
+            detail = client.get(f"{API}/v2/workstreams/{ws}").json()
+            self.assertEqual(detail["plan_review"]["state"], "pending")
+            self.assertNotIn("Migration plan", json.dumps(detail))
+            inbox = client.get(f"{API}/v2/inbox", params={"scope": "global"}).json()
+            [item] = [i for i in inbox["items"] if i["kind"] == "plan_review"]
+            # Workstream needs, Inbox totals and the status attention agree on the one item.
+            [listed] = client.get(f"{API}/v2/workstreams").json()["workstreams"]
+            self.assertEqual(([n["kind"] for n in listed["needs"]], listed["needs_you_count"], listed["plan_review"]),
+                             (["plan_review"], 1, {"state": "pending", "spec_digest": detail["plan_review"]["spec_digest"]}))
+            self.assertEqual(detail["needs_you_count"], 1)
+            self.assertEqual(status["attention"]["need_you_count"], 1)
+            self.assertEqual(status["attention"]["preview"][0]["kind"], "plan_review")
+            self.assertNotIn("Migration plan", json.dumps(item))
+            body = client.get(f"{API}/v2/inbox/{item['id']}").json()
+            review = body["plan_review"]
+            self.assertIn("Reversible schema migration.", review["text"])
+            self.assertNotIn(str(home), json.dumps(body))
+            self.assertTrue(review["redacted"])
+            self.assertEqual([a["pins"]["choice"] for a in review["actions"]], ["approve", "request_changes", "hold"])
+            approve = review["actions"][0]
+            self.assertEqual(client.post(f"{API}/plan-decision", json={**approve["pins"]}).status_code, 422)
+            self.assertEqual(client.post(f"{API}/plan-decision",
+                                         json={**approve["pins"], "confirmed": True, "extra": 1}).status_code, 422)
+            ok = client.post(f"{API}/plan-decision", json={**approve["pins"], "confirmed": True})
+            self.assertEqual(ok.status_code, 201, ok.text)
+            self.assertEqual(ok.json()["choice"], "approve")
+            again = client.post(f"{API}/plan-decision", json={**approve["pins"], "confirmed": True})
+            self.assertEqual((again.status_code, again.json()["detail"]["code"]), (409, "conflict"))
+            self.assertEqual(client.get(f"{API}/v2/workstreams/{ws}").json()["plan_review"]["state"], "approved")
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                denied = client.post(f"{API}/plan-decision", json={"garbage": True})
+            self.assertEqual((denied.status_code, denied.json()["detail"]["code"]), (403, "forbidden"))
+
+    def test_policy_is_served_and_patched_owner_only(self):
+        with _owner_home(policy=None):
+            client = self._client()
+            repo = client.get(f"{API}/v2/repos/acme-sample").json()
+            self.assertEqual(repo["plan_approval"]["effective"], "auto")
+            self.assertEqual(repo["design_approval"]["effective"], "ask")  # independent of the plan policy
+            ok = client.patch(f"{API}/repos/acme-sample", json={"confirmed": True, "plan_approval": "ask"})
+            self.assertEqual(ok.status_code, 200, ok.text)
+            served = client.get(f"{API}/v2/repos/acme-sample").json()
+            self.assertEqual((served["plan_approval"]["effective"], served["plan_approval"]["source"]), ("ask", "repo"))
+            self.assertEqual(served["design_approval"], repo["design_approval"])
+            self.assertEqual(client.patch(f"{API}/repos/acme-sample",
+                                          json={"confirmed": True, "plan_approval": ""}).status_code, 422)
+            self.assertEqual(client.patch(f"{API}/repos/acme-sample", json={"plan_approval": "auto"}).status_code, 422)
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                denied = client.patch(f"{API}/repos/acme-sample", json={"confirmed": True, "plan_approval": None})
+            self.assertEqual(denied.status_code, 403)
+            cleared = client.patch(f"{API}/repos/acme-sample", json={"confirmed": True, "plan_approval": None})
+            self.assertEqual(cleared.status_code, 200)
+            self.assertEqual(client.get(f"{API}/v2/repos/acme-sample").json()["plan_approval"]["source"], "default")
+
+
+if __name__ == "__main__":
+    unittest.main()

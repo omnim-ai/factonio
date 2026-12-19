@@ -51,10 +51,12 @@ from .common import (
     unit_field,
     unit_line,
 )
+from ..metrics.plan_review import parse_stamp
 from ..verification.retry_assessment import ledger_open_code_ids, retry_decision_stamp_line
 from ..verification.review_correction import correction_section, mandatory_findings_stamp, parse_mandatory_findings
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
+from .plan_gate import require_admission
 from .retry_limit import guard_retry_limit
 from .verify_cards import ref_check_cwd, validate_local_branch
 
@@ -185,6 +187,12 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
         limit["fix_inventory"] + ledger + correction_section(owed)
 
 
+def _plan_evidence(plan_line: str) -> dict[str, Any]:
+    """The approved plan revision a Build was admitted on (``{}`` under plan ``auto``)."""
+    stamp = parse_stamp(plan_line)
+    return {"plan_decision_id": stamp[0], "spec_digest": stamp[1]} if stamp else {}
+
+
 def spawn_build_card(
     repo_spec: str,
     workstream: str,
@@ -279,6 +287,7 @@ def spawn_build_locked(
     from ..repos import ensure_worktrees_excluded
 
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
+    plan_line = require_admission(repo, workstream, work="Build", board=board)  # plan ask: before any side effect
     overrides, replay, decision_line, ledger_section = spawn_build_guards(workstream, board, repo, clean_unit,
                                                                           allow_closed, idempotency_key)
     slug = str(repo["slug"])
@@ -323,6 +332,7 @@ def spawn_build_locked(
         f"- Workstream: `{workstream}`\n"
         f"{unit_line(clean_unit)}"
         f"{decision_line}"
+        f"{plan_line}"
         f"- Specification: `{spec_path}`\n"
         f"{design_line}"
         f"- Default branch: `{repo.get('default_branch', 'main')}`\n"
@@ -400,6 +410,7 @@ def spawn_build_locked(
             "worktrees_excluded": worktrees_excluded,
             **unit_field(clean_unit),
             **overrides,
+            **_plan_evidence(plan_line),
         },
         result="spawned",
     )

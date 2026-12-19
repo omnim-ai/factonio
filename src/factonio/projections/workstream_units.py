@@ -194,6 +194,7 @@ class WorkstreamFacts:
     runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
+    plan: Optional[Mapping[str, Any]] = None  # `metrics.plan_review.review` of the workstream (``None``: none applies)
 
     @cached_property
     def evidence(self) -> UnitEvidence:

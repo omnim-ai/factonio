@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any, Callable, Optional
 
 from ..config.config import (
-    DESIGN_APPROVAL_POLICIES, DESIGN_PROVIDERS, MERGE_POLICIES, PUBLISH_POLICIES, RIGOR_LEVELS,
+    DESIGN_APPROVAL_POLICIES, DESIGN_PROVIDERS, MERGE_POLICIES, PLAN_APPROVAL_POLICIES, PUBLISH_POLICIES, RIGOR_LEVELS,
     resolve_default_max_retries, strict_gate_verify_on_ci, strict_generated_rebuild_command, strict_merge_method,
     strict_overlap_rebase_policy,
 )
@@ -25,6 +25,7 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "default_branch",
     "design_provider",
     "design_approval",
+    "plan_approval",
     "default_rigor",
     "gate_verify_on_ci",
     "overlap_rebase_policy",
@@ -37,7 +38,7 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
 # worker-profile CLI runs refuse them. Every other EDITABLE_REPO_FIELDS entry stays agent-editable.
 OWNER_ONLY_REPO_FIELDS: frozenset[str] = frozenset({
     "merge_policy", "publish_policy", "generated_rebuild_command", "gate_verify_on_ci", "overlap_rebase_policy",
-    "default_rigor", "design_approval", *REPO_OPT_IN_FIELDS, SPECIALIST_POLICY_FIELD,
+    "default_rigor", "design_approval", "plan_approval", *REPO_OPT_IN_FIELDS, SPECIALIST_POLICY_FIELD,
 })
 AGENT_EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "merge_method", "max_retries", "default_branch", "design_provider",
@@ -61,8 +62,8 @@ def owner_only_fields_error(fields: Any) -> Optional[str]:
 # Fields whose `None` (inherit) value removes the per-repo override instead of storing null.
 CLEARABLE_REPO_FIELDS = frozenset(
     {
-        "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "overlap_rebase_policy",
-        "generated_rebuild_command", "merge_method",
+        "design_provider", "design_approval", "plan_approval", "default_rigor", "gate_verify_on_ci",
+        "overlap_rebase_policy", "generated_rebuild_command", "merge_method",
     }
 )
 
@@ -145,6 +146,20 @@ def validate_overlap_rebase_policy_override(value: Any) -> Optional[str]:
     return strict_overlap_rebase_policy(value, source="overlap_rebase_policy")
 
 
+def validate_plan_approval_override(value: Any) -> Optional[str]:
+    """Validate a per-repo ``plan_approval``; ``None`` (or ``"inherit"``) clears the override.
+
+    ``""``, ``"default"``, non-strings and unknown policies raise ``ValueError``: a blank form field never silently
+    drops the owner's plan review.
+    """
+    if value is None or (isinstance(value, str) and value.strip().lower() == "inherit"):
+        return None
+    if isinstance(value, str) and value.strip().lower() in PLAN_APPROVAL_POLICIES:
+        return value.strip().lower()
+    raise ValueError(f"plan_approval must be one of {', '.join(PLAN_APPROVAL_POLICIES)} (or 'inherit'/null to use the "
+                     f"global default); got {value!r}")
+
+
 def validate_merge_method_override(value: Any) -> Optional[str]:
     """Validate a per-repo ``merge_method``; ``None`` (or ``"inherit"``) clears the override.
 
@@ -174,6 +189,7 @@ _FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "default_branch": validate_default_branch,
     "design_provider": lambda v: validate_design_override("design_provider", v, DESIGN_PROVIDERS),
     "design_approval": lambda v: validate_design_override("design_approval", v, DESIGN_APPROVAL_POLICIES),
+    "plan_approval": validate_plan_approval_override,
     "default_rigor": _validate_rigor_override,
     "gate_verify_on_ci": validate_gate_verify_on_ci_override,
     "overlap_rebase_policy": validate_overlap_rebase_policy_override,

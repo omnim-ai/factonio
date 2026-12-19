@@ -22,6 +22,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.config import config  # noqa: E402
+from factonio.config.config.plan import resolve_plan_approval  # noqa: E402
 from factonio.foundation.validators import effective_opt_ins, validate_opt_in  # noqa: E402
 from factonio.foundation.vocabulary import REPO_OPT_IN_FIELDS  # noqa: E402
 from factonio.projections import memo  # noqa: E402
@@ -96,6 +97,11 @@ VALUES = (ABSENT, "ask", "auto", " AUTO ", "squash", "rebase", "always", "never"
           "standard", "high", "inherit", "hermes", "claude-design", "off", "", "bogus", None, 0, 3, True)
 
 
+def _plan_effective(entry: dict[str, Any]) -> Any:
+    effective, source = resolve_plan_approval(entry)
+    return ABSENT if source == "invalid" else effective
+
+
 def _config_effective(name: str, entry: dict[str, Any]) -> Any:
     resolvers: dict[str, Callable[[], Any]] = {
         "merge_policy": lambda: config.resolve_merge_policy(repo=entry),
@@ -107,6 +113,8 @@ def _config_effective(name: str, entry: dict[str, Any]) -> Any:
         "default_rigor": lambda: config.resolve_rigor(repo_slug="acme"),
         "design_provider": lambda: config.resolve_design_provider(repo_slug="acme")["effective"],
         "design_approval": lambda: config.resolve_design_provider(repo_slug="acme")["approval"],
+        # Plan approval never raises: an invalid level resolves to `ask` with source `invalid` (here: ABSENT).
+        "plan_approval": lambda: _plan_effective(entry),
         # Owner-only opt-ins have no global level: the strict validator over the stored value, else `off`.
         **{field: (lambda f=field: validate_opt_in(entry[f], source=f) if f in entry else "off")
            for field in REPO_OPT_IN_FIELDS},

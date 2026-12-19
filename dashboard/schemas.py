@@ -38,6 +38,7 @@ __all__ = [
     "InterventionCommentV2", "InterventionClosedV2", "InterventionPriorDecisionV2", "InterventionPriorV2",
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
+    "PlanReviewSummaryV2", "PlanReviewDetailV2", "PlanDecisionResponseV2",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -83,7 +84,7 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
 
 
 InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
-                      "publish_change", "audit_finding", "specialist_rejection", "retry_limit_decision"]
+                      "publish_change", "audit_finding", "specialist_rejection", "retry_limit_decision", "plan_review"]
 InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
@@ -176,8 +177,9 @@ class ActionV2(_Wire):
 
 class V2ErrorDetail(_Wire):
     code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable", "busy", "not_recheckable",
-                  "stale_snapshot"]
+                  "stale_snapshot", "revision_pending"]
     message: str
+    decision_id: Optional[str] = None  # ``revision_pending`` only: the recorded decision whose revision to complete
 
 
 class V2Error(_Wire):
@@ -266,11 +268,11 @@ class _PolicyFieldsV2(_Wire):
     merge_policy: PolicyFieldV2; merge_method: PolicyFieldV2; publish_policy: PolicyFieldV2
     max_retries: PolicyFieldV2; gate_verify_on_ci: PolicyFieldV2; overlap_rebase_policy: PolicyFieldV2
     default_rigor: PolicyFieldV2; design_provider: PolicyFieldV2; design_approval: PolicyFieldV2
-    o11y_check: PolicyFieldV2; flag_audit: PolicyFieldV2
+    o11y_check: PolicyFieldV2; flag_audit: PolicyFieldV2; plan_approval: PolicyFieldV2  # owner plan review (#472)
 
     @model_validator(mode="after")
     def _never_auto_by_fallback(self) -> "_PolicyFieldsV2":
-        for name in ("merge_policy", "publish_policy", "design_approval"):
+        for name in ("merge_policy", "publish_policy", "design_approval", "plan_approval"):
             field = getattr(self, name)
             if field.effective not in ("ask", "auto") or (field.source == "invalid" and field.effective != "ask"):
                 raise ValueError(f"{name} must resolve to ask or auto, and to ask when invalid")
@@ -494,7 +496,7 @@ WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
     from dashboard.schemas_history import (CardV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2,
-                                           RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
+                                           PlanDecisionResponseV2, PlanReviewDetailV2, PlanReviewSummaryV2, RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
     from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueReasonV2, _check_dependencies
@@ -658,6 +660,7 @@ class _WorkstreamFieldsV2(_Wire):
     framing_steps: list[FramingStepV2]  # exactly Define, then Design
     paused: Optional[bool]  # null: the pause state cannot be established (offer neither Pause nor Resume)
     dependency_plan: Optional[DependencyPlanV2] = None  # null: no usable Task DAG or ambiguous matching; absent: older backend
+    plan_review: Optional[PlanReviewSummaryV2] = None  # null: no owner plan review applies; absent: older backend
 
     @model_validator(mode="after")
     def _workstream_consistent(self) -> "_WorkstreamFieldsV2":
@@ -923,6 +926,7 @@ class InboxItemV2(_Wire):
     in_session: Optional[bool]  # with `focus_session` only: the item is in that chat session's inbox
     intervention: Optional[InterventionV2] = None  # absent from an older backend
     reason: Optional[str] = None  # needs-you lane only: one line (<= 80 chars) from structured facts, never worker text
+    plan_review: Optional[PlanReviewSummaryV2] = None  # a ``plan_review`` item's presented review (never its text)
 
     _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
     _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))
@@ -979,6 +983,7 @@ class InterventionDetailResponse(_Wire):
     evidence: list[InterventionEvidenceV2]; runs: list[InterventionRunV2]; meta: InterventionMetaV2; version: str
     comments: list[InterventionCommentV2] = Field(max_length=50); comments_total: int = Field(ge=0)
     prior: list[InterventionPriorV2] = Field(max_length=20); prior_total: int = Field(ge=0); prior_next: Optional[str]; request_key: Optional[str] = None
+    plan_review: Optional[PlanReviewDetailV2] = None  # a ``plan_review`` item only: the whole public plan and choices
 
 
 class V2RefreshResponse(_Wire):

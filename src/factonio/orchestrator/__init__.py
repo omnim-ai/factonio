@@ -138,6 +138,7 @@ from .common import (
 )
 from .contracts import IMPL_PREFLIGHT_COMMANDS, FormalContractEntry
 from .design import spawn_design_card
+from .plan_decision import record_plan_decision as record_plan_decision
 from .guards import workstream_closure_status
 from .panel import detail_pause_fields, evaluate_verification_panel, listed_paused, pause_fields, workstream_status
 from .pause_actions import pause_workstream

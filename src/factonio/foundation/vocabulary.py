@@ -25,6 +25,9 @@ DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
 # Read-only aliases accepted from older saved settings; legacy `auto` resolves to `hermes` without probing.
 LEGACY_DESIGN_PROVIDERS: tuple[str, ...] = ("auto",)
 DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
+# Owner-only plan review after Define (#472): `ask` gates Design and Build on the owner's approval; absent is `auto`.
+PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
+PLAN_MAX_BYTES = 1 << 20  # a larger `spec.md` is no plan input: a plan is served whole, never as a clipped prefix
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")

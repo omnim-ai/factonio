@@ -29,7 +29,7 @@ from ..harness import (
 )
 from ..repos.issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
 from ..metrics import capture_metrics_snapshot
-from ..orchestrator import define_guardrails, spawn_build_card
+from ..orchestrator import define_guardrails, plan_gate, spawn_build_card
 from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
 from ..repos import inspect_change_gate, inspect_stack_gate, land_change, publish_pr, restack_pr, restack_stack
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
@@ -511,6 +511,16 @@ def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
         'kanban_block with kind "needs_input" and reason "workstream_paused: <branch>@<sha>".')}
 
 
+def plan_create_directive(args: Any) -> Optional[dict[str, Any]]:
+    """Block a generic ``kanban_create`` of Factonio Build / Design work that bypasses the plan gate
+    (`plan_gate.generic_create_refusal`); any error blocks."""
+    try:
+        refusal = plan_gate.generic_create_refusal(args, resolve_env_workstream())
+    except Exception as exc:
+        refusal = f"the plan approval guard failed closed: {scrub_public(str(exc))}."
+    return None if refusal is None else {"action": "block", "message": f"BLOCKED: {refusal}"}
+
+
 def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]:
     """The ``pre_tool_call`` hook ``register`` binds to ``ctx`` (fast ``None`` for non-gated tools)."""
 
@@ -529,6 +539,8 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
             return handoff
         if tool_name in COMPLETION_BARRIER_TOOLS:
             return completion_directive(ctx, tool_name, args)
+        if tool_name == "kanban_create":
+            return plan_create_directive(args)
         return None
 
     return pre_tool_call

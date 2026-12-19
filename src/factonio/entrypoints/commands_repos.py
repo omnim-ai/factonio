@@ -86,6 +86,8 @@ _POLICY_HELP = "Publish Policy: 'ask' keeps each Unit on a verified local branch
 _MERGE_METHOD_HELP = "Merge method `gh pr merge` uses at the Merge Gate (default: settings.default_merge_method)"
 
 
+_PLAN_HELP = ("Owner-only plan approval after Define: 'ask' holds Design and every new Build until the owner approves the "
+              "reviewed plan revision; 'auto' (the default) needs no plan decision")
 _O11Y_HELP = "Owner-only opt-in for o11y_check, stored per Repository for future `harness audit` gap gating (default: off)."
 _FLAG_AUDIT_HELP = "Owner-only opt-in for flag_audit, stored per Repository for future `harness audit` gap gating (default: off)."
 
@@ -160,6 +162,7 @@ def build_add_parser(p: Any) -> Any:
     p.add_argument(
         "--overlap-rebase-policy", default=None, metavar="{strict,conflicts_only}", help=_OVERLAP_HELP + ".",
     )
+    p.add_argument("--plan-approval", choices=["ask", "auto"], default=None, help=_PLAN_HELP + ".")
     p.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=GATE_CI_HELP)
     p.add_argument("--generated-rebuild-command", default=None, metavar="CMD", help=_REBUILD_HELP + ".")
@@ -206,6 +209,12 @@ def build_update_parser(p: Any) -> Any:
         help="Design approval override ('inherit' clears it to use the global default).",
     )
     p.add_argument(
+        "--plan-approval",
+        choices=["ask", "auto", "inherit"],
+        default=None,
+        help=_PLAN_HELP + " ('inherit' clears it to use the global default).",
+    )
+    p.add_argument(
         "--default-rigor",
         choices=["standard", "high", "inherit"],
         default=None,
@@ -234,8 +243,8 @@ def build_update_parser(p: Any) -> Any:
 
 UPDATE_FIELDS = (
     "merge_policy", "merge_method", "publish_policy", "default_branch",
-    "design_provider", "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
-    *REPO_OPT_IN_FIELDS,
+    "design_provider", "design_approval", "plan_approval", "default_rigor", "overlap_rebase_policy",
+    "gate_verify_on_ci", *REPO_OPT_IN_FIELDS,
 )
 
 
@@ -264,6 +273,7 @@ def _repo_tags(r: dict[str, Any]) -> list[str]:
     for key, label in (
         ("design_provider", "design"),
         ("design_approval", "design_approval"),
+        ("plan_approval", "plan_approval"),
         ("default_rigor", "rigor"),
         ("overlap_rebase_policy", "overlap_rebase"),
     ):

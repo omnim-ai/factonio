@@ -14,7 +14,7 @@ CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
-    "recheck_blocker", "record_retry_decision",
+    "recheck_blocker", "record_retry_decision", "record_plan_decision",
 )
 WHY_MAX_LENGTH = 4000
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
@@ -242,3 +242,19 @@ def record_retry_decision_action(*, repo: str, workstream: str, unit: Optional[s
     out = action("record_retry_decision", label, consequence, "/retry-decision", pins=pins,
                  disabled_reason=disabled_reason)
     return {**out, "pins": pins}
+
+
+PLAN_FEEDBACK_MAX = 4000  # `metrics.plan_review.FEEDBACK_MAX`
+
+
+def record_plan_decision_action(*, repo: str, workstream: str, card_id: str, expected_run_id: int, spec_digest: str,
+                                request_key: str, choice: str, label: str, consequence: str,
+                                disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """The owner's plan ``choice`` on exactly one presented review (`POST /plan-decision`): no confirmation step (one
+    explicit click); ``request_changes`` alone takes the owner's ``feedback``."""
+    inputs = [text_input("feedback", "What should change", multiline=True, max_length=PLAN_FEEDBACK_MAX)] \
+        if choice == "request_changes" else []
+    return action("record_plan_decision", label, consequence, "/plan-decision",
+                  pins={"repo": repo, "workstream": workstream, "card_id": card_id, "expected_run_id": expected_run_id,
+                        "spec_digest": spec_digest, "request_key": request_key, "choice": choice},
+                  inputs=inputs, confirmation="none", disabled_reason=disabled_reason)

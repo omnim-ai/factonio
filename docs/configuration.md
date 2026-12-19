@@ -97,6 +97,7 @@ hermes factonio update owner/repo --publish-policy ask   # verify locally, publi
 hermes factonio update owner-repo --default-branch develop
 hermes factonio update owner/repo --design-provider hermes --design-approval auto
 hermes factonio update owner/repo --design-provider inherit   # revert to global default
+hermes factonio update owner/repo --plan-approval ask   # review each Define plan before Design or Build (default auto)
 hermes factonio update owner/repo --overlap-rebase-policy conflicts_only   # Merge Gate allows GitHub-MERGEABLE trunk overlap
 hermes factonio update owner/repo --o11y-check on --flag-audit on   # owner-only opt-ins (default off)
 hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an alias
@@ -104,7 +105,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 - Also `factonio_update_repo` from chat, or `/factonio` (`PATCH /api/plugins/factonio/repos/<slug>`, which requires `"confirmed": true`).
 - Each update appends an immutable `update_repo` row to `trail.db` with the changed fields and the actor (`human` Dashboard, `cli`, `orchestrator` agent tool).
-- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check`, `flag_audit` and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not.
+- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `plan_approval`, `o11y_check`, `flag_audit` and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not.
 - **Retry limits:** only `--max-retries N` / `max_retries` (an integer `>= 1`) on `add`, `update` / `edit`, `factonio_add_repo`, `factonio_update_repo` and `PATCH /repos/{slug}`, persisted as `max_retries` in `repos.json`.
 - The default is the global `default_max_retries` (3) Retries (re-runs) per Unit (scoped task) after a rejected Verdict (check result), CI failure, crash or timeout.
 - The retired `--max-fix-rounds` / `max_fix_rounds` input and invalid values fail closed with no write (CLI exit `2` / `1`, tool `ok: false`, HTTP `422`).

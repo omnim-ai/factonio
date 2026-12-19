@@ -15,6 +15,7 @@ Canonical domain terms and pipeline boundaries are enforced in `vocabulary.py` a
 Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](https://factonio.omnim.ai/docs/learn/how-factonio-works/#the-four-phases) explains each Phase, Specification, Acceptance Contract, Holdout, Unit, Card and Change.
 
 1. **Define (`factonio:define`)** writes the **Specification** `spec.md` (criteria, plan, Unit DAG), the public **Acceptance Contract** `acceptance.md` and hidden prose **Holdouts** in `holdout/`.
+   - `plan_approval: ask` holds Design and every new Build until you approve that exact plan revision from Needs you (Approve plan, Request changes, Hold). `auto` (default) does not. Request changes sends your feedback to one Define revision. A new Define run or a changed `spec.md` needs a fresh review. Under `ask`, `--mode quick` and `--skip-define` are refused: start with Define. Plan approval never approves Design, waives Verify or permits a push or landing.
 2. **Design, optional (`factonio:design`)** runs for UI (`has_ui: true` or on request). `design_provider: hermes` (default) builds HTML/CSS previews, `claude-design` uses the `claude` CLI, `design_provider: off` skips it.
    - `design_approval: ask` (default) waits for you before Build, `design_approval: auto` does not.
    - Design delivers the smallest design you can approve and Build can implement without guessing: a binding `DESIGN.md`, self-contained HTML previews and rendered screenshots, scaled to the change.

@@ -65,6 +65,8 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("approve_design", "Design approved", "human", "key", ("design_approved",)),
     DecisionType("request_design_revision", "Design revision requested", "human", "key",
                  ("design_revision_requested",)),
+    DecisionType("plan_decision", "Plan decision", "human", "key"),
+    DecisionType("spawn_plan_revision", "Plan revision spawned", "lifecycle", "routine"),
     DecisionType("countersign_rejection", "Rejection countersigned", "human", "attention"),
     DecisionType("journey_contract_acceptance", "Journey loosening accepted", "human", "attention"),
     DecisionType("harness_approval", "Harness approval", "human", "key"),
@@ -86,7 +88,7 @@ RESULTS: tuple[tuple[str, str], ...] = (
     ("reject", "bad"), ("fail", "bad"), ("blocked", "bad"), ("refused", "bad"), ("error", "bad"),
     ("stalled", "bad"), ("dead_worker", "bad"), ("stop_the_line", "bad"), ("fix_incomplete", "bad"),
     ("no_winner", "bad"), ("proof_failed", "bad"), ("product_regression", "bad"), ("conflict", "bad"),
-    ("changes_requested", "bad"),
+    ("changes_requested", "bad"), ("held", "warn"),
     ("inconclusive", "warn"), ("escalated", "warn"), ("needs_input", "warn"), ("pending", "warn"),
     ("pivot", "warn"), ("escape", "warn"), ("flaky", "warn"), ("not_reproduced", "warn"), ("tie", "warn"),
     ("harness_gap", "warn"), ("doc_drift", "warn"), ("revoked", "warn"), ("abandoned", "warn"),
@@ -114,6 +116,7 @@ INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("reply_blocked", "Blocked card"), ("review_rejection", "Rejected"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
     ("specialist_rejection", "Specialist rejection"), ("retry_limit_decision", "Retry-limit decision"),
+    ("plan_review", "Review plan"),
 )
 MERGE_STATES: tuple[tuple[str, str], ...] = (  # a unit's served ``merge_state`` (`workstream_units.merge_state`)
     ("not_started", "Not started"), ("checking", "Checking"), ("held", "Held"), ("ready", "Ready to merge"),

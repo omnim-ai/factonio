@@ -6,6 +6,7 @@ reads one card's detail facts (`GET /v2/inbox/{item_id}` only; never on a list r
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -13,9 +14,12 @@ import stat
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
+from ..config import config
 from ..foundation.git_storage import symlink_free
+from ..metrics.plan_facts import load_one
 from ..foundation.store_kanban import chunked_in_query, read_snapshot, table_columns
 from ..trail.store import read_trail_snapshot
+from . import plan_review
 from .interventions import BOUND_DECISIONS, COMMENT_MAX_BYTES, DETAIL_EVENT_KINDS, LOADED_DECISIONS, detail
 from .watermark import (
     STORE_UNAVAILABLE,
@@ -239,9 +243,11 @@ def _card_decisions(tconn: Optional[sqlite3.Connection], card_id: str, registry:
             for row_id, ts, decision, actor, why, result, raw, superseded in rows]
 
 
-def _card_facts(card_id: Optional[str], registry: Mapping[str, Any]) -> tuple[Optional[dict[str, Any]], Watermark]:
+def _card_facts(card_id: Optional[str], registry: Mapping[str, Any], plan_of: Optional[str] = None,
+                roots: Sequence[str] = ()) -> tuple[Optional[dict[str, Any]], Watermark]:
     """``(facts of card_id or None, the watermark they were read at)`` through one `kanban.db` and one `trail.db`
-    connection inside one read snapshot each; free text unredacted (the pure core's line policy withholds it)."""
+    connection inside one read snapshot each; free text unredacted (the pure core's line policy withholds it).
+    ``plan_of`` (a ``plan_review`` item's workstream) adds its ``plan`` (`metrics.plan_facts.load_one`) from the same reads."""
     identities = store_identities()
     with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
         mark = watermark_on(kconn, tconn, identities)
@@ -249,7 +255,23 @@ def _card_facts(card_id: Optional[str], registry: Mapping[str, Any]) -> tuple[Op
             return None, mark
         facts = _card_rows(kconn, card_id)
         facts["rows"] = _card_decisions(tconn, card_id, registry)
+        if plan_of is not None:
+            facts["plan"] = load_one(kconn, tconn, plan_of, registry, config.read_plugin_settings_strict(),
+                                     plan_review.presenter(roots))
         return facts, mark
+
+
+def _with_plan(body: dict[str, Any], item: Mapping[str, Any], facts: Mapping[str, Any], roots: Sequence[str]
+               ) -> Optional[dict[str, Any]]:
+    """``body`` with the ``plan_review`` of a ``plan_review`` item, ``None`` when the plan just read is not the one
+    the item presents (its request key binds the revision, its Specification bytes and its governing decision)."""
+    plan_facts, view, text = facts["plan"]
+    if view is None or view["request_key"] != (item.get("intervention") or {}).get("request_key"):
+        return None
+    out = {**body, "plan_review": plan_review.detail_block(plan_facts, view, text, roots, config.in_worker_context())}
+    out.pop("version")
+    digest = hashlib.sha256(json.dumps(out, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    return {**out, "version": f"d{digest}"}
 
 
 def load_detail(item_id: str, load_items: Callable[[], Sequence[Mapping[str, Any]]], registry: Mapping[str, Any],
@@ -266,12 +288,19 @@ def load_detail(item_id: str, load_items: Callable[[], Sequence[Mapping[str, Any
             item = next((i for i in load_items() if i.get("id") == item_id), None)
             if item is None:
                 return None
+            plan_of = item.get("workstream") if item.get("kind") == "plan_review" else None
             try:
-                facts, after = _card_facts(item.get("card_id"), registry)
+                facts, after = _card_facts(item.get("card_id"), registry, plan_of, roots)
             except StoreChangedError:
                 continue
-            if after == before:
-                return detail(item, facts, roots, decisions_before, prior_before)
+            if after != before:
+                continue
+            body = detail(item, facts, roots, decisions_before, prior_before)
+            if plan_of is None:
+                return body
+            served = _with_plan(body, item, facts or {}, roots) if facts and "plan" in facts else None
+            if served is not None:  # else the file changed since the list read: read both again
+                return served
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     raise StoreUnavailableError(STORE_UNAVAILABLE)

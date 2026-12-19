@@ -420,6 +420,7 @@ def add_repo(
     default_branch: Optional[str] = None,
     design_provider: Any = _UNSET,
     design_approval: Any = _UNSET,
+    plan_approval: Any = _UNSET,
     publish_policy: Any = _UNSET,
     gate_verify_on_ci: Any = _UNSET,
     overlap_rebase_policy: Any = _UNSET,
@@ -467,6 +468,7 @@ def add_repo(
     design_updates: dict[str, Any] = dict(_resolve_design_updates(design_provider, design_approval))
     design_updates.update(_validate_editable_fields({
         k: v for k, v in (
+            ("plan_approval", plan_approval),
             ("gate_verify_on_ci", gate_verify_on_ci),
             ("overlap_rebase_policy", overlap_rebase_policy),
             ("generated_rebuild_command", generated_rebuild_command),
@@ -587,6 +589,7 @@ def update_repo(
     default_branch: Any = _UNSET,
     design_provider: Any = _UNSET,
     design_approval: Any = _UNSET,
+    plan_approval: Any = _UNSET,
     default_rigor: Any = _UNSET,
     publish_policy: Any = _UNSET,
     gate_verify_on_ci: Any = _UNSET,
@@ -607,7 +610,7 @@ def update_repo(
     ``plugin-data/factonio/repos.json``. Passing ``None``/``""``/``"inherit"``/``"default"`` for
     ``design_provider``, ``design_approval`` or ``default_rigor`` removes the per-repo override so
     the global default applies; ``gate_verify_on_ci``, ``overlap_rebase_policy`` and ``merge_method`` clear only
-    on ``None`` / ``"inherit"`` (``""`` raises); ``generated_rebuild_command`` clears only on ``None``; the
+    on ``None`` / ``"inherit"`` (``""`` raises), as does the owner-only ``plan_approval``; ``generated_rebuild_command`` clears only on ``None``; the
     owner-only opt-ins ``o11y_check`` / ``flag_audit`` never clear (only ``off`` / ``on``; ``None`` raises).
 
     Every successful write appends one immutable ``update_repo`` `trail.db` row naming the changed fields and
@@ -625,6 +628,7 @@ def update_repo(
         "default_branch": default_branch,
         "design_provider": design_provider,
         "design_approval": design_approval,
+        "plan_approval": plan_approval,
         "default_rigor": default_rigor,
         "gate_verify_on_ci": gate_verify_on_ci,
         "overlap_rebase_policy": overlap_rebase_policy,

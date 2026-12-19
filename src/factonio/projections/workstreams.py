@@ -26,12 +26,11 @@ from typing import Any, Hashable, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
 from ..config import config
-from ..foundation.store_kanban import (
-    read_snapshot,
-    resolve_kanban_db_path,
-)
+from ..foundation.store_kanban import read_snapshot, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
+from ..metrics.plan_facts import load_plan_facts
+from ..metrics.plan_review import review as review_plan
 from ..metrics.workstream_summary import (
     change_lifecycle,
     chrono_key,
@@ -48,7 +47,7 @@ from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..trail import receipt_history_from_trail
 from . import actions as actions, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, store, taxonomy
-from . import unit_history
+from . import plan_review, unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .workstream_reads import load_retry_inputs, load_runs as _runs, start_whys as _start_whys
@@ -122,14 +121,8 @@ from .workstream_units import (
     workstream_title,
 )
 from .workstream_actions import (
-    design_actions,
-    land_block_reason as land_block_reason,
-    max_rounds as max_rounds,
-    retry_reason as retry_reason,
-    retry_round as retry_round,
-    retry_view,
-    unit_actions,
-    unit_policy,
+    design_actions, land_block_reason as land_block_reason, max_rounds as max_rounds, retry_reason as retry_reason,
+    retry_round as retry_round, retry_view, unit_actions, unit_policy,
 )
 
 
@@ -214,7 +207,7 @@ def is_active(cards: Sequence[Card], closed: bool) -> bool:
 
 
 NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_change", "land_change",
-                                    "review_rejection", "specialist_rejection", "retry_limit_decision")  # live human gates only; an audit finding is never one
+                                    "review_rejection", "specialist_rejection", "retry_limit_decision", "plan_review")  # live human gates only; an audit finding is never one
 
 
 def workstream_status(summary: Mapping[str, Any], units: Sequence[Mapping[str, Any]], needs: Mapping[str, int]) -> str:
@@ -449,7 +442,10 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r), *(v["actions"] if v else ())]}
         for u, r, v in zip(reviewed, rounds, retry, strict=True)]
     closed = summary["closed"] is True
-    needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
+    plan = plan_review.attention_fact(facts.plan, next((epoch_ms(c.get("created_at")) for c in facts.cards if (
+        facts.plan or {}).get("card_id") == str(c.get("id"))), None))
+    needs = {**needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates")),
+             "plan_review": int(plan is not None and not closed)}
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
     amends = retry_limit.amendment_ids(facts.retry)  # a stamped Define amendment is its Unit's, not a framing step
@@ -473,6 +469,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "audit_count": len(facts.audit),
         "latest_activity_ms": epoch_ms(summary["latest_activity_at"]), "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version, "paused": None, "pause": None,  # served per request (`workstream_pause.with_pause`)
+        "plan_review": plan_review.summary(facts.plan),
         "arenas": detail_arenas,
         "framing_cards": [card_view(c, facts.attempts, facts.host_roots) for c in framing_raw],
         "actions": design_actions(facts, rows), "human_decision_count": facts.human_decisions,
@@ -481,7 +478,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
-    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items}
+    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items, "plan": plan}
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
@@ -500,7 +497,7 @@ def _framing_raw(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]])
 SUMMARY_KEYS: tuple[str, ...] = (
     "workstream", "title", "repo", "mode", "status", "status_label", "status_reason", "tone", "framing", "planned_units", "done_units",
     "running_count", "needs_you_count", "active", "audit_count", "latest_activity_ms", "created_ms", "version",
-    "human_decision_count", "framing_steps", "paused", "dependency_plan",
+    "human_decision_count", "framing_steps", "paused", "dependency_plan", "plan_review",
 )
 
 
@@ -739,6 +736,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         by_ws.setdefault(card.get("workstream"), []).append(card)
     receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
+    plans = load_plan_facts(kconn, tconn, names, registry, config.read_plugin_settings_strict(), specs or {},
+                            plan_review.presenter(roots))
     humans = ledger.human_counts_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
         ws, {}).get("repo"), policies) for ws in names})
@@ -756,7 +755,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                                                    index=index)
             if reviewed is not None:
                 reviewed[ws] = done
-            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0]))
+            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0],
+                                           plan=review_plan(plans[ws])))
     return out
 
 

@@ -4,7 +4,6 @@ their persistence (`store`): a restarted process seeds both under the exact vers
 
 from __future__ import annotations
 
-import hashlib
 import os
 import threading
 from pathlib import Path
@@ -13,8 +12,7 @@ from typing import Any, Callable, Hashable, Mapping, NamedTuple, Optional, Seque
 
 from .. import summaries, trail
 from ..arena.arena.manifests import runs_root, safe_workstream
-from ..foundation.confined_fs import read_confined
-from ..foundation.store_kanban import get_root_hermes_home_path
+from ..config.config.plan import SPEC_MAX_BYTES as SPEC_MAX_BYTES, spec_input as _spec_input
 from . import memo, store
 from .store_codec import Entry, Header
 from .watermark import read_fingerprints
@@ -112,27 +110,10 @@ def project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Map
     return views
 
 
-SPEC_MAX_BYTES = 1 << 20  # a larger `spec.md` is no plan input (the plan is never read from a clipped prefix)
-
-
 def spec_input(name: str) -> tuple[Optional[str], str]:
-    """``(text, token)`` of the workstream's own `runs/<workstream>/spec.md`: one regular file reached from the root
-    Hermes home without following any symlinked component (`plugin-data`, `runs` and the run directory included) and
-    read whole; ``text`` is ``None`` (no plan input) when it is missing, not regular, over `SPEC_MAX_BYTES`, not
-    UTF-8 or holds a NUL. ``token`` (the bytes' SHA-256, else ``absent``) joins the workstream's memo base, so a
-    spec-only change or removal re-projects that view alone, on the next read and after a restart."""
-    try:
-        if safe_workstream(name) != name:
-            return None, "absent"
-        home = get_root_hermes_home_path()
-        raw = read_confined(home, (runs_root() / name / "spec.md").relative_to(home).as_posix(), SPEC_MAX_BYTES + 1)
-    except (OSError, ValueError):
-        return None, "absent"
-    try:
-        text: Optional[str] = raw.decode("utf-8") if len(raw) <= SPEC_MAX_BYTES and b"\0" not in raw else None
-    except UnicodeDecodeError:
-        text = None
-    return text, hashlib.sha256(raw).hexdigest()
+    """`config.config.plan.spec_input`: ``token`` joins the workstream's memo base, so a spec-only change or removal
+    re-projects that view alone, on the next read and after a restart."""
+    return _spec_input(name)
 
 
 def spec_inputs(names: Sequence[str]) -> dict[str, tuple[Optional[str], str]]:

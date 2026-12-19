@@ -251,6 +251,15 @@ class TestWorkerContextRefusal(unittest.TestCase):
             self.assertEqual(_tree(h.data), before)
             self.assertFalse((h.data / "trail.db").exists())
 
+    def test_a_worker_marker_refuses_plan_approval_writes_with_zero_mutations(self) -> None:
+        with _hermes() as h:
+            before = (_tree(h.data), _tree(h.repo))
+            for argv in (("update", h.slug, "--plan-approval", "ask"), ("edit", h.slug, "--plan-approval", "inherit")):
+                code, res = h.run(*argv, HERMES_KANBAN_TASK="t_probe")
+                self.assertEqual((code, res["ok"]), (1, False), (argv, res))
+                self.assertIn("plan_approval", res["error"], argv)
+            self.assertEqual((_tree(h.data), _tree(h.repo)), before)
+
     def test_ci_never_skips_the_owner_context_flows(self) -> None:
         ci = (PLUGIN_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn('FACTONIO_REQUIRE_OWNER_CLI_TESTS: "1"', ci)
@@ -297,6 +306,24 @@ class TestOwnerContextCli(unittest.TestCase):
                              [(res["decision_id"], "cli", "No more units planned")])
             code, missing = h.run("done", "acme-svc-none")
             self.assertEqual((code, missing["ok"], missing["not_found"]), (1, False, True), missing)
+
+    def test_plan_approval_ask_directs_direct_builds_to_define(self) -> None:
+        with _hermes() as h:
+            code, res = h.run("update", h.slug, "--plan-approval", "ask")
+            self.assertEqual((code, res["ok"]), (0, True), res)
+            for extra in (("--mode", "quick"), ("--skip-define",)):
+                code, res = h.run("start", h.slug, "Migration", "--issue", "47", *extra)
+                self.assertEqual((code, res["ok"]), (1, False), (extra, res))
+                self.assertIn("plan approval", res["error"].lower(), extra)
+                self.assertIn("Define", res["error"], extra)
+            init = "from hermes_cli.kanban_db_connect import connect_closing\nwith connect_closing():\n    pass\n"
+            subprocess.run([sys.executable, "-c", init], env=h.env(), timeout=CLI_TIMEOUT, check=True)  # a board
+            code, res = h.run("start", h.slug, "Migration", "--issue", "47")
+            self.assertEqual((code, res.get("phase")), (0, "define"), res)
+            code, res = h.run("edit", h.slug, "--plan-approval", "inherit")
+            self.assertEqual(code, 0, res)
+            code, listed = h.run("list")
+            self.assertNotIn("plan_approval", listed["repos"][h.slug], listed)
 
     def test_specialist_policy_set_list_and_remove(self) -> None:
         with _hermes() as h:

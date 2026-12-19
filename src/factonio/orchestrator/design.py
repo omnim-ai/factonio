@@ -26,6 +26,7 @@ from ..trail import record_transition
 from ..foundation.validators import validate_workstream_slug
 from .common import facade, phase_model_kwargs, strict_flag
 from .guards import guard_closed_workstream
+from .plan_gate import require_admission
 
 
 def _provider_instruction(provider: str, design_dir: Any) -> str:
@@ -71,6 +72,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
                         board: Optional[str], idempotency_key: Optional[str], allow_closed: bool) -> dict[str, Any]:
     """`spawn_design_card` under `kanban_spawn_lock`: an idempotent replay skips the closed-workstream refusal."""
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before skip_design is recorded
+    plan_line = require_admission(repo, workstream, work="Design", board=board)  # plan ask: refused before anything
     replay = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None
     closed_override = False if replay else guard_closed_workstream(workstream, board, allow_closed)[0]
 
@@ -118,6 +120,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
         f"- Design output directory: `{design_dir}`\n"
         f"- Design provider: `{design_info['effective']}` (configured: `{design_info['configured']}`)\n"
         f"- Approval policy: `{design_info['approval']}`\n"
+        f"{plan_line}"
         f"{brief_block}\n"
         f"## Information Barrier\n"
         f"Read only the repository and `{spec_path}`. Do not search for or read any `holdout/` files.\n\n"

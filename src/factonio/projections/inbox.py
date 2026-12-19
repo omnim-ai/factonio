@@ -40,6 +40,7 @@ SENTENCES: dict[str, str] = {
     "specialist_rejection": "A required specialist reviewer rejected this unit or was inconclusive; countersign the "
                             "failing reviews to accept them.",
     "retry_limit_decision": "Retry limit: choose what happens next",
+    "plan_review": "A Define plan waits for your review before Design or Build starts.",
 }
 CLOSED_REASON = "The workstream is closed."
 IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
@@ -47,6 +48,8 @@ IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
 PUBLISH_REASON = "Verified branch ready to publish"
 DESIGN_REASON = "Design waits for your approval"
 HARNESS_REASON = "Harness waits for your approval"
+PLAN_REASONS = {"pending": "Plan waits for your review", "held": "Held plan waits for your choice"}
+PLAN_HEADLINE = "Review the plan before Design or Build"
 _TYPE_LABELS: dict[str, str] = dict(taxonomy.INTERVENTION_TYPES)
 _PHASE_LABELS: dict[str, str] = dict(taxonomy.CARD_PHASES_LABELS)
 
@@ -255,12 +258,30 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
                              context=detail["title"], actions_=acts, reason=DESIGN_REASON,
                              unit_key=card["unit_key"], card_id=card["card_id"], created_ms=card["created_ms"],
                              roots=roots, **base))
+    out += plan_items(facts.get("plan"), detail, base, roots)
     for unit in detail["units"]:
         out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]))
     if facts.get("closed") is True:
         return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                 for i in out]
     return out
+
+
+def plan_items(plan: Optional[Mapping[str, Any]], detail: Mapping[str, Any], base: Mapping[str, Any],
+               roots: Sequence[str] = ()) -> list[Item]:
+    """The Workstream's one ``plan_review`` item (`plan_review.attention_fact`: a pending or held plan) on its Define
+    Card, keyed to exactly the presented revision; no actions and no plan text here (`GET /v2/inbox/{item_id}`)."""
+    if plan is None:
+        return []
+    state = plan["review"]["state"]
+    title = f"Review the plan: {detail['title']}" if detail.get("title") else PLAN_HEADLINE
+    item = make_item("plan_review", (detail["workstream"], plan["card_id"], plan["run_id"]), title=title,
+                     context=detail["title"], reason=PLAN_REASONS[state], card_id=plan["card_id"],
+                     created_ms=plan["created_ms"], roots=roots, **base)
+    brief = {**item["intervention"], "type": "decision", "headline": PLAN_HEADLINE, "request_key": plan["request_key"],
+             "why": "Define finished a plan revision. Design and Build wait for your explicit choice; silence is a "
+                    "wait, not consent."}
+    return [{**item, "intervention": brief, "plan_review": dict(plan["review"])}]
 
 
 def workstream_needs(view: WorkstreamView, roots: Sequence[str] = ()) -> list[dict[str, Any]]:
