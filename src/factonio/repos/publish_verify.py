@@ -44,6 +44,7 @@ from ..verification.panel import (
     verdict_bucket,
 )
 from ..verification.formal import validate_mechanical_verify_receipt
+from ..verification.pause import round_lane_roles
 from ..harness.journey_receipt import (
     acceptance_receipt_errors, claims_acceptance, is_journey_receipt, journey_receipt_errors, receipt_base_ref,
 )
@@ -129,36 +130,50 @@ def _read_verify_cards() -> Optional[CardRuns]:
     return [(t, runs.get(t["id"], [])) for t in tasks]
 
 
-def _required_card_ids(evidence: Any) -> Optional[set[str]]:
-    """Every card id a recorded round requires, or ``None`` when its evidence cannot prove a complete roster: each
-    lane (a panel's non-empty ``panel_lanes``, else the round itself) names a Code Check and, unless the round is
-    mechanical-only, a Behavior Check."""
-    if not isinstance(evidence, Mapping):
-        return None
-    lanes = evidence.get("panel_lanes") if evidence.get("panel_id") else [evidence]
-    if not isinstance(lanes, list) or not lanes or not all(isinstance(lane, Mapping) for lane in lanes):
-        return None
-    kinds = ["code"] if evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY else ["code", "behavior"]
-    ids = [_first_id(lane, _LANE_KEYS[kind]) for lane in lanes for kind in kinds]
-    return None if None in ids else {str(i) for i in ids} | _round_card_ids(evidence)
+def _round_panel(evidence: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+    """``(consistent, panel id)`` of a recorded round: a panel round records a non-empty string ``panel_id`` together
+    with ``panel_lanes``, a standard round neither."""
+    panel_id, has_lanes = evidence.get("panel_id"), evidence.get("panel_lanes") is not None
+    if panel_id is None:
+        return not has_lanes, None
+    return isinstance(panel_id, str) and bool(panel_id) and has_lanes, panel_id
 
 
-def _wholly_archived(evidence: Any, mine: CardRuns) -> bool:
-    """Whether every card a round requires (`_required_card_ids`) is on the board, bound to this Change (``mine``)
-    and archived."""
-    required, status = _required_card_ids(evidence), {str(t["id"]): t.get("status") for t, _ in mine}
-    return required is not None and all(status.get(i) == "archived" for i in required)
+def _stamped_panel(task: Mapping[str, Any]) -> Optional[str]:
+    tag = parse_panel_tag(task.get("body"))
+    return None if tag is None else str(tag["panel_id"])
 
 
-def select_round(rows: Sequence[dict[str, Any]], mine: CardRuns) -> Optional[dict[str, Any]]:
+def _wholly_archived(evidence: Any, mine: CardRuns, board: CardRuns) -> bool:
+    """Whether the board proves a recorded round complete and wholly archived (any missing, inconsistent or
+    unattributable evidence proves nothing). Its built-in lanes (`round_lane_roles`) name distinct Cards, each bound to
+    this Change (``mine``), archived, of its lane's phase and stamped for the round's panel (a standard round's for
+    none); every other Card the row names is bound and archived; and every board Card stamped for its panel is on
+    its roster."""
+    consistent, panel = _round_panel(evidence) if isinstance(evidence, Mapping) else (False, None)
+    roles = round_lane_roles(evidence) if consistent else None
+    ids = [i for _, i in roles or []]
+    if not roles or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        return False
+    by_id = {str(t["id"]): t for t, _ in mine}
+    if not all((t := by_id.get(i)) is not None and classify_phase(t) == phase and _stamped_panel(t) == panel
+               for phase, i in roles):
+        return False
+    stamped = {str(t["id"]) for t, _ in board if panel is not None and _stamped_panel(t) == panel}
+    return stamped <= set(ids) and all(by_id.get(i, {}).get("status") == "archived"
+                                       for i in {*ids, *_round_card_ids(evidence)})
+
+
+def select_round(rows: Sequence[dict[str, Any]], mine: CardRuns, board: CardRuns) -> Optional[dict[str, Any]]:
     """The round the numbered Verify gate decides on among the Change's active ``spawn_verify`` ``rows`` (newest
-    first): the newest, walking back past a round only while it is proven wholly archived (`_wholly_archived`) and the
-    next older round records the same exact full head; that first remaining round is evaluated normally. An archive
-    never grants a pass: with no older same-head round the archived newest round decides (and refuses)."""
+    first): the newest, walking back past a round only while the ``board`` proves it wholly archived
+    (`_wholly_archived`) and the next older round records the same exact full head; that first remaining round is
+    evaluated normally. An archive never grants a pass: with no older same-head round the archived newest round
+    decides (and refuses)."""
     for newer, older in zip(rows, rows[1:], strict=False):
         head = _recorded_head(newer["evidence"].get("head_sha"))
         if not (is_full_sha(head) and _recorded_head(older["evidence"].get("head_sha")) == head
-                and _wholly_archived(newer["evidence"], mine)):
+                and _wholly_archived(newer["evidence"], mine, board)):
             return newer
     return rows[-1] if rows else None
 
@@ -170,7 +185,8 @@ def _latest_spawn_verify(full_repo: str, pr_number: int) -> tuple[bool, Optional
         rows = active_spawn_verify_rows(full_repo, pr_number)
         cards = _read_verify_cards() or []
         key = full_repo.lower()
-        return True, select_round(rows, [(t, r) for t, r in cards if _card_pr_matches(t, r, key, pr_number)])
+        mine = [(t, r) for t, r in cards if _card_pr_matches(t, r, key, pr_number)]
+        return True, select_round(rows, mine, cards)
     except sqlite3.OperationalError as exc:
         # A `trail.db` whose schema is not created yet holds no rows (deliberately narrow: any other error refuses).
         return (True, None) if str(exc).startswith("no such table") else (False, None)

@@ -176,18 +176,23 @@ def _first_id(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
     return next((mapping[k] for k in keys if mapping.get(k) is not None), None)
 
 
-def _lane_ids(evidence: Mapping[str, Any]) -> Optional[list[Any]]:
-    """The built-in lane Card ids of a ``spawn_verify`` row (canonical or legacy keys), ``None`` when its roster is
-    malformed: a high-rigor round needs at least two Panel lanes, each a mapping."""
+_LANE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (("verify-code", CODE_TASK_KEYS),
+                                                       ("verify-behavior", BEHAVIOR_TASK_KEYS))
+
+
+def round_lane_roles(evidence: Mapping[str, Any]) -> Optional[list[tuple[str, Any]]]:
+    """``(phase, Card id)`` of every built-in lane Card a ``spawn_verify`` row requires (canonical or legacy keys;
+    ``None`` for a missing id): both Checks of every Panel lane when it records ``panel_lanes`` or is high rigor, else
+    its Code Check and, unless a Mechanical Checks receipt replaced it, its Behavior Check. ``None`` when the Panel
+    roster is malformed: fewer than two lanes, or one that is not a mapping. The one round-roster parse its readers
+    share; each keeps its own completeness, attribution and status rules."""
     lanes = evidence.get("panel_lanes")
     if lanes is not None or evidence.get("rigor") == "high":
         if not isinstance(lanes, list) or len(lanes) < 2 or not all(isinstance(lane, Mapping) for lane in lanes):
             return None
-        return [i for lane in lanes for i in (_first_id(lane, CODE_TASK_KEYS), _first_id(lane, BEHAVIOR_TASK_KEYS))]
-    ids = [_first_id(evidence, CODE_TASK_KEYS)]
-    if evidence.get("blackbox_mode") not in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY:
-        ids.append(_first_id(evidence, BEHAVIOR_TASK_KEYS))
-    return ids
+        return [(phase, _first_id(lane, keys)) for lane in lanes for phase, keys in _LANE_ROLES]
+    mechanical_only = evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY
+    return [(phase, _first_id(evidence, keys)) for phase, keys in _LANE_ROLES[:1 if mechanical_only else 2]]
 
 
 def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
@@ -195,8 +200,8 @@ def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
     Check unless a Mechanical Checks receipt replaced it, both Cards of every Panel lane, and every required reviewer
     on its specialist roster, read from the canonical or the legacy keys; ``None`` when one is missing, the roster is
     malformed or two lanes name the same Card (a partial round never counts as started)."""
-    lanes = _lane_ids(evidence)
-    ids = None if lanes is None else [*lanes, *_required_reviewer_ids(evidence)]
+    lanes = round_lane_roles(evidence)
+    ids = None if lanes is None else [*(i for _, i in lanes), *_required_reviewer_ids(evidence)]
     if ids is None or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
         return None
     return [str(i) for i in ids]
@@ -521,7 +526,7 @@ __all__ = [
     "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
-    "round_lane_ids", "verification_key",
+    "round_lane_ids", "round_lane_roles", "verification_key",
 ]
 
 

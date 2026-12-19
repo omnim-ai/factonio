@@ -733,6 +733,52 @@ class TestMergePrHardening(unittest.TestCase):
         self._archive(*(headless := self._pair(None)))  # an unrecorded head proves no duplicate
         self._refused(*self._merge(workstream="t-m"), f"Verify card {headless[0]} is archived with verdict pass")
 
+    @staticmethod
+    def _lane_cards(lanes: list[dict[str, Any]]) -> list[str]:
+        return [c for lane in lanes for c in (lane["verify_code_task_id"], lane["verify_behavior_task_id"])]
+
+    def test_a_panel_roster_missing_a_stamped_live_lane_never_proves_an_archived_round(self):
+        self._pair()
+        lanes = self._panel("vp_arc003", {"openai": "pass", "anthropic": "pass", "google": "reject"})
+        self._archive(*self._lane_cards(lanes[:2]))  # google's rejecting Code Check stays done, off the roster
+        for roster in (lanes[:2], lanes[:1]):
+            with self.subTest(lanes=len(roster)):
+                _spawn_row(panel_id="vp_arc003", panel_lanes=roster, head_sha=SHA)
+                self._refused(*self._merge(workstream="t-m"), "Verification panel vp_arc003 consensus is")
+
+    def test_archived_cards_without_the_round_s_panel_stamp_never_prove_it_archived(self):
+        self._pair()
+        unstamped = [{"verify_code_task_id": a, "verify_behavior_task_id": b} for a, b in (self._pair(), self._pair())]
+        self._archive(*self._lane_cards(unstamped))
+        _spawn_row(panel_id="vp_arc004", panel_lanes=unstamped, head_sha=SHA)
+        self._refused(*self._merge(workstream="t-m"), "Verification panel vp_arc004 consensus is")
+        other = self._panel("vp_other", {"openai": "pass", "google": "pass"})  # stamped for another panel
+        self._archive(*self._lane_cards(other))
+        _spawn_row(panel_id="vp_arc005", panel_lanes=other, head_sha=SHA)
+        self._refused(*self._merge(workstream="t-m"), "Verification panel vp_arc005 consensus is")
+        stamped = self._panel("vp_arc006", {"openai": "pass", "google": "pass"})  # a standard round never names one
+        self._archive(*self._lane_cards(stamped))
+        _spawn_row(verify_code_task_id=stamped[0]["verify_code_task_id"],
+                   verify_behavior_task_id=stamped[0]["verify_behavior_task_id"], head_sha=SHA)
+        self._refused(*self._merge(workstream="t-m"), f"Verify card {stamped[0]['verify_code_task_id']} is archived")
+
+    def test_one_card_filling_both_roles_or_a_swapped_phase_never_proves_an_archived_round(self):
+        self._pair()
+        code, behavior = self._pair()
+        self._archive(code, behavior)
+        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=code, head_sha=SHA)
+        self._refused(*self._merge(workstream="t-m"), f"Verify card {code} is archived with verdict pass")
+        _spawn_row(verify_code_task_id=behavior, verify_behavior_task_id=code, head_sha=SHA)
+        self._refused(*self._merge(workstream="t-m"), f"Verify card {behavior} is archived with verdict pass")
+
+    def test_a_complete_attributable_archived_panel_round_still_yields_to_the_older_pass(self):
+        self._pair()
+        lanes = self._panel("vp_arc007", {"openai": "pass", "anthropic": "pass", "google": "reject"})
+        self._archive(*self._lane_cards(lanes))
+        _spawn_row(panel_id="vp_arc007", panel_lanes=lanes, head_sha=SHA)
+        res, gh = self._merge(workstream="t-m")
+        self.assertEqual((res["merged"], [c[:2] for c in gh.calls].count(["pr", "merge"])), (True, 1), res)
+
     def test_the_remaining_round_is_evaluated_normally_and_active_cards_still_veto(self):
         older = self._pair(verdicts=("reject", "pass"))
         self._archive(*self._pair())
