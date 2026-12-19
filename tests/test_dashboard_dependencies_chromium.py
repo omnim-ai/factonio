@@ -36,6 +36,7 @@ MEASURE_JS = r"""(() => {
     table: document.querySelectorAll('.fc2-work-detail .fc2-deps').length, rows: all('.fc2-dep-row').length,
     outside: all('.fc2-dep-outside').map(e => e.textContent), reasons: all('.fc2-unit-reason').length,
     contrast: Math.min(99, ...text.map(ratio)), low: text.filter(e => ratio(e) < 4.5).map(e => `${e.className}:${ratio(e).toFixed(2)}`),
+    changes: all('.fc2-deps [data-action="open-change"]').map(e => [e.textContent, Number(ratio(e).toFixed(2))]),
     small: controls.filter(e => box(e).width < 24 || box(e).height < 24).map(e => `${e.className}:${box(e).width}x${box(e).height}`),
     short: controls.filter(e => e.dataset.action !== 'focus-dep' && e.textContent.length <= 2).map(e => [e.dataset.action, e.textContent, box(e).width, box(e).height]),
     clipped: all('.fc2-deps td, .fc2-deps td *, .fc2-unit-reason, .fc2-unit-reason *').filter(e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1).map(e => e.className || e.tagName),
@@ -92,6 +93,13 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
             with self.subTest(scene=name):
                 self.assertEqual((r["low"], r["small"]), ([], []))
                 self.assertGreaterEqual(r["contrast"], 4.5)
+
+    def test_plan_table_change_links_read_at_4_5_to_1_in_both_themes(self):
+        for (react, rows), scene, width, theme in itertools.product(self.runs.items(), ("dependencies", "dependencies-stress"), WIDTHS, ("dark", "light")):
+            changes = rows[f"{scene} {width} {theme}"]["changes"]
+            with self.subTest(react=react, scene=scene, width=width, theme=theme):
+                self.assertTrue(changes)
+                self.assertEqual([c for c in changes if c[1] < 4.5], [], json.dumps(changes))
 
     def test_one_character_title_and_one_digit_change_are_24_px_targets(self):
         for (react, rows), width, theme in itertools.product(self.runs.items(), WIDTHS, ("dark", "light")):

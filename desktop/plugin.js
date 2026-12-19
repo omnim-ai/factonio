@@ -733,7 +733,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-dep-lead { display: flex; align-items: center; gap: 10px; min-height: 24px; }
 .fc2-dep-open { min-width: 24px; color: var(--fc2-fg-0); font-weight: 400; text-decoration: none; }
 .fc2-dep-open:hover { text-decoration: underline; }
-.fc2-dep-change > .fc2-link { min-width: 24px; }
+/* The host accent reads below 4.5:1 as 12px text on light; darken it toward the text colour there only. */
+.fc2-dep-change > .fc2-link { min-width: 24px; color: light-dark(color-mix(in srgb, var(--ui-accent, var(--fc2-fg-0)) 60%, var(--fc2-fg-0)), var(--ui-accent, var(--fc2-fg-0))); }
 .fc2-dep-plain { color: var(--fc2-fg-2); }
 .fc2-dep-on { min-width: 104px; }
 .fc2-dep-none { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
