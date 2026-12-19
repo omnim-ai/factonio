@@ -1,5 +1,6 @@
 """Approval results report the committed grant (#579): a duplicate approval returns the persisted provenance and
-writes nothing, and explicit-null store data is refused rather than read as absent and silently rewritten."""
+writes nothing, explicit-null or v1-tagged-v2 store data is refused rather than trusted or silently rewritten, and
+a missing checkout still projects every stored grant (unapproved)."""
 
 import json
 import unittest
@@ -9,7 +10,7 @@ from unittest import mock
 from tests._env import isolated_hermes_home
 from tests._harness_fixtures import _git, harness_cli
 from tests.test_harness_approval import _harness_repo, _register, _store_path
-from tests.test_v2_repos_policy import API, SLUG, _home
+from tests.test_v2_repos_policy import API, SLUG, _home, _patch_entry, _registry, _write_registry
 
 
 def _clock(stamp: str) -> Any:
@@ -100,6 +101,83 @@ class TestExplicitNullStoreData(unittest.TestCase):
                     self.assertEqual(approve_harness("acme/svc")["approval_change"], "added")
             store.unlink()
             self.assertEqual(approve_harness("acme/svc")["approval_change"], "added")
+
+
+class TestMissingCheckoutKeepsGrants(unittest.TestCase):
+    def test_absent_missing_or_file_checkout_still_lists_every_grant_unapproved_on_every_v2_route(self):
+        from factonio.harness import approval as ha
+
+        with _home() as (home, client, repo):
+            first = ha.approve_harness(SLUG)
+            manifest_path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["hooks"].append({"name": "additional", "kind": "static_check", "command": "true"})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            second = ha.approve_harness(SLUG)
+            expected = sorted([first["digest"], second["digest"]])
+            self.assertEqual(len(expected), 2)
+            store = ha.approvals_store_path()
+            before = store.read_bytes()
+            entry = _registry()[SLUG]
+            moved = repo.with_name("offline")
+            not_a_dir = home / "svc-file"
+            not_a_dir.write_text("x", encoding="utf-8")
+
+            def no_path() -> None:
+                entries = _registry()
+                entries[SLUG].pop("path")
+                _write_registry(entries)
+
+            variants = {"absent path": no_path, "missing directory": lambda: repo.rename(moved),
+                        "non-directory": lambda: _patch_entry(path=str(not_a_dir))}
+            for label, make_unavailable in variants.items():
+                with self.subTest(label=label):
+                    make_unavailable()
+                    listing = client.get(f"{API}/v2/repos").json()["repos"]
+                    views = [next(r["harness"] for r in listing if r["slug"] == SLUG),
+                             client.get(f"{API}/v2/repos/{SLUG}").json()["harness"],
+                             client.get(f"{API}/v2/repos/{SLUG}/harness").json()]
+                    for view in views:
+                        self.assertEqual(view, views[-1])
+                        self.assertEqual((view["approved"], view["live_digest"], view["approved_digests"]),
+                                         (False, None, expected))
+                        self.assertIn("checkout is missing", view["reason"])
+                        self.assertEqual((view["approved_digest"], view["approved_at"]),
+                                         (second["digest"], second["approved_at"]))
+                        self.assertEqual(view["actions"], [])  # neither approve nor revoke without a checkout
+                    self.assertEqual(store.read_bytes(), before)
+                    if moved.exists():
+                        moved.rename(repo)
+                    _write_registry({**_registry(), SLUG: entry})
+
+
+class TestVersionContainerConsistency(unittest.TestCase):
+    def test_a_v1_store_holding_v2_grants_confers_no_trust_and_is_never_rewritten(self):
+        from factonio.harness import approval as ha
+        from factonio.harness import approve_harness, get_harness_approval_status
+
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "marks")
+            _register(repo)
+            approve_harness("acme/svc")
+            store = _store_path(home)
+            v2 = json.loads(store.read_text(encoding="utf-8"))
+            grant = v2["approvals"]["repo:acme-svc"]["grants"][0]
+            for label, approvals in {"grants": v2["approvals"], "grants beside a singleton": {
+                    **v2["approvals"], "repo:zz-other": grant}}.items():
+                with self.subTest(label=label):
+                    store.write_text(json.dumps({"store_version": 1, "approvals": approvals}), encoding="utf-8")
+                    before = store.read_bytes()
+                    status = get_harness_approval_status("acme/svc")
+                    self.assertEqual((status["approved"], status["approved_digests"]), (False, []))
+                    self.assertEqual(ha.load_approval_snapshot(), {})
+                    for revoke in (False, True):
+                        with self.assertRaises(ValueError):
+                            approve_harness("acme/svc", revoke=revoke)
+                        self.assertEqual(store.read_bytes(), before)
+            store.write_text(json.dumps({"store_version": 1, "approvals": {"repo:acme-svc": grant}}), encoding="utf-8")
+            self.assertTrue(get_harness_approval_status("acme/svc")["approved"])  # legacy singleton still trusted
+            self.assertEqual(approve_harness("acme/svc")["approval_change"], "unchanged")
 
 
 if __name__ == "__main__":
