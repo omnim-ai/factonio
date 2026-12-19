@@ -670,6 +670,84 @@ class TestMergePrHardening(unittest.TestCase):
         self._refused(res, gh, f"Verify card {newer} is archived")
         self.assertEqual(res["check"], "verify_state")
 
+    # --- #557: a wholly archived duplicate round at the same head yields to the preceding live round ----------------
+
+    @staticmethod
+    def _archive(*cards: str) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            for card in cards:
+                assert kb.archive_task(conn, card), card
+
+    def _pair(self, head: Any = SHA, verdicts: tuple[str, str] = ("pass", "pass"), **evidence: Any) -> list[str]:
+        """A completed Code / Behavior Check pair and its recorded round at ``head``; returns the card ids."""
+        from tests._repo_fixtures import _complete
+
+        cards = [_verify_card("code"), _verify_card("behavior")]
+        for card, verdict in zip(cards, verdicts, strict=True):
+            _complete(card, verdict)
+        _spawn_row(verify_code_task_id=cards[0], verify_behavior_task_id=cards[1], head_sha=head, **evidence)
+        return cards
+
+    def test_a_wholly_archived_duplicate_round_yields_to_the_preceding_live_round(self):
+        self._pair()
+        newer = self._pair(SHA.upper())
+        self._archive(*newer)
+        res, gh = self._merge(workstream="t-m")
+        self.assertEqual((res["merged"], [c[:2] for c in gh.calls].count(["pr", "merge"])), (True, 1), res)
+
+    def test_walk_back_crosses_every_wholly_archived_round_including_panel_and_mechanical_only_rounds(self):
+        self._pair()
+        self._archive(*self._pair(SHA, blackbox_mode="mechanical_only"))
+        lanes = self._panel("vp_arc001", {"openai": "pass", "google": "pass"})
+        _spawn_row(panel_id="vp_arc001", panel_lanes=lanes, head_sha=SHA)
+        self._archive(*[c for lane in lanes for c in (lane["verify_code_task_id"], lane["verify_behavior_task_id"])])
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
+
+    def test_a_partially_archived_panel_round_still_refuses(self):
+        self._pair()
+        lanes = self._panel("vp_arc002", {"openai": "pass", "google": "pass"})
+        _spawn_row(panel_id="vp_arc002", panel_lanes=lanes, head_sha=SHA)
+        self._archive(lanes[0]["verify_code_task_id"], lanes[0]["verify_behavior_task_id"], lanes[1]["verify_code_task_id"])
+        self._refused(*self._merge(workstream="t-m"), "Verification panel vp_arc002 consensus is")
+
+    def test_a_partial_archive_or_a_missing_lane_never_lets_an_older_pass_fill_the_gap(self):
+        self._pair()
+        newer = self._pair()
+        self._archive(newer[0])
+        self._refused(*self._merge(workstream="t-m"), f"Verify card {newer[0]} is archived with verdict pass")
+        self._archive(newer[1])  # the whole pair is archived, but the next round names a card that is not on the board
+        _spawn_row(verify_code_task_id="t_gone", verify_behavior_task_id=newer[1], head_sha=SHA)
+        self._refused(*self._merge(workstream="t-m"), "the code check card t_gone was not found")
+
+    def test_an_archive_alone_never_grants_a_pass(self):
+        only = self._pair()
+        self._archive(*only)
+        self._refused(*self._merge(workstream="t-m"), f"Verify card {only[0]} is archived with verdict pass")
+        self._pair("b" * 40)  # a live pass at another head is no same-head round
+        self._archive(*(newest := self._pair()))
+        self._refused(*self._merge(workstream="t-m"), f"Verify card {newest[0]} is archived with verdict pass")
+        self._pair()
+        self._archive(*(headless := self._pair(None)))  # an unrecorded head proves no duplicate
+        self._refused(*self._merge(workstream="t-m"), f"Verify card {headless[0]} is archived with verdict pass")
+
+    def test_the_remaining_round_is_evaluated_normally_and_active_cards_still_veto(self):
+        older = self._pair(verdicts=("reject", "pass"))
+        self._archive(*self._pair())
+        res, gh = self._merge(workstream="t-m")
+        self._refused(res, gh, f"Verify card {older[0]} is done with verdict reject")
+        self.assertEqual(res["check"], "verify_state")
+        self._pair()
+        self._archive(*self._pair())
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])  # control: a live same-head pass decides
+        self._pair()
+        self._archive(*self._pair())
+        pending = _verify_card("behavior")
+        self._refused(*self._merge(workstream="t-m"), f"card(s) {pending} are still active")
+        self.assertEqual([r["result"] for r in _merge_rows()].count("merged"), 1)
+
     def test_a_corrupt_kanban_db_refuses_while_an_empty_board_is_no_state(self):
         board = Path(os.environ["HERMES_KANBAN_DB"])
         board.write_bytes(b"definitely not sqlite" * 64)

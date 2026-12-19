@@ -23,7 +23,7 @@ from ..foundation.store_kanban import (
     table_columns,
     task_workstream,
 )
-from ..trail import find_active_spawn_verify, journey_acceptances, query_decisions_by_name_safe
+from ..trail import active_spawn_verify_rows, journey_acceptances, query_decisions_by_name_safe
 from ..trail.countersign import (
     COUNTERSIGN_VERDICTS,
     countersign_covers,
@@ -129,10 +129,48 @@ def _read_verify_cards() -> Optional[CardRuns]:
     return [(t, runs.get(t["id"], [])) for t in tasks]
 
 
+def _required_card_ids(evidence: Any) -> Optional[set[str]]:
+    """Every card id a recorded round requires, or ``None`` when its evidence cannot prove a complete roster: each
+    lane (a panel's non-empty ``panel_lanes``, else the round itself) names a Code Check and, unless the round is
+    mechanical-only, a Behavior Check."""
+    if not isinstance(evidence, Mapping):
+        return None
+    lanes = evidence.get("panel_lanes") if evidence.get("panel_id") else [evidence]
+    if not isinstance(lanes, list) or not lanes or not all(isinstance(lane, Mapping) for lane in lanes):
+        return None
+    kinds = ["code"] if evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY else ["code", "behavior"]
+    ids = [_first_id(lane, _LANE_KEYS[kind]) for lane in lanes for kind in kinds]
+    return None if None in ids else {str(i) for i in ids} | _round_card_ids(evidence)
+
+
+def _wholly_archived(evidence: Any, mine: CardRuns) -> bool:
+    """Whether every card a round requires (`_required_card_ids`) is on the board, bound to this Change (``mine``)
+    and archived."""
+    required, status = _required_card_ids(evidence), {str(t["id"]): t.get("status") for t, _ in mine}
+    return required is not None and all(status.get(i) == "archived" for i in required)
+
+
+def select_round(rows: Sequence[dict[str, Any]], mine: CardRuns) -> Optional[dict[str, Any]]:
+    """The round the numbered Verify gate decides on among the Change's active ``spawn_verify`` ``rows`` (newest
+    first): the newest, walking back past a round only while it is proven wholly archived (`_wholly_archived`) and the
+    next older round records the same exact full head; that first remaining round is evaluated normally. An archive
+    never grants a pass: with no older same-head round the archived newest round decides (and refuses)."""
+    for newer, older in zip(rows, rows[1:], strict=False):
+        head = _recorded_head(newer["evidence"].get("head_sha"))
+        if not (is_full_sha(head) and _recorded_head(older["evidence"].get("head_sha")) == head
+                and _wholly_archived(newer["evidence"], mine)):
+            return newer
+    return rows[-1] if rows else None
+
+
 def _latest_spawn_verify(full_repo: str, pr_number: int) -> tuple[bool, Optional[dict[str, Any]]]:
-    """``(readable, newest active spawn_verify row for the PR across every workstream)`` from `trail.db` (read-only)."""
+    """``(readable, the deciding active spawn_verify row for the PR across every workstream)`` from `trail.db` and
+    `kanban.db` (read-only): `select_round` over the PR's cards (an unreadable board proves no archive: the newest)."""
     try:
-        return True, find_active_spawn_verify(full_repo, pr_number)
+        rows = active_spawn_verify_rows(full_repo, pr_number)
+        cards = _read_verify_cards() or []
+        key = full_repo.lower()
+        return True, select_round(rows, [(t, r) for t, r in cards if _card_pr_matches(t, r, key, pr_number)])
     except sqlite3.OperationalError as exc:
         # A `trail.db` whose schema is not created yet holds no rows (deliberately narrow: any other error refuses).
         return (True, None) if str(exc).startswith("no such table") else (False, None)
