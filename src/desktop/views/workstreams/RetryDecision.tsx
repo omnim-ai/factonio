@@ -177,13 +177,17 @@ const isDecisionPins = ({ pins }: { pins: Record<string, unknown> }): boolean =>
 
 /** The write a direct read reconciles: the served pins of the POST whose answer left it unknown. */
 export interface PendingWrite {
-  readonly card: string; readonly run: string; readonly workstream: string; readonly unitKey: string; readonly unit: unknown
+  readonly card: string; readonly run: string; readonly workstream: string; readonly unitKey: string
+  /** The served pins the write was bound by (`repo`, `unit`): absent only when the served descriptor had none. */
+  readonly repo: unknown; readonly unit: unknown; readonly hasUnit: boolean
 }
 
-/** A decision action naming the pending Card is evidence only when bound to that write: same Workstream and Unit pin,
+/** A decision action naming the pending Card is evidence only when bound to that write: same repo, Workstream and an
+ * explicit Unit pin (`null` for the implicit Unit) exactly as served,
  * one of the four choices, and a run pin exactly when the write pinned one (an older server pins none). */
 const boundTo = (w: PendingWrite) => ({ pins }: { pins: Record<string, unknown> }): boolean =>
-  pins['workstream'] === w.workstream && (pins['unit'] ?? null) === (w.unit ?? null) && RETRY_CHOICES.has(String(pins['choice']))
+  pins['workstream'] === w.workstream && pins['repo'] === w.repo && Object.hasOwn(pins, 'unit') === w.hasUnit
+  && pins['unit'] === w.unit && RETRY_CHOICES.has(String(pins['choice']))
   && (w.run === '' ? pins['expected_run_id'] === undefined : pins['expected_run_id'] !== undefined)
 
 /** What one direct read of the Workstream says about the pending write `w`: `open` while it still serves an enabled
@@ -232,7 +236,7 @@ function settle(out: ActionOutcome, card: string, { recorded, unknown, closed, r
   if (out.ok) {
     recorded.claim(assessment)  // a recorded decision consumes the whole Card, every run
     const said = messageOf(out.result)
-    if (said !== null) results.set(card, said.message)
+    if (said !== null) results.set(assessment, said.message)  // per Card: kept after the actions and item are gone
     if (said?.notified === false) host.notify({ kind: 'warning', message: said.message })
     return 'recorded'
   }
@@ -289,7 +293,7 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
   const submit = async (a: ActionV2, values: Readonly<Record<string, string>>): Promise<SubmitResult> => {
     if (recorded.has(assessment) || closed.has(card) || unknown.has(assessment) || !locks.claim(assessment)) return 'refused'
     refusals.set(card, null)
-    writes.set(assessment, { card: assessment, run, workstream, unitKey, unit: a.pins['unit'] ?? null })
+    writes.set(assessment, { card: assessment, run, workstream, unitKey, repo: a.pins['repo'], unit: a.pins['unit'], hasUnit: Object.hasOwn(a.pins, 'unit') })
     let result: SubmitResult = 'refused'
     try {
       result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment)
@@ -302,7 +306,7 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
   }
   const unchecked = unknown.has(assessment) && refusals.get(assessment) === UNCHECKED
   return { busy: locks.has(assessment), recorded: recorded.has(assessment), unknown: unknown.has(assessment), closed: closed.has(card),
-    unchecked, error: unchecked ? UNCHECKED : refusals.get(card), result: results.get(card), fields, setFields, submit, recheck }
+    unchecked, error: unchecked ? UNCHECKED : refusals.get(card), result: results.get(assessment), fields, setFields, submit, recheck }
 }
 
 /** Recorded here: no row while either read still serves the Card as open, or the two reads still disagree. */
@@ -364,13 +368,23 @@ function ChoicesFooter({ s, awaiting, typed }: { s: ReturnType<typeof useSubmit>
   ]
 }
 
-/** The block's actions: `Your decision`, then `Other actions on this Unit` (served, without emphasis). */
-function Decide({ ctx, snap, others }: { ctx: PluginContext; snap: RetrySnapshot; others: readonly ActionV2[] }) {
+/** The delivery result the dashboard answered for the Unit's served assessment Card, kept for this plugin context
+ * (`null`: none recorded here). It outlives the choices and the inbox item. */
+export function useRecordedResult(ctx: object, unit: UnitDetailV2 | null): string | null {
+  const card = (unit === null ? null : servedRetryDetail(unit))?.assessment?.card.id ?? ''
+  const said = useRefusals(ctx, RESULT).get(card)
+  return card === '' || said === undefined ? null : said
+}
+
+/** The block's actions: `Your decision` (the choices, or once they are gone the read-only delivery result), then
+ * `Other actions on this Unit` (served, without emphasis). */
+function Decide({ ctx, snap, others, result }: { ctx: PluginContext; snap: RetrySnapshot; others: readonly ActionV2[]; result: string | null }) {
   const decides = snap.choices.length > 0 || snap.held !== null
   return [
-    decides ? <section key="d" className="fc2-iv-sec fc2-ra-decide-sec" data-sec="Your decision">
+    decides || result !== null ? <section key="d" className="fc2-iv-sec fc2-ra-decide-sec" data-sec="Your decision">
       <h3 key="h" className="fc2-stage-sub">{'Your decision'}</h3>
-      <RetryChoices key={snap.scope} ctx={ctx} snap={snap} />
+      {decides ? <RetryChoices key={snap.scope} ctx={ctx} snap={snap} />
+        : <p key="r" className="fc2-note" role="status" data-part="recorded">{result}</p>}
     </section> : null,
     others.length === 0 ? null : <div key="o" className="fc2-ra-other" data-part="other-actions">
       <h3 key="h" className="fc2-stage-sub">{'Other actions on this Unit'}</h3>
@@ -393,7 +407,7 @@ interface BlockProps { ctx: PluginContext; unit: UnitDetailV2; item: InboxItemV2
 export function RetryDecisionBlock({ ctx, unit, item, actions }: BlockProps) {
   const snap = retrySnapshot(unit, item)
   const others = actions.filter(a => a.kind !== DECISION_KIND)
-  const decide = <Decide ctx={ctx} snap={snap} others={others} />
+  const decide = <Decide ctx={ctx} snap={snap} others={others} result={useRecordedResult(ctx, unit)} />
   const card = carded(item, snap.card)
   const slot: DecisionSlot = {
     recommender: 'The Retry assessment recommends',

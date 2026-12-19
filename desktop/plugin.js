@@ -15520,7 +15520,7 @@ var isAction = (a) => isObj2(a) && typeof a["kind"] === "string" && typeof a["en
 var RETRY_CHOICES = new Set(["complete_fix", "different_approach", "spec_conflict", "verification_problem"]);
 var nonBlank2 = (v) => typeof v === "string" && v.trim() !== "";
 var isDecisionPins = ({ pins }) => nonBlank2(pins["assessment_card_id"]) && nonBlank2(pins["workstream"]) && nonBlank2(pins["choice"]) && (pins["unit"] === null || pins["unit"] === undefined || typeof pins["unit"] === "string") && (pins["expected_run_id"] === undefined || Number.isInteger(pins["expected_run_id"]) && pins["expected_run_id"] > 0);
-var boundTo = (w) => ({ pins }) => pins["workstream"] === w.workstream && (pins["unit"] ?? null) === (w.unit ?? null) && RETRY_CHOICES.has(String(pins["choice"])) && (w.run === "" ? pins["expected_run_id"] === undefined : pins["expected_run_id"] !== undefined);
+var boundTo = (w) => ({ pins }) => pins["workstream"] === w.workstream && pins["repo"] === w.repo && Object.hasOwn(pins, "unit") === w.hasUnit && pins["unit"] === w.unit && RETRY_CHOICES.has(String(pins["choice"])) && (w.run === "" ? pins["expected_run_id"] === undefined : pins["expected_run_id"] !== undefined);
 function stateFromRead(body, w) {
   const raw = isObj2(body) ? body["units"] : undefined;
   const units = Array.isArray(raw) ? raw.filter(isUnit) : [];
@@ -15554,7 +15554,7 @@ function settle(out, card, { recorded, unknown, closed, refusals, results, setFi
     recorded.claim(assessment);
     const said = messageOf2(out.result);
     if (said !== null)
-      results.set(card, said.message);
+      results.set(assessment, said.message);
     if (said?.notified === false)
       host.notify({ kind: "warning", message: said.message });
     return "recorded";
@@ -15613,7 +15613,7 @@ function useSubmit(ctx, snap) {
     if (recorded.has(assessment) || closed.has(card) || unknown.has(assessment) || !locks.claim(assessment))
       return "refused";
     refusals.set(card, null);
-    writes.set(assessment, { card: assessment, run, workstream, unitKey, unit: a.pins["unit"] ?? null });
+    writes.set(assessment, { card: assessment, run, workstream, unitKey, repo: a.pins["repo"], unit: a.pins["unit"], hasUnit: Object.hasOwn(a.pins, "unit") });
     let result = "refused";
     try {
       result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment);
@@ -15634,7 +15634,7 @@ function useSubmit(ctx, snap) {
     closed: closed.has(card),
     unchecked,
     error: unchecked ? UNCHECKED : refusals.get(card),
-    result: results.get(card),
+    result: results.get(assessment),
     fields,
     setFields,
     submit,
@@ -15745,10 +15745,15 @@ function ChoicesFooter({ s, awaiting, typed }) {
     }, "h")
   ];
 }
-function Decide({ ctx, snap, others }) {
+function useRecordedResult(ctx, unit) {
+  const card = (unit === null ? null : servedRetryDetail(unit))?.assessment?.card.id ?? "";
+  const said = useRefusals(ctx, RESULT).get(card);
+  return card === "" || said === undefined ? null : said;
+}
+function Decide({ ctx, snap, others, result }) {
   const decides = snap.choices.length > 0 || snap.held !== null;
   return [
-    decides ? /* @__PURE__ */ jsxs50("section", {
+    decides || result !== null ? /* @__PURE__ */ jsxs50("section", {
       className: "fc2-iv-sec fc2-ra-decide-sec",
       "data-sec": "Your decision",
       children: [
@@ -15756,10 +15761,15 @@ function Decide({ ctx, snap, others }) {
           className: "fc2-stage-sub",
           children: "Your decision"
         }, "h"),
-        /* @__PURE__ */ jsx57(RetryChoices, {
+        decides ? /* @__PURE__ */ jsx57(RetryChoices, {
           ctx,
           snap
-        }, snap.scope)
+        }, snap.scope) : /* @__PURE__ */ jsx57("p", {
+          className: "fc2-note",
+          role: "status",
+          "data-part": "recorded",
+          children: result
+        }, "r")
       ]
     }, "d") : null,
     others.length === 0 ? null : /* @__PURE__ */ jsxs50("div", {
@@ -15785,7 +15795,8 @@ function RetryDecisionBlock({ ctx, unit, item, actions }) {
   const decide = /* @__PURE__ */ jsx57(Decide, {
     ctx,
     snap,
-    others
+    others,
+    result: useRecordedResult(ctx, unit)
   });
   const card = carded(item, snap.card);
   const slot = {
@@ -16365,7 +16376,8 @@ function ReviewsPointer({ ctx, item, acts, onReviews }) {
   });
 }
 function UnitAction({ ctx, detail, unit, item, retry, onReviews }) {
-  if (unit !== null && (retry?.needs_you === true || unit.actions.some((a) => a.kind === DECISION_KIND))) {
+  const recorded = useRecordedResult(ctx, unit) !== null;
+  if (unit !== null && (recorded || retry?.needs_you === true || unit.actions.some((a) => a.kind === DECISION_KIND))) {
     return /* @__PURE__ */ jsx59(RetryDecisionBlock, {
       ctx,
       item: retry,

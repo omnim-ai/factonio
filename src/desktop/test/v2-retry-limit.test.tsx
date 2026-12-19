@@ -534,6 +534,27 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
     }
   })
 
+  test('a read whose decision pins drop or change the served repo, or omit the explicit Unit pin, keeps every choice locked under Refresh', async () => {
+    const served = ACTIONS.map(a => ({ ...a, pins: { repo: 'acme/app', ...a.pins } }))
+    const good = detail(OWNER, { actions: served }) as Rec
+    const first = (good['units'] as Rec[])[0] as Rec
+    const variant = (f: (pins: Rec) => Rec) => () => ({ ...good, units: [{ ...first, actions: served.map(a => ({ ...a, pins: f(a.pins as Rec) })) }] })
+    const drop = (k: string) => (pins: Rec) => Object.fromEntries(Object.entries(pins).filter(([n]) => n !== k))
+    for (const bad of [variant(drop('repo')), variant(p => ({ ...p, repo: 42 })), variant(p => ({ ...p, repo: 'acme/other' })), variant(drop('unit'))]) {
+      serve(OWNER, [{ ...ITEM_ROW, actions: served }], { actions: served })
+      const m = mount(http(502), [bad, () => good])
+      atLocation(INSPECT, () => again(m))
+      decideOn(m, 'complete_fix')
+      await settle()
+      let tree = again(m)
+      expect([offered(tree), err(tree), recheck(tree) !== null]).toEqual([[], 'Couldn\u2019t check state: Refresh before choosing again.', true])
+      fire(recheck(tree))
+      await settle()
+      tree = again(m)
+      expect([offered(tree), posts(m).length]).toEqual([CHOICES, 1])
+    }
+  })
+
   test('while the read is in flight nothing is offered and the note says the state is being checked', async () => {
     serve(OWNER)
     let answer: (v: unknown) => void = () => {}
@@ -605,6 +626,24 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
         if (ok !== null) fire(ok)
         await settle()
         expect([phase, c, posts(m).length]).toEqual([phase, c, 1])
+      }
+    }
+  })
+
+  test('the delivery result stays on the step after a refresh consumes the decision (no actions, no inbox item)', async () => {
+    for (const c of CHOICES) {
+      for (const notified of [false, true]) {
+        const message = notified ? 'Decision recorded. The Workstream\u2019s session was asked to continue with it.'
+          : 'Decision recorded, but Factonio could not wake the Workstream\u2019s session: tell the Workstream\u2019s session to continue.'
+        serve(OWNER)
+        const m = mount(() => ({ ok: true, decision_id: 'd1', choice: c, assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf', notified, message }), [])
+        atLocation(INSPECT, () => again(m))
+        decideOn(m, c)
+        await settle()
+        serve(OWNER, [], { actions: [] })  // consumed: the Unit serves no decision and the inbox item is gone
+        const tree = again(m)
+        const note = find(tree, byAttr('data-part', 'recorded'))
+        expect([c, notified, note === null ? null : normText(note.node), findAll(tree, byAttr('data-action', 'open-confirm')).length]).toEqual([c, notified, message, 0])
       }
     }
   })
