@@ -8,9 +8,9 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -20,12 +20,10 @@ from ..harness import resolve_holdout_scope, walk_scenarios
 from ..metrics.workstream_closure import workstream_closure
 from ..verification.panel import (
     card_targets,
-    check_unit_retry_budget,
     parse_workstream_mode,
-    summarize_unit_retries,
 )
 from ..verification.findings_ledger import (
-    build_findings_ledger, has_build_card, render_findings_ledger, unfinished_verify_cards,
+    build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, unfinished_verify_cards,
 )
 from .common import facade
 
@@ -144,26 +142,6 @@ def guard_closed_workstream(workstream: str, board: Optional[str], allow: bool
     return bool(closure["closed"]), tasks, runs
 
 
-def guard_unit_retry_budget(unit: Optional[str], repo: Mapping[str, Any], tasks: list[dict[str, Any]],
-                            runs: Mapping[str, Any], allow: bool) -> tuple[bool, Optional[dict[str, Any]]]:
-    """Unified `Retry` budget for another Build card on ``unit`` (``None``: the Workstream's implicit Unit).
-
-    Returns ``(override used, the Unit's retry entry or None before its first Build)``.
-    """
-    limit = resolve_repo_max_retries(repo)
-    entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
-    allowed, reason = check_unit_retry_budget(entry, limit)
-    if allowed:
-        return False, entry
-    if not allow:
-        used = (entry or {}).get("retries")
-        raise ValueError(
-            f"{unit_label(unit)}: {reason} (retries used: {used}, max_retries: {limit}). Escalate, or pass "
-            "allow_retry_overflow=True to spawn another Build card (recorded in trail.db)."
-        )
-    return True, entry
-
-
 def unit_label(unit: Optional[str]) -> str:
     return f"Unit {unit!r}" if unit is not None else "The implicit Unit (no `- Unit:` stamp)"
 
@@ -204,8 +182,14 @@ def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
     return None if errors else sorted({f.rsplit("/", 1)[-1] for f in files})
 
 
+def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit: Optional[str]) -> dict[str, Any]:
+    """The scope a rendered ledger's Finding Evidence is bound to (`findings_ledger.render_finding_evidence`)."""
+    return {"board": board or current_board(), "repository": repository, "workstream": workstream, "unit": unit}
+
+
 def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
-                          runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int]) -> str:
+                          runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
+                          repository: str) -> str:
     """The generated ``## Findings Ledger`` of a Retry Build Card, read-only; ``""`` for the Unit's first Build.
 
     A Retry is any Build after an earlier Build Card of the Unit (archived or not), whatever Retry budget that Card's runs
@@ -222,4 +206,22 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
         )
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))
-    return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries)
+    return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries,
+                                  snapshot=ledger_snapshot(board, repository, workstream, unit))
+
+
+def guard_non_code_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
+                        runs: Mapping[str, Any]) -> None:
+    """Refuse (``ValueError``) a Retry Build while the Unit's complete ledger holds open non-code findings and no open
+    ``code`` finding: a Build cannot fix them, so they never spend a Retry. Runs before the Retry limit, so the refusal
+    spawns no assessment either; with an unfinished Verify Card the later guards refuse instead."""
+    if not has_build_card(tasks, unit) or unfinished_verify_cards(tasks, unit):
+        return
+    ids = open_non_code_only(build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream),
+                                                   unit=unit))
+    if ids:
+        raise ValueError(
+            f"{unit_label(unit)}: open findings {', '.join(ids)} are scenario or verification findings and no code "
+            "finding is open; they go to a scenario fix or a verification fix, never a Build Retry. No Build Card "
+            "was created."
+        )

@@ -80,7 +80,7 @@ type FocusRef = RefObject<Focusable | null>
 const btn = (compact: boolean, extra = '') => `fc2-btn${compact ? ' fc2-btn--sm' : ''}${extra}`
 const density = (compact: boolean) => (compact ? 'compact' : undefined)
 
-function InputField({ id, input, value, error, onChange, inputRef }: { id: string; input: ActionInputV2; value: string; error: string | undefined; onChange: (v: string) => void; inputRef: FocusRef | undefined }) {
+export function InputField({ id, input, value, error, onChange, inputRef }: { id: string; input: ActionInputV2; value: string; error: string | undefined; onChange: (v: string) => void; inputRef: FocusRef | undefined }) {
   const common = {
     ref: inputRef, id, className: 'fc2-in', name: input.name, value, maxLength: input.max_length, required: input.required,
     'aria-invalid': error ? 'true' as const : 'false' as const,

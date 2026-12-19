@@ -28,9 +28,9 @@ export function SaveBar({ count, saving, held = false, onClose, label, action }:
   </div>
 }
 
-/** A form keydown handler that consumes Escape (default and propagation) and runs `close`. */
-export function closeOnEscape(close: () => void): (e: KeyboardEvent<HTMLFormElement>) => void {
-  return (e: KeyboardEvent<HTMLFormElement>) => {
+/** A keydown handler (any element) that consumes Escape (default and propagation) and runs `close`. */
+export function closeOnEscape(close: () => void): (e: KeyboardEvent) => void {
+  return (e: KeyboardEvent) => {
     if (e.key !== 'Escape') return
     e.preventDefault()
     e.stopPropagation()

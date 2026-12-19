@@ -57,6 +57,7 @@ _projection_memo = importlib.import_module(f"{_PKG_NAME}.projections.memo")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
+_projection_workstream_pause = importlib.import_module(f"{_PKG_NAME}.projections.workstream_pause")
 _projection_status_shares = importlib.import_module(f"{_PKG_NAME}.projections.status_shares")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
@@ -113,15 +114,19 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "record_decision": ("POST", "/trail/decisions"),
     "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),
     "repo_settings": ("PATCH", "/repos/{slug}"),
+    "retry_decision": ("POST", "/retry-decision"),
     "trail_audit": ("GET", "/trail/audit"),
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_done": ("POST", "/workstreams/{workstream}/done"),
+    "workstream_pause": ("POST", "/workstreams/{workstream}/pause"),
+    "workstream_resume": ("POST", "/workstreams/{workstream}/resume"),
     "workstream_report": ("GET", "/workstreams/{workstream}/report"),
     "v2_events": ("GET", "/v2/events"),
     "v2_evidence_draft": ("POST", "/v2/trail/evidence-draft"),
     "v2_inbox": ("GET", "/v2/inbox"),
     "v2_insights": ("GET", "/v2/insights"),
     "v2_insights_performance": ("GET", "/v2/insights"),
+    "v2_insights_detail": ("GET", "/v2/insights/detail"),
     "v2_interventions": ("GET", "/v2/inbox/{item_id}"),
     "v2_recheck_blocker": ("POST", "/v2/inbox/{item_id}/recheck"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
@@ -361,6 +366,21 @@ def workstream_report(workstream: str, profile: Optional[str] = Query(None)):
 def archive_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Archive every Factonio card of ``workstream`` (explicit human confirmation; refuses while any card runs)."""
     return _control_actions.archive_workstream(workstream, payload)
+
+
+@router.post("/workstreams/{workstream}/pause")
+def pause_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Pause ``workstream`` at its next transition (owner-only, ``{confirmed: true, why?}``, actor human; a repeat is
+    ``already_paused``): `orchestrator.pause_workstream`. ``409`` ``state_unknown`` / ``other_board`` when refused."""
+    return _control_actions.pause_workstream(workstream, payload)
+
+
+@router.post("/workstreams/{workstream}/resume")
+def resume_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Resume a paused ``workstream`` from its live state (owner-only, ``{confirmed: true, why?}``, actor human; a
+    repeat is ``already_resumed``): `orchestrator.resume_workstream`. ``409`` ``state_unknown`` / ``other_board``,
+    or ``resume_incomplete`` with the full resume result when it could not finish (still paused)."""
+    return _control_actions.resume_workstream(workstream, payload)
 
 
 @router.post("/workstreams/{workstream}/done")
@@ -683,24 +703,8 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
     registered = _v2_registry()
     if decision == "correction":
         _v2_reject_override_target(str(fields["supersedes_id"]))
-    try:
-        row, replayed = _trail.log_decision_idempotent(
-            decision, actor="human", reject_reserved=True, idempotency_key=key, **fields,
-        )
-    except _trail.IdempotencyConflictError:
-        raise _v2_error(409, "conflict", "idempotency_key was already used for a different decision.") from None
-    except _trail.DecisionNotFoundError:
-        raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.") from None
-    except ValueError as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
-    except (sqlite3.Error, OSError):
-        raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the decision was not recorded.") from None
-    try:
-        item = _projection_ledger.load_item(str(row["id"]), registered)
-    except _projection_watermark.StoreUnavailableError as exc:
-        raise _v2_error(503, "store_unavailable", str(exc)) from None
-    if item is None:
-        raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
+    row, replayed = _v2_writes.log_human_decision(decision, fields, key, _v2_error)
+    item = _v2_writes.recorded_item(str(row["id"]), registered, _v2_error)
     response.status_code = 200 if replayed else 201
     return _v2_public(_schemas.TrailDecisionResponseV2, {"ok": True, "decision": item, "replayed": replayed})
 
@@ -766,26 +770,56 @@ def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
                       {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
 
 
+def _insights_request(request: Request, params: tuple[str, ...], parse: Callable[[Any, int], Any],
+                      build: Callable[[Any, int], Any]) -> tuple[Any, Any]:
+    """``(parsed query, payload)`` of one Insights read: a strict query, then ``build`` over the store; a bad query,
+    unknown repository or unserved selection is a ``422``, a stale snapshot ``409``, an unknown contributor ``404``."""
+    insights = _projection_insights
+    query = _v2_query(request, params)
+    now_ms = int(time.time() * 1000)
+    try:
+        parsed = parse(query, now_ms)
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    try:
+        return parsed, _v2_store(lambda: build(parsed, now_ms))
+    except insights.UnknownRepoError:
+        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
+    except (insights.InvalidSelectionError, insights.InvalidDetailError) as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    except insights.StaleSnapshotError:
+        raise _v2_error(409, "stale_snapshot", "The snapshot is stale: re-fetch the summary.") from None
+    except insights.NotFoundError:
+        raise _v2_error(404, "not_found", "No such contributor in this selection.") from None
+
+
 @router.get("/v2/insights")
 def v2_insights(request: Request):
     """Bucket series, the KPI tiles folded from it and phase durations for ``range=24h|7d|30d|all`` (default
     ``30d``; ``24h`` hourly, optionally the UTC ``day=YYYY-MM-DD``), optionally only the workstreams of one registered
     ``repo`` slug. ``performance=1`` adds the worker and Mechanical Verification ``performance`` series, narrowed by
     the optional worker ``phase`` / ``route`` choices; without it the legacy shape is unchanged."""
-    query = _v2_query(request, _projection_insights.QUERY_PARAMS)
-    now_ms = int(time.time() * 1000)
-    try:
-        parsed = _projection_insights.parse_query(query, now_ms)
-    except ValueError as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
-    try:
-        payload = _v2_store(lambda: _projection_insights.insights(parsed.range_key, parsed.repo, now_ms, query=parsed))
-    except _projection_insights.UnknownRepoError:
-        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
-    except _projection_insights.InvalidSelectionError as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
+    insights = _projection_insights
+    parsed, payload = _insights_request(request, insights.QUERY_PARAMS, insights.parse_query, lambda q, now_ms: (
+        insights.insights(q.range_key, q.repo, now_ms, query=q)))
     model = _schemas.InsightsPerformanceResponse if parsed.performance else _schemas.InsightsResponse
     return _v2_public(model, payload)
+
+
+@router.get("/v2/insights/detail")
+def v2_insights_detail(request: Request):
+    """One point of a ``performance`` series (statistics, breakdowns, a ``cursor`` page of contributors) or one
+    contributor (``key``) of the ``snapshot`` scope served by ``GET /v2/insights?performance=1``."""
+    insights = _projection_insights
+    parsed, payload = _insights_request(request, insights.DETAIL_PARAMS, insights.parse_detail_query, insights.detail)
+    model = _schemas.InsightsContributorResponse if parsed.key is not None else _schemas.InsightsDetailResponse
+    return _v2_public(model, payload)
+
+
+def _v2_openapi(model: Any) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI ``responses`` of a `/v2` read: ``model`` on 200 and the `V2Error` envelope (documentation only: the
+    route still validates its own body through `_v2_public`)."""
+    return {200: {"model": model}, **{code: {"model": _schemas.V2Error} for code in (404, 422, 503)}}
 
 
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -794,34 +828,47 @@ def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any
     return _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"]), refs
 
 
-@router.get("/v2/workstreams")
+@router.get("/v2/workstreams", responses=_v2_openapi(_schemas.WorkstreamListResponse))
 def v2_workstreams(request: Request):
     """Keyset page of workstream summaries (no cards, no rounds): ``scope=global|session`` (+ ``session_id``),
     ``limit`` 1..200, ``before`` cursor, ``status`` (5-state) and ``repo`` (registered slug) filters; with
-    ``scope=global``, ``focus_session`` marks each summary ``in_session``."""
+    ``scope=global``, ``focus_session`` marks each summary ``in_session``. Each serves ``paused`` (``null``: unknown);
+    a paused one shows ``Paused`` as its status label."""
     query = _v2_query(request, _projection_workstreams.LIST_PARAMS)
     registry = _v2_registry()
     try:
         parsed = _projection_workstreams.parse_list_query(query, registry)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id,
-                                                                focus_session=parsed.focus_session))
+    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id, focus_session=parsed.focus_session,
+                                                                unreadable_trail_absent=True))
     roots = _projection_workstreams.host_roots(registry)
 
-    def page() -> dict[str, Any]:
+    def rows() -> dict[str, Any]:
         summaries = []
         for view in read.views:
             detail, refs = _v2_attention_view(view, roots)
             member = None if read.focus is None else detail["workstream"] in read.focus.names
             summaries.append(_projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member))
-        return _v2_public(_schemas.WorkstreamListResponse, _projection_workstreams.page_summaries(summaries, parsed))
+        return _projection_workstreams.page_summaries(summaries, parsed)
+
+    # Equal view versions name the very same memoized views: one page build serves them all.
+    unpaused = rows() if read.focus is not None else \
+        _projection_memo.get_or_compute(("v2_workstreams_rows", parsed, roots), read.versions, rows)
+    # Read per request for the page's rows only, outside every memo: the pause state follows store health, which no
+    # view version keys.
+    paused = _orchestrator.listed_paused([s["workstream"] for s in unpaused["workstreams"]])
+
+    def page() -> dict[str, Any]:
+        listed = [_projection_workstream_pause.with_pause(s, paused.get(s["workstream"])) for s in unpaused["workstreams"]]
+        return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed})
 
     if read.focus is not None:
         return page()
-    # Equal view versions name the very same memoized views: one page build and one rendered body serve them all.
-    return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots), read.versions,
-                                                    lambda: JSONResponse(page()).body), media_type="application/json")
+    # Equal view versions and pause states name the very same page: one rendered body serves them all.
+    return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
+                                                    read.versions, lambda: JSONResponse(page()).body),
+                    media_type="application/json")
 
 
 @router.get("/v2/inbox")
@@ -918,17 +965,34 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     return _v2_public(_schemas.InterventionRecheckResponse, body)
 
 
-@router.get("/v2/workstreams/{workstream}")
+@router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{
+    code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}},
+    dependencies=[Depends(lambda: _v2_writes.refuse_retry_worker(_v2_error))])  # 403 before the body is read
+def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)):
+    """The owner's one Retry-limit decision (`v2_writes.retry_decision`, actor ``human``): ``201``; ``403`` worker
+    (checked first), ``409`` decided, ``422`` malformed / unconfirmed / refused, ``503``; refusals write nothing."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        body = _v2_writes.retry_decision(payload, _v2_error)
+    model = _schemas.RetryDecisionResponseV2.model_validate(_validation.scrub_public(body))
+    return model.model_dump(mode="json", exclude_unset=True)
+
+
+@router.get("/v2/workstreams/{workstream}", responses=_v2_openapi(_schemas.WorkstreamDetailResponse))
 def v2_workstream_detail(workstream: str, request: Request):
     """One workstream's summary fields plus every unit's stage flow, checks, Merge Gate, rounds, panel, countersign
-    and `ActionV2` list, its arenas and design actions; ``404`` when it has no live card."""
+    and `ActionV2` list, its arenas and design actions, ``paused`` and the ``pause`` summary (``null`` unless paused);
+    ``404`` when it has no live card."""
     _v2_query(request, ())
     try:
         _validators.validate_workstream_slug(workstream)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
+    found = _v2_store(lambda: _projection_workstreams.load_scope(only=workstream, unreadable_trail_absent=True).views)
     if not found:
         raise _v2_error(404, "not_found", "No live workstream with that name.")
     roots = _projection_workstreams.host_roots(_v2_registry())
-    return _v2_public(_schemas.WorkstreamDetailResponse, _v2_attention_view(found[0], roots)[0])
+    detail = _v2_attention_view(found[0], roots)[0]
+    pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
+    return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
+        detail, pause.get("paused"), _control_actions.served_pause(pause.get("pause"))))

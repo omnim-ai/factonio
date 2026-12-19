@@ -188,14 +188,6 @@ def chunked_in_query(
     return rows
 
 
-def with_board_seq(conn: sqlite3.Connection, cards: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Copies of ``cards`` each stamped ``seq``: its ``tasks`` rowid (the board's insertion order, which breaks a
-    same-second ``created_at`` tie), ``None`` for an id the board lacks."""
-    seqs = {str(r[0]): r[1] for r in chunked_in_query(
-        conn, "SELECT id, rowid FROM tasks WHERE id IN ({placeholders})", sorted({str(c.get("id")) for c in cards}))}
-    return [{**c, "seq": seqs.get(str(c.get("id")))} for c in cards]
-
-
 @contextmanager
 def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
     """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.
@@ -307,6 +299,7 @@ class WorkstreamOnOtherBoard(CardCreationRefused):
         super().__init__(f"Workstream {workstream!r} lives on board {recorded}, which its start or pause entry "
                          f"recorded: {action} on board {here or '?'} is refused; use board {recorded}.")
         self.workstream: Optional[str] = workstream
+        self.recorded, self.here = recorded, here
 
 
 # ``(conn, workstream, resume_of, card {title, skills, body, parents}) -> refusal or None``: the pause gate, installed
@@ -329,6 +322,29 @@ def register_card_gate(gate: CardGate, origin: CardOrigin) -> None:
     runs inside the Card's transaction; a re-registration replaces both."""
     _CARD_GATE[:] = [gate]
     _CARD_ORIGIN[:] = [origin]
+
+
+# ``(workstream, action) -> refusal or None``: the pause check of a forge write (publish, land, restack), installed
+# once by the package beside the Card gate and reading the same state; it raises `StateUnknown` when it cannot.
+ForgeGate = Callable[[str, str], Optional[str]]
+_FORGE_GATE: list[ForgeGate] = []
+
+
+def register_forge_gate(gate: ForgeGate) -> None:
+    _FORGE_GATE[:] = [gate]
+
+
+def forge_gate_refusal(workstream: str, action: str) -> Optional[str]:
+    """The registered forge gate's refusal of ``action`` for ``workstream`` (naming its pause decision), or ``None``;
+    `CardStateUnknown` when no gate is registered or the state cannot be established (any gate error counts)."""
+    if not _FORGE_GATE:
+        raise CardStateUnknown("no pause gate is registered, so the pause state cannot be checked", workstream)
+    try:
+        return _FORGE_GATE[0](workstream, action)
+    except StateUnknown:
+        raise
+    except Exception as exc:
+        raise CardStateUnknown(f"the pause state of workstream {workstream!r} cannot be read ({exc})", workstream) from None
 
 
 def _thread_list(store: threading.local) -> list[Any]:

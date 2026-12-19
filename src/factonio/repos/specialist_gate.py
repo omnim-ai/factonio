@@ -28,7 +28,9 @@ from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
 from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
-from ..foundation.validators import FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number
+from ..foundation.validators import (
+    FULL_SHA_LOWER_PATTERN, is_full_sha, validate_branch_field, validate_full_sha, validate_pr_number,
+)
 from ..trail.audit import ACTIVE_DV_SQL, evidence_rowids
 from ..trail.countersign import (
     SPECIALIST_COUNTERSIGN_DECISION,
@@ -44,6 +46,7 @@ from .git_ops import verify_commit
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
     SPECIALIST_VERDICTS,
+    SpecialistDecision,
     specialist_gate,
     specialist_reviewer_state,
 )
@@ -52,6 +55,7 @@ from ..verification.panel import (
     card_targets, deferral_ci_status, deferred_kinds, local_target_from_body, parse_json_dict,
 )
 from ..verification.deferred_criteria import store_loss_refusal
+from ..verification.findings_ledger import card_target_head
 from ..verification.panel_parts.stamps import (
     BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp,
 )
@@ -221,6 +225,13 @@ def _hashable(value: Any) -> bool:
     return True
 
 
+def _index_by_round(index: dict[str, list[Any]], countersign: Mapping[str, Any]) -> None:
+    """File ``countersign`` under its ``evidence.round_id`` in ``index``; one without a string round id is skipped."""
+    ev = countersign.get("evidence")
+    if isinstance(ev, Mapping) and isinstance(rid := ev.get("round_id"), str):
+        index.setdefault(rid, []).append(countersign)
+
+
 class RepoRounds:
     """One pass over a Repository's active rows (`_trail_rows`): its rounds by Change number and by local branch, its
     ``published`` links by Change and its owner countersign rows; each round's roster is parsed at most once. A batch
@@ -229,6 +240,7 @@ class RepoRounds:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
         self.countersigns: list[dict[str, Any]] = []  # `_ROUND_SQL` reads only unsuperseded rows
+        self._countersigns_by_round: dict[str, list[dict[str, Any]]] = {}
         self._rounds: list[int] = []
         self._by_pr: dict[Any, list[int]] = {}
         self._by_branch: dict[str, list[int]] = {}
@@ -249,7 +261,13 @@ class RepoRounds:
                 self._links.setdefault(ev.get("change_id"), {}).setdefault(branch, []).append(
                     (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")))
             elif row["decision"] == SPECIALIST_COUNTERSIGN_DECISION:
-                self.countersigns.append({**row, "is_superseded": False})
+                cs = {**row, "is_superseded": False}
+                self.countersigns.append(cs)
+                _index_by_round(self._countersigns_by_round, cs)
+
+    def countersigns_for(self, rounds: Sequence[tuple[dict[str, Any], Any]]) -> list[dict[str, Any]]:
+        """Active countersign rows whose ``evidence.round_id`` names one of ``rounds``, in repository order."""
+        return [cs for row, _ in rounds for cs in self._countersigns_by_round.get(str(row["id"]), ())]
 
     def _roster(self, at: int) -> Any:
         if at not in self._rosters:
@@ -393,6 +411,8 @@ def _history(repo: str, rounds: list[tuple[dict[str, Any], dict[str, Any], int]]
 
 Gathered = tuple[Optional[str], bool, list[tuple[dict[str, Any], Any]], dict[str, Any], list[dict[str, Any]]]
 _TRAIL_UNREADABLE = "trail.db could not be read"
+# Private `specialist_reviews` key (never served): the recorded rounds an active owner countersign covers.
+SIGNED_ROUNDS = "_signed_round_ids"
 _KANBAN_UNREADABLE = "kanban.db could not be read"
 
 
@@ -403,7 +423,7 @@ def _card_ids(rounds: list[tuple[dict[str, Any], Any]]) -> list[str]:
 def _gathered(index: RepoRounds, rounds: list[tuple[dict[str, Any], Any]], cards: dict[str, Any]) -> Gathered:
     if rounds and rounds[0][1] is None:
         return "the newest Verify round's specialist roster is malformed", False, rounds, cards, []
-    return None, False, rounds, cards, index.countersigns
+    return None, False, rounds, cards, index.countersigns_for(rounds)
 
 
 def _gather(entry: Mapping[str, Any], target: Target) -> Gathered:
@@ -492,14 +512,20 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
         req = requests[key]
         lent = (indexes.get(_repo_key(entry)), rounds.get(key, []), by_id, runs, cards_error)
         if req.get("landed"):  # a landed review reads neither the current policy nor the newest round's roster
-            out[key] = landed_review(entry, req["target"], _recorded_evidence(*lent, owners=round_owners(lent[1])),
-                                     landings[_repo_key(entry)])
+            recorded = _recorded_evidence(*lent, owners=round_owners(lent[1]))
+            out[key] = landed_review(entry, req["target"], recorded, landings[_repo_key(entry)])
+            if recorded[0] is None and (index := lent[0]) is not None:
+                if signed := signed_rounds(entry, req["target"],
+                                           (*recorded[:4], index.countersigns_for(recorded[2]))):
+                    out[key][SIGNED_ROUNDS] = signed
             continue
         gathered: Gathered = (error, False, [], {}, [])
         if error is None:
             gathered = _request_gathered(*lent)
         out[key] = _assemble(entry, req["target"], reviewers, revision, gathered,
                              live_head=req["live_head"], target_base=req["target_base"])
+        if signed := signed_rounds(entry, req["target"], gathered):
+            out[key][SIGNED_ROUNDS] = signed
     return out
 
 
@@ -594,15 +620,46 @@ def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
     repo = str(entry.get("repo") or "")
     indexed = [(row, roster, len(rounds) - i) for i, (row, roster) in enumerate(rounds)]
     row, roster, index = indexed[at]
-    shown = _history(repo, [indexed[at]], cards)[0]
-    decision = specialist_gate(
-        evidence_error=None, policy_revision=roster["policy_revision"],
-        reviewers=tuple((r["id"], r["role"]) for r in roster["reviewers"]), round_=shown,
-        live_head=shown["head_sha"], target_base=shown["base_branch"],
-        reviewer_states={r["id"]: r["state"] for r in shown["reviewers"]}, countersigned=False)
+    shown, decision = _recorded_decision(repo, indexed[at], cards)
     return {**review, "round": _round_view(row, roster, index), "failing_reviewer_ids": list(decision.failing),
             "reviewers": [{**r, "action": None} for r in shown["reviewers"]],
             "history": _history(repo, [r for r in indexed[at + 1:] if r[1] is not None], cards)}
+
+
+def _recorded_decision(repo: str, indexed: tuple[dict[str, Any], dict[str, Any], int], cards: Mapping[str, Any]
+                       ) -> tuple[dict[str, Any], SpecialistDecision]:
+    """One recorded round's reviewers as reviewed (`_history`) and the gate's decision over its own roster, revision,
+    head and base (never the current policy)."""
+    shown = _history(repo, [indexed], cards)[0]
+    return shown, specialist_gate(
+        evidence_error=None, policy_revision=shown["policy_revision"],
+        reviewers=tuple((r["id"], r["role"]) for r in shown["reviewers"]), round_=shown,
+        live_head=shown["head_sha"], target_base=shown["base_branch"],
+        reviewer_states={r["id"]: r["state"] for r in shown["reviewers"]}, countersigned=False)
+
+
+def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) -> list[str]:
+    """Ids of the target's recorded rounds whose own failing required set an active owner countersign covers at that
+    round's head and base (`countersign_expectation` of `_recorded_decision`; a revoked countersign is inactive)."""
+    error, _, rounds, cards, countersigns = gathered
+    if error is not None or not countersigns:
+        return []
+    by_round: dict[str, list[Mapping[str, Any]]] = {}
+    for cs in countersigns:
+        _index_by_round(by_round, cs)
+    repo, out = str(entry.get("repo") or ""), []
+    for i, (row, roster) in enumerate(rounds):
+        bucket = by_round.get(rid := str(row["id"]))
+        if roster is None or not bucket:
+            continue
+        shown, decision = _recorded_decision(repo, (row, roster, len(rounds) - i), cards)
+        recorded = {"countersignable": decision.countersignable, "round": shown, "reviewers": shown["reviewers"],
+                    "failing_reviewer_ids": list(decision.failing), "policy_revision": shown["policy_revision"]}
+        expected = countersign_expectation(entry, target, recorded, live_head=shown["head_sha"],
+                                           target_base=shown["base_branch"])
+        if expected is not None and covering_specialist_countersign_id(bucket, expected) is not None:
+            out.append(rid)
+    return out
 
 
 def _lent_cards(kanban_conn: Any, wanted: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any], Optional[str]]:
@@ -841,11 +898,22 @@ def _round_cards(row: Optional[Mapping[str, Any]]) -> frozenset[str]:
                      for k in keys if isinstance(src.get(k), str) and src[k].strip())
 
 
+def _card_head(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[str]:
+    """The head a PR-target Verification card ran at: its header ``- Expected HEAD SHA:`` stamp (`card_target_head`; a
+    malformed or conflicting stamp is unknown), else its latest run's ``head_sha``; ``None`` when unknown."""
+    if "- Expected HEAD SHA:" in card_header_block(task.get("body")):
+        return card_target_head(task.get("body"))
+    head = parse_json_dict((runs[-1] if runs else {}).get("metadata")).get("head_sha")
+    return str(head).lower() if is_full_sha(head) else None
+
+
 def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: Target, head_sha: Optional[str],
            links: Mapping[str, list[tuple[str, str]]]) -> bool:
     """Whether a Verification card is bound to the landed ``target``: a local branch's card (at exactly ``head_sha``
-    unless it is ``None``); a numbered Change's PR-target card, or a local-target card at a ``(head_sha, base_branch)``
-    a ``published`` ``publish_change`` row links to it (`_published_branches`, the rule `target_rounds` applies)."""
+    unless it is ``None``); a numbered Change's PR-target card unless its recorded head (`_card_head`) is
+    known and differs from a given ``head_sha`` (an unknown head stays bound: fail closed), or a local-target card at a
+    ``(head_sha, base_branch)`` a ``published`` ``publish_change`` row links to it (`_published_branches`, the rule
+    `target_rounds` applies)."""
     try:
         pr, local = card_targets(task, runs)
     except (TypeError, ValueError):
@@ -856,7 +924,8 @@ def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: T
         return local is not None and local["branch"] == target["branch"] and head_sha in (None, local["head_sha"])
     if local is not None:
         return (local["head_sha"], local["base_branch"]) in links.get(local["branch"], [])
-    return pr is not None and str(pr.get("repo") or "").lower() == key and pr.get("number") == target["pr_number"]
+    return (pr is not None and str(pr.get("repo") or "").lower() == key and pr.get("number") == target["pr_number"]
+            and (not head_sha or _card_head(task, runs) in (None, head_sha)))
 
 
 def land_store_health() -> dict[str, Optional[str]]:

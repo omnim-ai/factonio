@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Collection, Iterator, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Optional
@@ -161,6 +161,8 @@ VERIFY_PHASES: frozenset[str] = frozenset({"verify-code", "verify-behavior"})
 # Owner-configured specialist reviewer Cards: their own phase, deliberately outside `VERIFY_PHASES`, so no built-in
 # Code Check / Behavior Check / Verification Panel reader ever counts one.
 SPECIALIST_PHASE = "verify-specialist"
+# The read-only Retry-limit assessment Card: neither a Build nor a Verify Card for any reader.
+ASSESS_PHASE = "assess"
 
 # --- GLOSSARY.md read-compatibility ----------------------------------------------------------------
 # Writers emit the canonical names (`build`, `verify-code`, `verify-behavior`); historical `kanban.db` /
@@ -168,7 +170,7 @@ SPECIALIST_PHASE = "verify-specialist"
 PHASE_ALIASES: dict[str, str] = {"implement": "build"}
 # Card / eval phases: every canonical key plus legacy and separator spellings.
 CARD_PHASES: tuple[str, ...] = (
-    "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", SPECIALIST_PHASE,
+    "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", SPECIALIST_PHASE, ASSESS_PHASE,
 )
 CARD_PHASE_ALIASES: dict[str, str] = {
     "implement": "build",
@@ -200,6 +202,8 @@ CARD_PHASE_ALIASES: dict[str, str] = {
     "verify-specialist": SPECIALIST_PHASE,
     "verify_specialist": SPECIALIST_PHASE,
     "verify:specialist": SPECIALIST_PHASE,
+    "assess": ASSESS_PHASE,
+    "assessment": ASSESS_PHASE,
     "definition": "define",
     "define": "define",
 }
@@ -702,6 +706,94 @@ def scrub_host_paths(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [scrub_host_paths(v) for v in value if not is_host_path_value(v)]
     return value
+
+
+# --- sensitive-text vocabulary --------------------------------------------------------------------
+
+# What a correction handoff never forwards, wherever it sits in a text: a private key block; a credential (an assignment
+# to a credential-named key, or a bearer value) with its value: one whitespace-free word, one quoted string without
+# escapes or line breaks, else (extent uncertain: escaped, unterminated, multiline or empty) everything after the key;
+# a known token shape; a URL; a host path (the `_HOST_PATH_TOKEN_RE` roots, `/etc`, any other rooted path unless it is
+# the route of an HTTP request line such as `GET /v2/cards`, a drive or UNC path); a Hermes path; a traversal. A path
+# inside quotes runs to its closing quote; an unquoted one may contain spaces, so where it ends is unknown: it runs to
+# the end of its line, or to the next HTTP request line (` GET /`), which stays. Each alternative starts only at a
+# token boundary and never backtracks across a word, so a long text costs linear time.
+_HTTP_METHODS = ("GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS")
+_HTTP_ROUTE = "".join(f"(?<!{method} )" for method in _HTTP_METHODS)
+_PATH_START = (r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\]"
+               rf"|{_HTTP_ROUTE}/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
+_LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
+SENSITIVE_TEXT_RE = re.compile("|".join((
+    r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",
+    r"(?i:(?<![\w-])(?=[\w-]*?(?:authorization|bearer|passw(?:or)?d|secret|token|api[-_]?key|access[-_]?key|"
+    r"private[-_]?key|credential|cookie))[\w-]*+\\?[\"']?[ \t]*[:=]++>?[ \t]*(?:(?:bearer|basic|token)[ \t]+)?"
+    r"|(?<![\w-])bearer[ \t]+)(?:\"[^\"\\\r\n]*\"|'[^'\\\r\n]*'|[^\s\"'`\\]++(?=\s|\Z)|[\s\S]*)",
+    r"(?<![\w-])(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|AIza)[\w-]{8,}",
+    r"(?<![\w-])eyJ[\w-]{8,}\.[\w-]+\.[\w-]*",
+    r"(?<![\w+.-])[A-Za-z][\w+.-]*://\S+",
+    *(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
+    rf"(?<![\w./~-]){_PATH_START}{_LINE_TAIL}",
+    rf"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\]){_LINE_TAIL}",
+)))
+
+WITHHELD_BARRIER = "[withheld: barrier]"
+WITHHELD_SENSITIVE = "[withheld: secret or unsafe reference]"
+_PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string key and value at any depth of JSON-decoded ``value`` (iterative, so depth never overflows)."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, Mapping):
+            stack += [part for pair in current.items() for part in pair]
+        elif isinstance(current, (list, tuple)):
+            stack += current
+
+
+def _readings(text: str) -> frozenset[str]:
+    """The nonempty casefolded readings a restricted name is matched on: raw, `fold_text` and `fold_text_plain` (so a
+    zero-width, full-width or ANSI-formatted spelling on either side still matches); used only for matching."""
+    if text.isascii() and text.isprintable():  # all three readings are the casefold
+        return frozenset({text.strip().casefold()} - {""})
+    raw = (text, fold_text(text), fold_text_plain(text))
+    return frozenset(r.strip().casefold() for r in raw) - {""}
+
+
+def _name_readings(name: str) -> frozenset[str]:
+    """`_readings` of a restricted basename, none when it is only controls or invisible characters (e.g. the ESC an
+    ANSI sequence leaves at a token boundary), which would otherwise match unrelated text."""
+    return _readings(name) if fold_text(name).strip() else frozenset()
+
+
+def hidden_names(item: Any, restricted_names: Any) -> Optional[frozenset[str]]:
+    """Every casefolded reading (`_readings`) of the basenames text from ``item`` must never show: ``restricted_names``
+    (the restricted scenario files) plus the last segment of every holdout path anywhere in ``item``; ``None``
+    (withhold everything) when ``restricted_names`` is not a list of strings (an unreadable listing)."""
+    if not isinstance(restricted_names, (list, tuple, set, frozenset)) \
+            or not all(isinstance(n, str) for n in restricted_names):
+        return None
+    names = {r for n in restricted_names for r in _name_readings(n)}
+    for token in (t for text in _strings(item) for r in _readings(text) for t in _PATH_TOKEN_RE.findall(r)):
+        if contains_holdout_reference(token):
+            names |= _name_readings(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1])
+    return frozenset(n for n in names if not contains_holdout_reference(n))
+
+
+def barrier_text(text: str, hidden: Optional[Collection[str]] = ()) -> str:
+    """``text`` in full: withheld when it mentions a holdout or any reading (`_readings`) of it contains a ``hidden``
+    name (``None``: always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is
+    `WITHHELD_SENSITIVE`."""
+    if hidden is None or contains_holdout_reference(text):
+        return WITHHELD_BARRIER
+    if hidden:
+        readings = _readings(text)
+        if any(name in reading for reading in readings for name in hidden):
+            return WITHHELD_BARRIER
+    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
 
 
 # --- gate-loosening vocabulary -------------------------------------------------------------------

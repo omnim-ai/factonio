@@ -1430,7 +1430,7 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
             decision = A.pause_workstream(WS)["decision_id"]
             st = workstream_status(workstream=WS)
             self.assertEqual((st["paused"], st["pause"]["decision_id"], st["pause"]["held"]), (True, decision, [queued]))
-            self.assertEqual(st["pause"]["review_href"], f"/v2/workstreams/{WS}")
+            self.assertEqual(st["pause"]["review_href"], f"/factonio?tab=ledger&workstream={WS}")
             self.assertEqual(len(_rows("pause_workstream")), 1)
 
     def test_status_text_ordinary_then_paused(self):
@@ -1481,6 +1481,20 @@ class TestOwnerOnlyAndCli(unittest.TestCase):
             _print_status(res)
         self.assertIn("Paused (decision d_p): 0 running, 1 held, unknown waiting for your decision. "
                       f"Resume: hermes factonio resume {WS}", out.getvalue().splitlines())
+
+
+_FORGE_CLASSES = ("TestPausedForgeGates", "TestPausedWorkerPushGuard")
+
+
+def __getattr__(name: str) -> Any:
+    """The spec's dotted names `tests.test_workstream_pause.TestPausedForgeGates` / `.TestPausedWorkerPushGuard`
+    resolve to the Unit 2 classes in `tests.test_workstream_pause_forge`; module discovery never lists them here, so
+    the full suite runs them once."""
+    if name in _FORGE_CLASSES:
+        from tests import test_workstream_pause_forge
+
+        return getattr(test_workstream_pause_forge, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 if __name__ == "__main__":

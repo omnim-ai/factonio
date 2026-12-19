@@ -9,7 +9,7 @@ import { Hooks, byAttr, deferred, env, expand, find, findAll, get, makeClient, m
 import type { ActionV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
-const { ActionExecutor, actionBody, inputErrors, isSafeEndpoint } = await import('../api/actions')
+const { ActionExecutor, actionBody, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
 const { ActionControl, HOLD_MS, SHA_MISMATCH, shaPrefix } = await import('../components/ActionControl')
 
 type Rec = Record<string, unknown>
@@ -345,5 +345,15 @@ describe('ActionControl', () => {
       .toEqual(['feedbee', 'a1b2c3d', null, null])
     // No hex pin: the hold is the only way in.
     expect(find(mountControl(action({ confirmation: 'hold_or_sha', pins: { repo: 'acme/api' } })).render(), byAttr('data-action', 'sha'))).toBeNull()
+  })
+})
+
+describe('rowActions', () => {
+  test('drops only the Inspector-only record_retry_decision kind, keeping order and every other action', () => {
+    const land = action()
+    const retry = action({ kind: 'record_retry_decision', endpoint: '/retry-decision' })
+    const sign = action({ kind: 'countersign' })
+    expect(rowActions([retry, land, retry, sign])).toEqual([land, sign])
+    expect(rowActions([])).toEqual([])
   })
 })

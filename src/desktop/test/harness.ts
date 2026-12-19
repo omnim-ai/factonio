@@ -174,7 +174,9 @@ export interface RecordedQuery {
 
 export interface FakeQueryClient {
   readonly invalidated: string[]
+  readonly removed: string[]
   invalidateQueries(filters: { queryKey: QueryKey }): Promise<void>
+  removeQueries(filters: { queryKey: QueryKey }): void
 }
 
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
@@ -219,7 +221,12 @@ export function servedSpines<T extends Record<string, unknown>>(answers: T): T {
 
 export function makeClient(): FakeQueryClient {
   const invalidated: string[] = []
-  return { invalidated, invalidateQueries: ({ queryKey }) => { invalidated.push(queryKey.join('/')); return Promise.resolve() } }
+  const removed: string[] = []
+  return {
+    invalidated, removed,
+    invalidateQueries: ({ queryKey }) => { invalidated.push(queryKey.join('/')); return Promise.resolve() },
+    removeQueries: ({ queryKey }) => { removed.push(queryKey.join('/')) },
+  }
 }
 
 const atom = <T>(get: () => T) => ({ get, subscribe: () => () => undefined })

@@ -7,6 +7,8 @@ from __future__ import annotations
 from capture_readme_media_cards import CARDS_SCENE_JS
 from capture_readme_media_insights import INSIGHTS_SCENES_JS
 from capture_readme_media_interventions import INTERVENTION_SCENES_JS
+from capture_readme_media_retry import RETRY_SCENES_JS
+from capture_readme_media_retry_limit import RETRY_LIMIT_SCENES_JS
 from capture_readme_media_verify import VERIFY_SCENES_JS
 
 
@@ -35,7 +37,7 @@ const LAND = v2Action({
 export const V2_CAPABILITIES = [
   'arena_evaluate', 'countersign', 'harness_approve', 'harness_audit', 'land_change', 'metrics_history', 'panel_evaluate', 'publish_change',
   'record_decision', 'refresh_gate', 'repo_settings', 'trail_audit', 'workstream_archive', 'workstream_report', 'v2_events', 'v2_inbox',
-  'v2_insights', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions',
+  'v2_insights', 'v2_insights_detail', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions',
   'v2_workstreams',
 ];
 export const V2_ATTENTION = {
@@ -145,7 +147,7 @@ const V2_SUMMARY = {
   workstream: V2_WS, title: 'UI-v2 Wave 2: thin desktop UI', repo: V2_REPO, mode: 'feature', status: 'needs_you', status_label: 'Needs you', status_reason: null,
   tone: 'warn', framing: { define: 'done', design: 'done' }, planned_units: 7, done_units: 1, running_count: 1, needs_you_count: 2, active: true, audit_count: 1,
   latest_activity_ms: V2_NOW - 600000, created_ms: V2_NOW - 86400000, version: 'w1', human_decision_count: 3,
-  framing_steps: framingSteps({ define: 'done', design: 'done' }),
+  framing_steps: framingSteps({ define: 'done', design: 'done' }), paused: false,
   needs: [{ item_id: V2_LAND_ID, kind: 'land_change', title: 'PR #352 is ready to land', unit_key: 'pr:352' },
     { item_id: V2_REPLY_ID, kind: 'reply_blocked', title: 'Choose where the sidebar keeps open units', unit_key: null }],
   framing_need: { item_id: V2_REPLY_ID, kind: 'reply_blocked' }, framing_active: null, in_session: null,
@@ -173,7 +175,7 @@ export const V2_WORKSTREAMS = {
 };
 const { needs: _v2Needs, framing_need: _v2FramingNeed, framing_active: _v2FramingActive, in_session: _v2InSession, ...V2_SUMMARY_FIELDS } = V2_SUMMARY;
 export const V2_WORKSTREAM_DETAIL = {
-  ...V2_SUMMARY_FIELDS, arenas: [], framing_cards: [], actions: [], units: [{
+  ...V2_SUMMARY_FIELDS, arenas: [], framing_cards: [], actions: [], pause: null, units: [{
     ...V2_UNIT, fast_path: false, retry: null,
     stage_flow: [
       { stage: 'build', label: 'Build', status: 'pass', started_ms: V2_NOW - 7200000, ended_ms: V2_NOW - 5400000 },
@@ -193,7 +195,7 @@ export const V2_WORKSTREAM_DETAIL = {
 };
 const { needs: _v2DesignNeeds, framing_need: _v2DesignFramingNeed, framing_active: _v2DesignFramingActive, in_session: _v2DesignInSession,
   ...V2_SUMMARY_DESIGN_FIELDS } = V2_SUMMARY_DESIGN;
-export const V2_WORKSTREAM_DETAIL_RATE = { ...V2_SUMMARY_DESIGN_FIELDS, arenas: [], framing_cards: [], actions: [], units: [] };
+export const V2_WORKSTREAM_DETAIL_RATE = { ...V2_SUMMARY_DESIGN_FIELDS, arenas: [], framing_cards: [], actions: [], pause: null, units: [] };
 
 // ===== v2 fixtures: ledger (Unit 4) =====
 const ledgerItem = (o) => ({
@@ -341,7 +343,7 @@ export function v2Insights(query = '') {
   const legacy = { ...V2_INSIGHTS, range, repo: q.get('repo'), buckets: edges.map(qualityBucket) };
   if (q.get('performance') !== '1') return legacy;
   const scale = (PERF_PHASES[q.get('phase')] ?? 1) * (PERF_ROUTES[q.get('route')] ?? 1);
-  const series = PERF_METRICS.map((m, k) => perfSeries(m, k, edges, scale)).map((s, k) => (range === 'all' || s.median === null ? s
+  const series = PERF_METRICS.map((m, k) => detailSeries(perfSeries(m, k, edges, scale), edges, q)).map((s, k) => (range === 'all' || s.median === null ? s
     : { ...s, previous_median: round1(s.median / (1 + [8, 12, -6, 15, 4, -9, 3][k] / 100)), change_pct: [8, 12, -6, 15, 4, -9, 3][k] }));
   return { ...legacy, performance: { snapshot: `p1.${V2_NOW}.synthetic`, phase: q.get('phase'), route: q.get('route'),
     phases: Object.keys(PERF_PHASES), routes: Object.keys(PERF_ROUTES), series } };
@@ -435,7 +437,7 @@ export const railWs = (workstream, title, status, units, o = {}) => {
   return { workstream, title, repo: V2_REPO, mode: 'feature', status, status_label: RAIL_LABEL[status], status_reason: null,
     tone: RAIL_TONE[status], framing, planned_units: units.length, done_units: units.filter(u => u.state === 'merged').length,
     running_count: units.filter(u => u.state === 'running').length, needs_you_count: 0, active: status !== 'done', audit_count: 0, latest_activity_ms: V2_NOW - 60000,
-    created_ms: V2_NOW - 86400000, version: `rw-${workstream}`, human_decision_count: 0, framing_steps: framingSteps(framing),
+    created_ms: V2_NOW - 86400000, version: `rw-${workstream}`, human_decision_count: 0, framing_steps: framingSteps(framing), paused: false,
     needs: [], framing_need: null, framing_active: null, in_session: null, units, ...o };
 };
 /** `{scope, workstreams, counts}` with served per-status counts of the whole list. */
@@ -447,7 +449,7 @@ export const railList = (scope, workstreams) => ({
  * `timing[key].served` adds that unit's served rounds, checks, Merge Gate, retry; `extra` adds framing cards and arenas. */
 export function railDetail({ needs: _needs, framing_need: _framingNeed, framing_active: _framingActive, in_session: _inSession, ...summary }, timing = {}, extra = {}) {
   return {
-    ...summary, arenas: [], framing_cards: [], actions: [], ...extra,
+    ...summary, arenas: [], framing_cards: [], actions: [], pause: null, ...extra,
     units: summary.units.map(u => {
       const t = timing[u.key] || {};
       const starts = t.starts || [140, 110, 80, 40];
@@ -810,7 +812,7 @@ const V2_ROUTES = {
   '/status': () => V2_STATUS, '/v2/meta/taxonomy': () => V2_TAXONOMY, '/v2/refresh': () => V2_REFRESH, '/v2/inbox': () => V2_INBOX,
   '/v2/workstreams': () => V2_WORKSTREAMS, [`/v2/workstreams/${V2_WS}`]: () => V2_WORKSTREAM_DETAIL,
   [`/v2/workstreams/${V2_WS_RATE}`]: () => V2_WORKSTREAM_DETAIL_RATE, '/v2/trail': () => V2_TRAIL,
-  '/v2/insights': v2Insights, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
+  '/v2/insights': v2Insights, '/v2/insights/detail': v2InsightsDetail, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
 };
 /** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store)
  * unless the scene answers it. */
@@ -913,4 +915,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS

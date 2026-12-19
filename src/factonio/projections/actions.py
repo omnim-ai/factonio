@@ -14,7 +14,7 @@ CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
-    "recheck_blocker",
+    "recheck_blocker", "record_retry_decision",
 )
 WHY_MAX_LENGTH = 4000
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
@@ -228,3 +228,15 @@ def recheck_blocker_action(*, item_id: str) -> dict[str, Any]:
         "recheck_blocker", "Check again", "Reads git status in the reported checkout. Changes nothing.",
         f"/v2/inbox/{item_id}/recheck", pins={}, confirmation="none",
     )
+
+
+def record_retry_decision_action(*, repo: str, workstream: str, unit: Optional[str], assessment_card_id: str,
+                                 choice: str, label: str, consequence: str, disabled_reason: Optional[str] = None
+                                 ) -> dict[str, Any]:
+    """The owner's Retry-limit ``choice`` on assessment Card ``assessment_card_id`` (`POST /retry-decision`); the
+    ``unit`` pin is served even when ``None`` (the implicit Unit), so the client posts it as ``null``."""
+    pins = {"repo": repo, "workstream": workstream, "unit": unit, "assessment_card_id": assessment_card_id,
+            "choice": choice}
+    out = action("record_retry_decision", label, consequence, "/retry-decision", pins=pins, inputs=[_why()],
+                 disabled_reason=disabled_reason)
+    return {**out, "pins": pins}

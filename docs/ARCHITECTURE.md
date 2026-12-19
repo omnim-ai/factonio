@@ -63,11 +63,11 @@ flowchart TB
 
 | Container | Process boundary | Responsibility |
 | --- | --- | --- |
-| Plugin Runtime ([src/factonio/__init__.py](../src/factonio/__init__.py) behind the thin root [__init__.py](../__init__.py) shim, [agent_tools.py](../src/factonio/entrypoints/agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog and summary drain; the Workstream pause gate (`orchestrator/pause.py`, installed into `store_kanban.create_workstream_task`, the single Card creation point; no hook reads pause state); `pre_tool_call` approval gate for publish and merge, Define handoff gate and Verify handoff gate (a Code Check / Behavior Check Verdict must be a complete report: `agent_tools_verify_handoff.py`, rules in `verification/findings_ledger.py`) on `kanban_complete` and Define role-drift guard on every Define Card tool call but `kanban_block`, which also refuses a copy of a registered Repository without `.git` (`orchestrator/define_guardrails.py`), and the `kanban_block` needs-input handoff check (`agent_tools_intervention.py`); on a non-POSIX host it skips the heavy imports and registers only an explanatory CLI that exits 1 |
-| Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh; `POST /workstreams/{ws}/done` records the owner's confirmed manual Done (`dashboard/control_actions.py`); additive `/v2/*` read-model routes are thin shells over [projections/](../src/factonio/projections/__init__.py) (see below) |
+| Plugin Runtime ([src/factonio/__init__.py](../src/factonio/__init__.py) behind the thin root [__init__.py](../__init__.py) shim, [agent_tools.py](../src/factonio/entrypoints/agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog and summary drain; the Workstream pause gate (`orchestrator/pause.py`, installed into `store_kanban.create_workstream_task`, the single Card creation point; no hook reads pause state), its forge gates (`repos/pause_gate.py`, called first by publish, land and restack, which refuse while paused or when pause state is unknown) and the paused-worker push guard in `pre_tool_call`; `pre_tool_call` approval gate for publish and merge, Define handoff gate and Verify handoff gate (a Code Check / Behavior Check Verdict must be a complete report: `agent_tools_verify_handoff.py`, rules in `verification/findings_ledger.py`) on `kanban_complete` and Define role-drift guard on every Define Card tool call but `kanban_block`, which also refuses a copy of a registered Repository without `.git` (`orchestrator/define_guardrails.py`), and the `kanban_block` needs-input handoff check (`agent_tools_intervention.py`); the Retry limit (`orchestrator/retry_limit.py` over the pure `verification/retry_assessment.py`): a refused Build spawns one read-only `assess` Card, whose `kanban_complete` is gated on a valid outcome, and the owner's reserved `retry_limit_decision` is written only by the dashboard's `POST /retry-decision`, `hermes factonio retry-decision` or the always-approval-gated `factonio_record_retry_decision` (`agent_tools_retry.py`); on a non-POSIX host it skips the heavy imports and registers only an explanatory CLI that exits 1 |
+| Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh; `POST /workstreams/{ws}/done` records the owner's confirmed manual Done and `POST /workstreams/{ws}/pause` / `/resume` run the owner's pause and resume (`dashboard/control_actions.py`, `409` with `blocked_by` when refused); additive `/v2/*` read-model routes are thin shells over [projections/](../src/factonio/projections/__init__.py) (see below) |
 | Desktop UI ([src/desktop/index.tsx](../src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Thin Presentation Adapter over the `GET /status` + `/v2` projections of `dashboard/plugin_api.py`: zero-build bundle on public `@hermes/plugin-sdk` surfaces; one long-poll change feed, server-served `ActionV2` mutations; never renders HTML, never mirrors domain logic |
-| Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `countersign` and `done` (manual Workstream Done, refused inside a worker) |
-| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check and Formal Check, and source and diffs from Behavior Check; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db` |
+| Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `countersign`, `retry-decision` (the owner's Retry-limit decision) and `done` (manual Workstream Done, both refused inside a worker) |
+| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db` |
 
 ### Storage write ownership
 
@@ -192,6 +192,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   worker runs from `task_runs` with their scoped `observations.db` summaries (read per request) and successful
   Mechanical Verification receipts from `trail.db`. The quality inputs share their one transaction per store, retried
   boundedly while the watermark moves. No other read model opens `observations.db`.
+  `GET /v2/insights/detail` re-derives that selection from the same paired read at the snapshot's time cut (`409`
+  when it changed, `503` while the stores keep moving) and pages one point's contributors and breakdowns. Only one
+  selected run's call rows are read.
 - `workstreams.py` (`GET /v2/workstreams`, `GET /v2/workstreams/{workstream}`) folds the `metrics.workstream_summary`
   unit facts into the 5-state status, titles, vendors, integer timers and unit `actions[]`. `done` comes only from
   `metrics.workstream_closure`. An all-merged Workstream it does not close is `waiting` with `status_reason`
@@ -199,6 +202,13 @@ contract: every label, state, eligibility and change notification a `/v2` client
   slice of the memoized detail (keyed by each
   [Workstream](https://factonio.omnim.ai/docs/reference/glossary/#term-workstream)'s watermark version), so list and
   detail always agree.
+- `workstream_pause.py` serves `paused` on both reads, `null` when the pause state cannot be established. It is read
+  per request, outside every memo. The list reads only its page's rows, in one batch (`orchestrator.listed_paused`).
+  After owner status's store checks, one chunked Trail query and one hold Card query feed
+  `verification.pause.settled_state`. The Card creation gate and the owner's pause and resume read the same rule. The
+  detail reads the same batch for its row. Only when paused does it read owner status's `pause_fields`, for its
+  host-path-redacted `pause` summary. A Trail that cannot be read leaves both reads `200` with `paused: null`. A paused
+  Workstream shows `Paused` in the status label slot.
 - `inbox.py` (`GET /v2/inbox`, `GET /status` `attention`) turns those same memoized Workstream views, the `repos.py`
   harness snapshot and the `trail --audit` flagged rows into attention items. A Workstream's `needs_you_count` is its
   needs-you item count and `/status.attention` is the global inbox `summary`.
@@ -230,7 +240,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
   tones and the pinned `countersign_specialists` / `revoke_countersign` actions. `GET /status` advertises
   `specialist_reviewers`.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
-  FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
+  FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`, with its by-path Insights part
+  `schemas_insights.py`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`. It computes pure Repository > global > default inheritance
   with an explicit `source` per setting, and approval policies fail closed to `ask`. It derives harness trust from
   direct `.factonio/` and approval store reads, and builds a Doctor summary that spawns nothing. A corrupt

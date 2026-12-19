@@ -3,16 +3,17 @@ its metadata is a complete Verdict report (`findings_ledger.verify_handoff_failu
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any, Optional
 
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..trail import scrub_public
 from ..verification.findings_ledger import (
-    VERIFY_HANDOFF_PREFIX, parse_prior_findings_stamp, verify_handoff_failures, verify_handoff_message,
+    VERIFY_HANDOFF_PREFIX, parse_prior_findings_stamp, requires_repro_detail, verify_handoff_failures,
+    verify_handoff_message,
 )
 from ..verification.panel_parts.stamps import classify_phase
+from .agent_tools_common import completion_metadata
 
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
 
@@ -27,17 +28,6 @@ def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
     return (lane, str(row["body"] or "")) if lane is not None else None
 
 
-def _metadata(args: Any) -> Any:
-    """The call's ``metadata``: an object as given, a JSON text decoded (undecodable: ``None``)."""
-    value = args.get("metadata") if isinstance(args, dict) else None
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except ValueError:
-            return None
-    return value
-
-
 def verify_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own Verify Card (``None`` for any other Card
     or no Card)."""
@@ -46,7 +36,8 @@ def verify_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     if card is None:
         return None
     lane, body = card
-    failures = verify_handoff_failures(lane, parse_prior_findings_stamp(body), _metadata(args))
+    failures = verify_handoff_failures(lane, parse_prior_findings_stamp(body), completion_metadata(args),
+                                       repro_detail=requires_repro_detail(body))
     return {"action": "block", "message": verify_handoff_message(failures)} if failures else None
 
 
