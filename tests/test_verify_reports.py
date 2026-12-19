@@ -1767,7 +1767,9 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
                  card("t_b2", "build", 4)]
         claims = [{"finding_ids": ["t_c1#1"], "scope": "SAFE-CLAIM", "proof": "probe r1 -> 400"},
                   {"finding_ids": ["t_c1#1"], "scope": "earlier fix t_beh#1 holds", "proof": "SCOPE-LEAK-PROOF"},
-                  {"finding_ids": ["t_c1#1"], "scope": "SCOPE-LEAK-SCOPE", "proof": "t_beh#1 rechecked"}]
+                  {"finding_ids": ["t_c1#1"], "scope": "SCOPE-LEAK-SCOPE", "proof": "t_beh#1 rechecked"},
+                  {"finding_ids": ["t_c1#1"], "scope": "t_beh#1 holdout/u1/x.md", "proof": "MIXED-LEAK-PROOF"},
+                  {"finding_ids": ["t_c1#1"], "scope": "MIXED-LEAK-SCOPE", "proof": "t_beh#1 holdout/u1/x.md"}]
         beh = {"rule": "login", "kind": "code", "input": "POST /login", "observed": "500", "expected": "200"}
         limits = ["see holdout/u1/sentinel.md", "sentinel.md", "SAFE-LIMIT"]
         runs = {"t_b1": [run(head_sha=SHA_1)], "t_b2": [run(head_sha=SHA_2, corrections=claims)],
@@ -1781,7 +1783,7 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
             code, beh_card = (_bodies()[res[k]] for k in ("verify_code_task_id", "verify_behavior_task_id"))
         history, beh_history = _section(code, rc.HISTORY_HEADING), _section(beh_card, rc.HISTORY_HEADING)
         assert history is not None and beh_history is not None
-        for needle in ('scope "SAFE-CLAIM"', "- 2 correction claim(s) naming a Behavior Check finding", '"SAFE-LIMIT"'):
+        for needle in ('scope "SAFE-CLAIM"', "- 4 correction claim(s) naming a Behavior Check finding", '"SAFE-LIMIT"'):
             self.assertIn(needle, history)
         for absent in ("t_beh", "LEAK", "sentinel"):
             self.assertNotIn(absent, code)

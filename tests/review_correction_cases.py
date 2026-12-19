@@ -263,6 +263,30 @@ class TestReviewCorrectionHistoryBarrier(unittest.TestCase):
                 for absent in ("beh", "BEH", "P1", "S2", "S3", "S4", "S5"):
                     self.assertNotIn(absent, text)
 
+    def test_review_correction_a_behavior_id_withholds_the_whole_claim_whatever_else_withholds_its_field(self):
+        safe = {"finding_ids": ["t_c1#1"], "scope": "SAFE-SCOPE holdout/u1/x.md", "proof": "SAFE-PROOF"}
+        for field in ("scope", "proof", "finding_ids"):
+            for extra in (" see holdout/u1/x.md", " login.md", " /home/me/x", " token=abc", ""):
+                for listing in ([], ["login.md"], None):
+                    mixed = f"t_beh#1{extra}"
+                    leak = {"finding_ids": ["t_c1#1"], "scope": "LEAK-SCOPE", "proof": "LEAK-PROOF",
+                            field: [mixed] if field == "finding_ids" else mixed}
+                    with self.subTest(field=field, extra=extra, listing=listing):
+                        text = rc.render_review_history("code", self.BEH, [], self._claims(safe, leak), listing)
+                        self.assertIn("- 1 correction claim(s) naming a Behavior Check finding: withheld from Code"
+                                      " Check", text)
+                        self.assertEqual(text.count("- Build Card `t_b2`"), 1)
+                        self.assertIn('proof "SAFE-PROOF"' if listing is not None else "`t_c1#1`: scope", text)
+                        for absent in ("LEAK", "beh", "BEH"):
+                            self.assertNotIn(absent, text)
+
+    def test_review_correction_a_code_only_claim_with_a_withheld_field_still_shows(self):
+        claim = {"finding_ids": ["t_c1#1"], "scope": "holdout/u1/x.md t_c1#2", "proof": "KEPT-PROOF /home/me/x"}
+        text = rc.render_review_history("code", self.BEH, [], self._claims(claim), [])
+        self.assertIn(f'- Build Card `t_b2`: `t_c1#1`: scope "{fl.WITHHELD_BARRIER}"; proof "KEPT-PROOF '
+                      f'{rc.barrier_text("/home/me/x")}"', text)
+        self.assertNotIn("withheld from Code Check", text)
+
     def test_review_correction_a_behavior_card_known_only_from_its_report_still_marks_its_ids(self):
         reports = [{"card_id": "t_beh", "lane": "behavior", "coverage": {"unchecked": []}},
                    {"card_id": "t_c1", "lane": "code", "coverage": {"unchecked": ["LIMIT t_beh#2", "CODE-LIMIT"]}}]

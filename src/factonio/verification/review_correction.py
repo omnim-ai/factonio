@@ -25,7 +25,7 @@ import json
 import re
 from typing import Any, Mapping, Optional, Sequence
 
-from ..foundation.vocabulary import WITHHELD_BARRIER, barrier_text, hidden_names
+from ..foundation.vocabulary import barrier_text, hidden_names, names_any
 from .panel_parts.stamps import card_header_block
 
 REVIEW_CONTRACT_STAMP = "- Review contract: `coverage.checked`, `cause`, `regression`"
@@ -224,18 +224,13 @@ def _limit_lines(reports: Sequence[Mapping[str, Any]], lane: str, hidden: Option
             for s in _items(_mapping(report.get("coverage")).get("unchecked")) if _nonblank(s)]
 
 
-def _mentions(text: str, marks: frozenset[str]) -> bool:
-    """Does any reading of ``text`` contain a ``marks`` entry (only `barrier_text` adds the marks' withholding)?"""
-    return bool(marks) and barrier_text(text, marks) == WITHHELD_BARRIER != barrier_text(text, ())
-
-
 def _claim_lines(corrections: Optional[Mapping[str, Any]], marks: frozenset[str],
                  hidden: Optional[frozenset[str]]) -> list[str]:
     if not corrections:
         return []
     items = [i for i in corrections["items"] if isinstance(i, Mapping)]
     shown = [i for i in items if isinstance(i.get("finding_ids"), list)
-             and not any(_mentions(str(v), marks) for v in (*i["finding_ids"], *(i.get(k) for k in CORRECTION_FIELDS)))]
+             and not any(names_any(str(v), marks) for v in (*i["finding_ids"], *(i.get(k) for k in CORRECTION_FIELDS)))]
     lines = [f"- Build Card `{corrections['card_id']}`: {', '.join(_shown_id(fid) for fid in item['finding_ids'])}: "
              + "; ".join(f"{key} {_literal(_safe(item.get(key), hidden))}" for key in CORRECTION_FIELDS)
              for item in shown]
