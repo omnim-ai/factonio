@@ -1316,10 +1316,10 @@ def assert_safe_recurrence(case: unittest.TestCase, text: str, listing: Optional
     the known id, inert evidence, every other claim unavailable, nothing restricted or forged."""
     lines = text.splitlines()
     claims = [line for line in lines
-              if line.startswith("  - ") and "scope" in line or line == f"  - {ra.UNAVAILABLE_CLAIM}"]
+              if line.startswith("  - ") and "scope" in line or line == f"  - {ra.UNAVAILABLE_ENTRY}"]
     case.assertEqual(claims[0].split(": scope")[0], "  - `t_v1#1`, " + ", ".join([ra.UNAVAILABLE_ID] * 5))
     case.assertTrue(claims[1].startswith("  - unavailable: no finding_ids list recorded: scope "))
-    case.assertEqual(claims[2], f"  - {ra.UNAVAILABLE_CLAIM}")
+    case.assertEqual(claims[2], f"  - {ra.UNAVAILABLE_ENTRY}")
     safe = json.dumps("pytest -k join\npasses at the head")
     case.assertIn(f"proof {safe}" if listing else f"proof {json.dumps(fl.WITHHELD_BARRIER)}", claims[0])
     case.assertIn(f"proof {json.dumps(ra.UNAVAILABLE_CLAIM)}", claims[1])
