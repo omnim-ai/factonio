@@ -257,9 +257,11 @@ def verification_key(fact: Mapping[str, Any], head: Any) -> Optional[tuple[Any, 
 # --- reusing an active Verify round (#583) -------------------------------------------------------------------------
 # Version of the `round_identity` digest a ``spawn_verify`` row records: a new identity fact means a new version, and
 # a row of another version is compared like an unkeyed one (never as a wildcard). v2 adds the pinned base revision,
-# the specialist policy revision and each reviewer's model selection.
-ROUND_IDENTITY_VERSION = 2
+# the specialist policy revision and each reviewer's model selection; v3 requires the base revision resolved at request
+# time and a `card_binding` of every named Card (`CARD_BINDINGS_FIELD`).
+ROUND_IDENTITY_VERSION = 3
 ROUND_IDENTITY_FIELD = "round_identity"
+CARD_BINDINGS_FIELD = "card_bindings"
 JOURNEY_BASE_KEY = "journey_base_sha"
 _UNPINNABLE = "unpinnable"
 
@@ -275,14 +277,13 @@ def pinned_base_sha(receipt: Any) -> Optional[str]:
 
 def round_identity(facts: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """The identity a ``spawn_verify`` row records, ``{version, key, base_branch, base_sha}``: ``key`` is a versioned
-    SHA-256 of the resolved request ``facts`` (Repository, Workstream, Unit, target, base branch and any pinned base
+    SHA-256 of the resolved request ``facts`` (Repository, Workstream, Unit, target, base branch and its actual
     revision ``base_sha``, head and the effective review plan), so equivalent spellings and defaults match and any
-    real difference does not. ``None`` without a full head, a target or a base, or with a malformed ``base_sha``:
-    missing data never matches anything."""
+    real difference does not. ``None`` without a full head, a target, a base branch or a full base revision: missing
+    data never matches anything."""
     head, base = _head(facts.get("head_sha")), _text(facts.get("base_branch"))
-    target, raw_pin = _target(facts), facts.get("base_sha")
-    pin = None if raw_pin is None else _head(raw_pin)
-    if head is None or base is None or target is None or (raw_pin is not None and pin is None):
+    target, pin = _target(facts), _head(facts.get("base_sha"))
+    if head is None or base is None or target is None or pin is None:
         return None
     canonical = {**facts, "repo": _repo(facts), "head_sha": head, "base_branch": base, "base_sha": pin,
                  "target": list(target)}
@@ -359,23 +360,37 @@ def _expected_cards(evidence: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 _PR_LINE_RE = re.compile(r"^- Pull Request: `([^`\n]+)`[ \t]*$", re.MULTILINE)
+# A Card's executable binding: everything it was created with that decides what it reviews and how it runs (its title,
+# body stamps, skills, Workstream and runtime provider / model / effort, ``None`` = the profile default).
+CARD_BINDING_COLUMNS = ("title", "body", "skills", "workstream", "provider_override", "model_override",
+                        "reasoning_effort")
+
+
+def card_binding(task: Mapping[str, Any], parents: Iterable[str]) -> str:
+    """A digest of a Card's `CARD_BINDING_COLUMNS` and its non-hold ``parents``: the round records it at creation and
+    reuse recomputes it, so any later change to a named Card refuses reuse."""
+    facts = {**{k: task.get(k) for k in CARD_BINDING_COLUMNS}, "skills": parse_json_list(task.get("skills")),
+             "parents": sorted(parents)}
+    digest = hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(",", ":"), default=str).encode())
+    return f"sha256:{digest.hexdigest()}"
 
 
 def card_facts(task: Mapping[str, Any], parents: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
-    """The facts `round_decision` checks of one board Card (``id``, ``status``, ``workstream``, ``title``,
-    ``skills``, ``body``) and its ``parents`` (each ``id``, ``idempotency_key``, ``assignee``), read only from what
-    the orchestrator wrote: status and Workstream, its phase (`card_phase`), the trusted header's Unit,
-    ``- Pull Request:`` reference, local target, pinned head (`card_target_head`), panel id, specialist stamp and its
-    parents other than a pause hold Card (the owner's resume holds its round there)."""
+    """The facts `round_decision` checks of one board Card (``id``, ``status``, `CARD_BINDING_COLUMNS`) and its
+    ``parents`` (each ``id``, ``idempotency_key``, ``assignee``), read only from what the orchestrator wrote: status
+    and Workstream, its phase (`card_phase`), the trusted header's Unit, ``- Pull Request:`` reference, local target,
+    pinned head (`card_target_head`), panel id, specialist stamp, its parents other than a pause hold Card (the
+    owner's resume holds its round there) and its `card_binding`."""
     body = task.get("body")
     refs = _PR_LINE_RE.findall(card_header_block(body))
     local, panel = local_target_from_body(body), parse_panel_tag(body)
-    return {"status": task.get("status"), "workstream": task.get("workstream"), "phase": card_phase(task),
+    owners = sorted({str(p["id"]) for p in parents if not is_hold(p)})
+    return {"binding": card_binding(task, owners),"status": task.get("status"), "workstream": task.get("workstream"), "phase": card_phase(task),
             "unit": parse_unit_slug(body), "head_sha": card_target_head(body),
             "pr_ref": refs[0] if len(refs) == 1 else None,
             "local": None if local is None else {"branch": local["branch"], "base_branch": local["base_branch"]},
             "panel_id": None if panel is None else panel["panel_id"], "specialist": parse_specialist_stamp(body),
-            "parents": sorted({str(p["id"]) for p in parents if not is_hold(p)})}
+            "parents": owners}
 
 
 def _card_target(card: Mapping[str, Any]) -> Optional[tuple[Any, ...]]:
@@ -420,7 +435,18 @@ def _cards_problem(row: Mapping[str, Any], cards: Mapping[str, Mapping[str, Any]
         problem = _card_problem(card_id, cards[card_id], want, request, owner)
         if problem is not None:
             return problem
-    return None
+    return _binding_problem(row["evidence"], cards)
+
+
+def _binding_problem(evidence: Mapping[str, Any], cards: Mapping[str, Mapping[str, Any]]) -> Optional[str]:
+    """Why a named Card no longer has the `card_binding` its round recorded at creation, or ``None``. A row without
+    a binding for exactly its named Cards proves nothing."""
+    recorded = evidence.get(CARD_BINDINGS_FIELD)
+    ids = round_lane_ids(evidence)
+    if not isinstance(recorded, Mapping) or set(recorded) != set(ids):
+        return "it records no creation binding for exactly its Cards"
+    changed = next((i for i in ids if not isinstance(recorded[i], str) or recorded[i] != cards[i].get("binding")), None)
+    return None if changed is None else f"Card {changed} changed since its round was created"
 
 
 def _orphans(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
@@ -465,16 +491,17 @@ def round_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
 
     ``{"action": "reuse", "row": row}`` for the one unsuperseded row with the same identity key whose roster is
     still unfinished (any Card neither done nor archived) and proven whole, each Card bound to this round's check,
-    Unit, target, head, panel, reviewer and Build; ``{"action": "create"}`` when no such round exists (retired,
-    uncommitted, unrelated or unkeyed history never locks); ``{"action": "refuse", "why"}`` when it cannot be
-    decided safely: two active matches, a contradictory or malformed matching roster, a Card whose own facts
-    contradict it, a live unkeyed (or older-version) round at the same target, Unit and head, an orphaned matching
-    Card, or a round of another Build."""
+    Unit, target, head, panel, reviewer and Build and unchanged since creation (`card_binding`);
+    ``{"action": "create"}`` when no such round exists (retired, uncommitted, unrelated or unkeyed history never
+    locks); ``{"action": "refuse", "why"}`` when it cannot be decided safely: two active matches, a contradictory or
+    malformed matching roster, a Card whose own facts contradict it, a live unkeyed (or older-version) round at the
+    same target, Unit and head, an orphaned matching Card, or a round of another Build. A request without an identity
+    (`_unidentified_decision`) never reuses."""
     identity = request.get("identity")
     key = identity.get("key") if isinstance(identity, Mapping) else None
-    if key is None:
-        return {"action": "create"}
     legacy = verification_key({k: request.get(k) for k in ("pr_number", "branch", "unit")}, request.get("head_sha"))
+    if key is None:
+        return _unidentified_decision(request, rows, cards, legacy)
     verdicts = [(row, *_row_verdict(row, key, legacy, cards, request)) for row in rows]
     for row, _, problem in verdicts:
         if problem is not None:
@@ -495,6 +522,20 @@ def round_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
         return {"action": "refuse", "why": f"the active Verify round {active[0].get('id')} at this head belongs to "
                                            f"Build {owner or '(none)'}, not {build}"}
     return {"action": "reuse", "row": active[0]}
+
+
+def _unidentified_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
+                           cards: Mapping[str, Mapping[str, Any]], legacy: Optional[tuple[Any, ...]]) -> dict[str, Any]:
+    """A request without a `round_identity` (its base revision or head could not be resolved) never matches: it
+    creates, unless an unfinished round exists at its target, Unit and head, which it cannot tell apart (refuse)."""
+    workstream = str(request.get("workstream"))
+    live = [row for row in rows if not row.get("is_superseded") and isinstance(row.get("evidence"), Mapping)
+            and legacy is not None and verification_key(row["evidence"], row["evidence"].get("head_sha")) == legacy
+            and _round_state(row["evidence"], cards, workstream) in ("live", "contradictory")]
+    if live:
+        return {"action": "refuse", "why": f"the base revision of this request could not be resolved, so the active "
+                                           f"Verify round {live[0].get('id')} at this head cannot be told apart"}
+    return {"action": "create"}
 
 
 def _text(value: Any) -> Optional[str]:
@@ -778,7 +819,7 @@ __all__ = [
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key", "ROUND_IDENTITY_FIELD", "round_decision", "round_identity",
-    "card_facts", "pinned_base_sha",
+    "card_facts", "pinned_base_sha", "CARD_BINDINGS_FIELD", "card_binding",
 ]
 
 

@@ -14,12 +14,20 @@ from tests._env import isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _register_repo
 from tests._repo_fixtures import TWO_VENDORS, _cli, _complete, _tools, _trail_rows
 
-from factonio.verification.pause import ROUND_IDENTITY_FIELD, pinned_base_sha, round_decision, round_identity
+from factonio.verification.pause import (
+    CARD_BINDINGS_FIELD,
+    ROUND_IDENTITY_FIELD,
+    pinned_base_sha,
+    round_decision,
+    round_identity,
+    round_lane_ids,
+)
 
 HEAD = "a" * 40
+BASE = "e" * 40
 WS = "ws-reuse"
 FACTS = {"repo": "acme/svc", "workstream": WS, "unit": "api", "pr_number": None, "branch": "feat",
-         "base_branch": "main", "head_sha": HEAD, "rigor": "standard", "models": [{"model": "m"}]}
+         "base_branch": "main", "base_sha": BASE, "head_sha": HEAD, "rigor": "standard", "models": [{"model": "m"}]}
 KEY = round_identity(FACTS)
 
 
@@ -29,6 +37,7 @@ def _row(rid: str, ids: tuple[Optional[str], ...] = ("c1", "b1"), *, key: Any = 
     if key is not None:
         evidence[ROUND_IDENTITY_FIELD] = key
     evidence.update(extra)
+    evidence.setdefault(CARD_BINDINGS_FIELD, {i: f"bind-{i}" for i in round_lane_ids(evidence)})
     return {"id": rid, "card_id": "", "evidence": evidence, "is_superseded": False}
 
 
@@ -42,7 +51,7 @@ def _fact(card: str, status: str, parents: tuple[str, ...] = ()) -> dict[str, An
     reviewer = REVIEWERS.get(card)
     stamp = None if reviewer is None else {"reviewer_id": reviewer[0], "role": reviewer[1], "policy_revision": None,
                                           "brief_sha256": BRIEF}
-    return {"status": status, "workstream": WS, "phase": PHASES[card[0]], "unit": "api", "head_sha": HEAD,
+    return {"binding": f"bind-{card}", "status": status, "workstream": WS, "phase": PHASES[card[0]], "unit": "api", "head_sha": HEAD,
             "pr_ref": None, "local": {"branch": "feat", "base_branch": "main"}, "panel_id": None,
             "specialist": stamp, "parents": list(parents)}
 
@@ -66,8 +75,8 @@ def _decide(rows: list[dict[str, Any]], cards: dict[str, dict[str, Any]], live: 
 class TestRoundIdentity(unittest.TestCase):
     def test_equivalent_spellings_match_and_any_real_difference_does_not(self):
         assert KEY is not None
-        self.assertTrue(KEY["key"].startswith("v2:"))
-        self.assertEqual((KEY["base_branch"], KEY["base_sha"]), ("main", None))
+        self.assertTrue(KEY["key"].startswith("v3:"))
+        self.assertEqual((KEY["base_branch"], KEY["base_sha"]), ("main", BASE))
         self.assertEqual(round_identity({**FACTS, "repo": "ACME/svc", "head_sha": HEAD.upper(),
                                          "base_branch": " main "}), KEY)
         for change in ({"base_branch": "release"}, {"unit": None}, {"unit": "web"}, {"rigor": "high"},
@@ -80,6 +89,7 @@ class TestRoundIdentity(unittest.TestCase):
 
     def test_missing_head_base_or_target_has_no_identity(self):
         for change in ({"head_sha": None}, {"head_sha": HEAD[:12]}, {"base_branch": None}, {"base_branch": "  "},
+                       {"base_sha": None}, {"base_sha": BASE[:12]}, {"base_sha": "unpinnable"},
                        {"branch": None, "pr_number": None}, {"branch": None, "pr_number": True}):
             with self.subTest(change=change):
                 self.assertIsNone(round_identity({**FACTS, **change}))
@@ -108,7 +118,10 @@ class TestRoundDecision(unittest.TestCase):
         self.assertEqual(_decide([live], _cards(c1="done", b1="running"))["action"], "reuse")
         self.assertEqual(_decide([live], _cards("done", b1="archived")), {"action": "create"})
         self.assertEqual(_decide([live], {}), {"action": "create"}, "a receipt without its Cards never committed")
-        self.assertEqual(_decide([live], _cards(), identity=None), {"action": "create"})
+        self.assertEqual(_decide([live], _cards(), identity=None)["action"], "refuse",
+                         "a request whose base cannot be resolved never matches nor duplicates a live round")
+        self.assertEqual(_decide([live], _cards("done"), identity=None), {"action": "create"})
+        self.assertEqual(_decide([_row("d2", head_sha="b" * 40)], _cards(), identity=None), {"action": "create"})
 
     def test_unrelated_superseded_and_retired_history_never_locks(self):
         other = _row("d0", key=round_identity({**FACTS, "rigor": "high"}))
@@ -207,6 +220,28 @@ class TestRoundDecision(unittest.TestCase):
                         decision = _decide([row], cards)
                         self.assertEqual(decision["action"], "refuse", decision)
                         self.assertIn(f"Card {card} ", decision["why"])
+
+    def test_a_card_changed_since_its_round_was_created_refuses(self):
+        roster = {"policy_revision": None, "reviewers": [_reviewer("a", "required", "s1")]}
+        row = _row("d1", specialists=roster)
+        self.assertEqual(_decide([row], _cards())["action"], "reuse")
+        for card in ("c1", "b1", "s1"):
+            for status in ("ready", "done"):
+                with self.subTest(card=card, status=status):
+                    cards = _cards(c1="running")
+                    cards[card] = {**cards[card], "status": status if card != "c1" else "done",
+                                   "binding": "bind-changed"}
+                    decision = _decide([row], cards)
+                    self.assertEqual(decision["action"], "refuse", decision)
+                    self.assertIn(f"Card {card} changed since its round was created", decision["why"])
+        bindings = row["evidence"][CARD_BINDINGS_FIELD]
+        for name, recorded in (("none", None), ("not a mapping", ["bind-c1"]), ("one missing", {"c1": "bind-c1"}),
+                               ("an extra id", {**bindings, "x9": "bind-x9"}), ("not text", {**bindings, "b1": 7})):
+            with self.subTest(recorded=name):
+                evidence = {k: v for k, v in row["evidence"].items() if k != CARD_BINDINGS_FIELD}
+                stale = {**row, "evidence": evidence if recorded is None else {**evidence,
+                                                                                CARD_BINDINGS_FIELD: recorded}}
+                self.assertEqual(_decide([stale], _cards())["action"], "refuse", "a row that proves nothing")
 
     def test_a_card_of_another_build_refuses(self):
         row = {**_row("d1"), "card_id": "t_build"}
@@ -430,6 +465,114 @@ class TestVerifyRoundFacts(unittest.TestCase):
             pins = [r["evidence"][ROUND_IDENTITY_FIELD]["base_sha"] for r in rows]
             self.assertIn(moved, pins, "the new round records the base it was verified against")
             self.assertEqual(len(set(pins)), 2)
+
+    def test_a_moved_base_without_a_harness_gets_a_new_round(self):
+        from tests._harness_fixtures import _commit_all, _write
+
+        for rigor in ("standard", "high"):
+            with self.subTest(rigor=rigor), isolated_hermes_home(stores=True) as home:
+                repo, again, first = self.spawn(home, rigor)
+                pin = _trail_rows("spawn_verify", WS)[0]["evidence"][ROUND_IDENTITY_FIELD]["base_sha"]
+                self.assertEqual(pin, subprocess.run(["git", "-C", str(repo), "rev-parse", "main"], check=True,
+                                                     capture_output=True, text=True).stdout.strip())
+                self.assertIs(again().get("round_reused"), True, "an unchanged base still reuses")
+                _write(repo, "README.md", "moved base\n")
+                moved = _commit_all(repo, "base moves")
+                code, text, err = _cli()("verify", "acme/svc", "--workstream", WS, "--unit", "api", "--branch",
+                                         "feat", "--head-sha", first["head_sha"], "--rigor", rigor)
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("Reused", text)
+                self.assertIn("Spawned: ", text)
+                rows = _trail_rows("spawn_verify", WS)[::-1]  # oldest first
+                self.assertEqual([r["evidence"][ROUND_IDENTITY_FIELD]["base_sha"] for r in rows], [pin, moved])
+                self.assertFalse(set(rows[1]["evidence"][CARD_BINDINGS_FIELD]) & set(first["spawned_cards"]))
+                second = again()
+                self.assertIs(second.get("round_reused"), True, "the moved base's own round is reused")
+                self.assertLessEqual(set(second["spawned_cards"]), set(rows[1]["evidence"][CARD_BINDINGS_FIELD]))
+
+    def test_an_unresolvable_or_contradicted_base_has_no_identity(self):
+        from factonio.orchestrator import verify_reuse
+
+        repo, local = {"path": "/nonexistent"}, {"branch": "feat", "base_branch": "main"}
+        with mock.patch.object(verify_reuse, "mv_current_base", return_value=None):
+            self.assertIsNone(verify_reuse.actual_base_sha(repo, local, "main", None))
+        with mock.patch.object(verify_reuse, "mv_current_base", return_value=BASE):
+            self.assertEqual(verify_reuse.actual_base_sha(repo, local, "main", None), BASE)
+            self.assertEqual(verify_reuse.actual_base_sha(repo, None, "main", {"journey_base_sha": BASE.upper()}),
+                             BASE)
+            for pin in ("c" * 40, "", None):
+                with self.subTest(pin=pin):
+                    self.assertIsNone(verify_reuse.actual_base_sha(repo, local, "main", {"journey_base_sha": pin}))
+
+    def test_every_named_card_is_bound_to_its_creation(self):
+        """Repository stamp, runtime provider / model / effort and panel vendor of every named built-in and specialist
+        Card, each changed alone (a completed member too, while another is unfinished): reuse refuses; restored, the
+        intact round still reuses."""
+        import re
+
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.config.config import list_repos, save_repos_store
+
+        def policy() -> None:
+            repos = list_repos()
+            repos["acme-svc"]["models"] = {"verify": {"provider": "anthropic", "model": "claude-opus-4-6"}}
+            repos["acme-svc"]["specialist_reviewers"] = [
+                {"id": "maint", "name": "Maintenance", "role": "required", "brief": "Flag duplication.", "model": None}]
+            save_repos_store(repos)
+
+        def tamper(conn: Any, card: str, mutation: str) -> None:
+            body = conn.execute("SELECT body FROM tasks WHERE id=?", (card,)).fetchone()[0]
+            if mutation in ("repository", "vendor"):
+                changed = body.replace("- Repository: `acme/svc`", "- Repository: `other/service`") \
+                    if mutation == "repository" else re.sub(r"vendor=`[^`]+`", "vendor=`tampered`", body)
+                self.assertNotEqual(changed, body, (card, mutation))
+                conn.execute("UPDATE tasks SET body=? WHERE id=?", (changed, card))
+            else:
+                column, value = {"model": ("model_override", "gpt-5.5"), "provider": ("provider_override", "openai"),
+                                 "effort": ("reasoning_effort", "low")}[mutation]
+                conn.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (value, card))
+
+        columns = "body, model_override, provider_override, reasoning_effort"
+        for rigor in ("standard", "high"):
+            with isolated_hermes_home(stores=True) as home:
+                from factonio.config.config import save_settings
+
+                repo, _, head = _feature_repo(home, harness=False)
+                _register_repo(repo, specs=(WS,))
+                save_settings({"verify_panel": TWO_VENDORS})
+                policy()
+                spawn = _tools()["factonio_spawn_verify"]["handler"]
+                args = {"repo": "acme/svc", "workstream": WS, "unit": "api", "branch": "feat", "head_sha": head,
+                        "rigor": rigor}
+                first = json.loads(spawn(args))
+                self.assertTrue(first.get("ok"), first)
+                if rigor == "high":
+                    _complete(first["verify_code_task_id"], "pass")
+                members = {"code": first["verify_code_task_id"], "behavior": first["verify_behavior_task_id"],
+                           "specialist": first["specialist_cards"][0]}
+                before = self.board_count()
+                for member, card in members.items():
+                    for mutation in ("repository", "model", "provider", "effort", "vendor"):
+                        if mutation == "vendor" and (rigor != "high" or member == "specialist"):
+                            continue
+                        with self.subTest(rigor=rigor, member=member, mutation=mutation), connect_closing() as conn:
+                            saved = conn.execute(f"SELECT {columns} FROM tasks WHERE id=?", (card,)).fetchone()
+                            tamper(conn, card, mutation)
+                            conn.commit()
+                            res = json.loads(spawn(args))
+                            conn.execute("UPDATE tasks SET body=?, model_override=?, provider_override=?, "
+                                         "reasoning_effort=? WHERE id=?", (*tuple(saved), card))
+                            conn.commit()
+                            self.assertIs(res["ok"], False, res)
+                            self.assertEqual(res["blocked_by"], "state_unknown")
+                            self.assertNotIn("round_reused", res)
+                            self.assertIn(f"Card {card} ", res["error"])
+                            self.assertEqual((self.board_count(), len(_trail_rows("spawn_verify", WS))), (before, 1))
+                intact = json.loads(spawn(args))
+                self.assertIs(intact.get("round_reused"), True, intact)
+                self.assertEqual((intact["spawned_cards"], intact["specialist_cards"]),
+                                 (first["spawned_cards"], first["specialist_cards"]))
 
     def test_inherit_to_an_explicit_same_model_gets_its_own_round(self):
         from factonio.config.config import list_repos, save_repos_store

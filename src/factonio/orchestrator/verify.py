@@ -23,7 +23,7 @@ from ..trail import scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
-from ..verification.pause import ROUND_IDENTITY_FIELD, pinned_base_sha
+from ..verification.pause import CARD_BINDINGS_FIELD, ROUND_IDENTITY_FIELD, round_lane_ids
 from .common import (
     facade,
     has_design_artifacts,
@@ -59,7 +59,7 @@ from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_round_cards
-from .verify_reuse import active_round, request_identity
+from .verify_reuse import active_round, actual_base_sha, card_bindings, request_identity
 
 
 def scrub_mechanical_checks_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -226,8 +226,9 @@ def base_result(ctx: dict[str, Any], rigor: str) -> dict[str, Any]:
     }
 
 
-def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, Any]) -> None:
-    """The round's durable receipt: a Trail that refuses it fails the round (an ordinary round's Cards roll back)."""
+def record_spawn_verify(ctx: dict[str, Any], conn: Any, *, why: str, evidence: dict[str, Any]) -> None:
+    """The round's durable receipt, with the `card_binding` of each Card it names as created on ``conn``: a Trail that
+    refuses it fails the round (an ordinary round's Cards roll back)."""
     trail.log_decision(
         "spawn_verify",
         workstream=ctx["workstream"],
@@ -238,6 +239,7 @@ def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, An
         evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("mv_evidence", {}),
                   "harness_present": ctx["harness_present"],
                   **({} if ctx.get("round_identity") is None else {ROUND_IDENTITY_FIELD: ctx["round_identity"]}),
+                  CARD_BINDINGS_FIELD: card_bindings(conn, round_lane_ids(evidence)),
                   **({} if ctx["acceptance_path"] is None else {"acceptance_contract": True}),
                   **unit_field(ctx.get("unit"))},
         result="spawned",
@@ -308,7 +310,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
                                            lane="behavior")
             fields = blackbox_fields(bb_id, receipt)
             sp = specialist_round(ctx, conn, specialists)
-            record_spawn_verify(ctx, why=ctx["target_why"], evidence={
+            record_spawn_verify(ctx, conn, why=ctx["target_why"], evidence={
                 **verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **fields, **diff_mode,
                 **({"specialists": sp["roster"]} if sp is not None else {}),
             })
@@ -412,7 +414,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
             fields = blackbox_fields(first["verify_behavior_task_id"], None)
             models = verify_models(first["model_resolved"], first["model_resolved"])
             sp = specialist_round(ctx, conn, specialists)
-            record_spawn_verify(ctx, why=ctx["target_why"] + f"; high-rigor panel {panel_id} "
+            record_spawn_verify(ctx, conn, why=ctx["target_why"] + f"; high-rigor panel {panel_id} "
                                 f"({', '.join(panel['vendors'])})", evidence={
                 **verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),
                 **models,
@@ -571,12 +573,13 @@ def spawn_verification_pair(
     ctx["resume_decision"] = resume_decision_id(workstream, resume_of) if resume_of is not None else None
     base = local["base_branch"] if local is not None else gate.get("base_branch")
     plan = specialist_plan(ctx, reviewers, base)
+    base_sha = actual_base_sha(repo, local, base, gate.get("receipt"))
     with board_lock(board):
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
         require_linked_documents(ctx, behavior=receipt is None)
         ctx["round_identity"] = request_identity(ctx, rigor=effective_rigor, panel=panel, mode=mode, receipt=receipt,
                                                  plan=plan, base_branch=base, ci_policy=gate.get("gate_verify_on_ci"),
-                                                 has_ui=ui, base_sha=pinned_base_sha(gate.get("receipt")))
+                                                 has_ui=ui, base_sha=base_sha)
         res = active_round(ctx, base_result(ctx, effective_rigor), mode, panel) or (
             spawn_panel_verify(ctx, panel, mode, plan) if panel is not None else spawn_standard_verify(ctx, mode, receipt, plan))
         return mv_spawned(res, gate)

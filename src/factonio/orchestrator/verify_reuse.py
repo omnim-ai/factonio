@@ -5,7 +5,7 @@ reused round in the fresh round's response shape. The decision itself is pure.""
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from ..config.config.specialists import brief_sha256, model_selection
 from ..foundation.store_kanban import (
@@ -26,9 +26,11 @@ from ..verification.pause import (
     card_phase,
     round_decision,
     round_identity,
+    pinned_base_sha,
     round_lane_ids,
 )
 from .common import phase_model_kwargs
+from .mechanical_verify import mv_current_base
 from .specialists import subscribe_round_cards
 from .verify_cards import mode_result, verify_task_ids
 
@@ -42,9 +44,9 @@ def request_identity(ctx: Mapping[str, Any], *, rigor: str, panel: Optional[Mapp
                      mode: Optional[Mapping[str, Any]], receipt: Optional[Mapping[str, Any]],
                      plan: Optional[Mapping[str, Any]], base_branch: Optional[str], ci_policy: Any,
                      has_ui: Optional[bool], base_sha: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """`round_identity` of this request's resolved target (with the base revision ``base_sha`` its governing
-    Mechanical Verification evidence pins, `pinned_base_sha`) and effective review plan, including the specialist
-    policy revision and each reviewer's model selection (``None`` when unpinned)."""
+    """`round_identity` of this request's resolved target (with its actual base revision ``base_sha``,
+    `actual_base_sha`) and effective review plan, including the specialist policy revision and each reviewer's model
+    selection (``None`` when unpinned)."""
     if panel is None:
         lanes = ["verify_code"] + (["verify_behavior"] if receipt is None else [])
         models = [_model(phase_model_kwargs("verify", ctx["slug"], subphase=lane)["resolved"]) for lane in lanes]
@@ -66,6 +68,17 @@ def request_identity(ctx: Mapping[str, Any], *, rigor: str, panel: Optional[Mapp
     })
 
 
+def actual_base_sha(repo: Mapping[str, Any], local: Optional[Mapping[str, Any]], base_branch: Optional[str],
+                    receipt: Any) -> Optional[str]:
+    """The base revision this request verifies against, read now: a local target's ``refs/heads/<base>``, else the
+    forge's live ``<base>`` (`mv_current_base`). ``None`` (the request has no identity) when it cannot be read or
+    the governing Mechanical Verification ``receipt`` pins another base (`pinned_base_sha`)."""
+    live = mv_current_base({"base_branch": base_branch, "path": str(repo.get("path") or ""), "local": local,
+                            "target_mode": "local" if local is not None else "pr"})
+    pinned = pinned_base_sha(receipt)
+    return live if pinned is None or pinned == live else None
+
+
 def _cards(conn: sqlite3.Connection, ids: list[str]) -> dict[str, dict[str, Any]]:
     """`card_facts` of every named Card that exists (completed and archived included), with its parents."""
     if not ids:
@@ -74,10 +87,16 @@ def _cards(conn: sqlite3.Connection, ids: list[str]) -> dict[str, dict[str, Any]
     parent_ids = sorted({p for found in links.values() for p in found})
     parents = {str(t["id"]): dict(t) for t in chunked_in_query(
         conn, "SELECT id, idempotency_key, assignee FROM tasks WHERE id IN ({placeholders})", parent_ids)}
-    query = (f"SELECT id, status, {KANBAN_WORKSTREAM_COLUMN} AS workstream, title, skills, body FROM tasks "
-             f"WHERE id IN ({{placeholders}})")
+    query = (f"SELECT id, status, {KANBAN_WORKSTREAM_COLUMN} AS workstream, title, skills, body, provider_override, "
+             f"model_override, reasoning_effort FROM tasks WHERE id IN ({{placeholders}})")
     return {str(t["id"]): card_facts(dict(t), [parents.get(p, {"id": p}) for p in links.get(str(t["id"]), ())])
             for t in chunked_in_query(conn, query, ids)}
+
+
+def card_bindings(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, str]:
+    """Card id -> `card_binding` of each Card a round names, read on the round's own board connection as it is
+    created (the ``spawn_verify`` row records them; reuse recomputes them)."""
+    return {i: facts["binding"] for i, facts in _cards(conn, list(ids)).items()}
 
 
 def decide_round(ctx: Mapping[str, Any], identity: Optional[Mapping[str, Any]]) -> dict[str, Any]:
