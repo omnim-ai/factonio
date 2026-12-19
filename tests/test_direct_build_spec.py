@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import unittest
 from pathlib import Path
 from typing import Any
@@ -77,8 +78,13 @@ class TestDirectSpecAtStart(unittest.TestCase):
             run = _cli()
             for argv in (("--mode", "quick", "--title", "Rows"), ("--skip-define", "--title", "Keep rows")):
                 with self.subTest(argv=argv):
-                    start = _start(run, REQUEST, *argv)
+                    old_umask = os.umask(0)  # owner-only exactly, not merely by the umask
+                    try:
+                        start = _start(run, REQUEST, *argv)
+                    finally:
+                        os.umask(old_umask)
                     self.assertEqual(start["phase"], "build")
+                    self.assertEqual(stat.S_IMODE(os.stat(start["spec_path"]).st_mode), 0o600)
                     text = Path(start["spec_path"]).read_text(encoding="utf-8")
                     self.assertIn(REQUEST, _goals(text))
                     self.assertIn("````text\n", text)  # a fence longer than the request's own

@@ -17,12 +17,9 @@ DOCUMENT_MAX_BYTES = 1 << 20
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-def read_run_document(path: Path) -> Optional[str]:
-    """The optional `acceptance.md` candidate check. The non-blank UTF-8 text of ``path`` when it is a regular
-    non-symlink file of at most `DOCUMENT_MAX_BYTES` in a
-    non-symlink directory, else ``None``. Opened with ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink, a
-    directory, a FIFO, an unreadable, malformed-path, empty, whitespace-only, oversized or non-UTF-8 file is no
-    document."""
+def _read_regular_prefix(path: Path, byte_count: int) -> Optional[bytes]:
+    """At most the first ``byte_count`` bytes of ``path`` when it is a regular non-symlink file in a non-symlink
+    directory (opened with ``O_NOFOLLOW``, checked with ``fstat``), else ``None``."""
     try:
         if path.parent.is_symlink():
             return None
@@ -31,10 +28,19 @@ def read_run_document(path: Path) -> Optional[str]:
         return None
     try:
         with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return None
-            raw = fh.read(DOCUMENT_MAX_BYTES + 1)
+            return fh.read(byte_count) if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else None
     except OSError:
+        return None
+
+
+def read_run_document(path: Path) -> Optional[str]:
+    """The optional `acceptance.md` candidate check. The non-blank UTF-8 text of ``path`` when it is a regular
+    non-symlink file of at most `DOCUMENT_MAX_BYTES` in a
+    non-symlink directory, else ``None``. Opened with ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink, a
+    directory, a FIFO, an unreadable, malformed-path, empty, whitespace-only, oversized or non-UTF-8 file is no
+    document."""
+    raw = _read_regular_prefix(path, DOCUMENT_MAX_BYTES + 1)
+    if raw is None:
         return None
     if len(raw) > DOCUMENT_MAX_BYTES:
         return None
@@ -46,19 +52,9 @@ def read_run_document(path: Path) -> Optional[str]:
 
 
 def _starts_with(path: Path, prefix: bytes) -> bool:
-    """Whether ``path`` is a regular non-symlink file in a non-symlink directory whose first bytes are ``prefix``;
-    reads only those bytes, so a document of any size is recognized."""
-    try:
-        if path.parent.is_symlink():
-            return False
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError):
-        return False
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            return stat.S_ISREG(os.fstat(fh.fileno()).st_mode) and fh.read(len(prefix)) == prefix
-    except OSError:
-        return False
+    """Whether the first bytes of ``path`` (`_read_regular_prefix`) are ``prefix``; reads only those bytes, so a
+    document of any size is recognized."""
+    return _read_regular_prefix(path, len(prefix)) == prefix
 
 
 def _request_record(request: str) -> str:
@@ -89,9 +85,9 @@ def render_direct_spec(request: str, *, title: str, mode: str, workstream: str) 
 
 
 def publish_direct_spec(path: Path, request: str, *, title: str, mode: str, workstream: str) -> bool:
-    """Write the direct Build Specification of ``request`` to ``path`` atomically and never over an existing file, in
-    a directory opened without following a symlink. ``False`` when ``path`` already exists with this exact request's
-    record as its first line (a retried start; any amendment is kept). Raises ``ValueError`` (no Card is created) for
+    """Write the direct Build Specification of ``request`` to ``path`` atomically, owner-only (exactly ``0600``: it
+    holds the owner's private request) and never over an existing file, in a directory opened without following a
+    symlink. ``False`` when ``path`` already exists with this exact request's record as its first line (a retried start; any amendment is kept). Raises ``ValueError`` (no Card is created) for
     any other existing entry, which is never overwritten or merged, or for a failed write."""
     if os.path.lexists(path):
         if _starts_with(path, f"{_request_record(request)}\n".encode("utf-8")):
@@ -107,7 +103,7 @@ def publish_direct_spec(path: Path, request: str, *, title: str, mode: str, work
         raise ValueError(f"could not open the run directory of {path}: {exc.strerror or exc}") from None
     try:
         publish_new_file(dir_fd, path.name, text.encode("utf-8"), partial=f".{path.name}.{os.getpid()}.partial",
-                         mode=0o644)
+                         mode=0o600, exact_mode=True)
         os.fsync(dir_fd)
     except OSError as exc:
         raise ValueError(f"could not write the direct Build Specification {path}: {exc.strerror or exc}") from None
