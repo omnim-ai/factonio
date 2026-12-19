@@ -1762,6 +1762,32 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
         # History owes no status: one reported for a fixed id is refused like any id outside Prior Findings.
         self.assertIn("prior_findings lists `t_c1#1`, not in the Card's ## Prior Findings", out["message"])
 
+    def test_review_correction_persisted_history_hides_behavior_ids_in_prose_and_names_across_entries(self):
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_beh", "behavior", 2),
+                 card("t_b2", "build", 4)]
+        claims = [{"finding_ids": ["t_c1#1"], "scope": "SAFE-CLAIM", "proof": "probe r1 -> 400"},
+                  {"finding_ids": ["t_c1#1"], "scope": "earlier fix t_beh#1 holds", "proof": "SCOPE-LEAK-PROOF"},
+                  {"finding_ids": ["t_c1#1"], "scope": "SCOPE-LEAK-SCOPE", "proof": "t_beh#1 rechecked"}]
+        beh = {"rule": "login", "kind": "code", "input": "POST /login", "observed": "500", "expected": "200"}
+        limits = ["see holdout/u1/sentinel.md", "sentinel.md", "SAFE-LIMIT"]
+        runs = {"t_b1": [run(head_sha=SHA_1)], "t_b2": [run(head_sha=SHA_2, corrections=claims)],
+                "t_c1": [run("reject", [_route(1, "c")], head_sha=SHA_1, coverage={"checked": ["r"], "unchecked": limits})],
+                "t_beh": [run("reject", [beh], head_sha=SHA_1, coverage={"checked": ["b"], "unchecked": limits})]}
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())  # no holdout listing: restricted names []
+            _register(home)
+            _seed(tasks, runs)
+            res = _spawn()
+            code, beh_card = (_bodies()[res[k]] for k in ("verify_code_task_id", "verify_behavior_task_id"))
+        history, beh_history = _section(code, rc.HISTORY_HEADING), _section(beh_card, rc.HISTORY_HEADING)
+        assert history is not None and beh_history is not None
+        for needle in ('scope "SAFE-CLAIM"', "- 2 correction claim(s) naming a Behavior Check finding", '"SAFE-LIMIT"'):
+            self.assertIn(needle, history)
+        for absent in ("t_beh", "LEAK", "sentinel"):
+            self.assertNotIn(absent, code)
+        self.assertIn('"SAFE-LIMIT"', beh_history)
+        self.assertNotIn("sentinel", beh_card)
+
 
 if __name__ == "__main__":
     unittest.main()

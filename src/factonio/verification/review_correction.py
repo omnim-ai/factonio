@@ -12,8 +12,10 @@ from the ids that owe a status.
   ``{finding_ids, scope, proof}`` naming only listed ids; one proof may cover several. Whether a proof is adequate is
   for independent review, never this check.
 - **History** (`render_review_history`): one lane's fixed findings, earlier coverage limits and (Code Check only) the
-  newest Build's correction claims, as inert JSON string literals after the Information Barrier. A correction naming
-  a Behavior Check finding is withheld from Code Check. History is evidence to retest, never a status obligation.
+  newest Build's correction claims, as inert JSON string literals after the Information Barrier, whose hidden names
+  come from every source report at once (a restricted path in one entry hides its basename in all). Code Check gets
+  no text naming a Behavior Check finding (any ``<behavior card>#`` id): such a correction claim, by ``finding_ids``,
+  ``scope`` or ``proof``, is withheld whole. History is evidence to retest, never a status obligation.
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one.
 """
 
@@ -23,7 +25,7 @@ import json
 import re
 from typing import Any, Mapping, Optional, Sequence
 
-from ..foundation.vocabulary import barrier_text, hidden_names
+from ..foundation.vocabulary import WITHHELD_BARRIER, barrier_text, hidden_names
 from .panel_parts.stamps import card_header_block
 
 REVIEW_CONTRACT_STAMP = "- Review contract: `coverage.checked`, `cause`, `regression`"
@@ -203,36 +205,50 @@ def _where(ref: Mapping[str, Any]) -> str:
     return f"round {round_no}, head `{(ref.get('head_sha') or 'unknown')[:12]}`"
 
 
-def _fixed_lines(entry: Mapping[str, Any]) -> list[str]:
-    lines = [f"- `{entry['id']}` ({_where(entry)}): rule {_literal(entry['evidence'].get('rule'))}"]
-    lines += [f"  - {key}: {_literal(entry['evidence'][key])}" for key in _HISTORY_FIELDS if key in entry["evidence"]]
-    return lines + [f"  - fixed per Card `{r['card_id']}` ({_where(r)}): evidence {_literal(r['evidence'])}"
+def _fixed_lines(entry: Mapping[str, Any], hidden: Optional[frozenset[str]]) -> list[str]:
+    evidence = entry["evidence"]
+    lines = [f"- `{entry['id']}` ({_where(entry)}): rule {_literal(_safe(evidence.get('rule'), hidden))}"]
+    lines += [f"  - {key}: {_literal(_safe(evidence[key], hidden))}" for key in _HISTORY_FIELDS if key in evidence]
+    return lines + [f"  - fixed per Card `{r['card_id']}` ({_where(r)}): evidence {_literal(_safe(r['evidence'], hidden))}"
                     for r in entry.get("status_reports") or ()
                     if r.get("status") == "fixed" and r.get("relation", "bound") == "bound"]
 
 
-def _limit_lines(reports: Sequence[Mapping[str, Any]], lane: str, restricted: Optional[Sequence[str]]) -> list[str]:
-    out = []
-    for report in (r for r in reports if r.get("lane") == lane):
-        out += [f"- Card `{report['card_id']}` ({_where(report)}) did not check "
-                f"{_literal(barrier_text(s, hidden_names(s, restricted)))}"
-                for s in _items(_mapping(report.get("coverage")).get("unchecked")) if _nonblank(s)]
-    return out
+def _safe(text: Any, hidden: Optional[frozenset[str]]) -> str:
+    return barrier_text(str(text), hidden)
 
 
-def _claim_lines(corrections: Optional[Mapping[str, Any]], behavior_ids: set[str],
-                 restricted: Optional[Sequence[str]]) -> list[str]:
+def _limit_lines(reports: Sequence[Mapping[str, Any]], lane: str, hidden: Optional[frozenset[str]]) -> list[str]:
+    return [f"- Card `{report['card_id']}` ({_where(report)}) did not check {_literal(_safe(s, hidden))}"
+            for report in reports if report.get("lane") == lane
+            for s in _items(_mapping(report.get("coverage")).get("unchecked")) if _nonblank(s)]
+
+
+def _mentions(text: str, marks: frozenset[str]) -> bool:
+    """Does any reading of ``text`` contain a ``marks`` entry (only `barrier_text` adds the marks' withholding)?"""
+    return bool(marks) and barrier_text(text, marks) == WITHHELD_BARRIER != barrier_text(text, ())
+
+
+def _claim_lines(corrections: Optional[Mapping[str, Any]], marks: frozenset[str],
+                 hidden: Optional[frozenset[str]]) -> list[str]:
     if not corrections:
         return []
     items = [i for i in corrections["items"] if isinstance(i, Mapping)]
     shown = [i for i in items if isinstance(i.get("finding_ids"), list)
-             and not any(fid in behavior_ids for fid in i["finding_ids"])]
+             and not any(_mentions(str(v), marks) for v in (*i["finding_ids"], *(i.get(k) for k in CORRECTION_FIELDS)))]
     lines = [f"- Build Card `{corrections['card_id']}`: {', '.join(_shown_id(fid) for fid in item['finding_ids'])}: "
-             + "; ".join(f"{key} {_literal(barrier_text(str(item.get(key)), hidden_names(item, restricted)))}"
-                         for key in CORRECTION_FIELDS) for item in shown]
+             + "; ".join(f"{key} {_literal(_safe(item.get(key), hidden))}" for key in CORRECTION_FIELDS)
+             for item in shown]
     withheld = len(items) - len(shown)
     return lines + ([f"- {withheld} correction claim(s) naming a Behavior Check finding: withheld from Code Check"]
                     if withheld else [])
+
+
+def _behavior_marks(entries: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+    """``<card>#`` of every Behavior Check Card of the Unit: the prefix of each of its finding ids, known or not."""
+    cards = {str(e["id"]).rsplit("#", 1)[0] for e in entries if e["lane"] == "behavior"}
+    cards |= {str(r["card_id"]) for r in reports if r.get("lane") == "behavior"}
+    return frozenset(f"{card}#".casefold() for card in cards)
 
 
 def render_review_history(lane: str, entries: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]],
@@ -241,10 +257,15 @@ def render_review_history(lane: str, entries: Sequence[Mapping[str, Any]], repor
     """The ``## Prior Review History`` section of a ``lane`` Verify Card (``""`` with nothing to show): the lane's
     fixed ledger ``entries``, the unchecked coverage of its completed ``reports`` and, Code Check only, the newest
     Build's ``corrections`` (`build_corrections`)."""
-    fixed = [line for e in entries if e["lane"] == lane and e["status"] == "fixed" for line in _fixed_lines(e)]
-    limits = _limit_lines(reports, lane, restricted_names)
-    behavior = {str(e["id"]) for e in entries if e["lane"] == "behavior"}
-    claims = _claim_lines(corrections, behavior, restricted_names) if lane == "code" else []
+    # one name set from every source report, so a basename a restricted path names anywhere is hidden everywhere
+    sources = [*([r.get("metadata"), r.get("coverage")] for r in reports),
+               *([e.get("evidence"), e.get("status_reports")] for e in entries), (corrections or {}).get("items")]
+    hidden = hidden_names(sources, restricted_names)
+    marks = _behavior_marks(entries, reports) if lane == "code" else frozenset()
+    hidden = None if hidden is None else hidden | marks
+    fixed = [line for e in entries if e["lane"] == lane and e["status"] == "fixed" for line in _fixed_lines(e, hidden)]
+    limits = _limit_lines(reports, lane, hidden)
+    claims = _claim_lines(corrections, marks, hidden) if lane == "code" else []
     parts = [(title, lines) for title, lines in (
         ("Fixed in earlier rounds (retest that each fix still holds)", fixed),
         ("Earlier coverage limits (what earlier reviews did not check)", limits),

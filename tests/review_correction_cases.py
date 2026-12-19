@@ -238,3 +238,75 @@ class TestReviewCorrectionHistory(unittest.TestCase):
         self.assertNotIn("\u2028", text)
         self.assertNotIn("CODE-LIMIT", text)  # no listing: every report text is withheld
         self.assertIn(f'scope "{fl.WITHHELD_BARRIER}"', text)
+
+
+class TestReviewCorrectionHistoryBarrier(unittest.TestCase):
+    """Lane and filename boundaries hold for every forwarded history string, not only the structured fields."""
+
+    BEH = [{"id": "t_beh#1", "lane": "behavior", "status": "open"}]
+
+    def _claims(self, *items: dict[str, Any]) -> dict[str, Any]:
+        return {"card_id": "t_b2", "run_id": "8", "items": list(items)}
+
+    def test_review_correction_a_claim_naming_a_behavior_finding_in_prose_is_withheld_whole(self):
+        safe = {"finding_ids": ["t_c1#1"], "scope": "SAFE-SCOPE", "proof": "SAFE-PROOF t_c1#2 holds"}
+        leaks = {"scope": {"finding_ids": ["t_c1#1"], "scope": "earlier fix t_beh#1 still holds", "proof": "P1"},
+                 "proof": {"finding_ids": ["t_c1#1"], "scope": "S2", "proof": "T_BEH#1 rechecked"},
+                 "unknown ordinal": {"finding_ids": ["t_c1#1"], "scope": "S3", "proof": "see t_beh#9"},
+                 "folded": {"finding_ids": ["t_c1#1"], "scope": "S4", "proof": "t_beh\u200b#1 ok"},
+                 "structured": {"finding_ids": ["t_c1#1", "t_beh#1"], "scope": "S5", "proof": "P5"}}
+        for name, leak in leaks.items():
+            with self.subTest(name):
+                text = rc.render_review_history("code", self.BEH, [], self._claims(safe, leak), [])
+                self.assertIn('- Build Card `t_b2`: `t_c1#1`: scope "SAFE-SCOPE"; proof "SAFE-PROOF t_c1#2 holds"', text)
+                self.assertIn("- 1 correction claim(s) naming a Behavior Check finding: withheld from Code Check", text)
+                for absent in ("beh", "BEH", "P1", "S2", "S3", "S4", "S5"):
+                    self.assertNotIn(absent, text)
+
+    def test_review_correction_a_behavior_card_known_only_from_its_report_still_marks_its_ids(self):
+        reports = [{"card_id": "t_beh", "lane": "behavior", "coverage": {"unchecked": []}},
+                   {"card_id": "t_c1", "lane": "code", "coverage": {"unchecked": ["LIMIT t_beh#2", "CODE-LIMIT"]}}]
+        claim = {"finding_ids": ["t_c1#1"], "scope": "S", "proof": "t_beh#2 fixed"}
+        code = rc.render_review_history("code", [], reports, self._claims(claim), [])
+        self.assertNotIn("t_beh", code)
+        self.assertIn('"CODE-LIMIT"', code)
+        self.assertIn(f'did not check "{fl.WITHHELD_BARRIER}"', code)
+
+    def test_review_correction_behavior_history_keeps_its_own_ids(self):
+        reports = [{"card_id": "t_beh", "lane": "behavior", "coverage": {"unchecked": ["recheck t_beh#1 flow"]}}]
+        self.assertIn('"recheck t_beh#1 flow"', rc.render_review_history("behavior", self.BEH, reports, None, []))
+
+    def test_review_correction_a_restricted_basename_found_anywhere_in_a_report_is_hidden_in_every_entry(self):
+        unchecked = ["see holdout/u1/sentinel.md", "Sentinel.MD", "plain limit"]
+        for lane in ("code", "behavior"):
+            for listing in ([], ["other.md"], ["sentinel.md"], None):
+                with self.subTest(lane=lane, listing=listing):
+                    reports = [{"card_id": "t_r", "lane": lane, "coverage": {"checked": ["x"], "unchecked": unchecked}}]
+                    text = rc.render_review_history(lane, [], reports, None, listing)
+                    self.assertNotIn("entinel", text)
+                    self.assertNotIn("holdout", text)
+                    self.assertEqual("plain limit" in text, listing is not None)
+
+    def test_review_correction_names_from_findings_claims_and_other_reports_reach_every_projection(self):
+        ledger_entry = {"id": "t_c1#1", "lane": "code", "status": "fixed", "round": 1,
+                        "evidence": {"rule": "r", "issue": "sentinel.md drifts"},
+                        "status_reports": [{"card_id": "t_c2", "status": "fixed", "evidence": "sentinel.md ok"}]}
+        source = {"card_id": "t_c1", "lane": "code", "coverage": {"unchecked": ["sentinel.md unchecked", "SAFE"]},
+                  "metadata": {"findings": [{"issue": "reads holdout/u1/sentinel.md"}]}}
+        claims = self._claims({"finding_ids": ["t_c1#1"], "scope": "holdout/u1/other.md", "proof": "P"},
+                              {"finding_ids": ["t_c1#1"], "scope": "other.md fixed", "proof": "sentinel.md ok"})
+        for listing in ([], ["sentinel.md"]):
+            with self.subTest(listing=listing):
+                text = rc.render_review_history("code", [ledger_entry], [source], claims, listing)
+                for absent in ("entinel", "other.md", "holdout"):
+                    self.assertNotIn(absent, text)
+                for needle in ('"SAFE"', 'rule "r"', 'proof "P"'):
+                    self.assertIn(needle, text)
+
+    def test_review_correction_review_reports_carry_the_whole_report_for_name_discovery(self):
+        tasks = [card("t_c1", "code", 1)]
+        runs = {"t_c1": [ran("pass", [], coverage={"checked": ["x"], "unchecked": ["sentinel.md"]},
+                             note="holdout/u1/sentinel.md")]}
+        reports = fl.review_reports(tasks, runs, unit="u1")
+        self.assertEqual(reports[0]["metadata"]["note"], "holdout/u1/sentinel.md")
+        self.assertNotIn("entinel", rc.render_review_history("code", [], reports, None, []))

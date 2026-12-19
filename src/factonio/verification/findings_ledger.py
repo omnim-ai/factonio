@@ -693,10 +693,11 @@ def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str
 
 
 def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[dict[str, Any]]:
-    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head and recorded ``coverage``."""
+    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head, recorded ``coverage`` and
+    whole ``metadata`` (read only to find restricted names, never rendered)."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
     return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "round", "head_sha")}, "coverage": v["meta"].get(
-        "coverage")} for v in _verdicts(cards, runs, rounds) if v["completed"]]
+        "coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
 
 
 def build_card_count(tasks: Any, unit: Optional[str]) -> int:
