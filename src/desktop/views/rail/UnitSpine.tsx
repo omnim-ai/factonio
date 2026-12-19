@@ -377,6 +377,8 @@ export interface SpineProps {
 export interface StageDisclosure {
   isOpen(code: string, status: string): boolean
   set(code: string, status: string, open: boolean): void
+  /** The key the choice is stored under (the Merge Gate's: its served revision, else the status). */
+  key(code: string, status: string): string
 }
 
 /** The served review, when this backend serves the field and the unit has one. */
@@ -389,13 +391,23 @@ export function UnitSpine(p: SpineProps) {
   // Escape hands focus back to the closed stage's row after the commit, so a host that rebuilds the row still focuses it.
   const [refocus, setRefocus] = useState<{ code: string } | null>(null)
   useEffect(() => { if (refocus !== null) rows.current[refocus.code]?.focus() }, [refocus])
+  // Each stage's shown state at its override key while mounted: a served status change under the same key (a Merge Gate
+  // recheck of one revision) keeps what is shown, even where only the default would flip.
+  const shown = useRef(new Map<string, { key: string; open: boolean }>())
   const wiring = (code: string, status: string): Wiring => {
-    const open = p.stages.isOpen(code, status)
+    const key = p.stages.key(code, status)
+    const kept = shown.current.get(code)
+    const open = kept !== undefined && kept.key === key ? kept.open : p.stages.isOpen(code, status)
+    shown.current.set(code, { key, open })
+    const choose = (next: boolean) => {
+      shown.current.set(code, { key, open: next })
+      p.stages.set(code, status, next)
+    }
     const onClose = () => {
       setRefocus({ code })
-      p.stages.set(code, status, false)
+      choose(false)
     }
-    return { open, controls: `${p.bodyId}-${code}`, rowRef: el => { rows.current[code] = el }, onToggle: () => p.stages.set(code, status, !open), onClose }
+    return { open, controls: `${p.bodyId}-${code}`, rowRef: el => { rows.current[code] = el }, onToggle: () => choose(!open), onClose }
   }
   const review = reviewOf(p.unit)
   const specialists = review === null ? null

@@ -5,7 +5,7 @@ import { openExternalUrl, useFocusWhen, useRevealWhen } from '../../api/host'
 import type { Disclosure } from '../../api/host'
 import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
 import { useState } from '../../api/runtime'
-import { ciDerived, compactWord, spineOf, useCiView } from '../../components/CiEvidence'
+import { CiHerald, ciDerived, compactWord, spineOf, useCiView } from '../../components/CiEvidence'
 import type { CiView } from '../../components/CiEvidence'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
@@ -153,6 +153,7 @@ const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageD
   return {
     isOpen: (code, status) => d.isOpen(...rule(code, status)),
     set: (code, status, open) => d.set(...rule(code, status), open),
+    key: (code, status) => rule(code, status)[1],
   }
 }
 
@@ -182,7 +183,8 @@ export function UnitRow(p: UnitRowProps) {
   const shown = inInspector(route, p.workstream, key)
   const live = p.open ? servedUnit(p.detail.data, key) : undefined
   // An expanded Unit (its gate folded or not) asks for its Workstream's due CI refresh while it is mounted and visible.
-  const ci = useCiView(p.ctx, p.workstream, live ?? p.unit, p.open).view
+  const ciUnit = live ?? p.unit
+  const ci = useCiView(p.ctx, p.workstream, ciUnit, p.open).view
   return <li ref={card} className="fc2-u" data-unit={key} data-state={p.unit.state} data-activity={p.unit.activity} data-open={p.open ? 'true' : 'false'} data-lit={p.lit ? 'true' : undefined}>
     <button key="row" ref={ref} type="button" className="fc2-urow" data-action="toggle-unit" data-unit={key} data-state={p.unit.state}
       aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={() => p.onOpen(!p.open)}>
@@ -199,5 +201,6 @@ export function UnitRow(p: UnitRowProps) {
       {() => (live === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
         : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} taxonomy={p.taxonomy} stages={stageDisclosure(p.disclosure, p.id, p.unit)} bodyId={bodyId} />)}
     </ScreenState> : null}
+    <CiHerald key="ci" ctx={p.ctx} workstream={p.workstream} unit={ciUnit} view={ci} />
   </li>
 }

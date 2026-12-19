@@ -4483,9 +4483,13 @@ var spineStatus = (u, stage) => {
   const i = SPINE_STAGES.indexOf(stage);
   return Array.isArray(u.spine) && i >= 0 && i < u.spine.length ? servedCode(u.spine[i]) : undefined;
 };
+var stageKey = (u, stage, status) => {
+  const head = stage === "merge_gate" ? u.change?.head_sha : null;
+  return typeof head === "string" && head !== "" ? `head:${head}` : status;
+};
 var stageOpenRule = (u, stage, detailStatus) => {
   const status = spineStatus(u, stage) ?? servedCode(detailStatus);
-  return [status, OPEN_STAGE_STATUSES.has(status)];
+  return [stageKey(u, stage, status), OPEN_STAGE_STATUSES.has(status)];
 };
 function reconcileDisclosure(open, data) {
   for (const ws of data.workstreams) {
@@ -4497,7 +4501,7 @@ function reconcileDisclosure(open, data) {
       for (const code of SPINE_STAGES) {
         const status = spineStatus(u, code);
         if (status !== undefined)
-          open.observe(stageId(id, code), status);
+          open.observe(stageId(id, code), stageKey(u, code, status));
       }
     }
   }
@@ -12258,8 +12262,9 @@ class CiSchedule {
   streak = false;
   request = CI_IDLE;
   generation = 0;
-  env = null;
+  deps = null;
   onVisibility = () => this.plan();
+  heralds = new Map;
   constructor(workstream) {
     this.workstream = workstream;
   }
@@ -12278,8 +12283,24 @@ class CiSchedule {
         this.plan();
     };
   }
-  update(env) {
-    this.env = env;
+  herald(unitKey, onOwn) {
+    const line = this.heralds.get(unitKey) ?? [];
+    line.push(onOwn);
+    this.heralds.set(unitKey, line);
+    onOwn(line[0] === onOwn);
+    return () => {
+      const i = line.indexOf(onOwn);
+      if (i < 0)
+        return;
+      line.splice(i, 1);
+      if (line.length === 0)
+        this.heralds.delete(unitKey);
+      else if (i === 0)
+        line[0]?.(true);
+    };
+  }
+  update(deps) {
+    this.deps = deps;
     this.plan();
   }
   dispose() {
@@ -12349,7 +12370,7 @@ class CiSchedule {
       this.post(now);
   }
   reread() {
-    const client = this.env?.client;
+    const client = this.deps?.client;
     for (const queryKey of [v2Key("workstream", this.workstream), v2Key("workstreams")]) {
       client?.invalidateQueries({ queryKey }).catch(() => {
         return;
@@ -12357,10 +12378,10 @@ class CiSchedule {
     }
   }
   post(now) {
-    const env = this.env;
-    const sent = env === null ? null : requestWorkstreamRefresh(env.ctx, env.status, this.workstream, now);
-    const throttled = env !== null && hasCapability(env.status, "v2_refresh") && workstreamRefreshAt(env.ctx, this.workstream) > now;
-    this.postAt = sent === null && throttled && env !== null ? workstreamRefreshAt(env.ctx, this.workstream) : null;
+    const deps = this.deps;
+    const sent = deps === null ? null : requestWorkstreamRefresh(deps.ctx, deps.status, this.workstream, now);
+    const throttled = deps !== null && hasCapability(deps.status, "v2_refresh") && workstreamRefreshAt(deps.ctx, this.workstream) > now;
+    this.postAt = sent === null && throttled && deps !== null ? workstreamRefreshAt(deps.ctx, this.workstream) : null;
     if (sent === null)
       return;
     const generation = this.generation;
@@ -12437,6 +12458,12 @@ function useCiClock(ctx, status, workstream, at, demand) {
     return () => clearTimeout(timer);
   }, [at]);
   return expiredAt > clock.nowMs ? { ...clock, nowMs: expiredAt } : clock;
+}
+function useCiHerald(ctx, workstream, unitKey) {
+  const [owns, setOwns] = useState(false);
+  const schedule = ciScheduleFor(ctx, workstream);
+  useEffect(() => schedule.herald(unitKey, setOwns), [schedule, unitKey]);
+  return owns;
 }
 
 // src/desktop/components/CiEvidence.tsx
@@ -12520,7 +12547,6 @@ function CiNote({ view }) {
     className: "fc2-note fc2-ci-note",
     "data-tone": tone,
     "data-ci": view.shown,
-    role: "status",
     children: [
       view.requesting ? /* @__PURE__ */ jsx44("span", {
         className: "fc2-ci-req",
@@ -12530,6 +12556,21 @@ function CiNote({ view }) {
         children: view.note
       }, "n")
     ]
+  });
+}
+function heraldText(unit, view) {
+  const word = view === null ? unit.status_line : compactWord(unit, { ...view, requesting: false }, unit.status_line);
+  return [`${unit.title}: ${word}`, view?.note ?? null].filter(Boolean).join(". ");
+}
+function CiHerald({ ctx, workstream, unit, view }) {
+  const owns = useCiHerald(ctx, workstream, unit.key);
+  if (!owns)
+    return null;
+  return /* @__PURE__ */ jsx44("span", {
+    className: "fc2-sr-only",
+    role: "status",
+    "data-ci-herald": unit.key,
+    children: view === null ? "" : heraldText(unit, view)
   });
 }
 function useCiView(ctx, workstream, unit, demand) {
@@ -14404,15 +14445,23 @@ function UnitSpine(p) {
     if (refocus !== null)
       rows.current[refocus.code]?.focus();
   }, [refocus]);
+  const shown = useRef(new Map);
   const wiring = (code, status) => {
-    const open = p.stages.isOpen(code, status);
+    const key = p.stages.key(code, status);
+    const kept = shown.current.get(code);
+    const open = kept !== undefined && kept.key === key ? kept.open : p.stages.isOpen(code, status);
+    shown.current.set(code, { key, open });
+    const choose = (next) => {
+      shown.current.set(code, { key, open: next });
+      p.stages.set(code, status, next);
+    };
     const onClose = () => {
       setRefocus({ code });
-      p.stages.set(code, status, false);
+      choose(false);
     };
     return { open, controls: `${p.bodyId}-${code}`, rowRef: (el) => {
       rows.current[code] = el;
-    }, onToggle: () => p.stages.set(code, status, !open), onClose };
+    }, onToggle: () => choose(!open), onClose };
   };
   const review = reviewOf(p.unit);
   const specialists = review === null ? null : /* @__PURE__ */ jsx53(SpecialistStage, {
@@ -17230,6 +17279,12 @@ function Header({ ctx, detail, unit, panel, ci }) {
           /* @__PURE__ */ jsx61(ChangeState, {
             unit
           }, "cs"),
+          /* @__PURE__ */ jsx61(CiHerald, {
+            ctx,
+            workstream: detail.workstream,
+            unit,
+            view: ci
+          }, "ci"),
           repo
         ]
       }, "m")
@@ -18553,7 +18608,8 @@ var stageDisclosure = (d, id, unit) => {
   const rule = (code, status) => [stageId(id, code), ...stageOpenRule(unit, code, status)];
   return {
     isOpen: (code, status) => d.isOpen(...rule(code, status)),
-    set: (code, status, open) => d.set(...rule(code, status), open)
+    set: (code, status, open) => d.set(...rule(code, status), open),
+    key: (code, status) => rule(code, status)[1]
   };
 };
 var WhyReason = ({ why }) => why?.shown ? /* @__PURE__ */ jsx69("div", {
@@ -18576,7 +18632,8 @@ function UnitRow2(p) {
   const bodyId = domId2("ub", p.workstream, key);
   const shown = inInspector(route, p.workstream, key);
   const live = p.open ? servedUnit(p.detail.data, key) : undefined;
-  const ci = useCiView(p.ctx, p.workstream, live ?? p.unit, p.open).view;
+  const ciUnit = live ?? p.unit;
+  const ci = useCiView(p.ctx, p.workstream, ciUnit, p.open).view;
   return /* @__PURE__ */ jsxs61("li", {
     ref: card,
     className: "fc2-u",
@@ -18648,7 +18705,13 @@ function UnitRow2(p) {
           stages: stageDisclosure(p.disclosure, p.id, p.unit),
           bodyId
         })
-      }, "body") : null
+      }, "body") : null,
+      /* @__PURE__ */ jsx69(CiHerald, {
+        ctx: p.ctx,
+        workstream: p.workstream,
+        unit: ciUnit,
+        view: ci
+      }, "ci")
     ]
   });
 }

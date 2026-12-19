@@ -3,7 +3,7 @@
 // Words only: the server decides every state and deadline; past its served deadline a `fresh` observation reads as
 // expired, and anything but fresh evidence is historical (static, qualified `Last:`, never a live or verdict glyph).
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { earliestDue, useCiClock } from '../api/ciRefresh'
+import { earliestDue, useCiClock, useCiHerald } from '../api/ciRefresh'
 import type { CiClock } from '../api/ciRefresh'
 import { useStatusQuery } from '../api/live'
 import type { CiFreshnessV2, ChangeV2, UnitSummaryV2 } from '../types/api.generated'
@@ -38,6 +38,7 @@ export const STALE_GATE = 'This Merge Gate snapshot is stale.'
 export const REQUESTING_NOTE = 'Requesting Workstream refresh\u2026'
 
 type FreshUnit = Pick<UnitSummaryV2, 'merge_state' | 'featured_stage' | 'change'>
+type HeraldUnit = FreshUnit & Pick<UnitSummaryV2, 'key' | 'title' | 'status_line'>
 
 /** A unit's served freshness: `undefined` from an older backend (no field), null without an automatic target. */
 export const freshnessOf = (unit: object): CiFreshnessV2 | null | undefined => (unit as { ci_freshness?: CiFreshnessV2 | null }).ci_freshness
@@ -100,14 +101,29 @@ export function LastChecked({ view, nowMs }: { view: CiView | null; nowMs: numbe
   </p>
 }
 
-/** The request line, then the state's sentence (polite, announced when its words change). */
+/** The request line, then the state's sentence (announced once per Change by `CiHerald`, not here). */
 export function CiNote({ view }: { view: CiView | null }) {
   if (view === null || (view.note === null && !view.requesting)) return null
   const tone = view.shown === 'outdated' || view.shown === 'unconfirmed' ? 'muted' : 'warn'
-  return <p className="fc2-note fc2-ci-note" data-tone={tone} data-ci={view.shown} role="status">
+  return <p className="fc2-note fc2-ci-note" data-tone={tone} data-ci={view.shown}>
     {view.requesting ? <span key="r" className="fc2-ci-req">{REQUESTING_NOTE}</span> : null}
     {view.note === null ? null : <span key="n">{view.note}</span>}
   </p>
+}
+
+/** What `CiHerald` says of a unit: its title, then its compact CI word (else the served status line) and sentence;
+ * never the request overlay or a time, so a clock tick or a request alone announces nothing. */
+export function heraldText(unit: HeraldUnit, view: CiView | null): string {
+  const word = view === null ? unit.status_line : compactWord(unit, { ...view, requesting: false }, unit.status_line)
+  return [`${unit.title}: ${word}`, view?.note ?? null].filter(Boolean).join('. ')
+}
+
+/** One polite, visually hidden announcement of a unit's CI evidence across every pane showing it: only the oldest
+ * mounted pane (`useCiHerald`) renders it, so a change is announced once per Change. */
+export function CiHerald({ ctx, workstream, unit, view }: { ctx: PluginContext; workstream: string; unit: HeraldUnit; view: CiView | null }) {
+  const owns = useCiHerald(ctx, workstream, unit.key)
+  if (!owns) return null
+  return <span className="fc2-sr-only" role="status" data-ci-herald={unit.key}>{view === null ? '' : heraldText(unit, view)}</span>
 }
 
 /** A unit's CI evidence where it renders. */

@@ -563,7 +563,17 @@ export function registerPlugin(opts: MountOptions = {}): { regs: PluginContribut
 
 /** Mount one registered area (`pane`, `page`, `settings`, `status-pill`) with fresh hooks and client. */
 export function mountArea(id: string, opts: MountOptions = {}): Mounted {
+  return mountAreas([id], opts)[0] as Mounted
+}
+
+/** Mount several registered areas of one plugin context (concurrent panes sharing `ctx`), each with its own hooks and
+ * client; they share the context's REST log. */
+export function mountAreas(ids: readonly string[], opts: MountOptions = {}): Mounted[] {
   const { regs, rests } = registerPlugin(opts)
+  return ids.map(id => mountRegistered(regs, rests, id))
+}
+
+function mountRegistered(regs: readonly PluginContribution[], rests: RestCall[], id: string): Mounted {
   const area = regs.find(r => r.id === id)
   if (area?.render === undefined) throw new Error(`${id} not registered`)
   const areaRender = area.render

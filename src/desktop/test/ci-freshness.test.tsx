@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions, QueryClient, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, normText, setLocation } from './harness'
+import { byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, mountAreas, normText, setLocation } from './harness'
 
 const { CiSchedule, CI_RECHECK_MS } = await import('../api/ciRefresh')
 const { utcStamp } = await import('../components/CiEvidence')
@@ -20,21 +20,22 @@ const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_w
 const TAXONOMY = { version: '1', decision_types: [], results: [], categories: [], workstream_statuses: [], phases: [], inbox_kinds: [], intervention_types: [],
   merge_states: [{ code: 'checking', label: 'Checking' }, { code: 'held', label: 'Held' }], stages: [] }
 
-interface Phase { readonly freshness: Rec | null; readonly ci: string; readonly cell: [string, string]; readonly merge: string; readonly gate: string }
+interface Phase { readonly freshness: Rec | null; readonly ci: string; readonly cell: [string, string]; readonly merge: string; readonly gate: string; readonly line?: string }
 const RUNNING: Phase = { freshness: { state: 'fresh', last_ok_ms: T0, refresh_at_ms: T0 + 25_000 }, ci: 'running', cell: ['info', 'Running'], merge: 'checking', gate: 'running' }
 const unavailable = (at: number): Phase => ({ freshness: { state: 'unavailable', last_ok_ms: T0, refresh_at_ms: at + 25_000 }, ci: 'none', cell: ['warn', ''], merge: 'checking', gate: 'pending' })
-const passing = (at: number): Phase => ({ freshness: { state: 'fresh', last_ok_ms: at, refresh_at_ms: at + 180_000 }, ci: 'pass', cell: ['ok', 'Passed'], merge: 'held', gate: 'pending' })
+const passing = (at: number): Phase => ({ freshness: { state: 'fresh', last_ok_ms: at, refresh_at_ms: at + 180_000 }, ci: 'pass', cell: ['ok', 'Passed'], merge: 'held', gate: 'pending', line: 'CI passed · CI 1/1' })
+const rejected = (at: number): Phase => ({ freshness: { state: 'fresh', last_ok_ms: at, refresh_at_ms: at + 180_000 }, ci: 'fail', cell: ['bad', 'Failed'], merge: 'held', gate: 'fail', line: 'CI rejected · CI 0/1' })
 
 const stage = (code: string, label: string, status: string) => ({ stage: code, label, status, started_ms: null, ended_ms: null })
-function unitOf(p: Phase, legacy = false): Rec {
+function unitOf(p: Phase, legacy = false, head = HEAD): Rec {
   const u: Rec = {
     key: 'pr:7', title: 'Cache build dependencies', state: 'gate_wait', spine: ['pass', 'pass', 'pass', p.gate], badge: p.merge === 'held' ? 'Held' : 'Checking', tone: 'info',
-    change: { forge: 'github', change_id: 7, url: 'https://github.com/acme/runner/pull/7', head_sha: HEAD, state: 'open', merged_ms: null },
+    change: { forge: 'github', change_id: 7, url: 'https://github.com/acme/runner/pull/7', head_sha: head, state: 'open', merged_ms: null },
     featured_stage: 'merge_gate', merge_state: p.merge, activity: 'running', retry_summary: null, queue_reason: null, ci_freshness: p.freshness,
-    status_line: 'Waiting on CI · CI 0/1', active_seconds: 0, live_anchors_ms: [], need: null, fast_path: false, retry: null,
+    status_line: p.line ?? 'Waiting on CI · CI 0/1', active_seconds: 0, live_anchors_ms: [], need: null, fast_path: false, retry: null,
     stage_flow: [stage('build', 'Build', 'pass'), stage('mechanical_verification', 'Mechanical Verification', 'pass'), stage('ai_verification', 'AI Verification', 'pass'), stage('merge_gate', 'Merge Gate', p.gate)],
     checks: p.ci === 'none' ? [] : [{ group: 'ci', name: 'shard 5', state: p.ci, url: null, repro_command: null, duration_seconds: null }],
-    merge_gate: { state: p.gate, method: 'squash', head_sha: HEAD, snapshot_ms: T0, stale: false, ready_to_land: false, cells: [
+    merge_gate: { state: p.gate, method: 'squash', head_sha: head, snapshot_ms: T0, stale: false, ready_to_land: false, cells: [
       { key: 'ci', label: 'CI', state: p.cell[0], value: p.cell[1] || null }, { key: 'reviews', label: 'Reviews', state: 'warn', value: 'Pending' }, { key: 'branch', label: 'Branch', state: 'ok', value: 'Up to date' }] },
     rounds: [], panel: null, countersign: null, actions: [], wall_seconds: 10, anchor_epoch_ms: null, specialist_review: null,
   }
@@ -48,19 +49,20 @@ const wsOf = (units: Rec[]): Rec => ({ workstream: WS, title: 'CI freshness', re
 /** A fake backend: a due scoped POST advances `phases`; `post` may hold or reject it. GETs are counted, never advance. */
 class Server {
   phase: Phase = RUNNING
-  readonly steps: ((at: number) => Phase)[] = [unavailable, passing]
+  head = HEAD
   posts: { at: number; body: unknown }[] = []
   gets = 0
   hold: ((settle: () => void) => void) | null = null
   reject = false
   legacy = false
+  constructor(readonly steps: ((at: number) => Phase)[] = [unavailable, passing]) {}
   rest = (path: string, o?: PluginRestOptions): unknown => {
     if (path === '/status') return STATUS
     if (path.startsWith('/v2/meta/taxonomy')) return TAXONOMY
     if (path.startsWith('/v2/events')) return { cursor: 'c1', reset: false, events: [] }  // a live, quiet feed
     if (o?.method === 'POST') return this.post(o.body)
-    if (path.startsWith('/v2/workstreams/')) { this.gets++; return { ...wsOf([unitOf(this.phase, this.legacy)]), arenas: [], actions: [], framing_cards: [], pause: null } }
-    if (path.startsWith('/v2/workstreams')) return { scope: 'session', next_cursor: null, has_more: false, total_count: 1, counts: {}, workstreams: [wsOf([unitOf(this.phase, this.legacy)])] }
+    if (path.startsWith('/v2/workstreams/')) { this.gets++; return { ...wsOf([unitOf(this.phase, this.legacy, this.head)]), arenas: [], actions: [], framing_cards: [], pause: null } }
+    if (path.startsWith('/v2/workstreams')) return { scope: 'session', next_cursor: null, has_more: false, total_count: 1, counts: {}, workstreams: [wsOf([unitOf(this.phase, this.legacy, this.head)])] }
     if (path.startsWith('/v2/inbox')) return { scope: 'session', version: 'i', summary: { need_you_count: 0, running_count: 0, preview: [] }, items: [] }
     return {}
   }
@@ -79,8 +81,9 @@ class Server {
   }
 }
 
-/** A stateful host cache: an invalidation marks entries stale; a read of a stale entry refetches once. */
-function hostCache(m: Mounted): void {
+/** A stateful host cache shared by `ms` (one host query client): an invalidation marks entries stale; a read of a
+ * stale entry refetches once. */
+function hostCache(...ms: Mounted[]): void {
   const cache = new Map<string, { data: unknown; fetching: boolean; stale: boolean }>()
   env.queryData = { v2: (o: UseQueryOptions<unknown>): QueryResult => {
     if (o.enabled === false) return { data: undefined, isLoading: false, isError: false }
@@ -94,12 +97,14 @@ function hostCache(m: Mounted): void {
     const e = cache.get(k) as { data: unknown; fetching: boolean }
     return { data: e.data, isLoading: e.data === undefined, isError: false, isFetching: e.fetching } as QueryResult
   } }
-  Object.assign(m.client, { invalidateQueries: ({ queryKey }: { queryKey: readonly unknown[] }) => {
-    m.client.invalidated.push(queryKey.join('/'))
-    const prefix = JSON.stringify(queryKey).slice(0, -1)
-    for (const [k, e] of cache) if (k.startsWith(prefix)) cache.set(k, { ...e, stale: true })
-    return Promise.resolve()
-  } })
+  for (const m of ms) {
+    Object.assign(m.client, { invalidateQueries: ({ queryKey }: { queryKey: readonly unknown[] }) => {
+      m.client.invalidated.push(queryKey.join('/'))
+      const prefix = JSON.stringify(queryKey).slice(0, -1)
+      for (const [k, e] of cache) if (k.startsWith(prefix)) cache.set(k, { ...e, stale: true })
+      return Promise.resolve()
+    } })
+  }
 }
 
 async function flush(): Promise<void> { for (let i = 0; i < 20; i++) await Promise.resolve() }
@@ -152,12 +157,16 @@ const rail = (tree: unknown) => {
 }
 
 let doc: (EventTarget & { visibilityState: string }) | null = null
+// The harness's own `document` (and any `ResizeObserver`): restored after each test, so later files keep them.
+const HOST_GLOBALS = ['document', 'ResizeObserver'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
 beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(T0) })
 afterEach(() => {
   jest.useRealTimers()
   env.queryData = {}
-  Reflect.deleteProperty(globalThis, 'ResizeObserver')
-  if (doc !== null) Reflect.deleteProperty(globalThis, 'document')
+  for (const [k, d] of HOST_GLOBALS) {
+    if (d === undefined) Reflect.deleteProperty(globalThis, k)
+    else Object.defineProperty(globalThis, k, d)
+  }
   doc = null
 })
 
@@ -209,9 +218,9 @@ describe('CI freshness', () => {
     expect(scoped(s).map(p => p.at - T0)).toEqual([25_000, 85_000])
     r = rail(await until(m, 101_000))
     expect(r.badge).toBe('CI unavailable')
-    if (r.gateOpen !== 'true') fire(find(m.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'merge_gate'))
+    // The served Merge Gate went running → pending at the same revision: the opened detail stays open.
     r = rail(await settle(m))
-    expect([r.note, r.time]).toEqual(['Could not read CI.', `Last checked ${utcStamp(T0, false)}`])
+    expect([r.gateOpen, r.note, r.time]).toEqual(['true', 'Could not read CI.', `Last checked ${utcStamp(T0, false)}`])
     r = rail(await until(m, 200_000))
     expect([scoped(s).length, r.badge, r.note, r.time]).toEqual([3, 'Held', null, `Last checked ${utcStamp(scoped(s)[2]?.at ?? 0, false)}`])
   })
@@ -228,6 +237,63 @@ describe('CI freshness', () => {
     await settle(m)
     await until(m, 201_000)
     expect(scoped(s).map(p => Math.floor((p.at - T0) / 1000))).toEqual([200])
+  })
+
+  test('both panes at once: one request schedule and one announcement per Change; running, fail and pending rechecks keep disclosure, selection and focus', async () => {
+    const s = new Server([rejected, passing])
+    const storage = makeStorage()
+    ;(globalThis as Rec)['ResizeObserver'] = class { constructor(private readonly cb: (e: unknown[]) => void) {} observe() { this.cb([{ contentRect: { width: 260 } }]) } disconnect() { /* none */ } }
+    const [pane, page] = mountAreas(['pane', 'page'], { focused: S, storage, rest: s.rest }) as [Mounted, Mounted]
+    hostCache(pane, page)
+    const hash = `#/factonio?tab=work&ws=${WS}&unit=pr%3A7&stage=merge_gate`
+    setLocation(hash)
+    const both = { render: () => [pane.render(), page.render()] } as unknown as Mounted
+    const gateRow = (n: HostNode) => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'merge_gate'
+    const heralds = (trees: unknown) => findAll(trees, n => n.props['data-ci-herald'] === 'pr:7').map(h => [h.node.props['role'], normText(h.node)])
+    const look = (trees: unknown) => {
+      const [r, i] = trees as [unknown, unknown]
+      return { gateOpen: rail(r).gateOpen, gate: get(r, n => n.type === 'li' && n.props['data-stage'] === 'merge_gate').props['data-status'], unitOpen: rail(r).open,
+        selected: get(i, byAttr('id', 'fc2-step-merge_gate')).props['aria-selected'], heralds: heralds(trees), inRail: heralds(r).length }
+    }
+    await settle(both)
+    const focused = [[...pane.focusLog], [...page.focusLog]]  // what opening the Inspector focused
+    fire(find(pane.render(), gateRow))  // the owner opens the rail's Merge Gate detail while CI runs (closed by default)
+    let v = look(await settle(both))
+    expect(v).toEqual({ gateOpen: 'true', gate: 'running', unitOpen: 'true', selected: 'true', heralds: [['status', 'Cache build dependencies: Waiting on CI · CI 0/1']], inRail: 1 })
+    expect(look(await until(both, 25_000)).heralds).toEqual([['status', 'Cache build dependencies: CI data expired']])
+    // The first due wake past the Inspector's opening request (0 s) posts once for both panes; CI is rejected.
+    v = look(await until(both, 100_000))
+    expect([scoped(s).map(p => p.at - T0), v]).toEqual([[0, 60_000],
+      { gateOpen: 'true', gate: 'fail', unitOpen: 'true', selected: 'true', heralds: [['status', 'Cache build dependencies: CI rejected · CI 0/1']], inRail: 1 }])
+    // Settled evidence expires at 240 s; the next request passes CI: the stage goes fail → pending, still open.
+    v = look(await until(both, 290_000))
+    expect([scoped(s).map(p => p.at - T0), v]).toEqual([[0, 60_000, 240_000],
+      { gateOpen: 'true', gate: 'pending', unitOpen: 'true', selected: 'true', heralds: [['status', 'Cache build dependencies: CI passed · CI 1/1']], inRail: 1 }])
+    expect([[pane.focusLog, page.focusLog], globalThis.location.hash, s.posts.length, storage.data['rail.disclosure']])
+      .toEqual([focused, hash, 3, [{ id: `${WS}\u0000pr:7\u0000merge_gate`, open: true, status_at_toggle: `head:${HEAD}` }]])
+    // Another revision restores the default (closed while pending) and drops the choice.
+    s.head = 'b'.repeat(40)
+    await until(both, 440_000)
+    v = look(await settle(both))
+    expect([v.gateOpen, storage.data['rail.disclosure']]).toEqual(['false', []])
+    // The rail leaves: the Inspector takes the one announcement over.
+    pane.unmount()
+    expect(heralds(await settle(page))).toEqual([['status', 'Cache build dependencies: CI passed · CI 1/1']])
+  })
+
+  test('an untouched rail Merge Gate keeps what it shows through rechecks of its revision: open while failing then passing, closed while running then failing', async () => {
+    const status = (m: Mounted) => get(m.render(), n => n.type === 'li' && n.props['data-stage'] === 'merge_gate').props['data-status']
+    const failing = new Server([passing])
+    failing.phase = rejected(T0 - 170_000)  // fresh until 10 s
+    const a = mountRail(failing)
+    expect([rail(await settle(a)).gateOpen, status(a)]).toEqual(['true', 'fail'])  // open by default while failing
+    expect([rail(await until(a, 60_000)).gateOpen, status(a), scoped(failing).map(p => p.at - T0)]).toEqual(['true', 'pending', [10_000]])
+    a.unmount()
+    jest.setSystemTime(T0)
+    const running = new Server([rejected])
+    const b = mountRail(running)
+    expect([rail(await settle(b)).gateOpen, status(b)]).toEqual(['false', 'running'])
+    expect([rail(await until(b, 60_000)).gateOpen, status(b), scoped(running).map(p => p.at - T0)]).toEqual(['false', 'fail', [25_000]])
   })
 
   test('an older backend without ci_freshness: CI unconfirmed, no time and no scheduled request', async () => {

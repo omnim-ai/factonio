@@ -21,7 +21,8 @@ export const CI_IDLE: CiRequest = { requesting: false, failed: false }
 
 type Status = Pick<StatusResponse, 'capabilities'> | null | undefined
 interface Sub { due: number | null; readonly listener: (clock: CiClock) => void }
-interface Env { readonly ctx: PluginContext; readonly client: QueryClient; readonly status: Status }
+/** What a schedule needs to request and re-read: the plugin context, its query client and the served capabilities. */
+interface RefreshDeps { readonly ctx: PluginContext; readonly client: QueryClient; readonly status: Status }
 
 const doc = (): Document | undefined => (globalThis as { document?: Document }).document
 const visible = (): boolean => doc()?.visibilityState !== 'hidden'
@@ -38,8 +39,10 @@ export class CiSchedule {
   private request: CiRequest = CI_IDLE
   /** Bumped on stop: a late reply of an earlier subscription never changes the state shown. */
   private generation = 0
-  private env: Env | null = null
+  private deps: RefreshDeps | null = null
   private readonly onVisibility = () => this.plan()
+  /** Per unit key, the mounted panes that can announce its CI evidence, oldest first: only the first announces. */
+  private readonly heralds = new Map<string, ((owns: boolean) => void)[]>()
 
   constructor(private readonly workstream: string) {}
 
@@ -55,9 +58,25 @@ export class CiSchedule {
     }
   }
 
+  /** Join `unitKey`'s announcers; `onOwn(true)` while this one is the oldest mounted (it then announces for every
+   * pane), handed to the next on leaving. */
+  herald(unitKey: string, onOwn: (owns: boolean) => void): () => void {
+    const line = this.heralds.get(unitKey) ?? []
+    line.push(onOwn)
+    this.heralds.set(unitKey, line)
+    onOwn(line[0] === onOwn)
+    return () => {
+      const i = line.indexOf(onOwn)
+      if (i < 0) return
+      line.splice(i, 1)
+      if (line.length === 0) this.heralds.delete(unitKey)
+      else if (i === 0) line[0]?.(true)
+    }
+  }
+
   /** A subscriber's deadline or the capabilities changed. */
-  update(env: Env): void {
-    this.env = env
+  update(deps: RefreshDeps): void {
+    this.deps = deps
     this.plan()
   }
 
@@ -126,17 +145,17 @@ export class CiSchedule {
   }
 
   private reread(): void {
-    const client = this.env?.client
+    const client = this.deps?.client
     for (const queryKey of [v2Key('workstream', this.workstream), v2Key('workstreams')]) {
       client?.invalidateQueries({ queryKey }).catch(() => undefined)
     }
   }
 
   private post(now: number): void {
-    const env = this.env
-    const sent = env === null ? null : requestWorkstreamRefresh(env.ctx, env.status, this.workstream, now)
-    const throttled = env !== null && hasCapability(env.status, 'v2_refresh') && workstreamRefreshAt(env.ctx, this.workstream) > now
-    this.postAt = sent === null && throttled && env !== null ? workstreamRefreshAt(env.ctx, this.workstream) : null
+    const deps = this.deps
+    const sent = deps === null ? null : requestWorkstreamRefresh(deps.ctx, deps.status, this.workstream, now)
+    const throttled = deps !== null && hasCapability(deps.status, 'v2_refresh') && workstreamRefreshAt(deps.ctx, this.workstream) > now
+    this.postAt = sent === null && throttled && deps !== null ? workstreamRefreshAt(deps.ctx, this.workstream) : null
     if (sent === null) return
     const generation = this.generation
     this.setRequest({ requesting: true, failed: this.request.failed })
@@ -212,4 +231,12 @@ export function useCiClock(ctx: PluginContext, status: Status, workstream: strin
     return () => clearTimeout(timer)
   }, [at])
   return expiredAt > clock.nowMs ? { ...clock, nowMs: expiredAt } : clock
+}
+
+/** Whether this pane announces `unitKey`'s CI evidence: the oldest mounted one in its Workstream (one per Change). */
+export function useCiHerald(ctx: PluginContext, workstream: string, unitKey: string): boolean {
+  const [owns, setOwns] = useState(false)
+  const schedule = ciScheduleFor(ctx, workstream)
+  useEffect(() => schedule.herald(unitKey, setOwns), [schedule, unitKey])
+  return owns
 }

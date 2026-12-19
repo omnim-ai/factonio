@@ -13,7 +13,7 @@ import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from
 import type { ReportResponse } from '../../api/v2'
 import { Badge, pausedGlyph } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
-import { ciDerived, ciView, compactWord, spineOf } from '../../components/CiEvidence'
+import { CiHerald, ciDerived, ciView, compactWord, spineOf } from '../../components/CiEvidence'
 import type { CiView } from '../../components/CiEvidence'
 import { ScreenState } from '../../components/ScreenState'
 import { FramingGlyph, Spine, framingStepView, legacyFramingStatus } from '../../components/Spine'
@@ -295,6 +295,7 @@ function Header({ ctx, detail, unit, panel, ci }: { ctx: PluginContext; detail: 
         {detail.paused === true ? <Badge key="p" tone={detail.tone} glyph="pause">{detail.status_label}</Badge> : null}
         <ChangeLink key="c" ctx={ctx} unit={unit} />
         <ChangeState key="cs" unit={unit} />
+        <CiHerald key="ci" ctx={ctx} workstream={detail.workstream} unit={unit} view={ci} />
         {repo}
       </div>}
   </header>
