@@ -7,7 +7,9 @@ import contextlib
 import json
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
@@ -1789,6 +1791,42 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
             self.assertNotIn(absent, code)
         self.assertIn('"SAFE-LIMIT"', beh_history)
         self.assertNotIn("sentinel", beh_card)
+
+
+# --- #561: a Behavior Check must not hand a malformed deferral to the land gate (Define regression) ------------
+
+
+class TestBehaviorDeferralHandoff(unittest.TestCase):
+    def test_bare_kind_cannot_complete_a_behavior_check(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ):
+            home = Path(root) / '.hermes'
+            home.mkdir()
+            board = home / 'kanban.db'
+            os.environ.update(HOME=root, HERMES_HOME=str(home), HERMES_PROFILE='',
+                              HERMES_KANBAN_DB=str(board), HERMES_KANBAN_BOARD='default',
+                              HERMES_KANBAN_WORKSPACES_ROOT=str(home / 'workspaces'))
+            from hermes_cli import kanban_db as kb
+            from hermes_cli.kanban_db_connect import connect_closing
+
+            import factonio
+
+            kb.init_db(board)
+            with connect_closing(db_path=board) as conn:
+                card = kb.create_task(conn, title='[verify:behavior] sample', assignee='factonio',
+                                      body='## Factonio Behavior Check', skills=['factonio:verify-behavior'])
+            os.environ['HERMES_KANBAN_TASK'] = card
+            ctx = mock.MagicMock()
+            factonio.register(ctx)
+            hook, = [c.args[1] for c in ctx.register_hook.call_args_list if c.args[0] == 'pre_tool_call']
+            report = {'verdict': 'pass', 'findings': [], 'coverage': {'checked': ['local flow'], 'unchecked': []}}
+            args = {'summary': 'Local flow passed', 'metadata': report}
+            self.assertIsNone(hook(tool_name='kanban_complete', args=args))
+            report['deferred_criteria'] = ['forge_review']
+            refusal = hook(tool_name='kanban_complete', args=args)
+            self.assertIsNotNone(refusal, 'Behavior completion accepted a bare deferred_criteria kind')
+            self.assertEqual(refusal['action'], 'block')
+            self.assertIn('deferred_criteria', refusal['message'])
+
 
 
 if __name__ == "__main__":
