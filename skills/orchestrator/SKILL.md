@@ -15,7 +15,7 @@ license: MIT
 
 - The Repository is registered (`hermes factonio add owner/repo`) and the worker profile is initialized (`hermes factonio init`).
 - **Forge:** `github` (`gh`), `gitlab` (`glab`) or `local` (no remote; `change_id=<branch>`).
-- Details: [references/workflow-reference.md](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
+- Details: [workflow-reference.md](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
 
 ## Workflow
 
@@ -24,7 +24,7 @@ license: MIT
 1. Confirm registration with `factonio_status` (else `factonio_add_repo`). Clarify only ambiguous scope.
    - **"No is an acceptable answer":** push back with evidence and an alternative on an unsafe, solved, or not-worth-it request.
 2. Change `merge_method`, `max_retries`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` or `ask` (local-only, §4b).
-3. Modes: **Feature (`mode="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`mode="bug"`):** diagnosis first; **Quick (`mode="quick"`):** Build first; **Refactor (`mode="refactor"`):** characterization tests, zero drift; **Performance (`mode="perf"`):** baseline, target, benchmark (`benchmark-checklist`); **Investigation (`mode="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start --mode investigate`).
+3. Modes: **Feature (`mode="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`mode="bug"`):** diagnosis first; **Quick (`mode="quick"`):** Build first; **Refactor (`mode="refactor"`):** characterization tests, zero drift; **Performance (`mode="perf"`):** baseline, target, benchmark (`benchmark-checklist`); **Investigation (`mode="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> '<request>' --mode investigate`).
 4. For an Escaped Regression, pass `escaped_from="<verify_card_id>"` to `factonio_start` (Define then owes a `Verification Gap Analysis`).
 
 ### 1b. Optional Arena (Contested Specifications or Designs)
@@ -82,7 +82,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
      - **Merge-result check on disjoint drift:** test it when trunk touched used APIs.
 5. **Stacked Changes:** land the bottom of `contiguous_ready_run` (`stack_change_ids=[...]`, CLI `--stack 12,13,14`), then `factonio_restack_change(repo, parent_change_id=...)` open children; landing settles merged ones (`absorbed_changes`), else ask the owner. `allow_stacked_merge: true` only for a deliberate, logged merge.
 6. `merge_policy` `auto` calls `factonio_land_change(repo, change_id, expected_head_sha=...)` after both passes; `ask` presents Change, checks, Verdicts, limits, then needs one-shot user approval of that Change and `head_sha` (or `hermes factonio land-change`). Owner `hermes factonio countersign` lets it land a rejected round; agents never countersign.
-7. **Land refusals:** a deferred kind: wait for CI or clear review state; a missing, unreadable or corrupt `kanban.db` / `trail.db`: restore it, never recreate it empty.
+7. **Land refusals:** a deferred kind: wait for CI or clear review state; a missing, unreadable or corrupt `kanban.db` / `trail.db`: restore it, never recreate it empty (it erases Verify evidence).
 8. **Live merge readback:** report merged only on live `MERGED`, `queued` as queued, and `local_synced`.
 
 ## Decision Trail (Show Your Work)
