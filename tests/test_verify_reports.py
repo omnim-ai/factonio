@@ -16,6 +16,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.foundation.vocabulary import fold_text  # noqa: E402  (sys.path set above)
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
@@ -1459,11 +1460,12 @@ class TestRetryEvidenceReadInsertGap(unittest.TestCase):
 RESTRICTED_LEAK = "names checkout-FLOW.md here"
 
 
-def _restricted_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Round 1: every lane names the restricted `Checkout-Flow.md` in one field beside unrelated safe fields; round 2
-    reports on run 1 of ``t_a`` (rerun since) and fixes ``t_h#1`` with private status text."""
-    code = {**CODE, "issue": RESTRICTED_LEAK, "location": "a.py:9",
-            "repro_detail": {**REPRO_DETAIL, "inputs": "KEPT-INPUTS", "observed": RESTRICTED_LEAK}}
+def _restricted_board(leak: str = RESTRICTED_LEAK, safe: str = "KEPT-S"
+                      ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Round 1: every lane names the restricted `Checkout-Flow.md` in one field beside unrelated ``safe`` fields; round
+    2 reports on run 1 of ``t_a`` (rerun since) and fixes ``t_h#1`` with private status text."""
+    code = {**CODE, "issue": leak, "location": "a.py:9",
+            "repro_detail": {**REPRO_DETAIL, "inputs": "KEPT-INPUTS", "observed": leak}}
     tasks = [card("t_b1", "build", 0), card("t_a", "code", 1), card("t_h", "behavior", 2),
              card("t_s", "specialist", 3, header=SPECIALIST_REQUIRED), card("t_b2", "build", 4),
              card("t_a2", "code", 5, header="- Prior findings: `t_a#1`=code/blocking\n"),
@@ -1471,13 +1473,13 @@ def _restricted_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, 
     tasks[5]["parents"] = ("t_b2",)
     runs = {"t_b1": [run(head_sha=SHA_1)], "t_b2": [run(head_sha=SHA_2)],
             "t_a": [{**run("reject", [code], head_sha=SHA_1), "ended_at": 103},
-                    {**run("reject", [{**CODE, "rule": "CHECKOUT-flow.md rule", "issue": "KEPT-ISSUE"}],
+                    {**run("reject", [{**CODE, "rule": f"{leak} rule", "issue": "KEPT-ISSUE"}],
                            head_sha=SHA_1), "ended_at": 120}],
-            "t_h": [run("reject", [{"rule": "r", "kind": "code", "input": "KEPT-IN", "observed": RESTRICTED_LEAK,
+            "t_h": [run("reject", [{"rule": "r", "kind": "code", "input": "KEPT-IN", "observed": leak,
                                     "expected": "200"}], head_sha=SHA_1)],
-            "t_s": [run("reject", [{"issue": "KEPT-S", "message": RESTRICTED_LEAK}, RESTRICTED_LEAK])],
+            "t_s": [run("reject", [{"issue": safe, "message": leak}, leak])],
             "t_a2": [run("reject", [], head_sha=SHA_2, prior_findings=[{"id": "t_a#1", "status": "open",
-                                                                        "evidence": RESTRICTED_LEAK}])],
+                                                                        "evidence": leak}])],
             "t_h2": [run("pass", [], head_sha=SHA_2, prior_findings=[{"id": "t_h#1", "status": "fixed",
                                                                       "evidence": "STATUS-SENTINEL"}])]}
     return tasks, runs
@@ -1487,7 +1489,8 @@ class TestRetryEvidenceRestrictedNamesThroughCards(unittest.TestCase):
     """Persisted Retry and assessment Cards apply the Workstream's real restricted-name listing to every lane's
     text, earlier snapshot and status proof; an unreadable listing withholds every report text."""
 
-    def _body(self, *, assessment: bool, unreadable: bool) -> tuple[str, str]:
+    def _body(self, *, assessment: bool, unreadable: bool, name: str = "Checkout-Flow.md", leak: str = RESTRICTED_LEAK,
+              safe: str = "KEPT-S") -> tuple[str, str]:
         from factonio import trail
         from factonio.orchestrator.guards import _run_dir
 
@@ -1495,39 +1498,53 @@ class TestRetryEvidenceRestrictedNamesThroughCards(unittest.TestCase):
             _register(home, max_retries=1 if assessment else 5)
             listing = _run_dir(WS) / "holdout" / "u1"
             listing.mkdir(parents=True)
-            (listing / "Checkout-Flow.md").write_text("x\n", encoding="utf-8")
+            (listing / name).write_text("x\n", encoding="utf-8")
             if unreadable:
                 (listing / "link.md").symlink_to(home / "elsewhere.md")
-            _seed(*_restricted_board())
+            _seed(*_restricted_board(leak, safe))
             trail.log_decision("mechanical_verify", workstream=WS, repo_slug=REPO, phase="verify", card_id="t_b2",
                                evidence={"status": "fail", "unit": "u1",
-                                         "public_errors": [RESTRICTED_LEAK, {"message": RESTRICTED_LEAK,
+                                         "public_errors": [leak, {"message": leak,
                                                                              "location": "KEPT-M"}]})
             mech = next(r["id"] for r in trail.query_decisions(workstream=WS, limit=50)
                         if r["decision"] == "mechanical_verify")
             return _recipient(assessment), mech
 
     def test_retry_evidence_restricted_names_never_reach_either_recipient_while_unrelated_fields_stay(self):
-        b = fl.WITHHELD_BARRIER
         for assessment in (False, True):
             with self.subTest(assessment=assessment):
-                body, mech = self._body(assessment=assessment, unreadable=False)
-                self.assertNotIn("checkout-flow", body.casefold())
-                ev = _evidence(body)
-                a = ev["t_a#1"]
-                self.assertEqual((a["fields"]["rule"], a["fields"]["issue"], a["reports"][0][1]), (b, "KEPT-ISSUE", b))
-                self.assertEqual({k: a["observed"][k] for k in ("issue", "location", "repro_detail.inputs",
-                                                                "repro_detail.observed")},
-                                 {"issue": b, "location": "a.py:9", "repro_detail.inputs": "KEPT-INPUTS",
-                                  "repro_detail.observed": b})
-                got = {(fid, k): ev[fid]["fields"][k] for fid, k in (
-                    ("t_h#1", "input"), ("t_h#1", "observed"), ("t_s#1", "issue"), ("t_s#1", "message"),
-                    ("t_s#2", "finding"), (f"{mech}#1", "finding"), (f"{mech}#2", "message"), (f"{mech}#2", "location"))}
-                self.assertEqual(got, {("t_h#1", "input"): "KEPT-IN", ("t_h#1", "observed"): b,
-                                       ("t_s#1", "issue"): "KEPT-S", ("t_s#1", "message"): b, ("t_s#2", "finding"): b,
-                                       (f"{mech}#1", "finding"): b, (f"{mech}#2", "message"): b,
-                                       (f"{mech}#2", "location"): "KEPT-M"})
-                self.assertNotIn("STATUS-SENTINEL", body)
+                self._assert_withheld(*self._body(assessment=assessment, unreadable=False))
+
+    def test_retry_evidence_folded_spellings_of_either_side_never_reach_either_recipient(self):
+        safe = "KEPT-S café ＦＵＬＬ\u200b \x1b[1mbold\x1b[0m checkout-plan.md"
+        for name, leak in (("Check\u200bout-Flow.md", "names checkout-FLOW.md here"),
+                           ("ＣＨＥＣＫＯＵＴ-Flow.md", "x" * 900 + "\nlate Checkout-Fl\u2060ow.md tail"),
+                           ("Checkout-Flow.md", "names \x1b[1mcheckout\x1b[0m－ＦＬＯＷ.md here")):
+            for assessment in (False, True):
+                with self.subTest(name=name, leak=leak[-24:], assessment=assessment):
+                    body, mech = self._body(assessment=assessment, unreadable=False, name=name, leak=leak, safe=safe)
+                    self._assert_withheld(body, mech, safe)
+                    self.assertNotIn(leak[-16:], body)
+
+    def _assert_withheld(self, body: str, mech: str, safe: str = "KEPT-S") -> None:
+        b = fl.WITHHELD_BARRIER
+        self.assertNotIn("checkout-flow", body.casefold())
+        self.assertNotIn("checkout-flow", fold_text(body).casefold())
+        ev = _evidence(body)
+        a = ev["t_a#1"]
+        self.assertEqual((a["fields"]["rule"], a["fields"]["issue"], a["reports"][0][1]), (b, "KEPT-ISSUE", b))
+        self.assertEqual({k: a["observed"][k] for k in ("issue", "location", "repro_detail.inputs",
+                                                        "repro_detail.observed")},
+                         {"issue": b, "location": "a.py:9", "repro_detail.inputs": "KEPT-INPUTS",
+                          "repro_detail.observed": b})
+        got = {(fid, k): ev[fid]["fields"][k] for fid, k in (
+            ("t_h#1", "input"), ("t_h#1", "observed"), ("t_s#1", "issue"), ("t_s#1", "message"),
+            ("t_s#2", "finding"), (f"{mech}#1", "finding"), (f"{mech}#2", "message"), (f"{mech}#2", "location"))}
+        self.assertEqual(got, {("t_h#1", "input"): "KEPT-IN", ("t_h#1", "observed"): b,
+                               ("t_s#1", "issue"): safe, ("t_s#1", "message"): b, ("t_s#2", "finding"): b,
+                               (f"{mech}#1", "finding"): b, (f"{mech}#2", "message"): b,
+                               (f"{mech}#2", "location"): "KEPT-M"})
+        self.assertNotIn("STATUS-SENTINEL", body)
 
     def test_retry_evidence_an_unreadable_listing_withholds_every_report_text_on_either_recipient(self):
         for assessment in (False, True):

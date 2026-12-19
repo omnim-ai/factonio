@@ -271,9 +271,9 @@ class TestRetryEvidenceSeverityProjection(unittest.TestCase):
 NAME = "Secret-Login.MD"
 
 
-def restricted_board() -> tuple[list[dict[str, Any]], dict[str, Any], list[Any]]:
-    """Every lane mentions the restricted basename in one field (any case) beside an unrelated safe field."""
-    leak = "see secret-login.md here"
+def restricted_board(leak: str = "see secret-login.md here", safe: str = "KEPT-S"
+                     ) -> tuple[list[dict[str, Any]], dict[str, Any], list[Any]]:
+    """Every lane mentions the restricted basename in one field (any case) beside an unrelated ``safe`` field."""
     code = {**CODE, "issue": leak, "location": "a.py:9", "repro_detail": {"mode": "checkout", "inputs": "KEPT-IN",
                                                                           "observed": leak}}
     tasks = [card("t_b1", "build", 100), card("t_a", "code", 101), card("t_h", "behavior", 102),
@@ -282,10 +282,10 @@ def restricted_board() -> tuple[list[dict[str, Any]], dict[str, Any], list[Any]]
              card("t_h2", "behavior", 107, "- Prior findings: `t_h#1`=code/blocking\n"
                   f"{rounds.PRIOR_SOURCES_LABEL} `t_h#1`=`6`@`{SHA1}`\n")]
     runs = {"t_a": [ran(5, "reject", [code], 105, head_sha=SHA1),
-                    ran(9, "reject", [{**CODE, "rule": "SECRET-LOGIN.md rule"}], 110, head_sha=SHA1)],
+                    ran(9, "reject", [{**CODE, "rule": f"{leak} rule"}], 110, head_sha=SHA1)],
             "t_h": [ran(6, "reject", [{"rule": "r", "kind": "code", "input": "POST /x", "observed": leak,
                                        "expected": "200"}], 106, head_sha=SHA1)],
-            "t_s": [ran(7, "reject", [{"issue": "KEPT-S", "message": leak}, leak])],
+            "t_s": [ran(7, "reject", [{"issue": safe, "message": leak}, leak])],
             "t_c": [ran(11, "reject", [], 107, prior_findings=[{"id": "t_a#1", "status": "open", "evidence": leak}])],
             "t_h2": [ran(12, "pass", [], 108, prior_findings=[{"id": "t_h#1", "status": "fixed",
                                                                "evidence": "STATUS-SENTINEL"}])]}
@@ -299,7 +299,22 @@ class TestRetryEvidenceRestrictedNames(unittest.TestCase):
     """The casefolded restricted-name rule withholds correction-bound text of every lane; unrelated fields stay."""
 
     def test_retry_evidence_restricted_names_are_withheld_in_every_lane_and_projection(self):
-        led = fl.build_findings_ledger(*restricted_board(), unit="u1", restricted_names=[NAME])
+        self._assert_withheld(fl.build_findings_ledger(*restricted_board(), unit="u1", restricted_names=[NAME]))
+
+    def test_retry_evidence_every_folded_spelling_of_either_side_is_withheld_and_safe_text_kept_verbatim(self):
+        safe = "KEPT-S café ＦＵＬＬ\u200b \x1b[1mbold\x1b[0m secret-logout.md"
+        for name, leak in (("Secret-Lo\u200bgin.MD", "see SECRET-LOGIN.md here"),
+                           ("ＳＥＣＲＥＴ-Login.md", "see secret-login.md here"),
+                           ("\x1b[4mSecret-Login\x1b[0m.md", "see secret-login.md here"),
+                           (NAME, "see secret-lo\u200bgin.md here"), (NAME, "see ＳＥＣＲＥＴ－ＬＯＧＩＮ．ｍｄ here"),
+                           (NAME, "see \x1b[1msecret-login\x1b[0m.md here"),
+                           (NAME, "x" * 900 + "\nlate Secret-Lo\u2060gin.md tail")):
+            with self.subTest(name=name, leak=leak[-30:]):
+                led = fl.build_findings_ledger(*restricted_board(leak, safe), unit="u1", restricted_names=[name])
+                self._assert_withheld(led, safe)
+                self.assertNotIn(leak[-20:], fl.render_findings_ledger(led, retry_number=1, max_retries=3))
+
+    def _assert_withheld(self, led: dict[str, Any], safe: str = "KEPT-S") -> None:
         e = {x["id"]: x for x in led["entries"]}
         self.assertEqual((e["t_a#1"]["rule"], e["t_a#1"]["evidence"]["location"]), (B, "a.py:1"))  # the rerun's rule
         seen = e["t_a#1"]["status_reports"][0]
@@ -309,7 +324,7 @@ class TestRetryEvidenceRestrictedNames(unittest.TestCase):
         self.assertEqual((e["t_h#1"]["evidence"]["observed"], e["t_h#1"]["status_reports"][0]["evidence"]),
                          (B, fl.WITHHELD_BEHAVIOR_STATUS))
         self.assertEqual((e["t_s#1"]["evidence"]["message"], e["t_s#1"]["evidence"]["issue"], e["t_s#2"]["evidence"]
-                          ["finding"]), (B, "KEPT-S", B))
+                          ["finding"]), (B, safe, B))
         self.assertEqual((e["d_1#1"]["evidence"]["finding"], e["d_1#2"]["evidence"]["message"],
                           e["d_1#2"]["evidence"]["location"]), (B, B, "KEPT-M"))
         text = fl.render_findings_ledger(led, retry_number=1, max_retries=3)

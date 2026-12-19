@@ -754,25 +754,45 @@ def _strings(value: Any) -> Iterator[str]:
             stack += current
 
 
+def _readings(text: str) -> frozenset[str]:
+    """The nonempty casefolded readings a restricted name is matched on: raw, `fold_text` and `fold_text_plain` (so a
+    zero-width, full-width or ANSI-formatted spelling on either side still matches); used only for matching."""
+    if text.isascii() and text.isprintable():  # all three readings are the casefold
+        return frozenset({text.strip().casefold()} - {""})
+    raw = (text, fold_text(text), fold_text_plain(text))
+    return frozenset(r.strip().casefold() for r in raw) - {""}
+
+
+def _name_readings(name: str) -> frozenset[str]:
+    """`_readings` of a restricted basename, none when it is only controls or invisible characters (e.g. the ESC an
+    ANSI sequence leaves at a token boundary), which would otherwise match unrelated text."""
+    return _readings(name) if fold_text(name).strip() else frozenset()
+
+
 def hidden_names(item: Any, restricted_names: Any) -> Optional[frozenset[str]]:
-    """Casefolded basenames text from ``item`` must never show: ``restricted_names`` (the restricted scenario files)
-    plus the last segment of every holdout path anywhere in ``item``; ``None`` (withhold everything) when
-    ``restricted_names`` is not a list of strings (an unreadable listing)."""
+    """Every casefolded reading (`_readings`) of the basenames text from ``item`` must never show: ``restricted_names``
+    (the restricted scenario files) plus the last segment of every holdout path anywhere in ``item``; ``None``
+    (withhold everything) when ``restricted_names`` is not a list of strings (an unreadable listing)."""
     if not isinstance(restricted_names, (list, tuple, set, frozenset)) \
             or not all(isinstance(n, str) for n in restricted_names):
         return None
-    names = {n.strip().casefold() for n in restricted_names}
-    for token in (t for text in _strings(item) for t in _PATH_TOKEN_RE.findall(text)):
+    names = {r for n in restricted_names for r in _name_readings(n)}
+    for token in (t for text in _strings(item) for r in _readings(text) for t in _PATH_TOKEN_RE.findall(r)):
         if contains_holdout_reference(token):
-            names.add(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1].casefold())
-    return frozenset(n for n in names if n and not contains_holdout_reference(n))
+            names |= _name_readings(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1])
+    return frozenset(n for n in names if not contains_holdout_reference(n))
 
 
 def barrier_text(text: str, hidden: Optional[Collection[str]] = ()) -> str:
-    """``text`` in full: withheld when it mentions a holdout or contains a casefolded ``hidden`` name (``None``:
-    always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is `WITHHELD_SENSITIVE`."""
-    if hidden is None or contains_holdout_reference(text) or any(name in text.casefold() for name in hidden):
+    """``text`` in full: withheld when it mentions a holdout or any reading (`_readings`) of it contains a ``hidden``
+    name (``None``: always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is
+    `WITHHELD_SENSITIVE`."""
+    if hidden is None or contains_holdout_reference(text):
         return WITHHELD_BARRIER
+    if hidden:
+        readings = _readings(text)
+        if any(name in reading for reading in readings for name in hidden):
+            return WITHHELD_BARRIER
     return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
 
 

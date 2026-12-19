@@ -126,6 +126,24 @@ class TestVocabulary(unittest.TestCase):
                 self.assertIsNone(hidden_names(item, listing))
         self.assertEqual(hidden_names("plain", ()), frozenset())
 
+    def test_restricted_names_match_every_folded_reading_of_either_side(self):
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W, barrier_text, \
+            hidden_names
+
+        listed = ("Login.md", "Lo\u200bgin.md", "ＬＯＧＩＮ.md", "\x1b[1mLogin\x1b[0m.md", " LOGIN.MD ")
+        derived = ("see holdout/u1/Login.md", "see holdout／u1／Ｌogin.md", "see holdout/u1/\x1b[1mLo\u200bgin.md\x1b[0m")
+        fields = ("see login.md", "see LO\u200bGIN.md", "see ＬＯＧＩＮ．ｍｄ", "see \x1b[31mlog\x1b[0min.md",
+                  "see lo\x1b]8;;\x07gin.md", "x" * 900 + "\nlate Lo\u2060gin.MD tail")
+        safe = ("café naïve ＦＵＬＬ\u200b \x1b[1mbold\x1b[0m login-other.md ok", "logi n.md and log.md\tkept")
+        for hidden in [hidden_names({}, [n]) for n in listed] + [hidden_names(d, []) for d in derived]:
+            with self.subTest(hidden=hidden):
+                self.assertIn("login.md", hidden or ())
+                self.assertEqual([barrier_text(f, hidden) for f in fields], [B] * len(fields))
+                self.assertEqual([barrier_text(s, hidden) for s in safe], list(safe))  # verbatim, never folded
+                self.assertEqual(barrier_text("ok /home/me/x \u200b", hidden), f"ok {W}")  # redaction kept
+        self.assertEqual(hidden_names("holdout/u1/\x1b[1mA.md", ["\u200b", "\x1b"]), frozenset({"a.md", "u1"}))
+        self.assertEqual([barrier_text(f, None) for f in safe], [B, B])  # an unreadable listing withholds all
+
     def test_gate_loosening_hint_scrub(self):
         from factonio.foundation.vocabulary import norm_token_text, scrub_loosening_hints
 
