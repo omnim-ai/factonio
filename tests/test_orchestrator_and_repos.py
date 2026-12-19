@@ -24,6 +24,17 @@ from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_st
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
+
+def retire(res: dict) -> None:
+    """Archive a round's Cards: the next identical Verify request then starts a fresh one (#583)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        for card in res["spawned_cards"]:
+            assert kb.archive_task(conn, card), card
+
+
 class TestOrchestratorAndRepos(unittest.TestCase):
     def test_normalize_repo(self):
         from factonio.repos import normalize_repo
@@ -479,6 +490,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
             self.assertNotIn("acceptance_contract", ev)
             base_bb = self._bodies(baseline)[1][0]
+            retire(baseline)
             cases = {
                 "empty": lambda: path.write_text("", encoding="utf-8"),
                 "whitespace": lambda: path.write_text(" \n\t\n", encoding="utf-8"),
@@ -491,6 +503,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     make()
                     try:
                         ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
+                        retire(ver)
                         self.assertNotIn("acceptance_path", ver)
                         self.assertEqual(set(ver), set(baseline))
                         bb = self._bodies(ver)[1][0]

@@ -13,12 +13,21 @@ It also holds the receipt / CI pre-gate / registry and real-git feature-branch b
 from __future__ import annotations
 
 import json
+import unittest
 from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
 from tests._env import write_spec
-from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _make_repo, _write, approve_test_repo
+from tests._harness_fixtures import (
+    _commit_all,
+    _git,
+    _harnessed_repo,
+    _make_repo,
+    _write,
+    approve_test_repo,
+    start_approval_stub,
+)
 
 SHA = "a" * 40
 HOOKS = [
@@ -70,9 +79,16 @@ def skipped_mechanical_verify(repo_spec: str, workstream: str, pr_number: Option
     return {
         "ok": True, "status": "skipped", "mechanical_verify_status": "skipped", "decision_id": None, "receipt": None,
         "reused": False, "reasons": [], "public_errors": [],
-        "verification_mode": None, "workstream": workstream, "pr_number": pr_number, "head_sha": kwargs.get("head_sha"),
+        "verification_mode": None, "workstream": workstream, "pr_number": pr_number,
+        "head_sha": kwargs.get("head_sha") or (None if pr_number is None else LEGACY_HEAD_SHA),
         "gate_verify_on_ci": kwargs.get("gate_verify_on_ci"),
+        **({} if pr_number is None else {"base_branch": "main"}),
     }
+
+
+# A legacy suite has no forge. As the real gate does, its stub pins a Change's base branch (`main`) and, when the
+# request does not, its head; a base it cannot read reads as `LEGACY_BASE_SHA`.
+LEGACY_HEAD_SHA, LEGACY_BASE_SHA = "d" * 40, "e" * 40
 
 
 _ACTIVE: list[Any] = []
@@ -80,14 +96,37 @@ _ACTIVE: list[Any] = []
 
 def start_legacy_gate_stub() -> None:
     """``setUpModule`` for a legacy suite: Mechanical Verification reports ``skipped`` (no receipt, no stamp)."""
-    patcher = mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify)
+    for patcher in (mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify),
+                    forge_base()):
+        patcher.start()
+        _ACTIVE.append(patcher)
+
+
+def forge_base() -> Any:
+    """Patch the live base read of a Verify request whose forge a test fakes (`_legacy_base`)."""
+    return mock.patch("factonio.orchestrator.verify_reuse.mv_current_base", side_effect=_legacy_base)
+
+
+def start_forge_suite() -> None:
+    """``setUpModule`` of a suite faking its Changes' forge: `forge_base` and `start_approval_stub` module-wide."""
+    patcher = forge_base()
     patcher.start()
-    _ACTIVE.append(patcher)
+    unittest.addModuleCleanup(patcher.stop)
+    start_approval_stub()
+
+
+def _legacy_base(t: dict[str, Any]) -> Optional[str]:
+    """`mv_current_base` of a legacy suite: the real read, else (no forge, or a local base the stubbed gate never
+    required to exist) `LEGACY_BASE_SHA`."""
+    from factonio.orchestrator.mechanical_verify import mv_current_base
+
+    return mv_current_base(t) or LEGACY_BASE_SHA
 
 
 def stop_legacy_gate_stub() -> None:
     """``tearDownModule`` counterpart of `start_legacy_gate_stub`."""
-    _ACTIVE.pop().stop()
+    for _ in range(2):
+        _ACTIVE.pop().stop()
 
 
 WORKSTREAM = "t-mv"

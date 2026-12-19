@@ -1017,18 +1017,26 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
             _supersede("t-la", head_sha=SHA.upper())
             self._assert_counts(passed=1)
 
-    def test_pr_fast_path_without_a_full_head_sha_keeps_the_blackbox_card(self):
+    def test_pr_fast_path_without_a_full_head_sha_earns_no_round(self):
+        """A Change the gate cannot pin to a full head has no round identity: Verify refuses with ``state_unknown``
+        (#583), so neither the fast path nor any Card is earned."""
+        from factonio.foundation.store_kanban import CardStateUnknown
         from factonio.orchestrator import spawn_verification_pair
+        from tests._mechanical_verify import skipped_mechanical_verify
         from tests._repo_fixtures import _register
         from tests.test_verify_panel import _task_count
 
+        def unpinned(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {**skipped_mechanical_verify(*args, **kwargs), "head_sha": kwargs.get("head_sha")}
+
         for label, head in (("missing", None), ("abbreviated", "c" * 12)):
-            with self.subTest(label), isolated_hermes_home(stores=True) as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home, \
+                    mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=unpinned):
                 _register(home)
                 write_spec("t-la")
-                res = spawn_verification_pair("acme/svc", "t-la", 5, head_sha=head, fast_path=_eligible_fast_path())
-                self.assertEqual((res["blackbox_mode"], _task_count()), ("full", 2))
-                self.assertIsNotNone(res["verify_behavior_task_id"])
+                with self.assertRaisesRegex(CardStateUnknown, "could not be fully resolved"):
+                    spawn_verification_pair("acme/svc", "t-la", 5, head_sha=head, fast_path=_eligible_fast_path())
+                self.assertEqual(_task_count(), 0)
 
     def test_diff_card_expected_head_stamp_is_parsed_strictly(self):
         from factonio.metrics import _card_expected_head

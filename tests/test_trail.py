@@ -21,6 +21,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
+from tests._mechanical_verify import forge_base, skipped_mechanical_verify
 from tests._repo_fixtures import auto_policy_gate
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -381,8 +382,11 @@ class TestAutomaticTransitions(unittest.TestCase):
 
             design = spawn_design_card("acme/sample", workstream, provider="hermes", parents=[started["task_id"]])
             impl = spawn_build_card("acme/sample", workstream, "Idempotency keys", "Dedupe by delivery id")
-            ver = spawn_verification_pair("acme/sample", workstream, 21, impl_card_id=impl["task_id"], head_sha="abc1234def",
-                                          pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
+            # A full head identifies the round (#583); the gate stays `skipped` (no receipt) as for this mock checkout.
+            with forge_base(), mock.patch("factonio.orchestrator.run_mechanical_verify",
+                                          side_effect=skipped_mechanical_verify):
+                ver = spawn_verification_pair("acme/sample", workstream, 21, impl_card_id=impl["task_id"],
+                                              head_sha="abc1234def" * 4)
             spawn_design_card("acme/sample", workstream, provider="off")
 
             rows = list(reversed(trail.query_decisions(workstream=workstream)))

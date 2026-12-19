@@ -1332,7 +1332,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             self.assertNotIn("verification_mode", res)
             self.assertNotIn("## Verification Mode", diff.body)
             self.assertNotIn("## Behavior Check Execution", bb.body)
-        # A fresh round in its own home: the PR's unresolvable base never reuses (nor duplicates) a live one.
+        # A fresh round in its own home: the same home would reuse its identical live round (#583).
         with isolated_hermes_home(stores=True) as other:
             res_none, diff_none, bb_none = self._spawn(other, fast_path=None)
             self.assertNotIn("verification_mode", res_none)

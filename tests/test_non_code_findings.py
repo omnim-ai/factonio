@@ -15,7 +15,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
-from tests._mechanical_verify import skipped_mechanical_verify  # noqa: E402
+from tests._mechanical_verify import forge_base, skipped_mechanical_verify  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
     NC_SCENARIO, REPO, WS, _bodies, _register, _seed, card, nc_first_round, nc_reverified, run, status,
 )
@@ -37,7 +37,7 @@ def _log_fix(tools: dict[str, Any], *tokens: str, fix: str = "rewrote the scenar
 class TestBuildRefusal(unittest.TestCase):
     def test_a_retry_with_only_non_code_findings_is_refused_and_verify_still_runs(self):
         tools = _tools()
-        with isolated_hermes_home() as home, \
+        with isolated_hermes_home() as home, forge_base(), \
                 mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify):
             _register(home, max_retries=3)
             _seed(*nc_first_round())
@@ -88,7 +88,7 @@ class TestVerifyRefusal(unittest.TestCase):
     def test_a_recurrence_refuses_verify_until_its_exact_token_has_a_fix_record(self):
         tools = _tools()
         gate = mock.Mock(side_effect=skipped_mechanical_verify)
-        with isolated_hermes_home() as home, mock.patch("factonio.orchestrator.run_mechanical_verify", gate):
+        with isolated_hermes_home() as home, forge_base(), mock.patch("factonio.orchestrator.run_mechanical_verify", gate):
             _register(home)
             _seed(*nc_reverified("open"))
             before = set(_bodies())

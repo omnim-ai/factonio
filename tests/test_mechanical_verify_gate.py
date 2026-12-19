@@ -25,7 +25,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.verification import formal as fv
 from factonio.foundation import vocabulary
-from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _rendezvous_repo, _write, start_approval_stub
+from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _rendezvous_repo, _write
 from tests._mechanical_verify import (
     FORMAL,
     MECHANICAL_CHECKS,
@@ -37,11 +37,11 @@ from tests._mechanical_verify import (
     _register,
     _register_repo,
     _store,
+    start_forge_suite,
 )
-from tests._repo_fixtures import SHA as PR_SHA
-from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
+from tests._repo_fixtures import SHA as PR_SHA, TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
 
-setUpModule = start_approval_stub
+setUpModule = start_forge_suite
 
 OTHER_SHA = "b" * 40
 GREEN_GATE: dict[str, Any] = {

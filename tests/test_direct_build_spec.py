@@ -9,7 +9,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._mechanical_verify import _feature_repo, _register_repo
+from tests._mechanical_verify import _feature_repo, _register_repo, forge_base
 from tests._repo_fixtures import TWO_VENDORS, _cli, _complete, _get_task, _task_count, _tools, _trail_rows
 
 
@@ -218,7 +218,8 @@ class TestVerifyLinkPreflight(unittest.TestCase):
                 spawn_verification_pair("acme/svc", ws, 7, head_sha=head, pr_gate_fn=_green(head))
             self.assertEqual(_task_count(), before)
             spec_file_path(ws).write_text("## Goals and acceptance criteria\n- Keep rows.\n", encoding="utf-8")
-            res = spawn_verification_pair("acme/svc", ws, 7, head_sha=head, pr_gate_fn=_green(head))
+            with forge_base():
+                res = spawn_verification_pair("acme/svc", ws, 7, head_sha=head, pr_gate_fn=_green(head))
             self.assertTrue(res["ok"], res)
             self.assertIn(f"Acceptance Contract: `{acceptance_file_path(ws)}`",
                           _get_task(res["verify_behavior_task_id"]).body)

@@ -317,12 +317,12 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
 
     def test_spawn_seams_reach_start_design_build_and_verify(self):
         from factonio import orchestrator
-        from tests._mechanical_verify import skipped_mechanical_verify
+        from tests._mechanical_verify import forge_base, skipped_mechanical_verify
         from tests.test_verify_panel import _register
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
-            with mock.patch("factonio.orchestrator.auto_subscribe_task", return_value=True) as sub, \
+            with mock.patch("factonio.orchestrator.auto_subscribe_task", return_value=True) as sub, forge_base(), \
                     mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify) as gate, \
                     mock.patch.object(orchestrator, "_format_impl_verification_contract", return_value="") as contract:
                 started = orchestrator.start_workstream("acme/svc", "req", session_id="s")
