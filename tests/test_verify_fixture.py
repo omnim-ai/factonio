@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 import select
@@ -19,10 +20,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Any, Iterator, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, profile_free_temp_root
 
@@ -270,15 +273,75 @@ def _port_closed(ready: dict[str, Any]) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) != 0
 
 
-class TestSession(unittest.TestCase):
-    def test_help_documents_startup_requests_refusals_and_cleanup(self):
-        res = subprocess.run([sys.executable, "-B", str(TOOL), "--help"], capture_output=True, text=True, timeout=60,
-                             check=False)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        for needle in ("--workstream verify-demo --workstream verify-second", "base_url", "header_file", "cards",
-                       "curl -q --noproxy '*' -si -H \"@$H\" \"$B/status\"", "401", "403, owner-only", "--parent",
-                       "paused\": false", "start_workstream", "Ctrl-C", "removed", "unsafe"):
-            self.assertIn(needle, res.stdout)
+class _Stdout(io.StringIO):
+    """Captured stdout that signals once the first complete line (the ready record) is written."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.line = threading.Event()
+
+    def write(self, text: str) -> int:
+        n = super().write(text)
+        if "\n" in self.getvalue():
+            self.line.set()
+        return n
+
+
+@contextlib.contextmanager
+def _process_state(env: dict[str, str]) -> Iterator[None]:
+    """Run `main` in this process under ``env``, then restore everything it changes (environment, sys.path, cwd,
+    signal handlers and the cached temp dir)."""
+    saved = (dict(os.environ), list(sys.path), os.getcwd(), tempfile.tempdir)
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    os.environ.clear()
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved[0])
+        sys.path[:] = saved[1]
+        os.chdir(saved[2])
+        tempfile.tempdir = saved[3]
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+def _main_in_process(env: dict[str, str], args: list[str], during: Any = None) -> tuple[int, Optional[dict], str]:
+    """``vf.main(args)`` in this process: once the ready record is printed, ``during(ready)`` runs on a helper thread,
+    which then sends this process SIGTERM. Returns the exit code, the ready record (None if never ready) and stderr."""
+    out, err, seen, failures = _Stdout(), io.StringIO(), {}, []
+    returned = threading.Event()
+
+    def drive() -> None:
+        while not out.line.wait(0.05):
+            if returned.is_set():
+                return
+        try:
+            seen["ready"] = json.loads(out.getvalue())
+            if during is not None:
+                during(seen["ready"])
+        except BaseException as exc:  # re-raised on the main thread after teardown
+            failures.append(exc)
+        finally:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    helper = threading.Thread(target=drive, name="verify-fixture-test-driver", daemon=True)
+    with _process_state(env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        helper.start()
+        try:
+            code = vf.main(args)
+        finally:
+            returned.set()
+            helper.join(60)
+    if failures:
+        raise failures[0]
+    return code, seen.get("ready"), err.getvalue()
+
+
+class _SessionChecks:
+    assertEqual: Any
+    assertIn: Any
 
     def _assert_populated(self, ready: dict[str, Any], names: list[str]) -> None:
         self.assertEqual(sorted(ready["cards"]), sorted(names))
@@ -298,6 +361,81 @@ class TestSession(unittest.TestCase):
             self.assertEqual(status, 403, body)
             self.assertIn("owner-only", body["detail"])
         self.assertEqual(_snapshot(ready, ws), before)
+
+
+class TestInProcess(_SessionChecks, unittest.TestCase):
+    """The same session and refusals driven through `main` in this process, so coverage measures them."""
+
+    def test_main_serves_a_ready_session_and_removes_it_on_sigterm(self):
+        with _tree() as t:
+            before = dict(os.environ)
+            code, ready, err = _main_in_process(
+                t["env"], ["--workstream", "verify-demo", "--workstream", "verify-second", "--parent", str(t["parent"])],
+                during=lambda ready: (self._assert_populated(ready, ["verify-demo", "verify-second"]),
+                                      self._assert_owner_only(ready, "verify-second"),
+                                      self.assertEqual(_call(ready, "/status", header=None)[0], 401),
+                                      self.assertEqual(_call(ready, "/doctor")[0], 404)))
+            self.assertEqual((code, err), (0, ""))
+            assert ready is not None
+            self.assertEqual(Path(ready["home"]).parent.parent.resolve(), t["parent"].resolve())
+            self.assertFalse(os.path.lexists(Path(ready["home"]).parent))
+            self.assertTrue(_port_closed(ready))
+            self.assertEqual(list(t["parent"].iterdir()), [])
+            self.assertEqual(dict(os.environ), before)
+
+    def test_main_refusals_and_failed_setup_exit_without_side_effects(self):
+        with _tree() as t:
+            env, live = t["env"], t["live"]
+            for case_env, args, want, needle in (
+                (env, ["--parent", str(t["base"] / "alias" / "profiles")], 2, "unsafe"),
+                (env, ["--parent", str(t["parent"]), "--workstream", "a", "--workstream", "a"], 2, "duplicate"),
+                ({**env, "HERMES_DELEGATED_CHILD_CONTEXT": "1"}, ["--parent", str(t["parent"])], 1, "setup failed"),
+            ):
+                with self.subTest(args=args):
+                    code, ready, err = _main_in_process(case_env, args)
+                    self.assertEqual((code, ready), (want, None), err)
+                    self.assertIn(needle, err)
+                    self.assertEqual(list(t["parent"].iterdir()), [])
+                    self.assertEqual(sorted(p.name for p in live.iterdir()), ["kanban.db", "plugin-data", "profiles"])
+
+    def test_readiness_refuses_every_unobservable_read(self):
+        cards = {"w": "t_1"}
+        good = {
+            "/status": (200, {"ok": True}), "/v2/workstreams": (200, {"workstreams": [{"workstream": "w"}]}),
+            "/cards?workstream=w": (200, {"cards": [{"id": "t_1", "status": "ready"}]}),
+            "/trail?workstream=w": (200, {"decisions": [{"decision": "start_workstream"}]}),
+            "/v2/workstreams/w": (200, {"paused": False}),
+        }
+
+        def fake(replies: dict[str, Any]) -> Any:
+            return lambda base, path, header=None, body=None: (401, None) if header is None else replies[path]
+
+        with mock.patch.object(vf, "fetch", fake(good)):
+            vf.check_ready("b", "h", cards)
+        for path, reply, needle in (
+            ("/status", (200, {"ok": "yes"}), "GET /status returned 200"),
+            ("/v2/workstreams", (500, None), "exactly the seeded"),
+            ("/cards?workstream=w", (200, {"cards": []}), "GET /cards returned 200"),
+            ("/trail?workstream=w", (403, {}), "GET /trail returned 403"),
+            ("/v2/workstreams/w", (200, {"paused": True}), "without paused: false"),
+        ):
+            with self.subTest(path=path), mock.patch.object(vf, "fetch", fake({**good, path: reply})):
+                with self.assertRaisesRegex(vf.SetupError, needle):
+                    vf.check_ready("b", "h", cards)
+        with mock.patch.object(vf, "fetch", lambda *a, **k: (200, {"ok": True})):
+            with self.assertRaisesRegex(vf.SetupError, "without its header"):
+                vf.check_ready("b", "h", cards)
+
+
+class TestSession(_SessionChecks, unittest.TestCase):
+    def test_help_documents_startup_requests_refusals_and_cleanup(self):
+        res = subprocess.run([sys.executable, "-B", str(TOOL), "--help"], capture_output=True, text=True, timeout=60,
+                             check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for needle in ("--workstream verify-demo --workstream verify-second", "base_url", "header_file", "cards",
+                       "curl -q --noproxy '*' -si -H \"@$H\" \"$B/status\"", "401", "403, owner-only", "--parent",
+                       "paused\": false", "start_workstream", "Ctrl-C", "removed", "unsafe"):
+            self.assertIn(needle, res.stdout)
 
     def test_concurrent_sessions_serve_populated_isolated_worker_reads_then_tear_down(self):
         with _tree() as t:
