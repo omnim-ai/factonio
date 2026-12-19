@@ -5,7 +5,7 @@
 import { describe, expect, jest, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions, QueryClient } from '@hermes/plugin-sdk'
 import type { Mounted } from './harness'
-import { find, fire, makeStorage, mountAreas, setLocation } from './harness'
+import { find, fire, makeStorage, mountAreas, normText, setLocation } from './harness'
 import type { Phase, Rec } from './ciFixture'
 import { HEAD, RUNNING, S, STATUS, Server, T0, WS, ciClockPerTest, flush, hostCache, inspector, mountInspector, mountRail, passing, rail, scoped, settle, unitOf, until } from './ciFixture'
 
@@ -94,6 +94,27 @@ describe('CI freshness identity', () => {
           .toEqual([['CI unconfirmed', 'Observation time unknown.', null], true, pane === 'inspector' ? [0] : []])
         m.unmount()
       }
+    })
+
+    test(`${pane}: the served Refresh gate posts its pinned request once; while outstanding it reads Refreshing gate…, stays focusable and ignores repeats`, async () => {
+      const s = new Server([])
+      s.manual = true
+      const { m } = await mount(pane, s)
+      const button = () => find(m.render(), n => n.type === 'button' && n.props['data-action'] === 'run' && normText(n).startsWith('Refresh'))
+      const before = button()
+      expect(before === null ? null : [normText(before.node), before.node.props['disabled'], before.node.props['aria-disabled']]).toEqual(['Refresh gate', undefined, undefined])
+      fire(before)
+      await settle(m)
+      const busy = button()
+      expect(busy === null ? null : [normText(busy.node), busy.node.props['disabled'], busy.node.props['aria-disabled'], busy.node.props['aria-busy']])
+        .toEqual(['Refreshing gate\u2026', undefined, 'true', 'true'])
+      fire(busy)
+      await settle(m)
+      expect(s.manualPosts).toEqual([{ expected_head_sha: HEAD, workstream: WS, confirmed: true }])
+      s.settleManual()
+      await settle(m)
+      const after = button()
+      expect([after === null ? null : normText(after.node), s.manualPosts.length, scoped(s).filter(p => p.at >= DEADLINE).length]).toEqual(['Refresh gate', 1, 0])
     })
 
     test(`${pane}: historical gate facts name the snapshot's observed head, never the Unit's; none when the server records none`, async () => {

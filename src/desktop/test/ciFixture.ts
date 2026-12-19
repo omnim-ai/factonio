@@ -46,6 +46,11 @@ export const wsOf = (units: Rec[]): Rec => ({ workstream: WS, title: 'CI freshne
   framing: { define: 'done', design: 'done' }, planned_units: 1, done_units: 0, running_count: 0, needs_you_count: 0, active: true, audit_count: 0, latest_activity_ms: T0, created_ms: T0,
   version: 'v', human_decision_count: 0, framing_steps: [], paused: false, units })
 
+/** #7's served manual Merge Gate refresh (`projections.actions.refresh_gate_action`). */
+export const REFRESH_GATE = { kind: 'refresh_gate', label: 'Refresh gate', consequence_label: 'Re-reads the CI and review state of change 7 from the forge.', enabled: true,
+  disabled_reason: null, method: 'POST', endpoint: '/changes/acme-runner/7/refresh-gate', pins: { expected_head_sha: HEAD, workstream: WS }, inputs: [], confirmation: 'none',
+  accepts_idempotency_key: false }
+
 /** A fake backend: a due scoped POST advances `phases`; `post` may hold or reject it. GETs are counted, never advance. */
 export class Server {
   phase: Phase = RUNNING
@@ -59,16 +64,32 @@ export class Server {
   legacy = false
   /** Due scoped requests answer these in turn (a rejection or a 202 body) without a new observation. */
   replies: ('reject' | Rec)[] = []
+  /** With `manual`, the detail serves #7's pinned `refresh_gate` action; its POSTs land in `manualPosts` and settle
+   * (successfully, changing nothing) when `settleManual` is called. */
+  manual = false
+  manualPosts: unknown[] = []
+  settleManual: () => void = () => undefined
   constructor(readonly steps: ((at: number) => Phase)[] = [unavailable, passing]) {}
   rest = (path: string, o?: PluginRestOptions): unknown => {
     if (path === '/status') return STATUS
     if (path.startsWith('/v2/meta/taxonomy')) return TAXONOMY
     if (path.startsWith('/v2/events')) return { cursor: 'c1', reset: false, events: [] }  // a live, quiet feed
-    if (o?.method === 'POST') return this.post(o.body)
-    if (path.startsWith('/v2/workstreams/')) { this.gets++; return { ...wsOf([unitOf(this.detailPhase ?? this.phase, this.legacy, this.head)]), arenas: [], actions: [], framing_cards: [], pause: null } }
+    if (o?.method === 'POST') return path === REFRESH_GATE.endpoint ? this.manualPost(o.body) : this.post(o.body)
+    if (path.startsWith('/v2/workstreams/')) return this.detail()
     if (path.startsWith('/v2/workstreams')) return { scope: 'session', next_cursor: null, has_more: false, total_count: 1, counts: {}, workstreams: [wsOf([unitOf(this.phase, this.legacy, this.head)])] }
     if (path.startsWith('/v2/inbox')) return { scope: 'session', version: 'i', summary: { need_you_count: 0, running_count: 0, preview: [] }, items: [] }
     return {}
+  }
+
+  private detail(): Rec {
+    this.gets++
+    const unit = { ...unitOf(this.detailPhase ?? this.phase, this.legacy, this.head), actions: this.manual ? [{ ...REFRESH_GATE, pins: { ...REFRESH_GATE.pins, expected_head_sha: this.head } }] : [] }
+    return { ...wsOf([unit]), arenas: [], actions: [], framing_cards: [], pause: null }
+  }
+
+  private manualPost(body: unknown): Promise<unknown> {
+    this.manualPosts.push(body)
+    return new Promise(resolve => { this.settleManual = () => resolve({ ok: true, snapshot: { ok: true, head_sha: this.head }, head_sha_matches: true }) })
   }
 
   private post(body: unknown): Promise<unknown> {

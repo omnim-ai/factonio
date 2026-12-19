@@ -49,7 +49,7 @@ export const STYLES = `
 .fc2-spine { display: inline-flex; align-items: center; gap: 3px; flex: none; }
 .fc2-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; min-width: 28px; padding: 3px 10px; flex: none; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); font-weight: 500; line-height: 20px; white-space: nowrap; cursor: pointer; user-select: none; transition: background-color var(--fc2-dur) var(--fc2-ease), border-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-btn:hover:not(:disabled) { background: var(--fc2-bg-2); }
-.fc2-btn:disabled { opacity: .55; cursor: default; }
+.fc2-btn:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: default; }
 .fc2-btn--pri { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
 .fc2-btn--pri:hover:not(:disabled) { background: var(--fc2-fg-0); opacity: .9; }
 .fc2-btn--sm { min-height: 24px; min-width: 24px; padding: 1px 8px; font-size: var(--fc2-t12); line-height: 16px; }
