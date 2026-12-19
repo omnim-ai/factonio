@@ -9973,7 +9973,7 @@ function serverField(message, rows) {
 
 // src/desktop/views/repos/ReviewerForm.tsx
 import { jsx as jsx35, jsxs as jsxs28 } from "react/jsx-runtime";
-var EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+var EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 var ROLE_HELP = { required: "Publish and landing wait for its Verdict.", advisory: "Its Verdict is shown and never waited for." };
 var ID_HELP = "Lowercase letters, digits and hyphens. It cannot be changed later.";
 var BRIEF_HELP = "What this reviewer checks and when it rejects, in plain words. Up to 8,000 characters.";

@@ -285,7 +285,7 @@ class TestReasoningEffort(unittest.TestCase):
                     ["high"], {"level": "high"}, b"high"):
             with self.subTest(bad=bad), self.assertRaises(ValueError) as ctx:
                 normalize_reasoning_effort(bad)
-            self.assertIn("none, minimal, low, medium, high, xhigh, max, ultra", str(ctx.exception))
+            self.assertIn("none, minimal, low, medium, high, xhigh, max, ultra, persistent", str(ctx.exception))
             self.assertNotIn("hgih", str(ctx.exception))
 
     def test_effort_resolves_independently_of_model_and_invalid_stops_the_chain(self):
@@ -305,7 +305,7 @@ class TestReasoningEffort(unittest.TestCase):
             self.assertEqual((verify["model"], verify["reasoning_effort"], verify["reasoning_effort_source"]),
                              ("model-default", None, "invalid"))
             self.assertIn("auxiliary.factonio_verify.reasoning_effort", verify["reasoning_effort_warning"])
-            self.assertIn("xhigh, max, ultra", verify["reasoning_effort_warning"])
+            self.assertIn("xhigh, max, ultra, persistent", verify["reasoning_effort_warning"])
 
             save_repos_store({"acme": {"repo": "acme/api", "path": str(home), "models": {
                 "design": "repo-design",

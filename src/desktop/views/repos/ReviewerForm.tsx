@@ -6,7 +6,7 @@ import { fieldsOf } from './reviewerDraft'
 import type { FieldErrors, ReviewerField, Row } from './reviewerDraft'
 
 /** The levels offered for a chosen model (the `options` precedent of `policyFields.tsx`); `PATCH` validates. */
-export const EFFORTS: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+export const EFFORTS: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 
 const ROLE_HELP: Readonly<Record<string, string>> = { required: 'Publish and landing wait for its Verdict.', advisory: 'Its Verdict is shown and never waited for.' }
 const ID_HELP = 'Lowercase letters, digits and hyphens. It cannot be changed later.'
