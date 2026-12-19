@@ -111,6 +111,37 @@ API = "/api/plugins/factonio"
 PARENT_AT = "2026-12-17T11:00:00Z"
 SHA_A, SHA_B, SHA_C = "a" * 40, "b" * 40, "c" * 40
 CHILD = ("child", 7, "feat/parent")
+CANONICAL = f"https://github.com/{REPO}/pull/7"
+# Every recorded Change URL that is not exactly the registered github.com URL of acme/sample#7.
+_URL_FORMS = {"another host": f"https://other.example/{REPO}/pull/7",
+              "another forge": f"https://gitlab.com/{REPO}/-/merge_requests/7",
+              "mixed-case foreign host": f"https://Other.Example/{REPO}/pull/7",
+              "upper-case foreign host": f"https://OTHER.example/{REPO}/pull/7",
+              "http scheme": f"http://other.example/{REPO}/pull/7",
+              "alternate path": f"https://other.example/{REPO}/pulls/7",
+              "another number": f"https://other.example/{REPO}/pull/8",
+              "upper-case foreign forge": f"https://GITLAB.com/{REPO}/-/merge_requests/7",
+              "unparseable": "not-a-change-url",
+              "registered host in another letter case": f"https://GitHub.com/{REPO}/pull/7",
+              "registered forge, another number": f"https://github.com/{REPO}/pull/8",
+              "registered forge, another repository": "https://github.com/acme/other/pull/7"}
+# ``(handoff fields, publication evidence)`` of each conflict: every URL form, plus a recorded number or repository.
+_CONFLICTS: dict[str, tuple[dict[str, Any], ...]] = {
+    **{name: ({"published_pr": url}, {"url": url}) for name, url in _URL_FORMS.items()},
+    "handoff number": ({"pr_number": 8}, {"change_id": 8}),
+    "handoff repository": ({"repo": "acme/other"}, {"repo": "acme/other"}),
+}
+# ``(child Build handoff, publication rows oldest first)``: ``None`` records the child's Build in another repository
+# (no handoff names #7); ``"conflict"`` / ``"canonical"`` items carry the conflict or the registered identity.
+_PLACEMENTS: dict[str, tuple[Optional[str], tuple[str, ...]]] = {
+    "handoff, correct publication": ("conflict", ("canonical",)),
+    "handoff alone": ("conflict", ()),
+    "older publication, correct handoff and publication": ("canonical", ("conflict", "canonical")),
+    "newer publication, correct handoff and publication": ("canonical", ("canonical", "conflict")),
+    "older publication, correct publication": (None, ("conflict", "canonical")),
+    "newer publication, correct publication": (None, ("canonical", "conflict")),
+    "publication alone": (None, ("conflict",)),
+}
 
 
 @contextlib.contextmanager
@@ -120,10 +151,10 @@ def _world() -> Iterator[Path]:
 
 
 def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any = True, planned: int = 2,
-          child_repo: str = REPO, child_url: Optional[str] = None,
+          child_repo: str = REPO, child_url: Optional[str] = None, handoff: Optional[dict[str, Any]] = None,
           url: Callable[[str, int], str] = lambda repo, n: f"https://github.com/{repo}/pull/{n}") -> dict[str, str]:
     """`_cards` generalized: one Build Card per child ``(unit, number, head, base)`` (its ``published_pr`` is
-    ``child_url`` when given) and the parent's Verify: a pinned round (``True``), ``False`` (none), or legacy Code and
+    ``child_url`` when given; ``handoff`` overrides any recorded handoff field) and the parent's Verify: a pinned round (``True``), ``False`` (none), or legacy Code and
     Behavior Checks with no round that pin the head (``"legacy pinned"``) or record none (``"legacy"``), or a round
     that records no head (``"unpinned round"``)."""
     from hermes_cli import kanban_db as kb
@@ -143,8 +174,10 @@ def _seed(parent: str, children: list[tuple[str, int, str, str]], *, verify: Any
     for unit, number, sha, base in [("parent", 5, parent, "main"), *children]:
         repo = REPO if unit == "parent" else child_repo
         ids[unit] = card(f"[build] {unit}", f"- Unit: `{unit}`\n- Target base branch: `{base}`\n", "build", repo)
-        _complete(ids[unit], None, repo=repo, unit=unit, branch=f"feat/{unit}", base_branch=base, head_sha=sha,
-                  pr_number=number, published_pr=(unit != "parent" and child_url) or url(repo, number))
+        _complete(ids[unit], None, **{"repo": repo, "unit": unit, "branch": f"feat/{unit}", "base_branch": base,
+                                      "head_sha": sha, "pr_number": number, "published_pr": url(repo, number),
+                                      **({"published_pr": child_url} if unit != "parent" and child_url else {}),
+                                      **((unit != "parent" and handoff) or {})})
     if verify:
         pin = verify in (True, "legacy pinned")
         checks = {}
@@ -392,38 +425,64 @@ class TestAttribution(_Case):
                 if seed:  # a Change of another repository is never even looked up
                     self.assertNotIn(["pr", "view", "7"], [c[:3] for c in stack.gh.calls])
 
-    def test_a_change_recorded_on_another_forge_or_host_gets_no_credit(self) -> None:
-        """A Build handoff or a publication row naming the Change's URL on another host or forge conflicts with the
-        registered github.com identity of the same path and number: that Change is not even looked up."""
+    def test_every_recorded_identity_item_must_agree_whatever_its_place_or_age(self) -> None:
+        """One conflicting or unreadable identity item (a Build handoff, an older or a newer active publication)
+        refuses the child, with or without a correct locator beside it and in either row order: the parent's landing
+        stands, the child gets no merged row and is not even looked up. Items that all agree settle it once."""
         from factonio import trail
 
-        conflicting = {"another host": f"https://other.example/{REPO}/pull/7",
-                       "another forge": f"https://gitlab.com/{REPO}/-/merge_requests/7",
-                       "mixed-case foreign host": f"https://Other.Example/{REPO}/pull/7",
-                       "upper-case foreign host": f"https://OTHER.example/{REPO}/pull/7",
-                       "http scheme": f"http://other.example/{REPO}/pull/7",
-                       "alternate path": f"https://other.example/{REPO}/pulls/7",
-                       "another number": f"https://other.example/{REPO}/pull/8",
-                       "upper-case foreign forge": f"https://GITLAB.com/{REPO}/-/merge_requests/7",
-                       "unparseable": "not-a-change-url",
-                       "registered host in another letter case": f"https://GitHub.com/{REPO}/pull/7"}
-        cases = {f"{path} on {name}": (path, url, False) for path in ("handoff", "publication")
-                 for name, url in conflicting.items()}
-        cases["publication on the registered forge"] = ("publication", f"https://github.com/{REPO}/pull/7", True)
-        for name, (path, url, settled) in cases.items():
-            with self.subTest(name), _world() as home:
-                def publish(stack: _Stack, url: str = url) -> None:
-                    known_workstream(WS)
+        def cell(handoff: Optional[str], publications: tuple[str, ...], conflict: tuple[dict[str, Any], ...]
+                 ) -> tuple[Any, ...]:
+            def publish(stack: _Stack) -> None:
+                known_workstream(WS)
+                for kind in publications:
                     trail.log_decision("publish_change", workstream=WS, repo_slug="acme-sample", phase="publish",
                                        why="published", result="published",
                                        evidence={"repo": REPO, "change_id": 7, "head_sha": stack.fx.child_sha,
-                                                 "branch": "feat/child", "base_branch": "feat/parent", "url": url})
+                                                 "branch": "feat/child", "base_branch": "feat/parent",
+                                                 "url": CANONICAL, **(conflict[1] if kind == "conflict" else {})})
 
-                seed = {"child_url": url} if path == "handoff" else {"child_repo": "acme/other"}
-                stack, rc, res = self.run_stack(home, setup=publish if path == "publication" else None, **seed)
-                self.assertEqual((rc, res.get("merged"), len(_merged_rows(5))), (0, True, 1), res)
-                self.assertEqual(len(_merged_rows(7)), int(settled))
-                self.assertEqual(["pr", "view", "7"] in [c[:3] for c in stack.gh.calls], settled)
+            seed: dict[str, Any] = {"child_repo": "acme/other"} if handoff is None else \
+                {"handoff": conflict[0] if handoff == "conflict" else {}}
+            with _world() as home:
+                stack, rc, res = self.run_stack(home, setup=publish, **seed)
+                return (rc, res.get("merged"), len(_merged_rows(5)), len(_merged_rows(7)),
+                        ["pr", "view", "7"] in [c[:3] for c in stack.gh.calls])
+
+        for name, conflict in _CONFLICTS.items():
+            for place, (handoff, publications) in _PLACEMENTS.items():
+                with self.subTest(conflict=name, place=place):
+                    self.assertEqual(cell(handoff, publications, conflict), (0, True, 1, 0, False))
+        for handoff, publications in (("canonical", ()), (None, ("canonical",)), ("canonical", ("canonical",) * 2)):
+            with self.subTest(agreeing=(handoff, publications)):
+                self.assertEqual(cell(handoff, publications, ({}, {})), (0, True, 1, 1, True))
+
+    def test_identity_agreement_is_order_independent(self) -> None:
+        """The pure rule: absent items never conflict, any one conflicting item refuses in every order, and a record
+        names the Change by its repository and number or by any URL reading as it on any host or forge."""
+        from itertools import permutations
+
+        from factonio.repos.absorption import IdentityRecord, identity_refusal, names_change
+
+        good = IdentityRecord(REPO, (7, None), (CANONICAL, ""))
+        self.assertIsNone(identity_refusal(CANONICAL, REPO, 7, [good, IdentityRecord(None, (None,), (None,))]))
+        bad = [IdentityRecord(REPO, (7,), (url,)) for url in _URL_FORMS.values()]
+        bad += [IdentityRecord("acme/other", (7,), (CANONICAL,)), IdentityRecord("ACME/sample", (7,), ()),
+                IdentityRecord(REPO, (8,), ()), IdentityRecord(REPO, (True,), ()), IdentityRecord(REPO, ("7",), ()),
+                IdentityRecord(REPO, (7,), (7,)), IdentityRecord(7, (7,), ())]
+        for record in bad:
+            for order in permutations([good, record, good]):
+                with self.subTest(record=record, order=order):
+                    self.assertIsNotNone(identity_refusal(CANONICAL, REPO, 7, order))
+        self.assertIsNotNone(identity_refusal(None, REPO, 7, [good]))
+        self.assertTrue(all(names_change(IdentityRecord(None, (), (u,)), REPO, 7) for u in _URL_FORMS.values()
+                            if not u.endswith(("/8", "not-a-change-url", "other/pull/7"))))
+        self.assertTrue(names_change(IdentityRecord(None, (7,), ()), REPO, 7, card_repo="Acme/Sample"))
+        for record in (IdentityRecord("acme/other", (7,), ("https://github.com/acme/other/pull/7",)),
+                       IdentityRecord(REPO, (8,), (f"https://github.com/{REPO}/pull/8",)),
+                       IdentityRecord(None, (7,), ()), IdentityRecord(REPO, (True,), ("not-a-change-url",))):
+            with self.subTest(unnamed=record):
+                self.assertFalse(names_change(record, REPO, 7))
 
     def test_a_recorded_closed_child_is_never_absorbed(self) -> None:
         """A child with an active close record gets no merged row though its forge later reads it merged; a refused
