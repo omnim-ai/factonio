@@ -348,6 +348,25 @@ def merged_landing(conn: sqlite3.Connection, repo: Any, change_id: Any) -> Optio
     return next((r for r in rows if r.get("is_superseded") is False), None)
 
 
+_CLOSINGS_SQL = (
+    "SELECT * FROM decisions WHERE decision IN ('close_change', 'close_pr') ORDER BY ts DESC, rowid DESC"
+)
+_CLOSED_FLAGS = ("closed", "change_closed", "change_already_closed")
+
+
+def closed_record(conn: sqlite3.Connection, repo: Any, change_id: Any) -> Optional[dict[str, Any]]:
+    """The newest unsuperseded ``close_change`` (or historical ``close_pr``) row of (``repo``, numbered ``change_id``)
+    on the caller's ``conn`` that recorded the Change closed: any result but ``refused`` / ``error``, or one whose
+    evidence says it was (e.g. a partial close)."""
+    for row in enrich(conn, conn.execute(_CLOSINGS_SQL).fetchall()):
+        ev = row["evidence"] if isinstance(row["evidence"], dict) else {}
+        number = ev.get("change_id", ev.get("pr_number"))  # historical ``close_pr`` rows named ``pr_number``
+        if row.get("is_superseded") is False and _same_repo(ev.get("repo"), repo) and _same_change(number, change_id) \
+                and (row.get("result") not in ("refused", "error") or any(ev.get(k) is True for k in _CLOSED_FLAGS)):
+            return row
+    return None
+
+
 def countersign_row(conn: sqlite3.Connection, decision_id: str,
                     decision: str = COUNTERSIGN_DECISION) -> Optional[dict[str, Any]]:
     """The enriched ``decision`` (default ``countersign_rejection``) row ``decision_id`` (active or not) on the

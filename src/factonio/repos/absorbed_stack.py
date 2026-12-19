@@ -15,15 +15,21 @@ import sqlite3
 import sys
 from typing import Any, Mapping, Optional
 
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro, task_workstream
-from ..foundation.vocabulary import WORKER_PROFILE, StateUnknown
+from ..foundation.store_kanban import task_workstream
+from ..foundation.vocabulary import StateUnknown
 from ..metrics.build_progress import card_stamps
 from ..trail import log_decision_once, published_changes_from_trail
-from ..trail.countersign import merged_landing
-from ..verification.panel import card_targets, parse_json_dict
-from ..verification.pause import build_handoff, build_target, card_phase
-from .absorption import ChangeMerge, ParentLanding, absorption_refusal, child_refusal, parent_refusal
-from .forge import FORGE_ERRORS, entry_checkout, fetch_change_head, repo_forge, repo_forge_id, repo_identity
+from ..trail.countersign import closed_record, merged_landing
+from .absorption import (
+    ChangeMerge,
+    ParentLanding,
+    absorption_refusal,
+    child_refusal,
+    identity_conflict,
+    parent_refusal,
+)
+from .build_records import board_builds, recorded_target
+from .forge import FORGE_ERRORS, change_url, entry_checkout, fetch_change_head, repo_forge, repo_forge_id, repo_identity
 from .git_ops import verify_commit
 
 _facade = sys.modules[__package__]
@@ -35,19 +41,23 @@ class ParentNotActive(RuntimeError):
     """The parent's merged ``land_change`` row is no longer its active landing: nothing is appended."""
 
 
-_CHILD_ERRORS: tuple[type[BaseException], ...] = (*FORGE_ERRORS, sqlite3.Error, ParentNotActive)
+class ChildClosed(RuntimeError):
+    """The child has an active ``close_change`` record: a closed Change is never converted, nothing is appended."""
+
+
+_CHILD_ERRORS: tuple[type[BaseException], ...] = (*FORGE_ERRORS, sqlite3.Error, ParentNotActive, ChildClosed)
 
 
 def _number(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
-def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[tuple[str, int, str]]:
-    """``(repo, Change number, base branch)`` a Build Card recorded (handoff first, then its trusted header)."""
-    handoff = build_handoff([parse_json_dict(r.get("metadata")) for r in runs])
+def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]
+                  ) -> Optional[tuple[str, int, str, tuple[Any, ...]]]:
+    """``(repo, Change number, base branch, recorded Change URLs)`` a Build Card recorded (handoff first, then its
+    trusted header)."""
     try:
-        pr, local = card_targets(dict(task), runs)
-        target = build_target(pr, local, handoff)
+        handoff, pr, target = recorded_target(task, runs)
     except (TypeError, ValueError):
         return None
     stamped_repo, stamped_base = card_stamps(task.get("body"))
@@ -56,33 +66,33 @@ def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Option
     base = handoff.get("base_branch") or stamped_base
     if not isinstance(repo, str) or number is None or not isinstance(base, str):
         return None
-    return repo, number, base
+    return repo, number, base, ((pr or {}).get("url"), handoff.get("published_pr"), handoff.get("pr_url"))
 
 
-def _board_builds() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    with open_board_ro() as conn:
-        rows = conn.execute(f"SELECT * FROM tasks WHERE assignee = ? AND COALESCE({KANBAN_WORKSTREAM_COLUMN}, '') "
-                            "!= '' ORDER BY created_at ASC, rowid ASC", (WORKER_PROFILE,)).fetchall()
-        builds = [dict(r) for r in rows if card_phase(dict(r)) == "build"]
-        return builds, load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
-
-
-def tracked_children(full_repo: str, parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
-    """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of ``full_repo`` recorded
-    against ``head_branch`` by a Build Card handoff / header or a ``publish_change`` row; a Change tracked by several
-    Workstreams is dropped (ambiguous). Locators only: the forge proves the merge."""
-    builds, runs = _board_builds()
+def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
+    """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of the registered
+    ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a ``publish_change`` row. A Change
+    tracked by several Workstreams, or whose recorded URL names another forge or host than the registered one
+    (`absorption.identity_conflict`), is dropped. Locators only: the forge proves the merge."""
+    full_repo = str(entry["repo"]).lower()
+    builds, runs = board_builds()
     found: dict[int, dict[str, str]] = {}
+    conflicting: set[int] = set()
     for build in builds:
         change = _build_change(build, list(runs.get(build["id"]) or []))
-        if change is not None and change[0].lower() == full_repo.lower() and change[2] == head_branch:
+        if change is not None and change[0].lower() == full_repo and change[2] == head_branch:
             found.setdefault(change[1], {})[task_workstream(build)] = str(build["id"])
+            if identity_conflict(change_url(entry, change[1]), change[3]):
+                conflicting.add(change[1])
     published = published_changes_from_trail({task_workstream(b) for b in builds})
     for workstream, entries in published.items():
         for e in entries:
-            if e["repo"].lower() == full_repo.lower() and e["base_branch"] == head_branch:
+            if e["repo"].lower() == full_repo and e["base_branch"] == head_branch:
                 found.setdefault(e["change_id"], {}).setdefault(workstream, "")
-    return {n: next(iter(by_ws.items())) for n, by_ws in found.items() if len(by_ws) == 1 and n != parent_change}
+                if identity_conflict(change_url(entry, e["change_id"]), (e["url"],)):
+                    conflicting.add(e["change_id"])
+    return {n: next(iter(by_ws.items())) for n, by_ws in found.items()
+            if len(by_ws) == 1 and n != parent_change and n not in conflicting}
 
 
 def merge_in_head(entry: Mapping[str, Any], parent_change: int, merge_sha: str, head_sha: str) -> Optional[bool]:
@@ -117,11 +127,15 @@ def record_absorbed(repo_spec: str, full_repo: str, parent_row: Mapping[str, Any
                     landed_sha: Any, merge: ChangeMerge, *, workstream: str, card_id: str, actor: str
                     ) -> tuple[dict[str, Any], str]:
     """``(row, status)`` of the child's one merged ``land_change`` row: in a single Trail write transaction the
-    parent's row must still be its active merged landing (else `ParentNotActive`, nothing written) and an existing
+    parent's row must still be its active merged landing (else `ParentNotActive`), the child must have no active
+    closed record (else `ChildClosed`; either way nothing is written) and an existing
     merged landing of the child (direct or absorbed) is returned instead of appending (``"existing"``)."""
     def existing(conn: sqlite3.Connection) -> Optional[str]:
         if (merged_landing(conn, full_repo, parent.change_id) or {}).get("id") != parent_row["id"]:
             raise ParentNotActive(f"Change #{parent.change_id}'s landing {parent_row['id']} is not active")
+        closed = closed_record(conn, full_repo, merge.change_id)
+        if closed is not None:
+            raise ChildClosed(f"Change #{merge.change_id} was recorded closed ({closed['id']})")
         return (merged_landing(conn, full_repo, merge.change_id) or {}).get("id")
 
     return log_decision_once(
@@ -167,7 +181,7 @@ def settle_absorbed_children(entry: Optional[Mapping[str, Any]], repo_spec: str,
     if entry is None or repo_forge_id(entry) not in _REMOTE_FORGES or parent_refusal(parent) is not None:
         return
     try:
-        children = tracked_children(str(entry["repo"]), int(change_id), str(parent.head_branch))
+        children = tracked_children(entry, int(change_id), str(parent.head_branch))
     except (StateUnknown, sqlite3.Error, OSError) as exc:
         logger.warning("factonio: absorbed-stack lookup for #%s skipped: %s", change_id, exc)
         return

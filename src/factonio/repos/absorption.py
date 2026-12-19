@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from ..foundation.ports import ChangeMerge
 from ..foundation.validators import is_full_sha
@@ -44,11 +44,23 @@ def forge_instant(value: Any) -> Optional[datetime]:
 
 def exact_verified_head(outcome: VerifyOutcome, *, countersigned: bool, head_sha: Any,
                         allow_patch_continuity: bool) -> Optional[str]:
-    """``head_sha`` when the parent's own Verify passed at exactly that head: not untracked, not countersigned and
-    not bound through patch continuity to another SHA; else ``None``."""
-    if outcome.refusal is not None or outcome.untracked or countersigned or allow_patch_continuity:
+    """``head_sha`` when ``outcome`` is a clean pass at exactly that head: tracked, unheld, not countersigned and not
+    bound through patch continuity to another SHA; else ``None``. Positive proof only when ``outcome`` was read
+    requiring every deciding Verdict, or the round, to name that head (`publish_verify.verify_state_outcome`
+    ``pinned``): a legacy Verdict that recorded no head passes the gate but proves no head."""
+    if outcome.refusal is not None or outcome.hold is not None or outcome.untracked or countersigned \
+            or allow_patch_continuity:
         return None
     return head_sha if is_full_sha(head_sha) else None
+
+
+def identity_conflict(canonical_url: Optional[str], recorded: Iterable[Any]) -> bool:
+    """Whether any ``recorded`` Change URL (a Build handoff's or a publication row's; blank or absent: none) names
+    another forge, host, repository or number than ``canonical_url``, the registered forge's URL of that Change. With
+    no canonical URL every recorded one conflicts: identity is never inferred from the path and number alone."""
+    urls = [u for u in recorded if u is not None and u != ""]
+    return any(not isinstance(u, str) or canonical_url is None or u.casefold() != canonical_url.casefold()
+               for u in urls)
 
 
 def _branch(value: Any) -> bool:

@@ -45,7 +45,6 @@ from .git_ops import (
     sync_local_default_branch,
 )
 from .absorbed_stack import settle_absorbed_children
-from .absorption import exact_verified_head
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
 from .pause_gate import forge_pause_refusal
 from .pr_gate import (
@@ -86,6 +85,7 @@ from .publish_verify import (
     TaskRuns as TaskRuns,
     card_header,
     countersign_acceptance as countersign_acceptance,
+    exact_head_proof,
     head_binding,
     infer_merge_trail_context as infer_merge_trail_context,
     journey_receipt_refusal,
@@ -523,8 +523,9 @@ def _merge_pr(
             allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=gate.get("base_branch"),
         )
         verify_refusal = held_refusal(outcome)
-        verified_head = exact_verified_head(outcome, countersigned=countersign_id is not None,
-                                            head_sha=gate["head_sha"], allow_patch_continuity=allow_patch_continuity)
+        verified_head = exact_head_proof(str(gate["repo"]), int(pr_number), outcome, head_sha=gate["head_sha"],
+                                         base_branch=gate.get("base_branch"), countersigned=countersign_id is not None,
+                                         allow_patch_continuity=allow_patch_continuity)
         review = specialist_review(str(gate["repo"]), {"pr_number": int(pr_number)}, live_head=gate["head_sha"],
                                    target_base=gate.get("base_branch"), verify_round_id=outcome.round_id)
         decision = land_authorization(**facts, **verify_facts(outcome, countersigned=countersign_id is not None),
@@ -667,8 +668,9 @@ def _authorization_refusal(
     """Why `land_authorization` over the gate / consent ``facts`` and the Verify state at exactly ``sha`` refuses the
     landing (``None``: it allows); an owner countersign covering the failing set marks ``res`` ``countersigned``."""
     accepted, outcome = _verify_outcome(entry, gate, sha, res["workstream"])
-    res["verified_head_sha"] = exact_verified_head(outcome, countersigned=bool(accepted), head_sha=gate.get("head_sha"),
-                                                   allow_patch_continuity=False)
+    res["verified_head_sha"] = exact_head_proof(str(entry["repo"]), gate["change_id"], outcome,  # local: a branch, None
+                                                head_sha=gate.get("head_sha"), base_branch=gate.get("base_branch"),
+                                                countersigned=bool(accepted), allow_patch_continuity=False)
     target: dict[str, Any] = {"branch": str(gate["change_id"])} if gate.get("forge") == "local" else \
         {"pr_number": int(gate["change_id"])}
     review = specialist_review(str(entry["repo"]), target, live_head=gate.get("head_sha"),
