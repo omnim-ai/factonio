@@ -397,12 +397,19 @@ class TestAttribution(_Case):
         registered github.com identity of the same path and number: that Change is not even looked up."""
         from factonio import trail
 
-        other_host, other_forge = f"https://other.example/{REPO}/pull/7", f"https://gitlab.com/{REPO}/-/merge_requests/7"
-        cases = {"handoff on another host": ("handoff", other_host, False),
-                 "handoff on another forge": ("handoff", other_forge, False),
-                 "publication on another host": ("publication", other_host, False),
-                 "publication on another forge": ("publication", other_forge, False),
-                 "publication on the registered forge": ("publication", f"https://github.com/{REPO}/pull/7", True)}
+        conflicting = {"another host": f"https://other.example/{REPO}/pull/7",
+                       "another forge": f"https://gitlab.com/{REPO}/-/merge_requests/7",
+                       "mixed-case foreign host": f"https://Other.Example/{REPO}/pull/7",
+                       "upper-case foreign host": f"https://OTHER.example/{REPO}/pull/7",
+                       "http scheme": f"http://other.example/{REPO}/pull/7",
+                       "alternate path": f"https://other.example/{REPO}/pulls/7",
+                       "another number": f"https://other.example/{REPO}/pull/8",
+                       "upper-case foreign forge": f"https://GITLAB.com/{REPO}/-/merge_requests/7",
+                       "unparseable": "not-a-change-url",
+                       "registered host in another letter case": f"https://GitHub.com/{REPO}/pull/7"}
+        cases = {f"{path} on {name}": (path, url, False) for path in ("handoff", "publication")
+                 for name, url in conflicting.items()}
+        cases["publication on the registered forge"] = ("publication", f"https://github.com/{REPO}/pull/7", True)
         for name, (path, url, settled) in cases.items():
             with self.subTest(name), _world() as home:
                 def publish(stack: _Stack, url: str = url) -> None:
