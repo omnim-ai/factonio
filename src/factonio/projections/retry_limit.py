@@ -270,7 +270,8 @@ def _repeat_due(ctx: _Ctx, unit: Optional[str], builds: Sequence[Card], decision
     if len(builds) < 2:
         return False
     card = _current_card(ctx, unit, builds[-1])
-    return early_assessment_due(recurrence_links(ctx.inp.tasks, ctx.inp.runs, unit=unit),
+    links = recurrence_links(ctx.inp.tasks, ctx.inp.runs, unit=unit, repo=(ctx.inp.repo or {}).get("repo"))
+    return early_assessment_due(links,
                                 unfinished=unfinished_verify_cards(ctx.inp.tasks, unit), decision=decision,
                                 current_assessment_id=str(card["id"]) if card is not None else None)
 

@@ -1085,7 +1085,7 @@ def repeat_round(second: dict[str, Any], *, header: Optional[str] = None, lane: 
 
 
 def links_of(board: tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
-    return ra.recurrence_links(*board, unit="u1")
+    return ra.recurrence_links(*board, unit="u1", repo=REPO)
 
 
 SENTINEL = "SYNTHETIC_RESTRICTED_NAME"
@@ -1259,19 +1259,85 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
                         links = links_of(edit(repeat_round(second, lane=lane), card_id, change))
                         self.assertEqual(len(links), 1 if name in controls else 0)
 
+    def test_early_assessment_a_round_counts_only_with_its_completed_build_and_governing_verify_run_bound(self):
+        """One positive rule for both rounds: a completed Build and the completing run of its governing Verify Card,
+        every target claim of both agreeing on this Repository, one Change and the Build's own revision."""
+        def runs_of(board: Any, cid: str, *, outcome: Optional[str] = None, add: Optional[dict[str, Any]] = None,
+                    **meta: Any) -> None:
+            board[1][cid] = [{**r, "outcome": outcome or r["outcome"], "metadata": json.dumps(
+                {**json.loads(r["metadata"]), **meta})} for r in board[1][cid]] + ([add] if add else [])
+
+        def status(board: Any, cid: str, value: str) -> None:
+            next(t for t in board[0] if t["id"] == cid)["status"] = value
+
+        def header(board: Any, cid: str, extra: str) -> None:
+            task = next(t for t in board[0] if t["id"] == cid)
+            task["body"] = task["body"].replace("## Factonio Card\n", "## Factonio Card\n" + extra)
+
+        def newer_card(board: Any, side: str, lane: str, mode: Optional[int]) -> None:
+            n = int(side) - 1
+            board[0].append({**card(f"t_vx{side}", lane, 3, status="cancelled",
+                                    header=target_stamp(mode, (SHA1, SHA2)[n], n)),
+                             "created_at": 103.5, "parents": (f"t_b{side}",)})
+
+        repository = f"- Repository: `{REPO.upper()}` (`/r`)\n"
+        cases: dict[str, tuple[int, Any]] = {  # (links, edit(board, side, lane, pr-or-None))
+            "control": (1, lambda b, s, la, m: None),
+            "an archived Verify that completed": (1, lambda b, s, la, m: status(b, f"t_v{s}", "archived")),
+            "every Card stamps this Repository": (1, lambda b, s, la, m: [header(b, c, repository) for c in (
+                "t_b1", "t_v1", "t_b2", "t_v2")]),
+            "runs report this Repository and their branch": (1, lambda b, s, la, m: [runs_of(
+                b, c, repo=REPO, branch=f"wt/u1-{int(c[-1]) - 1}") for c in ("t_b1", "t_v1", "t_b2", "t_v2")]),
+            "an archived Verify whose report run was cancelled": (0, lambda b, s, la, m: (
+                status(b, f"t_v{s}", "archived"), runs_of(b, f"t_v{s}", outcome="cancelled"))),
+            "an archived Verify whose report run was reclaimed": (0, lambda b, s, la, m: (
+                status(b, f"t_v{s}", "archived"), runs_of(b, f"t_v{s}", outcome="reclaimed"))),
+            "a done Verify whose report run was cancelled": (0, lambda b, s, la, m: runs_of(
+                b, f"t_v{s}", outcome="cancelled")),
+            "a newer reclaimed rerun without a report": (0, lambda b, s, la, m: (status(b, f"t_v{s}", "archived"), runs_of(
+                b, f"t_v{s}", add={"id": 30 + int(s), "metadata": None, "outcome": "reclaimed"}))),
+            "a newer completed rerun without a Verdict": (0, lambda b, s, la, m: runs_of(
+                b, f"t_v{s}", add={"id": 30 + int(s), "metadata": "{}", "outcome": "completed"})),
+            "a newer cancelled Verify Card of the round": (0, lambda b, s, la, m: newer_card(b, s, la, m)),
+            "a Verify run declares another repository": (0, lambda b, s, la, m: runs_of(b, f"t_v{s}", repo="o/x")),
+            "a Verify Card stamps another repository": (0, lambda b, s, la, m: header(
+                b, f"t_v{s}", "- Repository: `o/x` (`/r`)\n")),
+            "a Build run declares another repository": (0, lambda b, s, la, m: runs_of(b, f"t_b{s}", repo="o/x")),
+            "a second contradictory Verify target stamp": (0, lambda b, s, la, m: header(
+                b, f"t_v{s}", target_stamp(m, SHA3, 9))),
+            "a Build stamp beside another completed head": (0, lambda b, s, la, m: (header(b, f"t_b{s}", target_stamp(
+                None, (SHA1, SHA2)[int(s) - 1], int(s) - 1)), runs_of(b, f"t_b{s}", head_sha=SHA3))),
+            "a Build stamp beside another completed branch": (0, lambda b, s, la, m: (header(b, f"t_b{s}", target_stamp(
+                None, (SHA1, SHA2)[int(s) - 1], int(s) - 1)), runs_of(b, f"t_b{s}", branch="wt/other"))),
+            "mixed: a reclaimed report and a foreign Build repository": (0, lambda b, s, la, m: (
+                runs_of(b, f"t_v{s}", outcome="reclaimed"), runs_of(b, f"t_b{3 - int(s)}", repo="o/x"))),
+        }
+        for lane, second, prs, side in itertools.product(("code", "behavior"), (REOPENED, LINKED), ((7, 7), (None, None)),
+                                                         ("1", "2")):
+            for name, (expected, change) in cases.items():
+                with self.subTest(lane=lane, via=second is REOPENED, mode=prs[0], side=side, case=name):
+                    board = repeat_round(second, lane=lane, prs=prs)
+                    change(board, side, lane, prs[0])
+                    self.assertEqual(len(links_of(board)), expected)
+        self.assertEqual(ra.recurrence_links(*repeat_round(REOPENED), unit="u1", repo=None), [])  # unknown Repository
+        self.assertEqual(ra.recurrence_links(*repeat_round(REOPENED), unit="u1", repo="o/x"), [])  # another one
+
     def test_early_assessment_build_and_verify_pins(self):
         build = {"id": "t_b", "title": "[build] x", "body": "## H\n\n## B\n", "skills": json.dumps(["factonio:build"])}
+        build = {**build, "status": "done"}
         self.assertEqual(ra.build_pin(build, [run(pr_number=7, repo=REPO, head_sha=SHA1),
-                                              run(pr_number=7, repo=REPO, head_sha=SHA2.upper())]),
+                                              run(pr_number=7, repo=REPO, head_sha=SHA2.upper())], repo=REPO),
                          (("pr", REPO, 7), SHA2))
-        self.assertEqual(ra.build_pin(build, [run(branch="wt/a", head_sha=SHA1)]), (("local", "wt/a"), SHA1))
-        self.assertIsNone(ra.build_pin(build, [run(pr_number=7, repo=REPO)]))  # no pinned revision
-        self.assertIsNone(ra.build_pin(build, []))
+        self.assertEqual(ra.build_pin(build, [run(branch="wt/a", head_sha=SHA1)], repo=REPO), (("local", "wt/a"), SHA1))
+        self.assertIsNone(ra.build_pin(build, [run(pr_number=7, repo=REPO)], repo=REPO))  # no pinned revision
+        self.assertIsNone(ra.build_pin(build, [run(pr_number=7, repo=REPO, head_sha=SHA1)], repo=None))  # unknown repo
+        self.assertIsNone(ra.build_pin(build, [], repo=REPO))
         stamped = f"## Factonio Card\n{target_stamp(7, SHA1, 0)}\n## Unit\n"
-        self.assertEqual(ra.verify_pin(stamped, {}), (("pr", REPO, 7), SHA1))
-        self.assertIsNone(ra.verify_pin(f"## Factonio Card\n- Pull Request: `{REPO}#7`\n\n## U\n", {}))  # no head
-        self.assertIsNone(ra.verify_pin("## Factonio Card\n\n## U\n" + target_stamp(7, SHA1, 0), {}))  # below header
-        self.assertIsNone(ra.verify_pin(stamped, {"head_sha": None}))
+        self.assertEqual(ra.verify_pin(stamped, {}, repo=REPO), (("pr", REPO, 7), SHA1))
+        no_head = f"## Factonio Card\n- Pull Request: `{REPO}#7`\n\n## U\n"
+        self.assertIsNone(ra.verify_pin(no_head, {}, repo=REPO))
+        self.assertIsNone(ra.verify_pin("## Factonio Card\n\n## U\n" + target_stamp(7, SHA1, 0), {}, repo=REPO))  # below
+        self.assertIsNone(ra.verify_pin(stamped, {"head_sha": None}, repo=REPO))
 
     def test_early_assessment_a_superseded_rerun_or_one_rounds_duplicate_votes_never_link(self):
         tasks, runs = repeat_round(REOPENED)
@@ -1537,6 +1603,34 @@ class TestEarlyAssessmentFlow(unittest.TestCase):
                 out = _spawn(tools)
                 self.assertEqual((out.get("retry_limit") or {}).get("trigger"), "repeated_defect" if stops else None)
                 self.assertEqual((len(_rows("spawn_assessment")), len(_rows("spawn_build"))), (stops, 1 - stops))
+
+    def test_early_assessment_an_interrupted_report_or_conflicting_local_target_keeps_normal_routing(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        local = (None, None)
+        cases: dict[str, tuple[tuple[Any, Any], list[tuple[str, dict[str, Any]]], int]] = {
+            "control": ((7, 7), [], 1), "local control": (local, [], 1),
+            "an archived earlier Verify that completed": (local, [("t_v1", {"status": "archived"})], 1),
+            "an archived earlier report run reclaimed": ((7, 7), [("t_v1", {"status": "archived",
+                                                                            "outcome": "reclaimed"})], 0),
+            "a current report run cancelled": (local, [("t_v2", {"outcome": "cancelled"})], 0),
+            "a current local report of another repository": (local, [("t_v2", {"repo": "other/repo"})], 0),
+            "an earlier local Build completing on another head": (local, [("t_b1", {"head_sha": SHA3})], 0),
+            "mixed: a reclaimed current report and a foreign earlier Build": (
+                (7, 7), [("t_v2", {"status": "archived", "outcome": "reclaimed"}), ("t_b1", {"repo": "other/repo"})], 0)}
+        for lane, second, (name, (prs, edits, stops)) in itertools.product(
+                ("code", "behavior"), (REOPENED, LINKED), cases.items()):
+            with self.subTest(lane=lane, via=second["prior_findings"][0]["status"], case=name), \
+                    isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                repeat_board(second, lane=lane, prs=prs)
+                for card_id, change in edits:
+                    _amend(card_id, **change)
+                out = _spawn(tools)
+                self.assertEqual((out.get("retry_limit") or {}).get("trigger"), "repeated_defect" if stops else None)
+                self.assertEqual((len(_rows("spawn_assessment")), len(_rows("spawn_build"))), (stops, 1 - stops))
+                self.assertEqual((api.unit()["retry_limit"] or {}).get("state"), "assessment" if stops else None)
 
     def test_early_assessment_an_archived_completed_newest_build_is_assessed_not_left_awaiting_verify(self):
         from tests.test_v2_retry_limit import _Api

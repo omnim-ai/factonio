@@ -89,7 +89,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision),
                               budget=check_unit_retry_budget(entry, limit), runs=runs)
-    links = _repeat(workstream, board, unit, tasks, runs, builds, decision) if verdict["allowed"] else []
+    links = _repeat(workstream, board, repo, unit, tasks, runs, builds, decision) if verdict["allowed"] else []
     if verdict["allowed"] and not links:
         return {"entry": entry, "decision_id": verdict["decision_id"],
                 "fix_inventory": _fix_inventory(decision, runs) if decision else ""}
@@ -108,13 +108,14 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     raise RetryLimitReached(_refusal_message(unit, reason, payload), payload)
 
 
-def _repeat(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
-            runs: Mapping[str, Any], builds: list[dict[str, Any]], decision: Optional[Mapping[str, Any]]
-            ) -> list[dict[str, Any]]:
+def _repeat(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+            tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
+            decision: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The newest round's evidenced repeats (`retry_assessment.recurrence_links`) when they stop this repair
     (`early_assessment_due`), else ``[]``; with an unfinished Verify Card the complete-round guard refuses instead."""
     unfinished = unfinished_verify_cards(tasks, unit)
-    links = recurrence_links(linked_cards(board, tasks), runs, unit=unit) if builds and not unfinished else []
+    links = recurrence_links(linked_cards(board, tasks), runs, unit=unit, repo=repo.get("repo")) \
+        if builds and not unfinished else []
     current = find_idempotent_task(resolve_kanban_db_path(board), assessment_idempotency_key(
         workstream, unit, str(builds[-1]["id"]))) if links else None
     due = early_assessment_due(links, unfinished=unfinished, decision=decision, current_assessment_id=current)

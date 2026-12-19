@@ -22,7 +22,11 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   blocking ``code`` finding whose ``related_prior`` names one from the Card's `review_correction.LINKABLE_LABEL`
   stamp (bound to the run that recorded it; any other link is refused at handoff). That earlier finding came from an
   earlier round's governing rejection of the same lane, on another revision of the same Change (one PR, or local
-  continuation): each report verified exactly its own Build's Change and pinned head (`verify_pin` = `build_pin`).
+  continuation) of this Repository. One positive rule admits a round, earlier or newest alike: its Build completed
+  (`settled_run`), the newest Verify Card of its lane (with its panel) completed on the very run its report came
+  from (`governing_rejections`), and every target claim of both (header stamps, Build runs, the report run) names
+  this Repository, one Change and the Build's own completing revision (`build_pin` = `verify_pin`). The historical
+  ledger only supplies the findings: a cancelled, reclaimed or rerun report never revives an older rejection.
   A foreign, stale or conflicting target, equal wording, a shared rule, file or cause, a superseded or unfinished
   Verdict, another lane, Unit or run, an advisory, a non-code finding or an unstamped link never count. Only the
   owner's decision on that assessment answers the episode; such an assessment (`TRIGGER_STAMP`) also owes a
@@ -39,15 +43,15 @@ from typing import Any, Collection, Mapping, Optional, Sequence
 from ..foundation.vocabulary import ASSESS_PHASE, barrier_text, contains_holdout_reference, hidden_names, names_any
 from .findings_ledger import (
     GROUP_OPEN_CODE, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, WITHHELD_BEHAVIOR_STATUS, build_findings_ledger,
-    card_target_head, inert_literal, parse_prior_findings_stamp, review_reports, unit_builds,
+    card_lane, inert_literal, parse_prior_findings_stamp, review_reports, unit_builds, unit_cards,
 )
 from .panel import (
-    FULL_SHA_RE, card_targets, check_unit_retry_budget, classify_phase_from_card, extract_pr_ref,
-    local_target_from_body, parse_json_dict, parse_unit_slug, summarize_unit_retries,
+    FULL_SHA_RE, check_unit_retry_budget, classify_phase_from_card, extract_pr_ref, parse_json_dict,
+    parse_panel_tag, parse_unit_slug, summarize_unit_retries,
 )
 from .review_correction import CORRECTION_FIELDS, build_corrections, parse_linkable
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
-from .rounds import board_order
+from .rounds import board_order, unit_rounds
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
@@ -432,24 +436,23 @@ def _items(value: Any) -> list[Any]:
 # --- Repeat detection --------------------------------------------------------------------------------------------
 
 
-def _rejecting(reports: Sequence[Mapping[str, Any]]) -> dict[tuple[int, str], list[Mapping[str, Any]]]:
-    """``{(round, lane): the rejecting members of that round's governing Verdict}``: the lane's newest completed
-    Verdict of the round with every member of its panel."""
-    rounds: dict[tuple[int, str], list[Mapping[str, Any]]] = {}
-    for r in reports:
-        if r["lane"] in VERIFY_LANES and type(r["round"]) is int:
-            rounds.setdefault((r["round"], r["lane"]), []).append(r)
-    out = {}
-    for key, rows in rounds.items():
-        newest = rows[-1]
-        members = [r for r in rows if r["panel_id"] == newest["panel_id"]] if newest["panel_id"] else [newest]
-        out[key] = [m for m in members if m["verdict"] == "reject"]
-    return out
+def settled_run(card: Mapping[str, Any], runs: Any) -> Optional[Mapping[str, Any]]:
+    """The run that completed ``card``'s round, the one positive rule for a Build and a Verify Card alike: its newest
+    run, when that run ``completed`` and the Card is ``done`` or ``archived``. ``None`` for a cancelled, unfinished or
+    mid-run archived Card, and for one whose newest run was cancelled, reclaimed or is a rerun: an older run never
+    stands in for it."""
+    status = str(card.get("status") or "").strip().lower()
+    listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    return listed[-1] if status in ("done", "archived") and listed and listed[-1].get("outcome") == "completed" \
+        else None
 
 
 Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch), full head SHA)
-_PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`[ \t]*$", re.MULTILINE)
-_HEAD_LABEL = "- Expected HEAD SHA:"
+_PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$")
+_LOCAL_STAMP_RE = re.compile(r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`([^`\n]+)`\)$")
+_HEAD_STAMP_RE = re.compile(r"^- Expected HEAD SHA: `([^`\n]+)`$")
+_REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`")
+_STAMP_LABELS = ("- Pull Request:", "- Local branch target:", "- Expected HEAD SHA:", "- Repository:")
 
 
 def _sha(value: Any) -> Optional[str]:
@@ -460,75 +463,110 @@ def _pr_key(pr: Optional[Mapping[str, Any]]) -> Optional[tuple[Any, ...]]:
     return ("pr", str(pr["repo"]).casefold(), pr["number"]) if pr else None
 
 
+def _repo(value: Any) -> Optional[tuple[Any, ...]]:
+    return ("repo", value.casefold()) if isinstance(value, str) and value and value == value.strip() else None
+
+
+def _branch(value: Any) -> Optional[tuple[Any, ...]]:
+    ok = isinstance(value, str) and value and not any(c.isspace() or c == "`" for c in value)
+    return ("branch", value) if ok else None
+
+
 def _declared(meta: Mapping[str, Any]) -> Optional[set[tuple[Any, ...]]]:
     """Every Change identity a run's ``meta`` supplies, each supported reference read on its own: ``published_pr``
-    and ``pr_url`` (one PR / MR URL each), ``repo`` with ``pr_number``, and a bare ``repo`` (``("repo", name)``).
+    and ``pr_url`` (one PR / MR URL each), ``repo`` with ``pr_number``, and a bare ``repo`` (``(\"repo\", name)``).
     ``None`` when any supplied one is malformed: disagreeing references are never settled by preferring one."""
     out: set[Optional[tuple[Any, ...]]] = set()
     for field in ("published_pr", "pr_url"):
         value = meta.get(field)
         if value is not None:
             out.add(_pr_key(extract_pr_ref({}, [{"metadata": {field: value}}])) if isinstance(value, str) else None)
-    repo, number = meta.get("repo"), meta.get("pr_number")
-    name = repo.casefold() if isinstance(repo, str) and repo and repo == repo.strip() else None
+    repo, number, name = meta.get("repo"), meta.get("pr_number"), _repo(meta.get("repo"))
     if repo is not None:
-        out.add(("repo", name) if name else None)
+        out.add(name)
     if number is not None:
-        out.add(("pr", name, number) if name and type(number) is int and number > 0 else None)
+        out.add(("pr", name[1], number) if name and type(number) is int and number > 0 else None)
     return None if None in out else {k for k in out if k is not None}
 
 
-def _one_change(keys: set[Any]) -> Optional[tuple[Any, ...]]:
-    """The one Change ``keys`` name, any bare ``repo`` agreeing with its PR; ``None`` for none, two or a conflict."""
-    changes = {k for k in keys if k is None or k[0] != "repo"}
-    key = next(iter(changes)) if len(changes) == 1 else None
-    repos = {k[1] for k in keys if k is not None and k[0] == "repo"}
-    return key if key is not None and (key[0] == "local" or repos <= {key[1]}) else None
+def _header_claims(body: Any) -> Optional[set[tuple[Any, ...]]]:
+    """Every target claim of a Card's trusted header: each ``- Pull Request:``, ``- Local branch target:``,
+    ``- Expected HEAD SHA:`` and ``- Repository:`` stamp, as ``pr`` / ``local`` / ``branch`` / ``head`` / ``repo``
+    claims; ``None`` when any of them is malformed."""
+    out: set[Optional[tuple[Any, ...]]] = set()
+    for line in (raw.strip() for raw in card_header_block(body).splitlines()):
+        if not line.startswith(_STAMP_LABELS):
+            continue
+        pr, local = _PR_STAMP_RE.fullmatch(line), _LOCAL_STAMP_RE.fullmatch(line)
+        head, repo = _HEAD_STAMP_RE.fullmatch(line), _REPO_STAMP_RE.match(line)
+        if pr:
+            out |= {("pr", pr[1].casefold(), int(pr[2])), _repo(pr[1])}
+        elif local:
+            out |= {("local",), _branch(local[1]), ("head", _sha(local[3])) if _sha(local[3]) else None}
+        elif head:
+            out.add(("head", _sha(head[1])) if _sha(head[1]) else None)
+        else:
+            out.add(_repo(repo[1]) if repo else None)
+    return None if None in out else {k for k in out if k is not None}
 
 
-def build_pin(build: Mapping[str, Any], runs: Any) -> Optional[Pin]:
-    """The Change and revision a Build round pinned: its `card_targets` (one PR, or its local branch and head), which
-    every Change identity any of its runs supplies (`_declared`) must agree with, and for a PR the head its newest run
-    reporting a ``head_sha`` names; ``None`` when either is missing, malformed or conflicting."""
-    listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
-    pr, local = card_targets(dict(build), listed)
-    metas = [parse_json_dict(r.get("metadata")) for r in listed]
-    keys: set[Any] = {("local", local["branch"]) if local else _pr_key(pr)}
-    for meta in metas:
-        declared = _declared(meta)
-        if declared is None:
-            return None
-        keys |= declared
-    heads = [m["head_sha"] for m in metas if m.get("head_sha") is not None]
-    key, head = _one_change(keys), _sha(local["head_sha"] if local else heads[-1] if heads else None)
-    return (key, head) if key and head else None
+def _run_claims(meta: Mapping[str, Any], *, head: bool) -> Optional[set[tuple[Any, ...]]]:
+    """A run's target claims: its Change identities (`_declared`), its ``branch`` and, with ``head``, its
+    ``head_sha``; ``None`` when any supplied one is malformed."""
+    out = _declared(meta)
+    supplied = {k: meta[k] for k in ("branch", "head_sha") if k in meta and (head or k == "branch")}
+    for field, value in supplied.items():  # a supplied ``null`` head is malformed; a ``null`` branch says nothing
+        if out is not None and (value is not None or field == "head_sha"):
+            claim = _branch(value) if field == "branch" else ("head", _sha(value)) if _sha(value) else None
+            out = None if claim is None else out | {claim}
+    return out
 
 
-def verify_pin(body: Any, meta: Mapping[str, Any]) -> Optional[Pin]:
-    """The one Change and revision a Verify report claims to have checked: its Card's trusted header stamps
-    (``- Local branch target:``, or ``- Pull Request:`` with ``- Expected HEAD SHA:``) and every identity its selected
-    run's metadata supplies (`_declared`, and a local report's ``branch``). ``None`` when none is stamped, any is
-    malformed, or two disagree (fail closed)."""
-    header = card_header_block(body)
-    local = local_target_from_body(header)
-    keys: set[Any] = {("local", local["branch"])} if local else set()
-    heads: set[Optional[str]] = {_sha(local["head_sha"])} if local else set()
-    stamps = [_PR_STAMP_RE.fullmatch(line.strip()) for line in header.splitlines()
-              if line.strip().startswith("- Pull Request:")]
-    keys |= {("pr", m[1].casefold(), int(m[2])) if m else None for m in stamps}
-    if _HEAD_LABEL in header:
-        heads.add(card_target_head(body))
-    reported = _declared(meta)
-    if not keys or reported is None:
+def _pin(claims: Optional[set[tuple[Any, ...]]], repo: Optional[str]) -> Optional[Pin]:
+    """The one Change and revision ``claims`` name together, in Repository ``repo``: exactly one PR (and no local
+    target) or exactly one local branch, exactly one head, every repository claim ``repo``; else ``None``."""
+    expected = _repo(repo)
+    if claims is None or expected is None:
         return None
-    branch = meta.get("branch") if local else None
-    if branch is not None:
-        keys.add(("local", branch) if isinstance(branch, str) and branch and not any(
-            c.isspace() or c == "`" for c in branch) else None)
-    if "head_sha" in meta:
-        heads.add(_sha(meta["head_sha"]))
-    key, head = _one_change(keys | reported), heads.pop() if len(heads) == 1 else None
-    return (key, head) if key and head else None
+    kinds: dict[str, set[tuple[Any, ...]]] = {}
+    for claim in claims:
+        kinds.setdefault(claim[0], set()).add(claim)
+    prs, branches, heads = kinds.get("pr", set()), kinds.get("branch", set()), kinds.get("head", set())
+    repos = {c[1] for c in kinds.get("repo", set()) | prs}
+    if repos - {expected[1]} or len(heads) != 1 or len(branches) > 1:
+        return None
+    head = next(iter(heads))[1]
+    if prs:
+        return (next(iter(prs)), head) if len(prs) == 1 and "local" not in kinds else None
+    return ((("local", next(iter(branches))[1])), head) if branches else None
+
+
+def build_pin(build: Mapping[str, Any], runs: Any, *, repo: Optional[str]) -> Optional[Pin]:
+    """The Change and revision a completed Build round (`settled_run`) pinned in ``repo``: every target claim of its
+    header and of each of its runs agrees on one Change (a PR, or one local branch), and the revision is the head its
+    completing run reports (with any stamped head agreeing). ``None`` when the round did not complete or any claim is
+    missing, malformed, foreign or conflicting."""
+    listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    final = settled_run(build, listed)
+    claims = _header_claims(build.get("body")) if final is not None else None
+    for r in listed if claims is not None else []:
+        found = _run_claims(parse_json_dict(r.get("metadata")), head=r is final)
+        claims = None if found is None or claims is None else claims | found
+    if final is None or "head_sha" not in parse_json_dict(final.get("metadata")):
+        return None
+    return _pin(claims, repo)
+
+
+def verify_pin(body: Any, meta: Mapping[str, Any], *, repo: Optional[str]) -> Optional[Pin]:
+    """The one Change and revision a Verify report claims to have checked in ``repo``: its Card's trusted header
+    stamps (``- Local branch target:``, or ``- Pull Request:`` with ``- Expected HEAD SHA:``; one is required) and
+    every target claim its selected run's ``meta`` supplies. ``None`` when none is stamped, or any claim is malformed,
+    foreign or conflicting (fail closed)."""
+    header = _header_claims(body)
+    if header is None or not any(c[0] in ("pr", "local") for c in header):
+        return None
+    found = _run_claims(meta, head=True)
+    return _pin(None if found is None else header | found, repo)
 
 
 def _same_change(a: Pin, b: Pin) -> bool:
@@ -540,12 +578,44 @@ def _ref(e: Mapping[str, Any]) -> dict[str, Any]:
     return {"id": e["id"], "card_id": e["source"]["card_id"], "round": e["round"], "head_sha": e["head_sha"]}
 
 
-class _Round:
-    """The facts one detection reads: rejecting governing members, ledger entries by id, Card bodies, Build pins."""
+def _panel_id(card: Mapping[str, Any]) -> Optional[str]:
+    tag = parse_panel_tag(card.get("body"))
+    return tag["panel_id"] if tag else None
 
-    def __init__(self, entries: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]],
-                 bodies: Mapping[str, Any], pins: Mapping[int, Optional[Pin]], newest: int) -> None:
-        self.rejecting, self.bodies, self.pins, self.newest = _rejecting(reports), bodies, pins, newest
+
+def governing_rejections(tasks: Any, runs_by_task: Any, reports: Sequence[Mapping[str, Any]], *,
+                         unit: Optional[str]) -> dict[tuple[int, str], list[Mapping[str, Any]]]:
+    """``{(round, lane): the rejecting members of that round's governing Verdict}`` for each round whose governing
+    Verdict completed: the lane's newest Verify Card of the round (any status) with every member of its panel, each a
+    `settled_run` that is the very run its report (``reports``: `review_reports`) was read from. A round whose
+    governing Card was cancelled, interrupted or rerun is absent: an older report never revives."""
+    runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
+    cards, final = unit_cards(tasks, unit), {}
+    for card in cards:
+        run = settled_run(card, runs.get(card["id"]))
+        if run is not None and run.get("id") is not None:
+            final[str(card["id"])] = str(run["id"])
+    by_card = {r["card_id"]: r for r in reports}
+    out = {}
+    for n, in_round in enumerate(unit_rounds(board_order(cards)), start=1):
+        for lane in VERIFY_LANES:
+            mine = [c for c in in_round if c["phase"] != "build" and card_lane(c) == lane]
+            panel = _panel_id(mine[-1]) if mine else None
+            members = [str(c["id"]) for c in mine if panel and _panel_id(c) == panel] or [str(c["id"]) for c in mine[-1:]]
+            rows = [by_card.get(cid) for cid in members]
+            if rows and all(r is not None and r["run_id"] is not None and r["run_id"] == final.get(r["card_id"])
+                            and (r["round"], r["lane"]) == (n, lane) for r in rows):
+                out[(n, lane)] = [r for r in rows if r is not None and r["verdict"] == "reject"]
+    return out
+
+
+class _Round:
+    """The facts one detection reads: governing rejections, ledger entries by id, Card bodies, Build pins, Repository."""
+
+    def __init__(self, entries: Sequence[Mapping[str, Any]], rejecting: Mapping[tuple[int, str], Sequence[Any]],
+                 bodies: Mapping[str, Any], pins: Mapping[int, Optional[Pin]], newest: int, repo: Optional[str]
+                 ) -> None:
+        self.rejecting, self.bodies, self.pins, self.newest, self.repo = rejecting, bodies, pins, newest, repo
         self.by_id = {e["id"]: e for e in entries}
 
     def bound(self, report: Mapping[str, Any], round_no: int) -> Optional[Pin]:
@@ -553,7 +623,7 @@ class _Round:
         exactly it: the same Change and revision by its Card stamps, its selected run and its recorded head; else
         ``None``."""
         pin = self.pins.get(round_no)
-        claimed = verify_pin(self.bodies.get(report["card_id"]), report["metadata"])
+        claimed = verify_pin(self.bodies.get(report["card_id"]), report["metadata"], repo=self.repo)
         return pin if pin is not None and claimed == pin and report["head_sha"] == pin[1] else None
 
     def earlier(self, fid: Any, lane: str, member: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
@@ -612,31 +682,35 @@ class _Round:
         return out
 
 
-def repeat_links(entries: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]],
-                 bodies: Mapping[str, Any], pins: Mapping[int, Optional[Pin]], *, newest_round: int
-                 ) -> list[dict[str, Any]]:
+def repeat_links(entries: Sequence[Mapping[str, Any]], rejecting: Mapping[tuple[int, str], Sequence[Any]],
+                 bodies: Mapping[str, Any], pins: Mapping[int, Optional[Pin]], *, newest_round: int,
+                 repo: Optional[str]) -> list[dict[str, Any]]:
     """Every evidenced repeat of an earlier rejected blocking ``code`` finding in the newest round's governing
     rejection (``[]``: none), each ``{lane, via, earlier, current, evidence}``.
 
-    ``entries`` are the Unit's `build_findings_ledger` entries, ``reports`` its `review_reports`, ``bodies`` its Card
-    bodies by id and ``pins`` each Build round's `build_pin` by round number, ``None`` for a round whose Build did not
-    complete (`completed_round`): such a round never establishes a repeat, as the earlier or the newest one.
+    ``entries`` are the Unit's `build_findings_ledger` entries, ``rejecting`` its `governing_rejections`, ``bodies``
+    its Card bodies by id and ``pins`` each Build round's `build_pin` in Repository ``repo`` by round number, ``None``
+    for a round whose Build did not complete (`settled_run`): such a round never establishes a repeat, as the earlier
+    or the newest one.
     """
-    facts = _Round(entries, reports, bodies, pins, newest_round)
+    facts = _Round(entries, rejecting, bodies, pins, newest_round, repo)
     return [link for lane in VERIFY_LANES for m in facts.rejecting.get((newest_round, lane), [])
             for link in facts.reported_open(lane, m) + facts.linked(lane, m)]
 
 
-def recurrence_links(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[dict[str, Any]]:
-    """`repeat_links` of ``unit`` from the Workstream's Cards (with their Kanban ``parents``) and runs."""
+def recurrence_links(tasks: Any, runs_by_task: Any, *, unit: Optional[str], repo: Optional[str]
+                     ) -> list[dict[str, Any]]:
+    """`repeat_links` of ``unit`` in Repository ``repo`` (its full name; ``None``: unknown, so none) from the
+    Workstream's Cards (with their Kanban ``parents``) and runs. The historical ledger supplies the findings; only
+    completed rounds (`settled_run`, `governing_rejections`) can establish a repeat."""
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     builds = unit_builds(tasks, unit)
-    pins = {n: build_pin(b, runs.get(b["id"])) if completed_round(b, runs.get(b["id"])) else None
-            for n, b in enumerate(builds, start=1)}
+    pins = {n: build_pin(b, runs.get(b["id"]), repo=repo) for n, b in enumerate(builds, start=1)}
     bodies = {str(t.get("id")): t.get("body") for t in tasks if isinstance(t, Mapping)} \
         if isinstance(tasks, (list, tuple)) else {}
-    return repeat_links(build_findings_ledger(tasks, runs, [], unit=unit)["entries"],
-                        review_reports(tasks, runs, unit=unit), bodies, pins, newest_round=len(builds))
+    rejecting = governing_rejections(tasks, runs, review_reports(tasks, runs, unit=unit), unit=unit)
+    return repeat_links(build_findings_ledger(tasks, runs, [], unit=unit)["entries"], rejecting, bodies, pins,
+                        newest_round=len(builds), repo=repo)
 
 
 def early_assessment_due(links: Sequence[Any], *, unfinished: Sequence[str], decision: Optional[Mapping[str, Any]],
