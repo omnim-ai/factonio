@@ -34,13 +34,13 @@ const API: RepoV2 = {
   models: {}, specialist_policy_summary: null,
   harness: {
     present: true, approved: false, reason: 'the harness commands changed since the approval', live_digest: DIGEST, approved_digest: '0123abcd9999',
-    approved_at: '2026-12-01T10:00:00Z', approved_by: 'tozes', commands: ['bun test', 'bunx oxlint .'], added_commands: ['bunx oxlint .'],
+    approved_digests: ['0123abcd9999'], approved_at: '2026-12-01T10:00:00Z', approved_by: 'tozes', commands: ['bun test', 'bunx oxlint .'], added_commands: ['bunx oxlint .'],
     removed_commands: ['eslint .'], actions: [APPROVE, REVOKE],
   },
 }
 const WEB: RepoV2 = {
   ...API, slug: 'grp-web', repo: 'grp/web', forge: 'gitlab', host: 'gitlab.internal:8443', default_branch: 'develop', ...repoDefaults,
-  harness: { ...API.harness, approved: true, reason: null, approved_digest: DIGEST, added_commands: [], removed_commands: [], actions: [{ ...REVOKE, endpoint: '/repos/grp-web/harness/approve', enabled: false, disabled_reason: WORKER_REASON }] },
+  harness: { ...API.harness, approved: true, reason: null, approved_digest: DIGEST, approved_digests: [DIGEST], added_commands: [], removed_commands: [], actions: [{ ...REVOKE, endpoint: '/repos/grp-web/harness/approve', enabled: false, disabled_reason: WORKER_REASON }] },
 }
 const REPOS: ReposResponse = { repos: [API, WEB], defaults: DEFAULTS }
 
@@ -230,11 +230,41 @@ describe('read-only harness drawer', () => {
     const d = must(drawerOf(mountRepos('&repo=acme-api&harness=1').tree()))
     const kv = findAll(get(d, hasCls('fc2-kv')), n => n.type === 'dd').map(h => normText(h.node))
     expect(kv[0]).toMatch(/^Approved by tozes \d+d ago$/)
-    expect(kv.slice(1)).toEqual(['feedbeef0123…', '0123abcd9999'])
+    expect(kv.slice(1)).toEqual(['feedbeef0123…', '0123abcd9999', '0123abcd9999'])
     expect(normText(get(d, hasCls('fc2-note')))).toBe('the harness commands changed since the approval')
     expect(findAll(get(d, hasCls('fc2-cmds')), n => n.type === 'code').map(h => normText(h.node))).toEqual(['bun test', 'bunx oxlint .'])
     expect(findAll(get(d, hasCls('fc2-diff')), n => n.type === 'li').map(h => [h.node.props['data-op'], normText(h.node)])).toEqual([['added', '+ bunx oxlint .'], ['removed', '− eslint .']])
     expect(normText(get(d, hasCls('fc2-audit')))).toContain('adds one Harness audit row to the Ledger')
+  })
+
+  test('every approved digest shows in full apart from the live one; the badge follows server status when none matches', () => {
+    const PR = '7'.repeat(64)
+    const pr = { ...API, harness: { ...API.harness, approved_digests: ['0123abcd9999', PR] } }
+    const live = { ...WEB, harness: { ...WEB.harness, approved_digests: [PR, DIGEST] } }
+    answer({ repos: ok({ repos: [pr, live], defaults: DEFAULTS }) })
+    const rows = (slug: string) => {
+      const d = must(drawerOf(mountRepos(`&repo=${slug}&harness=1`).tree()))
+      const sec = get(d, byAttr('data-part', 'approved-digests'))
+      return [findAll(d, n => n.type === 'dt').map(h => normText(h.node)).at(-1), ...findAll(sec, n => n.type === 'li').map(h => [h.node.props['data-live'], normText(h.node), get(h.node, n => n.type === 'code').props['title']])]
+    }
+    expect(rows('acme-api')).toEqual(['All approved · 2', ['false', '0123abcd9999', '0123abcd9999'], ['false', '777777777777…', PR]])
+    expect(rows('grp-web')).toEqual(['All approved · 2', ['false', '777777777777…', PR], ['true', 'feedbeef0123… · live', DIGEST]])
+    const kv = findAll(get(must(drawerOf(mountRepos('&repo=grp-web&harness=1').tree())), hasCls('fc2-kv')), n => n.type === 'dd').map(h => normText(h.node))
+    expect(kv.slice(1, 3)).toEqual(['feedbeef0123…', 'feedbeef0123…'])
+    const tree = mountRepos().tree()
+    expect(normText(get(card(tree, 'acme-api'), hasCls('fc2-repo-trust')))).toBe('Harness not approved the harness commands changed since the approval')
+  })
+
+  test('an older backend without approved_digests keeps the singular detail and served actions; none approved says so', () => {
+    const { approved_digests: _d, ...legacy } = API.harness
+    answer({ repos: ok({ repos: [{ ...API, harness: legacy as RepoV2['harness'] }], defaults: DEFAULTS }) })
+    const d = must(drawerOf(mountRepos('&repo=acme-api&harness=1').tree()))
+    expect(find(d, byAttr('data-part', 'approved-digests'))).toBeNull()
+    expect(findAll(get(d, hasCls('fc2-kv')), n => n.type === 'dd').map(h => normText(h.node)).slice(1)).toEqual(['feedbeef0123…', '0123abcd9999'])
+    expect(findAll(d, n => n.type === 'button' && n.props['data-action'] === 'open-confirm').length).toBe(1)
+    answer({ repos: ok({ repos: [{ ...API, harness: { ...API.harness, approved_digest: null, approved_digests: [], approved_at: null, approved_by: null, actions: [APPROVE] } }], defaults: DEFAULTS }) })
+    const none = must(drawerOf(mountRepos('&repo=acme-api&harness=1').tree()))
+    expect(findAll(get(none, hasCls('fc2-kv')), n => n.type === 'dd' || n.type === 'dt').map(h => normText(h.node)).slice(-2)).toEqual(['All approved · 0', 'None'])
   })
 
   test('served actions: approve pins expected_digest by typed SHA prefix; revoke confirms; a disabled action shows its reason', async () => {
