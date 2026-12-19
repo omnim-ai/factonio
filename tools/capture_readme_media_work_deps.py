@@ -91,10 +91,11 @@ export function workDepsScene(scene) {
   };
   return { answer, ws: WD_WS };
 }
-/** `[<scene> <path>, [model, payload]]` for every scene read (validated like `V2_SCHEMAS`). */
+/** `[work:<scene> <path>, [model, payload]]` for every scene read (validated like `V2_SCHEMAS`); the `work:` prefix
+ * keeps them apart from the sidebar's same-named dependency scenes. */
 export const workDepsSceneFixtures = () => WORK_DEPS_SCENES.flatMap(scene => {
   const { answer } = workDepsScene(scene);
   return [['/v2/workstreams', 'WorkstreamListResponse'], [`/v2/workstreams/${WD_WS}`, 'WorkstreamDetailResponse'], [`/v2/workstreams/${WD_HOUSE}`, 'WorkstreamDetailResponse']]
-    .map(([route, model]) => [`${scene} ${route}`, [model, servedPayload(answer(route, 'scope=global'))]]);
+    .map(([route, model]) => [`work:${scene} ${route}`, [model, servedPayload(answer(route, 'scope=global'))]]);
 });
 """.replace("__SCENES__", json.dumps(WORK_DEPS_SCENES))

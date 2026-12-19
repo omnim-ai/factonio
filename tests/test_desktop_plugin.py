@@ -61,7 +61,9 @@ React.__rerender(); counts.push(runs); deps.a = 2; React.__rerender(); counts.pu
 out.themes = JSON.parse(process.env.FC_SEARCHES).map(search => { const location = { search }, document = { documentElement: { dataset: {} } }; eval(process.env.FC_THEME_JS); return document.documentElement.dataset.theme ?? null })
 // The capture harness /v2 fixtures, bootPlugin's REST log (`window.__fcRestLog`) and the sidebar's `?status=` / `?v2=` faults (`railFault`).
 const mock = await import('mock-data')
-out.v2 = Object.fromEntries([...Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]), ...mock.laneSceneFixtures(), ...mock.verifySceneFixtures(), ...mock.interventionSceneFixtures(), ...mock.cardsSceneFixtures(), ...mock.retrySceneFixtures(), ...mock.retryLimitSceneFixtures(), ...mock.insightsSceneFixtures(), ...mock.dependenciesSceneFixtures(), ...mock.workDepsSceneFixtures(), ['status=legacy /status', ['StatusResponse', mock.RAIL_LEGACY_STATUS]]])
+const v2Entries = [...Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]), ...mock.laneSceneFixtures(), ...mock.verifySceneFixtures(), ...mock.interventionSceneFixtures(), ...mock.cardsSceneFixtures(), ...mock.retrySceneFixtures(), ...mock.retryLimitSceneFixtures(), ...mock.insightsSceneFixtures(), ...mock.dependenciesSceneFixtures(), ...mock.workDepsSceneFixtures(), ['status=legacy /status', ['StatusResponse', mock.RAIL_LEGACY_STATUS]]]
+out.v2Entries = v2Entries.length
+out.v2 = Object.fromEntries(v2Entries)
 const { ctx } = await mock.bootPlugin(() => 'scene')
 out.restLog = [await ctx.rest('/repos/acme/harness/audit', { method: 'POST', body: {} }), await ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r]), window.__harnessRequests === window.__fcRestLog]
 const settled = (p) => Promise.race([p.then(() => 'ok', e => `err ${e.status}`), new Promise(r => setTimeout(() => r('pending'), 20))]), paths = ['/status', '/v2/workstreams?scope=session', '/v2/inbox', '/v2/workstreams/ws1', '/v2/meta/taxonomy']
@@ -239,6 +241,7 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
                 merged = [u["merge_gate"] for u in payload["units"] if u["state"] == "merged"] if model == "WorkstreamDetailResponse" else []
                 self.assertEqual([(g["state"], g["stale"]) for g in merged], [("pass", False)] * len(merged))  # settled, as merge_gate_view serves it
         self.assertTrue(any(u["state"] == "merged" for m, p in _shim_probe()["v2"].values() if m == "WorkstreamDetailResponse" for u in p["units"]))
+        self.assertEqual(_shim_probe()["v2Entries"], len(_shim_probe()["v2"]))  # no scene fixture key overwrites another
         log = [["number", {"method": "POST", "path": "/repos/acme/harness/audit", "body": {}}], ["number", {"method": "POST", "path": "/v2/refresh", "body": {}}]]
         self.assertEqual(_shim_probe()["restLog"], ["scene", {"summaries_kicked": True, "gate_refresh_kicked": False}, log, True])
         lanes = {p.split(" ")[0]: (v[1]["summary"]["need_you_count"], v[1]["summary"]["maintenance_count"]) for p, v in _shim_probe()["v2"].items() if p.endswith(" /v2/inbox?scope=global")}
