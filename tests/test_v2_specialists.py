@@ -941,6 +941,42 @@ class TestRetryHistorySpecialist(_Home):
         cs.revoke_countersign(lg.REPO, 21, signed, why="reconsidered", actor="cli")
         self.assertEqual(self._unit()["retry_summary"]["rounds"][0], "fail")
 
+    def test_a_malformed_newest_roster_keeps_earlier_signed_rounds_warn_and_the_live_review_blocked(self):
+        from contextlib import closing
+
+        from factonio import trail
+        from factonio.config.config import list_repos
+        from factonio.foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
+        from factonio.repos import specialist_gate as sg
+        from factonio.trail.store import query_trail_ro, resolve_db_path
+
+        lg._finish(lg._round(POLICY)["sdk"], "reject", "sdk")
+        self._sign()
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(head=OTHER), "id": "t_b21r",
+                                                                       "offset": 2}])
+        _snapshot(head=OTHER)
+        bad = trail.log_decision("spawn_verify", workstream=WS, repo_slug="acme-sample", phase="verify", why="bad",
+                                 result="spawned", evidence={"pr_number": 21, "head_sha": OTHER,
+                                                             "specialists": {"schema_version": 1}})
+        unit = self._unit()
+        live = unit["specialist_review"]
+        self.assertEqual((live["state"], live["countersign_id"], live["countersignable"]), ("blocked", None, False))
+        self.assertIn("malformed", live["reason"])
+        self.assertEqual(unit["retry_summary"]["rounds"][0], "warn")
+        kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+        with closing(query_trail_ro(resolve_db_path(None))) as tconn, closing(kconn):  # lists the earlier round only
+            [review] = sg.specialist_reviews({"k": {"repo": lg.REPO, "target": {"pr_number": 21}, "live_head": OTHER,
+                                                    "target_base": "main"}}, list_repos(),
+                                             trail_conn=tconn, kanban_conn=kconn).values()
+        self.assertEqual(len(review[sg.SIGNED_ROUNDS]), 1)
+        self.assertNotIn(bad["id"], review[sg.SIGNED_ROUNDS])
+        self.assertEqual((review["state"], review["countersign_id"]), ("blocked", None))
+        with mock.patch.object(sg, "countersign_expectation", return_value={}), \
+                mock.patch.object(sg, "covering_specialist_countersign_id", return_value="d_forged"):
+            forged = lg._review({"pr_number": 21}, head=OTHER)  # a covering countersign never clears an error
+        self.assertEqual((forged["state"], forged["countersign_id"]), ("blocked", None))
+        self.assertIn("malformed", forged["reason"])
+
     def test_an_unsigned_rejection_stays_fail_and_a_policy_change_never_repaints_it(self):
         from tests._repo_fixtures import _set_repo_field
 

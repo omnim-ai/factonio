@@ -414,6 +414,7 @@ _TRAIL_UNREADABLE = "trail.db could not be read"
 # Private `specialist_reviews` key (never served): the recorded rounds an active owner countersign covers.
 SIGNED_ROUNDS = "_signed_round_ids"
 _KANBAN_UNREADABLE = "kanban.db could not be read"
+_MALFORMED_ROSTER = "the newest Verify round's specialist roster is malformed"
 
 
 def _card_ids(rounds: list[tuple[dict[str, Any], Any]]) -> list[str]:
@@ -421,9 +422,8 @@ def _card_ids(rounds: list[tuple[dict[str, Any], Any]]) -> list[str]:
 
 
 def _gathered(index: RepoRounds, rounds: list[tuple[dict[str, Any], Any]], cards: dict[str, Any]) -> Gathered:
-    if rounds and rounds[0][1] is None:
-        return "the newest Verify round's specialist roster is malformed", False, rounds, cards, []
-    return None, False, rounds, cards, index.countersigns_for(rounds)
+    error = _MALFORMED_ROSTER if rounds and rounds[0][1] is None else None  # earlier rounds keep their countersigns
+    return error, False, rounds, cards, index.countersigns_for(rounds)
 
 
 def _gather(entry: Mapping[str, Any], target: Target) -> Gathered:
@@ -642,7 +642,7 @@ def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) 
     """Ids of the target's recorded rounds whose own failing required set an active owner countersign covers at that
     round's head and base (`countersign_expectation` of `_recorded_decision`; a revoked countersign is inactive)."""
     error, _, rounds, cards, countersigns = gathered
-    if error is not None or not countersigns:
+    if error not in (None, _MALFORMED_ROSTER) or not countersigns:
         return []
     by_round: dict[str, list[Mapping[str, Any]]] = {}
     for cs in countersigns:
@@ -740,7 +740,7 @@ def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str
                                          if ro is not None], cards)}
     expected = countersign_expectation(entry, target, review, live_head=live_head, target_base=target_base)
     covering = covering_specialist_countersign_id(countersigns, expected) if expected is not None else None
-    if covering is not None:
+    if covering is not None and error is None:  # a countersign never clears or signs a review with an evidence error
         signed = specialist_gate(**facts, countersigned=True)
         review.update(state=signed.state, reason=signed.reason, countersign_id=covering)
     return review
