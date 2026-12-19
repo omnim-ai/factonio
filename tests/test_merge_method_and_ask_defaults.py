@@ -13,7 +13,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -793,6 +793,74 @@ class TestMergePrHardening(unittest.TestCase):
         pending = _verify_card("behavior")
         self._refused(*self._merge(workstream="t-m"), f"card(s) {pending} are still active")
         self.assertEqual([r["result"] for r in _merge_rows()].count("merged"), 1)
+
+    @staticmethod
+    def _specialist(reviewer: str = "sec", role: str = "required", verdict: Optional[str] = None) -> str:
+        """A specialist reviewer Card for this Change (``verdict``: completed with it, else active)."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tests._repo_fixtures import _complete
+
+        policy = "b" * 64 if role == "required" else "none"
+        stamp = f"- Specialist reviewer: `{reviewer}` (role=`{role}`, policy=`{policy}`, brief=`{'c' * 64}`)\n"
+        with connect_closing() as conn:
+            card = kb.create_task(conn, title=f"[specialist:{reviewer}] {REPO}#21", body=f"- Repository: `{REPO}`\n{stamp}",
+                                  assignee="factonio", tenant="t-m", skills=["factonio:verify-specialist"])
+        if verdict is not None:
+            _complete(card, verdict)
+        return card
+
+    @staticmethod
+    def _roster(*reviewers: tuple[str, str, Optional[str]]) -> dict[str, Any]:
+        """A recorded ``specialists`` roster of ``(reviewer id, role, card id)``."""
+        required = any(role == "required" for _, role, _ in reviewers)
+        return {"schema_version": 1, "policy_revision": "b" * 64 if required else None, "base_branch": "main",
+                "reviewers": [{"id": rid, "name": rid, "role": role, "brief_sha256": "c" * 64, "model_selection": "inherit",
+                               "model": {}, "card_id": card, "start_error": None} for rid, role, card in reviewers]}
+
+    def _keeps_newest(self, roster: Any, *archived: str) -> None:
+        """An older pass, then a same-head round recording ``roster`` whose built-in pair (and ``archived``) is archived:
+        the newest round still decides and Verify refuses it with no merge."""
+        self._pair()
+        newer = self._pair(specialists=roster)
+        self._archive(*newer, *archived)
+        res, gh = self._merge(workstream="t-m")
+        self._refused(res, gh, f"Verify card {newer[0]} is archived with verdict pass")
+        self.assertEqual(res["check"], "verify_state")
+
+    def test_a_missing_or_unattributable_required_specialist_keeps_the_newest_round(self):
+        wrong = self._specialist("other")  # another reviewer's archived Card
+        self._archive(wrong)
+        for case, roster in (("missing", self._roster(("sec", "required", "t_gone"))),
+                             ("never started", self._roster(("sec", "required", None))),
+                             ("misattributed", self._roster(("sec", "required", wrong))),
+                             ("unreadable", {"schema_version": 2})):
+            with self.subTest(case=case):
+                self._keeps_newest(roster)
+
+    def test_an_active_required_specialist_keeps_the_newest_round(self):
+        self._keeps_newest(self._roster(("sec", "required", self._specialist())))
+
+    def test_a_done_rejecting_required_specialist_keeps_the_newest_round(self):
+        self._keeps_newest(self._roster(("sec", "required", self._specialist(verdict="reject"))))
+
+    def test_a_listed_advisory_specialist_must_be_archived_too(self):
+        style = self._specialist("style", "advisory", verdict="pass")
+        self._keeps_newest(self._roster(("style", "advisory", style)))
+        self._keeps_newest(self._roster(("style", "advisory", "t_gone")))
+
+    def test_a_complete_archived_roster_with_specialists_is_still_skipped(self):
+        self._pair()
+        style = self._specialist("style", "advisory", verdict="pass")
+        self._archive(style, *self._pair(specialists=self._roster(("style", "advisory", style), ("lint", "advisory", None))))
+        res, gh = self._merge(workstream="t-m")
+        self.assertEqual((res["merged"], [c[:2] for c in gh.calls].count(["pr", "merge"])), (True, 1), res)
+        self._pair()
+        sec = self._specialist(verdict="pass")
+        self._archive(sec, *self._pair(specialists=self._roster(("sec", "required", sec))))
+        res, gh = self._merge(workstream="t-m")  # Verify skips it; the independent specialist round hold still applies
+        self._refused(res, gh, "is not the Verify round the built-in checks judged")
+        self.assertNotIn(res["check"], ("verify_state", "panel_consensus"))
 
     def test_a_corrupt_kanban_db_refuses_while_an_empty_board_is_no_state(self):
         board = Path(os.environ["HERMES_KANBAN_DB"])

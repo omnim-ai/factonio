@@ -11,7 +11,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from ..metrics import card_targets, classify_phase
 from ..foundation.store_kanban import (
@@ -44,13 +44,14 @@ from ..verification.panel import (
     verdict_bucket,
 )
 from ..verification.formal import validate_mechanical_verify_receipt
-from ..verification.pause import round_lane_roles
+from ..verification.pause import is_reviewer_card, round_card_ids, round_lane_roles, round_reviewer_roles
 from ..harness.journey_receipt import (
     acceptance_receipt_errors, claims_acceptance, is_journey_receipt, journey_receipt_errors, receipt_base_ref,
 )
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INACTIVE_CARD_STATUSES,
+    SPECIALIST_PHASE,
     VERIFY_PHASES,
     canonical_or_legacy,
 )
@@ -113,6 +114,11 @@ CardRuns = list[tuple[dict[str, Any], list[dict[str, Any]]]]
 def _read_verify_cards() -> Optional[CardRuns]:
     """Every Verification card on the board (never filtered by a caller-supplied workstream) with its runs; ``[]``
     without a board, ``None`` when the board cannot be read (fail closed). Strictly read-only."""
+    return _read_cards(VERIFY_PHASES)
+
+
+def _read_cards(phases: Collection[str]) -> Optional[CardRuns]:
+    """`_read_verify_cards` for the Cards of ``phases``."""
     try:
         conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         if conn is None:
@@ -123,7 +129,7 @@ def _read_verify_cards() -> Optional[CardRuns]:
                 return []
             cols = select_list(_VERIFY_CARD_COLUMNS, available)
             tasks = [t for t in (dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks"))
-                     if classify_phase(t) in VERIFY_PHASES]
+                     if classify_phase(t) in phases]
             runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
     except (sqlite3.Error, OSError):
         return None
@@ -146,22 +152,29 @@ def _stamped_panel(task: Mapping[str, Any]) -> Optional[str]:
 
 def _wholly_archived(evidence: Any, mine: CardRuns, board: CardRuns) -> bool:
     """Whether the board proves a recorded round complete and wholly archived (any missing, inconsistent or
-    unattributable evidence proves nothing). Its built-in lanes (`round_lane_roles`) name distinct Cards, each bound to
-    this Change (``mine``), archived, of its lane's phase and stamped for the round's panel (a standard round's for
-    none); every other Card the row names is bound and archived; and every board Card stamped for its panel is on
-    its roster."""
+    unattributable evidence proves nothing). Its built-in lanes (`round_lane_roles`) and required specialist reviewers
+    (`round_card_ids`) name distinct Cards; every Card it names (an advisory reviewer that never started names none)
+    is bound to this Change (``mine``) and archived; each lane Card is of its lane's phase and stamped for the round's
+    panel (a standard round's for none), each reviewer Card is that reviewer's (`is_reviewer_card`); and every built-in
+    board Card stamped for its panel is on its roster."""
     consistent, panel = _round_panel(evidence) if isinstance(evidence, Mapping) else (False, None)
     roles = round_lane_roles(evidence) if consistent else None
-    ids = [i for _, i in roles or []]
-    if not roles or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+    reviewers = round_reviewer_roles(evidence) if roles else None
+    required = round_card_ids(evidence) if reviewers is not None else None
+    if roles is None or reviewers is None or required is None:
         return False
+    named = [(rid, role, card) for rid, role, card in reviewers if card is not None or role != "advisory"]
     by_id = {str(t["id"]): t for t, _ in mine}
     if not all((t := by_id.get(i)) is not None and classify_phase(t) == phase and _stamped_panel(t) == panel
-               for phase, i in roles):
+               for phase, i in roles) \
+            or not all((t := by_id.get(str(card))) is not None and is_reviewer_card(t, rid, role)
+                       for rid, role, card in named):
         return False
-    stamped = {str(t["id"]) for t, _ in board if panel is not None and _stamped_panel(t) == panel}
-    return stamped <= set(ids) and all(by_id.get(i, {}).get("status") == "archived"
-                                       for i in {*ids, *_round_card_ids(evidence)})
+    stamped = {str(t["id"]) for t, _ in board
+               if panel is not None and classify_phase(t) in VERIFY_PHASES and _stamped_panel(t) == panel}
+    return stamped <= {i for _, i in roles} and all(
+        by_id.get(i, {}).get("status") == "archived"
+        for i in {*required, *(str(card) for _, _, card in named), *_round_card_ids(evidence)})
 
 
 def select_round(rows: Sequence[dict[str, Any]], mine: CardRuns, board: CardRuns) -> Optional[dict[str, Any]]:
@@ -183,7 +196,7 @@ def _latest_spawn_verify(full_repo: str, pr_number: int) -> tuple[bool, Optional
     `kanban.db` (read-only): `select_round` over the PR's cards (an unreadable board proves no archive: the newest)."""
     try:
         rows = active_spawn_verify_rows(full_repo, pr_number)
-        cards = _read_verify_cards() or []
+        cards = _read_cards((*VERIFY_PHASES, SPECIALIST_PHASE)) or []
         key = full_repo.lower()
         mine = [(t, r) for t, r in cards if _card_pr_matches(t, r, key, pr_number)]
         return True, select_round(rows, mine, cards)

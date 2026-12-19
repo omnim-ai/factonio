@@ -15,7 +15,9 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
-from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
+from .panel_parts.stamps import (
+    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list, parse_specialist_stamp,
+)
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     PAUSE_HOLD_KEY_PREFIX,
@@ -159,16 +161,31 @@ def pause_refusal(workstream: str, decision_id: Any, action: str) -> str:
             f"runs `hermes factonio resume {workstream}`.")
 
 
-def _required_reviewer_ids(evidence: Mapping[str, Any]) -> list[Any]:
-    """The Card id of every ``required`` reviewer on the round's recorded specialist roster (``None`` for one never
-    created); a roster that is present but unreadable yields ``[None]``."""
+def round_reviewer_roles(evidence: Mapping[str, Any]) -> Optional[list[tuple[Any, Any, Any]]]:
+    """``(reviewer id, role, Card id)`` of every reviewer on a ``spawn_verify`` row's recorded specialist roster (``[]``
+    without one); ``None`` when the roster is present but unreadable."""
     roster = evidence.get("specialists")
     if roster is None:
         return []
     reviewers = roster.get("reviewers") if isinstance(roster, Mapping) else None
     if not isinstance(reviewers, list) or not all(isinstance(r, Mapping) for r in reviewers):
-        return [None]
-    return [r.get("card_id") for r in reviewers if r.get("role") == "required"]
+        return None
+    return [(r.get("id"), r.get("role"), r.get("card_id")) for r in reviewers]
+
+
+def is_reviewer_card(task: Mapping[str, Any], reviewer_id: Any, role: Any) -> bool:
+    """Whether ``task`` is the specialist Card of ``reviewer_id`` in ``role``: its skill-decided phase and the one
+    trusted header stamp (titles are never read)."""
+    stamp = parse_specialist_stamp(task.get("body"))
+    return classify_phase(dict(task)) == SPECIALIST_PHASE and stamp is not None \
+        and (stamp["reviewer_id"], stamp["role"]) == (reviewer_id, role)
+
+
+def _required_reviewer_ids(evidence: Mapping[str, Any]) -> list[Any]:
+    """The Card id of every ``required`` reviewer on the round's recorded specialist roster (``None`` for one never
+    created); a roster that is present but unreadable yields ``[None]``."""
+    reviewers = round_reviewer_roles(evidence)
+    return [None] if reviewers is None else [card for _, role, card in reviewers if role == "required"]
 
 
 def _first_id(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
@@ -522,11 +539,11 @@ def unknown_result(result: Mapping[str, Any], why: str) -> dict[str, Any]:
 __all__ = [
     "FORGE_DECISIONS", "HOLD_RELEASED_RESULT", "NO_LONGER_DUE", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
     "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_handoff", "build_target", "card_phase", "forge_window_start",
-    "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "open_hold_pauses", "open_holds",
+    "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "is_reviewer_card", "open_hold_pauses", "open_holds",
     "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
-    "round_lane_ids", "round_lane_roles", "verification_key",
+    "round_lane_ids", "round_lane_roles", "round_reviewer_roles", "verification_key",
 ]
 
 
