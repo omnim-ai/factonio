@@ -15715,14 +15715,19 @@ function retryHistory(unit) {
 
 // src/desktop/views/workstreams/StagePanels.tsx
 import { jsx as jsx57, jsxs as jsxs50, Fragment as Fragment12 } from "react/jsx-runtime";
-var Actions = ({ ctx, actions, emphasis = false }) => /* @__PURE__ */ jsx57("div", {
+var Actions = ({ ctx, actions, emphasis = false, onDone }) => /* @__PURE__ */ jsx57("div", {
   className: "fc2-acts",
   "data-emphasis": emphasis ? "primary" : undefined,
   children: actions.map((a) => /* @__PURE__ */ jsx57(ActionControl, {
     ctx,
-    action: a
+    action: a,
+    ...onDone === undefined ? {} : { onDone: (r) => onDone(r, a) }
   }, actionId(a)))
 });
+var messageOf2 = (result) => {
+  const r = result;
+  return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
+};
 var STAGE_ACTIONS2 = { recheck_panel: "ai_verification", refresh_gate: "merge_gate" };
 var STAGE_ACTION_KINDS = Object.keys(STAGE_ACTIONS2);
 function StageActions2({ ctx, unit, stage }) {
@@ -15742,10 +15747,29 @@ function stageSub(stage) {
   const word = stageStateWord(stage.status);
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word;
 }
-function DesignDecision({ ctx, actions, item }) {
+var DESIGN_RESULT = "design-decision-result";
+var DESIGN_CARD = "design-decision-card";
+var DESIGN_RECORDED = "Decision recorded. If the Workstream’s chat does not continue with it, continue there.";
+var cardOf = (a) => String(a.pins["card_id"] ?? "");
+function useDesignOutcome(ctx, ws, acts) {
+  const results = useRefusals(ctx, DESIGN_RESULT);
+  const cards = useRefusals(ctx, DESIGN_CARD);
+  const said = acts.every((a) => cardOf(a) === cards.get(ws)) ? results.get(ws) : null;
+  const onDone = (result, action) => {
+    const out = messageOf2(result);
+    cards.set(ws, cardOf(action));
+    results.set(ws, out?.message ?? DESIGN_RECORDED);
+    if (out?.notified === false)
+      host.notify({ kind: "warning", message: out.message });
+  };
+  return { said, onDone };
+}
+var designActs = (actions, item) => actions.length > 0 ? actions : item?.actions ?? [];
+function DesignDecision({ ctx, ws, actions, item }) {
   const needs = item?.needs_you === true;
-  const acts = actions.length > 0 ? actions : item?.actions ?? [];
-  if (!needs && acts.length === 0)
+  const acts = designActs(actions, item);
+  const { said, onDone } = useDesignOutcome(ctx, ws, acts);
+  if (!needs && acts.length === 0 && said === null)
     return null;
   return /* @__PURE__ */ jsxs50("div", {
     className: "fc2-stage-group",
@@ -15757,8 +15781,15 @@ function DesignDecision({ ctx, actions, item }) {
       acts.length > 0 ? /* @__PURE__ */ jsx57(Actions, {
         ctx,
         actions: acts,
-        emphasis: needs
-      }, "a") : null
+        emphasis: needs,
+        onDone
+      }, "a") : null,
+      said === null ? null : /* @__PURE__ */ jsx57("p", {
+        className: "fc2-help",
+        role: "status",
+        "data-part": "design-outcome",
+        children: said
+      }, "r")
     ]
   });
 }
@@ -15813,6 +15844,7 @@ function FramingPanel({ ctx, detail, step, item }) {
       }, "a") : null,
       step.phase === "design" ? /* @__PURE__ */ jsx57(DesignDecision, {
         ctx,
+        ws: detail.workstream,
         actions: detail.actions,
         item
       }, "d") : null
@@ -16081,7 +16113,7 @@ var CHECKING = "Checking whether your decision was recorded. No choice is offere
 var UNCHECKED = "Couldn’t check state: Refresh before choosing again.";
 var CLOSED_NOTE = "This Retry assessment no longer takes a choice. The Unit refreshes in a moment.";
 var READ_TIMEOUT_MS = 15000;
-var cardOf = (a) => String(a.pins["assessment_card_id"] ?? "");
+var cardOf2 = (a) => String(a.pins["assessment_card_id"] ?? "");
 var pinText = (pins, name) => String(pins[name] ?? "");
 var choiceOf = (a) => String(a.pins["choice"] ?? "");
 var domSafe2 = (s) => s.replace(/[^A-Za-z0-9_-]+/g, "-");
@@ -16091,7 +16123,7 @@ function sameAvailability(a, b) {
 }
 var names = (item, card) => item !== undefined && card !== "" && item.card_id === card;
 function heldReason(choices, card, item) {
-  if (choices.some((a) => cardOf(a) !== card))
+  if (choices.some((a) => cardOf2(a) !== card))
     return OTHER_ASSESSMENT;
   if (item === undefined)
     return null;
@@ -16245,10 +16277,6 @@ async function readState(ctx, w) {
     return parseV2Error(err).status === 404 ? "closed" : null;
   }
 }
-var messageOf2 = (result) => {
-  const r = result;
-  return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
-};
 function settle(out, card, { recorded, unknown, closed, refusals, results, setFields }, assessment) {
   if (out.ok) {
     recorded.claim(assessment);

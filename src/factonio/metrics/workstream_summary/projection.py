@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ...foundation.validators import WORKSTREAM_RE
-from ...foundation.vocabulary import canonical_or_legacy, contains_holdout_reference
+from ...foundation.vocabulary import DESIGN_DECISION_CHOICES, canonical_or_legacy, contains_holdout_reference
 from .core import (
     Card,
     FRAMING_PHASES,
@@ -56,8 +56,7 @@ def _shared_step(scope: Scope, cards: Sequence[Card]) -> Optional[str]:
     return "done" if last.get("status") == "done" else "queued"
 
 
-_APPROVE_DESIGN = frozenset({"approve_design", "design_approved"})
-_DESIGN_DECISIONS = _APPROVE_DESIGN | {"request_design_revision", "design_revision_requested"}
+_DESIGN_DECISIONS = frozenset(DESIGN_DECISION_CHOICES)
 
 
 def design_awaiting(card: Card, cards: Sequence[Card], trail_rows: Optional[Sequence[Mapping[str, Any]]]) -> bool:

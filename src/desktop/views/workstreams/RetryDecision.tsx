@@ -26,7 +26,7 @@ import { InterventionCard } from '../inbox/InterventionCard'
 import type { DecisionSlot } from '../inbox/InterventionCard'
 import { servedRetryDetail } from '../rail/RetryStage'
 import { closeOnEscape } from '../repos/EditorBars'
-import { Actions } from './StagePanels'
+import { Actions, messageOf } from './StagePanels'
 
 export const DECISION_KIND = 'record_retry_decision'
 const LOCK = 'retry-decision'
@@ -216,12 +216,6 @@ async function readState(ctx: Pick<PluginContext, 'rest'>, w: PendingWrite): Pro
   } catch (err) {
     return parseV2Error(err).status === 404 ? 'closed' : null
   }
-}
-
-const messageOf = (result: unknown): { message: string; notified: boolean } | null => {
-  const r = result as { message?: unknown; notified?: unknown } | null
-  return r !== null && typeof r === 'object' && typeof r.message === 'string' && typeof r.notified === 'boolean'
-    ? { message: r.message, notified: r.notified } : null
 }
 
 interface Stores {

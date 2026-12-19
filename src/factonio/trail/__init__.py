@@ -102,6 +102,7 @@ from .decisions import (
 )
 from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
 from .retry_decided import retry_decided_id as retry_decided_id, retry_decided_locked as retry_decided_locked
+from .design_decided import design_decided as design_decided
 from .gate_snapshots import (
     MAX_GATE_CHECKS as MAX_GATE_CHECKS,
     PENDING_TTL_S as PENDING_TTL_S,
@@ -272,6 +273,7 @@ __all__ = [
     "workstream_closure_marks_from_trail",
     "retry_decided_id",
     "retry_decided_locked",
+    "design_decided",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",
 ]

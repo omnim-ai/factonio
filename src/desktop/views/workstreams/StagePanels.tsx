@@ -4,7 +4,9 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { actionId } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
+import { useRefusals } from '../../api/locks'
 import { RETRY_STAGE } from '../../api/routes'
+import { host } from '../../api/runtime'
 import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
 import { CiNote, LastChecked, STALE_GATE, gateHead, lastOf, useCiView } from '../../components/CiEvidence'
@@ -18,9 +20,19 @@ import { framingIdle } from '../rail/FramingRows'
 import { Group, RetryPanel } from './RetryPanel'
 import { CardRow, RoundList, VendorChip } from './Rounds'
 
-/** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's). */
-export const Actions = ({ ctx, actions, emphasis = false }: { ctx: PluginContext; actions: readonly ActionV2[]; emphasis?: boolean }) =>
-  <div className="fc2-acts" data-emphasis={emphasis ? 'primary' : undefined}>{actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} />)}</div>
+/** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's); `onDone` receives
+ * a successful post's served result and its action. */
+export const Actions = ({ ctx, actions, emphasis = false, onDone }: { ctx: PluginContext; actions: readonly ActionV2[]; emphasis?: boolean; onDone?: (result: unknown, action: ActionV2) => void }) =>
+  <div className="fc2-acts" data-emphasis={emphasis ? 'primary' : undefined}>{actions.map(a =>
+    <ActionControl key={actionId(a)} ctx={ctx} action={a} {...(onDone === undefined ? {} : { onDone: (r: unknown) => onDone(r, a) })} />)}</div>
+
+/** A served decision outcome: its `message` and whether the Workstream's session was asked to continue (`notified`,
+ * a strict boolean); null when either is absent or malformed (an older server). */
+export const messageOf = (result: unknown): { message: string; notified: boolean } | null => {
+  const r = result as { message?: unknown; notified?: unknown } | null
+  return r !== null && typeof r === 'object' && typeof r.message === 'string' && typeof r.notified === 'boolean'
+    ? { message: r.message, notified: r.notified } : null
+}
 
 /** Served unit action kinds that render in their stage panel (not in the owner bar), by stage. */
 const STAGE_ACTIONS: Readonly<Record<string, string>> = { recheck_panel: 'ai_verification', refresh_gate: 'merge_gate' }
@@ -42,15 +54,43 @@ export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_m
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
 
+const DESIGN_RESULT = 'design-decision-result'
+const DESIGN_CARD = 'design-decision-card'
+/** A recorded decision whose response names no delivery (an older server): nothing is implied about the chat. */
+export const DESIGN_RECORDED = 'Decision recorded. If the Workstream\u2019s chat does not continue with it, continue there.'
+
+const cardOf = (a: ActionV2): string => String(a.pins['card_id'] ?? '')
+
+/** The kept outcome of the last Design decision recorded here on `ws` (shown while no other Design Card is offered)
+ * and the `onDone` that keeps one: the served message, else `DESIGN_RECORDED`; no session asked to continue also
+ * raises a warning. */
+function useDesignOutcome(ctx: PluginContext, ws: string, acts: readonly ActionV2[]) {
+  const results = useRefusals(ctx, DESIGN_RESULT)
+  const cards = useRefusals(ctx, DESIGN_CARD)
+  const said = acts.every(a => cardOf(a) === cards.get(ws)) ? results.get(ws) : null
+  const onDone = (result: unknown, action: ActionV2) => {
+    const out = messageOf(result)
+    cards.set(ws, cardOf(action))
+    results.set(ws, out?.message ?? DESIGN_RECORDED)
+    if (out?.notified === false) host.notify({ kind: 'warning', message: out.message })
+  }
+  return { said, onDone }
+}
+
+const designActs = (actions: readonly ActionV2[], item: InboxItemV2 | undefined): readonly ActionV2[] =>
+  actions.length > 0 ? actions : item?.actions ?? []
+
 /** The design decision: the workstream's served actions (else its item's); while its item needs you, its sentence and
- * the filled first action. */
-function DesignDecision({ ctx, actions, item }: { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined }) {
+ * the filled first action; a recorded decision's served message, as text, stays after the actions and item clear. */
+function DesignDecision({ ctx, ws, actions, item }: { ctx: PluginContext; ws: string; actions: readonly ActionV2[]; item: InboxItemV2 | undefined }) {
   const needs = item?.needs_you === true
-  const acts = actions.length > 0 ? actions : item?.actions ?? []
-  if (!needs && acts.length === 0) return null
+  const acts = designActs(actions, item)
+  const { said, onDone } = useDesignOutcome(ctx, ws, acts)
+  if (!needs && acts.length === 0 && said === null) return null
   return <div className="fc2-stage-group" data-lane={needs ? 'needs_you' : undefined}>
     {needs ? <p key="s">{item.sentence}</p> : null}
-    {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} emphasis={needs} /> : null}
+    {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} emphasis={needs} onDone={onDone} /> : null}
+    {said === null ? null : <p key="r" className="fc2-help" role="status" data-part="design-outcome">{said}</p>}
   </div>
 }
 
@@ -73,7 +113,7 @@ function FramingPanel({ ctx, detail, step, item }: FramingPanelProps) {
         <span key="n" className="fc2-help">{plural(a.candidate_count, 'candidate', 'candidates')}</span>
       </li>)}
     </ul></Group> : null}
-    {step.phase === 'design' ? <DesignDecision key="d" ctx={ctx} actions={detail.actions} item={item} /> : null}
+    {step.phase === 'design' ? <DesignDecision key="d" ctx={ctx} ws={detail.workstream} actions={detail.actions} item={item} /> : null}
   </>
 }
 
