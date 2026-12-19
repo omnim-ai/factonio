@@ -26,7 +26,7 @@ from ..metrics.workstream_summary.units import (
     index_countersigns as index_countersigns,
     verify_panel_hold,
 )
-from ..repos.specialist_gate import SIGNED_ROUNDS
+from ..repos.specialist_gate import SIGNED_ROUNDS, UNSHOWN_HISTORY
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.panel import summarize_unit_retries
 from .workstream_units import CARD_STAGE, CHECK_STAGE, QUEUED, WorkstreamFacts, ai_status, run_seconds, unit_plan
@@ -129,12 +129,14 @@ def _base_ok(round_base: Optional[str], rev_base: Optional[str]) -> bool:
 
 def recorded_rounds(review: Mapping[str, Any], signed: Sequence[str] = ()) -> list[Recorded]:
     """Every specialist round of ``review`` oldest first, marked by its own recorded roster, roles, revision, base
-    and brief (`history`; the gate keeps the newest round there too once a policy change staled its current rows, which
-    then only decide live eligibility) with a required rejection an owner countersign covers reading ``warn``
+    and brief (`history`, plus a blocked landing's `UNSHOWN_HISTORY`; the gate keeps the newest round there too once a
+    policy change staled its current rows, which then only decide live eligibility) with a required rejection an owner
+    countersign covers reading ``warn``
     (``signed``: the round ids the gate found covered; the newest round's when it is ``countersigned``)."""
     signed_ids = frozenset(signed)
     current = review.get("round") if isinstance(review.get("round"), Mapping) else None
-    rows = [(h, h.get("id") in signed_ids) for h in review.get("history") or () if isinstance(h, Mapping)]
+    listed = (*(review.get("history") or ()), *(review.get(UNSHOWN_HISTORY) or ()))
+    rows = [(h, h.get("id") in signed_ids) for h in listed if isinstance(h, Mapping)]
     if current is not None and (current.get("id") is None or current.get("id") not in {h.get("id") for h, _ in rows}):
         rows.append(({**current, "reviewers": review.get("reviewers")},
                      review.get("state") == "countersigned" or current.get("id") in signed_ids))
@@ -261,9 +263,10 @@ def _round_marks(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
                  countersigns: Optional[CountersignIndex] = None) -> list[str]:
     """One governing mark per round from its own Build, receipt, AI Verification (its own Panel hold and countersign;
     the current round's exactly as `stage_flow` folds it) and required specialist result."""
-    decided = facts.specialist_reviews.get(str(unit["key"])) or {}
-    specialist = specialist_marks(unit.get("specialist_review"), plan,
-                                  (decided.get("review") or {}).get(SIGNED_ROUNDS) or ())
+    raw = (facts.specialist_reviews.get(str(unit["key"])) or {}).get("review") or {}
+    served = unit.get("specialist_review")  # plus the gate's private, never served, keys
+    specialist = specialist_marks(served and {**served, UNSHOWN_HISTORY: raw.get(UNSHOWN_HISTORY)}, plan,
+                                  raw.get(SIGNED_ROUNDS) or ())
     signed_ai = countersigned_rounds(str(unit["key"]), plan, facts.meta.get("governing_trail"), panels,
                                      indexed=countersigns)
     marks = []
