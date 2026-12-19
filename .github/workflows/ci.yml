@@ -35,7 +35,7 @@ concurrency:
 env:
   # Pinned NousResearch/hermes-agent commit that Factonio's full test suite is verified against.
   # To bump it, run the "Hermes Upstream" workflow with `hermes_ref: main` and update this SHA once green.
-  HERMES_REF: 8fc0374447313e276f6b9a2764bfc750190c966a
+  HERMES_REF: 050b618bfbc732d0c5c8ad3994a3bd121758d752
 
 jobs:
   lint:
