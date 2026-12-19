@@ -4,7 +4,7 @@ recorded ``retry_limit_decision``. Every decision is `verification.retry_assessm
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, in_worker_context, resolve_repo_max_retries, spec_file_path
 from ..foundation.registries import resolve_repo_forge_id
@@ -227,14 +227,27 @@ def _require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], uni
         raise ValueError(f"assessment Card {card_id} holds no valid outcome for {choice}: {'; '.join(failures)}")
 
 
-def _not_yet_decided(card_id: str) -> Any:
+def _not_yet_decided(card_id: str, *, still_newest: Optional[Callable[[], None]] = None) -> Any:
+    """The once-only check `log_decision_once` runs under the Trail write lock; ``still_newest`` re-reads the board
+    there too, so a pinned run that was superseded after validation is refused together with the append."""
     def existing(conn: sqlite3.Connection) -> Optional[str]:
         decided = retry_decided_id(conn, card_id)
         if decided is not None:
             raise RetryDecisionConflict(f"the owner already decided on assessment Card {card_id} ({decided}); it is "
                                         "decided once")
+        if still_newest is not None:
+            still_newest()
         return None
     return existing
+
+
+def _still_newest(workstream: Any, board: Optional[str], card_id: str, expected_run_id: int) -> Callable[[], None]:
+    def check() -> None:
+        _, runs = _board(workstream, board)
+        if newest_run_id(runs.get(card_id)) != expected_run_id:
+            raise RetryDecisionConflict(f"assessment Card {card_id} was re-run since run {expected_run_id}; refresh "
+                                        "and decide on its newest outcome")
+    return check
 
 
 def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment_card_id: Any, choice: Any,
@@ -296,7 +309,9 @@ def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment
                                       expected_run_id=expected_run_id)
     evidence = pending["evidence"]
     card_id, clean_unit = evidence["assessment_card_id"], evidence["unit"]
-    row, _ = log_decision_once(RETRY_LIMIT_DECISION, existing=_not_yet_decided(card_id), workstream=workstream,
+    recheck = None if expected_run_id is None else _still_newest(workstream, board, card_id, expected_run_id)
+    row, _ = log_decision_once(RETRY_LIMIT_DECISION, existing=_not_yet_decided(card_id, still_newest=recheck),
+                               workstream=workstream,
                                repo_slug=pending["repo_slug"], phase="build", card_id=card_id, actor=actor,
                                why=pending["why"], evidence=evidence, result="recorded")
     return {"ok": True, "decision_id": row["id"], "choice": choice, "assessment_card_id": card_id,

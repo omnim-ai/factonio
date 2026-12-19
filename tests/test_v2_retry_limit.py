@@ -18,6 +18,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.projections import memo  # noqa: E402
+from factonio.orchestrator import retry_limit  # noqa: E402
 from factonio.projections import retry_limit as rl  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
@@ -534,6 +535,22 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
             res = api.post(_pins(fresh[2]))
             self.assertEqual(res.status_code, 201, res.text)
             self.assertEqual([r["why"] for r in _rows("retry_limit_decision")], ["Amend the spec."])
+
+    def test_a_rerun_between_validation_and_the_append_is_refused_with_the_append(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id, acts = self._ready(api, tools)
+            pinned = _pins(acts[1])
+            real = retry_limit.validate_retry_decision
+
+            def validated_then_rerun(*args: Any, **kwargs: Any) -> Any:
+                row = real(*args, **kwargs)
+                _set(card_id, "running", started=3.0)  # the same Card starts a newer run before the append
+                return row
+            with mock.patch.object(retry_limit, "validate_retry_decision", side_effect=validated_then_rerun):
+                res = api.post(pinned)
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+            self.assertEqual(_rows("retry_limit_decision"), [])
 
     def test_a_rerun_still_queued_or_running_is_a_conflict_not_a_not_done_refusal(self):
         api, tools = _Api(), _tools()
