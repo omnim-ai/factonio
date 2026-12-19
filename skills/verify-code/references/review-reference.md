@@ -199,6 +199,13 @@ A criterion under `### Merge Gate criteria` (`forge_checks`, `forge_review`) nee
 - Speculative findings ("might", "could potentially") and style nits you cannot tie to a concrete failure, Specification requirement, or Repository convention are not blocking and should not pad the report.
 - Every hypothesis you investigated and cleared goes in `metadata.dropped` as `{"hypothesis": "...", "cleared_because": "..."}`, citing the command, trace, or Specification line that cleared it, so the Orchestrator and later panel lanes can see what was checked rather than only what was found.
 
+## Complete report and rechecks (long form)
+
+- **Depth follows risk.** Ask what could break each promise the Change makes: interacting states (empty, concurrent, legacy, rerun), sibling paths that implement the same rule and analogous consumers of the changed data. A one-line isolated change may need one probe; a shared policy needs its callers and combinations. A blocker settles the verdict, not the scope of discovery: keep checking the broken rule elsewhere before you hand off.
+- **Shared cause, separate sites.** Violations with one mechanism share the same `cause` text; each keeps its own `location`, proof, `attribution`, `severity` and `regression` (what a test or probe shows once it is fixed). Distinct mechanisms get distinct causes, even under one rule label. The Retry ledger shows each finding beside the others of its report with the same cause.
+- **Coverage on pass and reject.** Each `coverage.checked` entry names a guarantee, how you checked it and the result (for example `"empty body -> 400: ran tests/test_api.py -k empty -> 3 passed"`). `unchecked` names material omissions and why. There is no quota: a narrow, well-supported pass with nothing unchecked is valid, and an unchecked area is never a finding.
+- **Rechecks judge the class.** On a Retry, judge whether the whole affected class now meets `spec.md`, and whether earlier fixes still hold. An equivalent fix that differs from the suggested one passes; a copied patch that leaves a sibling broken fails. `## Prior Review History` (fixed findings, earlier coverage limits and, for Code Check, the Build's `corrections` claims) is evidence to retest, never a verdict: an earlier pass, another reviewer's conclusion or a Build's claim certifies nothing. Missing evidence is a gap to establish, not by itself a blocking finding.
+
 ## Full metadata example
 
 For example, a Python Repository (cite the Repository's own runner, such as `npm test` or `go test`, elsewhere):
@@ -226,7 +233,9 @@ For example, a Python Repository (cite the Repository's own runner, such as `npm
       "issue": "Retry delay overflows when attempt > 30.",
       "repro": "python3 -c 'from webhooks import backoff; backoff(31)' -> OverflowError",
       "attribution": "introduced by PR",
-      "fix": "Cap backoff at max_delay_seconds before exponentiation."
+      "fix": "Cap backoff at max_delay_seconds before exponentiation.",
+      "cause": "backoff() exponentiates before applying the cap",
+      "regression": "backoff(31) returns max_delay_seconds"
     }
   ],
   "coverage": {"checked": ["backoff() for attempts 0-40", "send_webhook retry path"], "unchecked": ["live forge delivery"]},

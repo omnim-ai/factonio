@@ -26,14 +26,15 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   stay ``open`` beside a ``pass``, is listed apart from the repairs a Retry owes and never counts toward them.
 - **Barrier** (`vocabulary.barrier_text`): an entry carries explicit text fields only (Behavior Check: ``rule``,
   ``input``, ``observed``, ``expected``; else ``rule``, ``severity`` (a `SEVERITIES` value, else unavailable),
-  `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's ``repro_detail`` fields); other fields are counted,
-  never shown. In every lane, any text (field, status evidence, earlier run) that mentions a holdout is withheld, as is
-  one containing the basename of a restricted scenario file (the shell's listing of the Workstream's hidden scenarios,
-  plus every file a holdout path in the finding names; with no listing, ``None``, every one); each `SENSITIVE_TEXT_RE`
-  match is cut out. All of it applies to the full text before any preview, cut with a marker.
+  `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's ``cause``, ``regression`` and ``repro_detail``
+  fields); other fields are counted, never shown. In every lane, any text (field, status evidence, earlier run) that
+  mentions a holdout is withheld, as is one containing the basename of a restricted scenario file (the shell's listing
+  of the Workstream's hidden scenarios, plus every file a holdout path in the finding names; with no listing, ``None``,
+  every one); each `SENSITIVE_TEXT_RE` match is cut out. All of it precedes any preview, cut with a marker.
 - **Evidence** (`render_finding_evidence`): each entry's full barrier-checked text, its source (Card, selected Verdict
   run and finding ordinal, or receipt and error ordinal) and later same-lane status reports (Behavior: status only),
   as inert JSON string literals; a missing or malformed ``repro_detail`` is unavailable with its reason, never guessed.
+  A Code Check entry names the findings of its own report with the same ``cause`` (`cause_siblings`).
 """
 
 from __future__ import annotations
@@ -52,6 +53,9 @@ from .panel import (
     explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
+from .review_correction import (
+    CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
+)
 from .rounds import (
     board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds,
 )
@@ -340,7 +344,7 @@ def _fields(lane: str, item: Any, hidden: Optional[Collection[str]]) -> dict[str
         return _behavior_fields(item, hidden)
     if not isinstance(item, Mapping):
         return {"finding": _barrier(item, hidden) if isinstance(item, str) else NOT_TEXT}
-    names = ("severity", *CODE_EVIDENCE, *(() if lane == "code" else ("message",)))
+    names = ("severity", *CODE_EVIDENCE, *(CAUSE_FIELDS if lane == "code" else ("message",)))
     out = {k: _barrier(item[k], hidden) if isinstance(item[k], str) else NOT_TEXT for k in names if k in item}
     out.update({"severity": item["severity"] if item["severity"] in SEVERITIES else CLASS_INVALID} if "severity" in item
                else {})
@@ -351,9 +355,10 @@ def _fields(lane: str, item: Any, hidden: Optional[Collection[str]]) -> dict[str
 
 def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], head_sha: Optional[str],
            status: str, source: Mapping[str, Any], reports: Sequence[Mapping[str, Any]] = (),
-           restricted_names: Optional[Sequence[str]] = ()) -> dict[str, Any]:
+           restricted_names: Optional[Sequence[str]] = (), shared: Sequence[str] = ()) -> dict[str, Any]:
     hidden = hidden_names(item, restricted_names)
-    rule, fields = _full_rule(item, hidden), _fields(lane, item, hidden)
+    rule = _full_rule(item, hidden)
+    fields = {**_fields(lane, item, hidden), **({"shared cause with": ", ".join(shared)} if shared else {})}
     return {"id": finding_id, "lane": lane, "round": round_no, "head_sha": head_sha, "kind": _kind(item),
             "severity": recorded_severity(item) if lane in VERIFY_LANES else "blocking",
             "rule": _preview(rule, finding_id), "status": status, "source": dict(source),
@@ -425,13 +430,15 @@ def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any
                   restricted_names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
     lane, out = source["lane"], []
     outcome_of = _specialist_outcome if lane.startswith("specialist:") else _outcome
+    siblings = cause_siblings(_findings(source["meta"])) if lane == "code" else {}  # one report's shared causes
     for n, item in enumerate(_findings(source["meta"]), start=1):
         fid = f"{source['card_id']}#{n}"
         status = _verify_status(fid, source, verdicts, outcome_of, is_advisory(lane, item))
         where = {"card_id": source["card_id"], "run_id": source["run_id"], "ordinal": n}
         out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=source["head_sha"],
                           status=status, source=where, reports=_status_reports(fid, source, verdicts, restricted_names),
-                          restricted_names=restricted_names))
+                          restricted_names=restricted_names,
+                          shared=[f"`{source['card_id']}#{m}`" for m in siblings.get(n, [])]))
     return out
 
 
@@ -669,7 +676,6 @@ def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: int, max_
 
 PRIOR_FINDINGS_HEADING = "## Prior Findings"
 PRIOR_FINDINGS_LABEL = "- Prior findings:"
-SURFACE_RULE = "no unrequested public surface"
 VERIFY_HANDOFF_PREFIX = "BLOCKED: kanban_complete verify handoff:"
 VERIFY_LANES = ("code", "behavior")
 LANE_VERDICTS = {"code": ("pass", "reject"), "behavior": ("pass", "reject", "inconclusive")}
@@ -684,6 +690,14 @@ def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str
     """The ledger lanes in which ``unit`` already has a completed (``done`` / ``archived``) Verdict."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
     return frozenset(v["lane"] for v in _verdicts(cards, runs, rounds) if v["completed"])
+
+
+def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[dict[str, Any]]:
+    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head, recorded ``coverage`` and
+    whole ``metadata`` (read only to find restricted names, never rendered)."""
+    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
+    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "round", "head_sha")}, "coverage": v["meta"].get(
+        "coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
 
 
 def build_card_count(tasks: Any, unit: Optional[str]) -> int:
@@ -776,14 +790,6 @@ def render_prior_findings(entries: Sequence[Mapping[str, Any]]) -> str:
             f"{lines}\n")
 
 
-def surface_rule_section(builds: int) -> str:
-    """The Code Check section of a Retry round (decision 7)."""
-    return ("\n## Retry Round: No Unrequested Public Surface\n"
-            f"This Unit has {builds} Build Cards, so this Change is a Retry. Any public parameter, route, agent tool "
-            "or CLI flag the Change adds and `spec.md` does not ask for is a blocking `code` finding with rule "
-            f"`{SURFACE_RULE}`.\n")
-
-
 _LANE_FINDING_FIELDS = {"code": "`kind: code` and non-blank `location`, `issue`, `repro`, `attribution` and `fix`",
                         "behavior": "`kind` (`code` | `scenario` | `verification`) and non-blank `input`, `observed` "
                                     "and `expected` (observable symptoms only)"}
@@ -806,7 +812,7 @@ def verdict_report_section(lane: str) -> str:
             f"- `verdict`: {verdicts};\n"
             "- `findings`: one object per confirmed violation, each with non-blank `rule`, `severity` (`blocking` | "
             f"`non-blocking`) and {_LANE_FINDING_FIELDS[lane]}; only proven violations block;\n"
-            f"{_CODE_REPRO_RULE if lane == 'code' else ''}"
+            f"{_CODE_REPRO_RULE + REVIEW_RULE if lane == 'code' else ''}"
             "- `coverage`: `{\"checked\": [...], \"unchecked\": [...]}` (lists of strings, possibly empty); unchecked "
             "areas are never findings;\n"
             "- `prior_findings`: `[{\"id\", \"status\": \"fixed\" | \"open\", \"evidence\"}]` for exactly the ids of "

@@ -1,5 +1,7 @@
-"""The Verify handoff gate: a worker's ``kanban_complete`` on its own Code Check / Behavior Check Card is blocked until
-its metadata is a complete Verdict report (`findings_ledger.verify_handoff_failures`)."""
+"""The Verify and Retry correction handoff gates: a worker's ``kanban_complete`` on its own Code Check / Behavior Check
+Card is blocked until its metadata is a complete Verdict report (`findings_ledger.verify_handoff_failures`, plus
+`review_correction.review_report_failures` on a Card under the review contract), and on its own Retry Build Card until
+its ``corrections`` account for every mandatory finding (`review_correction.correction_failures`)."""
 
 from __future__ import annotations
 
@@ -13,14 +15,18 @@ from ..verification.findings_ledger import (
     verify_handoff_message,
 )
 from ..verification.panel_parts.stamps import classify_phase
+from ..verification.review_correction import (
+    correction_failures, correction_handoff_message, parse_mandatory_findings, requires_review_contract,
+    review_report_failures,
+)
 from .agent_tools_common import completion_metadata
 
-_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
+_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior", "build": "build"}
 
 
 def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
-    """``(lane, body)`` of a Card carrying the Code Check or Behavior Check skill, read-only; ``None`` for any other
-    Card, an absent row or an absent `kanban.db`."""
+    """``(lane, body)`` of a Card carrying the Code Check, Behavior Check or Build skill (lane ``build``), read-only;
+    ``None`` for any other Card, an absent row or an absent `kanban.db`."""
     row = read_task_row(resolve_kanban_db_path(), card_id, "body, skills")
     if row is None:
         return None
@@ -28,16 +34,25 @@ def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
     return (lane, str(row["body"] or "")) if lane is not None else None
 
 
+def _verify_failures(lane: str, body: str, metadata: Any) -> list[str]:
+    failures = verify_handoff_failures(lane, parse_prior_findings_stamp(body), metadata,
+                                       repro_detail=requires_repro_detail(body))
+    return failures + (review_report_failures(metadata) if lane == "code" and requires_review_contract(body) else [])
+
+
 def verify_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
-    """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own Verify Card (``None`` for any other Card
-    or no Card)."""
+    """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own Verify Card or Retry Build Card stamped
+    with its mandatory findings (``None`` for any other Card, an older or first Build Card included, or no Card)."""
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_verify_card(card_id) if card_id else None
     if card is None:
         return None
     lane, body = card
-    failures = verify_handoff_failures(lane, parse_prior_findings_stamp(body), completion_metadata(args),
-                                       repro_detail=requires_repro_detail(body))
+    if lane == "build":
+        mandatory = parse_mandatory_findings(body)
+        failures = [] if mandatory is None else correction_failures(completion_metadata(args), mandatory)
+        return {"action": "block", "message": correction_handoff_message(failures)} if failures else None
+    failures = _verify_failures(lane, body, completion_metadata(args))
     return {"action": "block", "message": verify_handoff_message(failures)} if failures else None
 
 
