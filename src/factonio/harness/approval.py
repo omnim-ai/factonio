@@ -51,7 +51,6 @@ APPROVALS_FILE = "harness_approvals.json"
 _HARNESS_JSON_REL = ".factonio/harness.json"
 _VERIFY_MD_REL = ".factonio/verify.md"
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-_COMMIT_RE = re.compile(r"\A(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _GRANT_TEXT_FIELDS = ("approved_at", "actor", "ref", "commit")
 _ACTORS = ("cli", "human")
 _ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
@@ -333,16 +332,14 @@ def active_runtime_entries(manifest: Any, runtime: Any = None) -> list[Any]:
 
 
 def valid_grant(record: Any) -> bool:
-    """Whether ``record`` is a consistent grant: a well-formed digest its own ``commands`` reproduce, text-or-null
-    provenance (``approved_at``, ``actor``, ``ref``, ``commit``) and, when pinned, a full commit SHA."""
+    """Whether ``record`` is a consistent grant: a well-formed digest its own ``commands`` reproduce and text-or-null
+    provenance (``approved_at``, ``actor``, ``ref`` and the ``commit`` `read_harness_at_ref` resolved)."""
     if not isinstance(record, dict) or not isinstance(record.get("commands"), dict):
         return False
     digest = record.get("digest")
     if not isinstance(digest, str) or not _DIGEST_RE.match(digest) or commands_digest(record["commands"]) != digest:
         return False
-    if any(not isinstance(record.get(key), (str, type(None))) for key in _GRANT_TEXT_FIELDS):
-        return False
-    return record.get("commit") is None or bool(_COMMIT_RE.match(record["commit"]))
+    return all(isinstance(record.get(key), (str, type(None))) for key in _GRANT_TEXT_FIELDS)
 
 
 def entry_grants(entry: Any) -> Optional[list[dict[str, Any]]]:

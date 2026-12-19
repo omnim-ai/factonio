@@ -260,7 +260,7 @@ class TestMultiDigestLegacy(unittest.TestCase):
                 "empty grants": {"approvals": {"repo:acme-svc": {"grants": []}}},
                 "grants not a list": {"approvals": {"repo:acme-svc": {"grants": good}}},
                 "unknown entry key": {"approvals": {"repo:acme-svc": {"grants": [good], "digest": good["digest"]}}},
-                "short commit": {"approvals": {"repo:acme-svc": {"grants": [{**good, "commit": "abc123"}]}}},
+                "non-text commit": {"approvals": {"repo:acme-svc": {"grants": [{**good, "commit": 123}]}}},
                 "non-text actor": {"approvals": {"repo:acme-svc": {**good, "actor": 7}}},
                 "unsupported store_version": {"store_version": 99, "approvals": {"repo:acme-svc": good}},
                 "string store_version": {"store_version": "2", "approvals": {"repo:acme-svc": good}},
