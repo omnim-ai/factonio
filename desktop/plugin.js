@@ -1093,7 +1093,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-repos-tab .fc2-drawer-sub { margin: 0 0 4px; font-size: var(--fc2-t12); font-weight: 500; color: var(--fc2-fg-1); }
 .fc2-repos-tab .fc2-drawer .fc2-note { display: flex; align-items: center; gap: 6px; margin: 0; }
 .fc2-repos-tab .fc2-note[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc2-tone) 45%, transparent); background: color-mix(in srgb, var(--fc2-tone) 10%, transparent); color: var(--fc2-fg-0); }
-.fc2-repos-tab .fc2-cmds, .fc2-repos-tab .fc2-digests, .fc2-repos-tab .fc2-diff-l, .fc2-repos-tab .fc2-vp-adv, .fc2-repos-tab .fc2-vp-members, .fc2-repos-tab .fc2-doc { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.fc2-repos-tab .fc2-digests { display: flex; flex-wrap: wrap; gap: 0 12px; margin: 0; padding: 0; list-style: none; }
+.fc2-repos-tab .fc2-cmds, .fc2-repos-tab .fc2-diff-l, .fc2-repos-tab .fc2-vp-adv, .fc2-repos-tab .fc2-vp-members, .fc2-repos-tab .fc2-doc { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .fc2-repos-tab .fc2-diff { padding: 8px 12px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-2); }
 .fc2-repos-tab .fc2-diff-h { margin: 0 0 6px; font-size: var(--fc2-t12); font-weight: 500; }
 .fc2-repos-tab .fc2-diff-l li { display: flex; align-items: baseline; gap: 8px; }
@@ -9492,35 +9493,26 @@ function servedDigests(h) {
   const served = h.approved_digests;
   return Array.isArray(served) ? served.filter((d) => typeof d === "string") : null;
 }
-function ApprovedDigests({ harness }) {
-  const digests = servedDigests(harness);
-  if (digests === null)
-    return null;
-  return /* @__PURE__ */ jsxs25("div", {
-    className: "fc2-drawer-sec",
+function ApprovedDigests({ digests, live }) {
+  if (digests.length === 0)
+    return /* @__PURE__ */ jsx32("span", {
+      className: "fc2-help",
+      "data-part": "approved-digests",
+      children: "None"
+    });
+  return /* @__PURE__ */ jsx32("ul", {
+    className: "fc2-digests",
     "data-part": "approved-digests",
-    children: [
-      /* @__PURE__ */ jsx32("h5", {
-        className: "fc2-drawer-sub",
-        children: `Approved digests · ${digests.length}`
-      }, "h"),
-      digests.length === 0 ? /* @__PURE__ */ jsx32("p", {
-        className: "fc2-help",
-        children: "No approved digests."
-      }, "n") : /* @__PURE__ */ jsx32("ul", {
-        className: "fc2-digests",
-        "aria-label": "Approved digests",
-        children: digests.map((d) => /* @__PURE__ */ jsxs25("li", {
-          "data-live": d === harness.live_digest ? "true" : "false",
-          children: [
-            /* @__PURE__ */ jsx32(Digest, {
-              value: d
-            }, "d"),
-            d === harness.live_digest ? " · live" : ""
-          ]
-        }, d))
-      }, "l")
-    ]
+    "aria-label": "Approved digests",
+    children: digests.map((d) => /* @__PURE__ */ jsxs25("li", {
+      "data-live": d === live ? "true" : "false",
+      children: [
+        /* @__PURE__ */ jsx32(Digest, {
+          value: d
+        }, "d"),
+        d === live ? " · live" : ""
+      ]
+    }, d))
   });
 }
 function CommandList({ commands }) {
@@ -9644,6 +9636,7 @@ function RunAudit({ ctx, slug }) {
 }
 function HarnessDrawer({ ctx, repo, name, onClose }) {
   const h = repo.harness;
+  const digests = servedDigests(h);
   return /* @__PURE__ */ jsxs25("section", {
     className: "fc2-drawer",
     "data-drawer": "harness",
@@ -9683,12 +9676,13 @@ function HarnessDrawer({ ctx, repo, name, onClose }) {
           }, "l")],
           ["Approved digest", /* @__PURE__ */ jsx32(Digest, {
             value: h.approved_digest
-          }, "a")]
+          }, "a")],
+          ...digests === null ? [] : [[`All approved · ${digests.length}`, /* @__PURE__ */ jsx32(ApprovedDigests, {
+            digests,
+            live: h.live_digest
+          }, "all")]]
         ]
       }, "kv"),
-      /* @__PURE__ */ jsx32(ApprovedDigests, {
-        harness: h
-      }, "digests"),
       /* @__PURE__ */ jsxs25("div", {
         className: "fc2-drawer-sec",
         children: [

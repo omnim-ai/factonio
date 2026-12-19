@@ -230,7 +230,7 @@ describe('read-only harness drawer', () => {
     const d = must(drawerOf(mountRepos('&repo=acme-api&harness=1').tree()))
     const kv = findAll(get(d, hasCls('fc2-kv')), n => n.type === 'dd').map(h => normText(h.node))
     expect(kv[0]).toMatch(/^Approved by tozes \d+d ago$/)
-    expect(kv.slice(1)).toEqual(['feedbeef0123…', '0123abcd9999'])
+    expect(kv.slice(1)).toEqual(['feedbeef0123…', '0123abcd9999', '0123abcd9999'])
     expect(normText(get(d, hasCls('fc2-note')))).toBe('the harness commands changed since the approval')
     expect(findAll(get(d, hasCls('fc2-cmds')), n => n.type === 'code').map(h => normText(h.node))).toEqual(['bun test', 'bunx oxlint .'])
     expect(findAll(get(d, hasCls('fc2-diff')), n => n.type === 'li').map(h => [h.node.props['data-op'], normText(h.node)])).toEqual([['added', '+ bunx oxlint .'], ['removed', '− eslint .']])
@@ -243,13 +243,14 @@ describe('read-only harness drawer', () => {
     const live = { ...WEB, harness: { ...WEB.harness, approved_digests: [PR, DIGEST] } }
     answer({ repos: ok({ repos: [pr, live], defaults: DEFAULTS }) })
     const rows = (slug: string) => {
-      const sec = get(must(drawerOf(mountRepos(`&repo=${slug}&harness=1`).tree())), byAttr('data-part', 'approved-digests'))
-      return [normText(get(sec, hasCls('fc2-drawer-sub'))), ...findAll(sec, n => n.type === 'li').map(h => [h.node.props['data-live'], normText(h.node), get(h.node, n => n.type === 'code').props['title']])]
+      const d = must(drawerOf(mountRepos(`&repo=${slug}&harness=1`).tree()))
+      const sec = get(d, byAttr('data-part', 'approved-digests'))
+      return [findAll(d, n => n.type === 'dt').map(h => normText(h.node)).at(-1), ...findAll(sec, n => n.type === 'li').map(h => [h.node.props['data-live'], normText(h.node), get(h.node, n => n.type === 'code').props['title']])]
     }
-    expect(rows('acme-api')).toEqual(['Approved digests · 2', ['false', '0123abcd9999', '0123abcd9999'], ['false', '777777777777…', PR]])
-    expect(rows('grp-web')).toEqual(['Approved digests · 2', ['false', '777777777777…', PR], ['true', 'feedbeef0123… · live', DIGEST]])
+    expect(rows('acme-api')).toEqual(['All approved · 2', ['false', '0123abcd9999', '0123abcd9999'], ['false', '777777777777…', PR]])
+    expect(rows('grp-web')).toEqual(['All approved · 2', ['false', '777777777777…', PR], ['true', 'feedbeef0123… · live', DIGEST]])
     const kv = findAll(get(must(drawerOf(mountRepos('&repo=grp-web&harness=1').tree())), hasCls('fc2-kv')), n => n.type === 'dd').map(h => normText(h.node))
-    expect(kv.slice(1)).toEqual(['feedbeef0123…', 'feedbeef0123…'])
+    expect(kv.slice(1, 3)).toEqual(['feedbeef0123…', 'feedbeef0123…'])
     const tree = mountRepos().tree()
     expect(normText(get(card(tree, 'acme-api'), hasCls('fc2-repo-trust')))).toBe('Harness not approved the harness commands changed since the approval')
   })
@@ -263,7 +264,7 @@ describe('read-only harness drawer', () => {
     expect(findAll(d, n => n.type === 'button' && n.props['data-action'] === 'open-confirm').length).toBe(1)
     answer({ repos: ok({ repos: [{ ...API, harness: { ...API.harness, approved_digest: null, approved_digests: [], approved_at: null, approved_by: null, actions: [APPROVE] } }], defaults: DEFAULTS }) })
     const none = must(drawerOf(mountRepos('&repo=acme-api&harness=1').tree()))
-    expect(normText(get(none, byAttr('data-part', 'approved-digests')))).toBe('Approved digests · 0 No approved digests.')
+    expect(findAll(get(none, hasCls('fc2-kv')), n => n.type === 'dd' || n.type === 'dt').map(h => normText(h.node)).slice(-2)).toEqual(['All approved · 0', 'None'])
   })
 
   test('served actions: approve pins expected_digest by typed SHA prefix; revoke confirms; a disabled action shows its reason', async () => {
