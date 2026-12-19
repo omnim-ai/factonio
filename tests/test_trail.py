@@ -1965,11 +1965,10 @@ class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
             trail.log_decision("publish_change", workstream="w", why="ok", evidence=good, result="published")
             trail.log_decision("publish_change", workstream="w", why="dup", evidence=good, result="published")
             entries = trail.published_changes_from_trail(["w", "z"])
-            cli = {**good, "branch": "feat/cli", "head_sha": sha.lower(), "change_id": 5, "url": None, "base_branch": None,
-                   "url_raw": url}  # the sanitized url drops another change's URL; url_raw keeps the recorded value
-            self.assertEqual(entries["w"], [{**good, "head_sha": sha.lower(), "url_raw": url}, cli,
+            cli = {**good, "branch": "feat/cli", "head_sha": sha.lower(), "change_id": 5, "url": None, "base_branch": None}
+            self.assertEqual(entries["w"], [{**good, "head_sha": sha.lower()}, cli,
                                             {**good, "branch": "feat/y", "head_sha": sha.lower(), "change_id": 8,
-                                             "url": None, "url_raw": url}])
+                                             "url": None}])
             self.assertEqual(entries["z"], [cli])
             from factonio.metrics.workstream_summary import public_governing_row
 

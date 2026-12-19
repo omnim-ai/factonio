@@ -367,6 +367,25 @@ def closed_record(conn: sqlite3.Connection, repo: Any, change_id: Any) -> Option
     return None
 
 
+_PUBLICATIONS_SQL = (
+    "SELECT * FROM decisions WHERE decision IN ('publish_change', 'publish_pr') ORDER BY ts DESC, rowid DESC"
+)
+
+
+def active_publications(*, db_path: Optional[Path] = None) -> Optional[list[dict[str, Any]]]:
+    """Every unsuperseded ``publish_change`` (or historical ``publish_pr``) row, enriched and exactly as recorded,
+    whatever its result, Workstream or repository spelling: never deduplicated, projected or windowed. Strictly
+    read-only: an absent `trail.db` yields ``[]``, an unreadable one ``None`` (callers fail closed)."""
+    try:
+        path = resolve_db_path(db_path)
+        if not trail_db_exists(path):
+            return []
+        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+            return [r for r in enrich(conn, conn.execute(_PUBLICATIONS_SQL).fetchall()) if r["is_superseded"] is False]
+    except (sqlite3.Error, OSError):
+        return None
+
+
 def countersign_row(conn: sqlite3.Connection, decision_id: str,
                     decision: str = COUNTERSIGN_DECISION) -> Optional[dict[str, Any]]:
     """The enriched ``decision`` (default ``countersign_rejection``) row ``decision_id`` (active or not) on the

@@ -23,10 +23,15 @@ def board_builds() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]
         return builds, load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
 
 
+def run_handoffs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every run's recorded handoff (its metadata object, ``{}`` when unreadable), oldest first."""
+    return [parse_json_dict(r.get("metadata")) for r in runs]
+
+
 def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]]
                     ) -> tuple[Mapping[str, Any], Optional[dict[str, Any]], dict[str, Any]]:
     """``(newest handoff, Change reference, target)`` a Build Card recorded (`build_handoff`, `card_targets`,
     `build_target`); `TypeError` / `ValueError` when its recorded target cannot be parsed."""
-    handoff = build_handoff([parse_json_dict(r.get("metadata")) for r in runs])
+    handoff = build_handoff(run_handoffs(runs))
     pr, local = card_targets(dict(task), runs)
     return handoff, pr, build_target(pr, local, handoff)

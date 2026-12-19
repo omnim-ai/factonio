@@ -3,7 +3,7 @@ parent's head branch is delivered by the parent's verified landing on the defaul
 merged ``land_change`` row attributed to that landing (``absorbed: true``).
 
 Thin shell over the pure `repos.absorption` decision: it reads the board and the Decision Trail (the tracked Changes,
-a locator only), the forge (each candidate's merge record) and Git (commit ancestry), then appends in one serialized
+a locator only, and every recorded identity claim about them), the forge (each candidate's merge record) and Git (commit ancestry), then appends in one serialized
 Trail transaction. Runs only after the parent's merged row is durable; any lookup or write failure leaves that child
 unsettled and never touches the parent's landing. No read path settles anything.
 """
@@ -16,19 +16,21 @@ import sys
 from typing import Any, Mapping, Optional
 
 from ..foundation.store_kanban import task_workstream
-from ..foundation.vocabulary import StateUnknown
+from ..foundation.vocabulary import StateUnknown, canonical_or_legacy
 from ..metrics.build_progress import card_stamps
-from ..trail import log_decision_once, published_changes_from_trail
-from ..trail.countersign import closed_record, merged_landing
+from ..trail import log_decision_once
+from ..trail.countersign import active_publications, closed_record, merged_landing
 from .absorption import (
     ChangeMerge,
+    IdentityRecord,
     ParentLanding,
     absorption_refusal,
     child_refusal,
-    identity_conflict,
+    identity_refusal,
+    names_change,
     parent_refusal,
 )
-from .build_records import board_builds, recorded_target
+from .build_records import board_builds, recorded_target, run_handoffs
 from .forge import FORGE_ERRORS, change_url, entry_checkout, fetch_change_head, repo_forge, repo_forge_id, repo_identity
 from .git_ops import verify_commit
 
@@ -52,12 +54,10 @@ def _number(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
-def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]
-                  ) -> Optional[tuple[str, int, str, tuple[Any, ...]]]:
-    """``(repo, Change number, base branch, recorded Change URLs)`` a Build Card recorded (handoff first, then its
-    trusted header)."""
+def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[tuple[str, int, str]]:
+    """``(repo, Change number, base branch)`` a Build Card recorded (handoff first, then its trusted header)."""
     try:
-        handoff, pr, target = recorded_target(task, runs)
+        handoff, _pr, target = recorded_target(task, runs)
     except (TypeError, ValueError):
         return None
     stamped_repo, stamped_base = card_stamps(task.get("body"))
@@ -66,33 +66,70 @@ def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]
     base = handoff.get("base_branch") or stamped_base
     if not isinstance(repo, str) or number is None or not isinstance(base, str):
         return None
-    return repo, number, base, ((pr or {}).get("url"), handoff.get("published_pr"), handoff.get("pr_url"))
+    return repo, number, base
+
+
+def _run_records(runs: list[dict[str, Any]]) -> list[IdentityRecord]:
+    """Every run's recorded handoff identity, oldest first: none is preferred over another."""
+    return [IdentityRecord(m.get("repo"), (m.get("pr_number"),), (m.get("published_pr"), m.get("pr_url")))
+            for m in run_handoffs(runs)]
+
+
+def _publications() -> list[dict[str, Any]]:
+    rows = active_publications()
+    if rows is None:
+        raise StateUnknown("the Decision Trail's publication records cannot be read")
+    return rows
+
+
+def _publication_record(row: Mapping[str, Any]) -> IdentityRecord:
+    ev = row["evidence"]
+    return IdentityRecord(ev.get("repo"), (ev.get("change_id"), ev.get("pr_number")), (ev.get("url"),))
+
+
+def _published_locator(row: Mapping[str, Any], full_repo: str, head_branch: str) -> Optional[int]:
+    """The Change number a published row of ``full_repo`` recorded against ``head_branch``, else ``None``."""
+    ev = row["evidence"]
+    number = _number(ev.get("change_id") if row["decision"] == "publish_change"
+                     else canonical_or_legacy(ev, "change_id", "pr_number"))
+    if row["result"] != "published" or not isinstance(ev.get("repo"), str) or ev["repo"].lower() != full_repo.lower() \
+            or ev.get("base_branch") != head_branch:
+        return None
+    return number
 
 
 def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
     """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of the registered
-    ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a ``publish_change`` row. A Change
-    tracked by several Workstreams, or with any recorded URL (the raw publication value, never its sanitized form)
-    that is not exactly the registered forge's URL of that Change (`absorption.identity_conflict`), is dropped. Locators only: the forge proves the merge."""
-    full_repo = str(entry["repo"]).lower()
+    ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a published row (a locator only:
+    the forge proves the merge). A Change tracked by several Workstreams is dropped, and so is one whose identity
+    evidence disagrees (`absorption.identity_refusal`): every run handoff of every Build Card and every active
+    publication row naming or locating it (`absorption.names_change`), read raw, never deduplicated."""
+    full_repo = str(entry["repo"])
     builds, runs = board_builds()
+    cards = [(b, r, _build_change(b, r)) for b in builds for r in [list(runs.get(b["id"]) or [])]]
+    publications = _publications()
     found: dict[int, dict[str, str]] = {}
-    conflicting: set[int] = set()
-    for build in builds:
-        change = _build_change(build, list(runs.get(build["id"]) or []))
-        if change is not None and change[0].lower() == full_repo and change[2] == head_branch:
+    for build, _runs, change in cards:
+        if change is not None and change[0].lower() == full_repo.lower() and change[2] == head_branch:
             found.setdefault(change[1], {})[task_workstream(build)] = str(build["id"])
-            if identity_conflict(change_url(entry, change[1]), change[3]):
-                conflicting.add(change[1])
-    published = published_changes_from_trail({task_workstream(b) for b in builds})
-    for workstream, entries in published.items():
-        for e in entries:
-            if e["repo"].lower() == full_repo and e["base_branch"] == head_branch:
-                found.setdefault(e["change_id"], {}).setdefault(workstream, "")
-                if identity_conflict(change_url(entry, e["change_id"]), (e["url_raw"],)):
-                    conflicting.add(e["change_id"])
+    workstreams = {task_workstream(b) for b in builds}
+    for row in publications:
+        number, row_ws = _published_locator(row, full_repo, head_branch), str(row["workstream"] or "").strip()
+        if number is not None:
+            for workstream in ({row_ws} & workstreams) if row_ws else workstreams:
+                found.setdefault(number, {}).setdefault(workstream, "")
+
+    def agrees(number: int) -> bool:
+        evidence = [rec for rec in map(_publication_record, publications) if names_change(rec, full_repo, number)]
+        for build, build_runs, change in cards:
+            records, card_repo = _run_records(build_runs), card_stamps(build.get("body"))[0]
+            if (change is not None and change[0].lower() == full_repo.lower() and change[1] == number) \
+                    or any(names_change(rec, full_repo, number, card_repo) for rec in records):
+                evidence.extend(records)
+        return identity_refusal(change_url(entry, number), full_repo, number, evidence) is None
+
     return {n: next(iter(by_ws.items())) for n, by_ws in found.items()
-            if len(by_ws) == 1 and n != parent_change and n not in conflicting}
+            if len(by_ws) == 1 and n != parent_change and agrees(n)}
 
 
 def merge_in_head(entry: Mapping[str, Any], parent_change: int, merge_sha: str, head_sha: str) -> Optional[bool]:

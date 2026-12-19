@@ -7,6 +7,7 @@ writes anything. Unavailable or conflicting evidence never yields credit.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Iterable, Optional
@@ -54,13 +55,55 @@ def exact_verified_head(outcome: VerifyOutcome, *, countersigned: bool, head_sha
     return head_sha if is_full_sha(head_sha) else None
 
 
-def identity_conflict(canonical_url: Optional[str], recorded: Iterable[Any]) -> bool:
-    """Whether any ``recorded`` Change URL (a Build handoff's or a publication row's raw value; ``None`` or ``""``:
-    none recorded) is not exactly ``canonical_url``, the registered forge's URL of that Change: another forge, host,
-    scheme, path, number or letter case, and any unreadable value, conflict. With no canonical URL every recorded one
-    conflicts: identity is never inferred from the path and number alone."""
-    urls = [u for u in recorded if u is not None and u != ""]
-    return any(canonical_url is None or u != canonical_url for u in urls)
+@dataclass(frozen=True)
+class IdentityRecord:
+    """One recorded identity claim about a Change, exactly as recorded (``None`` / ``""``: not recorded): a Build
+    run's handoff or one publication row, with its repository, Change numbers and raw Change URLs."""
+
+    repo: Any
+    numbers: tuple[Any, ...]
+    urls: tuple[Any, ...]
+
+
+# Any URL that reads as a Change of some repository path on any scheme, host or forge, in any letter case: only to
+# find the records that name a Change, never to accept one (`identity_refusal` requires the exact canonical URL).
+_ANY_CHANGE_URL = re.compile(r"\A[a-z][a-z0-9+.-]*://[^/]+/(.+?)/(?:pulls?|-/merge_requests)/([0-9]+)(?:[/?#].*)?\Z",
+                             re.IGNORECASE | re.DOTALL)
+
+
+def _recorded(value: Any) -> bool:
+    return value is not None and value != ""
+
+
+def _url_names(url: Any, repo: str, number: int) -> bool:
+    m = _ANY_CHANGE_URL.match(url) if isinstance(url, str) else None
+    return m is not None and m.group(1).lower() == repo.lower() and int(m.group(2)) == number
+
+
+def names_change(record: IdentityRecord, repo: str, number: int, card_repo: Any = None) -> bool:
+    """Whether ``record`` names Change ``number`` of ``repo``: by its repository (else ``card_repo``, its Card's
+    trusted stamp) in any letter case and one of its numbers, or by any URL that reads as that Change anywhere."""
+    claimed = record.repo if _recorded(record.repo) else card_repo
+    if isinstance(claimed, str) and claimed.lower() == repo.lower() \
+            and any(_number(n) and n == number for n in record.numbers):
+        return True
+    return any(_url_names(u, repo, number) for u in record.urls)
+
+
+def identity_refusal(canonical_url: Optional[str], repo: str, number: int,
+                     records: Iterable[IdentityRecord]) -> Optional[str]:
+    """Why ``records`` (all the identity evidence recorded for Change ``number`` of the registered ``repo``) do not
+    agree; ``None``: every recorded item does. Each recorded repository must be exactly ``repo``, each number exactly
+    ``number`` and each URL exactly ``canonical_url`` (the registered forge's URL of that Change; with none, any
+    recorded URL refuses): one conflicting or unreadable item refuses, whatever its order or age."""
+    for record in records:
+        if _recorded(record.repo) and record.repo != repo:
+            return "a record names another repository"
+        if any(_recorded(n) and not (_number(n) and n == number) for n in record.numbers):
+            return "a record names another Change number"
+        if any(_recorded(u) and (canonical_url is None or u != canonical_url) for u in record.urls):
+            return "a record names another Change URL"
+    return None
 
 
 def _branch(value: Any) -> bool:
