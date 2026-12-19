@@ -115,7 +115,7 @@ describe('rail unit header and copy', () => {
     const tree = mountRail({ list: LIST([unit('pr:1', 'Held')], { has_more: true }) }).render()
     const more = get(tree, n => n.type === 'a' && normText(n).startsWith('View all in dashboard'))
     expect([normText(more), more.props['href'], normText(tree).includes('More in page')]).toEqual(['View all in dashboard ↗', '/factonio?tab=work', false])
-    expect(STYLES).toContain('.fc2-rail { --fc2-info: var(--ui-info, var(--fc2-fg-1)); }')
+    expect(STYLES).toContain('.fc2-rail { --fc2-info: var(--ui-info, var(--fc2-fg-1)); --fc2-info-text: var(--fc2-info); }')
     expect(STYLES).toContain('.fc2-rail :is(.fc2-link, .fc2-nav-link) { color: var(--fc2-fg-0); }')
     expect(STYLES).toContain('.fc2-rail .fc2-timer[data-live="true"] { color: var(--fc2-fg-1); }')
     // A long change reference (a local branch) wraps inside line 2 instead of widening the rail.
