@@ -935,7 +935,7 @@ def land_store_health() -> dict[str, Optional[str]]:
 def land_store_refusal(full_repo: str, target: Target) -> Optional[str]:
     """Why landing ``target`` is refused for lost Factonio state (``None``: it is not), decided by
     `store_loss_refusal` over one read of both stores' health, of whether any Verify row binds the Change (tracked)
-    and of the cards its newest active round names (archived ones too: on the board). Strictly read-only; a
+    and of the cards its newest active round names (the round the Verify gate decides on). Strictly read-only; a
     store that fails mid-read refuses as unreadable."""
     health = land_store_health()
     if any(health.values()):

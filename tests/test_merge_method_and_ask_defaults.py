@@ -13,7 +13,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -670,197 +670,32 @@ class TestMergePrHardening(unittest.TestCase):
         self._refused(res, gh, f"Verify card {newer} is archived")
         self.assertEqual(res["check"], "verify_state")
 
-    # --- #557: a wholly archived duplicate round at the same head yields to the preceding live round ----------------
-
-    @staticmethod
-    def _archive(*cards: str) -> None:
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        with connect_closing() as conn:
-            for card in cards:
-                assert kb.archive_task(conn, card), card
-
-    def _pair(self, head: Any = SHA, verdicts: tuple[str, str] = ("pass", "pass"), **evidence: Any) -> list[str]:
-        """A completed Code / Behavior Check pair and its recorded round at ``head``; returns the card ids."""
-        from tests._repo_fixtures import _complete
-
-        cards = [_verify_card("code"), _verify_card("behavior")]
-        for card, verdict in zip(cards, verdicts, strict=True):
-            _complete(card, verdict)
-        _spawn_row(verify_code_task_id=cards[0], verify_behavior_task_id=cards[1], head_sha=head, **evidence)
-        return cards
-
-    def test_a_wholly_archived_duplicate_round_yields_to_the_preceding_live_round(self):
-        self._pair()
-        newer = self._pair(SHA.upper())
-        self._archive(*newer)
-        res, gh = self._merge(workstream="t-m")
-        self.assertEqual((res["merged"], [c[:2] for c in gh.calls].count(["pr", "merge"])), (True, 1), res)
-
-    def test_walk_back_crosses_every_wholly_archived_round_including_panel_and_mechanical_only_rounds(self):
-        self._pair()
-        self._archive(*self._pair(SHA, blackbox_mode="mechanical_only"))
-        lanes = self._panel("vp_arc001", {"openai": "pass", "google": "pass"})
-        _spawn_row(panel_id="vp_arc001", panel_lanes=lanes, head_sha=SHA)
-        self._archive(*[c for lane in lanes for c in (lane["verify_code_task_id"], lane["verify_behavior_task_id"])])
-        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
-
-    def test_a_partially_archived_panel_round_still_refuses(self):
-        self._pair()
-        lanes = self._panel("vp_arc002", {"openai": "pass", "google": "pass"})
-        _spawn_row(panel_id="vp_arc002", panel_lanes=lanes, head_sha=SHA)
-        self._archive(lanes[0]["verify_code_task_id"], lanes[0]["verify_behavior_task_id"], lanes[1]["verify_code_task_id"])
-        self._refused(*self._merge(workstream="t-m"), "Verification panel vp_arc002 consensus is")
-
-    def test_a_partial_archive_or_a_missing_lane_never_lets_an_older_pass_fill_the_gap(self):
-        self._pair()
-        newer = self._pair()
-        self._archive(newer[0])
-        self._refused(*self._merge(workstream="t-m"), f"Verify card {newer[0]} is archived with verdict pass")
-        self._archive(newer[1])  # the whole pair is archived, but the next round names a card that is not on the board
-        _spawn_row(verify_code_task_id="t_gone", verify_behavior_task_id=newer[1], head_sha=SHA)
-        self._refused(*self._merge(workstream="t-m"), "the code check card t_gone was not found")
-
-    def test_an_archive_alone_never_grants_a_pass(self):
-        only = self._pair()
-        self._archive(*only)
-        self._refused(*self._merge(workstream="t-m"), f"Verify card {only[0]} is archived with verdict pass")
-        self._pair("b" * 40)  # a live pass at another head is no same-head round
-        self._archive(*(newest := self._pair()))
-        self._refused(*self._merge(workstream="t-m"), f"Verify card {newest[0]} is archived with verdict pass")
-        self._pair()
-        self._archive(*(headless := self._pair(None)))  # an unrecorded head proves no duplicate
-        self._refused(*self._merge(workstream="t-m"), f"Verify card {headless[0]} is archived with verdict pass")
-
-    @staticmethod
-    def _lane_cards(lanes: list[dict[str, Any]]) -> list[str]:
-        return [c for lane in lanes for c in (lane["verify_code_task_id"], lane["verify_behavior_task_id"])]
-
-    def test_a_panel_roster_missing_a_stamped_live_lane_never_proves_an_archived_round(self):
-        self._pair()
-        lanes = self._panel("vp_arc003", {"openai": "pass", "anthropic": "pass", "google": "reject"})
-        self._archive(*self._lane_cards(lanes[:2]))  # google's rejecting Code Check stays done, off the roster
-        for roster in (lanes[:2], lanes[:1]):
-            with self.subTest(lanes=len(roster)):
-                _spawn_row(panel_id="vp_arc003", panel_lanes=roster, head_sha=SHA)
-                self._refused(*self._merge(workstream="t-m"), "Verification panel vp_arc003 consensus is")
-
-    def test_archived_cards_without_the_round_s_panel_stamp_never_prove_it_archived(self):
-        self._pair()
-        unstamped = [{"verify_code_task_id": a, "verify_behavior_task_id": b} for a, b in (self._pair(), self._pair())]
-        self._archive(*self._lane_cards(unstamped))
-        _spawn_row(panel_id="vp_arc004", panel_lanes=unstamped, head_sha=SHA)
-        self._refused(*self._merge(workstream="t-m"), "Verification panel vp_arc004 consensus is")
-        other = self._panel("vp_other", {"openai": "pass", "google": "pass"})  # stamped for another panel
-        self._archive(*self._lane_cards(other))
-        _spawn_row(panel_id="vp_arc005", panel_lanes=other, head_sha=SHA)
-        self._refused(*self._merge(workstream="t-m"), "Verification panel vp_arc005 consensus is")
-        stamped = self._panel("vp_arc006", {"openai": "pass", "google": "pass"})  # a standard round never names one
-        self._archive(*self._lane_cards(stamped))
-        _spawn_row(verify_code_task_id=stamped[0]["verify_code_task_id"],
-                   verify_behavior_task_id=stamped[0]["verify_behavior_task_id"], head_sha=SHA)
-        self._refused(*self._merge(workstream="t-m"), f"Verify card {stamped[0]['verify_code_task_id']} is archived")
-
-    def test_one_card_filling_both_roles_or_a_swapped_phase_never_proves_an_archived_round(self):
-        self._pair()
-        code, behavior = self._pair()
-        self._archive(code, behavior)
-        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=code, head_sha=SHA)
-        self._refused(*self._merge(workstream="t-m"), f"Verify card {code} is archived with verdict pass")
-        _spawn_row(verify_code_task_id=behavior, verify_behavior_task_id=code, head_sha=SHA)
-        self._refused(*self._merge(workstream="t-m"), f"Verify card {behavior} is archived with verdict pass")
-
-    def test_a_complete_attributable_archived_panel_round_still_yields_to_the_older_pass(self):
-        self._pair()
-        lanes = self._panel("vp_arc007", {"openai": "pass", "anthropic": "pass", "google": "reject"})
-        self._archive(*self._lane_cards(lanes))
-        _spawn_row(panel_id="vp_arc007", panel_lanes=lanes, head_sha=SHA)
-        res, gh = self._merge(workstream="t-m")
-        self.assertEqual((res["merged"], [c[:2] for c in gh.calls].count(["pr", "merge"])), (True, 1), res)
-
-    def test_the_remaining_round_is_evaluated_normally_and_active_cards_still_veto(self):
-        older = self._pair(verdicts=("reject", "pass"))
-        self._archive(*self._pair())
-        res, gh = self._merge(workstream="t-m")
-        self._refused(res, gh, f"Verify card {older[0]} is done with verdict reject")
-        self.assertEqual(res["check"], "verify_state")
-        self._pair()
-        self._archive(*self._pair())
-        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])  # control: a live same-head pass decides
-        self._pair()
-        self._archive(*self._pair())
-        pending = _verify_card("behavior")
-        self._refused(*self._merge(workstream="t-m"), f"card(s) {pending} are still active")
-        self.assertEqual([r["result"] for r in _merge_rows()].count("merged"), 1)
-
-    @staticmethod
-    def _specialist(reviewer: str = "sec", role: str = "required", verdict: Optional[str] = None) -> str:
-        """A specialist reviewer Card for this Change (``verdict``: completed with it, else active)."""
+    def test_an_archived_newer_duplicate_round_refuses_and_archiving_the_older_ones_lands(self):
+        # #557: archiving the newer of two same-head rounds never hands the decision to the older pass
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
         from tests._repo_fixtures import _complete
 
-        policy = "b" * 64 if role == "required" else "none"
-        stamp = f"- Specialist reviewer: `{reviewer}` (role=`{role}`, policy=`{policy}`, brief=`{'c' * 64}`)\n"
-        with connect_closing() as conn:
-            card = kb.create_task(conn, title=f"[specialist:{reviewer}] {REPO}#21", body=f"- Repository: `{REPO}`\n{stamp}",
-                                  assignee="factonio", tenant="t-m", skills=["factonio:verify-specialist"])
-        if verdict is not None:
-            _complete(card, verdict)
-        return card
+        def round_() -> list[str]:
+            pair = [_verify_card("code"), _verify_card("behavior")]
+            for card in pair:
+                _complete(card, "pass")
+            _spawn_row(verify_code_task_id=pair[0], verify_behavior_task_id=pair[1], head_sha=SHA)
+            return pair
 
-    @staticmethod
-    def _roster(*reviewers: tuple[str, str, Optional[str]]) -> dict[str, Any]:
-        """A recorded ``specialists`` roster of ``(reviewer id, role, card id)``."""
-        required = any(role == "required" for _, role, _ in reviewers)
-        return {"schema_version": 1, "policy_revision": "b" * 64 if required else None, "base_branch": "main",
-                "reviewers": [{"id": rid, "name": rid, "role": role, "brief_sha256": "c" * 64, "model_selection": "inherit",
-                               "model": {}, "card_id": card, "start_error": None} for rid, role, card in reviewers]}
+        def archive(*cards: str) -> None:
+            with connect_closing() as conn:
+                self.assertTrue(all([kb.archive_task(conn, c) for c in cards]))
 
-    def _keeps_newest(self, roster: Any, *archived: str) -> None:
-        """An older pass, then a same-head round recording ``roster`` whose built-in pair (and ``archived``) is archived:
-        the newest round still decides and Verify refuses it with no merge."""
-        self._pair()
-        newer = self._pair(specialists=roster)
-        self._archive(*newer, *archived)
+        older, newer = round_(), round_()
+        archive(*newer)
         res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, f"Verify card {newer[0]} is archived with verdict pass")
         self.assertEqual(res["check"], "verify_state")
-
-    def test_a_missing_or_unattributable_required_specialist_keeps_the_newest_round(self):
-        wrong = self._specialist("other")  # another reviewer's archived Card
-        self._archive(wrong)
-        for case, roster in (("missing", self._roster(("sec", "required", "t_gone"))),
-                             ("never started", self._roster(("sec", "required", None))),
-                             ("misattributed", self._roster(("sec", "required", wrong))),
-                             ("unreadable", {"schema_version": 2})):
-            with self.subTest(case=case):
-                self._keeps_newest(roster)
-
-    def test_an_active_required_specialist_keeps_the_newest_round(self):
-        self._keeps_newest(self._roster(("sec", "required", self._specialist())))
-
-    def test_a_done_rejecting_required_specialist_keeps_the_newest_round(self):
-        self._keeps_newest(self._roster(("sec", "required", self._specialist(verdict="reject"))))
-
-    def test_a_listed_advisory_specialist_must_be_archived_too(self):
-        style = self._specialist("style", "advisory", verdict="pass")
-        self._keeps_newest(self._roster(("style", "advisory", style)))
-        self._keeps_newest(self._roster(("style", "advisory", "t_gone")))
-
-    def test_a_complete_archived_roster_with_specialists_is_still_skipped(self):
-        self._pair()
-        style = self._specialist("style", "advisory", verdict="pass")
-        self._archive(style, *self._pair(specialists=self._roster(("style", "advisory", style), ("lint", "advisory", None))))
+        round_()  # the documented remedy: the newest round live, every older duplicate archived
+        archive(*older)
         res, gh = self._merge(workstream="t-m")
         self.assertEqual((res["merged"], [c[:2] for c in gh.calls].count(["pr", "merge"])), (True, 1), res)
-        self._pair()
-        sec = self._specialist(verdict="pass")
-        self._archive(sec, *self._pair(specialists=self._roster(("sec", "required", sec))))
-        res, gh = self._merge(workstream="t-m")  # Verify skips it; the independent specialist round hold still applies
-        self._refused(res, gh, "is not the Verify round the built-in checks judged")
-        self.assertNotIn(res["check"], ("verify_state", "panel_consensus"))
 
     def test_a_corrupt_kanban_db_refuses_while_an_empty_board_is_no_state(self):
         board = Path(os.environ["HERMES_KANBAN_DB"])

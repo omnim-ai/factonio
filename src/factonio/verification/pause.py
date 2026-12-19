@@ -15,9 +15,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
-from .panel_parts.stamps import (
-    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list, parse_specialist_stamp,
-)
+from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     PAUSE_HOLD_KEY_PREFIX,
@@ -161,31 +159,16 @@ def pause_refusal(workstream: str, decision_id: Any, action: str) -> str:
             f"runs `hermes factonio resume {workstream}`.")
 
 
-def round_reviewer_roles(evidence: Mapping[str, Any]) -> Optional[list[tuple[Any, Any, Any]]]:
-    """``(reviewer id, role, Card id)`` of every reviewer on a ``spawn_verify`` row's recorded specialist roster (``[]``
-    without one); ``None`` when the roster is present but unreadable."""
+def _required_reviewer_ids(evidence: Mapping[str, Any]) -> list[Any]:
+    """The Card id of every ``required`` reviewer on the round's recorded specialist roster (``None`` for one never
+    created); a roster that is present but unreadable yields ``[None]``."""
     roster = evidence.get("specialists")
     if roster is None:
         return []
     reviewers = roster.get("reviewers") if isinstance(roster, Mapping) else None
     if not isinstance(reviewers, list) or not all(isinstance(r, Mapping) for r in reviewers):
-        return None
-    return [(r.get("id"), r.get("role"), r.get("card_id")) for r in reviewers]
-
-
-def is_reviewer_card(task: Mapping[str, Any], reviewer_id: Any, role: Any) -> bool:
-    """Whether ``task`` is the specialist Card of ``reviewer_id`` in ``role``: its skill-decided phase and the one
-    trusted header stamp (titles are never read)."""
-    stamp = parse_specialist_stamp(task.get("body"))
-    return classify_phase(dict(task)) == SPECIALIST_PHASE and stamp is not None \
-        and (stamp["reviewer_id"], stamp["role"]) == (reviewer_id, role)
-
-
-def _required_reviewer_ids(evidence: Mapping[str, Any]) -> list[Any]:
-    """The Card id of every ``required`` reviewer on the round's recorded specialist roster (``None`` for one never
-    created); a roster that is present but unreadable yields ``[None]``."""
-    reviewers = round_reviewer_roles(evidence)
-    return [None] if reviewers is None else [card for _, role, card in reviewers if role == "required"]
+        return [None]
+    return [r.get("card_id") for r in reviewers if r.get("role") == "required"]
 
 
 def _first_id(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
@@ -193,23 +176,18 @@ def _first_id(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
     return next((mapping[k] for k in keys if mapping.get(k) is not None), None)
 
 
-_LANE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (("verify-code", CODE_TASK_KEYS),
-                                                       ("verify-behavior", BEHAVIOR_TASK_KEYS))
-
-
-def round_lane_roles(evidence: Mapping[str, Any]) -> Optional[list[tuple[str, Any]]]:
-    """``(phase, Card id)`` of every built-in lane Card a ``spawn_verify`` row requires (canonical or legacy keys;
-    ``None`` for a missing id): both Checks of every Panel lane when it records ``panel_lanes`` or is high rigor, else
-    its Code Check and, unless a Mechanical Checks receipt replaced it, its Behavior Check. ``None`` when the Panel
-    roster is malformed: fewer than two lanes, or one that is not a mapping. The one round-roster parse its readers
-    share; each keeps its own completeness, attribution and status rules."""
+def _lane_ids(evidence: Mapping[str, Any]) -> Optional[list[Any]]:
+    """The built-in lane Card ids of a ``spawn_verify`` row (canonical or legacy keys), ``None`` when its roster is
+    malformed: a high-rigor round needs at least two Panel lanes, each a mapping."""
     lanes = evidence.get("panel_lanes")
     if lanes is not None or evidence.get("rigor") == "high":
         if not isinstance(lanes, list) or len(lanes) < 2 or not all(isinstance(lane, Mapping) for lane in lanes):
             return None
-        return [(phase, _first_id(lane, keys)) for lane in lanes for phase, keys in _LANE_ROLES]
-    mechanical_only = evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY
-    return [(phase, _first_id(evidence, keys)) for phase, keys in _LANE_ROLES[:1 if mechanical_only else 2]]
+        return [i for lane in lanes for i in (_first_id(lane, CODE_TASK_KEYS), _first_id(lane, BEHAVIOR_TASK_KEYS))]
+    ids = [_first_id(evidence, CODE_TASK_KEYS)]
+    if evidence.get("blackbox_mode") not in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY:
+        ids.append(_first_id(evidence, BEHAVIOR_TASK_KEYS))
+    return ids
 
 
 def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
@@ -217,8 +195,8 @@ def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
     Check unless a Mechanical Checks receipt replaced it, both Cards of every Panel lane, and every required reviewer
     on its specialist roster, read from the canonical or the legacy keys; ``None`` when one is missing, the roster is
     malformed or two lanes name the same Card (a partial round never counts as started)."""
-    lanes = round_lane_roles(evidence)
-    ids = None if lanes is None else [*(i for _, i in lanes), *_required_reviewer_ids(evidence)]
+    lanes = _lane_ids(evidence)
+    ids = None if lanes is None else [*lanes, *_required_reviewer_ids(evidence)]
     if ids is None or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
         return None
     return [str(i) for i in ids]
@@ -539,11 +517,11 @@ def unknown_result(result: Mapping[str, Any], why: str) -> dict[str, Any]:
 __all__ = [
     "FORGE_DECISIONS", "HOLD_RELEASED_RESULT", "NO_LONGER_DUE", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
     "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_handoff", "build_target", "card_phase", "forge_window_start",
-    "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "is_reviewer_card", "open_hold_pauses", "open_holds",
+    "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "open_hold_pauses", "open_holds",
     "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
-    "round_lane_ids", "round_lane_roles", "round_reviewer_roles", "verification_key",
+    "round_lane_ids", "verification_key",
 ]
 
 

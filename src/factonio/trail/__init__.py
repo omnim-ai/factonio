@@ -68,7 +68,7 @@ from ..foundation.vocabulary import (  # re-exports: barrier helpers and trail v
     scrub_loosening_hints as scrub_loosening_hints,
     scrub_public as scrub_public,
 )
-from .audit import active_spawn_verify_rows as active_spawn_verify_rows, audit_trail_evidence as audit_trail_evidence
+from .audit import audit_trail_evidence as audit_trail_evidence
 from .decisions import (
     MAX_QUERY_CHARS as MAX_QUERY_CHARS,
     DecisionNotFoundError as DecisionNotFoundError,
@@ -221,7 +221,6 @@ __all__ = [
     "best_effort",
     "contains_holdout_reference",
     "mechanical_verify_from_trail",
-    "active_spawn_verify_rows",
     "find_active_spawn_verify",
     "find_mechanical_verify_receipt",
     "journey_acceptances",
