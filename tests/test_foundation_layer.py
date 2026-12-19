@@ -94,6 +94,68 @@ class TestVocabulary(unittest.TestCase):
             {"why": "[redacted]", "n": None, "ok": ["plain"]},
         )
 
+    def test_barrier_withholds_whole_quoted_paths_and_unquoted_ones_to_their_line_end(self):
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W, barrier_text
+
+        cases = [('see "/home/me/Customer export.csv" ok', f'see "{W}" ok'), ("'/data/p/a b.txt' ok", f"'{W}' ok"),
+                 ("`C:\\Users\\me\\My Docs\\a b.txt` ok", f"`{W}` ok"), ('"\\\\h\\s\\a b.txt" ok', f'"{W}" ok'),
+                 ('"~/a b" ok', f'"{W}" ok'), ("x /home/me/Customer export.csv y\nnext", f"x {W}\nnext"),
+                 ("x /data/p/a b.txt, GET /v2/cards ok", f"x {W} GET /v2/cards ok"), ('open "/srv/a b', f'open "{W}'),
+                 ("C:\\My Docs\\a b.txt\r\nnext", f"{W}\r\nnext"), ("../My Docs/a b\nok", f"{W}\nok"),
+                 ("GET /v2/cards?x=1 then POST /login", "GET /v2/cards?x=1 then POST /login"),
+                 ('a "quoted" and/or 3/4 src/a.py:3', 'a "quoted" and/or 3/4 src/a.py:3')]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(barrier_text(text), expected)
+        self.assertEqual(barrier_text("see LOGIN.md", frozenset({"login.md"})), B)
+        self.assertEqual(barrier_text("see login.md", frozenset({"other.md"})), "see login.md")
+        self.assertEqual((barrier_text("safe", None), barrier_text("holdout/u1/a.md")), (B, B))
+        start = time.monotonic()
+        for long in ('"/' * 100000, "'/a " * 50000, " /a" * 100000, "x ../" * 50000, "\\" * 100000):  # linear time
+            barrier_text(long)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_names_any_matches_on_the_text_alone_whatever_else_withholds_it(self):
+        from factonio.foundation.vocabulary import names_any
+
+        marks = frozenset({"t_beh#"})
+        for text in ("t_beh#1", "T_BEH#2 ok", "t_beh\u200b#1", "t_beh#1 holdout/u1/a.md", "t_beh#1 /home/me/x",
+                     "t_beh#1 token=abc", "t_beh#1 login.md"):
+            with self.subTest(text=text):
+                self.assertTrue(names_any(text, marks))
+        for text, names in (("t_beh1 holdout/u1/a.md", marks), ("t_beh#1", frozenset()), ("t_beh#1", ())):
+            with self.subTest(text=text, names=names):
+                self.assertFalse(names_any(text, names))
+
+    def test_hidden_names_are_the_casefolded_listing_plus_holdout_basenames(self):
+        from factonio.foundation.vocabulary import hidden_names
+
+        item = {"a": ["see holdout/u1/Deep/Login.MD.", {"holdout/x/b.feature": "x"}], "b": "holdout/"}
+        self.assertEqual(hidden_names(item, [" Top.MD ", "", "holdout"]), frozenset({"top.md", "login.md",
+                                                                                      "b.feature"}))
+        for listing in (None, "a.md", [1], ["a.md", None]):
+            with self.subTest(listing=listing):
+                self.assertIsNone(hidden_names(item, listing))
+        self.assertEqual(hidden_names("plain", ()), frozenset())
+
+    def test_restricted_names_match_every_folded_reading_of_either_side(self):
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W, barrier_text, \
+            hidden_names
+
+        listed = ("Login.md", "Lo\u200bgin.md", "ＬＯＧＩＮ.md", "\x1b[1mLogin\x1b[0m.md", " LOGIN.MD ")
+        derived = ("see holdout/u1/Login.md", "see holdout／u1／Ｌogin.md", "see holdout/u1/\x1b[1mLo\u200bgin.md\x1b[0m")
+        fields = ("see login.md", "see LO\u200bGIN.md", "see ＬＯＧＩＮ．ｍｄ", "see \x1b[31mlog\x1b[0min.md",
+                  "see lo\x1b]8;;\x07gin.md", "x" * 900 + "\nlate Lo\u2060gin.MD tail")
+        safe = ("café naïve ＦＵＬＬ\u200b \x1b[1mbold\x1b[0m login-other.md ok", "logi n.md and log.md\tkept")
+        for hidden in [hidden_names({}, [n]) for n in listed] + [hidden_names(d, []) for d in derived]:
+            with self.subTest(hidden=hidden):
+                self.assertIn("login.md", hidden or ())
+                self.assertEqual([barrier_text(f, hidden) for f in fields], [B] * len(fields))
+                self.assertEqual([barrier_text(s, hidden) for s in safe], list(safe))  # verbatim, never folded
+                self.assertEqual(barrier_text("ok /home/me/x \u200b", hidden), f"ok {W}")  # redaction kept
+        self.assertEqual(hidden_names("holdout/u1/\x1b[1mA.md", ["\u200b", "\x1b"]), frozenset({"a.md", "u1"}))
+        self.assertEqual([barrier_text(f, None) for f in safe], [B, B])  # an unreadable listing withholds all
+
     def test_gate_loosening_hint_scrub(self):
         from factonio.foundation.vocabulary import norm_token_text, scrub_loosening_hints
 

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._harness_fixtures import _git, _harnessed_repo, _rendezvous_repo, approve_test_repo
 from tests.test_verify_harness import TestSurfaces, _commit_all, _copy_tracked_checkout, _make_repo, _write
 
@@ -751,6 +751,7 @@ def _spawn(home: Path, **kwargs: Any) -> dict[str, Any]:
     from tests._repo_fixtures import _register
 
     _register(home)
+    write_spec("t-la")
     return spawn_verification_pair("acme/svc", "t-la", 5, head_sha=SHA, **kwargs)
 
 
@@ -840,6 +841,7 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
         self.assertNotIn("fast_path", _SPAWN_VERIFY_TOOL.parameters["required"])
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            write_spec("t-la")
             res = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 5, "head_sha": SHA,
                                       "fast_path": _eligible_fast_path()})
             self.assertEqual((res["blackbox_mode"], _task_count()), ("mechanical_only", 1))
@@ -919,6 +921,7 @@ def _spawn_local(home: Path, *, verdict: str) -> dict[str, Any]:
     subprocess.run(["git", "-C", str(home / "dev" / "svc"), "branch", "feat"], check=True)
     sha = subprocess.run(["git", "-C", str(home / "dev" / "svc"), "rev-parse", "HEAD"], capture_output=True,
                          text=True, check=True).stdout.strip()
+    write_spec("t-loc")
     res = spawn_verification_pair("acme/svc", "t-loc", branch="feat", head_sha=sha,
                                   fast_path=_eligible_fast_path(mechanical_checks_result=dict(PASSING_RECEIPT)))
     _complete(res["verify_code_task_id"], verdict)
@@ -1022,6 +1025,7 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
         for label, head in (("missing", None), ("abbreviated", "c" * 12)):
             with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 _register(home)
+                write_spec("t-la")
                 res = spawn_verification_pair("acme/svc", "t-la", 5, head_sha=head, fast_path=_eligible_fast_path())
                 self.assertEqual((res["blackbox_mode"], _task_count()), ("full", 2))
                 self.assertIsNotNone(res["verify_behavior_task_id"])
@@ -1168,6 +1172,7 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            write_spec("t-la")
             for pr, (flag, value, receipt) in enumerate(_malformed_receipts(), start=10):
                 with self.subTest(flag=flag, value=value):
                     before = _task_count()

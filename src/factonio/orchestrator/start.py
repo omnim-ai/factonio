@@ -29,6 +29,7 @@ from .. import trail
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
 from ..foundation.validators import make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
+from .run_documents import publish_direct_spec
 from .pause import board_errors, start_board_claim, start_bootstrap
 from .common import (
     completion_contract_for_repo,
@@ -323,6 +324,8 @@ def start_workstream(
         plan = start_card_plan(repo, workstream, request, canon_mode, short_title=short_title, go_direct=go_direct,
                                read_only=read_only, escaped_from=escaped_from, issue_number=issue_number,
                                unit=clean_unit, publish_policy=publish_policy)
+        if go_direct:  # the Specification Verify links exists before the Build Card does (a failed write: no Card)
+            publish_direct_spec(plan["spec_path"], request, title=short_title, mode=canon_mode, workstream=workstream)
         evidence = {"mode": canon_mode, "skill": plan["skill"], "issue_number": issue_number,
                     "skip_define": bool(go_direct), "read_only": read_only, "escaped_from": escaped_from,
                     "completion_contract": plan["contract"], "publish_policy": publish_policy,

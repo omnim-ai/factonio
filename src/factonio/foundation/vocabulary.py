@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Collection, Iterator, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Optional
@@ -33,7 +33,7 @@ LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".
-REASONING_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+REASONING_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 # Remote GitHub CI pre-gate before AI Verification: `auto` gates only `rigor: high`, `always` gates every PR, `never` none.
 GATE_VERIFY_ON_CI_POLICIES: tuple[str, ...] = ("auto", "always", "never")
 # Merge Gate trunk-overlap handling: `strict` blocks any overlap; `conflicts_only` waives GitHub-MERGEABLE overlap.
@@ -42,6 +42,12 @@ OVERLAP_REBASE_POLICIES: tuple[str, ...] = ("strict", "conflicts_only")
 REPO_OPT_IN_FIELDS: tuple[str, ...] = ("o11y_check", "flag_audit")
 OPT_IN_STATES: tuple[str, ...] = ("off", "on")
 OPT_IN_DEFAULT = "off"
+# A Behavior Check's `deferred_criteria` items: the closed kind vocabulary and the handoff contract its report keeps.
+DEFERRED_CRITERIA_KINDS: tuple[str, ...] = ("forge_checks", "forge_review")
+DEFERRED_CRITERIA_CONTRACT = (
+    'deferred_criteria must be a list of {"kind", "criterion"} objects with exactly those keys (kind '
+    f'{" | ".join(DEFERRED_CRITERIA_KINDS)}; criterion non-blank text without NUL), non-empty when inconclusive_cause '
+    "is deferred_criteria; omit it or send [] when nothing is deferred")
 # Mechanical Verification states (overall, Mechanical Checks, formal spec and CI sub-gates).
 MECHANICAL_VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
 # Live Mechanical Verification progress (`GET /cards` wire contract): check_groups, their states and per-hook statuses.
@@ -708,6 +714,96 @@ def scrub_host_paths(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [scrub_host_paths(v) for v in value if not is_host_path_value(v)]
     return value
+
+
+# --- sensitive-text vocabulary --------------------------------------------------------------------
+
+# What a correction handoff never forwards, wherever it sits in a text: a private key block; a credential (an assignment
+# to a credential-named key, or a bearer value) with its value: one whitespace-free word, one quoted string without
+# escapes or line breaks, else (extent uncertain: escaped, unterminated, multiline or empty) everything after the key;
+# a known token shape; a URL; a host path (the `_HOST_PATH_TOKEN_RE` roots, `/etc`, any other rooted path unless it is
+# the route of an HTTP request line such as `GET /v2/cards`, a drive or UNC path); a Hermes path; a traversal. A path
+# inside quotes runs to its closing quote; an unquoted one may contain spaces, so where it ends is unknown: it runs to
+# the end of its line, or to the next HTTP request line (` GET /`), which stays. Each alternative starts only at a
+# token boundary and never backtracks across a word, so a long text costs linear time.
+_HTTP_METHODS = ("GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS")
+_HTTP_ROUTE = "".join(f"(?<!{method} )" for method in _HTTP_METHODS)
+_PATH_START = (r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\]"
+               rf"|{_HTTP_ROUTE}/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
+_LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
+SENSITIVE_TEXT_RE = re.compile("|".join((
+    r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",
+    r"(?i:(?<![\w-])(?=[\w-]*?(?:authorization|bearer|passw(?:or)?d|secret|token|api[-_]?key|access[-_]?key|"
+    r"private[-_]?key|credential|cookie))[\w-]*+\\?[\"']?[ \t]*[:=]++>?[ \t]*(?:(?:bearer|basic|token)[ \t]+)?"
+    r"|(?<![\w-])bearer[ \t]+)(?:\"[^\"\\\r\n]*\"|'[^'\\\r\n]*'|[^\s\"'`\\]++(?=\s|\Z)|[\s\S]*)",
+    r"(?<![\w-])(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|AIza)[\w-]{8,}",
+    r"(?<![\w-])eyJ[\w-]{8,}\.[\w-]+\.[\w-]*",
+    r"(?<![\w+.-])[A-Za-z][\w+.-]*://\S+",
+    *(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
+    rf"(?<![\w./~-]){_PATH_START}{_LINE_TAIL}",
+    rf"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\]){_LINE_TAIL}",
+)))
+
+WITHHELD_BARRIER = "[withheld: barrier]"
+WITHHELD_SENSITIVE = "[withheld: secret or unsafe reference]"
+_PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string key and value at any depth of JSON-decoded ``value`` (iterative, so depth never overflows)."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, Mapping):
+            stack += [part for pair in current.items() for part in pair]
+        elif isinstance(current, (list, tuple)):
+            stack += current
+
+
+def _readings(text: str) -> frozenset[str]:
+    """The nonempty casefolded readings a restricted name is matched on: raw, `fold_text` and `fold_text_plain` (so a
+    zero-width, full-width or ANSI-formatted spelling on either side still matches); used only for matching."""
+    if text.isascii() and text.isprintable():  # all three readings are the casefold
+        return frozenset({text.strip().casefold()} - {""})
+    raw = (text, fold_text(text), fold_text_plain(text))
+    return frozenset(r.strip().casefold() for r in raw) - {""}
+
+
+def _name_readings(name: str) -> frozenset[str]:
+    """`_readings` of a restricted basename, none when it is only controls or invisible characters (e.g. the ESC an
+    ANSI sequence leaves at a token boundary), which would otherwise match unrelated text."""
+    return _readings(name) if fold_text(name).strip() else frozenset()
+
+
+def hidden_names(item: Any, restricted_names: Any) -> Optional[frozenset[str]]:
+    """Every casefolded reading (`_readings`) of the basenames text from ``item`` must never show: ``restricted_names``
+    (the restricted scenario files) plus the last segment of every holdout path anywhere in ``item``; ``None``
+    (withhold everything) when ``restricted_names`` is not a list of strings (an unreadable listing)."""
+    if not isinstance(restricted_names, (list, tuple, set, frozenset)) \
+            or not all(isinstance(n, str) for n in restricted_names):
+        return None
+    names = {r for n in restricted_names for r in _name_readings(n)}
+    for token in (t for text in _strings(item) for r in _readings(text) for t in _PATH_TOKEN_RE.findall(r)):
+        if contains_holdout_reference(token):
+            names |= _name_readings(re.split(r"[/\\]", token.rstrip("/\\.:!?"))[-1])
+    return frozenset(n for n in names if not contains_holdout_reference(n))
+
+
+def barrier_text(text: str, hidden: Optional[Collection[str]] = ()) -> str:
+    """``text`` in full: withheld when it mentions a holdout or any reading (`_readings`) of it contains a ``hidden``
+    name (``None``: always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is
+    `WITHHELD_SENSITIVE`."""
+    if hidden is None or contains_holdout_reference(text) or names_any(text, hidden):
+        return WITHHELD_BARRIER
+    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
+
+
+def names_any(text: str, names: Collection[str]) -> bool:
+    """Does any reading (`_readings`) of ``text`` contain one of the casefolded ``names``? Decided on ``text`` alone, so
+    no other reason `barrier_text` withholds it masks a match."""
+    return bool(names) and any(name in reading for reading in _readings(text) for name in names)
 
 
 # --- gate-loosening vocabulary -------------------------------------------------------------------

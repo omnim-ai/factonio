@@ -195,25 +195,20 @@ export function interventionScene(scene, surface, check = 'not_checked') {
   const base = surface === 'sidebar' ? RAIL_STATUS : V2_STATUS;
   const answer = (route, query = '') => {
     const [items, details] = read();
-    const q = new URLSearchParams(query);
-    const inbox = railInbox(q.get('scope') === 'session' ? 'session' : 'global', items);
-    if (route === '/status') return { ...base, attention: { ...base.attention, need_you_count: inbox.summary.need_you_count, preview: inbox.summary.preview,
-      maintenance_count: 0 } };
-    if (route === '/v2/inbox') return inbox;
+    if (route === '/status') {
+      const inbox = railInbox(new URLSearchParams(query).get('scope') === 'session' ? 'session' : 'global', items);
+      return { ...base, attention: { ...base.attention, need_you_count: inbox.summary.need_you_count, preview: inbox.summary.preview, maintenance_count: 0 } };
+    }
     if (route === IV_RECHECK_PATH && scene === 'recovery') {
       state = 'present';
       checkedMs = Date.now();
       return { ok: true, check: state, checked_ms: checkedMs, throttled: false };
     }
     if (route.startsWith('/v2/inbox/')) return details[decodeURIComponent(route.slice('/v2/inbox/'.length))] ?? ivClosed();
-    if (route === '/v2/workstreams') return q.has('status') ? railList('global', []) : ivWorkstreams(q.get('scope') === 'session' ? 'session' : 'global', items);
     // Its Workstreams record no human decision yet (`human_decision_count` 0): an empty Ledger.
     if (route === '/v2/trail') return { ...V2_TRAIL, items: [], total_count: 0, facets: { by_category: {}, by_repo: {}, by_result_tone: {}, by_actor_kind: {} } };
-    if (route.startsWith('/v2/workstreams/')) {
-      const ws = ivWorkstreams('global', items).workstreams.find(w => route === `/v2/workstreams/${w.workstream}`);
-      return ws === undefined ? undefined : railDetail(ws);
-    }
-    return undefined;
+    const wsDetails = Object.fromEntries(ivWorkstreams('global', items).workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w)]));
+    return sceneRoute(route, query, { list: (scope) => ivWorkstreams(scope, items), details: wsDetails, inbox: (scope) => railInbox(scope, items) });
   };
   const [, , open] = read();
   // More open items than the stack's fold (3) shows: the scene unfolds it.

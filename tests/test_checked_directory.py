@@ -163,5 +163,27 @@ class TestCallerMessages(unittest.TestCase):
             finally:
                 os.close(fd)
 
+class TestPublishNewFile(unittest.TestCase):
+    """The atomic never-overwrite publication both failure logs and direct Build Specifications use."""
+
+    def test_publishes_once_never_over_an_entry_and_never_touches_a_foreign_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fd = os.open(tmp, cd.DIR_OPEN)
+            try:
+                cd.publish_new_file(fd, "doc", b"one", partial=".doc.tmp", mode=0o600, exact_mode=True)
+                self.assertEqual((Path(tmp, "doc").read_bytes(), stat.S_IMODE(os.stat(Path(tmp, "doc")).st_mode)),
+                                 (b"one", 0o600))
+                with self.assertRaises(FileExistsError):
+                    cd.publish_new_file(fd, "doc", b"two", partial=".doc.tmp", mode=0o600)
+                Path(tmp, ".other.tmp").write_bytes(b"foreign")
+                with self.assertRaises(FileExistsError):
+                    cd.publish_new_file(fd, "other", b"three", partial=".other.tmp", mode=0o644)
+                self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), [".other.tmp", "doc"])
+                self.assertEqual((Path(tmp, "doc").read_bytes(), Path(tmp, ".other.tmp").read_bytes()),
+                                 (b"one", b"foreign"))
+            finally:
+                os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-import type { TaxonomyResponse, UnitSummaryV2 } from '../../types/api.generated'
+import type { QueueReasonV2, TaxonomyResponse, UnitSummaryV2 } from '../../types/api.generated'
 import { INSPECTOR_STAGES } from '../../api/routes'
 import { taxonomyLabel } from '../../api/v2'
 import { DoneSection, doneMix, splitDone } from '../../components/DoneSection'
@@ -11,21 +11,55 @@ export const unitStageLabels = (taxonomy: TaxonomyResponse | undefined): string[
 /** A served unit `state` code as words (`gate_wait` → `gate wait`). */
 export const stateWords = (state: string): string => state.replace(/_/g, ' ')
 
-/** One unit row: the 4-dot spine, title and served state; a click opens it in the Inspector (`current` while open). */
-export function UnitRow({ unit, labels, onOpen, current = false }: { unit: Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'>; labels: readonly string[]; onOpen: () => void; current?: boolean }) {
+/** A unit as its row reads it; `queue_reason` is absent from a backend that predates it. */
+export type RowUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'> & { readonly queue_reason?: QueueReasonV2 | null }
+/** The served units of one workstream by key: their titles name a reason's `on` keys. */
+export type Named = ReadonlyMap<string, Pick<UnitSummaryV2, 'title'>>
+
+/** One served collection indexed by key (the first unit served under a key wins), built once per collection and shared by its rows. */
+export function byUnitKey<U extends { readonly key: string }>(units: readonly U[]): ReadonlyMap<string, U> {
+  const index = new Map<string, U>()
+  for (const u of units) if (!index.has(u.key)) index.set(u.key, u)
+  return index
+}
+
+const NONE: Named = new Map()
+
+/** The served reason sentence, then the served title of each Unit it names in `on` order (a key not served here is left out). */
+export function ReasonLine({ reason, units }: { reason: QueueReasonV2; units: Named }) {
+  const titles = reason.on.flatMap(key => { const u = units.get(key); return u === undefined ? [] : [u.title] })
+  return <span className="fc2-unit-reason" data-reason={reason.kind}>
+    {reason.sentence}
+    {titles.flatMap((t, i) => [i === 0 ? ' ' : ' \u00b7 ', <span key={String(i)} className="fc2-unit-ref">{t}</span>])}
+  </span>
+}
+
+/**
+ * One unit row: the 4-dot spine, title and served state; a click opens it in the Inspector (`current` while open). A
+ * served queue reason is a second line under the title.
+ */
+export function UnitRow({ unit, labels, onOpen, current = false, units = NONE }: { unit: RowUnit; labels: readonly string[]; onOpen: () => void; current?: boolean; units?: Named }) {
+  const reason = unit.queue_reason ?? null
   return <li className="fc2-unit" data-unit={unit.key} data-state={unit.state}>
     <button type="button" className="fc2-unit-row" data-action="open-unit" aria-current={current ? 'true' : undefined} onClick={onOpen}>
       <Spine key="s" states={unit.spine} labels={labels} />
-      <span key="t" className="fc2-unit-title">{unit.title}</span>
+      {reason === null
+        ? <span key="t" className="fc2-unit-title">{unit.title}</span>
+        : <span key="t" className="fc2-unit-text">
+          <span key="t" className="fc2-unit-title">{unit.title}</span>
+          <ReasonLine key="r" reason={reason} units={units} />
+        </span>}
       <span key="st" className="fc2-unit-state">{stateWords(unit.state)}</span>
     </button>
   </li>
 }
 
-type ListedUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine' | 'activity'>
+type ListedUnit = RowUnit & Pick<UnitSummaryV2, 'activity'>
 
 interface UnitListProps {
   units: readonly ListedUnit[]
+  /** The same collection's one key index (`byUnitKey(units)`), naming the units in reasons. */
+  byKey: Named
   labels: readonly string[]
   /** The `Done · N` region's DOM id (unique per surface and workstream). */
   doneId: string
@@ -34,15 +68,16 @@ interface UnitListProps {
 }
 
 /**
- * A workstream's unit rows in served order: those not done, then a trailing `Done · N` over the served `merged` /
+ * A workstream's unit rows in served order (a Queued unit's served reason under its title, naming units of the same
+ * list): those not done, then a trailing `Done · N` over the served `merged` /
  * `closed` ones (collapsed while mixed, expanded when all are done; none, no control). A new mix remounts it at its
  * default; a refresh keeps the choice.
  */
-export function UnitList({ units, labels, doneId, current, onOpen }: UnitListProps) {
+export function UnitList({ units, byKey, labels, doneId, current, onOpen }: UnitListProps) {
   const { rest, done } = splitDone(units)
   const mix = doneMix(units)
   const rows = (list: readonly ListedUnit[], key: string) => <ul key={key} className="fc2-units">
-    {list.map(u => <UnitRow key={u.key} unit={u} labels={labels} current={current(u.key)} onOpen={() => onOpen(u.key)} />)}
+    {list.map(u => <UnitRow key={u.key} unit={u} labels={labels} units={byKey} current={current(u.key)} onOpen={() => onOpen(u.key)} />)}
   </ul>
   return <>
     {rest.length > 0 ? rows(rest, 'rest') : null}

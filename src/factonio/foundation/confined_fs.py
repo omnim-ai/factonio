@@ -1,0 +1,44 @@
+"""Symlink-confined filesystem reads (stdlib only): walk a relative path from a trusted root without following any
+symlinked component, and read one bounded regular file there. Callers keep their own invalid-file policy: every
+refusal is an `OSError` (`FileNotFoundError` when an entry is missing).
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+
+
+def open_parent(root: Path, rel: str) -> tuple[int, str]:
+    """``(descriptor of rel's parent, leaf name)``: every directory from the real ``root`` down is opened relative to
+    its parent with ``O_DIRECTORY | O_NOFOLLOW``, so a symlinked or non-directory component raises `OSError`."""
+    nofollow, directory = getattr(os, "O_NOFOLLOW", 0), getattr(os, "O_DIRECTORY", 0)
+    if not nofollow or not directory or os.open not in os.supports_dir_fd:
+        raise OSError("this platform cannot open a path without following symlinks")
+    flags = os.O_RDONLY | directory | nofollow
+    *parents, leaf = rel.split("/")
+    fd = os.open(os.path.realpath(root), flags)
+    try:
+        for comp in parents:
+            child = os.open(comp, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, leaf
+
+
+def read_confined(root: Path, rel: str, limit: int) -> bytes:
+    """At most ``limit`` bytes of the regular file ``rel`` under ``root`` (`open_parent`, leaf opened
+    ``O_NOFOLLOW | O_NONBLOCK``); `OSError` for a symlinked component or a leaf that is not a regular file."""
+    fd, leaf = open_parent(root, rel)
+    try:
+        file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(file_fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise OSError(f"{rel} is not a regular file")
+        return fh.read(limit)

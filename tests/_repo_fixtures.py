@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT
+from tests._env import PLUGIN_ROOT, write_spec
 
 HEAD_SHA = "a" * 40
 SHA = "ab" * 20
@@ -368,8 +368,10 @@ class PublishFixture:
 # ---------------------------------------------------------------------------
 
 
-def _register(home: Path, spec: str = "acme/svc", *, git_repo: bool = False, **kw: Any) -> Path:
-    """Register `spec` with a stub (or, with ``git_repo``, a real) checkout under ``home/dev``; return its path."""
+def _register(home: Path, spec: str = "acme/svc", *, git_repo: bool = False, specs: tuple[str, ...] = (),
+              **kw: Any) -> Path:
+    """Register `spec` with a stub (or, with ``git_repo``, a real) checkout under ``home/dev``; return its path. Each
+    Workstream in ``specs`` gets its `spec.md` (`write_spec`) for the valid Verify rounds it requests."""
     from factonio.repos import add_repo
 
     if git_repo:
@@ -380,6 +382,7 @@ def _register(home: Path, spec: str = "acme/svc", *, git_repo: bool = False, **k
         local = home / "dev" / spec.split("/")[1]
         (local / ".git").mkdir(parents=True, exist_ok=True)
     add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, **kw)
+    write_spec(*specs)
     return local
 
 

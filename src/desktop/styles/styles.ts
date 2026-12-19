@@ -22,15 +22,19 @@ export const STYLES = `
   --fc2-bad: var(--dt-destructive);
   --fc2-warn: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success))));
   --fc2-info: var(--ui-info, var(--ui-accent));
+  /* Small accent text: the raw host accent reads below 4.5:1 on light surfaces, so light mixes it toward the text
+     colour; dark keeps the raw accent. Borders, fills and focus rings keep the raw tones above. */
+  --fc2-accent-text: light-dark(color-mix(in srgb, var(--ui-accent, var(--fc2-fg-0)) 60%, var(--fc2-fg-0)), var(--ui-accent, var(--fc2-fg-0)));
+  --fc2-info-text: var(--ui-info, var(--fc2-accent-text));
   --fc2-muted: var(--ui-text-secondary);
-  --fc2-tone: var(--fc2-muted);
+  --fc2-tone: var(--fc2-muted); --fc2-ink: var(--fc2-muted);
 }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="ok"] { --fc2-tone: var(--fc2-ok); }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="info"] { --fc2-tone: var(--fc2-info); }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="muted"] { --fc2-tone: var(--fc2-muted); }
-.fc2-tone, .fc2-spine-step { display: inline-flex; align-items: center; color: color-mix(in srgb, var(--fc2-tone) 82%, var(--fc2-fg-0)); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="ok"] { --fc2-tone: var(--fc2-ok); --fc2-ink: var(--fc2-ok); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="bad"] { --fc2-tone: var(--fc2-bad); --fc2-ink: var(--fc2-bad); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="warn"] { --fc2-tone: var(--fc2-warn); --fc2-ink: var(--fc2-warn); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="info"] { --fc2-tone: var(--fc2-info); --fc2-ink: var(--fc2-info-text); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="muted"] { --fc2-tone: var(--fc2-muted); --fc2-ink: var(--fc2-muted); }
+.fc2-tone, .fc2-spine-step { display: inline-flex; align-items: center; color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
 .fc2-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .fc2-mono, .fc2-cmd code { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); font-variant-ligatures: none; }
 .fc2-g { width: 11px; height: 11px; flex: none; fill: currentColor; overflow: visible; }
@@ -40,7 +44,7 @@ export const STYLES = `
 :root[data-renderer-animations-paused] .fc2-spin { animation: none !important; }
 .fc2-chev { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--fc2-dur) var(--fc2-ease); }
 [aria-expanded="true"] > .fc2-chev { transform: rotate(90deg); }
-.fc2-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none; border: 1px solid color-mix(in srgb, var(--fc2-tone) 40%, transparent); border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-tone) 12%, transparent); color: color-mix(in srgb, var(--fc2-tone) 82%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 500; line-height: 16px; white-space: nowrap; }
+.fc2-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none; border: 1px solid color-mix(in srgb, var(--fc2-tone) 40%, transparent); border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-tone) 12%, transparent); color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 500; line-height: 16px; white-space: nowrap; }
 .fc2-badge--md { height: 24px; padding: 0 8px; font-size: var(--fc2-t12); }
 .fc2-spine { display: inline-flex; align-items: center; gap: 3px; flex: none; }
 .fc2-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; min-width: 28px; padding: 3px 10px; flex: none; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); font-weight: 500; line-height: 20px; white-space: nowrap; cursor: pointer; user-select: none; transition: background-color var(--fc2-dur) var(--fc2-ease), border-color var(--fc2-dur) var(--fc2-ease); }
@@ -140,7 +144,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* == fc2:inbox == */
 .fc2-view-head { margin: 8px 0 16px; }
 .fc2-view-title { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; text-wrap: balance; }
-.fc2-link { display: inline-flex; align-items: center; min-height: 24px; padding: 0; border: 0; background: none; color: var(--ui-accent, var(--fc2-fg-0)); font: inherit; font-weight: 500; text-align: left; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 3px; cursor: pointer; }
+.fc2-link { display: inline-flex; align-items: center; min-height: 24px; padding: 0; border: 0; background: none; color: var(--fc2-accent-text); font: inherit; font-weight: 500; text-align: left; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 3px; cursor: pointer; }
 .fc2-link:hover { text-decoration-color: currentColor; }
 .fc2-link:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; border-radius: var(--fc2-r1); }
 .fc2-chip { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r1); background: var(--fc2-bg-1); color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; white-space: nowrap; }
@@ -261,6 +265,39 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 :is(.fc2-ws, .fc2-sec) .fc2-done .fc2-disc-body { padding: 0; }
 .fc2-more { align-self: center; margin-top: 4px; }
 
+/* == fc2:work-deps == A Queued unit's served reason line, and the selected workstream's plan table (Unit dependencies). */
+.fc2-unit-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+/* A row with a reason line: spine, title and state share the first 20px line. */
+.fc2-unit-row:has(> .fc2-unit-text) { align-items: flex-start; }
+.fc2-unit-row:has(> .fc2-unit-text) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
+.fc2-unit-text > .fc2-unit-title { line-height: 20px; }
+.fc2-unit-reason { display: block; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); white-space: normal; overflow-wrap: anywhere; }
+.fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
+.fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
+.fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
+.fc2-deps td { padding: 4px 8px; border-top: 1px solid var(--fc2-line); line-height: 24px; vertical-align: top; }
+.fc2-dep-row:focus { outline: 2px solid var(--fc2-focus); outline-offset: -2px; background: var(--fc2-sel); }
+.fc2-dep-num, .fc2-dep-change, .fc2-dep-state { white-space: nowrap; }
+.fc2-dep-num { color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
+.fc2-dep-change, .fc2-dep-state { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
+.fc2-dep-title { width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.fc2-dep-lead { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.fc2-dep-open { min-width: 24px; color: var(--fc2-fg-0); font-weight: 400; text-decoration: none; }
+.fc2-dep-open:hover { text-decoration: underline; }
+.fc2-dep-change > .fc2-link { min-width: 24px; }
+.fc2-dep-plain { color: var(--fc2-fg-2); }
+.fc2-dep-on { min-width: 104px; }
+.fc2-dep-none { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
+.fc2-dep-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 0; }
+.fc2-dep-chip { min-width: 24px; min-height: 24px; padding: 0 6px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r1); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t12); line-height: 22px; font-variant-numeric: tabular-nums; cursor: pointer; }
+.fc2-dep-chip:hover { background: var(--fc2-bg-2); }
+.fc2-dep-chip:focus-visible, .fc2-dep-open:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 1px; }
+.fc2-dep-outside { margin: 16px 0 4px; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
+@media (forced-colors: active) {
+  .fc2-dep-chip { border-color: CanvasText; }
+  .fc2-dep-row:focus { outline-color: Highlight; }
+}
+
 /* == fc2:inspector == */
 .fc2-bc { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-bottom: 8px; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
 .fc2-bc .fc2-link { font-weight: 400; }
@@ -289,7 +326,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-card-status { min-width: 56px; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-card-title { flex: 1 1 200px; min-width: 0; }
 .fc2-timer { font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
-.fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
+.fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-recap { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-recap-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--fc2-fg-1); }
 .fc2-decision { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 28px; }
@@ -316,7 +353,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-sr-why { flex: 1 1 240px; min-width: 0; text-wrap: pretty; }
 .fc2-sr-list { display: flex; flex-direction: column; gap: 14px; margin: 8px 0 0; padding: 0; list-style: none; }
 .fc2-sr { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.fc2-sr .fc2-card-status.fc2-tone { gap: 6px; min-width: 96px; color: color-mix(in srgb, var(--fc2-tone) 82%, var(--fc2-fg-0)); }
+.fc2-sr .fc2-card-status.fc2-tone { gap: 6px; min-width: 96px; color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
 .fc2-sr-body { display: flex; flex-direction: column; gap: 4px; padding-left: 10px; }
 .fc2-sr-body > p { margin: 0; text-wrap: pretty; }
 .fc2-sr-reason { color: var(--fc2-fg-1); }
@@ -499,7 +536,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-key { display: inline-flex; align-items: center; gap: 6px; }
 .fc2-ins-key > svg { flex: none; overflow: visible; }
 .fc2-ins-trace[data-trace="median"] { --fc2-ins-c: var(--fc2-fg-0); }
-.fc2-ins-trace[data-trace="p90"], .fc2-ins-p90 { --fc2-ins-c: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
+.fc2-ins-trace[data-trace="p90"] { --fc2-ins-c: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
+.fc2-ins-p90 { --fc2-ins-c: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-ins-period { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; }
 .fc2-ins-detail { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0 0 10px; padding: 12px 14px; border: 1px solid var(--fc2-line); border-left: 3px solid var(--fc2-focus); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); font-size: var(--fc2-t12); }
 .fc2-ins-detail p { margin: 0; }
@@ -578,7 +616,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-repos-tab .fc2-sub { margin: 0; }
 .fc2-repos { display: flex; flex-direction: column; gap: 12px; }
 .fc2-repos > .fc2-content { display: flex; flex-direction: column; gap: 12px; }
-.fc2-repos-tab .fc2-link { display: inline; padding: 0; border: 0; background: none; color: var(--fc2-info); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.fc2-repos-tab .fc2-link { display: inline; padding: 0; border: 0; background: none; color: var(--fc2-info-text); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .fc2-repos-tab .fc2-link:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 :is(.fc2-repo, .fc2-repos-tab .fc2-card) { border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-repo-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px; border-bottom: 1px solid var(--fc2-line); }
@@ -593,7 +631,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pol-v { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
 .fc2-pol-eff { font-weight: 500; overflow-wrap: anywhere; }
 .fc2-pol-src { font-size: var(--fc2-t11); color: var(--fc2-fg-2); }
-.fc2-pol-v[data-source="repo"] .fc2-pol-src { color: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
+.fc2-pol-v[data-source="repo"] .fc2-pol-src { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-repos-tab .fc2-drawer { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 12px 16px; border: 0; border-top: 1px solid var(--fc2-line); }
 .fc2-repos-tab .fc2-drawer-head { display: flex; align-items: center; gap: 8px; }
 .fc2-repos-tab .fc2-drawer-t { flex: 1; margin: 0; font-size: var(--fc2-t13); font-weight: 600; }
@@ -667,7 +705,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-settings a.fc2-btn, .fc2-repos-tab a.fc2-btn { text-decoration: none; }
 
 /* == fc2:rail == */
-.fc2-nav-link { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--ui-accent); font-size: var(--fc2-t12); font-weight: 500; text-decoration: none; }
+.fc2-nav-link { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--fc2-accent-text); font-size: var(--fc2-t12); font-weight: 500; text-decoration: none; }
 .fc2-nav-link:hover { text-decoration: underline; }
 .fc2-nav-arrow { flex: none; font-size: var(--fc2-t12); line-height: 1; }
 .fc2-nav-row { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 4px 8px; border-radius: var(--fc2-r2); color: var(--fc2-fg-0); font-size: var(--fc2-t13); text-decoration: none; transition: background-color var(--fc2-dur) var(--fc2-ease); }
@@ -682,7 +720,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rail { height: 100%; overflow: auto; scrollbar-gutter: stable; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
 /* Green only for passed or done: links, running timers and the spinner are neutral in the rail (a host info colour
    still applies; the accent never stands in for it). */
-.fc2-rail { --fc2-info: var(--ui-info, var(--fc2-fg-1)); }
+.fc2-rail { --fc2-info: var(--ui-info, var(--fc2-fg-1)); --fc2-info-text: var(--fc2-info); }
 /* Level shapes (owner-approved Workstream and Unit cards): neutral base-mix edges, rules, focus and head plate over
    paper (the sidebar background). Only a head carries a status fill; bodies and stage trays stay paper. */
 .fc2-rail { --fc2-focus: var(--ui-base, var(--fc2-fg-0)); --fc2-edge: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 23%, transparent); --fc2-rail-bg: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
@@ -829,7 +867,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow-badge[data-tone="bad"] { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); }
 .fc2-urow-badge[data-tone="warn"] { color: color-mix(in srgb, var(--fc2-warn) 53%, var(--fc2-fg-0)); }
 .fc2-urow-pr { flex: 0 1 auto; min-width: 0; color: var(--fc2-fg-1); overflow-wrap: anywhere; }
-.fc2-urow-meta > .fc2-link.fc2-urow-pr { min-height: 24px; font-size: var(--fc2-t11); }
+.fc2-urow-meta > .fc2-link.fc2-urow-pr { justify-content: center; min-width: 24px; min-height: 24px; font-size: var(--fc2-t11); }
 .fc2-urow-date { flex: none; font-variant-numeric: tabular-nums; }
 /* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
 .fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
@@ -855,6 +893,31 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-dec .fc2-disc-btn { width: 100%; min-height: 26px; }
 .fc2-rws-dec .fc2-disc-body { padding: 0 0 4px 14px; }
 .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+/* Unit dependencies (served plan and reasons): the quiet Dependencies row under Define and Design, each card's lines
+   under line 2 (before its tray), the dashed Planned · No card yet group, the Queued badge as its reason's control. */
+.fc2-rws-deps { margin: 3px -3px 0; padding: 1px 3px 1px 6px; border-block: 1px solid var(--fc2-hair); font-size: var(--fc2-t12); }
+.fc2-rws-deps .fc2-disc-btn { width: 100%; min-height: 26px; color: var(--fc2-fg-1); font-weight: 500; }
+.fc2-rws-deps-n { color: var(--fc2-fg-1); font-weight: 400; white-space: pre; }
+:is(.fc2-dep, .fc2-dep-planned) { color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 17px; text-wrap: pretty; }
+:is(.fc2-dep, .fc2-dep-node) { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.fc2-dep { margin: 2px 7px 3px 25px; padding-top: 3px; border-top: 1px solid var(--fc2-hair); }
+:is(.fc2-dep, .fc2-dep-node, .fc2-dep-planned) p { margin: 0; }
+.fc2-dep-why { color: var(--fc2-fg-0); }
+.fc2-dep-note { padding: 3px 0 1px; }
+.fc2-dep-ref { max-width: 100%; padding: 3px 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
+.fc2-rail .fc2-link.fc2-dep-ref { min-width: 24px; min-height: 24px; font-weight: 400; text-decoration-color: var(--fc2-edge); }
+.fc2-rail .fc2-link.fc2-dep-ref:hover { text-decoration-color: currentColor; }
+.fc2-dep-planned { margin: 9px 0 1px; padding: 7px 7px 3px 25px; border-top: 1px dashed var(--fc2-edge); }
+.fc2-dep-nodes { margin: 0; padding: 0; list-style: none; }
+.fc2-dep-node { padding: 2px 0 4px; }
+.fc2-dep-title { margin: 2px 0 1px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); overflow-wrap: anywhere; }
+/* A Queued badge with a served reason is its reason's control: the badge word, solidly underlined, 24 by 24 px. */
+.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-badge { justify-content: center; min-width: 24px; min-height: 24px; font-weight: 600; text-decoration-color: currentColor; text-underline-offset: 2px; }
+.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-badge:not([data-tone]) { color: inherit; }
+.fc2-rws-units > .fc2-u[data-lit="true"] { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 7%, var(--fc2-rail-bg)); box-shadow: inset 3px 0 0 var(--fc2-ws-mark); }
+@media (prefers-reduced-motion: no-preference) { .fc2-rws-units > .fc2-u[data-lit="true"] { animation: fc2-lit 1.2s var(--fc2-ease); } }
+@keyframes fc2-lit { from { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 18%, var(--fc2-rail-bg)); } }
+@media (forced-colors: active) { .fc2-rws-units > .fc2-u[data-lit="true"] { outline: 2px solid Highlight; } .fc2-rws-deps, .fc2-dep { border-color: CanvasText; } }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp--framing .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }

@@ -24,6 +24,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Sequence, Union
 
+from ..foundation.confined_fs import open_parent, read_confined
 from ..foundation.git_cli import clean_git_env, run_git_ro
 from ..foundation.journey_contract import JourneyEvidence
 from ..foundation.ports import (
@@ -594,32 +595,12 @@ def report_failure(config: ReportConfig, error_code: str, error: str) -> dict[st
 # --- thin host-only shell ---------------------------------------------------------------------------------------
 
 
-def _open_parent(root: Path, rel: str) -> tuple[int, str]:
-    """``(descriptor of rel's parent, leaf name)``: every directory from the real ``root`` down is opened relative to
-    its parent with ``O_DIRECTORY | O_NOFOLLOW``, so a symlinked or non-directory component raises `OSError`."""
-    nofollow, directory = getattr(os, "O_NOFOLLOW", 0), getattr(os, "O_DIRECTORY", 0)
-    if not nofollow or not directory or os.open not in os.supports_dir_fd:
-        raise OSError("this platform cannot open a path without following symlinks")
-    flags = os.O_RDONLY | directory | nofollow
-    *parents, leaf = rel.split("/")
-    fd = os.open(os.path.realpath(root), flags)
-    try:
-        for comp in parents:
-            child = os.open(comp, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd, leaf
-
-
 def check_preexisting_report(root: Path, config: ReportConfig) -> Optional[dict[str, Any]]:
     """Before the hook command runs: ``None`` when nothing exists at the report path, else the failed report the hook
     gets instead of running (``stale`` for any entry already there, left untouched; ``unreadable`` when a parent is
     a symlink, not a directory or cannot be opened)."""
     try:
-        fd, leaf = _open_parent(root, config.path)
+        fd, leaf = open_parent(root, config.path)
     except FileNotFoundError:
         return None
     except OSError:
@@ -637,25 +618,12 @@ def check_preexisting_report(root: Path, config: ReportConfig) -> Optional[dict[
                                            "place and the hook command was not run); remove it and re-run")
 
 
-def _read_report(root: Path, rel: str, limit: int) -> bytes:
-    """At most ``limit`` bytes of the regular file ``rel`` (`_open_parent`, leaf opened ``O_NOFOLLOW``)."""
-    fd, leaf = _open_parent(root, rel)
-    try:
-        file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
-    finally:
-        os.close(fd)
-    with os.fdopen(file_fd, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
-            raise OSError(f"{rel} is not a regular file")
-        return fh.read(limit)
-
-
 def _remove_created_report(root: Path, rel: str) -> None:
     """Unlink ``rel`` when it is a regular file or a symlink (``unlinkat`` removes the link entry itself, never its
     target; a directory is never removed). Only reached when `check_preexisting_report` found nothing there, so the
     hook created it; best effort: an entry left behind fails the next run as ``stale``."""
     with contextlib.suppress(OSError):
-        fd, leaf = _open_parent(root, rel)
+        fd, leaf = open_parent(root, rel)
         try:
             mode = os.stat(leaf, dir_fd=fd, follow_symlinks=False).st_mode
             if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
@@ -730,7 +698,7 @@ def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool, 
         return report_failure(config, "not_run", "the hook command timed out, so its report was not parsed")
     parser = REPORT_PARSER_REGISTRY.get(config.parser)
     try:
-        data = _read_report(root, config.path, parser.max_bytes + 1)
+        data = read_confined(root, config.path, parser.max_bytes + 1)
     except FileNotFoundError:
         return report_failure(config, "missing", f"the hook did not write {config.path}")
     except OSError:

@@ -37,6 +37,49 @@ def build(stamp: Optional[str] = None, card_id: str = "b") -> dict[str, Any]:
     return {"id": card_id, "phase": "build", "body": f"## Factonio Build Card\n{header}\n## Unit\nwork\n- Retry decision: `{D2}`\n"}
 
 
+class TestAbsentReasonAndWake(unittest.TestCase):
+    """Pure helpers of the dashboard decision (no typed reason: the assessed run's recommendation) and of the wake of
+    the driving session. Named to run first: fast and I/O-free, they kill `retry_assessment` mutants early."""
+
+    SUB = {"platform": "tui", "chat_id": "sess-1", "thread_id": None, "notifier_profile": "default"}
+
+    def test_newest_run_id_is_the_last_runs_positive_integer_id(self):
+        self.assertEqual(ra.newest_run_id([{"id": 3}, {"id": 7}]), 7)
+        for runs in (None, [], [{"id": 0}], [{"id": -2}], [{"id": True}], [{"id": "7"}], [{"id": 7.0}], [{}],
+                     [{"id": 7}, "x"], "runs", [{"id": 7}, {"id": None}]):
+            with self.subTest(runs=runs):
+                self.assertEqual(ra.newest_run_id(runs), 7 if runs == [{"id": 7}, "x"] else None)
+
+    def test_only_one_attributable_keyed_session_in_the_owning_profile_is_woken(self):
+        self.assertEqual(ra.wake_session_key("sess-1", [self.SUB], "default"), "sess-1")
+        self.assertEqual(ra.wake_session_key(" sess-1 ", [self.SUB, {"platform": "telegram"}, "x"], "default"), "sess-1")
+        refused = {
+            "no session stamp": (None, [self.SUB], "default"),
+            "blank session stamp": ("  ", [self.SUB], "default"),
+            "another session's subscription": ("sess-2", [self.SUB], "default"),
+            "another profile": ("sess-1", [self.SUB], "work"),
+            "unknown profile": ("sess-1", [self.SUB], None),
+            "legacy unowned row": ("sess-1", [{**self.SUB, "notifier_profile": None}], "default"),
+            "a thread": ("sess-1", [{**self.SUB, "thread_id": "7"}], "default"),
+            "ambiguous": ("sess-1", [self.SUB, {**self.SUB, "chat_id": "sess-3"}], "default"),
+            "no subscription": ("sess-1", [], "default"),
+            "messaging chat id": ("12345", [{**self.SUB, "platform": "telegram", "chat_id": "12345"}], "default"),
+        }
+        for name, args in refused.items():
+            with self.subTest(name):
+                self.assertIsNone(ra.wake_session_key(*args))
+
+    def test_the_notice_names_safe_identity_and_only_the_recorded_action(self):
+        row = {"decision_id": "d_" + "a" * 12, "choice": "spec_conflict", "assessment_card_id": "t_as", "workstream": WS,
+               "unit": "u1"}
+        text = ra.wake_notice(row)
+        for needle in ("d_aaaaaaaaaaaa", "(spec_conflict)", "`t_as`", f"`{WS}`", ", Unit `u1`", ra.RESUME["spec_conflict"]):
+            self.assertIn(needle, text)
+        self.assertNotIn("Unit `", ra.wake_notice({**row, "unit": None}))
+        for choice in ra.OUTCOMES:
+            self.assertTrue(ra.wake_notice({**row, "choice": choice}).endswith(ra.RESUME[choice] + "."))
+
+
 class TestStampsAndDecisions(unittest.TestCase):
     def test_stamps_parse_only_from_the_header_and_writers_round_trip(self):
         self.assertEqual(ra.parse_retry_decision_stamp(build(D1)["body"]), D1)
@@ -510,6 +553,29 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertLess(body.index(ra.FIX_INVENTORY_HEADING), body.index("## Findings Ledger"))
             self.assertEqual(_rows("spawn_build")[0]["evidence"]["retry_decision_id"], decision_id)
             self.assert_second_build_waits_then_reassesses(tools, fixed["task_id"], decision_id)
+
+    def test_review_correction_a_complete_fix_build_owes_corrections_for_the_assessed_ids(self):
+        from factonio.entrypoints.agent_tools_verify_handoff import verify_handoff_gate
+        from factonio.verification import review_correction as rc
+
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            assess_id = self._assessed(tools)
+            _complete(assess_id, _full_fix(assess_id))
+            self.assertEqual(self._decide(assess_id, "complete_fix", "--confirm")[0], 0)
+            build_id = _spawn(tools)["task_id"]
+            body, assessed = _cards()[build_id]["body"], ra.ledger_open_code_ids(_cards()[assess_id]["body"])
+            self.assertEqual(rc.parse_mandatory_findings(body), assessed)
+            self.assertEqual(ra.parse_retry_decision_stamp(body), _rows("retry_limit_decision")[0]["id"])
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": build_id}):
+                inventory_only = verify_handoff_gate({"metadata": {"inventory": _full_fix(assess_id)["inventory"]}})
+                done = verify_handoff_gate({"metadata": {"corrections": [
+                    {"finding_ids": assessed, "scope": "the assessed class", "proof": "probe per id passes"}]}})
+        assert inventory_only is not None  # the owner's inventory is no correction report
+        self.assertEqual(inventory_only["action"], "block")
+        self.assertIn(rc.CORRECTION_HANDOFF_PREFIX, inventory_only["message"])
+        self.assertIsNone(done)
 
     def assert_second_build_waits_then_reassesses(self, tools: dict[str, Any], build_id: str, decision_id: str) -> None:
         before = set(_cards())

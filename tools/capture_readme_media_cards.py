@@ -68,13 +68,7 @@ const CARDS_INBOX = railInbox('session', [{ ...railItem(CARDS_LAND_ID, 'land_cha
 /** `?scene=cards`: its `__fcV2Scene` answer and stored choices (served defaults, every Workstream listed), else undefined. */
 export function cardsScene(scene) {
   if (scene !== 'cards') return undefined;
-  const answer = (route, query = '') => {
-    const q = new URLSearchParams(query);
-    if (route === '/v2/workstreams') return q.has('status') ? railList('global', []) : CARDS_LIST;
-    if (route === '/v2/inbox') return q.get('scope') === 'session' ? CARDS_INBOX : { ...CARDS_INBOX, scope: 'global' };
-    if (route === '/v2/trail' && !q.has('unit')) return { ...RAIL_TRAIL, items: RAIL_TRAIL.items.map(i => ({ ...i, workstream: q.get('workstream') })) };
-    return CARDS_DETAILS[route];
-  };
+  const answer = (route, query = '') => sceneRoute(route, query, { list: () => CARDS_LIST, details: CARDS_DETAILS, inbox: rescoped(CARDS_INBOX), trail: RAIL_TRAIL });
   return { answer, stored: { 'rail.disclosure': [], 'rail.filter': 'all' } };
 }
 /** `[cards <path>, [model, payload]]` for every scene path (validated like `V2_SCHEMAS`). */

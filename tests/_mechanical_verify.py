@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
+from tests._env import write_spec
 from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _make_repo, _write, approve_test_repo
 
 SHA = "a" * 40
@@ -110,11 +111,12 @@ def _feature_repo(home: Path, *, harness: bool = True, globs: Optional[list[str]
     return repo, base, head
 
 
-def _register_repo(repo: Path, **kw: Any) -> None:
+def _register_repo(repo: Path, *, specs: tuple[str, ...] = (), **kw: Any) -> None:
     """Register ``acme/svc`` against a real local git checkout (no clone, no remote inspection), owner-approving
-    its harness under the registered key when it has one."""
+    its harness under the registered key when it has one. Each Workstream in ``specs`` gets its `spec.md`."""
     from factonio.repos import add_repo
 
     add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, **kw)
+    write_spec(*specs)
     if (repo / ".factonio").is_dir():
         approve_test_repo("acme/svc")

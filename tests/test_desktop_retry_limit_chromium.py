@@ -116,3 +116,31 @@ class TestRetryHeadLineInChromium(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRetryLimitSceneInboxLinks(unittest.TestCase):
+    """Every Retry inbox item of every `retry-limit-<name>` scene opens the Unit of its own Case (#616)."""
+
+    def test_each_retry_item_names_a_unit_of_its_scene_in_the_same_case(self):
+        from tests.test_desktop_plugin import _HAS_NODE, _shim_probe
+        if not _HAS_NODE:
+            self.skipTest("node is required for the capture fixtures")
+        v2 = _shim_probe()["v2"]
+        scenes = sorted({p.split(" ")[0] for p in v2 if p.startswith("retry-limit-")})
+        self.assertIn("retry-limit-all", scenes)
+        checked = 0
+        for scene in scenes:
+            units = {(p.rsplit("/", 1)[1], u["key"]): u for p, (model, payload) in v2.items()
+                     if p.startswith(f"{scene} ") and model == "WorkstreamDetailResponse" for u in payload["units"]}
+            for item in v2[f"{scene} /v2/inbox?scope=session"][1]["items"]:
+                if item["kind"] != "retry_limit_decision":
+                    continue
+                unit = units.get((item["workstream"], item["unit_key"]))
+                self.assertIsNotNone(unit, (scene, item["id"], item["unit_key"]))
+                assert unit is not None
+                if item["needs_you"]:  # Case 2: the owner decides on the Unit that needs this item
+                    self.assertEqual((unit["need"] or {}).get("item_id"), item["id"], (scene, item["unit_key"]))
+                else:  # Case 1: the running assessment's Unit
+                    self.assertEqual((unit["need"], unit["retry_limit"]["state"]), (None, "assessment"), (scene, item["unit_key"]))
+                checked += 1
+        self.assertGreaterEqual(checked, 2)

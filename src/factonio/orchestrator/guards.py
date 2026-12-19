@@ -10,7 +10,7 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -183,8 +183,14 @@ def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
     return None if errors else sorted({f.rsplit("/", 1)[-1] for f in files})
 
 
+def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit: Optional[str]) -> dict[str, Any]:
+    """The scope a rendered ledger's Finding Evidence is bound to (`findings_ledger.render_finding_evidence`)."""
+    return {"board": board or current_board(), "repository": repository, "workstream": workstream, "unit": unit}
+
+
 def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
-                          runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int]) -> str:
+                          runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
+                          repository: str) -> str:
     """The generated ``## Findings Ledger`` of a Retry Build Card, read-only; ``""`` for the Unit's first Build.
 
     A Retry is any Build after an earlier Build Card of the Unit (archived or not), whatever Retry budget that Card's runs
@@ -201,7 +207,8 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
         )
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))
-    return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries)
+    return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries,
+                                  snapshot=ledger_snapshot(board, repository, workstream, unit))
 
 
 def guard_non_code_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],

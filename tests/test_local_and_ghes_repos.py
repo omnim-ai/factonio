@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, seed_local_verification
 
@@ -1206,6 +1206,7 @@ class TestOfflineLocalFlow(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
             add_repo("local/app", local_path=str(repo))
+            write_spec("t-off")
             argvs: list[list[str]] = []
 
             def runner(argv: list[str], **kw: Any) -> Any:
@@ -1530,6 +1531,7 @@ class TestGhesPropagation(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _ghes_entry(home)
+            write_spec("t-ghe")
             start_legacy_gate_stub()
             try:
                 with mock.patch("factonio.repos._run_gh", _NoGh()):

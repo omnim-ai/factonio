@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
 from tests._repo_fixtures import auto_policy_gate
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -352,6 +352,7 @@ class TestAutomaticTransitions(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_repo(home)
+            write_spec("acme-sample-i18")
             plain = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=5)
             with connect_closing() as conn:
                 plain_task = kb.get_task(conn, plain["task_id"])

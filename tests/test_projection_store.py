@@ -221,6 +221,28 @@ class TestRestart(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home.parent / "oracle")}):
                 self.assertEqual(_projected()[1], views)
 
+    def test_a_spec_only_change_re_projects_only_its_workstream_after_a_restart(self):
+        with _home() as home:
+            enrichment = _seed(home)
+            spec = home / "plugin-data" / "factonio" / "runs" / enrichment.WORKSTREAM / "spec.md"
+            spec.parent.mkdir(parents=True)
+            spec.write_text("## Task DAG\n1. `ghost`: never spawned (depends on: none)\n", encoding="utf-8")
+            _bodies()
+            _restart()
+            self.assertEqual(_projected()[0], [])
+            spec.write_text("## Task DAG\n1. `ghost`: renamed (depends on: none)\n2. `next-one`: x (depends on: 1)\n",
+                            encoding="utf-8")
+            _restart()
+            changed, views = _projected()
+            self.assertEqual(changed, [enrichment.WORKSTREAM])
+            nodes = views[enrichment.WORKSTREAM]["dependency_plan"]["nodes"]
+            self.assertEqual([(n["title"], n["unit_key"], n["depends_on"]) for n in nodes],
+                             [("Ghost", None, []), ("Next one", None, [1])])
+            spec.unlink()
+            _restart()
+            changed, views = _projected()
+            self.assertEqual((changed, views[enrichment.WORKSTREAM]["dependency_plan"]), ([enrichment.WORKSTREAM], None))
+
     def test_memo_clear_never_reloads_and_a_fresh_version_never_repeats_a_stored_race(self):
         with _home() as home:
             _seed(home)

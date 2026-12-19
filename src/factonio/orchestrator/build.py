@@ -51,7 +51,8 @@ from .common import (
     unit_field,
     unit_line,
 )
-from ..verification.retry_assessment import retry_decision_stamp_line
+from ..verification.retry_assessment import ledger_open_code_ids, retry_decision_stamp_line
+from ..verification.review_correction import correction_section, mandatory_findings_stamp, parse_mandatory_findings
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
 from .retry_limit import guard_retry_limit
@@ -156,10 +157,11 @@ def seed_worktree_branch(
 
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                        allow_closed: bool, idempotency_key: Optional[str]) -> tuple[dict[str, Any], bool, str, str]:
-    """``(trail evidence, replay, decision stamp line, generated sections)``: closed-workstream, non-code-only
+    """``(trail evidence, replay, header stamp lines, generated sections)``: closed-workstream, non-code-only
     (`guards.guard_non_code_only`), advisory-only and Retry-limit (`retry_limit.guard_retry_limit`) and complete-round
-    guards, then a Retry's ``## Fix Inventory`` (under an owner's
-    ``complete_fix``) and generated ``## Findings Ledger`` (``""`` for a Unit's first Build).
+    guards, then a Retry's ``## Fix Inventory`` (under an owner's ``complete_fix``) and generated ``## Findings
+    Ledger`` (``""`` for a Unit's first Build), whose ``Open: fix in this Change`` ids a Retry's ``- Mandatory
+    findings:`` stamp and ``## Correction Report`` list for its completion's ``corrections``.
 
     Must run under `kanban_spawn_lock`. Replaying an existing non-archived ``idempotency_key`` (``replay``) skips
     every guard: ``create_task`` returns that card, so no Retry is spent and no branch is seeded.
@@ -171,12 +173,16 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs)
     ledger = retry_findings_ledger(workstream, board, unit, tasks, runs,
                                    retry_number=(limit["entry"] or {}).get("executions") or 0,
-                                   max_retries=resolve_repo_max_retries(repo))
-    decision_id = limit["decision_id"]
+                                   max_retries=resolve_repo_max_retries(repo), repository=str(repo["repo"]))
+    decision_id, owed = limit["decision_id"], ledger_open_code_ids(ledger)
+    mandatory = mandatory_findings_stamp(owed) if ledger else ""
+    if mandatory and parse_mandatory_findings(mandatory) != owed:
+        raise ValueError("Generated Build card body: the Mandatory findings stamp does not parse back.")
     return {
         **({"retry_decision_id": decision_id} if decision_id else {}),
         **({"closed_workstream_override": True} if closed_override else {}),
-    }, False, retry_decision_stamp_line(decision_id) if decision_id else "", limit["fix_inventory"] + ledger
+    }, False, (retry_decision_stamp_line(decision_id) if decision_id else "") + mandatory, \
+        limit["fix_inventory"] + ledger + correction_section(owed)
 
 
 def spawn_build_card(

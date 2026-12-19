@@ -1,8 +1,10 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import type { ReactNode } from 'react'
 import { useCardClock } from '../../api/clock'
-import { openExternalUrl, useFocusWhen } from '../../api/host'
+import { openExternalUrl, useFocusWhen, useRevealWhen } from '../../api/host'
 import type { Disclosure } from '../../api/host'
 import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
+import { useState } from '../../api/runtime'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
 import { ScreenState } from '../../components/ScreenState'
@@ -65,17 +67,32 @@ function MergedOn({ ms }: { ms: number | null | undefined }) {
   return <time className="fc2-urow-date" dateTime={at.toISOString()} title={`Merged ${FULL.format(at)}`}>{DAY.format(at)}</time>
 }
 
-interface Line2Props { ctx: PluginContext; unit: UnitSummaryV2; taxonomy: TaxonomyResponse | null; href: string; current: boolean }
+/** A Queued badge with a served reason is the control: it opens `Dependencies` at this card (`open`), else shows or
+ * hides its reason inline. */
+export interface WhyLink { reason: ReactNode; open: (() => void) | null }
 
-/** Line 2, on every unit: the four-stage spine, the served badge word, the change and the served merge date, then the
- * unit's open-in-dashboard icon at its right (a closed unit's too). */
-function Line2({ ctx, unit, taxonomy, href, current }: Line2Props) {
+interface WhyProps { why: WhyLink; shown: boolean; id: string; onToggle: () => void }
+
+interface BadgeProps { badge: string; tone: string | undefined; line: string; why: WhyProps | null }
+
+/** The served badge word; with a served reason a button named `<badge> — why?` (no separate `Why?` word). */
+function Badge({ badge, tone, line, why }: BadgeProps) {
+  if (why === null) return <span className="fc2-urow-badge" data-tone={tone} title={line || undefined}>{badge}</span>
+  return <button type="button" className="fc2-link fc2-urow-badge" data-tone={tone} data-action="why" aria-label={`${badge} \u2014 why?`}
+    title={line || undefined} aria-expanded={why.why.open === null ? (why.shown ? 'true' : 'false') : undefined}
+    aria-controls={why.why.open === null && why.shown ? why.id : undefined} onClick={why.why.open ?? why.onToggle}>{badge}</button>
+}
+
+interface Line2Props { ctx: PluginContext; unit: UnitSummaryV2; taxonomy: TaxonomyResponse | null; href: string; current: boolean; why: WhyProps | null }
+
+/** Line 2, on every unit: the four-stage spine, the served badge word (the reason's control with a served reason),
+ * the change and the served merge date, then the unit's open-in-dashboard icon at its right (a closed unit's too). */
+function Line2({ ctx, unit, taxonomy, href, current, why }: Line2Props) {
   const badge = text(unit.badge)
-  const line = text(unit.status_line)
   return <div className="fc2-urow-sub">
     <span key="m" className="fc2-urow-meta">
       <Spine key="s" states={unit.spine} labels={stageLabels(taxonomy)} />
-      {badge === '' ? null : <span key="b" className="fc2-urow-badge" data-tone={unit.tone ?? undefined} title={line || undefined}>{badge}</span>}
+      {badge === '' ? null : <Badge key="b" badge={badge} tone={unit.tone ?? undefined} line={text(unit.status_line)} why={why} />}
       {unit.change ? <ChangeRef key="c" ctx={ctx} change={unit.change} title={unit.title} /> : null}
       <MergedOn key="d" ms={unit.change?.merged_ms} />
     </span>
@@ -116,6 +133,14 @@ export interface UnitRowProps {
   disclosure: Disclosure
   /** Changed and truthy (a `Show unit`): the row scrolls into view and takes focus. */
   focus: unknown
+  /** Changed and truthy (a dependency link to this card): the row scrolls into view and takes focus. */
+  jump: unknown
+  /** Changed and truthy (its Queued badge opened `Dependencies`): the card scrolls into view, highlighted while set. */
+  lit: unknown
+  /** The open `Dependencies` row's lines for this card, under line 2 and before its tray; null without. */
+  deps: ReactNode
+  /** The Queued badge's reason control with a served reason; null without. */
+  why: WhyLink | null
 }
 
 /** Each stage's detail: open by default while its served spine status is in trouble, else as last toggled at that
@@ -128,6 +153,16 @@ const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageD
   }
 }
 
+/** The reason the badge shows inline (no `Dependencies` row to open), while shown. */
+const WhyReason = ({ why }: { why: WhyProps | null }) => (why?.shown ? <div className="fc2-dep" id={why.id}>{why.why.reason}</div> : null)
+
+/** The card's badge control: with no `Dependencies` row to open, it shows or hides the reason inline (this card only). */
+function useWhy(p: UnitRowProps): WhyProps | null {
+  const [shown, setShown] = useState(false)
+  if (p.why === null) return null
+  return { why: p.why, shown: p.why.open === null && shown, id: domId('uw', p.workstream, p.unit.key), onToggle: () => setShown(!shown) }
+}
+
 /**
  * A unit disclosure row rendered from the list summary alone, with line 2 and its retry line under it (closed, the
  * served `Retry assessment` line too; open, its stage row is the step's one home): a click opens
@@ -136,19 +171,23 @@ const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageD
  */
 export function UnitRow(p: UnitRowProps) {
   const route = useRoute()
-  const ref = useFocusWhen<HTMLButtonElement>(p.focus)
+  const ref = useFocusWhen<HTMLButtonElement>(p.focus, p.jump)
+  const card = useRevealWhen<HTMLLIElement>(p.lit, { focus: false })
+  const why = useWhy(p)
   const key = p.unit.key
   const bodyId = domId('ub', p.workstream, key)
   const shown = inInspector(route, p.workstream, key)
   const live = p.open ? servedUnit(p.detail.data, key) : undefined
-  return <li className="fc2-u" data-unit={key} data-state={p.unit.state} data-activity={p.unit.activity} data-open={p.open ? 'true' : 'false'}>
+  return <li ref={card} className="fc2-u" data-unit={key} data-state={p.unit.state} data-activity={p.unit.activity} data-open={p.open ? 'true' : 'false'} data-lit={p.lit ? 'true' : undefined}>
     <button key="row" ref={ref} type="button" className="fc2-urow" data-action="toggle-unit" data-unit={key} data-state={p.unit.state}
       aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={() => p.onOpen(!p.open)}>
       {CHEVRON}
       <span key="t" className="fc2-urow-title">{isComplete(p.unit) ? <StateGlyph key="d" state="pass" label="Completed" /> : null}{p.unit.title}</span>
       <RightSlot key="r" unit={p.unit} />
     </button>
-    <Line2 key="l2" ctx={p.ctx} unit={p.unit} taxonomy={p.taxonomy} href={inspectorHref(p.workstream, key, null)} current={shown} />
+    <Line2 key="l2" ctx={p.ctx} unit={p.unit} taxonomy={p.taxonomy} href={inspectorHref(p.workstream, key, null)} current={shown} why={why} />
+    <WhyReason key="w" why={why} />
+    {p.deps}
     <RetryLine key="rt" unit={p.unit} detail={live} />
     {p.open ? null : <RetryHeadLine key="rl" unit={p.unit} />}
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>

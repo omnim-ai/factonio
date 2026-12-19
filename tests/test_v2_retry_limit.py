@@ -18,6 +18,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.projections import memo  # noqa: E402
+from factonio.orchestrator import retry_limit  # noqa: E402
 from factonio.projections import retry_limit as rl  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
@@ -25,6 +26,9 @@ from tests.test_retry_limit import (  # noqa: E402
     REVIEW, _cards, _complete, _db, _full_fix, _rows, amendment_card, at_limit, item,
 )
 from tests.test_v2_workstreams import API, _client  # noqa: E402
+
+RECORDED_NO_WAKE = ("Decision recorded, but Factonio could not wake the Workstream's session: tell the Workstream's "
+                    "session to continue.")
 
 SLUG = REPO.replace("/", "-")
 CHOICES = ("Choose one more Build", "Choose a different approach", "Choose a Specification change",
@@ -87,8 +91,15 @@ def _assessed(tools: dict[str, Any], **kw: Any) -> str:
     return str(out["retry_limit"]["assessment_task_id"])
 
 
-def _pins(action: dict[str, Any], why: str = "All findings are covered.") -> dict[str, Any]:
-    return {**action["pins"], "why": why, "confirmed": True}
+def _pins(action: dict[str, Any]) -> dict[str, Any]:
+    return {**action["pins"], "confirmed": True}
+
+
+def _run_id(card_id: str) -> int:
+    """The newest run id of ``card_id`` (1 when it has none: the pin of a Card not yet run)."""
+    with contextlib.closing(_db()) as conn:
+        row = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (card_id,)).fetchone()
+    return int(row[0] or 1)
 
 
 class TestRetryLimitStates(unittest.TestCase):
@@ -182,9 +193,9 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertTrue(all(a["enabled"] and a["endpoint"] == "/retry-decision" and a["confirmation"] == "confirm"
                                 and not a["accepts_idempotency_key"] for a in acts))
             self.assertEqual(acts[0]["pins"], {"repo": SLUG, "workstream": WS, "unit": "u1",
-                                               "assessment_card_id": card_id, "choice": "complete_fix"})
-            self.assertEqual(acts[0]["inputs"], [{"name": "why", "label": "Why", "type": "multiline", "required": True,
-                                                  "max_length": 4000}])
+                                               "assessment_card_id": card_id, "expected_run_id": _run_id(card_id),
+                                               "choice": "complete_fix"})
+            self.assertEqual(acts[0]["inputs"], [])  # no typed reason: the recommendation is recorded as the why
             [item_] = api.inbox()
             self.assertEqual((item_["needs_you"], item_["lane"], item_["sentence"], item_["card_id"]),
                              (True, "needs_you", "Retry limit: choose what happens next", card_id))
@@ -209,12 +220,12 @@ class TestOwnerDecision(unittest.TestCase):
             res = api.post(_pins(acts[0]))
             self.assertEqual(res.status_code, 201, res.text)
             body = res.json()
-            self.assertEqual({k: body[k] for k in ("ok", "choice", "assessment_card_id", "workstream", "unit")},
+            self.assertEqual({k: body[k] for k in ("ok", "choice", "assessment_card_id", "workstream", "unit", "notified",
+                                                   "message")},
                              {"ok": True, "choice": "complete_fix", "assessment_card_id": card_id, "workstream": WS,
-                              "unit": "u1"})
+                              "unit": "u1", "notified": False, "message": RECORDED_NO_WAKE})
             rows = _rows("retry_limit_decision")
-            self.assertEqual([(r["id"], r["actor"], r["why"]) for r in rows],
-                             [(body["decision_id"], "human", "All findings are covered.")])
+            self.assertEqual([(r["id"], r["actor"], r["why"]) for r in rows], [(body["decision_id"], "human", "do it")])
             again = api.post(_pins(acts[3]))
             self.assertEqual((again.status_code, again.json()["detail"]["code"]), (409, "conflict"))
             self.assertEqual(len(_rows("retry_limit_decision")), 1)
@@ -224,7 +235,7 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertEqual(limit["sentence"], "This is the one Build your decision allows. It must fix all 1 listed "
                                                 "violations.")
             self.assertEqual((limit["decision"]["id"], limit["decision"]["choice_label"], limit["decision"]["why"]),
-                             (body["decision_id"], "One more Build", "All findings are covered."))
+                             (body["decision_id"], "One more Build", "do it"))
             self.assertIsInstance(limit["decision"]["decided_ms"], int)
             self.assertEqual(limit["assessment"]["card"]["id"], card_id)
             self.assertEqual(api.inbox(), [])
@@ -238,14 +249,17 @@ class TestOwnerDecision(unittest.TestCase):
         with _home():
             card_id = _assessed(tools)
             pins = {"repo": SLUG, "workstream": WS, "unit": "u1", "assessment_card_id": card_id,
-                    "choice": "complete_fix", "why": "w", "confirmed": True}
+                    "expected_run_id": _run_id(card_id), "choice": "complete_fix", "confirmed": True}
             self.assertEqual(api.post(pins).status_code, 422)  # not done yet: refused, not a conflict
             _complete(card_id, _full_fix(card_id))
-            bad = ({**pins, "confirmed": False}, {**pins, "why": "  "}, {**pins, "choice": "retry"},
+            pins["expected_run_id"] = _run_id(card_id)
+            bad = ({**pins, "confirmed": False}, {**pins, "why": "typed"}, {**pins, "choice": "retry"},
                    {k: v for k, v in pins.items() if k != "unit"}, {**pins, "actor": "human"},
                    {**pins, "idempotency_key": "k"}, {**pins, "unit": "u2"}, {**pins, "assessment_card_id": "t_b2"},
-                   {**pins, "repo": "unregistered"}, {**pins, "why": "x" * 4001}, {**pins, "workstream": "../x"},
-                   {**pins, "unit": 7}, [pins], {**pins, "why": "a\x00b"})
+                   {**pins, "repo": "unregistered"}, {**pins, "workstream": "../x"}, {**pins, "unit": 7}, [pins],
+                   {k: v for k, v in pins.items() if k != "expected_run_id"}, {**pins, "expected_run_id": 0},
+                   {**pins, "expected_run_id": True}, {**pins, "expected_run_id": str(pins["expected_run_id"])},
+                   {**pins, "expected_run_id": None}, {**pins, "expected_run_id": 1.0})
             for body in bad:
                 with self.subTest(body=body):
                     res = api.post(body)
@@ -304,7 +318,7 @@ class TestOwnerDecision(unittest.TestCase):
                     self.assertEqual([a["enabled"] for a in acts], [False] * 4)
                     self.assertEqual((api.inbox(), unit["need"]), ([], None))
                     pins = {"repo": SLUG, "workstream": WS, "unit": "u1", "assessment_card_id": card_id,
-                            "choice": outcome, "why": "w", "confirmed": True}
+                            "expected_run_id": _run_id(card_id), "choice": outcome, "confirmed": True}
                     self.assertEqual(api.post(pins).status_code, 422)
                     self.assertEqual(_rows("retry_limit_decision"), [])
 
@@ -445,6 +459,177 @@ class TestImplicitUnitAndScrub(unittest.TestCase):
             self.assertNotIn("holdout", json.dumps(assessment))
             self.assertEqual(assessment["inventory"][2]["fix"], "<script>alert(1)</script>")
             self.assertIn("13 violations", api.unit()["retry_limit"]["sentence"])
+
+
+class TestNoTypedReasonAndWake(unittest.TestCase):
+    def _ready(self, api: _Api, tools: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        card_id = _assessed(tools)
+        _complete(card_id, {"outcome": "different_approach", "why": "w", "recommendation": "Rethink the cache."})
+        return card_id, [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+
+    def test_an_accepted_wake_is_notified_and_any_refusal_wakes_nobody(self):
+        from factonio.orchestrator import retry_wake
+
+        api, tools = _Api(), _tools()
+        with _home(), mock.patch.object(retry_wake, "wake_driving_session", return_value=True) as wake:
+            _, acts = self._ready(api, tools)
+            res = api.post(_pins(acts[1]))
+            self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual((res.json()["notified"], res.json()["message"]),
+                             (True, "Decision recorded. The Workstream's session was asked to continue with it."))
+            self.assertEqual(wake.call_args.args[0]["decision_id"], res.json()["decision_id"])
+            self.assertEqual([r["why"] for r in _rows("retry_limit_decision")], ["Rethink the cache."])
+            self.assertEqual(api.post(_pins(acts[2])).status_code, 409)
+            self.assertEqual(wake.call_count, 1)
+
+    def test_host_acceptance_alone_counts_as_notified(self):
+        from factonio.orchestrator import retry_wake
+        from factonio.verification import retry_assessment as ra
+
+        row = {"decision_id": "d_" + "a" * 12, "choice": "complete_fix", "assessment_card_id": "t_as", "workstream": WS,
+               "unit": "u1"}
+        accept = mock.Mock(inject_message=mock.Mock(return_value=True))
+        for host, key, expected in ((None, "sess", False), (object(), "sess", False), (accept, None, False),
+                                    (accept, "sess", True),
+                                    (mock.Mock(inject_message=mock.Mock(return_value=False)), "sess", False),
+                                    (mock.Mock(inject_message=mock.Mock(return_value=1)), "sess", False),
+                                    (mock.Mock(inject_message=mock.Mock(side_effect=RuntimeError)), "sess", False)):
+            with self.subTest(host=host, key=key), mock.patch.object(retry_wake, "get_plugin_host", return_value=host), \
+                    mock.patch.object(retry_wake, "_driver_key", return_value=key):
+                self.assertIs(retry_wake.wake_driving_session(row), expected)
+        inject = mock.Mock(return_value=True)
+        with mock.patch.object(retry_wake, "get_plugin_host", return_value=mock.Mock(inject_message=inject)), \
+                mock.patch.object(retry_wake, "_driver_key", return_value="sess"):
+            retry_wake.wake_driving_session(row)
+        inject.assert_called_once_with(ra.wake_notice(row), role="user", session_key="sess")
+
+    def test_the_driving_session_key_is_read_from_the_assessment_cards_routing_facts(self):
+        from hermes_cli import kanban_db_notify as kbn
+
+        from factonio.orchestrator import retry_wake
+
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id, _ = self._ready(api, tools)
+            with contextlib.closing(_db()) as conn, conn:
+                conn.execute("UPDATE tasks SET session_id = 'sess-9' WHERE id = ?", (card_id,))
+            with contextlib.closing(_db()) as conn:
+                kbn.add_notify_sub(conn, task_id=card_id, platform="tui", chat_id="sess-9", notifier_profile="default")
+            with mock.patch("hermes_cli.profiles.current_profile_name", return_value="default"):
+                self.assertEqual(retry_wake._driver_key(card_id), "sess-9")
+                self.assertIsNone(retry_wake._driver_key("t_missing"))
+
+    def test_a_rerun_or_stale_run_pin_is_a_conflict_and_records_nothing(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id, acts = self._ready(api, tools)
+            stale = {**_pins(acts[1]), "expected_run_id": _run_id(card_id) + 1}
+            res = api.post(stale)
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+            _complete(card_id, {"outcome": "spec_conflict", "why": "w2", "recommendation": "Amend the spec."})
+            res = api.post(_pins(acts[1]))  # the pin of the run the owner saw, now re-run
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+            self.assertEqual(_rows("retry_limit_decision"), [])
+            fresh = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+            res = api.post(_pins(fresh[2]))
+            self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual([r["why"] for r in _rows("retry_limit_decision")], ["Amend the spec."])
+
+    def test_a_rerun_between_validation_and_the_append_is_refused_with_the_append(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id, acts = self._ready(api, tools)
+            pinned = _pins(acts[1])
+            real = retry_limit.validate_retry_decision
+
+            def validated_then_rerun(*args: Any, **kwargs: Any) -> Any:
+                row = real(*args, **kwargs)
+                _set(card_id, "running", started=3.0)  # the same Card starts a newer run before the append
+                return row
+            with mock.patch.object(retry_limit, "validate_retry_decision", side_effect=validated_then_rerun):
+                res = api.post(pinned)
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+            self.assertEqual(_rows("retry_limit_decision"), [])
+
+    def test_a_rerun_still_queued_or_running_is_a_conflict_not_a_not_done_refusal(self):
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id, acts = self._ready(api, tools)
+            pinned = _pins(acts[1])
+            for status in ("running", "ready", "todo"):
+                with self.subTest(status=status):
+                    _set(card_id, status, started=3.0)  # the same Card starts a newer run
+                    res = api.post(pinned)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+            self.assertEqual(_rows("retry_limit_decision"), [])
+            with contextlib.closing(_db()) as conn, conn:  # not done, no re-run since the pin: an ordinary 422
+                conn.execute("DELETE FROM task_runs WHERE task_id = ? AND id > ?", (card_id, pinned["expected_run_id"]))
+                conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (card_id,))
+            res = api.post(pinned)
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
+
+    def test_a_read_torn_by_a_concurrent_decision_waits_on_the_trail_lock_and_is_409(self):
+        import threading
+
+        from factonio import trail
+        from factonio.orchestrator import retry_limit, retry_wake
+
+        api, tools = _Api(), _tools()
+        with _home():
+            card_id, acts = self._ready(api, tools)
+            locked, release = threading.Event(), threading.Event()
+
+            def hold(_conn: Any) -> None:  # the winner, inside its BEGIN IMMEDIATE append
+                locked.set()
+                release.wait(10)
+
+            winner = threading.Thread(target=trail.log_decision_once, args=("retry_limit_decision",), kwargs=dict(
+                existing=hold, workstream=WS, repo_slug=SLUG, phase="build", card_id=card_id, actor="human",
+                why="winner", evidence={"assessment_card_id": card_id}, result="recorded"))
+            winner.start()
+            self.assertTrue(locked.wait(10))
+
+            def torn(*_a: Any, **_kw: Any) -> Any:  # the loser's read fails; the winner commits once the loser waits
+                threading.Timer(0.3, release.set).start()
+                raise retry_limit.RetryStoreUnavailable("kanban.db is busy; the assessment Card cannot be read.")
+
+            with mock.patch.object(retry_limit, "record_dashboard_decision", side_effect=torn), \
+                    mock.patch.object(retry_wake, "wake_driving_session", return_value=True) as wake:
+                res = api.post(_pins(acts[1]))
+            winner.join(10)
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+            wake.assert_not_called()
+            self.assertEqual([r["why"] for r in _rows("retry_limit_decision")], ["winner"])
+
+    def test_a_store_failure_with_no_decision_retries_then_is_503_and_writes_nothing(self):
+        import sqlite3
+
+        from factonio.orchestrator import retry_limit, retry_wake
+
+        api, tools = _Api(), _tools()
+        with _home():
+            _, acts = self._ready(api, tools)
+            for down in (retry_limit.RetryStoreUnavailable("kanban.db is locked"), sqlite3.OperationalError("busy")):
+                with self.subTest(down=down), \
+                        mock.patch.object(retry_limit, "record_dashboard_decision", side_effect=down) as rec, \
+                        mock.patch.object(retry_wake, "wake_driving_session") as wake:
+                    res = api.post(_pins(acts[1]))
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                    self.assertEqual(rec.call_count, 3)
+                    wake.assert_not_called()
+            real, calls = retry_limit.record_dashboard_decision, []
+
+            def once_then_real(*a: Any, **kw: Any) -> Any:  # one transient failure, then the real write
+                calls.append(1)
+                if len(calls) == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                return real(*a, **kw)
+
+            self.assertEqual(_rows("retry_limit_decision"), [])
+            with mock.patch.object(retry_limit, "record_dashboard_decision", side_effect=once_then_real):
+                res = api.post(_pins(acts[1]))
+            self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual(len(_rows("retry_limit_decision")), 1)
 
 
 class TestOwnerSurfaces(unittest.TestCase):
