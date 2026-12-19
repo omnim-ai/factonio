@@ -85,10 +85,7 @@ export function workDepsScene(scene) {
     { framing: { define: 'done', design: 'skipped' }, planned_units: stress ? 12 : 5, dependency_plan: scene === 'dependencies-no-plan' ? null : stress ? WD_STRESS_PLAN : WD_PLAN });
   const list = railList('global', [main, WD_HOUSE_WS].map(w => (scene === 'dependencies-legacy' ? wdLegacy(w) : w)));
   const details = Object.fromEntries(list.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w)]));
-  const answer = (route, query = '') => {
-    if (route === '/v2/workstreams') return new URLSearchParams(query).has('status') ? railList('global', []) : list;
-    return details[route];
-  };
+  const answer = (route, query = '') => sceneRoute(route, query, { list: () => list, details });
   return { answer, ws: WD_WS };
 }
 /** `[work:<scene> <path>, [model, payload]]` for every scene read (validated like `V2_SCHEMAS`); the `work:` prefix
