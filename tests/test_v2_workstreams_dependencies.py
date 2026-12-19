@@ -477,6 +477,18 @@ class TestRoutes(unittest.TestCase):
                              [(1, False, []), (2, False, [1]), (3, False, [1]), (4, True, [2, 3])])
             self.assertEqual(plan["outside_unit_keys"], [])
 
+    def test_outside_units_follow_the_served_activity_order(self):
+        with _seeded() as (home, client):
+            _fixtures()[1]._insert_cards(home / "kanban.db", "ws-dag", [
+                _build("t_a", "aa", "running", 4), _build("t_b", "bb", "done", 5)])
+            _spec_path(home, "ws-dag").write_text(_dag("1. `core`: a (depends on: none)", "2. `cli`: b (depends on: 1)",
+                                                       "3. `docs`: c (depends on: 1)"), encoding="utf-8")
+            summary, detail = _both(client)  # the running outside Unit is served before the done one
+            _agree(self, summary, detail)
+            outside = detail["dependency_plan"]["outside_unit_keys"]
+            self.assertEqual(sorted(outside), ["card:t_a", "card:t_b"])
+            self.assertEqual(outside, [u["key"] for u in detail["units"] if u["key"] in outside])
+
     def test_a_same_second_current_card_follows_insertion_order_not_ids(self):
         for build, verify in (("t_zzzz", "t_aaaa"), ("t_aaaa", "t_zzzz")):
             with self.subTest(build=build, verify=verify), _home() as home:

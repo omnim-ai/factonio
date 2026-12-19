@@ -200,6 +200,19 @@ def _sentence(slug: str) -> str:
     return text[:1].upper() + text[1:]
 
 
+def in_served_order(detail: Mapping[str, Any], units: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """``{dependency_plan}`` of ``detail`` with its ``outside_unit_keys`` re-listed in the final served order of
+    ``units`` (the caller re-sorts the Units after `attach`, e.g. by activity); ``{}`` when ``detail`` has no plan
+    field, and a ``None`` plan stays ``None``."""
+    if "dependency_plan" not in detail:
+        return {}
+    plan = detail["dependency_plan"]
+    if plan is None:
+        return {"dependency_plan": None}
+    outside = set(plan["outside_unit_keys"])
+    return {"dependency_plan": {**plan, "outside_unit_keys": [u["key"] for u in units if u["key"] in outside]}}
+
+
 def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, int], by_id: Mapping[str, Card],
             keys: Sequence[str]) -> dict[str, Any]:
     """The first proven wait of the Queued Unit ``index`` (`queue_reasons`)."""

@@ -320,7 +320,8 @@ def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[s
     sorted by `activity_rank`; each ``framing_steps`` entry links its first needs-you ``framing_items`` item."""
     units = [u if (item := unit_items.get(u["key"])) is None else
              {**u, "need": unit_need(item), "status_line": status_line(u, item)} for u in detail["units"]]
-    return {**detail, "units": sorted(({**u, "activity": unit_activity(u)} for u in units), key=activity_rank),
+    ranked = sorted(({**u, "activity": unit_activity(u)} for u in units), key=activity_rank)
+    return {**detail, "units": ranked, **dependencies.in_served_order(detail, ranked),
             "framing_steps": framing.with_needs(detail["framing_steps"], detail["framing_cards"], framing_items)}
 
 
