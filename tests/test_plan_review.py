@@ -451,6 +451,45 @@ class TestPlanDecision(unittest.TestCase):
                 self.assertIn("plan_approval", owner_only_fields_error({"plan_approval": value}) or "")
             self.assertEqual(_view(ws)["state"], "pending")
 
+    def test_invalid_unknown_paused_and_unconfirmed_decisions_record_nothing(self):
+        from factonio.foundation.store_kanban import CardCreationRefused
+        from factonio.orchestrator import pause_workstream
+        from factonio.orchestrator import plan_decision as pd
+        from factonio.trail import query_decisions
+
+        def decided(ws: str) -> int:
+            return len([r for r in query_decisions(workstream=ws) if r["decision"] == "plan_decision"])
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            pins = _pins(ws, "approve")
+            for bad in ({"repo": " "}, {"card_id": "t\x00x"}, {"request_key": 7}, {"expected_run_id": True},
+                        {"expected_run_id": 0}, {"spec_digest": DIGEST.upper()}, {"choice": "maybe"},
+                        {"feedback": "Not with approve."}, {"choice": "request_changes"},
+                        {"choice": "request_changes", "feedback": " \n "}):
+                with self.assertRaises(ValueError, msg=bad):
+                    pd.record_plan_decision({**pins, **bad})
+            with self.assertRaisesRegex(LookupError, "not registered"):
+                pd.record_plan_decision({**pins, "repo": "acme-unknown"})
+            with self.assertRaisesRegex(LookupError, "no plan to review"):
+                pd.record_plan_decision({**pins, "workstream": "acme-sample-never-started"})
+            # The Trail reports the row as already recorded, yet no decision answers this review: nothing is claimed.
+            with mock.patch.object(pd, "log_decision_once", return_value=({}, "existing")):
+                with self.assertRaisesRegex(pd.PlanDecisionConflict, "could not be confirmed"):
+                    pd.record_plan_decision(pins)
+            self.assertEqual(decided(ws), 0)
+            pause_workstream(ws, why="hold everything", actor="human")
+            before = _task_count()
+            with self.assertRaises(CardCreationRefused):
+                pd.record_plan_decision(_pins(ws, "request_changes", "Add a rollback."))
+            self.assertEqual((decided(ws), _task_count()), (0, before))
+            # A rival write of this very request seen only by the Trail: the recorded choice is reported, once.
+            real = pd.log_decision_once
+            with mock.patch.object(pd, "log_decision_once", lambda *a, **k: (real(*a, **k)[0], "existing")):
+                with self.assertRaisesRegex(pd.PlanDecisionConflict, "already decided"):
+                    pd.record_plan_decision(_pins(ws, "approve"))
+            self.assertEqual(decided(ws), 1)
+
 
 class TestPlanReviewHttp(unittest.TestCase):
     def _client(self) -> Any:
@@ -501,6 +540,47 @@ class TestPlanReviewHttp(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
                 denied = client.post(f"{API}/plan-decision", json={"garbage": True})
             self.assertEqual((denied.status_code, denied.json()["detail"]["code"]), (403, "forbidden"))
+
+    def test_post_refuses_invalid_bodies_and_maps_every_refusal_to_the_error_envelope(self):
+        import sqlite3
+
+        from factonio.foundation.store_kanban import StateUnknown
+        from factonio.orchestrator import pause_workstream, resume_workstream
+        from factonio.orchestrator import plan_decision as pd
+
+        with _owner_home() as home:
+            ws, client = _defined()["workstream"], self._client()
+
+            def post(pins: dict[str, Any], **kw: Any) -> tuple[int, Any]:
+                body = {k: v for k, v in {**pins, "confirmed": True, **kw}.items() if v is not None}
+                resp = client.post(f"{API}/plan-decision", json=body)
+                return resp.status_code, resp.json()["detail"]
+
+            approve, changes = _pins(ws, "approve"), _pins(ws, "request_changes", "Add a rollback.")
+            for pins, kw in ((approve, {"feedback": "Not with approve."}), (changes, {"feedback": None}),
+                             (changes, {"feedback": 12}), (changes, {"feedback": " "}),
+                             (changes, {"feedback": f"Read {home}/notes.txt"}), (approve, {"expected_run_id": 0}),
+                             (approve, {"expected_run_id": "1"}), (approve, {"spec_digest": "abc"}),
+                             (approve, {"choice": "maybe"}), (approve, {"choice": 5})):
+                status, detail = post(pins, **kw)
+                self.assertEqual(status, 422, kw)
+                self.assertNotIn(str(home), json.dumps(detail))
+            self.assertEqual(post(approve, repo="acme-unknown")[1]["code"], "not_found")
+            refusals = ((PermissionError("x"), 403, "forbidden"), (ValueError("bad"), 422, "invalid_request"),
+                        (StateUnknown("x"), 503, "store_unavailable"),
+                        (sqlite3.OperationalError("locked"), 503, "store_unavailable"))
+            for exc, code, name in refusals:
+                with mock.patch.object(pd, "record_plan_decision", side_effect=exc):
+                    status, detail = post(approve)
+                self.assertEqual((status, detail["code"]), (code, name), exc)
+            pause_workstream(ws, why="hold everything", actor="human")
+            self.assertEqual(post(changes)[0], 409)  # paused: no change request is recorded
+            resume_workstream(ws, why="go on", actor="human")
+            with mock.patch.object(pd, "create_workstream_task", side_effect=OSError("disk full")):
+                status, detail = post(changes)
+            self.assertEqual((status, detail["code"]), (503, "revision_pending"))
+            self.assertTrue(detail["decision_id"])
+            self.assertEqual(post(approve)[1]["code"], "conflict")  # the recorded change request settled it
 
     def test_policy_is_served_and_patched_owner_only(self):
         with _owner_home(policy=None):
