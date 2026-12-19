@@ -23,6 +23,7 @@ from ..trail import scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
+from ..verification.pause import ROUND_IDENTITY_FIELD
 from .common import (
     facade,
     has_design_artifacts,
@@ -58,6 +59,7 @@ from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_specialists
+from .verify_reuse import decide_round, request_identity, reused_round
 
 
 def scrub_mechanical_checks_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -235,6 +237,7 @@ def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, An
         why=why,
         evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("mv_evidence", {}),
                   "harness_present": ctx["harness_present"],
+                  **({} if ctx.get("round_identity") is None else {ROUND_IDENTITY_FIELD: ctx["round_identity"]}),
                   **({} if ctx["acceptance_path"] is None else {"acceptance_contract": True}),
                   **unit_field(ctx.get("unit"))},
         result="spawned",
@@ -581,10 +584,20 @@ def spawn_verification_pair(
                          unit=clean_unit, mode=mode)
     ctx["resume_of"], ctx["resume_nonce"] = resume_of, uuid.uuid4().hex[:12]
     ctx["resume_decision"] = resume_decision_id(workstream, resume_of) if resume_of is not None else None
-    plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
+    base = local["base_branch"] if local is not None else gate.get("base_branch")
+    plan = specialist_plan(ctx, reviewers, base)
     with board_lock(board):
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
         require_linked_documents(ctx, behavior=receipt is None)
+        ctx["round_identity"] = request_identity(ctx, rigor=effective_rigor, panel=panel, mode=mode, receipt=receipt,
+                                                 plan=plan, base_branch=base, ci_policy=gate.get("gate_verify_on_ci"),
+                                                 has_ui=ui)
+        if resume_of is None:  # the owner's resume always replaces its rounds with fresh ones
+            preflight_card_creation(workstream, board)
+            decision = decide_round(ctx, ctx["round_identity"])
+            if decision["action"] == "reuse":
+                reused = reused_round(ctx, base_result(ctx, effective_rigor), decision["row"], mode, panel)
+                return mv_spawned(reused, gate)
         if panel is not None:
             return mv_spawned(spawn_panel_verify(ctx, panel, mode, plan), gate)
         return mv_spawned(spawn_standard_verify(ctx, mode, receipt, plan), gate)

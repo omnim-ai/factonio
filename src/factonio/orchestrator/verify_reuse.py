@@ -1,0 +1,147 @@
+"""Thin shell of Verify round reuse (#583): under the board's creation lock it gathers the request's resolved identity,
+the Workstream's ``spawn_verify`` rows and the Cards they name, asks `verification.pause.round_decision`, and renders a
+reused round in the fresh round's response shape. The decision itself is pure."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any, Mapping, Optional
+
+from ..config.config.specialists import brief_sha256
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board, open_board_ro
+from ..foundation.vocabulary import StateUnknown
+from ..trail import query_decisions_in_append_order
+from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, parse_unit_slug
+from ..verification.pause import (
+    TERMINAL_STATUSES,
+    card_phase,
+    round_decision,
+    round_identity,
+    round_lane_ids,
+)
+from .common import facade, phase_model_kwargs
+from .pause import board_errors, workstream_tasks
+from .specialists import subscribe_specialists
+from .verify_cards import mode_result, verify_task_ids
+
+_ID_CHUNK = 500  # stays under SQLite's bound-parameter limit
+
+
+def _model(resolved: Mapping[str, Any]) -> dict[str, Any]:
+    """A resolved model without its config source labels, which are not review policy."""
+    return {k: resolved.get(k) or None for k in ("provider", "model", "reasoning_effort")}
+
+
+def request_identity(ctx: Mapping[str, Any], *, rigor: str, panel: Optional[Mapping[str, Any]],
+                     mode: Optional[Mapping[str, Any]], receipt: Optional[Mapping[str, Any]],
+                     plan: Optional[Mapping[str, Any]], base_branch: Optional[str], ci_policy: Any,
+                     has_ui: Optional[bool]) -> Optional[dict[str, Any]]:
+    """`round_identity` of this request's resolved target and effective review plan (``None`` when unpinned)."""
+    if panel is None:
+        lanes = ["verify_code"] + (["verify_behavior"] if receipt is None else [])
+        models = [_model(phase_model_kwargs("verify", ctx["slug"], subphase=lane)["resolved"]) for lane in lanes]
+    else:
+        models = [{"vendor": e.get("vendor"), **_model(e)} for e in panel["entries"]]
+    reviewers = [{"id": e["reviewer"]["id"], "role": e["reviewer"]["role"],
+                  "brief_sha256": brief_sha256(e["reviewer"]["brief"]), "model": _model(e["model"]["resolved"])}
+                 for e in (plan or {}).get("entries") or ()]
+    target = ctx["target_info"]
+    return round_identity({
+        "repo": ctx["full_repo"], "workstream": ctx["workstream"], "unit": ctx.get("unit"), "pr_number": ctx["pr"],
+        "branch": target["branch"], "base_branch": base_branch, "head_sha": target["head_sha"], "rigor": rigor,
+        "ci_policy": ci_policy, "has_ui": has_ui, "verification_mode": mode, "panel": panel is not None,
+        "behavior": BEHAVIOR_CHECK_MODE_FULL if receipt is None else "mechanical_only", "models": models,
+        "specialists": reviewers,
+    })
+
+
+def _cards(conn: sqlite3.Connection, ids: list[str]) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(ids), _ID_CHUNK):
+        chunk = ids[start:start + _ID_CHUNK]
+        rows = conn.execute(f"SELECT id, status, {KANBAN_WORKSTREAM_COLUMN} AS workstream FROM tasks WHERE id IN "
+                            f"({','.join('?' for _ in chunk)})", chunk).fetchall()
+        found.update({str(r["id"]): {"status": r["status"], "workstream": r["workstream"]} for r in rows})
+    return found
+
+
+def decide_round(ctx: Mapping[str, Any], identity: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """`round_decision` over the stores as they are now; call it under the board's creation lock, after the
+    creation gate. An unreadable Decision Trail or board is `CardStateUnknown`: nothing is created or reused."""
+    workstream = ctx["workstream"]
+    try:
+        rows = query_decisions_in_append_order(("spawn_verify",), workstream=workstream)
+    except StateUnknown:
+        raise
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise CardStateUnknown(f"the Decision Trail cannot be read to find an active Verify round ({exc})",
+                               workstream) from None
+    ids = sorted({i for r in rows if isinstance(r.get("evidence"), Mapping) for i in round_lane_ids(r["evidence"])})
+    with board_errors(workstream), open_board_ro(ctx["board"]) as conn:
+        cards = _cards(conn, ids)
+        live = [{"id": t["id"], "phase": card_phase(t), "unit": parse_unit_slug(t["body"]), "body": t["body"]}
+                for t in workstream_tasks(conn, workstream) if t["status"] not in TERMINAL_STATUSES]
+    target = ctx["target_info"]
+    request = {"workstream": workstream, "unit": ctx.get("unit"), "pr_number": ctx["pr"], "branch": target["branch"],
+               "head_sha": target["head_sha"], "build": ctx.get("impl_card_id"), "identity": identity}
+    decision = round_decision(request, rows, cards, live)
+    if decision["action"] == "refuse":
+        raise CardStateUnknown(f"{decision['why']}; no Verify round was created or reused", workstream)
+    return decision
+
+
+def _panel_lane(lane: Mapping[str, Any]) -> dict[str, Any]:
+    raw = lane.get("code_model")
+    model: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    return {"vendor": lane.get("vendor"), "provider": model.get("provider"), "model": model.get("model"),
+            "label": lane.get("label"), **verify_task_ids(lane.get("verify_code_task_id"),
+                                                         lane.get("verify_behavior_task_id")),
+            "code_model": lane.get("code_model"), "behavior_model": lane.get("behavior_model"),
+            "model_resolved": lane.get("code_model")}
+
+
+def _specialists(evidence: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    roster = evidence.get("specialists")
+    if not isinstance(roster, Mapping):
+        return None
+    reviewers = [{"id": r.get("id"), "role": r.get("role"), "card_id": r.get("card_id"),
+                  "status": "pending" if r.get("card_id") else "not_started", "model": r.get("model"),
+                  **({"start_error": r["start_error"]} if r.get("start_error") else {})} for r in roster["reviewers"]]
+    return {"policy_revision": roster.get("policy_revision"), "reviewers": reviewers}
+
+
+def reused_round(ctx: Mapping[str, Any], base: dict[str, Any], row: Mapping[str, Any],
+                 mode: Optional[dict[str, Any]], panel: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """The reused round's response, shaped like a fresh one (``base``: `verify.base_result`) with the recorded Card
+    ids, models, panel and specialist roster, plus ``round_reused: true``. The caller's session is subscribed."""
+    evidence = row["evidence"]
+    lanes = [_panel_lane(lane) for lane in evidence["panel_lanes"]] if panel is not None else []
+    first = lanes[0] if lanes else evidence
+    code_id, behavior_id = first.get("verify_code_task_id"), first.get("verify_behavior_task_id")
+    builtins = [i for lane in (lanes or [evidence]) for i in (lane.get("verify_code_task_id"),
+                                                               lane.get("verify_behavior_task_id")) if i]
+    specialists = _specialists(evidence)
+    specialist_cards = [r["card_id"] for r in (specialists or {}).get("reviewers", []) if r["card_id"]]
+    with open_board(ctx["board"]) as conn:
+        subscribed = all([facade().auto_subscribe_task(conn, i, session_id=ctx["session_id"]) for i in builtins])
+        if specialists is not None:
+            subscribed = subscribe_specialists(ctx, conn, {"specialist_cards": specialist_cards}) and subscribed
+    mechanical_only = evidence.get("blackbox_mode") != BEHAVIOR_CHECK_MODE_FULL and panel is None
+    fields = {"blackbox_card_id": None if mechanical_only else behavior_id,
+              "blackbox_mode": evidence.get("blackbox_mode") or BEHAVIOR_CHECK_MODE_FULL,
+              **({"mechanical_checks_receipt": evidence.get("mechanical_checks_receipt")} if mechanical_only else {})}
+    return {
+        **base,
+        **verify_task_ids(code_id, behavior_id),
+        "code_model": first.get("code_model"), "behavior_model": first.get("behavior_model"),
+        "subscribed": bool(subscribed),
+        "panel": None if panel is None else {
+            "panel_id": evidence.get("panel_id"), "vendors": list(evidence.get("vendors") or []),
+            "source": evidence.get("panel_source"), "advisories": list(panel.get("advisories") or []),
+            "lanes": lanes,
+        },
+        **fields,
+        **mode_result(mode),
+        **({} if specialists is None else {"specialists": specialists, "specialist_cards": specialist_cards}),
+        "round_reused": True,
+    }
