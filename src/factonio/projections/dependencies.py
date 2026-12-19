@@ -201,16 +201,21 @@ def _sentence(slug: str) -> str:
 
 
 def in_served_order(detail: Mapping[str, Any], units: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """``{dependency_plan}`` of ``detail`` with its ``outside_unit_keys`` re-listed in the final served order of
-    ``units`` (the caller re-sorts the Units after `attach`, e.g. by activity); ``{}`` when ``detail`` has no plan
-    field, and a ``None`` plan stays ``None``."""
+    """``{units, dependency_plan}`` of ``detail`` with every Unit-key list re-listed in the final served order of
+    ``units`` (the caller re-sorts the Units after `attach`, e.g. by activity): each ``queue_reason.on`` and the
+    plan's ``outside_unit_keys``. A ``None`` reason or plan stays ``None``; no plan field stays absent."""
+    order = {u["key"]: i for i, u in enumerate(units)}
+
+    def ordered(keys: Sequence[str]) -> list[str]:
+        return sorted(keys, key=order.__getitem__)
+
+    served = [{**u, "queue_reason": {**r, "on": ordered(r["on"])}} if (r := u.get("queue_reason")) else u
+              for u in units]
     if "dependency_plan" not in detail:
-        return {}
+        return {"units": served}
     plan = detail["dependency_plan"]
-    if plan is None:
-        return {"dependency_plan": None}
-    outside = set(plan["outside_unit_keys"])
-    return {"dependency_plan": {**plan, "outside_unit_keys": [u["key"] for u in units if u["key"] in outside]}}
+    return {"units": served, "dependency_plan": None if plan is None
+            else {**plan, "outside_unit_keys": ordered(plan["outside_unit_keys"])}}
 
 
 def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, int], by_id: Mapping[str, Card],

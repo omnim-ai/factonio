@@ -489,6 +489,25 @@ class TestRoutes(unittest.TestCase):
             self.assertEqual(sorted(outside), ["card:t_a", "card:t_b"])
             self.assertEqual(outside, [u["key"] for u in detail["units"] if u["key"] in outside])
 
+    def test_upstream_reasons_name_their_units_in_the_served_activity_order(self):
+        dag = _dag("1. `first`: a (depends on: none)", "2. `second`: b (depends on: none)",
+                   "3. `child`: c (depends on: 1, 2)")
+        for spec in (None, dag):
+            with self.subTest(plan=spec is not None), _home() as home:
+                _fixtures()[1]._insert_cards(home / "kanban.db", "ws-o", [
+                    _build("t_first", "first", "running", 0), _build("t_second", "second", "ready", 1),
+                    _build("t_child", "child", "todo", 2)], links=[("t_first", "t_child"), ("t_second", "t_child")])
+                if spec is not None:
+                    _spec_path(home, "ws-o").parent.mkdir(parents=True)
+                    _spec_path(home, "ws-o").write_text(spec, encoding="utf-8")
+                summary, detail = _both(_client()[1], "ws-o")
+                _agree(self, summary, detail)
+                self.assertEqual(detail["dependency_plan"] is not None, spec is not None)
+                served = [u["key"] for u in detail["units"]]
+                on = next(u["queue_reason"]["on"] for u in detail["units"] if u["key"] == "card:t_child")
+                self.assertEqual(sorted(on), ["card:t_first", "card:t_second"])
+                self.assertEqual(on, [k for k in served if k in on])
+
     def test_a_same_second_current_card_follows_insertion_order_not_ids(self):
         for build, verify in (("t_zzzz", "t_aaaa"), ("t_aaaa", "t_zzzz")):
             with self.subTest(build=build, verify=verify), _home() as home:
