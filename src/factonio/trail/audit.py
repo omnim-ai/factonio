@@ -813,10 +813,10 @@ _PUBLISHED_CHANGES_SQL = (
 
 
 def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
-    """``{"repo", "branch", "base_branch", "head_sha", "change_id", "url"}`` of one published ``publish_change`` (or
-    historical ``publish_pr``) row; ``None`` unless the change id is a positive int and repo / branch / head are valid.
-
-    ``base_branch`` is ``None`` when absent or invalid; ``url`` is kept only when it is the forge URL of that change."""
+    """``{"repo", "branch", "base_branch", "head_sha", "change_id", "url", "url_raw"}`` of one published ``publish_change``
+    (or historical ``publish_pr``) row; ``None`` unless the change id is a positive int and repo / branch / head are
+    valid. ``base_branch`` is ``None`` when absent or invalid; ``url`` is kept only when it is the forge URL of that
+    change; ``url_raw`` is the recorded value as is, for identity checks that must refuse what ``url`` drops."""
     try:
         ev = json.loads(row["evidence_json"] or "{}")
     except (TypeError, ValueError):
@@ -840,7 +840,7 @@ def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dic
     url = ev.get("url")
     m = _PR_URL_RE.match(url) if isinstance(url, str) else None
     return {"repo": repo, "branch": branch, "base_branch": base, "head_sha": head, "change_id": number,
-            "url": url if m and int(m.group(2)) == number else None}
+            "url": url if m and int(m.group(2)) == number else None, "url_raw": url}
 
 
 def published_changes_from_trail(

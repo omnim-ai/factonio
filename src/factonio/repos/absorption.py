@@ -55,12 +55,12 @@ def exact_verified_head(outcome: VerifyOutcome, *, countersigned: bool, head_sha
 
 
 def identity_conflict(canonical_url: Optional[str], recorded: Iterable[Any]) -> bool:
-    """Whether any ``recorded`` Change URL (a Build handoff's or a publication row's; blank or absent: none) names
-    another forge, host, repository or number than ``canonical_url``, the registered forge's URL of that Change. With
-    no canonical URL every recorded one conflicts: identity is never inferred from the path and number alone."""
+    """Whether any ``recorded`` Change URL (a Build handoff's or a publication row's raw value; ``None`` or ``""``:
+    none recorded) is not exactly ``canonical_url``, the registered forge's URL of that Change: another forge, host,
+    scheme, path, number or letter case, and any unreadable value, conflict. With no canonical URL every recorded one
+    conflicts: identity is never inferred from the path and number alone."""
     urls = [u for u in recorded if u is not None and u != ""]
-    return any(not isinstance(u, str) or canonical_url is None or u.casefold() != canonical_url.casefold()
-               for u in urls)
+    return any(canonical_url is None or u != canonical_url for u in urls)
 
 
 def _branch(value: Any) -> bool:

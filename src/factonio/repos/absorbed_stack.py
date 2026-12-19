@@ -72,8 +72,8 @@ def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]
 def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
     """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of the registered
     ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a ``publish_change`` row. A Change
-    tracked by several Workstreams, or whose recorded URL names another forge or host than the registered one
-    (`absorption.identity_conflict`), is dropped. Locators only: the forge proves the merge."""
+    tracked by several Workstreams, or with any recorded URL (the raw publication value, never its sanitized form)
+    that is not exactly the registered forge's URL of that Change (`absorption.identity_conflict`), is dropped. Locators only: the forge proves the merge."""
     full_repo = str(entry["repo"]).lower()
     builds, runs = board_builds()
     found: dict[int, dict[str, str]] = {}
@@ -89,7 +89,7 @@ def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: 
         for e in entries:
             if e["repo"].lower() == full_repo and e["base_branch"] == head_branch:
                 found.setdefault(e["change_id"], {}).setdefault(workstream, "")
-                if identity_conflict(change_url(entry, e["change_id"]), (e["url"],)):
+                if identity_conflict(change_url(entry, e["change_id"]), (e["url_raw"],)):
                     conflicting.add(e["change_id"])
     return {n: next(iter(by_ws.items())) for n, by_ws in found.items()
             if len(by_ws) == 1 and n != parent_change and n not in conflicting}
