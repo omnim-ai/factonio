@@ -1006,6 +1006,38 @@ class TestRetryHistorySpecialist(_Home):
         unit = self._unit()
         self.assertEqual((unit["specialist_review"]["state"], unit["retry_summary"]["rounds"][0]), ("pass", "warn"))
 
+    def test_a_malformed_landed_roster_keeps_the_earlier_signed_rounds_warn_and_the_landed_review_blocked(self):
+        import time
+        from factonio.repos import countersign as cs
+        from factonio.repos import merge_pr
+        from factonio.trail.store import query_trail_ro, resolve_db_path
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tests.test_countersign import TestCountersignLandFlow
+
+        lg._finish(TestLandedReview._verified_round(self)["sdk"], "reject", "sdk")
+        signed = self._sign()
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(), "id": "t_b_retry", "offset": 2}])
+        with connect_closing(db_path=self.home / "kanban.db") as conn:
+            conn.execute("UPDATE tasks SET created_at=? WHERE id='t_b_retry'", (time.time(),))
+        lg._finish(TestLandedReview._verified_round(self)["sdk"], "pass", "sdk")
+        with mock.patch("factonio.repos._run_gh", lg.FakeGh()):
+            landed = merge_pr(lg.REPO, 21, expected_head_sha=SHA)["specialist_review"]["round"]["id"]
+        control = self._unit()
+        self.assertEqual((control["specialist_review"]["state"], control["retry_summary"]["rounds"]),
+                         ("pass", ["warn", "pending"]))
+        with contextlib.closing(query_trail_ro(resolve_db_path(None))) as conn:
+            [raw] = conn.execute("SELECT evidence_json FROM decisions WHERE id = ?", (landed,)).fetchone()
+        for roster in ({"schema_version": 1}, "roster", {"schema_version": 99, "reviewers": []}):
+            TestCountersignLandFlow._corrupt(landed, json.dumps({**json.loads(raw), "specialists": roster}))
+            unit = self._unit()
+            review = unit["specialist_review"]
+            self.assertEqual((review["state"], review["round"], review["countersignable"], review["countersign_id"],
+                              review["history"], review["actions"]), ("blocked", None, False, None, [], []), roster)
+            self.assertIn("recorded specialist round", review["reason"])
+            self.assertEqual(unit["retry_summary"]["rounds"], ["warn", "warn"], roster)  # the landed round is uncleared
+        cs.revoke_countersign(lg.REPO, 21, signed, why="reconsidered", actor="cli")
+        self.assertEqual(self._unit()["retry_summary"]["rounds"], ["fail", "warn"])  # only its own countersign signs it
+
     def test_signed_rounds_scales_linearly_for_open_and_landed_countersigned_histories(self):
         from factonio.projections import memo
         from factonio.trail import countersign as tc
