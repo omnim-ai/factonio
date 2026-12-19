@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -539,6 +539,7 @@ def _register(home: Path, **kw: Any) -> None:
     with connect_closing(db_path=_board()):
         pass
     trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, phase="define", result="spawned")
+    write_spec(WS)
 
 
 def _board() -> Path:

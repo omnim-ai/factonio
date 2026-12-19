@@ -25,7 +25,7 @@ from typing import Any, ContextManager, Iterator, Mapping, Optional, Sequence
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from ..foundation.git_cli import capture_full_streams
 from ..foundation.vocabulary import FAILURE_LOG_UNAVAILABLE
-from .checked_directory import open_checked_dir
+from .checked_directory import open_checked_dir, publish_new_file
 
 FAILURE_LOG_DIR = "mv-failures"
 FAILURE_LOG_SCHEMA_VERSION = 1
@@ -195,20 +195,9 @@ def _owned_files(store: int, pattern: re.Pattern[str]) -> list[tuple[int, str]]:
 
 
 def _write_new(store: int, ref: str, data: bytes) -> None:
-    """Publish ``<ref>.json`` atomically (a private ``0600`` partial file, synced, then hard-linked into place, which
-    never replaces an existing file); the partial file never outlives this call."""
-    partial = f".{ref}.json.tmp"
-    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=store)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            os.fchmod(fh.fileno(), 0o600)
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.link(partial, f"{ref}.json", src_dir_fd=store, dst_dir_fd=store, follow_symlinks=False)
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(partial, dir_fd=store)
+    """Publish ``<ref>.json`` atomically and never over an existing file, from a private ``0600`` partial file that
+    never outlives this call."""
+    publish_new_file(store, f"{ref}.json", data, partial=f".{ref}.json.tmp", mode=0o600, exact_mode=True)
 
 
 def _prune(store: int, keep: int, current: str) -> None:

@@ -126,13 +126,8 @@ export function verifyScene(scene) {
   const name = String(scene ?? '').replace(/^verify-/u, '');
   if (!String(scene ?? '').startsWith('verify-') || !Object.hasOwn(VERIFY, name)) return undefined;
   const { list, detail, inbox } = verifyState(name);
-  const answer = (route, query = '') => {
-    if (route === '/v2/meta/taxonomy') return VERIFY_TAXONOMY;
-    if (route === '/v2/workstreams') return new URLSearchParams(query).has('status') ? railList('global', []) : list;
-    if (route === `/v2/workstreams/${VW}`) return detail;
-    if (route === '/v2/inbox') return new URLSearchParams(query).get('scope') === 'session' ? inbox : { ...inbox, scope: 'global' };
-    return undefined;
-  };
+  const details = { [`/v2/workstreams/${VW}`]: detail };
+  const answer = (route, query = '') => sceneRoute(route, query, { list: () => list, details, inbox: rescoped(inbox), taxonomy: VERIFY_TAXONOMY });
   return { answer, stored: { 'rail.disclosure': railOpened([[VW, list.workstreams[0].units[0]]]), 'rail.filter': 'all' } };
 }
 /** `[verify-<name> <path>, [model, payload]]` for every verify scene path (validated like `V2_SCHEMAS`); `legacy` is

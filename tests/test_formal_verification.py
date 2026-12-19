@@ -31,7 +31,7 @@ from typing import Any
 from unittest import mock
 
 from tests import test_verify_harness
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._harness_fixtures import approve_test_repo
 from tests.test_verify_harness import (
     _commit_all,
@@ -1313,12 +1313,15 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
 
     def _spawn(self, home: Path, *, register: bool = True, pr: int = 5,
                **kwargs: Any) -> tuple[dict[str, Any], Any, Any]:
+        from factonio.config.config import holdout_dir_path
         from factonio.orchestrator import spawn_verification_pair
         from tests._repo_fixtures import _get_task, _register
 
         if register:
             _register(home)
         kwargs.setdefault("pr_gate_fn", lambda repo, pr, **kw: {"ok": True, "head_sha": SHA, "base_branch": "main"})
+        write_spec("t-fast")
+        (holdout_dir_path("t-fast") / "s1.md").write_text("Replay the export.\n", encoding="utf-8")  # a nonempty scope
         res = spawn_verification_pair("acme/svc", "t-fast", pr, head_sha=SHA, **kwargs)
         bb_id = res["verify_behavior_task_id"]
         return res, _get_task(res["verify_code_task_id"]), _get_task(bb_id) if bb_id else None

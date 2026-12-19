@@ -12,12 +12,12 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 
 SUBMODULES = (
     "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
-    "verify_prior", "retry_limit", "retry_wake",
+    "verify_prior", "retry_limit", "retry_wake", "run_documents",
 )
 SEAMS = {
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "_format_impl_verification_contract",
@@ -327,6 +327,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
                     mock.patch.object(orchestrator, "_format_impl_verification_contract", return_value="") as contract:
                 started = orchestrator.start_workstream("acme/svc", "req", session_id="s")
                 workstream = started["workstream"]
+                write_spec(workstream)
                 orchestrator.spawn_design_card("acme/svc", workstream, session_id="s")
                 orchestrator.spawn_build_card("acme/svc", workstream, "U", "body", session_id="s")
                 pair = orchestrator.spawn_verification_pair("acme/svc", workstream, 5, session_id="s")

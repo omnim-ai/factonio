@@ -31,7 +31,7 @@ from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decisi
 from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNING
 from .common import facade, mapping_or_empty, optional_unit, unit_field
-from .verify_cards import resolve_verify_target, verification_mode, verify_task_ids
+from .verify_cards import receipt_behavior_rule, resolve_verify_target, verification_mode, verify_task_ids
 
 MV_RECEIPT_FIELDS = (
     "harness_present", "mechanical_checks", "formal_spec", "gate_loosening", "required_hooks", "hook_results",
@@ -513,10 +513,10 @@ def watched_files_line(receipt: Mapping[str, Any]) -> str:
             + ", ".join(f"`{p}`" for p in changed[:MAX_INLINE_WATCHED_FILES]) + suffix + "\n")
 
 
-def mechanical_verify_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, str]:
+def mechanical_verify_sections(gate: Optional[Mapping[str, Any]], *, zero_scope: bool = False) -> tuple[str, str]:
     """``(diff_stamp, blackbox_stamp)`` for a passing pinned Mechanical Verification receipt; the Diff stamp never names the harness
     directory or hidden scenarios, and lists any non-blocking ``watched_file_changes`` for review. ``("", "")`` when
-    Mechanical Verification did not pass with a recorded receipt."""
+    Mechanical Verification did not pass with a recorded receipt. ``zero_scope``: see `verify_cards.receipt_behavior_rule`."""
     if not gate or gate.get("status") != "pass" or not gate.get("decision_id") or not gate.get("receipt"):
         return "", ""
     receipt, did = gate["receipt"], stamp_token(gate["decision_id"], "unknown")
@@ -526,20 +526,17 @@ def mechanical_verify_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, 
     watched = watched_files_line(receipt)
     if receipt.get("harness_present") is not True:
         diff = title + pin + "- No verification harness: Mechanical Verification proved no tests, lint or type checks here; run the full Code Check.\n" + watched
-        bb_rule = "- Nothing deterministic was proven locally; run Mechanical Checks and Exploratory Checks as usual. "
+        bb_rule = receipt_behavior_rule(zero_scope, proven=False)[1]
         return diff, title + pin + bb_rule + record
     proven = mv_proven_line(receipt)
     diff = (title + "### Mechanical Verification (Passed — Do Not Re-Run)\n" + pin + proven
             + "- Do NOT re-run unit tests, `ruff`, `mypy`, hooks, formal specs or other deterministic checks already "
               "proven on this head. Run a targeted command ONLY to reproduce a specific new bug or counterexample you "
               "found in the diff.\n" + acceptance_stamp_line(receipt) + watched)
-    bb = (title + "### Mechanical Verification (Passed — Exploratory Checks Only)\n" + pin + proven
+    focus, run = receipt_behavior_rule(zero_scope, proven=True)
+    bb = (title + f"### Mechanical Verification (Passed — {focus})\n" + pin + proven
           + "- Do NOT re-run the baseline already proven on this head: the declared Doctor, `.factonio/` hook, read-only probe "
-            "and formal-spec commands, run as declared. Execute Exploratory Checks: run EVERY prose scenario, including scenarios "
-            "that run tests or Repository commands with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, "
-            "`-shuffle`), injected faults or isolated inputs (a scenario is never `inconclusive` merely because it runs a test "
-            "command), plus interactive, exploratory and UI scenarios. "
-          + record)
+            "and formal-spec commands, run as declared. " + run + record)
     return diff, bb
 
 

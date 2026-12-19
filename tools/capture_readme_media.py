@@ -43,10 +43,12 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+from capture_readme_media_dependencies import DEPENDENCIES_SCENES
 from capture_readme_media_insights import INSIGHTS_SCENES
 from capture_readme_media_interventions import INTERVENTION_SCENES, MISSING_ITEMS
 from capture_readme_media_mock import SHARED_MOCK_DATA_JS
 from capture_readme_media_verify import VERIFY_SCENES
+from capture_readme_media_work_deps import WORK_DEPS_SCENES
 from capture_readme_media_scenes import (
     DASHBOARD_HTML,
     RAIL_LAYOUT_HTML,
@@ -399,6 +401,9 @@ QA_STATIC_CAPTURES = {
         ("dashboard-blocking.png", "dashboard.html?scene=blocking", 1440, 1160),
         ("dashboard-blocking-light.png", "dashboard.html?scene=blocking&theme=light", 1440, 1160),
         ("dashboard-ledger-ready-light.png", "dashboard.html?tab=ledger&draft=ready&theme=light", 1440, 1160),
+        # Unit dependencies on the Work tab (`?scene=dependencies*`): each at 1440 px dark and 1024 px light.
+        *((f"dashboard-{s}{suffix}.png", f"dashboard.html?scene={s}{query}", w, 1400)
+          for s in WORK_DEPS_SCENES for suffix, query, w in (("", "", 1440), ("-1024-light", "&theme=light", 1024))),
     ),
     "settings": (("settings-light.png", "settings.html?theme=light", 980, 1660),),
 }
@@ -427,6 +432,12 @@ INSIGHTS_QA = {
                   ("dashboard-insights-legacy.png", "dashboard.html?tab=insights&scene=insights-legacy&range=24h", 1440, 1400),
                   *((f"dashboard-insights-{s}.png", f"dashboard.html?tab=insights&scene=insights-{s}{_SCENE_INSPECT.get(s, '')}", 1440, 2200)
                     for s in INSIGHTS_SCENES[1:])),
+}
+# The sidebar dependency scenes at 260, 320 and 560 px, dark and light: each one's `data-qa-overflow` (clipped text, a
+# line 2 taller than 24 px, a control under 24 px) must be empty too.
+DEPENDENCIES_QA = {
+    "sidebar": tuple((f"sidebar-{w}-{scene}{'-light' if light else ''}.png", f"sidebar.html?pane={w}&scene={scene}{'&theme=light' if light else ''}",
+                      w + 780, 3000) for scene in DEPENDENCIES_SCENES for w in (260, 320, 560) for light in (False, True)),
 }
 _QA_OVERFLOW_RE = re.compile(r'\bdata-qa-overflow="([^"]*)"')
 
@@ -460,8 +471,8 @@ def qa_overflow(chrome: str, pages: Sequence[QaPage], base: str | None = None) -
 
 
 def _capture_interventions(chrome: str, base: str, targets: list[str], qa_dir: Path) -> dict[str, str | None]:
-    """Capture every intervention and Insights scene variant of `targets` into `qa_dir`; return each one's `data-qa-overflow`."""
-    pages = [v for t in targets for v in (*INTERVENTION_QA.get(t, ()), *INSIGHTS_QA.get(t, ()))]
+    """Capture every intervention, Insights and dependency scene variant of `targets` into `qa_dir`; return each one's `data-qa-overflow`."""
+    pages = [v for t in targets for v in (*INTERVENTION_QA.get(t, ()), *INSIGHTS_QA.get(t, ()), *DEPENDENCIES_QA.get(t, ()))]
     for name, page, width, height in pages:
         capture_url(chrome, f"{base}/__harness/{page}", qa_dir / name, width, height, scale=2)
         print(f"Wrote QA preview {qa_dir / name}")

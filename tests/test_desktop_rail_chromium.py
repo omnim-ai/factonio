@@ -18,12 +18,17 @@ PANES = (260, 560)
 HEIGHT = 550  # px: the reviewed short pane, so both stacks below sit in a scrolling rail
 
 
-def _probe(react: str, run: Callable[[Any, Any, str], dict[Any, Any]]) -> dict[Any, Any]:
-    """`run(mod, page, base)` against the capture harness served with `react` in one headless Chromium page."""
+def _focus_module() -> Any:
     spec = importlib.util.spec_from_file_location("capture_readme_media_focus", PLUGIN_ROOT / "tools" / "capture_readme_media_focus.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def _probe(react: str, run: Callable[[Any, Any, str], dict[Any, Any]]) -> dict[Any, Any]:
+    """`run(mod, page, base)` against the capture harness served with `react` in one headless Chromium page."""
+    mod = _focus_module()
     try:
         chrome = mod.media.find_chrome()
     except FileNotFoundError as exc:
@@ -138,11 +143,106 @@ class TestCappedStackFocusInChromium(unittest.TestCase):
     def test_a_tab_focused_control_stays_inside_the_capped_stacks_visible_box_through_a_re_render(self):
         for react, rows in self.rows.items():
             with self.subTest(react=react):
-                self.assertGreaterEqual(len(rows), 10)  # every opened card's controls were traversed
-                self.assertTrue(all(r["capped"] for r in rows))
-                self.assertGreater(rows[-1]["scroll"], 0)  # the stack really scrolled inside itself
-                hidden = [r["label"] for r in rows if not (r["inside"] and r["box"]["top"] >= r["needs"]["top"] - 0.5 and r["box"]["bottom"] <= r["needs"]["bottom"] + 0.5)]
-                self.assertEqual(hidden, [])
+                assert_capped_stack_traversal(self, rows)
+
+
+def assert_capped_stack_traversal(test: unittest.TestCase, rows: list[dict[str, Any]]) -> None:
+    test.assertGreaterEqual(len(rows), 10)  # every opened card's controls were traversed
+    test.assertTrue(all(r["capped"] for r in rows))
+    test.assertGreater(rows[-1]["scroll"], 0)  # the stack really scrolled inside itself
+    hidden = [r["label"] for r in rows if not (r["inside"] and r["box"]["top"] >= r["needs"]["top"] - 0.5 and r["box"]["bottom"] <= r["needs"]["bottom"] + 0.5)]
+    test.assertEqual(hidden, [])
+
+
+# One scripted focus per Tab: "out" (a control outside the stack), "body" (focus dropped to the page) or a stack control
+# (index, count, scroll[, still inside once settled]).
+Step = str | tuple[Any, ...]
+
+
+class _ScriptedPage:
+    """Stands in for `CdpPipe` under `run_stack_tab`: each Tab moves focus to the script's next step, then "out"."""
+
+    def __init__(self, mod: Any, script: list[Step]) -> None:
+        self.mod, self.script, self.tabs = mod, script, 0
+
+    def _step(self) -> Step:
+        return self.script[self.tabs - 1] if 0 < self.tabs <= len(self.script) else "out"
+
+    def send(self, method: str, params: Any = None) -> dict[str, Any]:
+        return {}
+
+    def goto(self, url: str) -> None:
+        pass
+
+    def press(self, name: str, settle_ms: int = 150) -> None:
+        assert name == "Tab"
+        self.tabs += 1
+
+    def focus(self) -> dict[str, Any]:
+        return {"tag": "BODY" if self._step() == "body" else "BUTTON"}
+
+    def evaluate(self, expr: str) -> Any:
+        step = self._step()
+        if expr != self.mod.STACK_TAB_JS or isinstance(step, str):
+            return None
+        index, count, scroll, *settled = step
+        row = {"label": f"control {index}", "inside": True, "box": {"top": 40, "bottom": 60}, "needs": {"top": 20, "bottom": 200},
+               "scroll": scroll, "capped": True, "index": index, "count": count}
+        return [row, {**row, "inside": settled[0] if settled else True}]
+
+
+def _pass(count: int, scroll: int = 40, start: int = 0, stop: int | None = None) -> list[Step]:
+    """Tabs to stack controls `start`..`stop` of `count`, each scrolled `scroll` px further than the one before."""
+    return [(i, count, i * scroll) for i in range(start, count if stop is None else stop)]
+
+
+class TestCappedStackTraversalProbe(unittest.TestCase):
+    """`run_stack_tab` keeps exactly one Tab pass through the stack, whatever focus does after it, and fails clearly
+    rather than measuring a broken one."""
+
+    COUNT = 7  # controls in the scripted stack
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _focus_module()
+
+    def run_script(self, script: list[Step], limit: int = 60) -> list[dict[str, Any]]:
+        return list(self.mod.run_stack_tab(_ScriptedPage(self.mod, script), "http://probe", 320, HEIGHT, limit=limit))
+
+    def test_a_focus_drop_and_re_entry_after_the_exit_leave_the_one_traversal_intact(self):
+        # A clock tick after the exit drops focus to the page; further Tabs re-enter the stack from the top, unscrolled.
+        script = ["out", "out", *_pass(self.COUNT), "out", "out", "body", "out", *_pass(self.COUNT, scroll=0, stop=3)]
+        rows = self.run_script(script)
+        assert_capped_stack_traversal(self, rows)
+        self.assertEqual([r["label"] for r in rows[::2]], [f"control {i}" for i in range(self.COUNT)])
+
+    def test_a_broken_traversal_fails_clearly(self):
+        n = self.COUNT
+        cases = {
+            "never entered": (["out"] * 70, 60),
+            "never left": (["out", *_pass(n)], 1 + n),
+            "after 3 of its 7 controls": (["out", *_pass(n, stop=3), "out"], 60),
+            "expected Needs you control 2, focus went to 3": (["out", *_pass(n, stop=2), (3, n, 120)], 60),
+            "expected Needs you control 3, focus went to 0": (["out", *_pass(n, stop=3), (0, n, 0)], 60),
+            "settled inside the stack: False": (["out", *_pass(n, stop=2), (2, n, 80, False)], 60),
+            "focus dropped to the page after 4": (["out", *_pass(n, stop=4), "body"], 60),
+        }
+        for message, (script, limit) in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(self.mod.StackTabError, message):
+                self.run_script(script, limit)
+
+    def test_an_unscrolled_uncapped_short_or_hidden_pass_still_fails_the_traversal_assertions(self):
+        whole = self.run_script(["out", *_pass(self.COUNT)])
+        broken = {
+            "unscrolled": self.run_script(["out", *_pass(self.COUNT, scroll=0)]),
+            "uncapped": [{**r, "capped": False} if i == 3 else r for i, r in enumerate(whole)],
+            "short": self.run_script(["out", *_pass(4)]),
+            "hidden": [{**r, "box": {"top": 0, "bottom": 18}} if i == 5 else r for i, r in enumerate(whole)],
+        }
+        assert_capped_stack_traversal(self, whole)
+        for kind, rows in broken.items():
+            with self.subTest(kind), self.assertRaises(AssertionError):
+                assert_capped_stack_traversal(self, rows)
 
 
 # `?scene=cards`' Workstream with Define running (served model metadata) and Design queued: its closed rows' boxes, the

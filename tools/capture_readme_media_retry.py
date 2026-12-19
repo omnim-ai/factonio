@@ -186,13 +186,7 @@ export function retryScene(scene) {
   const name = String(scene ?? '').replace(/^retry-/u, '');
   if (!String(scene ?? '').startsWith('retry-') || !Object.hasOwn(RETRY_LAYOUT, name)) return undefined;
   const { list, details, inbox } = retryState(name);
-  const answer = (route, query = '') => {
-    const q = new URLSearchParams(query);
-    if (route === '/v2/meta/taxonomy') return VERIFY_TAXONOMY;
-    if (route === '/v2/workstreams') return q.has('status') ? railList('global', []) : list;
-    if (route === '/v2/inbox') return q.get('scope') === 'session' ? inbox : { ...inbox, scope: 'global' };
-    return details[route];
-  };
+  const answer = (route, query = '') => sceneRoute(route, query, { list: () => list, details, inbox: rescoped(inbox), taxonomy: VERIFY_TAXONOMY });
   return { answer, stored: { 'rail.disclosure': [], 'rail.filter': 'all' } };
 }
 /** `[retry-<name> <path>, [model, payload]]` for every scene path (validated like `V2_SCHEMAS`). */
