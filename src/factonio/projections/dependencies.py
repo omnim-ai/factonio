@@ -42,9 +42,10 @@ class _Item(NamedTuple):
 
 
 def _section(text: str) -> Optional[list[str]]:
-    """The lines of the one level-two ``Task DAG`` section (to the next level-one / two heading or EOF), else
-    ``None``. Fenced code outside the section is skipped, so a fenced example heading never starts it; inside it a
-    fence line is kept as a line like any other, so `_items` rejects the plan."""
+    """The lines of the one level-two ``Task DAG`` section (to the next column-zero level-one / two heading or EOF),
+    else ``None``. Fenced code outside the section is skipped, so a fenced example heading never starts it; inside it
+    a fence line or an indented heading is kept as a line like any other, so `_items` rejects the plan (an indented
+    heading may belong to the list above it, so ending the section there could drop entries)."""
     sections: list[list[str]] = []
     current: Optional[list[str]] = None
     fence: Optional[str] = None
@@ -52,7 +53,8 @@ def _section(text: str) -> Optional[list[str]]:
         if fence is not None:
             if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*", line):
                 fence = None
-        elif (heading := _HEADING_RE.match(line)) is not None and len(heading.group(1)) <= 2:
+        elif (heading := _HEADING_RE.match(line)) is not None and len(heading.group(1)) <= 2 \
+                and (current is None or line[:1] == "#"):
             current = [] if _DAG_HEADING_RE.match(line) else None
             sections += [current] if current is not None else []
         elif current is not None:
@@ -218,13 +220,27 @@ def in_served_order(detail: Mapping[str, Any], units: Sequence[Mapping[str, Any]
             else {**plan, "outside_unit_keys": ordered(plan["outside_unit_keys"])}}
 
 
+def _latest(cards: Sequence[Card]) -> Optional[Card]:
+    """The latest of ``cards`` (`card_age_key`, the unit_rounds order): the one Card at the newest ``created_at``,
+    else the highest ``seq`` among the Cards tied there when every one of them carries ``seq``; ``None`` when a tie
+    leaves the insertion order unproven."""
+    if not cards:
+        return None
+    newest = max(card_age_key(c)[0] for c in cards)
+    tied = [c for c in cards if card_age_key(c)[0] == newest]
+    if len(tied) == 1:
+        return tied[0]
+    seqs = [c.get("seq") for c in tied]
+    if not all(type(s) is int for s in seqs) or len(set(seqs)) != len(seqs):
+        return None
+    return max(tied, key=card_age_key)
+
+
 def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, int], by_id: Mapping[str, Card],
             keys: Sequence[str]) -> dict[str, Any]:
     """The first proven wait of the Queued Unit ``index`` (`queue_reasons`)."""
     newest = rounds[-1] if rounds else ()
-    ages = sorted(card_age_key(c) for c in newest)
-    # The latest Card by `card_age_key` (unit_rounds order); none when a tie leaves the insertion order unproven.
-    current = max(newest, key=card_age_key) if ages and ages.count(ages[-1]) == 1 else None
+    current = _latest(newest)
     raw = current.get("parents") if current is not None and current.get("status") == "todo" else None
     waits = sorted({owner[p] for p in map(str, raw if isinstance(raw, list) else ())
                     if owner.get(p, index) != index and by_id[p].get("status") != "done"})

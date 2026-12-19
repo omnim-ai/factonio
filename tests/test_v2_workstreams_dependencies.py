@@ -36,7 +36,8 @@ MALFORMED_FIFTH = ("   5. extra: missing backticks and dependency clause", "   -
                    "   `extra`: fifth deliverable (depends on: 1)", "   5 `extra`: fifth deliverable (depends on: 1)",
                    "   5: `extra`: fifth deliverable (depends on: 1)", "   `extra`: fifth deliverable",
                    "   5 `extra`: fifth deliverable (depends 1)")
-NOT_ENTRIES = ("   plain prose under the last item", "   - a sub-bullet under the last item", "Top-level prose")
+NOT_ENTRIES = ("   plain prose under the last item", "   - a sub-bullet under the last item", "Top-level prose",
+               "   ## An indented heading under the last item")
 # A fence inside the section is no entry either, so a node or prose it hides rejects the plan.
 FENCED = ("```\n5. `hidden`: fifth deliverable (depends on: missing)\n```",
           "~~~\n5. `hidden`: fifth deliverable (depends on: missing)\n~~~", "```\nfenced prose\n```")
@@ -135,6 +136,8 @@ class TestTaskDag(unittest.TestCase):
             "ambiguous number": _dag("1. `2`: x (depends on: none)", "2. `b`: y (depends on: none)",
                                      "3. `c`: z (depends on: 2)"),
             "unclosed fence": _dag(ok, "```", "2. `b`: y (depends on: 1)"),
+            "indented level-two heading between entries": _dag(ok, "   ## Notes", "2. `b`: y (depends on: 1)"),
+            "indented level-one heading between entries": _dag(ok, " # Notes", "2. `b`: y (depends on: 1)"),
             "NUL": _dag(ok + "\0"),
             "too many": _dag(*(f"{i}. `n{i}`: x (depends on: none)" for i in range(1, deps.MAX_NODES + 2))),
         }
@@ -149,8 +152,9 @@ class TestDependencyPlan(unittest.TestCase):
     def test_plan_matches_build_slugs_and_keeps_every_unit_once(self):
         detail = _detail(_four())
         units = _units(detail)
-        self.assertNotEqual([u["title"] for u in detail["units"]], ["Core", "Cli", "Docs"])  # served order differs
         plan = detail["dependency_plan"]
+        planned = [n["unit_key"] for n in plan["nodes"] if n["unit_key"] is not None]
+        self.assertNotEqual([u["key"] for u in detail["units"] if u["key"] in planned], planned)  # served order differs
         self.assertEqual(plan["nodes"], [
             {"number": 1, "title": "Core", "unit_key": units["Core"]["key"], "depends_on": []},
             {"number": 2, "title": "Cli", "unit_key": "card:t_cli", "depends_on": [1]},
@@ -310,6 +314,10 @@ class TestQueueReasons(unittest.TestCase):
             self.assertEqual(deps.queue_reasons(["k:up", "k:child"], ["Building", "Queued"], [[up], rnd],
                                                 [[[up]], [rnd]]),
                              [None, {"kind": "unknown", "sentence": UNKNOWN, "on": []}])
+        for partial in ([{**build, "seq": 2}, verify], [build, {**verify, "seq": 3}]):  # one seq proves no order
+            self.assertEqual(deps.queue_reasons(["k:up", "k:child"], ["Building", "Queued"], [[up], partial],
+                                                [[[up]], [partial]])[1],
+                             {"kind": "unknown", "sentence": UNKNOWN, "on": []})
         ordered = [{**build, "seq": 2}, {**verify, "seq": 3}]  # control: insertion order proves the wait
         self.assertEqual(deps.queue_reasons(["k:up", "k:child"], ["Building", "Queued"], [[up], ordered],
                                             [[[up]], [ordered]])[1],
