@@ -225,6 +225,7 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
    - A deferral-only `inconclusive` whose `disclosed_limits` list `named forge check: <criterion> - aggregate forge_checks only; named-check enforcement belongs to branch protection` means the contract names a check. Amend the acceptance contract: move that requirement to an owner note (ask the Repository owner to make that check required in branch protection) and declare the aggregate `forge_checks` criterion under `### Merge Gate criteria`, then re-verify the same SHA. The newer `pass` deferring `forge_checks` supersedes the earlier card, and the land gate still enforces the aggregate.
    - A Behavior Check `inconclusive` with `inconclusive_cause: "deferred_criteria"` (deferral-only) means Define missed a declaration. Amend the acceptance contract (`spec.md` and `acceptance.md`) to declare the criterion, then re-verify the same SHA. The newer passing card supersedes the old one at that SHA only when it defers every kind the old one did.
    - Never archive a `reject` or `inconclusive` Verify card to unblock publishing: archiving hides the evidence the gate decides on. Amend the acceptance contract and re-verify instead; any other `inconclusive` still needs its `disclosed_limits` fixed.
+   - Duplicate Verify rounds at the same head: archive the older round's Cards, never the newer's. The gate judges the newest recorded round and refuses it while archived; it never falls back to an older pass.
 
 #### 5. Merge Gate
 

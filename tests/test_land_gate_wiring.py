@@ -977,12 +977,12 @@ def _deferring_card(body: str, verdict: str = "pass", *, kind: str = "behavior",
     return card
 
 
-def _publish_link(change_id: int = 21, branch: str = "feat/a") -> None:
-    """A ``published`` ``publish_change`` row linking ``branch`` at `SHA` (base ``main``) to Change ``change_id``."""
+def _publish_link(change_id: int = 21, branch: str = "feat/a", head: str = SHA) -> None:
+    """A ``published`` ``publish_change`` row linking ``branch`` at ``head`` (base ``main``) to Change ``change_id``."""
     from factonio import trail
 
     trail.log_decision("publish_change", repo_slug="acme-sample", phase="publish", why="link", result="published",
-                       evidence={"branch": branch, "change_id": change_id, "head_sha": SHA, "base_branch": "main"})
+                       evidence={"branch": branch, "change_id": change_id, "head_sha": head, "base_branch": "main"})
 
 
 def _run(name: str, conclusion: str) -> dict[str, Any]:
@@ -1191,6 +1191,37 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         _deferring_card(LOCAL_A, deferred_criteria=FORGE_CHECKS)
         self.assertEqual(bound_deferral(REPO, {"branch": "feat/a"}, SHA.upper()), frozenset({"forge_checks"}))
         self.assertIsNone(bound_deferral(REPO, {"branch": "feat/a"}, OTHER))
+
+    def test_a_published_local_card_binds_only_at_the_landed_head(self):
+        from factonio import trail
+        from factonio.repos.specialist_gate import bound_deferral, land_store_refusal
+
+        old_local = LOCAL_A.replace(SHA, OTHER)
+        _deferring_card(old_local, deferred_criteria=["forge_review"])  # malformed, at the older published head
+        _publish_link(head=OTHER)
+        self.assertEqual(bound_deferral(REPO, {"pr_number": 21}, SHA), frozenset())
+        self.assertIsNone(bound_deferral(REPO, {"pr_number": 21}, OTHER))  # at its own head it still binds
+        res, gh, _ = self._merge([])
+        self.assertEqual((res["merged"], len(_merges(gh))), (True, 1), res)  # the old head blocks nothing
+        trail.log_decision("spawn_verify", repo_slug="acme-sample", phase="verify", why="local round", result="spawned",
+                           evidence={"pr_number": None, "branch": "feat/a", "base_branch": "main", "head_sha": OTHER})
+        self.assertIsNone(land_store_refusal(REPO, {"pr_number": 21}))  # store loss stays broad: the card counts
+
+    def test_an_older_published_local_card_never_relaxes_a_current_requirement(self):
+        _deferring_card(LOCAL_A.replace(SHA, OTHER), deferred_criteria=[{"kind": "forge_checks", "criterion": "\x00"}])
+        _publish_link(head=OTHER)
+        _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)
+        res, gh, _ = self._merge([])
+        self._refused(res, gh, "forge_checks")
+        self.assertNotIn("malformed", res["error"])
+        res, gh, _ = self._merge()
+        self.assertTrue(res["merged"], res)
+
+    def test_a_malformed_published_local_card_at_the_landed_head_refuses_beside_a_pass(self):
+        _deferring_card(LOCAL_A, deferred_criteria=None)  # explicit null at the landed head
+        _publish_link()
+        _deferring_card(self.PR_CARD, deferred_criteria=FORGE_CHECKS)  # a clean pass at the same head
+        self._refused(*self._merge()[:2], "deferred_criteria is malformed")
 
     @staticmethod
     def _age(*cards: str) -> None:

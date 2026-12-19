@@ -13,7 +13,8 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Optional, Sequence
 
-DEFERRED_CRITERIA_KINDS = ("forge_checks", "forge_review")
+from ..foundation.vocabulary import DEFERRED_CRITERIA_KINDS as DEFERRED_CRITERIA_KINDS
+
 DEFERRED_CRITERIA_FIELD = "deferred_criteria"
 INCONCLUSIVE_CAUSE_FIELD = "inconclusive_cause"
 INCONCLUSIVE_CAUSE_DEFERRED = "deferred_criteria"
@@ -39,14 +40,16 @@ def _criterion_ok(entry: Any) -> bool:
 
 def deferred_kinds(metadata: Any) -> Optional[frozenset[str]]:
     """The kinds a Verdict's ``metadata`` defers: an empty set when ``deferred_criteria`` is absent; ``None`` (fail
-    closed) when the metadata is not a mapping or the value is not a list of exactly ``{"kind", "criterion"}`` objects
-    with a vocabulary ``kind`` and a non-blank, NUL-free ``criterion`` string."""
+    closed) when the metadata is not a mapping, the value is not a list of exactly ``{"kind", "criterion"}`` objects
+    with a vocabulary ``kind`` and a non-blank, NUL-free ``criterion`` string (explicit ``null`` included), or the
+    ``inconclusive_cause`` is ``deferred_criteria`` and nothing is deferred."""
     if not isinstance(metadata, Mapping):
         return None
+    cause = metadata.get(INCONCLUSIVE_CAUSE_FIELD) == INCONCLUSIVE_CAUSE_DEFERRED
     if DEFERRED_CRITERIA_FIELD not in metadata:
-        return frozenset()
+        return None if cause else frozenset()
     raw = metadata[DEFERRED_CRITERIA_FIELD]
-    if not isinstance(raw, list) or not all(_criterion_ok(e) for e in raw):
+    if not isinstance(raw, list) or not all(_criterion_ok(e) for e in raw) or (cause and not raw):
         return None
     return frozenset(e["kind"] for e in raw)
 

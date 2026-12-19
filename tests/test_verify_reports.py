@@ -7,7 +7,9 @@ import contextlib
 import json
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
@@ -263,6 +265,46 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
             self.assertIsNone(reject(beh_id, behs, "t_beh#2"))
             self.assertIsNone(reject(beh_id, behs, "t_beh#1", "inconclusive"))
             self.assertEqual(reject(beh_id, behs, "t_beh#2", "inconclusive")["action"], "block")
+
+    def test_a_behavior_report_needs_well_formed_deferred_criteria_on_every_verdict_and_lane(self):
+        from factonio.foundation.vocabulary import DEFERRED_CRITERIA_CONTRACT
+        from tests.test_verify_panel import TWO_VENDORS
+
+        good = [{"kind": "forge_checks", "criterion": "CI concludes success at the published head."}]
+        leak = "LEAKED-DEFERRAL"
+        bad = [None, leak, [leak], ["forge_review"], [{"kind": "forge_checks"}], [{**good[0], "extra": leak}],
+               [{"kind": leak, "criterion": "c"}], [{"kind": "forge_review", "criterion": " \t"}],
+               [{"kind": "forge_review", "criterion": f"{leak}\x00"}], [{"kind": "forge_review", "criterion": 3}],
+               {"kind": "forge_review", "criterion": leak}, [*good, None]]
+        found = {"pass": [], "reject": [{"rule": "r", "kind": "code", "severity": "blocking", **SYMPTOMS}],
+                 "inconclusive": [{"rule": "r", "kind": "scenario", "severity": "non-blocking", **SYMPTOMS}]}
+        shape = cause = fl.verify_handoff_message([DEFERRED_CRITERIA_CONTRACT])
+        for spawn in ({}, {"rigor": "high", "panel_models": TWO_VENDORS}):
+            with contextlib.ExitStack() as stack:
+                home = stack.enter_context(isolated_hermes_home())
+                hook = self._hook(stack)
+                _register(home)
+                _seed([card("t_b1", "build", 0)], {})
+                res = _spawn(**spawn)
+                lanes = [lane["verify_behavior_task_id"] for lane in res["panel"]["lanes"]] if spawn \
+                    else [res["verify_behavior_task_id"]]
+                for beh_id, (verdict, items) in [(b, v) for b in lanes for v in found.items()]:
+                    for value in bad:
+                        with self.subTest(spawn=bool(spawn), verdict=verdict, value=value):
+                            out = self._complete(hook, beh_id, meta(verdict, items, deferred_criteria=value))
+                            self.assertEqual(out, {"action": "block", "message": shape})
+                            self.assertNotIn(leak, out["message"])
+                    for value in ([], good):  # omitted, empty or well formed: accepted, and a corrected report passes
+                        self.assertIsNone(self._complete(hook, beh_id, meta(verdict, items, deferred_criteria=value)))
+                    self.assertIsNone(self._complete(hook, beh_id, meta(verdict, items)))
+                    deferral = {"inconclusive_cause": "deferred_criteria"}
+                    for missing in ({}, {"deferred_criteria": []}):
+                        self.assertEqual(self._complete(hook, beh_id, meta(verdict, items, **deferral, **missing)),
+                                         {"action": "block", "message": cause})
+                    self.assertIsNone(self._complete(hook, beh_id, meta(verdict, items, **deferral,
+                                                                        deferred_criteria=good)))
+                code_id = res["panel"]["lanes"][0]["verify_code_task_id"] if spawn else res["verify_code_task_id"]
+                self.assertIsNone(self._complete(hook, code_id, meta("pass", deferred_criteria=None)))  # Code Check
 
     def test_the_gate_fails_closed(self):
         with contextlib.ExitStack() as stack:
@@ -1789,6 +1831,42 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
             self.assertNotIn(absent, code)
         self.assertIn('"SAFE-LIMIT"', beh_history)
         self.assertNotIn("sentinel", beh_card)
+
+
+# --- #561: a Behavior Check must not hand a malformed deferral to the land gate (Define regression) ------------
+
+
+class TestBehaviorDeferralHandoff(unittest.TestCase):
+    def test_bare_kind_cannot_complete_a_behavior_check(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ):
+            home = Path(root) / '.hermes'
+            home.mkdir()
+            board = home / 'kanban.db'
+            os.environ.update(HOME=root, HERMES_HOME=str(home), HERMES_PROFILE='',
+                              HERMES_KANBAN_DB=str(board), HERMES_KANBAN_BOARD='default',
+                              HERMES_KANBAN_WORKSPACES_ROOT=str(home / 'workspaces'))
+            from hermes_cli import kanban_db as kb
+            from hermes_cli.kanban_db_connect import connect_closing
+
+            import factonio
+
+            kb.init_db(board)
+            with connect_closing(db_path=board) as conn:
+                card = kb.create_task(conn, title='[verify:behavior] sample', assignee='factonio',
+                                      body='## Factonio Behavior Check', skills=['factonio:verify-behavior'])
+            os.environ['HERMES_KANBAN_TASK'] = card
+            ctx = mock.MagicMock()
+            factonio.register(ctx)
+            hook, = [c.args[1] for c in ctx.register_hook.call_args_list if c.args[0] == 'pre_tool_call']
+            report = {'verdict': 'pass', 'findings': [], 'coverage': {'checked': ['local flow'], 'unchecked': []}}
+            args = {'summary': 'Local flow passed', 'metadata': report}
+            self.assertIsNone(hook(tool_name='kanban_complete', args=args))
+            report['deferred_criteria'] = ['forge_review']
+            refusal = hook(tool_name='kanban_complete', args=args)
+            self.assertIsNotNone(refusal, 'Behavior completion accepted a bare deferred_criteria kind')
+            self.assertEqual(refusal['action'], 'block')
+            self.assertIn('deferred_criteria', refusal['message'])
+
 
 
 if __name__ == "__main__":
