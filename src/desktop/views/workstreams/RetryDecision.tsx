@@ -166,6 +166,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 const isUnit = (u: unknown): u is { key: string; actions: unknown[] } => isObj(u) && typeof u['key'] === 'string' && Array.isArray(u['actions'])
 const isAction = (a: unknown): a is { kind: string; enabled: boolean; pins: Record<string, unknown> } =>
   isObj(a) && typeof a['kind'] === 'string' && typeof a['enabled'] === 'boolean' && isObj(a['pins'])
+const RETRY_CHOICES: ReadonlySet<string> = new Set(['complete_fix', 'different_approach', 'spec_conflict', 'verification_problem'])
 const nonBlank = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
 /** A served Retry decision's pins as evidence: the bound Card, Workstream and choice, a string-or-null Unit and, when
  * pinned, a positive integer run (an older server pins none). Anything else is not evidence of open or closed. */
@@ -174,26 +175,40 @@ const isDecisionPins = ({ pins }: { pins: Record<string, unknown> }): boolean =>
   && (pins['unit'] === null || pins['unit'] === undefined || typeof pins['unit'] === 'string')
   && (pins['expected_run_id'] === undefined || (Number.isInteger(pins['expected_run_id']) && (pins['expected_run_id'] as number) > 0))
 
-/** What one direct read of the Workstream says about run `run` of assessment Card `card` of Unit `unitKey`: `open`
- * while it still serves an enabled choice pinning that Card and run, `closed` when it serves none (decided, replaced, or the Unit or Workstream is
- * gone), `null` when the read failed or any Unit or action it needs as evidence is malformed (nothing is known). */
-export function stateFromRead(body: unknown, unitKey: string, card: string, run = ''): 'open' | 'closed' | null {
+/** The write a direct read reconciles: the served pins of the POST whose answer left it unknown. */
+export interface PendingWrite {
+  readonly card: string; readonly run: string; readonly workstream: string; readonly unitKey: string; readonly unit: unknown
+}
+
+/** A decision action naming the pending Card is evidence only when bound to that write: same Workstream and Unit pin,
+ * one of the four choices, and a run pin exactly when the write pinned one (an older server pins none). */
+const boundTo = (w: PendingWrite) => ({ pins }: { pins: Record<string, unknown> }): boolean =>
+  pins['workstream'] === w.workstream && (pins['unit'] ?? null) === (w.unit ?? null) && RETRY_CHOICES.has(String(pins['choice']))
+  && (w.run === '' ? pins['expected_run_id'] === undefined : pins['expected_run_id'] !== undefined)
+
+/** What one direct read of the Workstream says about the pending write `w`: `open` while it still serves an enabled
+ * choice pinning that Card and run, `closed` when it serves none (decided, re-run, replaced, or the Unit or Workstream
+ * is gone), `null` when the read failed, anything it needs as evidence is malformed, or a decision naming that Card is
+ * not bound to the write (nothing is known). */
+export function stateFromRead(body: unknown, w: PendingWrite): 'open' | 'closed' | null {
   const raw = isObj(body) ? body['units'] : undefined
   const units = Array.isArray(raw) ? raw.filter(isUnit) : []
   if (!Array.isArray(raw) || units.length !== raw.length) return null
-  const unit = units.find(u => u.key === unitKey)
+  const unit = units.find(u => u.key === w.unitKey)
   if (unit === undefined) return 'closed'
   const acts = unit.actions.filter(isAction)
-  if (acts.length !== unit.actions.length || !acts.filter(a => a.kind === DECISION_KIND).every(isDecisionPins)) return null
-  const pinned = (a: { pins: Record<string, unknown> }) => a.pins['assessment_card_id'] === card && pinText(a.pins, 'expected_run_id') === run
-  return acts.some(a => a.kind === DECISION_KIND && a.enabled && pinned(a)) ? 'open' : 'closed'
+  const decisions = acts.filter(a => a.kind === DECISION_KIND)
+  if (acts.length !== unit.actions.length || !decisions.every(isDecisionPins)) return null
+  const mine = decisions.filter(a => a.pins['assessment_card_id'] === w.card)
+  if (!mine.every(boundTo(w))) return null
+  return mine.some(a => a.enabled && pinText(a.pins, 'expected_run_id') === w.run) ? 'open' : 'closed'
 }
 
 /** One direct read of `workstream` (never the query cache): `stateFromRead`, `closed` on a 404 (no live Workstream),
  * `null` on any other failure. */
-async function readState(ctx: Pick<PluginContext, 'rest'>, workstream: string, unitKey: string, card: string, run: string): Promise<'open' | 'closed' | null> {
+async function readState(ctx: Pick<PluginContext, 'rest'>, w: PendingWrite): Promise<'open' | 'closed' | null> {
   try {
-    return stateFromRead(await getWorkstream(ctx, workstream, { timeoutMs: READ_TIMEOUT_MS }), unitKey, card, run)
+    return stateFromRead(await getWorkstream(ctx, w.workstream, { timeoutMs: READ_TIMEOUT_MS }), w)
   } catch (err) {
     return parseV2Error(err).status === 404 ? 'closed' : null
   }
@@ -231,11 +246,14 @@ function settle(out: ActionOutcome, card: string, { recorded, unknown, closed, r
     if (out.error.status === 409) closed.claim(card)  // decided, re-run or replaced: no choice of this Card is offered
     return 'refused'
   }
-  unknown.claim(card)
+  unknown.claim(assessment)  // Card-wide: no run of this Card takes a choice until a direct read answers
   return 'unknown'
 }
 
-/** Posting one choice: single-flight per assessment Card across every mount; a success marks the Card recorded for
+/** The write each unknown Card awaits a read for, per plugin context (a newer run's snapshot never replaces it). */
+const pendingWrites = new WeakMap<object, Map<string, PendingWrite>>()
+
+/** Posting one choice: single-flight per assessment Card across every mount and every run; a success marks the Card recorded for
  * good (never offered again) and keeps the server's message; a refusal is kept until the next try; an unknown answer
  * locks the Card until a direct read answers (`recheck`, also the Refresh button). */
 function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
@@ -248,39 +266,43 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
   const refusals = useRefusals(ctx, LOCK)
   const results = useRefusals(ctx, RESULT)
   const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
+  const writes = contextMapFor(pendingWrites, ctx)
   const recheck = async (): Promise<void> => {
-    if (!unknown.has(card) || !locks.claim(card)) return
-    refusals.set(card, null)
+    const w = writes.get(assessment)
+    if (!unknown.has(assessment) || w === undefined || !locks.claim(assessment)) return
+    const at = `${w.card}@${w.run}`
+    refusals.set(assessment, null)
     try {
-      const state = await readState(ctx, workstream, unitKey, assessment, run)
+      const state = await readState(ctx, w)
       if (state === null) {
-        refusals.set(card, UNCHECKED)
+        refusals.set(assessment, UNCHECKED)
         return
       }
-      if (state === 'closed') closed.claim(card)
-      unknown.release(card)
+      if (state === 'closed') closed.claim(at)
+      writes.delete(assessment)
+      unknown.release(assessment)
       client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)  // the lists catch up; never evidence
     } finally {
-      locks.release(card)
+      locks.release(assessment)
     }
   }
   const submit = async (a: ActionV2, values: Readonly<Record<string, string>>): Promise<SubmitResult> => {
-    if (recorded.has(assessment) || closed.has(card) || unknown.has(card) || !locks.claim(card)) return 'refused'
+    if (recorded.has(assessment) || closed.has(card) || unknown.has(assessment) || !locks.claim(assessment)) return 'refused'
     refusals.set(card, null)
+    writes.set(assessment, { card: assessment, run, workstream, unitKey, unit: a.pins['unit'] ?? null })
     let result: SubmitResult = 'refused'
     try {
       result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment)
       return result
     } finally {
-      locks.release(card)
+      if (result !== 'unknown') writes.delete(assessment)
+      locks.release(assessment)
       if (result === 'unknown') void recheck()
     }
   }
-  return {
-    busy: locks.has(card), recorded: recorded.has(assessment), unknown: unknown.has(card), closed: closed.has(card),
-    unchecked: unknown.has(card) && refusals.get(card) === UNCHECKED, error: refusals.get(card), result: results.get(card),
-    fields, setFields, submit, recheck,
-  }
+  const unchecked = unknown.has(assessment) && refusals.get(assessment) === UNCHECKED
+  return { busy: locks.has(assessment), recorded: recorded.has(assessment), unknown: unknown.has(assessment), closed: closed.has(card),
+    unchecked, error: unchecked ? UNCHECKED : refusals.get(card), result: results.get(card), fields, setFields, submit, recheck }
 }
 
 /** Recorded here: no row while either read still serves the Card as open, or the two reads still disagree. */

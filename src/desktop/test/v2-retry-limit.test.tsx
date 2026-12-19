@@ -517,7 +517,9 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
       { ...good, units: [{ ...first, actions: [null] }] }, { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: 'yes', pins: {} }] }] },
       { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: true, pins: {} }] }] },
       { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: true, pins: { assessment_card_id: 't_417e5c9f' } }] }] },
-      { ...good, units: [{ ...first, actions: [{ ...ACTIONS[0], pins: { ...ACTIONS[0]?.pins, expected_run_id: '3' } }] }] }]) {
+      { ...good, units: [{ ...first, actions: [{ ...ACTIONS[0], pins: { ...ACTIONS[0]?.pins, expected_run_id: '3' } }] }] },
+      ...[{ expected_run_id: undefined }, { choice: 'bogus' }, { workstream: 'another-ws' }, { unit: 'another-unit' }].map(bad =>  // misbound to the write
+        ({ ...good, units: [{ ...first, actions: ACTIONS.map(a => ({ ...a, pins: { ...a.pins, ...bad } })) }] }))]) {
       serve(OWNER)
       const m = mount(http(500), [() => bad, () => detail(OWNER)])
       atLocation(INSPECT, () => again(m))
@@ -583,6 +585,28 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
     decideOn(m, 'spec_conflict')
     await settle()
     expect(posts(m).map(p => (p.opts === null ? undefined : (p.opts.body as Rec))?.['expected_run_id'])).toEqual([3, 4])
+  })
+
+  test('while run 3\u2019s POST is in flight or its result is unchecked, the same Card\u2019s fresh run-4 choices post nothing', async () => {
+    const rerun = ACTIONS.map(a => ({ ...a, pins: { ...a.pins, expected_run_id: 4 } }))
+    for (const phase of ['in-flight POST', 'unresolved read'] as const) {
+      for (const c of CHOICES) {
+        serve(OWNER)
+        const m = phase === 'in-flight POST'
+          ? mount(() => new Promise(() => undefined), [])
+          : mount(NETWORK, [() => new Promise(() => undefined)])
+        atLocation(INSPECT, () => again(m))
+        decideOn(m, 'complete_fix')
+        await settle()
+        serve(OWNER, [{ ...ITEM_ROW, actions: rerun }], { actions: rerun })
+        const row = find(choiceRow(again(m), c), byAttr('data-action', 'open-confirm'))
+        if (row !== null) fire(row)
+        const ok = find(decide(again(m)), byAttr('data-action', 'confirm'))
+        if (ok !== null) fire(ok)
+        await settle()
+        expect([phase, c, posts(m).length]).toEqual([phase, c, 1])
+      }
+    }
   })
 
   test('a recorded decision shows the server message; without a wake it also warns to tell the session to continue', async () => {

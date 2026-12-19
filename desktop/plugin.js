@@ -15517,25 +15517,30 @@ var isUnknownOutcome = (error) => error.status === null ? error.code === "networ
 var isObj2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isUnit = (u) => isObj2(u) && typeof u["key"] === "string" && Array.isArray(u["actions"]);
 var isAction = (a) => isObj2(a) && typeof a["kind"] === "string" && typeof a["enabled"] === "boolean" && isObj2(a["pins"]);
+var RETRY_CHOICES = new Set(["complete_fix", "different_approach", "spec_conflict", "verification_problem"]);
 var nonBlank2 = (v) => typeof v === "string" && v.trim() !== "";
 var isDecisionPins = ({ pins }) => nonBlank2(pins["assessment_card_id"]) && nonBlank2(pins["workstream"]) && nonBlank2(pins["choice"]) && (pins["unit"] === null || pins["unit"] === undefined || typeof pins["unit"] === "string") && (pins["expected_run_id"] === undefined || Number.isInteger(pins["expected_run_id"]) && pins["expected_run_id"] > 0);
-function stateFromRead(body, unitKey, card, run = "") {
+var boundTo = (w) => ({ pins }) => pins["workstream"] === w.workstream && (pins["unit"] ?? null) === (w.unit ?? null) && RETRY_CHOICES.has(String(pins["choice"])) && (w.run === "" ? pins["expected_run_id"] === undefined : pins["expected_run_id"] !== undefined);
+function stateFromRead(body, w) {
   const raw = isObj2(body) ? body["units"] : undefined;
   const units = Array.isArray(raw) ? raw.filter(isUnit) : [];
   if (!Array.isArray(raw) || units.length !== raw.length)
     return null;
-  const unit = units.find((u) => u.key === unitKey);
+  const unit = units.find((u) => u.key === w.unitKey);
   if (unit === undefined)
     return "closed";
   const acts = unit.actions.filter(isAction);
-  if (acts.length !== unit.actions.length || !acts.filter((a) => a.kind === DECISION_KIND).every(isDecisionPins))
+  const decisions = acts.filter((a) => a.kind === DECISION_KIND);
+  if (acts.length !== unit.actions.length || !decisions.every(isDecisionPins))
     return null;
-  const pinned = (a) => a.pins["assessment_card_id"] === card && pinText(a.pins, "expected_run_id") === run;
-  return acts.some((a) => a.kind === DECISION_KIND && a.enabled && pinned(a)) ? "open" : "closed";
+  const mine = decisions.filter((a) => a.pins["assessment_card_id"] === w.card);
+  if (!mine.every(boundTo(w)))
+    return null;
+  return mine.some((a) => a.enabled && pinText(a.pins, "expected_run_id") === w.run) ? "open" : "closed";
 }
-async function readState(ctx, workstream, unitKey, card, run) {
+async function readState(ctx, w) {
   try {
-    return stateFromRead(await getWorkstream(ctx, workstream, { timeoutMs: READ_TIMEOUT_MS }), unitKey, card, run);
+    return stateFromRead(await getWorkstream(ctx, w.workstream, { timeoutMs: READ_TIMEOUT_MS }), w);
   } catch (err) {
     return parseV2Error(err).status === 404 ? "closed" : null;
   }
@@ -15566,9 +15571,10 @@ function settle(out, card, { recorded, unknown, closed, refusals, results, setFi
       closed.claim(card);
     return "refused";
   }
-  unknown.claim(card);
+  unknown.claim(assessment);
   return "unknown";
 }
+var pendingWrites = new WeakMap;
 function useSubmit(ctx, snap) {
   const { scope: card, card: assessment, run, workstream, unitKey } = snap;
   const client = useQueryClient();
@@ -15579,47 +15585,55 @@ function useSubmit(ctx, snap) {
   const refusals = useRefusals(ctx, LOCK);
   const results = useRefusals(ctx, RESULT);
   const [fields, setFields] = useState({});
+  const writes = contextMapFor(pendingWrites, ctx);
   const recheck = async () => {
-    if (!unknown.has(card) || !locks.claim(card))
+    const w = writes.get(assessment);
+    if (!unknown.has(assessment) || w === undefined || !locks.claim(assessment))
       return;
-    refusals.set(card, null);
+    const at = `${w.card}@${w.run}`;
+    refusals.set(assessment, null);
     try {
-      const state = await readState(ctx, workstream, unitKey, assessment, run);
+      const state = await readState(ctx, w);
       if (state === null) {
-        refusals.set(card, UNCHECKED);
+        refusals.set(assessment, UNCHECKED);
         return;
       }
       if (state === "closed")
-        closed.claim(card);
-      unknown.release(card);
+        closed.claim(at);
+      writes.delete(assessment);
+      unknown.release(assessment);
       client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
         return;
       });
     } finally {
-      locks.release(card);
+      locks.release(assessment);
     }
   };
   const submit = async (a, values) => {
-    if (recorded.has(assessment) || closed.has(card) || unknown.has(card) || !locks.claim(card))
+    if (recorded.has(assessment) || closed.has(card) || unknown.has(assessment) || !locks.claim(assessment))
       return "refused";
     refusals.set(card, null);
+    writes.set(assessment, { card: assessment, run, workstream, unitKey, unit: a.pins["unit"] ?? null });
     let result = "refused";
     try {
       result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment);
       return result;
     } finally {
-      locks.release(card);
+      if (result !== "unknown")
+        writes.delete(assessment);
+      locks.release(assessment);
       if (result === "unknown")
         recheck();
     }
   };
+  const unchecked = unknown.has(assessment) && refusals.get(assessment) === UNCHECKED;
   return {
-    busy: locks.has(card),
+    busy: locks.has(assessment),
     recorded: recorded.has(assessment),
-    unknown: unknown.has(card),
+    unknown: unknown.has(assessment),
     closed: closed.has(card),
-    unchecked: unknown.has(card) && refusals.get(card) === UNCHECKED,
-    error: refusals.get(card),
+    unchecked,
+    error: unchecked ? UNCHECKED : refusals.get(card),
     result: results.get(card),
     fields,
     setFields,
