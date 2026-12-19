@@ -1284,7 +1284,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow-badge[data-tone="bad"] { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); }
 .fc2-urow-badge[data-tone="warn"] { color: color-mix(in srgb, var(--fc2-warn) 53%, var(--fc2-fg-0)); }
 .fc2-urow-pr { flex: 0 1 auto; min-width: 0; color: var(--fc2-fg-1); overflow-wrap: anywhere; }
-.fc2-urow-meta > .fc2-link.fc2-urow-pr { min-height: 24px; font-size: var(--fc2-t11); }
+.fc2-urow-meta > .fc2-link.fc2-urow-pr { justify-content: center; min-width: 24px; min-height: 24px; font-size: var(--fc2-t11); }
 .fc2-urow-date { flex: none; font-variant-numeric: tabular-nums; }
 /* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
 .fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
@@ -1311,7 +1311,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-dec .fc2-disc-body { padding: 0 0 4px 14px; }
 .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
 /* Unit dependencies (served plan and reasons): the quiet Dependencies row under Define and Design, each card's lines
-   under line 2 (before its tray), the dashed Planned · No card yet group, Why? after a Queued badge. */
+   under line 2 (before its tray), the dashed Planned · No card yet group, the Queued badge as its reason's control. */
 .fc2-rws-deps { margin: 3px -3px 0; padding: 1px 3px 1px 6px; border-block: 1px solid var(--fc2-hair); font-size: var(--fc2-t12); }
 .fc2-rws-deps .fc2-disc-btn { width: 100%; min-height: 26px; color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-rws-deps-n { color: var(--fc2-fg-1); font-weight: 400; white-space: pre; }
@@ -1328,13 +1328,9 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-dep-nodes { margin: 0; padding: 0; list-style: none; }
 .fc2-dep-node { padding: 2px 0 4px; }
 .fc2-dep-title { margin: 2px 0 1px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); overflow-wrap: anywhere; }
-.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-why { justify-content: center; min-width: 24px; min-height: 24px; padding: 0 2px; margin-left: -2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); font-weight: 400; text-decoration-style: dotted; }
-/* Line 2 with Why? stays one 24 px row in a narrow pane (260 px, wide fallback fonts): tighter gaps, no forge ↗. */
-.fc2-rail .fc2-urow-sub:has(> .fc2-urow-meta > .fc2-urow-why) { container: fc2-why-line / inline-size; }
-@container fc2-why-line (max-width: 239.98px) {
-  .fc2-urow-meta { column-gap: 4px; }
-  .fc2-urow-pr > .fc2-urow-ext { display: none; }
-}
+/* A Queued badge with a served reason is its reason's control: the badge word, solidly underlined, 24 by 24 px. */
+.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-badge { justify-content: center; min-width: 24px; min-height: 24px; font-weight: 600; text-decoration-color: currentColor; text-underline-offset: 2px; }
+.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-badge:not([data-tone]) { color: inherit; }
 .fc2-rws-units > .fc2-u[data-lit="true"] { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 7%, var(--fc2-rail-bg)); box-shadow: inset 3px 0 0 var(--fc2-ws-mark); }
 @media (prefers-reduced-motion: no-preference) { .fc2-rws-units > .fc2-u[data-lit="true"] { animation: fc2-lit 1.2s var(--fc2-ease); } }
 @keyframes fc2-lit { from { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 18%, var(--fc2-rail-bg)); } }
@@ -17819,19 +17815,13 @@ function ChangeRef({ ctx, change, title }) {
       className: "fc2-mono fc2-urow-pr",
       children: name
     });
-  return /* @__PURE__ */ jsxs59("button", {
+  return /* @__PURE__ */ jsx67("button", {
     type: "button",
     className: "fc2-link fc2-mono fc2-urow-pr",
     "data-action": "open-change",
     title: `Open ${name} of ${title} on the forge`,
     onClick: () => openExternalUrl(ctx, url),
-    children: [
-      name,
-      /* @__PURE__ */ jsx67("span", {
-        className: "fc2-urow-ext",
-        children: " ↗"
-      }, "x")
-    ]
+    children: `${name} ↗`
   });
 }
 var DAY = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
@@ -17849,19 +17839,29 @@ function MergedOn({ ms }) {
     children: DAY.format(at)
   });
 }
-var WhyButton = ({ title, why, shown, id, onToggle }) => /* @__PURE__ */ jsx67("button", {
-  type: "button",
-  className: "fc2-link fc2-urow-why",
-  "data-action": "why",
-  "aria-label": `Why is ${title} queued?`,
-  "aria-expanded": why.open === null ? shown ? "true" : "false" : undefined,
-  "aria-controls": why.open === null && shown ? id : undefined,
-  onClick: why.open ?? onToggle,
-  children: "Why?"
-});
+function Badge2({ badge, tone, line, why }) {
+  if (why === null)
+    return /* @__PURE__ */ jsx67("span", {
+      className: "fc2-urow-badge",
+      "data-tone": tone,
+      title: line || undefined,
+      children: badge
+    });
+  return /* @__PURE__ */ jsx67("button", {
+    type: "button",
+    className: "fc2-link fc2-urow-badge",
+    "data-tone": tone,
+    "data-action": "why",
+    "aria-label": `${badge} — why?`,
+    title: line || undefined,
+    "aria-expanded": why.why.open === null ? why.shown ? "true" : "false" : undefined,
+    "aria-controls": why.why.open === null && why.shown ? why.id : undefined,
+    onClick: why.why.open ?? why.onToggle,
+    children: badge
+  });
+}
 function Line2({ ctx, unit, taxonomy, href, current, why }) {
   const badge = text(unit.badge);
-  const line = text(unit.status_line);
   return /* @__PURE__ */ jsxs59("div", {
     className: "fc2-urow-sub",
     children: [
@@ -17872,15 +17872,12 @@ function Line2({ ctx, unit, taxonomy, href, current, why }) {
             states: unit.spine,
             labels: stageLabels(taxonomy)
           }, "s"),
-          badge === "" ? null : /* @__PURE__ */ jsx67("span", {
-            className: "fc2-urow-badge",
-            "data-tone": unit.tone ?? undefined,
-            title: line || undefined,
-            children: badge
+          badge === "" ? null : /* @__PURE__ */ jsx67(Badge2, {
+            badge,
+            tone: unit.tone ?? undefined,
+            line: text(unit.status_line),
+            why
           }, "b"),
-          why === null ? null : /* @__PURE__ */ jsx67(WhyButton, {
-            ...why
-          }, "w"),
           unit.change ? /* @__PURE__ */ jsx67(ChangeRef, {
             ctx,
             change: unit.change,
@@ -17920,7 +17917,7 @@ function useWhy(p) {
   const [shown, setShown] = useState(false);
   if (p.why === null)
     return null;
-  return { title: p.unit.title, why: p.why, shown: p.why.open === null && shown, id: domId2("uw", p.workstream, p.unit.key), onToggle: () => setShown(!shown) };
+  return { why: p.why, shown: p.why.open === null && shown, id: domId2("uw", p.workstream, p.unit.key), onToggle: () => setShown(!shown) };
 }
 function UnitRow2(p) {
   const route = useRoute();

@@ -5,14 +5,15 @@ served Unit order differs from its plan order, with a Queued Unit waiting on ano
 passed, a matched root, an unspawned node and a Unit outside the plan, beside a Workstream with neither addition.
 `dependencies-open` starts its sidebar disclosure open; `dependencies-no-plan` serves Queued reasons with a null plan;
 `dependencies-stress` thirteen nodes with long titles, a one-character title (`A`: its link still 24 by 24 px), several
-parents and a reference to a planned node;
+parents and a reference to a planned node; `dependencies-ids` Queued cards with a reason and Change numbers `#1`, `#12`
+and `#12345`, with a plan and without one;
 `dependencies-legacy` the `dependencies` data with both additions omitted (an older backend). Every list and detail
 payload validates against `dashboard/schemas.py` (`tests/test_desktop_plugin.py`). Not a production route.
 """
 
 from __future__ import annotations
 
-DEPENDENCIES_SCENES = ("dependencies", "dependencies-open", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy")
+DEPENDENCIES_SCENES = ("dependencies", "dependencies-open", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy", "dependencies-ids")
 
 DEPENDENCIES_SCENE_JS = r"""
 // ===== v2 fixtures: `?scene=dependencies*` (Unit dependencies and Queued reasons) =====
@@ -73,12 +74,21 @@ const depSolo = () => railWs(DW_SOLO, 'Retry failed uploads', 'in_progress', [
   depQueued('pr:514', 'Retry on timeout', DEP_VERIFY, { built: true, n: 514 }), depQueued('pr:515', 'Back off between retries', DEP_UNKNOWN)],
   { mode: 'quick', framing: { define: 'skipped', design: 'skipped' }, framing_steps: [frameStep('define', 'skipped', []), frameStep('design', 'skipped', [])],
     planned_units: 2, dependency_plan: null });
+/** Queued cards with a reason and one-, two- and five-digit Change numbers, planned (`DW_SITE`) and not (`DW_SOLO`). */
+const depIds = () => [
+  railWs(DW_SITE, 'Change numbers', 'in_progress', [depQueued('pr:12345', 'Z', depWaits('pr:1', 'pr:12'), { n: 12345 }),
+    depQueued('pr:12', 'Y', DEP_VERIFY, { built: true, n: 12 }), depQueued('pr:1', 'X', depWaits('pr:7'), { n: 1 }), depBuilding('pr:7', 'W', 7)],
+  { framing_steps: depSteps(), planned_units: 4, dependency_plan: { nodes: [depNode(1, 'W', 'pr:7'), depNode(2, 'X', 'pr:1', [1]),
+    depNode(3, 'Y', 'pr:12', [1]), depNode(4, 'Z', 'pr:12345', [2, 3])], outside_unit_keys: [] } }),
+  railWs(DW_SOLO, 'Change numbers without a plan', 'in_progress', [depQueued('pr:12345', 'Z', DEP_UNKNOWN, { n: 12345 }),
+    depQueued('pr:12', 'Y', DEP_VERIFY, { built: true, n: 12 }), depQueued('pr:1', 'X', DEP_UNKNOWN, { n: 1 })], { planned_units: 3, dependency_plan: null }),
+];
 /** An older backend's Workstream: both additions omitted. */
 const depLegacy = ({ dependency_plan: _plan, ...w }) => ({ ...w, units: w.units.map(({ queue_reason: _reason, ...u }) => u) });
 const DEP_LISTS = {
   dependencies: () => [depInsights(), depHouse()], 'dependencies-open': () => [depInsights(), depHouse()],
   'dependencies-no-plan': () => [depSolo(), depInsights({ dependency_plan: null })], 'dependencies-stress': () => [depSite()],
-  'dependencies-legacy': () => [depInsights(), depHouse()].map(depLegacy),
+  'dependencies-legacy': () => [depInsights(), depHouse()].map(depLegacy), 'dependencies-ids': depIds,
 };
 
 /** `?scene=dependencies*`: its `__fcV2Scene` answer, stored choices and whether the disclosure starts open; else undefined. */
@@ -96,8 +106,8 @@ export function dependenciesScene(scene) {
   };
   return { answer, stored: { 'rail.disclosure': [], 'rail.filter': 'all' }, open: scene === 'dependencies-open' || scene === 'dependencies-stress' };
 }
-/** A rendered rail's dependency findings: clipped new text (`wide:`), a line 2 with `Why?` taller than 24 px (`line2:`)
- * and a new control under 24 by 24 CSS px (`small:`); none, empty. */
+/** A rendered rail's dependency findings: clipped new text (`wide:`), a line 2 with a Queued reason control taller than
+ * 24 px (`line2:`) and a new control or a control on such a line 2 under 24 by 24 CSS px (`small:`); none, empty. */
 export function dependenciesQa(root) {
   if (!root) return ['fc2-rail:missing'];
   const out = [];
@@ -107,7 +117,8 @@ export function dependenciesQa(root) {
   for (const why of root.querySelectorAll('[data-action="why"]')) {
     if (why.closest('.fc2-urow-sub').getBoundingClientRect().height > 24.5) out.push(`line2:${why.closest('[data-unit]').dataset.unit}`);
   }
-  for (const b of root.querySelectorAll('[data-action="why"], [data-action="go-unit"], [data-action="toggle-deps"]')) {
+  const line2 = [...root.querySelectorAll('[data-action="why"]')].flatMap(w => [...w.closest('.fc2-urow-sub').querySelectorAll('button, a')]);
+  for (const b of [...root.querySelectorAll('[data-action="why"], [data-action="go-unit"], [data-action="toggle-deps"]'), ...line2]) {
     const r = b.getBoundingClientRect();
     if (r.width > 0 && (r.width < 24 || r.height < 24)) out.push(`small:${b.dataset.action}`);
   }

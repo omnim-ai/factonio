@@ -1,6 +1,6 @@
 // Unit dependencies in the rail: the quiet `Dependencies` row (served `dependency_plan` with an edge or a node with no
-// card), each card's lines under line 2 while it is open, the `Planned · No card yet` group and `Why?` after a Queued
-// badge with a served `queue_reason`. Served fields only; absent or null additions render today's rail.
+// card), each card's lines under line 2 while it is open, the `Planned · No card yet` group and a Queued badge with a
+// served `queue_reason` as its reason's control (`Queued — why?`). Served fields only; absent or null additions render today's rail.
 // No JSX: views load after ./harness mocks the jsx-runtime.
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
@@ -63,7 +63,10 @@ const card = (scope: unknown, key: string) => get(scope, n => n.type === 'li' &&
 const depsRow = (scope: unknown) => find(scope, byAttr('data-action', 'toggle-deps'))
 const lines = (scope: unknown, key: string) => find(card(scope, key), hasCls('fc2-dep'))
 const linksIn = (n: unknown) => findAll(n, byAttr('data-action', 'go-unit')).map(h => [normText(h.node), h.node.props['data-unit']])
-const whys = (scope: unknown) => findAll(scope, byAttr('data-action', 'why')).map(h => h.node.props['aria-label'])
+/** Each card's reason control as `[card key, accessible name]`. */
+const whys = (scope: unknown) => findAll(scope, n => n.type === 'li' && typeof n.props['data-unit'] === 'string')
+  .flatMap(h => findAll(h.node, byAttr('data-action', 'why')).map(w => [h.node.props['data-unit'], w.node.props['aria-label']]))
+const WHY = 'Queued \u2014 why?'
 /** The collapsed `Done · N` toggle over the merged cards (pr:569, pr:556). */
 const doneBtn = (scope: unknown) => find(scope, byAttr('aria-controls', 'fc2-done-alpha'))
 const expanded = (scope: unknown) => findAll(scope, byAttr('data-action', 'toggle-unit')).map(h => h.node.props['aria-expanded'])
@@ -88,12 +91,14 @@ describe('rail Unit dependencies', () => {
     // Served order, the merged cards under the collapsed `Done · 2`.
     expect(findAll(alpha, n => n.type === 'li' && typeof n.props['data-unit'] === 'string').map(h => h.node.props['data-unit'])).toEqual(['pr:570', 'pr:571', 'pr:568'])
     expect([find(alpha, hasCls('fc2-dep')), find(alpha, hasCls('fc2-dep-planned')), find(alpha, hasCls('fc2-rws-units'))?.node.props['id']]).toEqual([null, null, 'fc2-wu-alpha'])
-    // `Why?` only after a Queued badge with a served reason, immediately after the badge on line 2.
-    expect(whys(alpha)).toEqual([`Why is ${T4} queued?`, `Why is ${T2} queued?`])
+    // Only a Queued badge with a served reason is a control: the badge word itself, no separate `Why?` word.
+    expect(whys(alpha)).toEqual([['pr:570', WHY], ['pr:568', WHY]])
     const sub = get(card(alpha, 'pr:570'), hasCls('fc2-urow-sub'))
-    const kids = findAll(sub, n => n.type === 'span' || n.type === 'button').map(h => String(h.node.props['className']))
-    expect(kids.indexOf('fc2-link fc2-urow-why')).toBe(kids.indexOf('fc2-urow-badge') + 1)
-    expect(normText(sub)).toBe('Queued Why?')
+    const badge = get(sub, hasCls('fc2-urow-badge'))
+    expect([badge.type, badge.props['type'], badge.props['className'], badge.props['data-action'], normText(badge), normText(sub)])
+      .toEqual(['button', 'button', 'fc2-link fc2-urow-badge', 'why', 'Queued', 'Queued'])
+    const plain = get(card(alpha, 'pr:571'), hasCls('fc2-urow-badge'))
+    expect([plain.type, plain.props['data-action']]).toEqual(['span', undefined])
   })
 
   test('open: each card gets its served reason (named Units linked by exact title), then its direct parents; roots, outside Units and planned nodes', () => {
@@ -144,7 +149,7 @@ describe('rail Unit dependencies', () => {
     expect(m.focusLog.filter(n => n === T2).length).toBe(2)
   })
 
-  test('Why? with a Dependencies row opens it, scrolls to the asking card and highlights it; focus stays on Why?', () => {
+  test('the Queued badge with a Dependencies row opens it, scrolls to the asking card and highlights it; focus stays on it', () => {
     const m = mountRail(LIST(ws('alpha', UNITS, { dependency_plan: PLAN })))
     const why = get(card(section(m.render()), 'pr:568'), byAttr('data-action', 'why'))
     const trays = expanded(section(m.render()))
@@ -155,20 +160,22 @@ describe('rail Unit dependencies', () => {
     expect(String(env.scrolls.at(-1))).toStartWith(T2)
     expect(m.focusLog).toEqual([])
     expect(expanded(alpha)).toEqual(trays)
-    // Another card's Why? moves the highlight; closing the row clears it.
+    // Another card's badge moves the highlight; closing the row clears it.
     fire(find(card(section(m.render()), 'pr:570'), byAttr('data-action', 'why')))
     expect([card(section(m.render()), 'pr:568').props['data-lit'], card(section(m.render()), 'pr:570').props['data-lit']]).toEqual([undefined, 'true'])
     fire(depsRow(section(m.render())))
     expect(card(section(m.render()), 'pr:570').props['data-lit']).toBe(undefined)
   })
 
-  test('Why? without a Dependencies row (no plan, or an edgeless fully matched plan) toggles only that card\'s reason inline', () => {
+  test('the Queued badge without a Dependencies row (no plan, or an edgeless fully matched plan) toggles only that card\'s reason inline', () => {
     const units = [unit('pr:1', 'Root', 'Queued', { queue_reason: reason('upstream_unit', WAIT_ONE, ['pr:2']) }), unit('pr:2', 'Other', 'Building'),
-      unit('pr:3', 'Third', 'Queued', { queue_reason: reason('unknown', "We don't know why this Unit is queued.") })]
+      unit('pr:3', 'Third', 'Queued', { queue_reason: reason('unknown', "We don't know why this Unit is queued.") }), unit('pr:4', 'Fourth', 'Queued')]
     const edgeless = { nodes: [node(1, 'Root', 'pr:1', []), node(2, 'Other', 'pr:2', []), node(3, 'Third', 'pr:3', [])], outside_unit_keys: [] }
     for (const plan of [null, edgeless]) {
       const m = mountRail(LIST(ws('alpha', units, { dependency_plan: plan })))
       expect(depsRow(section(m.render()))).toBe(null)
+      // A Queued badge with no served reason stays plain text.
+      expect([whys(section(m.render())), get(card(section(m.render()), 'pr:4'), hasCls('fc2-urow-badge')).type]).toEqual([[['pr:1', WHY], ['pr:3', WHY]], 'span'])
       const why = () => get(card(section(m.render()), 'pr:1'), byAttr('data-action', 'why'))
       expect([why().props['aria-expanded'], why().props['aria-controls'], lines(section(m.render()), 'pr:1')]).toEqual(['false', undefined, null])
       fire(find(card(section(m.render()), 'pr:1'), byAttr('data-action', 'why')))
@@ -208,16 +215,17 @@ describe('rail Unit dependencies', () => {
     fire(depsRow(section(m.render(), 'alpha')))
     expect([must(depsRow(section(m.render(), 'beta'))).node.props['aria-expanded'], find(section(m.render(), 'beta'), hasCls('fc2-dep'))]).toEqual(['false', null])
     fire(find(must(lines(section(m.render(), 'alpha'), 'pr:571')).node, byAttr('data-action', 'go-unit')))
-    // A refresh that drops a reason and the plan removes its Why?, its lines and the row; nothing stale stays.
+    // A refresh that drops a reason and the plan removes its badge control, its lines and the row; nothing stale stays.
     served = LIST(ws('alpha', plain, { dependency_plan: null }), ws('beta', UNITS, { dependency_plan: PLAN }))
     const alpha = section(m.render(), 'alpha')
     expect([depsRow(alpha), whys(alpha), find(alpha, hasCls('fc2-dep'))]).toEqual([null, [], null])
-    expect(whys(section(m.render(), 'beta'))).toEqual([`Why is ${T4} queued?`, `Why is ${T2} queued?`])
+    expect(whys(section(m.render(), 'beta'))).toEqual([['pr:570', WHY], ['pr:568', WHY]])
   })
 
   test('styles: wrapped full text, 24 px controls, a visible highlight, dashed planned frame', () => {
     const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
-    expect(rule('.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-why')).toMatch(/min-width: 24px; min-height: 24px;/)
+    expect(rule('.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-badge')).toMatch(/min-width: 24px; min-height: 24px;.* text-decoration-color: currentColor;/)
+    expect(rule('.fc2-urow-meta > .fc2-link.fc2-urow-pr')).toMatch(/min-width: 24px; min-height: 24px;/)
     expect(rule('.fc2-rail .fc2-link.fc2-dep-ref')).toMatch(/min-width: 24px; min-height: 24px;/)
     expect(rule('.fc2-dep-ref')).toContain('overflow-wrap: anywhere;')
     expect(rule('.fc2-dep-planned')).toContain('1px dashed')

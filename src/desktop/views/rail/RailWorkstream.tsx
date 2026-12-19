@@ -69,7 +69,7 @@ interface DepsState {
 
 type UnitsProps = SectionProps & { units: readonly UnitSummaryV2[]; detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean; deps: DepsState; listId: string }
 
-/** `Why?` on a card with a served reason: opens `Dependencies` at it when the row exists, else its reason inline. */
+/** A Queued badge with a served reason: opens `Dependencies` at its card when the row exists, else its reason inline. */
 function whyOf(u: UnitSummaryV2, ws: WorkstreamSummaryV2, deps: DepsState): WhyLink | null {
   const reason = reasonOf(u)
   if (reason === null) return null

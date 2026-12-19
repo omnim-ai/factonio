@@ -218,7 +218,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     // `retry-fallback` Cases 1, 3 and 6 as an older backend serves them, `retry-reruns` Case 1 with Behavior Check run
     // three times (`retryScene`); `?scene=retry-limit-all|owner|today|running|not-started|disabled|unknown|decide|older` serve the Retry
     // assessment step's Cases (`retryLimitScene`);
-    // `?scene=dependencies|dependencies-open|dependencies-no-plan|dependencies-stress|dependencies-legacy` serves Unit
+    // `?scene=dependencies|dependencies-open|dependencies-no-plan|dependencies-stress|dependencies-legacy|dependencies-ids` serves Unit
     // dependencies and Queued reasons (`dependenciesScene`; `&deps=open|closed` overrides where the row starts);
     // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
     // (`interventionScene`; `&check=present|unavailable` on `recovery`);

@@ -47,14 +47,13 @@ function RightSlot({ unit }: { unit: UnitSummaryV2 }) {
   return unit.need ? <span className="fc2-urow-need" data-tone="warn"><Glyph key="g" kind="dia" label={null} />{'Needs you'}</span> : null
 }
 
-/** The change: a forge number as `#<n> ↗` opening its served URL outside the app; a local branch by name, no link.
- * A narrow line 2 with `Why?` drops the `↗` (its title still names the forge) so the line stays one 24 px row. */
+/** The change: a forge number as `#<n> ↗` opening its served URL outside the app; a local branch by name, no link. */
 function ChangeRef({ ctx, change, title }: { ctx: PluginContext; change: ChangeV2; title: string }) {
   const name = typeof change.change_id === 'number' ? `#${change.change_id}` : String(change.change_id)
   const url = text(change.url)
   if (url === '') return <code className="fc2-mono fc2-urow-pr">{name}</code>
   return <button type="button" className="fc2-link fc2-mono fc2-urow-pr" data-action="open-change" title={`Open ${name} of ${title} on the forge`}
-    onClick={() => openExternalUrl(ctx, url)}>{name}<span key="x" className="fc2-urow-ext">{' \u2197'}</span></button>
+    onClick={() => openExternalUrl(ctx, url)}>{`${name} \u2197`}</button>
 }
 
 const DAY = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' })
@@ -68,28 +67,32 @@ function MergedOn({ ms }: { ms: number | null | undefined }) {
   return <time className="fc2-urow-date" dateTime={at.toISOString()} title={`Merged ${FULL.format(at)}`}>{DAY.format(at)}</time>
 }
 
-/** `Why?` after the badge: opens `Dependencies` at this card (`open`), else shows or hides its reason inline. */
+/** A Queued badge with a served reason is the control: it opens `Dependencies` at this card (`open`), else shows or
+ * hides its reason inline. */
 export interface WhyLink { reason: ReactNode; open: (() => void) | null }
 
-interface WhyProps { title: string; why: WhyLink; shown: boolean; id: string; onToggle: () => void }
+interface WhyProps { why: WhyLink; shown: boolean; id: string; onToggle: () => void }
 
-const WhyButton = ({ title, why, shown, id, onToggle }: WhyProps) =>
-  <button type="button" className="fc2-link fc2-urow-why" data-action="why" aria-label={`Why is ${title} queued?`}
-    aria-expanded={why.open === null ? (shown ? 'true' : 'false') : undefined} aria-controls={why.open === null && shown ? id : undefined}
-    onClick={why.open ?? onToggle}>{'Why?'}</button>
+interface BadgeProps { badge: string; tone: string | undefined; line: string; why: WhyProps | null }
+
+/** The served badge word; with a served reason a button named `<badge> — why?` (no separate `Why?` word). */
+function Badge({ badge, tone, line, why }: BadgeProps) {
+  if (why === null) return <span className="fc2-urow-badge" data-tone={tone} title={line || undefined}>{badge}</span>
+  return <button type="button" className="fc2-link fc2-urow-badge" data-tone={tone} data-action="why" aria-label={`${badge} \u2014 why?`}
+    title={line || undefined} aria-expanded={why.why.open === null ? (why.shown ? 'true' : 'false') : undefined}
+    aria-controls={why.why.open === null && why.shown ? why.id : undefined} onClick={why.why.open ?? why.onToggle}>{badge}</button>
+}
 
 interface Line2Props { ctx: PluginContext; unit: UnitSummaryV2; taxonomy: TaxonomyResponse | null; href: string; current: boolean; why: WhyProps | null }
 
-/** Line 2, on every unit: the four-stage spine, the served badge word (`Why?` after it with a served reason), the
- * change and the served merge date, then the unit's open-in-dashboard icon at its right (a closed unit's too). */
+/** Line 2, on every unit: the four-stage spine, the served badge word (the reason's control with a served reason),
+ * the change and the served merge date, then the unit's open-in-dashboard icon at its right (a closed unit's too). */
 function Line2({ ctx, unit, taxonomy, href, current, why }: Line2Props) {
   const badge = text(unit.badge)
-  const line = text(unit.status_line)
   return <div className="fc2-urow-sub">
     <span key="m" className="fc2-urow-meta">
       <Spine key="s" states={unit.spine} labels={stageLabels(taxonomy)} />
-      {badge === '' ? null : <span key="b" className="fc2-urow-badge" data-tone={unit.tone ?? undefined} title={line || undefined}>{badge}</span>}
-      {why === null ? null : <WhyButton key="w" {...why} />}
+      {badge === '' ? null : <Badge key="b" badge={badge} tone={unit.tone ?? undefined} line={text(unit.status_line)} why={why} />}
       {unit.change ? <ChangeRef key="c" ctx={ctx} change={unit.change} title={unit.title} /> : null}
       <MergedOn key="d" ms={unit.change?.merged_ms} />
     </span>
@@ -132,11 +135,11 @@ export interface UnitRowProps {
   focus: unknown
   /** Changed and truthy (a dependency link to this card): the row scrolls into view and takes focus. */
   jump: unknown
-  /** Changed and truthy (its `Why?` opened `Dependencies`): the card scrolls into view, highlighted while set. */
+  /** Changed and truthy (its Queued badge opened `Dependencies`): the card scrolls into view, highlighted while set. */
   lit: unknown
   /** The open `Dependencies` row's lines for this card, under line 2 and before its tray; null without. */
   deps: ReactNode
-  /** `Why?` with a served reason; null without. */
+  /** The Queued badge's reason control with a served reason; null without. */
   why: WhyLink | null
 }
 
@@ -150,14 +153,14 @@ const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageD
   }
 }
 
-/** The reason `Why?` shows inline (no `Dependencies` row to open), while shown. */
+/** The reason the badge shows inline (no `Dependencies` row to open), while shown. */
 const WhyReason = ({ why }: { why: WhyProps | null }) => (why?.shown ? <div className="fc2-dep" id={why.id}>{why.why.reason}</div> : null)
 
-/** The card's `Why?`: with no `Dependencies` row to open, it shows or hides the reason inline (this card only). */
+/** The card's badge control: with no `Dependencies` row to open, it shows or hides the reason inline (this card only). */
 function useWhy(p: UnitRowProps): WhyProps | null {
   const [shown, setShown] = useState(false)
   if (p.why === null) return null
-  return { title: p.unit.title, why: p.why, shown: p.why.open === null && shown, id: domId('uw', p.workstream, p.unit.key), onToggle: () => setShown(!shown) }
+  return { why: p.why, shown: p.why.open === null && shown, id: domId('uw', p.workstream, p.unit.key), onToggle: () => setShown(!shown) }
 }
 
 /**
