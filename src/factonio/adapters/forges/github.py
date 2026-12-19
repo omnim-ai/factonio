@@ -16,6 +16,7 @@ from ...foundation.git_cli import run_gh
 from ...foundation.ports import (
     ChangeCheck,
     ChangeId,
+    ChangeMerge,
     ChangeState,
     ChangeSummary,
     CloseChangeReq,
@@ -46,6 +47,7 @@ from .common import (
     close_outcome,
     command_error,
     dict_field,
+    full_sha_or_none,
     json_list,
     json_object,
     json_output,
@@ -66,6 +68,7 @@ _THREADS_QUERY = (
 )
 _VIEW_FIELDS = "number,state,isDraft,headRefOid,headRefName,baseRefName,mergeable,reviewDecision,statusCheckRollup,url"
 _SUMMARY_FIELDS = "number,headRefName,baseRefName,headRefOid,title,url,isDraft"
+_MERGE_FIELDS = "number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergedAt,mergeCommit,url"
 _STATES = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}
 _MERGEABLE = {"MERGEABLE": True, "CONFLICTING": False}
 _REVIEW_DECISIONS = {"APPROVED": True, "CHANGES_REQUESTED": False, "REVIEW_REQUIRED": False}
@@ -108,6 +111,23 @@ def _head_sha(value: Any, what: str) -> str:
         return validate_full_sha(value, what)
     except ValueError as exc:
         raise ForgeError(str(exc)) from None
+
+
+def merge_from_view(data: Mapping[str, Any]) -> ChangeMerge:
+    """A `ChangeMerge` from ``gh pr view`` fields: ``mergedAt`` and ``mergeCommit.oid`` stay ``None`` unless the PR is
+    MERGED and the forge names them; a non-boolean ``isCrossRepository`` is unknown."""
+    state = _STATES.get(text_field(data, "state"))
+    if state is None:
+        raise ForgeError(f"gh pr view returned an unknown state {data.get('state')!r}")
+    merged = state == "merged"
+    cross = data.get("isCrossRepository")
+    return ChangeMerge(
+        change_id=validate_change_id(data.get("number")), state=state, head_branch=text_field(data, "headRefName"),
+        base_branch=text_field(data, "baseRefName"), head_sha=full_sha_or_none(data.get("headRefOid")) or "",
+        merged_at=(text_field(data, "mergedAt") or None) if merged else None,
+        merge_sha=full_sha_or_none(dict_field(data, "mergeCommit").get("oid")) if merged else None,
+        is_cross_repository=cross if isinstance(cross, bool) else None, url=text_field(data, "url") or None,
+    )
 
 
 def _summary(data: Mapping[str, Any]) -> ChangeSummary:
@@ -218,6 +238,13 @@ class GitHubForgeAdapter:
             review_threads=self._review_threads(repo, int(number)),
             url=text_field(data, "url") or self.change_url(repo, number),
         )
+
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+        number = validate_change_id(change_id)
+        found = merge_from_view(self._pr_view(repo, str(number), _MERGE_FIELDS))
+        if found.change_id != number:
+            raise ForgeError(f"gh pr view returned #{found.change_id}, not #{number}")
+        return found
 
     def _review_threads(self, repo: RepoIdentity, number: int) -> tuple[ReviewThread, ...]:
         owner, name = repo.path.split("/", 1)

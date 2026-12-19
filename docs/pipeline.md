@@ -42,7 +42,8 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 - Both policies default to `ask`. A `pre_tool_call` hook blocks `factonio_land_change` / `factonio_publish_change` in the `factonio` worker profile and unattended, YOLO or approvals-off sessions.
 - Elsewhere it asks you to approve the exact call (`head_sha` included). Only approval, never a denial or timeout, authorizes it.
 - Keep forge branch protection on.
-- **Stacked Changes:** a Build Card can stack on a parent Change (`base_branch` / `stack_parent_change_id`). After the parent lands, `factonio_restack_change` / `hermes factonio restack-change` rebase the children in a throwaway Worktree and report `git patch-id` Verdict continuity.
+- **Stacked Changes:** a Build Card can stack on a parent Change (`base_branch` / `stack_parent_change_id`). After the parent lands, `factonio_restack_change` / `hermes factonio restack-change` rebase the open children in a throwaway Worktree and report `git patch-id` Verdict continuity.
+- **Absorbed children:** a child the forge already merged into the parent's branch has nothing left to restack. The parent may land on the default branch with its own Verify passed at the exact landed head. That landing then settles each tracked direct child that the forge merged into the parent branch no later, with its merge commit in that head. One `land_change` row (`result: merged`, `absorbed: true`) names the parent landing decision, both Changes, the child merge commit and the parent head. The child's Unit then reads Merged. A child merged later, into another branch, with its merge missing from the landed head, or whose proof cannot be read, stays unsettled and still blocks Done. Nothing else changes: the parent landing stands, and no child Verify, review or branch deletion is claimed.
 
 ## Needs you: blocking items only
 
