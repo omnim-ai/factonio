@@ -39,7 +39,7 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 
 ### Two-stage Verify: Mechanical Verification, then AI Verification (§4.1)
 
-**Mechanical Verification (zero-LLM)** runs synchronously inside `factonio_spawn_verify` before any Verify Card exists. It spawns no Kanban Card, no daemon and no model call:
+**Mechanical Verification (zero-LLM)** runs inside `factonio_spawn_verify`'s Verify run before any Verify Card exists. It spawns no Kanban Card and no model call. When it outlasts the call's short wait, the call returns `state: "running"` with a `run_id` and the run continues on its own: it records the receipt and, on pass, creates the Cards exactly as a quick run does. `factonio_status(verify_run_id=<run_id>)` reads its recorded outcome from any session; a run whose executor stopped before recording one reads as `fail`, never `pass`. `hermes factonio verify` waits for the outcome:
 
 1. **Remote CI pre-gate** (published PRs only), decided by the pure `formal_verification.evaluate_ci_pre_gate` from the resolved `gate_verify_on_ci` policy (call override -> per-Repository `gate_verify_on_ci` -> global `default_gate_verify_on_ci`, default `auto`; invalid or corrupt values fail closed):
 

@@ -31,6 +31,7 @@ from .panel_parts.stamps import (
 )
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
+    scrub_public,
     PAUSE_HOLD_KEY_PREFIX,
     PAUSE_WORKSTREAM_DECISION,
     RESUME_WORKSTREAM_DECISION,
@@ -497,6 +498,124 @@ def round_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
     return {"action": "reuse", "row": active[0]}
 
 
+# --- Verify runs (#580) ---------------------------------------------------------------------------------------------
+# A Verify run is one attempt of `spawn_verification_pair` behind an opaque ``run_id``. Its state is decided from the
+# recorded run, whether its executor still holds the run's ownership lock, and the evidence its outcome names, never
+# from elapsed time: ``running`` only while the executor is alive and nothing is recorded, ``pass`` only for a recorded
+# successful outcome whose Mechanical Verification receipt, round record and Cards all exist, else ``fail`` with safe
+# ``public_errors``. The shell is `orchestrator.verify_run`.
+RUN_STATES = ("running", "pass", "fail")
+_RUN_ID = re.compile(r"vr_[0-9a-f]{20}")
+# The public projection of a recorded outcome: what `factonio_spawn_verify` already returns, without private paths,
+# receipt bodies or raw check data.
+RUN_PUBLIC_FIELDS = (
+    "workstream", "repo", "pr_number", "branch", "base_branch", "head_sha", "unit", "rigor", "mechanical_only",
+    "mechanical_verify_status", "mechanical_verify_decision_id", "mechanical_verify_reasons", "mechanical_verify",
+    "blocked_by", "error", "spawned_cards", "verify_code_task_id", "verify_behavior_task_id", "blackbox_card_id",
+    "blackbox_mode", "panel", "specialists", "specialist_cards", "round_reused",
+)
+UNKNOWN_RUN = "no Verify run with this id is recorded on this board"
+STOPPED_RUN = "the Verify run stopped before recording an outcome; it did not pass"
+
+
+def parse_run_id(value: Any) -> Optional[str]:
+    """``value`` when it is an issued run id (``vr_`` + 20 lowercase hex digits), else ``None``."""
+    return value if isinstance(value, str) and _RUN_ID.fullmatch(value) else None
+
+
+def run_identity(facts: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """The identity equivalent requests share before Mechanical Verification: #583's `round_identity` of the raw
+    request ``facts`` in its own ``verify_run`` scope (``None`` without a full head, a target or a base, so an
+    unpinned request never joins another)."""
+    return round_identity({**facts, "scope": "verify_run"})
+
+
+def run_joinable(record: Any, key: Optional[str], *, owner_alive: bool) -> bool:
+    """Whether a request with identity ``key`` joins the recorded run: same key, no outcome yet, executor alive."""
+    return (key is not None and isinstance(record, Mapping) and record.get("identity_key") == key
+            and record.get("outcome") is None and owner_alive)
+
+
+def _run_strings(value: Any) -> list[str]:
+    return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
+
+
+def outcome_card_ids(result: Mapping[str, Any]) -> list[str]:
+    """Every Card a recorded outcome names: built-in lanes first, then specialist reviewers."""
+    return _run_strings(result.get("spawned_cards")) + _run_strings(result.get("specialist_cards"))
+
+
+def run_mechanical_status(result: Mapping[str, Any]) -> Any:
+    """The outcome's ``mechanical_verify_status``: a blocked or ``mechanical_only`` result carries its gate's own
+    ``status`` beside the gate's receipt instead."""
+    if "mechanical_verify_status" in result:
+        return result["mechanical_verify_status"]
+    return result.get("status") if "mechanical_verify_receipt" in result else None
+
+
+def _run_evidence_problems(result: Mapping[str, Any], evidence: Mapping[str, Any]) -> list[str]:
+    """Why a recorded successful outcome is not proven by the stores (empty when it is). ``evidence``: ``receipt``
+    (the ``mechanical_verify`` row the outcome names, or ``None``), ``round_recorded`` (a ``spawn_verify`` row names
+    its Code Check Card) and ``cards`` (the named Card ids present on the board)."""
+    if evidence.get("unreadable"):
+        return ["the recorded Verify outcome cannot be checked: its Decision Trail or board is unreadable"]
+    problems = []
+    status, decision = run_mechanical_status(result), result.get("mechanical_verify_decision_id")
+    receipt = evidence.get("receipt")
+    if decision:
+        row: Mapping[str, Any] = receipt if isinstance(receipt, Mapping) else {}
+        raw = row.get("evidence")
+        row_evidence: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+        if row.get("decision") != "mechanical_verify" or row.get("result") != status:
+            problems.append("its Mechanical Verification receipt is missing or disagrees")
+        elif result.get("head_sha") and row_evidence.get("head_sha") != result.get("head_sha"):
+            problems.append("its Mechanical Verification receipt is pinned to another head")
+    elif status == "pass":
+        problems.append("its Mechanical Verification pass names no receipt")
+    present = set(_run_strings(evidence.get("cards")))
+    missing = [i for i in outcome_card_ids(result) if i not in present]
+    if missing:
+        problems.append(f"its Cards are missing from the board: {', '.join(missing)}")
+    if result.get("mechanical_only") is not True:
+        if not _run_strings(result.get("spawned_cards")):
+            problems.append("it records no review Cards")
+        elif evidence.get("round_recorded") is not True:
+            problems.append("its round has no spawn_verify record")
+    return [f"the recorded Verify outcome is not proven: {p}" for p in problems]
+
+
+def _run_failure(result: Mapping[str, Any], problems: list[str]) -> list[str]:
+    for candidate in (result.get("public_errors"), problems, result.get("mechanical_verify_reasons"),
+                      [result.get("error")]):
+        errors = _run_strings(candidate)
+        if errors:
+            return [str(scrub_public(e)) for e in errors]
+    return ["the Verify run did not pass"]
+
+
+def run_state(run_id: str, record: Any, *, owner_alive: bool, evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """The public state of run ``run_id``: ``{ok, state, run_id}`` plus, once an outcome is recorded, its
+    `RUN_PUBLIC_FIELDS`; ``fail`` always carries nonempty ``public_errors``. ``record`` is the stored run (``None`` when
+    absent or unreadable), ``owner_alive`` whether its executor still holds the run's ownership lock, ``evidence``
+    the facts `_run_evidence_problems` checks (read only for a successful outcome)."""
+    if not isinstance(record, Mapping) or record.get("run_id") != run_id:
+        return {"ok": False, "state": "fail", "run_id": run_id, "public_errors": [UNKNOWN_RUN]}
+    outcome = record.get("outcome")
+    if outcome is None:
+        if owner_alive:
+            return {"ok": False, "state": "running", "run_id": run_id}
+        return {"ok": False, "state": "fail", "run_id": run_id, "public_errors": [STOPPED_RUN]}
+    result = outcome.get("result") if isinstance(outcome, Mapping) else None
+    if not isinstance(result, Mapping):
+        return {"ok": False, "state": "fail", "run_id": run_id, "public_errors": [UNKNOWN_RUN]}
+    fields = scrub_public({**{k: result[k] for k in RUN_PUBLIC_FIELDS if k in result},
+                           "mechanical_verify_status": run_mechanical_status(result)})
+    problems = _run_evidence_problems(result, evidence) if result.get("ok") is True else []
+    if result.get("ok") is True and not problems:
+        return {**fields, "ok": True, "state": "pass", "run_id": run_id}
+    return {**fields, "ok": False, "state": "fail", "run_id": run_id, "public_errors": _run_failure(result, problems)}
+
+
 def _text(value: Any) -> Optional[str]:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
@@ -779,6 +898,8 @@ __all__ = [
     "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key", "ROUND_IDENTITY_FIELD", "round_decision", "round_identity",
     "card_facts", "pinned_base_sha",
+    "RUN_PUBLIC_FIELDS", "RUN_STATES", "STOPPED_RUN", "UNKNOWN_RUN", "outcome_card_ids", "parse_run_id",
+    "run_identity", "run_joinable", "run_mechanical_status", "run_state",
 ]
 
 

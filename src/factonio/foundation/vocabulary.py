@@ -829,6 +829,12 @@ def scrub_loosening_hints(why: str, fallback: str) -> str:
     return "; ".join(kept) or fallback
 
 
+def refusal_fields(exc: Any) -> dict[str, Any]:
+    """``workstream`` and ``blocked_by`` of a structured refusal (``state_unknown``), else nothing."""
+    blocked_by = getattr(exc, "blocked_by", None)
+    return {"workstream": getattr(exc, "workstream", None), "blocked_by": blocked_by} if blocked_by else {}
+
+
 class StateUnknown(Exception):
     """``state_unknown``: a store (the board or the Decision Trail) or a Workstream's history cannot be established, so
     nothing was created or decided. Every surface renders it as ``{ok: false, workstream, blocked_by: "state_unknown",

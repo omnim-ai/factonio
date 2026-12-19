@@ -846,8 +846,9 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
                                       "fast_path": _eligible_fast_path()})
             self.assertEqual((res["blackbox_mode"], _task_count()), ("mechanical_only", 1))
             for bad in ({**_eligible_fast_path(), "surprise": 1}, ["enabled"], "yes"):
-                with self.assertRaises(ValueError):
-                    _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 6, "fast_path": bad})
+                refused = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 6, "fast_path": bad})
+                self.assertEqual((refused["ok"], refused["state"]), (False, "fail"), refused)
+                self.assertIn("fast_path", refused["error"])
             self.assertEqual(_task_count(), 1)
             weak = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 7,
                                        "fast_path": _eligible_fast_path(enabled="true")})

@@ -8,17 +8,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from ..foundation.vocabulary import REASONING_EFFORT_LEVELS
+from ..foundation.vocabulary import REASONING_EFFORT_LEVELS, refusal_fields
 
 
 def json_ok(payload: dict[str, Any]) -> str:
     return json.dumps(payload, default=str)
-
-
-def refusal_fields(exc: Any) -> dict[str, Any]:
-    """``workstream`` and ``blocked_by`` of a structured refusal (``state_unknown``), else nothing."""
-    blocked_by = getattr(exc, "blocked_by", None)
-    return {"workstream": getattr(exc, "workstream", None), "blocked_by": blocked_by} if blocked_by else {}
 
 
 def json_err(exc: Exception) -> str:

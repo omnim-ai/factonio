@@ -21,13 +21,13 @@ from ..orchestrator import (
     WORKSTREAM_MODES,
     evaluate_verification_panel,
     spawn_design_card,
-    spawn_verification_pair,
     start_workstream,
     workstream_status,
 )
+from ..orchestrator.verify_run import verify_run_status, spawn_verify_run
 from ..orchestrator.workstream_done import mark_workstream_done
 from ..repos import AGENT_EDITABLE_REPO_FIELDS, add_repo, owner_only_fields_error, update_repo
-from ..foundation.vocabulary import FORGE_IDS
+from ..foundation.vocabulary import FORGE_IDS, refusal_fields, scrub_public
 from .agent_tools_common import (
     ALLOW_CLOSED_SCHEMA,
     GATE_VERIFY_ON_CI_HELP,
@@ -264,24 +264,29 @@ SPAWN_DESIGN_TOOL = ToolSpec(
 
 def tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # Target fields pass through raw so spawn_verification_pair fails closed on bad input.
-    return spawn_verification_pair(
-        str(args["repo"]),
-        str(args["workstream"]),
-        args.get("change_id"),
-        branch=args.get("branch"),
-        base_branch=args.get("base_branch"),
-        impl_card_id=args.get("impl_card_id"),
-        head_sha=args.get("head_sha"),
-        run_hint=args.get("run_hint"),
-        rigor=args.get("rigor") or None,
-        panel_models=args.get("panel_models") or None,
-        session_id=kwargs.get("session_id"),
-        fast_path=args.get("fast_path"),
-        gate_verify_on_ci=args.get("gate_verify_on_ci"),
-        mechanical_only=strict_bool(args.get("mechanical_only", False), "mechanical_only"),
-        has_ui=args.get("has_ui"),
-        **passthrough(args, "unit"),
-    )
+    try:
+        request = dict(
+            repo_spec=str(args["repo"]),
+            workstream=str(args["workstream"]),
+            pr_number=args.get("change_id"),
+            branch=args.get("branch"),
+            base_branch=args.get("base_branch"),
+            impl_card_id=args.get("impl_card_id"),
+            head_sha=args.get("head_sha"),
+            run_hint=args.get("run_hint"),
+            rigor=args.get("rigor") or None,
+            panel_models=args.get("panel_models") or None,
+            session_id=kwargs.get("session_id"),
+            fast_path=args.get("fast_path"),
+            gate_verify_on_ci=args.get("gate_verify_on_ci"),
+            mechanical_only=strict_bool(args.get("mechanical_only", False), "mechanical_only"),
+            has_ui=args.get("has_ui"),
+            **passthrough(args, "unit"),
+        )
+        return spawn_verify_run(request, session_id=kwargs.get("session_id"))
+    except Exception as exc:  # no run was started: still a definite, safe failure
+        return {"ok": False, "state": "fail", **refusal_fields(exc), "error": str(exc),
+                "public_errors": [str(scrub_public(str(exc)))]}
 
 
 _HOOK_EVIDENCE_ITEMS: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}}}
@@ -331,7 +336,10 @@ SPAWN_VERIFY_TOOL = ToolSpec(
         "(blackbox_mode: mechanical_only). The zero-LLM Mechanical Verification always runs (or reuses a "
         "passing head_sha-pinned mechanical_verify receipt) first: on fail or pending it spawns zero Cards "
         "(blocked_by: mechanical_verification); on pass it derives the earned fast path from the receipt and stamps it "
-        "on every Card. mechanical_only=true runs the Mechanical Verification without spawning Cards."
+        "on every Card. mechanical_only=true runs the Mechanical Verification without spawning Cards. Every reply "
+        "has state: pass (ok: true), fail (public_errors) or, when the run outlasts this call's short wait, running "
+        "with a run_id; the run continues on its own and factonio_status(verify_run_id=run_id) reads its outcome. An "
+        "equivalent request while it runs returns the same run_id."
     ),
     parameters={
         "type": "object",
@@ -524,6 +532,11 @@ EVALUATE_ARENA_TOOL = ToolSpec(
 
 
 def tool_status(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    if "verify_run_id" in args:
+        if any(args.get(k) is not None for k in ("workstream", "repo", "all")):
+            return {"ok": False, "state": "fail", "run_id": None,
+                    "public_errors": ["verify_run_id is read alone: drop workstream, repo and all"]}
+        return verify_run_status(args["verify_run_id"])
     res = workstream_status(
         workstream=args.get("workstream"),
         # An explicit workstream inspects that workstream from any chat; the session scope applies otherwise.
@@ -540,7 +553,8 @@ STATUS_TOOL = ToolSpec(
     name="factonio_status",
     description=(
         "Inspect active Factonio Workstream Cards, Phase progress, registered Repositories, "
-        "and resolved per-Phase provider/model assignments."
+        "and resolved per-Phase provider/model assignments. verify_run_id (alone) instead reads one Verify run "
+        "returned by factonio_spawn_verify: state running, pass (its receipt and Card ids) or fail (public_errors)."
     ),
     parameters={
         "type": "object",
@@ -548,6 +562,8 @@ STATUS_TOOL = ToolSpec(
             "workstream": {"type": "string", "description": "Optional workstream filter."},
             "repo": {"type": "string", "description": "Optional Repository slug to inspect per-Repository model overrides."},
             "all": {"type": "boolean", "default": False, "description": "Include Cards from all sessions."},
+            "verify_run_id": {"type": "string",
+                              "description": "A run_id from factonio_spawn_verify: read that Verify run only."},
         },
     },
     handler=tool_status,

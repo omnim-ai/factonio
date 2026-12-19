@@ -1379,7 +1379,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "workstream_modes", "workstream_done", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge",
               "findings_ledger", "verify_reports", "retry_limit", "non_code_findings", "verify_round_reuse",
-              "verify_round_reuse_cases"),
+              "verify_round_reuse_cases", "spawn_verify_wait", "verify_run"),
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy",
               "owner_release_workflows", "verify_fixture"),

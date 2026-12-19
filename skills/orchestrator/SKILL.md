@@ -23,8 +23,8 @@ license: MIT
 
 1. Confirm registration with `factonio_status` (else `factonio_add_repo`). Clarify only ambiguous scope.
    - **"No is an acceptable answer":** push back with evidence and an alternative on an unsafe, solved, or not-worth-it request.
-2. Change `merge_method`, `max_retries`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` (Build opens the PR) or `ask` (local-only until the user approves, §4b).
-3. Modes: **Feature (`mode="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`mode="bug"`):** diagnosis first; **Quick (`mode="quick"`):** Build first; **Refactor (`mode="refactor"`):** characterization tests, zero drift; **Performance (`mode="perf"`):** baseline, target, benchmark (`benchmark-checklist`); **Investigation (`mode="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> '<request>' --mode investigate`).
+2. Change `merge_method`, `max_retries`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`. Policy fields are owner-only (`hermes factonio update --publish-policy ask` or the Dashboard). `publish_policy` is `auto` (Build opens the PR) or `ask` (local-only until the user approves, §4b).
+3. Modes: **Feature (`mode="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`mode="bug"`):** diagnosis first; **Quick (`mode="quick"`):** Build first; **Refactor (`mode="refactor"`):** characterization tests, zero drift; **Performance (`mode="perf"`):** baseline, target, benchmark (`benchmark-checklist`); **Investigation (`mode="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start --mode investigate`).
 4. For an Escaped Regression, pass `escaped_from="<verify_card_id>"` to `factonio_start` (Define then owes a `Verification Gap Analysis`).
 
 ### 1b. Optional Arena (Contested Specifications or Designs)
@@ -45,9 +45,10 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 ### 4. Isolated Parallel Verify
 
-1. For a finished Change, call `factonio_spawn_verify(repo, workstream, change_id, impl_card_id, head_sha, unit)`. Two stages:
-   - **Mechanical Verification (zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `mechanical_verify` receipt in `trail.db`. `fail` / `pending` fails fast with zero cards: route `public_errors` to a Retry. `holdout/` is never executed.
+1. For a finished Change, call `factonio_spawn_verify(repo, workstream, change_id, impl_card_id, head_sha, unit)`:
+   - **Mechanical Verification (zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `mechanical_verify` receipt. `fail` / `pending` fails fast with zero cards: route `public_errors` to a Retry. `holdout/` is never executed.
    - **AI Verification:** `factonio:verify-code` (Code Check: `spec.md` + diff, never `holdout/`) and `factonio:verify-behavior` (Behavior Check, Exploratory Checks only: artifact + acceptance + `holdout/`, never source); neither repeats Mechanical Verification checks.
+   - **Outcome:** follow `running` via `factonio_status(verify_run_id=...)`; `pending`: CI not done.
 2. `.factonio/verify.md` is Behavior Check's playbook and Build's contract, never Code Check's. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh on `severity: stale`.
    - **Formal upkeep:** on `stale_formal_specs`, run `factonio:verify-formal` upkeep before trusting it.
    - **Earned fast path:** derived from the passing receipt (or explicit `fast_path`) by `evaluate_verification_fast_path`; Mechanical Checks always run, only a clean pass skips Behavior Check.
@@ -82,7 +83,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
      - **Merge-result check on disjoint drift:** test it when trunk touched used APIs.
 5. **Stacked Changes:** land the parent, then `factonio_restack_change(repo, parent_change_id=...)`. Gate stacks with `factonio_change_gate(repo, stack_change_ids=[...])` (CLI `--stack 12,13,14`) and merge only the bottom of `contiguous_ready_run`; `allow_stacked_merge: true` only for a deliberate, logged parent-branch merge.
 6. `merge_policy` `auto` calls `factonio_land_change(repo, change_id, expected_head_sha=...)` after both passes; `ask` presents Change, checks, Verdicts, limits, then needs one-shot user approval of that Change and `head_sha` (or `hermes factonio land-change`). Owner `hermes factonio countersign` lets it land a rejected round; agents never countersign.
-7. **Land refusals:** a deferred kind: wait for CI or clear review state; a missing, unreadable or corrupt `kanban.db` / `trail.db`: restore it, never recreate it empty (it erases Verify evidence).
+7. **Land refusals:** a deferred kind: wait for CI or clear review state; a missing, unreadable or corrupt `kanban.db` / `trail.db`: restore it, never recreate it empty.
 8. **Live merge readback:** report merged only on live `MERGED`, `queued` as queued, and `local_synced`.
 
 ## Decision Trail (Show Your Work)
@@ -93,7 +94,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 ## Human Handoffs (Ketchup)
 
-When stopping for a user decision (`publish_policy: ask`, `merge_policy: ask`, `inconclusive`, escalations): 1. **Plain language first**; 2. **Visuals before prose**; 3. **Self-contained**; 4. **One recommendation**; 5. **Evidence and risk**, leading with the **Attention** list; 6. **Exact ask** (e.g. "Reply `merge` or `hold`").
+When stopping for a user decision (`publish_policy: ask`, `merge_policy: ask`, `inconclusive`, escalations): 1. **Plain language first**; 2. **Visuals before prose**; 3. **Self-contained**; 4. **One recommendation**; 5. **Evidence and risk**, leading with the **Attention** list; 6. **Exact ask**.
 
 ## Error Handling
 

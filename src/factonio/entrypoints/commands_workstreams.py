@@ -13,10 +13,10 @@ from ..orchestrator import (
     WORKSTREAM_MODES,
     pause_workstream,
     resume_workstream,
-    spawn_verification_pair,
     start_workstream,
     workstream_status,
 )
+from ..orchestrator.verify_run import run_verify, verify_run_status
 from ..orchestrator.workstream_done import mark_workstream_done
 from ..repos import (
     RepoNotFoundError,
@@ -191,7 +191,11 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def build_status_parser(p: Any) -> Any:
-    p.add_argument("--workstream", default=None, help="Filter by Workstream.")
+    target = p.add_mutually_exclusive_group()
+    target.add_argument("--workstream", default=None, help="Filter by Workstream.")
+    target.add_argument("--verify-run-id", default=None,
+                        help="Read one Verify run (run_id from factonio_spawn_verify): running, pass or fail. "
+                             "Exit 0 only on pass.")
     return p
 
 
@@ -250,7 +254,24 @@ def _print_status(res: dict[str, Any]) -> None:
         print(line)
 
 
+def _handle_verify_run(run_id: str, as_json: bool) -> None:
+    res = verify_run_status(run_id)
+    if as_json:
+        emit_json(res)
+    else:
+        print(f"Verify run {res.get('run_id') or '(invalid id)'}: {res['state']}")
+        cards = res.get("spawned_cards") or []
+        if cards:
+            print("Cards: " + ", ".join(cards + list(res.get("specialist_cards") or [])))
+        for error in res.get("public_errors") or []:
+            print(f"  - {error}")
+    exit_unless(res["ok"])
+
+
 def handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    if getattr(args, "verify_run_id", None) is not None:
+        _handle_verify_run(args.verify_run_id, as_json)
+        return
     res = workstream_status(workstream=args.workstream)
     if as_json:
         emit_json(res)
@@ -317,12 +338,12 @@ def _print_round(res: dict[str, Any]) -> None:
 
 def handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
     try:
-        res = spawn_verification_pair(
-            args.repo, args.workstream, args.pr_number, branch=args.branch, base_branch=args.base_branch,
-            head_sha=args.head_sha, impl_card_id=args.impl_card_id, run_hint=args.run_hint, rigor=args.rigor,
-            gate_verify_on_ci=args.gate_verify_on_ci, mechanical_only=bool(args.mechanical_only),
-            has_ui=args.has_ui, unit=getattr(args, "unit", None),
-        )
+        res = run_verify(dict(
+            repo_spec=args.repo, workstream=args.workstream, pr_number=args.pr_number, branch=args.branch,
+            base_branch=args.base_branch, head_sha=args.head_sha, impl_card_id=args.impl_card_id,
+            run_hint=args.run_hint, rigor=args.rigor, gate_verify_on_ci=args.gate_verify_on_ci,
+            mechanical_only=bool(args.mechanical_only), has_ui=args.has_ui, unit=getattr(args, "unit", None),
+        ))
     except ValueError as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
