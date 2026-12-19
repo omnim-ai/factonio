@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -33,12 +33,13 @@ TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
 UNIT_STAMP = "- Unit: `api-guards`\n"
 
 
-def _register(home: Path, **kw: Any) -> Path:
+def _register(home: Path, *, specs: tuple[str, ...] = (), **kw: Any) -> Path:
     from factonio.repos import add_repo
 
     local = home / "dev" / "svc"
     (local / ".git").mkdir(parents=True, exist_ok=True)
     add_repo(REPO, local_path=str(local), clone=False, inspect_remote=False, **kw)
+    write_spec(*specs)
     return local
 
 
@@ -390,7 +391,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
         from factonio.verification.panel import parse_unit_slug
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, specs=(WS,))
             pr = spawn_verification_pair(REPO, WS, 5, unit="API-Guards")
             local = spawn_verification_pair(REPO, WS, branch="feat/x", head_sha=SHA, unit="api-guards")
             for res in (pr, local):
@@ -399,6 +400,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
                 self._assert_stamped(ids)
                 self.assertEqual({parse_unit_slug(_tasks()[t]["body"]) for t in ids}, {"api-guards"})
             self.assertEqual([r["evidence"]["unit"] for r in _rows("spawn_verify")], ["api-guards", "api-guards"])
+            write_spec("acme-svc-plain")
             plain = spawn_verification_pair(REPO, "acme-svc-plain", 6)
             self.assertNotIn("unit", plain)
             self.assertNotIn("- Unit:", _tasks()[plain["verify_code_task_id"]]["body"])
@@ -408,7 +410,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
         from factonio.orchestrator import spawn_verification_pair
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, specs=(WS,))
             for target in ({"pr_number": 5}, {"branch": "feat/x", "head_sha": SHA}):
                 res = spawn_verification_pair(REPO, WS, rigor="high", panel_models=TWO_VENDORS, unit="api-guards",
                                               **target)
@@ -488,7 +490,7 @@ class TestToolsAndCli(unittest.TestCase):
             return json.loads(tools[name]["handler"](args))
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, max_retries=1)
+            _register(home, max_retries=1, specs=(WS,))
             ok = call("factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="Do", unit="api-guards")
             self.assertEqual(ok["unit"], "api-guards")
             n = len(_tasks())
@@ -585,7 +587,7 @@ class TestUnitStampConflicts(unittest.TestCase):
         from factonio import orchestrator
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, specs=(WS,))
             with mock.patch.object(orchestrator, "_format_impl_verification_contract",
                                    return_value="- Unit: `other`\n"), \
                     mock.patch("factonio.repos.seed_stacked_branch") as seed:
@@ -852,6 +854,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
 
         ids = {"define": start_workstream(REPO, "Plan it")["task_id"],
                "build": spawn_build_card(REPO, WS, "Unit A", "Do A")["task_id"]}
+        write_spec(WS)
         pair = spawn_verification_pair(REPO, WS, 5)
         ids.update(code=pair["verify_code_task_id"], behavior=pair["verify_behavior_task_id"])
         return {phase: _tasks()[tid]["body"] for phase, tid in ids.items()}

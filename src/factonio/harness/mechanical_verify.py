@@ -123,7 +123,7 @@ def _commit_available(root: Path, sha: str) -> bool:
     return facade()._git_ro(root, ["cat-file", "-e", f"{sha}^{{commit}}"]).returncode == 0
 
 
-def _scenarios(holdout_dir: Any, *, unit: Optional[str] = None
+def scenario_inventory(holdout_dir: Any, *, unit: Optional[str] = None
                ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
     """``(scenarios, hidden)`` from a read-only listing (nothing is executed): an absent directory has no
     scenarios (``[]``); an invalid directory, an unresolvable ``unit`` scope (`resolve_holdout_scope`) or a walk error
@@ -925,7 +925,7 @@ def run_mechanical_verify_local(
     validate_timeout(timeout)
     root: Path = resolve_repo(repo_spec)["path"]
     approval_key = resolve_approval_key(repo_spec)
-    scenario_info = _scenarios(holdout_dir, unit=clean_unit)
+    scenario_info = scenario_inventory(holdout_dir, unit=clean_unit)
     scenarios = scenario_info[0]
     is_git = _git_toplevel(root)
     if head_sha is None:

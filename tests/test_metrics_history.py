@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -620,6 +620,7 @@ class TestMilestoneHooks(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            write_spec("t-snap")
             res = spawn_verification_pair("acme/svc", "t-snap", 9, rigor="high", panel_models=TWO_VENDORS)
             pid = res["panel"]["panel_id"]
             pending = evaluate_verification_panel(panel_id=pid)

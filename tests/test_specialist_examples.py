@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 
 EXAMPLES = PLUGIN_ROOT / "docs" / "examples" / "specialist-reviewers"
 FIXTURE = EXAMPLES / "walkthrough-fixture.json"
@@ -217,6 +217,7 @@ class TestSpecialistExampleWalkthrough(unittest.TestCase):
         _git(repo, "checkout", "-q", "-b", case["branch"], "main")
         head = self._commit(repo, case["changes"], case["message"])
         _git(repo, "checkout", "-q", "main")
+        write_spec(WORKSTREAM)
         code, verify = _cli("verify", slug, "--workstream", WORKSTREAM, "--branch", case["branch"],
                             "--head-sha", head, "--json")
         self.assertEqual(code, 0, verify)

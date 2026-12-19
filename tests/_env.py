@@ -142,3 +142,15 @@ def init_land_stores() -> None:
     with connect_closing():
         pass
     init_trail_store()
+
+
+def write_spec(*workstreams: str) -> list[Path]:
+    """Supply each Workstream's `spec.md` in the current HERMES_HOME: Verify refuses a round whose linked Specification
+    is missing, so a fixture requesting a valid round writes the document a Define or direct start would have."""
+    from factonio.config.config import spec_file_path
+
+    paths = [spec_file_path(ws) for ws in workstreams]
+    for path in paths:
+        path.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- The fixture's change behaves.\n",
+                        encoding="utf-8")
+    return paths

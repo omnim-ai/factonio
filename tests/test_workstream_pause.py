@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._harness_fixtures import _commit_all, _git, _make_repo
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -152,6 +152,7 @@ def _register_repo(home: Path) -> tuple[Path, dict[str, Any]]:
 
     repo = _make_repo(home / "dev")
     res = add_repo(local_path=str(repo), clone=False, inspect_remote=False)
+    write_spec(WS)
     return repo, res["repo"]
 
 

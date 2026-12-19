@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
@@ -1210,6 +1210,7 @@ class TestLocalVerifyTargetValidation(unittest.TestCase):
     def test_tool_passes_raw_inputs_and_schema(self):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            write_spec("t-tool")
             tool = _tools()["factonio_spawn_verify"]
             params = tool["schema"]["parameters"]
             self.assertEqual(params["required"], ["repo", "workstream"])
@@ -1241,6 +1242,7 @@ class TestLocalVerifyCards(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo = _register(home, git_repo=True)
+            write_spec("t-loc")
             bootstrap_verify_harness("acme/svc")
             res = spawn_verification_pair(
                 "acme/svc", "t-loc", branch="feat/x", base_branch="develop", head_sha=SHA256,
@@ -1298,6 +1300,7 @@ class TestLocalVerifyCards(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            write_spec("t-pr")
             res = spawn_verification_pair("acme/svc", "t-pr", 5, head_sha=SHA)
             self.assertEqual((res["target_mode"], res["pr_number"], res["branch"], res["base_branch"]), ("pr", 5, None, None))
             diff = _get_task(res["verify_code_task_id"])
@@ -1311,6 +1314,7 @@ class TestLocalVerifyCards(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo = _register(home, git_repo=True)
+            write_spec("t-hl")
             bootstrap_verify_harness("acme/svc")
             with self.assertRaisesRegex(ValueError, "single vendor family"):
                 spawn_verification_pair(
@@ -1372,6 +1376,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             sha = _git(repo, "rev-parse", "HEAD")
             _git(repo, "remote", "add", "origin", str(repo))
             add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+            write_spec("t-sh")
 
             res = spawn_verification_pair("acme/svc", "t-sh", branch=branch, base_branch=base, head_sha=sha)
             diff_body = _get_task(res["verify_code_task_id"]).body
@@ -1467,6 +1472,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            write_spec("t-lp")
             pr_panel = spawn_verification_pair("acme/svc", "t-lp", 9, rigor="high", panel_models=TWO_VENDORS)
             loc = spawn_verification_pair(
                 "acme/svc", "t-lp", branch="feat/x#12", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
@@ -1571,6 +1577,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
+            write_spec("t-sh2")
             loc = spawn_verification_pair(
                 "acme/svc", "t-sh2", branch="feat/x", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
             )

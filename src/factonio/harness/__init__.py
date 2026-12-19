@@ -117,6 +117,7 @@ from .mechanical_checks import (
 )
 from .mechanical_verify import (
     run_mechanical_verify_local as run_mechanical_verify_local,
+    scenario_inventory as scenario_inventory,
 )
 from .prove import (
     bootstrap_verify_harness as bootstrap_verify_harness,

@@ -1,12 +1,15 @@
 """A quick start must supply the document both Verify Cards point to."""
 
 import json
+import os
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 from tests._env import isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _register_repo
-from tests._repo_fixtures import _cli, _get_task
+from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
 
 
 class TestDirectBuildSpec(unittest.TestCase):
@@ -33,6 +36,226 @@ class TestDirectBuildSpec(unittest.TestCase):
             self.assertIsNotNone(at_start, "Quick Verify linked spec.md on both Cards but start created no file")
             self.assertIn(request, at_start)
             self.assertEqual(spec.read_text(encoding="utf-8"), at_start)
+
+
+
+REQUEST = ("Export reports without dropping rows.\n\n## Non-goals\n- No new formats.\n\n```sh\nexport --all\n```\n"
+           "Keep the final line.")
+
+
+def _start(run: Any, request: str, *argv: str) -> dict[str, Any]:
+    code, out, err = run("start", "acme/svc", request, *argv, "--json")
+    assert code == 0, (out, err)
+    return json.loads(out)
+
+
+def _goals(text: str) -> str:
+    """The Specification text between its Goals heading and the next top-level section outside the request fence."""
+    start = text.index("## Goals and acceptance criteria")
+    return text[start:text.index("\n## Provenance", start)]
+
+
+def _verify(run: Any, workstream: str, head: str, *extra: str) -> tuple[int, dict[str, Any]]:
+    code, out, _ = run("verify", "acme/svc", "--workstream", workstream, "--branch", "feat", "--base-branch", "main",
+                       "--head-sha", head, *extra, "--json")
+    return code, json.loads(out)
+
+
+def _green(sha: str) -> Any:
+    def gate(full_repo: str, pr: int, **kw: Any) -> dict[str, Any]:
+        return {"ok": True, "head_sha": sha, "base_branch": "main", "contexts_truncated": False,
+                "checks": {"passed": ["ci"], "failed": [], "pending": []}, "head_rollup_state": "SUCCESS",
+                "approval_gates": [], "review_automation_running": False}
+    return gate
+
+
+class TestDirectSpecAtStart(unittest.TestCase):
+    def test_quick_and_skip_define_record_the_full_request_in_goals(self) -> None:
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, _ = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            run = _cli()
+            for argv in (("--mode", "quick", "--title", "Rows"), ("--skip-define", "--title", "Keep rows")):
+                with self.subTest(argv=argv):
+                    start = _start(run, REQUEST, *argv)
+                    self.assertEqual(start["phase"], "build")
+                    text = Path(start["spec_path"]).read_text(encoding="utf-8")
+                    self.assertIn(REQUEST, _goals(text))
+                    self.assertIn("````text\n", text)  # a fence longer than the request's own
+                    self.assertTrue(_get_task(start["task_id"]).body)
+            define = _start(run, "A Define-led feature.", "--title", "Defined")
+            self.assertEqual(define["phase"], "define")
+            self.assertFalse(Path(define["spec_path"]).exists())  # Define still authors its own Specification
+
+    def test_retry_keeps_an_amendment_and_a_colliding_request_is_refused(self) -> None:
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, _ = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            run = _cli()
+            spec = Path(_start(run, REQUEST, "--mode", "quick", "--title", "Rows")["spec_path"])
+            amended = spec.read_text(encoding="utf-8") + "\n## Amendment\n- Also keep the header row.\n"
+            spec.write_text(amended, encoding="utf-8")
+            _start(run, REQUEST, "--mode", "quick", "--title", "Rows")
+            self.assertEqual(spec.read_text(encoding="utf-8"), amended)
+            before = _task_count()
+            code, out, _ = run("start", "acme/svc", "Something else entirely.", "--mode", "quick", "--title", "Rows",
+                               "--json")
+            self.assertEqual(code, 1)
+            self.assertIn(str(spec), json.loads(out)["error"])
+            self.assertEqual((_task_count(), spec.read_text(encoding="utf-8")), (before, amended))
+
+    def test_failed_write_or_symlink_creates_no_card_and_no_partial_file(self) -> None:
+        from factonio.config.config import run_data_dir
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, _ = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            run = _cli()
+            before = _task_count()
+            with mock.patch("factonio.orchestrator.run_documents.os.link", side_effect=OSError(28, "No space left")):
+                code, out, _ = run("start", "acme/svc", REQUEST, "--mode", "quick", "--title", "Full", "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("could not write", json.loads(out)["error"])
+            self.assertEqual(_task_count(), before)
+            run_dir = run_data_dir("acme-svc-full")
+            self.assertEqual([p.name for p in run_dir.iterdir() if p.name != "holdout"], [])
+
+            outside = home / "outside.md"
+            outside.write_text("unrelated\n", encoding="utf-8")
+            os.symlink(outside, run_data_dir("acme-svc-linked") / "spec.md")
+            code, out, _ = run("start", "acme/svc", REQUEST, "--mode", "quick", "--title", "Linked", "--json")
+            self.assertEqual(code, 1, out)
+            self.assertEqual((_task_count(), outside.read_text(encoding="utf-8")), (before, "unrelated\n"))
+
+
+class TestVerifyLinkPreflight(unittest.TestCase):
+    def test_missing_spec_refuses_every_lane_then_a_restored_one_verifies(self) -> None:
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            run, tools = _cli(), _tools()
+            start = _start(run, REQUEST, "--mode", "quick", "--title", "Rows")
+            spec, ws = Path(start["spec_path"]), start["workstream"]
+            text = spec.read_text(encoding="utf-8")
+            spec.unlink()
+            before = _task_count()
+            code, res = _verify(run, ws, head, "--rigor", "standard")
+            self.assertEqual((code, res["ok"]), (1, False))
+            self.assertIn(str(spec), res["error"])
+            self.assertIn("restore", res["error"])
+            panel = json.loads(tools["factonio_spawn_verify"]["handler"]({
+                "repo": "acme/svc", "workstream": ws, "branch": "feat", "base_branch": "main", "head_sha": head,
+                "rigor": "high", "panel_models": TWO_VENDORS}))
+            self.assertFalse(panel["ok"])
+            self.assertIn(str(spec), panel["error"])
+            spec.mkdir()  # a directory is no document
+            code, res = _verify(run, ws, head)
+            self.assertEqual(code, 1)
+            spec.rmdir()
+            self.assertEqual((_task_count(), _trail_rows("spawn_verify", ws)), (before, []))
+
+            spec.write_text(text, encoding="utf-8")
+            code, res = _verify(run, ws, head, "--rigor", "standard")
+            self.assertEqual(code, 0, res)
+            self.assertIn(f"Specification: `{spec}`", _get_task(res["verify_code_task_id"]).body)
+            self.assertIn(f"Acceptance Contract: `{spec}`", _get_task(res["verify_behavior_task_id"]).body)
+            self.assertEqual(spec.read_text(encoding="utf-8"), text)
+
+    def test_forge_target_and_legacy_contract_without_spec_refuse(self) -> None:
+        from factonio.config.config import acceptance_file_path, spec_file_path
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            ws = "acme-svc-legacy"
+            acceptance_file_path(ws).write_text("## Goals\n- Keep rows.\n", encoding="utf-8")
+            before = _task_count()
+            with self.assertRaisesRegex(ValueError, "Specification linked by Code Check"):
+                spawn_verification_pair("acme/svc", ws, 7, head_sha=head, pr_gate_fn=_green(head))
+            self.assertEqual(_task_count(), before)
+            spec_file_path(ws).write_text("## Goals and acceptance criteria\n- Keep rows.\n", encoding="utf-8")
+            res = spawn_verification_pair("acme/svc", ws, 7, head_sha=head, pr_gate_fn=_green(head))
+            self.assertTrue(res["ok"], res)
+            self.assertIn(f"Acceptance Contract: `{acceptance_file_path(ws)}`",
+                          _get_task(res["verify_behavior_task_id"]).body)
+
+
+class TestZeroScopeBriefing(unittest.TestCase):
+    ZERO = "Exploratory Checks (prose / exploratory scenarios): skipped (zero hidden scenarios in this scope"
+
+    def _bodies(self, res: dict[str, Any]) -> tuple[list[str], list[str]]:
+        lanes = (res.get("panel") or {}).get("lanes") or [res]
+        return ([_get_task(lane["verify_code_task_id"]).body for lane in lanes],
+                [_get_task(lane["verify_behavior_task_id"]).body for lane in lanes])
+
+    def assert_zero(self, res: dict[str, Any]) -> None:
+        codes, behaviors = self._bodies(res)
+        for body in behaviors:
+            self.assertIn(self.ZERO, body)
+            self.assertIn("disclosed_limits", body)
+            self.assertNotIn("plus every scenario under", body)
+            self.assertNotIn("Exploratory Checks as usual", body)
+            self.assertNotIn("run EVERY prose scenario", body)
+            self.assertNotIn("clean up Exploratory Checks", body)
+        for body in codes:
+            self.assertNotIn("hidden scenario", body)
+
+    def assert_full(self, res: dict[str, Any]) -> None:
+        for body in self._bodies(res)[1]:
+            self.assertIn("plus every scenario under", body)
+            self.assertNotIn("zero hidden scenarios", body)
+
+    def test_zero_scope_skips_exploratory_checks_without_and_with_a_harness(self) -> None:
+        from factonio.config.config import holdout_dir_path
+
+        for harness in (False, True):
+            with self.subTest(harness=harness), isolated_hermes_home(stores=True) as home:
+                repo, _, head = _feature_repo(home, harness=harness)
+                _register_repo(repo)
+                run, tools = _cli(), _tools()
+                ws = _start(run, REQUEST, "--mode", "quick", "--title", "Rows")["workstream"]
+                code, res = _verify(run, ws, head, "--rigor", "standard")
+                self.assertEqual(code, 0, res)
+                self.assert_zero(res)
+                if harness:
+                    self.assertIn("Passed — Acceptance Criteria Only", self._bodies(res)[1][0])
+                panel = json.loads(tools["factonio_spawn_verify"]["handler"]({
+                    "repo": "acme/svc", "workstream": ws, "branch": "feat", "base_branch": "main", "head_sha": head,
+                    "rigor": "high", "panel_models": TWO_VENDORS}))
+                self.assertTrue(panel["ok"], panel)
+                self.assert_zero(panel)
+
+                holdout = holdout_dir_path(ws)
+                (holdout / "s1.md").write_text("Export twice.\n", encoding="utf-8")
+                code, res = _verify(run, ws, head, "--rigor", "standard")  # the reused receipt hides nothing
+                self.assertEqual(code, 0, res)
+                self.assert_full(res)
+                if harness:
+                    self.assertIn("run EVERY prose scenario", self._bodies(res)[1][0])
+
+    def test_only_an_uncontradicted_empty_inventory_is_zero(self) -> None:
+        from factonio.orchestrator.verify_cards import zero_scope
+
+        self.assertTrue(zero_scope([]))
+        self.assertTrue(zero_scope([], {"blackbox_escalation_reasons": []}))
+        for inventory, mode in ((None, None), ([{"name": "scenario-01"}], None),
+                                ([], {"blackbox_escalation_reasons": ["holdout scenarios are unclassified"]})):
+            with self.subTest(inventory=inventory, mode=mode):
+                self.assertFalse(zero_scope(inventory, mode))
+
+    def test_unknown_inventory_is_not_zero(self) -> None:
+        from factonio.config.config import holdout_dir_path
+
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            run = _cli()
+            ws = _start(run, REQUEST, "--mode", "quick", "--title", "Rows")["workstream"]
+            os.symlink(home, holdout_dir_path(ws) / "link")
+            code, res = _verify(run, ws, head)
+            self.assertEqual(code, 0, res)
+            self.assert_full(res)
 
 
 if __name__ == "__main__":

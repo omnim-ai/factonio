@@ -1730,11 +1730,11 @@ _CP = "/api/plugins/factonio"
 _SHA = "ab" * 20
 
 
-def _cp_register(home: Path, *, git_repo: bool = False) -> Path:
+def _cp_register(home: Path, *, git_repo: bool = False, specs: tuple[str, ...] = ()) -> Path:
     from tests._repo_fixtures import _register
 
     _fresh_kanban(home / "kanban.db")
-    return _register(home, git_repo=git_repo)
+    return _register(home, git_repo=git_repo, specs=specs)
 
 
 def _cp_complete(task_id: str, verdict, **meta) -> None:
@@ -1771,7 +1771,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             missing = status(home / "nope.db", repo="acme/svc", branch="feat/x", head_sha=_SHA)
             self.assertEqual((missing["verified"], missing["mode"]), (False, "none"))
             self.assertFalse((home / "nope.db").exists())
-            _cp_register(home)
+            _cp_register(home, specs=("ws-loc",))
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             pending = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
@@ -1788,7 +1788,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _cp_register(home)
+            _cp_register(home, specs=("ws-loc",))
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             _cp_complete(pair["verify_code_task_id"], "pass")
             _cp_complete(pair["verify_behavior_task_id"], "pass")
@@ -1813,7 +1813,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _cp_register(home)
+            _cp_register(home, specs=("ws-p",))
             loc = spawn_verification_pair("acme/svc", "ws-p", branch="feat/p", head_sha=_SHA, rigor="high",
                                           panel_models=TWO_VENDORS)
             lanes = loc["panel"]["lanes"]
@@ -1883,7 +1883,7 @@ class TestPublishPrApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home)
+            _cp_register(home, specs=("ws-pub",))
             mod = _load_plugin_api()
             client = _client(mod)
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")), \
@@ -1912,7 +1912,7 @@ class TestPublishPrApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home)
+            _cp_register(home, specs=("ws-pub",))
             self._verified(home)
             mod = _load_plugin_api()
             client = _client(mod)
@@ -1940,7 +1940,7 @@ class TestPublishPrApi(unittest.TestCase):
         from tests._repo_fixtures import _git, _git_env
 
         with isolated_hermes_home(stores=True) as home, _git_env():
-            repo = _cp_register(home, git_repo=True)
+            repo = _cp_register(home, git_repo=True, specs=("ws-pub",))
             _git(repo, "checkout", "-q", "-b", "feat/x")
             (repo / "new.txt").write_text("x\n", encoding="utf-8")
             _git(repo, "add", "new.txt")
@@ -2246,7 +2246,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
         from tests._repo_fixtures import TWO_VENDORS
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home)
+            _cp_register(home, specs=("ws-pan",))
             client = _api()
             url = f"{_CP}/panels/evaluate"
             for payload in (None, [], {}, {"pr_number": 3, "branch": "feat/x"}, {"pr_number": True},
