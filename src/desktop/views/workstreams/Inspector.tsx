@@ -4,7 +4,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId } from '../../api/actions'
-import { openExternalUrl } from '../../api/host'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { RETRY_KIND, RETRY_STAGE, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
@@ -23,8 +22,7 @@ import { UnitDecisionPages } from '../rail/Decisions'
 import { StepTime, framingStepsOf } from '../rail/FramingRows'
 import { AuditLink } from '../rail/NavLink'
 import { RETRY_NAME, servedRetryDetail } from '../rail/RetryStage'
-import { domId } from '../rail/UnitSpine'
-import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
+import { WorkstreamMenu } from '../rail/WorkstreamMenu'
 import { useTaxonomy, useWorkstreamDetail } from './data'
 import { PauseBlock, PauseButton, PausedNote, usePausePanel } from './PauseSummary'
 import type { PausePanel } from './PauseSummary'
@@ -34,7 +32,8 @@ import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
 import { SpecialistReviews } from './SpecialistReviews'
 import { Actions, STAGE_ACTION_KINDS, StagePanel, stageSub } from './StagePanels'
-import { UnitList, unitStageLabels } from './UnitRow'
+import { unitStageLabels } from './UnitRow'
+import { ChangeLink, INVESTIGATE, UnitsSection } from './Units'
 
 interface Step { readonly stage: string; readonly label: string; readonly reached: boolean; readonly glyph: ReactNode; readonly sub: ReactNode }
 
@@ -107,15 +106,6 @@ function Stepper({ steps, stage, go }: { steps: readonly Step[]; stage: string; 
       <span key="s" className="fc2-step-sub">{s.sub}</span>
     </button>)}
   </div>
-}
-
-function ChangeLink({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
-  const change = unit.change
-  if (change === null) return null
-  const label = `#${String(change.change_id)}`
-  return change.url
-    ? <button type="button" className="fc2-link" data-action="open-change" onClick={() => openExternalUrl(ctx, change.url ?? '')}>{label}</button>
-    : <code className="fc2-mono">{label}</code>
 }
 
 /** The merged unit's one-line recap above its stepper: badge, change, merge method and head. */
@@ -312,21 +302,11 @@ function PauseArea({ ctx, detail, unit, panel, go }: { ctx: PluginContext; detai
 
 interface ContentProps { ctx: PluginContext; detail: WorkstreamDetailResponse; route: WsRoute; go: Go }
 
-const INVESTIGATE = 'investigate'
-
-function UnitsSection({ detail, go, labels }: { detail: WorkstreamDetailResponse; go: Go; labels: readonly string[] }) {
-  if (detail.units.length === 0) return detail.mode === INVESTIGATE ? null : <p className="fc2-help">{noUnitsCopy(detail.framing)}</p>
-  return <section className="fc2-sec" aria-labelledby="fc2-units-h" data-section="units">
-    <h3 key="h" id="fc2-units-h" className="fc2-sec-head">{'Units'}</h3>
-    <UnitList key="l" units={detail.units} labels={labels} doneId={domId('ovdone', detail.workstream)} current={() => false} onOpen={key => go({ unit: key, stage: null })} />
-  </section>
-}
-
 /** Workstream level: an investigation's report, then its units. */
 function WorkstreamSections({ ctx, detail, go, labels }: { ctx: PluginContext; detail: WorkstreamDetailResponse; go: Go; labels: readonly string[] }) {
   return <>
     {detail.mode === INVESTIGATE ? <Report key="report" ctx={ctx} ws={detail.workstream} /> : null}
-    <UnitsSection key="units" detail={detail} go={go} labels={labels} />
+    <UnitsSection key="units" ctx={ctx} detail={detail} go={go} labels={labels} />
   </>
 }
 

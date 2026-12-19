@@ -48,6 +48,7 @@ from capture_readme_media_insights import INSIGHTS_SCENES
 from capture_readme_media_interventions import INTERVENTION_SCENES, MISSING_ITEMS
 from capture_readme_media_mock import SHARED_MOCK_DATA_JS
 from capture_readme_media_verify import VERIFY_SCENES
+from capture_readme_media_work_deps import WORK_DEPS_SCENES
 from capture_readme_media_scenes import (
     DASHBOARD_HTML,
     RAIL_LAYOUT_HTML,
@@ -400,6 +401,9 @@ QA_STATIC_CAPTURES = {
         ("dashboard-blocking.png", "dashboard.html?scene=blocking", 1440, 1160),
         ("dashboard-blocking-light.png", "dashboard.html?scene=blocking&theme=light", 1440, 1160),
         ("dashboard-ledger-ready-light.png", "dashboard.html?tab=ledger&draft=ready&theme=light", 1440, 1160),
+        # Unit dependencies on the Work tab (`?scene=dependencies*`): each at 1440 px dark and 1024 px light.
+        *((f"dashboard-{s}{suffix}.png", f"dashboard.html?scene={s}{query}", w, 1400)
+          for s in WORK_DEPS_SCENES for suffix, query, w in (("", "", 1440), ("-1024-light", "&theme=light", 1024))),
     ),
     "settings": (("settings-light.png", "settings.html?theme=light", 980, 1660),),
 }
