@@ -170,7 +170,8 @@ def approve_harness_action(*, slug: str, expected_digest: str, disabled_reason: 
 def revoke_harness_action(*, slug: str, disabled_reason: Optional[str] = None) -> dict[str, Any]:
     return action(
         "revoke_harness", "Revoke harness approval",
-        f"Revokes the harness approval of {slug}; Mechanical Verification stops until it is re-approved.",
+        f"Revokes every harness approval of {slug} (all approved digests, not only the live one); Mechanical "
+        "Verification stops until a digest is approved again.",
         f"/repos/{_path_slug(slug)}/harness/approve", pins={"revoke": True}, disabled_reason=disabled_reason,
     )
 

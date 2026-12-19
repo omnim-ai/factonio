@@ -26,6 +26,22 @@ function approvalText(h: RepoHarnessV2): string {
   return ['Approved', h.approved_by === null ? '' : `by ${h.approved_by}`, ago].filter(Boolean).join(' ')
 }
 
+/** The served approved digests, sorted (null: an older backend serves none, so only the singular detail shows). */
+function servedDigests(h: RepoHarnessV2): readonly string[] | null {
+  const served: unknown = h.approved_digests
+  return Array.isArray(served) ? served.filter((d): d is string => typeof d === 'string') : null
+}
+
+/** Every approved digest, each in full on hover, apart from the live digest (marked where they are equal). */
+function ApprovedDigests({ digests, live }: { digests: readonly string[]; live: string | null }) {
+  if (digests.length === 0) return <span className="fc2-help" data-part="approved-digests">{'None'}</span>
+  return <ul className="fc2-digests" data-part="approved-digests" aria-label="Approved digests">
+    {digests.map(d => <li key={d} data-live={d === live ? 'true' : 'false'}>
+      <Digest key="d" value={d} />{d === live ? ' · live' : ''}
+    </li>)}
+  </ul>
+}
+
 function CommandList({ commands }: { commands: readonly string[] }) {
   if (commands.length === 0) return <p className="fc2-help">{'No harness commands.'}</p>
   return <ul className="fc2-cmds">{commands.map(c => <li key={c}><code className="fc2-mono">{c}</code></li>)}</ul>
@@ -96,6 +112,7 @@ function RunAudit({ ctx, slug }: { ctx: PluginContext; slug: string }) {
  */
 export function HarnessDrawer({ ctx, repo, name, onClose }: { ctx: PluginContext; repo: RepoV2; name: string; onClose: () => void }) {
   const h = repo.harness
+  const digests = servedDigests(h)
   return <section className="fc2-drawer" data-drawer="harness" aria-label={`Harness status for ${name}`}>
     <div key="head" className="fc2-drawer-head">
       <h4 key="t" className="fc2-drawer-t">{'Harness status · read-only'}</h4>
@@ -106,6 +123,7 @@ export function HarnessDrawer({ ctx, repo, name, onClose }: { ctx: PluginContext
       ['Approval', approvalText(h)],
       ['Live digest', <Digest key="l" value={h.live_digest} />],
       ['Approved digest', <Digest key="a" value={h.approved_digest} />],
+      ...(digests === null ? [] : [[`All approved · ${digests.length}`, <ApprovedDigests key="all" digests={digests} live={h.live_digest} />] as const]),
     ]} />
     <div key="cmds" className="fc2-drawer-sec">
       <h5 key="h" className="fc2-drawer-sub">{`Commands · ${h.commands.length}`}</h5>

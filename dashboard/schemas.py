@@ -281,18 +281,27 @@ class PolicyDefaultsV2(_PolicyFieldsV2):
     """Every inheritable repository setting at the global level."""
 
 
+_HEX: Final = frozenset("0123456789abcdef")
+
+
 class RepoHarnessV2(_Wire):
     """`GET /v2/repos/{slug}/harness`: the live `.factonio/` command digest vs the owner-approved one (read-only)."""
 
     present: bool; approved: bool; reason: Optional[str]; live_digest: Optional[str]; approved_digest: Optional[str]
-    approved_at: Optional[str]; approved_by: Optional[str]; commands: list[str]; added_commands: list[str]
-    removed_commands: list[str]; actions: list[ActionV2]
+    approved_digests: list[str]; approved_at: Optional[str]; approved_by: Optional[str]; commands: list[str]
+    added_commands: list[str]; removed_commands: list[str]; actions: list[ActionV2]
 
     @model_validator(mode="after")
     def _consistent(self) -> "RepoHarnessV2":
         if self.approved and (self.reason is not None or self.live_digest is None
                               or self.live_digest != self.approved_digest):
             raise ValueError("an approved harness has no reason and its live digest equals the approved digest")
+        digests = self.approved_digests
+        if digests != sorted(set(digests)) or not all(len(d) == 64 and set(d) <= _HEX for d in digests):
+            raise ValueError("approved_digests are sorted unique full lowercase SHA-256 digests")
+        if (self.approved_digest is None) != (not digests) or (self.approved_digest is not None
+                                                                 and self.approved_digest not in digests):
+            raise ValueError("approved_digest is one of approved_digests, and null exactly when there are none")
         if not self.approved and not self.reason:
             raise ValueError("an unapproved harness carries its reason")
         return self
