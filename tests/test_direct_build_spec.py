@@ -128,6 +128,43 @@ class TestDirectSpecAtStart(unittest.TestCase):
             self.assertEqual((_task_count(), outside.read_text(encoding="utf-8")), (before, "unrelated\n"))
 
 
+class TestDirectSpecRequestIdentity(unittest.TestCase):
+    """Only the exact original request reuses a direct Specification; any other request at its Workstream is refused
+    before a Card, however much of its text the existing document happens to contain."""
+
+    def test_only_the_exact_request_reuses_the_specification_on_both_direct_paths(self) -> None:
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, _ = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            run = _cli()
+            for title, argv in (("Audit quick", ("--mode", "quick")), ("Audit direct", ("--skip-define",))):
+                with self.subTest(argv=argv):
+                    original = "Do not remove audit logging."
+                    first = _start(run, original, *argv, "--title", title)
+                    spec, ws = Path(first["spec_path"]), first["workstream"]
+                    amended = spec.read_text(encoding="utf-8") + "\n## Amendment\n- Also keep the header row.\n"
+                    spec.write_text(amended, encoding="utf-8")
+                    retry = _start(run, original, *argv, "--title", title)
+                    self.assertEqual((retry["phase"], retry["workstream"]), ("build", ws))
+                    self.assertNotEqual(retry["task_id"], first["task_id"])
+                    self.assertEqual(spec.read_text(encoding="utf-8"), amended)
+                    colliding = {
+                        "title only": title,
+                        "substring of Goals": "remove audit logging",
+                        "provenance only": "Recorded by the Factonio orchestrator",
+                        "amendment only": "Also keep the header row.",
+                        "request record line": amended.split("\n", 1)[0],
+                    }
+                    for case, request in colliding.items():
+                        before = _task_count()
+                        code, out, _ = run("start", "acme/svc", request, *argv, "--title", title, "--json")
+                        self.assertEqual(code, 1, (case, out))
+                        error = json.loads(out)["error"]
+                        for part in (f"`{ws}`", str(spec), "different title"):
+                            self.assertIn(part, error, case)
+                        self.assertEqual((_task_count(), spec.read_text(encoding="utf-8")), (before, amended), case)
+
+
 class TestVerifyLinkPreflight(unittest.TestCase):
     def test_missing_spec_refuses_every_lane_then_a_restored_one_verifies(self) -> None:
         with isolated_hermes_home(stores=True) as home:
