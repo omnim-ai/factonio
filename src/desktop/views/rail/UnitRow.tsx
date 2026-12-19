@@ -183,8 +183,8 @@ export function UnitRow(p: UnitRowProps) {
   const shown = inInspector(route, p.workstream, key)
   const live = p.open ? servedUnit(p.detail.data, key) : undefined
   // An expanded Unit (its gate folded or not) asks for its Workstream's due CI refresh while it is mounted and visible.
-  const ciUnit = live ?? p.unit
-  const ci = useCiView(p.ctx, p.workstream, ciUnit, p.open).view
+  // The row's CI words come from the list summary it renders (its state and badge), never a separately cached detail.
+  const ci = useCiView(p.ctx, p.workstream, p.unit, p.open).view
   return <li ref={card} className="fc2-u" data-unit={key} data-state={p.unit.state} data-activity={p.unit.activity} data-open={p.open ? 'true' : 'false'} data-lit={p.lit ? 'true' : undefined}>
     <button key="row" ref={ref} type="button" className="fc2-urow" data-action="toggle-unit" data-unit={key} data-state={p.unit.state}
       aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={() => p.onOpen(!p.open)}>
@@ -201,6 +201,6 @@ export function UnitRow(p: UnitRowProps) {
       {() => (live === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
         : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} taxonomy={p.taxonomy} stages={stageDisclosure(p.disclosure, p.id, p.unit)} bodyId={bodyId} />)}
     </ScreenState> : null}
-    <CiHerald key="ci" ctx={p.ctx} workstream={p.workstream} unit={ciUnit} view={ci} />
+    <CiHerald key="ci" ctx={p.ctx} workstream={p.workstream} unit={p.unit} view={ci} />
   </li>
 }

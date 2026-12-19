@@ -50,6 +50,9 @@ const OPEN_REMOTE = (c: ChangeV2 | null | undefined) => c != null && (c.forge ==
 const legacyView = (unit: FreshUnit): CiView | null => (OPEN_REMOTE(unit.change)
   ? { shown: 'unconfirmed', historical: true, word: WORDS.unconfirmed, note: NOTES.unconfirmed ?? null, requesting: false, lastOk: null } : null)
 
+/** A served observation time `Date` can show; any other value (e.g. out of range) is no known time. */
+const observedMs = (ms: number | null | undefined): number | null => (typeof ms === 'number' && !Number.isNaN(new Date(ms).getTime()) ? ms : null)
+
 /** The served state at `nowMs`: past its served deadline a `fresh` observation is expired. */
 const stateAt = (f: CiFreshnessV2, nowMs: number): CiFreshnessV2['state'] => (f.state === 'fresh' && nowMs >= f.refresh_at_ms ? 'expired' : f.state)
 
@@ -61,7 +64,7 @@ export function ciView(unit: FreshUnit | null, clock: CiClock): CiView | null {
   const shown: CiShown = clock.request.failed ? 'failed' : stateAt(f, clock.nowMs)
   return {
     shown, historical: shown !== 'fresh', word: shown === 'fresh' ? null : WORDS[shown], note: NOTES[shown] ?? null,
-    requesting: clock.request.requesting, lastOk: f.last_ok_ms ?? null,
+    requesting: clock.request.requesting, lastOk: observedMs(f.last_ok_ms),
   }
 }
 

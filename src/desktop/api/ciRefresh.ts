@@ -20,7 +20,8 @@ export interface CiClock { readonly request: CiRequest; readonly nowMs: number }
 export const CI_IDLE: CiRequest = { requesting: false, failed: false }
 
 type Status = Pick<StatusResponse, 'capabilities'> | null | undefined
-interface Sub { due: number | null; readonly listener: (clock: CiClock) => void }
+/** A pane: the earliest served deadline it shows (`at`), whether it asks for that refresh (`demand`), its listener. */
+interface Sub { at: number | null; demand: boolean; readonly listener: (clock: CiClock) => void }
 /** What a schedule needs to request and re-read: the plugin context, its query client and the served capabilities. */
 interface RefreshDeps { readonly ctx: PluginContext; readonly client: QueryClient; readonly status: Status }
 
@@ -39,6 +40,8 @@ export class CiSchedule {
   private request: CiRequest = CI_IDLE
   /** Bumped on stop: a late reply of an earlier subscription never changes the state shown. */
   private generation = 0
+  /** The evidence (`shown()`) a failed request was about: newer served evidence drops the failure. */
+  private failedFor: number | null = null
   private deps: RefreshDeps | null = null
   private readonly onVisibility = () => this.plan()
   /** Per unit key, the mounted panes that can announce its CI evidence, oldest first: only the first announces. */
@@ -101,13 +104,26 @@ export class CiSchedule {
     this.wakeAt = null
   }
 
-  private due(): number | null {
+  /** The earliest served deadline among `subs` (null: none). */
+  private earliest(subs: Iterable<Sub>): number | null {
     let due: number | null = null
-    for (const s of this.subs) if (s.due !== null && (due === null || s.due < due)) due = s.due
+    for (const s of subs) if (s.at !== null && (due === null || s.at < due)) due = s.at
     return due
   }
 
+  /** The earliest deadline a pane asks for. */
+  private due(): number | null { return this.earliest([...this.subs].filter(s => s.demand)) }
+
+  /** The evidence every pane shows (its earliest served deadline), asking or only watching. */
+  private shown(): number | null { return this.earliest(this.subs) }
+
+  /** A settled failure about evidence no pane shows any more (newer served evidence) is dropped. */
+  private dropSupersededFailure(): void {
+    if (this.request.failed && !this.request.requesting && this.shown() !== this.failedFor) this.setRequest(CI_IDLE)
+  }
+
   private plan(): void {
+    this.dropSupersededFailure()
     const due = this.due()
     if (due === null || !visible()) {
       this.cancel()
@@ -115,10 +131,7 @@ export class CiSchedule {
       return
     }
     const now = Date.now()
-    if (due > now) {
-      this.streak = false
-      if (this.request.failed && !this.request.requesting) this.setRequest(CI_IDLE)  // a newer served observation
-    }
+    if (due > now) this.streak = false
     const at = due > now ? due : Math.max(now, Math.min(this.recheckAt, this.postAt ?? this.recheckAt))
     if (this.timer !== null && this.wakeAt === at) return
     this.cancel()
@@ -137,9 +150,10 @@ export class CiSchedule {
   }
 
   private act(now: number): void {
-    if (this.streak) this.reread()
+    // A due streak's first wake only requests; later wakes re-read once `recheckAt` is reached (never on a POST wake).
+    if (this.streak && now >= this.recheckAt) this.reread()
+    if (!this.streak || now >= this.recheckAt) this.recheckAt = now + CI_RECHECK_MS
     this.streak = true
-    this.recheckAt = now + CI_RECHECK_MS
     if (this.request.requesting) this.postAt = null
     else this.post(now)
   }
@@ -158,8 +172,14 @@ export class CiSchedule {
     this.postAt = sent === null && throttled && deps !== null ? workstreamRefreshAt(deps.ctx, this.workstream) : null
     if (sent === null) return
     const generation = this.generation
+    const about = this.shown()
     this.setRequest({ requesting: true, failed: this.request.failed })
-    const settle = (failed: boolean) => { if (generation === this.generation) this.setRequest({ requesting: false, failed }) }
+    // A failure counts only while the evidence it was about is still shown: a late rejection never qualifies newer evidence.
+    const settle = (failed: boolean) => {
+      if (generation !== this.generation) return
+      this.failedFor = about
+      this.setRequest({ requesting: false, failed: failed && this.shown() === about })
+    }
     sent.then(() => settle(false), () => settle(true))
   }
 
@@ -211,7 +231,7 @@ export function useCiClock(ctx: PluginContext, status: Status, workstream: strin
   const schedule = ciScheduleFor(ctx, workstream)
   const subRef = useRef<Sub | null>(null)
   useEffect(() => {
-    const own: Sub = { due: null, listener: setClock }
+    const own: Sub = { at: null, demand: false, listener: setClock }
     subRef.current = own
     const leave = schedule.subscribe(own)
     return () => {
@@ -222,7 +242,8 @@ export function useCiClock(ctx: PluginContext, status: Status, workstream: strin
   useEffect(() => {
     const own = subRef.current
     if (own === null) return
-    own.due = demand ? at : null
+    own.at = at
+    own.demand = demand
     schedule.update({ ctx, client, status })
   }, [schedule, at, demand, status, ctx, client])
   useEffect(() => {

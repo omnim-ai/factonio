@@ -50,6 +50,8 @@ const wsOf = (units: Rec[]): Rec => ({ workstream: WS, title: 'CI freshness', re
 class Server {
   phase: Phase = RUNNING
   head = HEAD
+  /** The detail read's own observation (a detail cached apart from the list), else `phase`. */
+  detailPhase: Phase | null = null
   posts: { at: number; body: unknown }[] = []
   gets = 0
   hold: ((settle: () => void) => void) | null = null
@@ -61,7 +63,7 @@ class Server {
     if (path.startsWith('/v2/meta/taxonomy')) return TAXONOMY
     if (path.startsWith('/v2/events')) return { cursor: 'c1', reset: false, events: [] }  // a live, quiet feed
     if (o?.method === 'POST') return this.post(o.body)
-    if (path.startsWith('/v2/workstreams/')) { this.gets++; return { ...wsOf([unitOf(this.phase, this.legacy, this.head)]), arenas: [], actions: [], framing_cards: [], pause: null } }
+    if (path.startsWith('/v2/workstreams/')) { this.gets++; return { ...wsOf([unitOf(this.detailPhase ?? this.phase, this.legacy, this.head)]), arenas: [], actions: [], framing_cards: [], pause: null } }
     if (path.startsWith('/v2/workstreams')) return { scope: 'session', next_cursor: null, has_more: false, total_count: 1, counts: {}, workstreams: [wsOf([unitOf(this.phase, this.legacy, this.head)])] }
     if (path.startsWith('/v2/inbox')) return { scope: 'session', version: 'i', summary: { need_you_count: 0, running_count: 0, preview: [] }, items: [] }
     return {}
@@ -225,6 +227,14 @@ describe('CI freshness', () => {
     expect([scoped(s).length, r.badge, r.note, r.time]).toEqual([3, 'Held', null, `Last checked ${utcStamp(scoped(s)[2]?.at ?? 0, false)}`])
   })
 
+  test('the rail row qualifies the list summary it renders, never a detail read cached apart from it', async () => {
+    const s = new Server()
+    s.phase = unavailable(T0 - 1_000)
+    s.detailPhase = RUNNING
+    const r = rail(await settle(mountRail(s)))
+    expect([r.open, r.badge, r.note]).toEqual(['true', 'CI unavailable', null])
+  })
+
   test('collapsing the last expanded Unit stops its demand; expanding re-evaluates overdue work at once', async () => {
     const s = new Server()
     const m = mountRail(s)
@@ -296,6 +306,13 @@ describe('CI freshness', () => {
     expect([rail(await until(b, 60_000)).gateOpen, status(b), scoped(running).map(p => p.at - T0)]).toEqual(['false', 'fail', [25_000]])
   })
 
+  test('an observation time outside the Date range is no known time: the Inspector renders without Last checked', async () => {
+    const s = new Server()
+    s.phase = { ...RUNNING, freshness: { state: 'fresh', last_ok_ms: 1e100, refresh_at_ms: T0 + 25_000 } }
+    const v = inspector(await settle(mountInspector(s)))
+    expect([v.badge, v.time, v.cells[0]]).toEqual(['Checking', null, 'CI Running'])
+  })
+
   test('an older backend without ci_freshness: CI unconfirmed, no time and no scheduled request', async () => {
     const s = new Server()
     s.legacy = true
@@ -312,7 +329,7 @@ describe('CI freshness schedule', () => {
   }) as unknown as PluginContext
   const disposers: (() => void)[] = []
   const client = (reads: string[]) => ({ invalidateQueries: ({ queryKey }: { queryKey: readonly unknown[] }) => { reads.push(queryKey.join('/')); return Promise.resolve() } }) as unknown as QueryClient
-  const sub = (due: number | null, seen: unknown[] = []) => ({ due, listener: (c: unknown) => { seen.push(c) } })
+  const sub = (due: number | null, seen: unknown[] = []) => ({ at: due, demand: true, listener: (c: unknown) => { seen.push(c) } })
 
   test('two panes share one schedule and one request; one leaving keeps it, the last leaving stops it', async () => {
     const posts: number[] = []
@@ -373,6 +390,53 @@ describe('CI freshness schedule', () => {
     jest.advanceTimersByTime(4 * CI_RECHECK_MS)
     await flush()
     expect([posts, reads.length]).toEqual([[], 6])  // a streak's first wake only (would) request
+  })
+
+  test('re-reads stay at least CI_RECHECK_MS apart while a throttled request waits; requests keep the 60 s throttle', async () => {
+    const { requestWorkstreamRefresh } = await import('../api/v2')
+    const posts: number[] = []
+    const reads: number[] = []
+    const ctx = ctxOf(posts)
+    requestWorkstreamRefresh(ctx, STATUS, WS, T0)  // the Inspector's opening request
+    const schedule = new CiSchedule(WS)
+    schedule.subscribe(sub(T0 + 25_000))
+    const timed = { invalidateQueries: ({ queryKey }: { queryKey: readonly unknown[] }) => { if (queryKey.includes('workstream')) reads.push(Date.now() - T0); return Promise.resolve() } }
+    schedule.update({ ctx, client: timed as unknown as QueryClient, status: STATUS })
+    for (let t = 0; t < 130; t++) { jest.advanceTimersByTime(1000); await flush() }
+    expect([posts, reads]).toEqual([[0, 60_000, 120_000], [40_000, 55_000, 70_000, 85_000, 100_000, 115_000, 130_000]])
+  })
+
+  test('a late rejection never qualifies newer evidence; a watching pane alone drops a failure its evidence superseded', async () => {
+    const posts: number[] = []
+    let fail: (e: unknown) => void = () => undefined
+    const ctx = ctxOf(posts, () => new Promise((_r, reject) => { fail = reject }))
+    const schedule = new CiSchedule(WS)
+    const seen: { request: { requesting: boolean; failed: boolean } }[] = []
+    const asks = sub(T0, seen)
+    const leaveAsks = schedule.subscribe(asks)
+    schedule.update({ ctx, client: client([]), status: STATUS })
+    jest.advanceTimersByTime(1)
+    expect([posts.map(t => Math.floor(t / 1000)), seen.at(-1)?.request]).toEqual([[0], { requesting: true, failed: false }])
+    asks.at = T0 + 180_000  // a newer served observation lands while the request is out
+    schedule.update({ ctx, client: client([]), status: STATUS })
+    fail({ status: 503 })
+    await flush()
+    expect(seen.at(-1)?.request).toEqual({ requesting: false, failed: false })
+    // A failure about evidence still shown stands; once only a watching pane remains, its newer evidence drops it.
+    jest.setSystemTime(T0 + 200_000)
+    const watching: { request: { failed: boolean } }[] = []
+    const watcher = { ...sub(T0 + 180_000, watching), demand: false }
+    const leaveWatcher = schedule.subscribe(watcher)
+    jest.advanceTimersByTime(1)
+    fail({ status: 503 })
+    await flush()
+    expect([posts.length, watching.at(-1)?.request.failed]).toEqual([2, true])
+    leaveAsks()
+    expect(watching.at(-1)?.request.failed).toBe(true)
+    watcher.at = T0 + 400_000
+    schedule.update({ ctx, client: client([]), status: STATUS })
+    expect(watching.at(-1)?.request.failed).toBe(false)
+    leaveWatcher()
   })
 
   test('disposal stops every schedule of the plugin context', async () => {

@@ -12262,6 +12262,7 @@ class CiSchedule {
   streak = false;
   request = CI_IDLE;
   generation = 0;
+  failedFor = null;
   deps = null;
   onVisibility = () => this.plan();
   heralds = new Map;
@@ -12322,14 +12323,25 @@ class CiSchedule {
     this.timer = null;
     this.wakeAt = null;
   }
-  due() {
+  earliest(subs) {
     let due = null;
-    for (const s of this.subs)
-      if (s.due !== null && (due === null || s.due < due))
-        due = s.due;
+    for (const s of subs)
+      if (s.at !== null && (due === null || s.at < due))
+        due = s.at;
     return due;
   }
+  due() {
+    return this.earliest([...this.subs].filter((s) => s.demand));
+  }
+  shown() {
+    return this.earliest(this.subs);
+  }
+  dropSupersededFailure() {
+    if (this.request.failed && !this.request.requesting && this.shown() !== this.failedFor)
+      this.setRequest(CI_IDLE);
+  }
   plan() {
+    this.dropSupersededFailure();
     const due = this.due();
     if (due === null || !visible()) {
       this.cancel();
@@ -12337,11 +12349,8 @@ class CiSchedule {
       return;
     }
     const now = Date.now();
-    if (due > now) {
+    if (due > now)
       this.streak = false;
-      if (this.request.failed && !this.request.requesting)
-        this.setRequest(CI_IDLE);
-    }
     const at = due > now ? due : Math.max(now, Math.min(this.recheckAt, this.postAt ?? this.recheckAt));
     if (this.timer !== null && this.wakeAt === at)
       return;
@@ -12360,10 +12369,11 @@ class CiSchedule {
     this.plan();
   }
   act(now) {
-    if (this.streak)
+    if (this.streak && now >= this.recheckAt)
       this.reread();
+    if (!this.streak || now >= this.recheckAt)
+      this.recheckAt = now + CI_RECHECK_MS;
     this.streak = true;
-    this.recheckAt = now + CI_RECHECK_MS;
     if (this.request.requesting)
       this.postAt = null;
     else
@@ -12385,10 +12395,13 @@ class CiSchedule {
     if (sent === null)
       return;
     const generation = this.generation;
+    const about = this.shown();
     this.setRequest({ requesting: true, failed: this.request.failed });
     const settle = (failed) => {
-      if (generation === this.generation)
-        this.setRequest({ requesting: false, failed });
+      if (generation !== this.generation)
+        return;
+      this.failedFor = about;
+      this.setRequest({ requesting: false, failed: failed && this.shown() === about });
     };
     sent.then(() => settle(false), () => settle(true));
   }
@@ -12436,7 +12449,7 @@ function useCiClock(ctx, status, workstream, at, demand) {
   const schedule = ciScheduleFor(ctx, workstream);
   const subRef = useRef(null);
   useEffect(() => {
-    const own = { due: null, listener: setClock };
+    const own = { at: null, demand: false, listener: setClock };
     subRef.current = own;
     const leave = schedule.subscribe(own);
     return () => {
@@ -12448,7 +12461,8 @@ function useCiClock(ctx, status, workstream, at, demand) {
     const own = subRef.current;
     if (own === null)
       return;
-    own.due = demand ? at : null;
+    own.at = at;
+    own.demand = demand;
     schedule.update({ ctx, client, status });
   }, [schedule, at, demand, status, ctx, client]);
   useEffect(() => {
@@ -12489,6 +12503,7 @@ var REQUESTING_NOTE = "Requesting Workstream refresh…";
 var freshnessOf = (unit) => unit.ci_freshness;
 var OPEN_REMOTE = (c) => c != null && (c.forge === "github" || c.forge === "gitlab") && typeof c.change_id === "number" && c.state === "open";
 var legacyView = (unit) => OPEN_REMOTE(unit.change) ? { shown: "unconfirmed", historical: true, word: WORDS.unconfirmed, note: NOTES.unconfirmed ?? null, requesting: false, lastOk: null } : null;
+var observedMs = (ms) => typeof ms === "number" && !Number.isNaN(new Date(ms).getTime()) ? ms : null;
 var stateAt = (f, nowMs) => f.state === "fresh" && nowMs >= f.refresh_at_ms ? "expired" : f.state;
 function ciView(unit, clock) {
   const f = unit === null ? null : freshnessOf(unit);
@@ -12503,7 +12518,7 @@ function ciView(unit, clock) {
     word: shown === "fresh" ? null : WORDS[shown],
     note: NOTES[shown] ?? null,
     requesting: clock.request.requesting,
-    lastOk: f.last_ok_ms ?? null
+    lastOk: observedMs(f.last_ok_ms)
   };
 }
 var ciDerived = (unit) => unit.merge_state === "checking" || unit.merge_state === "ready" || unit.merge_state === "not_started" && unit.featured_stage === "merge_gate";
@@ -18632,8 +18647,7 @@ function UnitRow2(p) {
   const bodyId = domId2("ub", p.workstream, key);
   const shown = inInspector(route, p.workstream, key);
   const live = p.open ? servedUnit(p.detail.data, key) : undefined;
-  const ciUnit = live ?? p.unit;
-  const ci = useCiView(p.ctx, p.workstream, ciUnit, p.open).view;
+  const ci = useCiView(p.ctx, p.workstream, p.unit, p.open).view;
   return /* @__PURE__ */ jsxs61("li", {
     ref: card,
     className: "fc2-u",
@@ -18709,7 +18723,7 @@ function UnitRow2(p) {
       /* @__PURE__ */ jsx69(CiHerald, {
         ctx: p.ctx,
         workstream: p.workstream,
-        unit: ciUnit,
+        unit: p.unit,
         view: ci
       }, "ci")
     ]
