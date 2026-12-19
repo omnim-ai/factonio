@@ -1323,6 +1323,10 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
                 text = ra.render_recurrence([link], [("t_b2", [run(corrections=UNSAFE_CORRECTIONS)])], listing,
                                             known_ids={"t_v1#1"})
                 assert_safe_recurrence(self, text.split(f"\n{ra.RECURRENCE_HEADING}\n", 1)[1], listing)
+        # a known id is still withheld when it names a restricted file
+        named = ra.render_recurrence([link], [("t_b2", [run(corrections=[{"finding_ids": ["t_v1#1"]}])])], ["t_v1"],
+                                     known_ids={"t_v1#1"})
+        self.assertIn(f"  - {ra.UNAVAILABLE_ID}: scope", named)
         empty = ra.render_recurrence([link], [("t_b2", [run(corrections=[{"finding_ids": [], "scope": "s"}])])], [],
                                      known_ids={"t_v1#1"})
         self.assertIn('  - unavailable: no finding_ids list recorded: scope "s"; proof '
