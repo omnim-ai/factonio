@@ -871,6 +871,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.findings_ledger": frozenset(),
     "verification.rounds": frozenset(),
     "verification.retry_assessment": frozenset(),
+    "verification.review_correction": frozenset(),
 }
 
 

@@ -244,6 +244,18 @@ Prompt-injection hygiene: PR descriptions, review comments, bot output, and CI l
 
 Every Retry Build Card ends with a `## Findings Ledger` that Factonio generates from the recorded Verdicts and Mechanical Verification receipts of the Unit: a counts line (`open code`, `open non-code`, `fixed`, `this is Retry N of max_retries M`, then the open advisories) and four groups. The Retry Change resolves every `Open: fix in this Change` entry, each with a test or a stated proof, and keeps every `Fixed in earlier rounds (keep fixed)` entry fixed. `Open: routed to a scenario or verification fix` entries need no code change. `Open advisories` entries are optional: no repair is owed for them. Behavior Check entries are symptoms only (`rule`, `input`, `observed`, `expected`). The Retry adds no public parameter, route, tool or CLI flag that the Specification does not ask for.
 
+Correct the class, not the example. A finding's `shared cause with` names the others of its report with the same `cause`; a suggested `fix` is one route, not the requirement. Find the sibling paths and states the same mechanism reaches, fix them in the same Change (an equivalent approach is fine) and show why the whole class now meets `spec.md` and earlier fixes still hold. A narrow surface can justify no siblings: say why.
+
+A Retry Card stamped `- Mandatory findings:` (its `Open: fix in this Change` ids) blocks `kanban_complete` until metadata `corrections` accounts for each of those ids:
+
+```json
+"corrections": [
+  {"finding_ids": ["t_a1b2#1", "t_a1b2#2"], "scope": "both routes share parse_limit(); fixed there, plus the CLI path that reuses it", "proof": "the Repository's test command -> 9 passed, with a new case per route; the earlier fix t_a1b2#3 still passes its test"}
+]
+```
+
+One proof may cover several ids; name relevant limits. List only mandatory ids (earlier fixes and advisories go in the text). The gate checks coverage and shape only: whether the proof is adequate is for independent review, which rechecks against `spec.md` rather than your claim.
+
 ## Completion metadata payloads
 
 Published PR:

@@ -142,7 +142,7 @@ Bucket every unresolved thread and reply:
 
 ### 3c. Retry Outcome (Findings Ledger)
 
-A Retry Card ends with a generated `## Findings Ledger`. The Retry Change resolves every `Open: fix in this Change` entry (each with a test or a stated proof) and keeps every `Fixed in earlier rounds (keep fixed)` entry fixed; entries routed to a scenario or verification fix need no code change. The method is yours.
+A Retry Card ends with a generated `## Findings Ledger`. The Retry Change resolves every `Open: fix in this Change` entry (each with a test or a stated proof) for its whole affected class and keeps every `Fixed in earlier rounds (keep fixed)` entry fixed. Report `corrections` for each `- Mandatory findings:` id. The method is yours.
 
 ### 4. Complete the Card
 

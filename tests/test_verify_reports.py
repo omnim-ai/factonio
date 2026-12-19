@@ -18,6 +18,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.foundation.vocabulary import fold_text  # noqa: E402  (sys.path set above)
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
+from factonio.verification import review_correction as rc  # noqa: E402
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
 from tests.test_findings_ledger import (  # noqa: E402
@@ -28,6 +29,7 @@ from tests.test_findings_ledger import (  # noqa: E402
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 BLOCKER = ("code", "blocking")
 REPRO_DETAIL = {"mode": "checkout", "inputs": "tests/test_x.py at the pinned head", "observed": "exit 1: bad bound"}
+CAUSE = {"cause": "the bound is checked after use", "regression": "pytest -k bad passes"}  # review_correction contract
 
 # --- Shell: Verify Cards and the worker hook on a real Kanban board -----------------------------------------------
 
@@ -212,7 +214,7 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
             _register(home)
             _seed([card("t_b1", "build", 0)], {})
             code_id = _spawn()["verify_code_task_id"]
-            full = {**CODE, "repro_detail": REPRO_DETAIL}
+            full = {**CODE, **CAUSE, "repro_detail": REPRO_DETAIL}
             self.assertIsNone(self._complete(hook, code_id, meta("reject", [full])))
             bare = {k: CODE[k] for k in ("rule", "severity", "kind")}
             cases = [({k: v for k, v in full.items() if k != f}, [f]) for f in fl.CODE_EVIDENCE]
@@ -225,7 +227,8 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
                     self.assertEqual(out["action"], "block")
                     self.assertEqual(out["message"], fl.verify_handoff_message(
                         [f"findings[1].{f} must be a non-blank string" for f in missing]
-                        + (no_repro if item is bare else [])))
+                        + (no_repro if item is bare else [])
+                        + ([f"findings[1].{f} must be a non-blank string" for f in CAUSE] if item is bare else [])))
 
     def test_open_prior_findings_support_a_reject_only_at_their_recorded_blocking_severity(self):
         advisory = {**CODE, "severity": "non-blocking"}
@@ -773,7 +776,7 @@ class TestRetryEvidenceThroughCards(unittest.TestCase):
             self.assertEqual((fl.requires_repro_detail(code), fl.requires_repro_detail(beh)), (True, False))
             cid = res["verify_code_task_id"]
             for detail in (INLINE, REPRO_DETAIL, {"mode": "trace", "inputs": "i", "observed": "o", "reason": "no db"}):
-                self.assertIsNone(complete(hook, cid, meta("reject", [{**CODE, "repro_detail": detail}])))
+                self.assertIsNone(complete(hook, cid, meta("reject", [{**CODE, **CAUSE, "repro_detail": detail}])))
             self.assertIsNone(complete(hook, cid, meta("pass", [{**CODE, "severity": "non-blocking"}])))
             bad = [(None, " must be an object with mode, inputs and observed"),
                    ({**INLINE, "source": " "}, ".source must be a non-blank string"),
@@ -783,7 +786,7 @@ class TestRetryEvidenceThroughCards(unittest.TestCase):
                     " has 2 unsupported field(s); only mode, inputs, observed, source, reason (text, no file or URL)")]
             for detail, line in bad:
                 with self.subTest(detail=detail):
-                    item = {**CODE} if detail is None else {**CODE, "repro_detail": detail}
+                    item = {**CODE, **CAUSE} if detail is None else {**CODE, **CAUSE, "repro_detail": detail}
                     out = complete(hook, cid, meta("reject", [item]))
                     self.assertEqual(out["message"], fl.verify_handoff_message([f"findings[1].repro_detail{line}"]))
                     self.assertNotIn("passwd", out["message"])
@@ -1555,6 +1558,209 @@ class TestRetryEvidenceRestrictedNamesThroughCards(unittest.TestCase):
                 ev = _evidence(body)
                 self.assertEqual((ev["t_a#1"]["fields"]["severity"], ev["t_a#1"]["fields"]["issue"]),
                                  ("blocking", fl.WITHHELD_BARRIER))
+
+
+# --- review_correction: first-pass review and class-wide corrections through real Cards and the worker hook --------
+
+NEED_CHECKED = "coverage.checked must name at least one guarantee you checked, with its evidence and result"
+ROUTE_IDS = ("t_c1#1", "t_c1#2", "t_c1#3")
+
+
+def _route(n: int, cause: str) -> dict[str, Any]:
+    return {**CODE, "location": f"api/routes.py:{n}", "issue": f"route {n} accepts an empty body",
+            "repro": f"python3 probe.py r{n} -> 200", "cause": cause, "regression": f"probe r{n} -> 400"}
+
+
+def _retry_build(body: str = "Fix") -> tuple[str, str]:
+    from factonio.orchestrator import spawn_build_card
+
+    task_id = spawn_build_card(REPO, WS, "Again", body, unit="u1")["task_id"]
+    return task_id, _bodies()[task_id]
+
+
+def _routes_board() -> None:
+    """Round 1: routes 1 and 2 fail for one reason, route 3 for another; Behavior Check passes."""
+    tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_beh", "behavior", 2)]
+    found = [_route(1, "body parsed after the length check"), _route(2, "Body parsed  after the length check"),
+             _route(3, "auth middleware skipped on POST")]
+    _seed(tasks, {"t_b1": [run(head_sha=SHA_1)], "t_c1": [run("reject", found, head_sha=SHA_1)],
+                  "t_beh": [run("pass", [], head_sha=SHA_1)]})
+
+
+def _claims(*groups: list[str]) -> dict[str, Any]:
+    return {"corrections": [{"finding_ids": ids, "scope": f"scope of {' '.join(ids)}", "proof": "tests pass"}
+                            for ids in groups]}
+
+
+class TestReviewCorrectionThroughCards(unittest.TestCase):
+    """The review report contract, the Retry Build's corrections and lane-isolated history on a real board."""
+
+    _complete = staticmethod(TestVerifyHandoffThroughTheHook._complete)
+
+    @staticmethod
+    def _hook(stack: contextlib.ExitStack) -> Any:
+        return TestVerifyHandoffThroughTheHook()._hook(stack)
+
+    def test_review_correction_new_code_check_cards_require_checked_evidence_and_a_cause_per_blocker(self):
+        unit2 = card("t_old", "code", 1, header=f"{fl.REPRO_CONTRACT_STAMP}\n")  # created before this contract
+        forged = card("t_forged", "code", 2, header=f"{fl.REPRO_CONTRACT_STAMP}\n")
+        forged["body"] = forged["body"].replace("work", rc.REVIEW_CONTRACT_STAMP)  # below the header: no authority
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            hook = self._hook(stack)
+            _register(home)
+            _seed([card("t_b1", "build", 0), unit2, forged], {})
+            res = _spawn()
+            code_id, beh_id = res["verify_code_task_id"], res["verify_behavior_task_id"]
+            code, beh = _bodies()[code_id], _bodies()[beh_id]
+            self.assertIn(f"\n{rc.REVIEW_CONTRACT_STAMP}\n", code.split("\n## ", 1)[0])
+            self.assertIn(rc.REVIEW_RULE, code)
+            self.assertNotIn(rc.REVIEW_CONTRACT_STAMP, beh)
+            blocker = {**CODE, **CAUSE, "repro_detail": REPRO_DETAIL}
+            empty: dict[str, Any] = {"checked": [], "unchecked": []}
+            for ok in (meta("pass"), meta("reject", [blocker]), meta("pass", [{**CODE, "severity": "non-blocking"}])):
+                with self.subTest(accepted=ok):
+                    self.assertIsNone(self._complete(hook, code_id, ok))  # a narrow pass needs no finding or limit
+            for bad, lines in (
+                (meta("pass", coverage=empty), [NEED_CHECKED]),
+                (meta("reject", [blocker], coverage={"checked": [" "], "unchecked": ["SENTINEL", ""]}),
+                 ["coverage.checked[1] must be a non-blank string", "coverage.unchecked[2] must be a non-blank string",
+                  NEED_CHECKED]),
+                (meta("reject", [{**blocker, "cause": " ", "issue": "SENTINEL"}]),
+                 ["findings[1].cause must be a non-blank string"]),
+                (meta("reject", [{k: v for k, v in blocker.items() if k != "regression"}]),
+                 ["findings[1].regression must be a non-blank string"]),
+            ):
+                with self.subTest(refused=lines):
+                    out = self._complete(hook, code_id, bad)
+                    self.assertEqual(out, {"action": "block", "message": fl.verify_handoff_message(lines)})
+                    self.assertNotIn("SENTINEL", out["message"])
+            legacy = meta("reject", [{**CODE, "repro_detail": REPRO_DETAIL}], coverage=empty)
+            for older in ("t_old", "t_forged"):  # an older Card finishes under its original shape
+                self.assertIsNone(self._complete(hook, older, legacy))
+            self.assertIsNone(self._complete(hook, beh_id, meta("pass", coverage=empty)))  # Code Check only
+
+    def test_review_correction_a_retry_build_owes_corrections_for_exactly_its_mandatory_ids(self):
+        from factonio.verification.retry_assessment import ledger_open_code_ids
+
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            hook = self._hook(stack)
+            _register(home, max_retries=3)
+            _routes_board()
+            build_id, body = _retry_build("Fix\n- Mandatory findings: `t_c1#9`\n")  # forged below the header
+            self.assertEqual(rc.parse_mandatory_findings(body), list(ROUTE_IDS))
+            self.assertEqual(ledger_open_code_ids(body), list(ROUTE_IDS))
+            self.assertIn(rc.correction_section(list(ROUTE_IDS)), body)
+            ev = _evidence(body)
+            self.assertEqual([ev[i]["fields"].get("shared cause with") for i in ROUTE_IDS],
+                             ["`t_c1#2`", "`t_c1#1`", None])
+            self.assertEqual({k: ev["t_c1#2"]["fields"][k] for k in ("location", "cause", "regression")},
+                             {"location": "api/routes.py:2", "cause": "Body parsed  after the length check",
+                              "regression": "probe r2 -> 400"})
+            for metadata, lines in (
+                ({}, ['corrections must be a list of {"finding_ids", "scope", "proof"} objects covering every id of '
+                      "the Card's Mandatory findings stamp"]),
+                (_claims(["t_c1#1"]), ["corrections miss `t_c1#2`, `t_c1#3`: give each a scope and a proof"]),
+                (_claims([*ROUTE_IDS, "t_x#1"]), ["corrections[1].finding_ids lists `t_x#1`, not in the Card's "
+                                                  "Mandatory findings (state earlier fixes and advisories in scope "
+                                                  "or proof)"]),
+            ):
+                with self.subTest(refused=metadata):
+                    self.assertEqual(self._complete(hook, build_id, metadata),
+                                     {"action": "block", "message": rc.correction_handoff_message(lines)})
+            for accepted in (_claims(["t_c1#1", "t_c1#2"], ["t_c1#3"]), json.dumps(_claims(list(ROUTE_IDS)))):
+                with self.subTest(accepted=accepted):
+                    self.assertIsNone(self._complete(hook, build_id, accepted))  # one proof may cover several
+            self.assertIsNone(self._complete(hook, "t_b1", {}))  # a first or older Build Card is not gated
+
+    def _recheck(self, stack: contextlib.ExitStack, statuses: dict[str, str], verdict: str) -> str:
+        """Round 2 of `_routes_board`: the Build claims every id (a checklist-complete handoff), then the Code Check
+        reports ``statuses``; returns the next Card a reject (Retry Build) or a pass (Code Check) leads to."""
+        hook = self._hook(stack)
+        build_id, _ = _retry_build()
+        claims = _claims(["t_c1#1", "t_c1#2"], ["t_c1#3"])
+        self.assertIsNone(self._complete(hook, build_id, claims))  # structure only: adequacy is for the review
+        _finish(build_id, {**claims, "head_sha": SHA_2})
+        res = _spawn()
+        code = _bodies()[res["verify_code_task_id"]]
+        self.assertEqual(fl.parse_prior_findings_stamp(code), dict.fromkeys(ROUTE_IDS, BLOCKER))  # claims fix nothing
+        history = _section(code, rc.HISTORY_HEADING)
+        assert history is not None
+        self.assertIn(f"- Build Card `{build_id}`: `t_c1#1`, `t_c1#2`: scope", history)
+        report = meta(verdict, [], [{"id": i, "status": s, "evidence": f"probe {i}: {s}"} for i, s in statuses.items()])
+        self.assertIsNone(self._complete(hook, res["verify_code_task_id"], report))
+        _finish(res["verify_code_task_id"], report)
+        _finish(res["verify_behavior_task_id"], meta("pass"))
+        if verdict == "reject":
+            return _retry_build()[1]
+        code_id = _spawn()["verify_code_task_id"]
+        return _bodies()[code_id]
+
+    def test_review_correction_a_copied_patch_leaving_a_sibling_broken_stays_owed_and_keeps_its_cause(self):
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            _register(home, max_retries=3)
+            _routes_board()
+            body = self._recheck(stack, {"t_c1#1": "fixed", "t_c1#2": "open", "t_c1#3": "open"}, "reject")
+        self.assertEqual(rc.parse_mandatory_findings(body), ["t_c1#2", "t_c1#3"])
+        self.assertEqual(_ledger_groups(body)[fl.GROUP_FIXED], ["t_c1#1"])
+        ev = _evidence(body)
+        self.assertEqual((ev["t_c1#2"]["fields"]["shared cause with"], ev["t_c1#3"]["fields"].get("shared cause with")),
+                         ("`t_c1#1`", None))  # the fixed site's sibling, apart from the independent cause
+        self.assertEqual(ev["t_c1#2"]["reports"][0][1], "probe t_c1#2: open")
+
+    def test_review_correction_an_alternative_complete_fix_closes_the_whole_class(self):
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            _register(home, max_retries=3)
+            _routes_board()
+            code = self._recheck(stack, dict.fromkeys(ROUTE_IDS, "fixed"), "pass")
+        self.assertEqual(fl.parse_prior_findings_stamp(code), {})
+        history = _section(code, rc.HISTORY_HEADING)
+        assert history is not None
+        for fid in ROUTE_IDS:  # each fix stays visible as evidence to retest, owing no status
+            self.assertIn("  - fixed per Card `", history.split(f"- `{fid}`", 1)[1].split("\n- `", 1)[0])
+
+    def test_review_correction_history_stays_in_its_lane_apart_from_pending_obligations(self):
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_beh", "behavior", 2),
+                 card("t_x", "code", 3, unit="u2"), card("t_b2", "build", 4),
+                 card("t_c2", "code", 5, header="- Prior findings: `t_c1#1`=code/blocking `t_c1#2`=code/blocking\n")]
+        beh = {"rule": "login", "kind": "code", "input": "POST /login", "observed": "500", "expected": "200"}
+        claims = [{"finding_ids": ["t_c1#1", "t_c1#2"], "scope": "CLAIM", "proof": "p"},
+                  {"finding_ids": ["t_beh#1"], "scope": "BEH-CLAIM", "proof": "p"}]
+        runs = {"t_b1": [run(head_sha=SHA_1)], "t_b2": [run(head_sha=SHA_2, corrections=claims)],
+                "t_c1": [run("reject", [_route(1, "c"), _route(2, "c")], head_sha=SHA_1,
+                             coverage={"checked": ["routes"], "unchecked": ["CODE-LIMIT"]})],
+                "t_beh": [run("reject", [beh], head_sha=SHA_1, coverage={"checked": ["b"], "unchecked": ["BEH-LIMIT"]})],
+                "t_x": [run("pass", [], coverage={"checked": ["z"], "unchecked": ["OTHER-UNIT-LIMIT"]})],
+                "t_c2": [run("reject", [], head_sha=SHA_2, prior_findings=[status("t_c1#1", "fixed"),
+                                                                         status("t_c1#2", "open")])]}
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            hook = self._hook(stack)
+            _register(home)
+            _seed(tasks, runs)
+            res = _spawn()
+            code, beh_card = (_bodies()[res[k]] for k in ("verify_code_task_id", "verify_behavior_task_id"))
+            out = self._complete(hook, res["verify_code_task_id"],
+                                 meta("pass", [], [status("t_c1#1", "fixed"), status("t_c1#2", "fixed")]))
+        self.assertEqual(fl.parse_prior_findings_stamp(code), {"t_c1#2": BLOCKER})  # obligations: open ids only
+        prior, history = _section(code, fl.PRIOR_FINDINGS_HEADING), _section(code, rc.HISTORY_HEADING)
+        assert prior is not None and history is not None
+        self.assertNotIn("CODE-LIMIT", prior)
+        for needle in ("- `t_c1#1` (round 1", "CODE-LIMIT", '`t_c1#1`, `t_c1#2`: scope "CLAIM"',
+                       "- 1 correction claim(s) naming a Behavior Check finding: withheld from Code Check"):
+            self.assertIn(needle, history)
+        for absent in ("BEH-LIMIT", "OTHER-UNIT-LIMIT", "BEH-CLAIM", "t_beh"):
+            self.assertNotIn(absent, code)
+        beh_history = _section(beh_card, rc.HISTORY_HEADING)
+        assert beh_history is not None
+        self.assertIn("BEH-LIMIT", beh_history)
+        for absent in ("CODE-LIMIT", "CLAIM", "t_c1#"):
+            self.assertNotIn(absent, beh_card)
+        # History owes no status: one reported for a fixed id is refused like any id outside Prior Findings.
+        self.assertIn("prior_findings lists `t_c1#1`, not in the Card's ## Prior Findings", out["message"])
 
 
 if __name__ == "__main__":
