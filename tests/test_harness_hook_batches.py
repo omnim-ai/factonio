@@ -133,19 +133,57 @@ class TestHookBatchSchema(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "partial batch schedule"):
             hs.validate_hooks([_plain("lint", 1), _plain("db")], subset=True)
 
-    def test_batch_needs_schema_v5_and_v5_needs_every_batch(self) -> None:
+    def test_batch_needs_schema_v5_and_v5_batches_are_all_or_none(self) -> None:
         hooks = [_plain("lint", 1)]
         for version in (3, 4):
             with self.subTest(version=version):
                 self.assertIn("harness.json hooks[0].batch requires a schema_version 5 harness.json",
                               hs.validate_manifest(_manifest(hooks, version)))
-        self.assertIn("harness.json hooks[0].batch is required in a schema_version 5 harness.json",
-                      hs.validate_manifest(_manifest([_plain("lint")])))
-        missing = {k: v for k, v in _manifest([]).items() if k != "hooks"}
-        self.assertTrue(any("schema_version 5 must declare `hooks`" in e for e in hs.validate_manifest(missing)))
+        # no batch at all is a valid flat v5 plan (verify.md hooks included); a partial one is rejected
+        self.assertEqual(hs.validate_manifest(_manifest([_plain("lint"), _plain("db")])), [])
+        self.assertEqual(hs.validate_manifest({k: v for k, v in _manifest([]).items() if k != "hooks"}), [])
+        partial = hs.validate_manifest(_manifest([_plain("lint", 1), _plain("db")]))
+        self.assertTrue(any("partial batch schedule: hook(s) 'db' declare no `batch`" in e for e in partial), partial)
         self.assertEqual(hs.validate_manifest(_manifest([_plain("lint")], 4)), [])  # v4 unchanged
         self.assertIn("harness.json schema_version must be 3, 4 or 5; got 6",
                       hs.validate_manifest(_manifest(hooks, 6)))
+
+    def test_oversized_batch_numbers_are_validation_errors_never_a_traceback(self) -> None:
+        from factonio.harness import audit_harness, check_harness
+
+        huge = 10 ** 400
+        self.assertEqual(hs.lost_batch_prerequisites([_plain("lint", 1), _plain("suite", 2)],
+                                                     [_plain("lint", huge), _plain("suite", 2)]), [("lint", "suite")])
+        self.assertEqual(hs.lost_batch_prerequisites([_plain("lint", huge), _plain("suite", huge + 1)],
+                                                     [_plain("lint", 1), _plain("suite", 1)]), [("lint", "suite")])
+        with self.assertRaisesRegex(ValueError, r"at most batches 1\.\.2\)$"):
+            hs.validate_hooks([_plain("lint", huge), _plain("suite", 2)])
+        with self.assertRaises(ValueError) as ctx:
+            hs.validate_hooks([_plain("lint", -huge)])
+        self.assertTrue(str(ctx.exception).endswith("got a large negative integer"), ctx.exception)
+        with isolated_hermes_home() as home:
+            logs = _Logs(home)
+            repo = _v5_repo(home, [logs.hook("lint", 1), logs.hook("suite", 2)])
+            for label, value in (("oversized", huge), ("gap", 3)):
+                with self.subTest(label):
+                    _set_hooks(repo, [logs.hook("lint", value), logs.hook("suite", 2)])
+                    with approval_stub():
+                        res = check_harness(str(repo), run_doctor=True, run_hooks=True, base_ref="HEAD")
+                    self.assertEqual((res["ok"], res["doctor"], res["hook_results"]), (False, None, None))
+                    self.assertTrue(any("without gaps" in e for e in res["manifest_errors"]), res["manifest_errors"])
+                    audit = audit_harness(str(repo), base_ref="HEAD", record_trail=False)
+                    self.assertEqual((audit["drifted"], audit["manifest_errors"]), (True, res["manifest_errors"]))
+            self.assertEqual(logs.started(), [])
+
+    def test_hooks_are_matched_by_one_shared_first_declaration_wins_helper(self) -> None:
+        from factonio.harness import reports
+        from factonio.harness.schema_parts import batches
+
+        first, dup = {"name": " lint ", "batch": 1}, {"name": "lint", "batch": 2}
+        self.assertEqual(hs.hooks_by_name([first, "junk", {"name": "  "}, None, dup, {"name": "db"}]),
+                         {"lint": first, "db": {"name": "db"}})
+        self.assertIs(reports.hooks_by_name, hs.hooks_by_name)
+        self.assertIs(batches.hooks_by_name, hs.hooks_by_name)
 
     def test_v5_keeps_every_v4_capability(self) -> None:
         hooks = [_plain("o11y", 1, kind="o11y_check"), {**_plain("lint", 1, kind="static_check"),
@@ -213,13 +251,24 @@ class TestHookBatchSchema(unittest.TestCase):
             again = bootstrap_verify_harness(str(repo), force=True)
             self.assertEqual((again["manifest"]["schema_version"], again["preserved_hooks"]), (5, True))
             self.assertEqual([(h["name"], h["batch"]) for h in again["manifest"]["hooks"]], [("lint", 1), ("db", 2)])
-            with self.assertRaisesRegex(ValueError, "Refusing to write an invalid harness.json: .*batch is required"):
-                bootstrap_verify_harness(str(repo), force=True, hooks=[_plain("lint")])
+            with self.assertRaisesRegex(ValueError, "partial batch schedule"):
+                bootstrap_verify_harness(str(repo), force=True, hooks=[_plain("lint", 1), _plain("db")])
+            flat = bootstrap_verify_harness(str(repo), force=True, dry_run=True, hooks=[_plain("lint")])
+            self.assertEqual((flat["manifest"]["schema_version"], flat["manifest"]["hooks"]),
+                             (5, hs.validate_hooks([_plain("lint")])))  # a flat v5 plan, never downgraded
+            path = repo / ".factonio" / "harness.json"
             _set_hooks(repo, [_plain("lint", 1), _plain("db", 3)])
-            before = (repo / ".factonio" / "harness.json").read_bytes()
-            with self.assertRaisesRegex(ValueError, "Refusing to regenerate over an invalid batch schedule"):
-                bootstrap_verify_harness(str(repo), force=True)
-            self.assertEqual((repo / ".factonio" / "harness.json").read_bytes(), before)
+            for raw in (None, '"batch": 2, "batch": 1', '"batch": 1, "batch": 1'):  # gapped, conflicting, equal
+                if raw is not None:
+                    _set_hooks(repo, [_plain("lint", 1), _plain("db", 2)])
+                    path.write_text(path.read_text(encoding="utf-8").replace('"batch": 1', raw), encoding="utf-8")
+                before = path.read_bytes()
+                explicit = [] if raw is None else [{"hooks": [_plain("lint", 1)]}]  # explicit hooks replace a gap
+                for kw in ({}, {"dry_run": True}, *explicit):
+                    with self.subTest(raw=raw, kw=kw), \
+                            self.assertRaisesRegex(ValueError, "Refusing to regenerate over an invalid batch schedule"):
+                        bootstrap_verify_harness(str(repo), force=True, **kw)
+                    self.assertEqual(path.read_bytes(), before)
             fresh = _make_repo(home, "plain")
             self.assertEqual(bootstrap_verify_harness(str(fresh), hooks=[_plain("lint")])["manifest"]
                              ["schema_version"], 4)
@@ -380,7 +429,7 @@ class TestHookBatchExecution(unittest.TestCase):
             with approval_stub():
                 res = check_harness(str(repo), run_doctor=True, run_hooks=True)
             self.assertFalse(res["ok"])
-            self.assertTrue(any("batch is required" in e for e in res["manifest_errors"]), res["manifest_errors"])
+            self.assertTrue(any("partial batch schedule" in e for e in res["manifest_errors"]), res["manifest_errors"])
             self.assertEqual((res["doctor"], res["hook_results"]), (None, None))
             self.assertFalse(marker.exists() or (home / "setup-ran").exists() or logs.started())
 
@@ -426,6 +475,45 @@ class TestHookBatchEvidence(unittest.TestCase):
             self.assertEqual((res["ok"], res["hooks_ok"], res["not_run_hooks"]), (False, False, ["db", "pw"]))
             self.assertEqual([h["name"] for h in res["required_hooks"]], ["db", "lint", "pw"])
             self.assertEqual([(h["name"], h["ok"]) for h in res["hook_results"]], [("lint", False)])
+            self.assertEqual([(h["name"], h["ok"]) for h in res["optional_hook_results"]], [("opt", False)])
+
+    def test_mechanical_checks_keep_a_batched_optional_failure_visible_without_blocking(self) -> None:
+        from factonio.harness import run_mechanical_checks
+
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            logs = _Logs(home)
+            repo = _v5_repo(home, [logs.hook("opt", 1, code=1, optional=True), logs.hook("lint", 1),
+                                   logs.hook("suite", 2)])
+            with approval_stub():
+                res = run_mechanical_checks(str(repo))
+                self.assertEqual(sorted(logs.started()), ["lint", "opt", "suite"])
+                code, out, _ = run("harness", "run-mechanical-checks", str(repo))
+            self.assertEqual((res["ok"], res["errors"]), (True, []), res)
+            self.assertEqual([(h["name"], h["ok"]) for h in res["hook_results"]], [("lint", True), ("suite", True)])
+            self.assertEqual([(h["name"], h["ok"], h["kind"]) for h in res["optional_hook_results"]],
+                             [("opt", False, "custom")])
+            self.assertNotIn("not_run_hooks", res)
+            self.assertEqual(code, 0, out)
+            self.assertIn("  Optional: [FAIL] opt (display-only, never blocks)", out)
+
+    def test_the_saved_receipt_keeps_the_blocked_names_additively(self) -> None:
+        from factonio.orchestrator.mechanical_verify import mv_receipt
+
+        head = "a" * 40
+        t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": head, "pr": None, "branch": "b",
+             "base_branch": "main", "unit": None}
+        ci = {"status": "pass", "ok": True, "ran": True}
+        fields = {"harness_present": True, "mechanical_checks": {"ran": True, "ok": False, "status": "fail"},
+                  "required_hooks": [{"name": n, "kind": "custom", "optional": False} for n in ("db", "lint")],
+                  "hook_results": [{"name": "lint", "ok": False}], "public_errors": ["Required hook 'lint' failed"]}
+        receipt = mv_receipt(t, ci, {**fields, "not_run_hooks": ["db", "opt", "db", "", 7]})
+        self.assertEqual((receipt["status"], receipt["not_run_hooks"]), ("fail", ["db", "opt"]))
+        self.assertEqual([h["name"] for h in receipt["hook_results"]], ["lint"])  # never fabricated outcomes
+        self.assertEqual(mv_receipt(t, ci, receipt)["not_run_hooks"], ["db", "opt"])  # survives re-evaluation
+        for absent in ({}, {"not_run_hooks": []}, {"not_run_hooks": "db"}):
+            with self.subTest(absent=absent):
+                self.assertNotIn("not_run_hooks", mv_receipt(t, ci, {**fields, **absent}))
 
     def test_pinned_mechanical_verification_names_blocked_hooks_and_never_awards_a_fast_path(self) -> None:
         from factonio.harness import run_mechanical_verify_local
@@ -443,6 +531,13 @@ class TestHookBatchEvidence(unittest.TestCase):
             self.assertEqual([h["name"] for h in mv["required_hooks"]], ["db", "lint", "pw"])
             self.assertEqual([h["name"] for h in mv["hook_results"]], ["lint"])
             self.assertEqual([h["name"] for h in mv["optional_hook_results"]], ["opt"])
+            from factonio.orchestrator.mechanical_verify import mv_receipt
+
+            saved = mv_receipt({"target_mode": "local", "full_repo": "acme/svc", "head_sha": head, "pr": None,
+                                "branch": "b", "base_branch": "main", "unit": None},
+                               {"status": "pass", "ok": True, "ran": True}, mv)
+            self.assertEqual((saved["status"], saved["not_run_hooks"]), ("fail", ["db", "pw"]))
+            self.assertEqual([h["name"] for h in saved["optional_hook_results"]], ["opt"])
             self.assertIn("Not run (a required hook failed in an earlier batch): db, pw", mv["public_errors"])
             receipt = fv.build_mechanical_verify_evidence(
                 target_mode="local", repo="acme/svc", head_sha=head, branch="b", base_branch="main",
@@ -456,6 +551,53 @@ class TestHookBatchEvidence(unittest.TestCase):
                 enabled=True, required_hooks=mv["required_hooks"], hook_results=[{"name": "lint", "ok": True}],
                 mechanical_checks_result={"ran": True, "ok": True}, holdout_scenarios=[], has_ui=False)
             self.assertEqual(fast["diff_mode"], "full")
+
+
+class TestHookBatchFlatV5(unittest.TestCase):
+    """Batches are all or none: a schema-v5 manifest without any ``batch`` is today's flat plan, digest and result."""
+
+    def test_flat_v5_has_the_flat_v4_digest_and_reaches_the_same_approval_refusal(self) -> None:
+        hooks = [{"name": n, "kind": "custom", "command": ["true"]} for n in ("lint", "db", "browser")]
+        digests = {v: ha.compute_harness_command_digest(_manifest(hooks, v))[0] for v in (4, 5)}
+        self.assertEqual(digests[4], digests[5])
+        run = harness_cli()
+        refusals = {}
+        for version in (4, 5):
+            with self.subTest(version=version), isolated_hermes_home() as home:
+                repo = _v5_repo(home, hooks)
+                if version == 4:
+                    _set_hooks(repo, hooks, schema_version=4)
+                    _commit_all(repo, "v4")
+                code, out, _ = run("harness", "check", str(repo), "--run-hooks", "--parallel-hooks", "--json")
+                res = json.loads(out)
+                self.assertEqual((code, res["manifest_errors"], res["hook_results"]), (1, [], None), res)
+                refusals[version] = [e for e in res["errors"] if "not approved" in e]
+                self.assertEqual(len(refusals[version]), 1, res["errors"])
+                self.assertEqual(len(res["errors"]), 1, res["errors"])
+        prefixes = {v: r[0].split("live digest ", 1)[1][:12] for v, r in refusals.items()}
+        self.assertEqual(prefixes[4], prefixes[5])  # both refusals name the same live digest
+
+    def test_flat_v5_runs_every_hook_after_a_required_failure_with_the_v4_result_shape(self) -> None:
+        from factonio.harness import run_harness_hooks, run_mechanical_checks
+
+        shapes = {}
+        for version in (4, 5):
+            with self.subTest(version=version), isolated_hermes_home() as home:
+                logs = _Logs(home)
+                hooks = [logs.hook("lint", None, code=1), logs.hook("opt", None, code=1, optional=True),
+                         logs.hook("suite", None)]
+                repo = _v5_repo(home, hooks)
+                if version == 4:
+                    _set_hooks(repo, hooks, schema_version=4)
+                    _commit_all(repo, "v4")
+                with approval_stub():
+                    res = run_harness_hooks(repo, parallel_hooks=True)
+                    mc = run_mechanical_checks(str(repo))
+                self.assertEqual((res["ok"], res["ran"], res["failed_required"]), (False, 3, ["lint"]), res)
+                self.assertEqual(set(res), {"ok", "ran", "passed", "failed_required", "warnings", "results"})
+                self.assertFalse({"not_run_hooks", "optional_hook_results"} & set(mc), mc)
+                shapes[version] = (sorted(mc), [(h["name"], h["ok"]) for h in mc["hook_results"]])
+        self.assertEqual(shapes[4], shapes[5])
 
 
 class TestHookBatchApproval(unittest.TestCase):

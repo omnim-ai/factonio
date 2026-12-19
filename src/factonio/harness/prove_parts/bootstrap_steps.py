@@ -22,7 +22,7 @@ from ..runtime_parts.fs_primitives import atomic_write, facade, restore_tree, sn
 from ..runtime_parts.harness_files import harness_paths, load_json
 from ..runtime_parts.git_repo import head_commit, is_git_repo_path, resolve_repo
 from ..schema import (
-    BATCH_KEY, HARNESS_DIR_NAME, HARNESS_JSON_NAME, HARNESS_SCHEMA_VERSION, V3_ONLY_MANIFEST_KEYS,
+    BATCH_KEY, DuplicateBatchError, HARNESS_DIR_NAME, HARNESS_JSON_NAME, HARNESS_SCHEMA_VERSION, V3_ONLY_MANIFEST_KEYS,
     V4_ONLY_MANIFEST_KEYS, V5_SCHEMA_VERSION, parse_hooks_list,
     VERIFY_MD_NAME, is_str_list, migrate_manifest, normalize_setup_steps, schema_deprecation_error, validate_hooks,
     setup_command_errors, stack_keeping_carried_packs, validate_sensitivity_probes, schema_version_errors,
@@ -58,10 +58,21 @@ def refused(base: dict[str, Any], existing: list[str]) -> dict[str, Any]:
     }
 
 
+def prior_manifest(harness_json: Path) -> dict[str, Any]:
+    """The prior harness.json object (``{}`` when absent or unparseable) every ``--force`` reader shares; a repeated
+    hook ``batch`` (conflicting or equal) refuses regeneration, ``dry_run`` included, since reading it last-wins would
+    silently rewrite the schedule."""
+    try:
+        return load_json(harness_json, strict_batch=True)
+    except DuplicateBatchError as exc:
+        raise ValueError(f"Refusing to regenerate over an invalid batch schedule: harness.json {exc}; remove the "
+                         "repeated key first") from exc
+
+
 def prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
     """The committed harness's valid hooks (``[]`` when malformed), refusing a deprecated schema v1 harness and an
     invalid batch schedule (dropping it would silently flatten the ordered checks)."""
-    prior = load_json(harness_json)
+    prior = prior_manifest(harness_json)
     # discover_harness also sees deprecated kinds in the effective verify.md hooks (md-only / hybrid harness).
     deprecated = schema_deprecation_error(prior) or discover_harness(repo_path)["schema_error"]
     if deprecated:
@@ -123,7 +134,7 @@ def apply_carried_fields(manifest: dict[str, Any], carried: dict[str, Any], harn
     merged = {**manifest, **carried}
     if not V4_ONLY_MANIFEST_KEYS.intersection(carried):
         return merged
-    merged["stack"] = stack_keeping_carried_packs(merged["stack"], load_json(harness_json).get("stack"), carried)
+    merged["stack"] = stack_keeping_carried_packs(merged["stack"], prior_manifest(harness_json).get("stack"), carried)
     return merged if "toolkit" in carried else toolkit_for_stack(merged)
 
 
@@ -133,7 +144,7 @@ def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[di
     if not existing or not harness_json.is_file():
         return []
     try:
-        return validate_sensitivity_probes(load_json(harness_json).get("sensitivity_probes"))
+        return validate_sensitivity_probes(prior_manifest(harness_json).get("sensitivity_probes"))
     except ValueError as exc:
         raise ValueError(f"Refusing to regenerate over invalid sensitivity_probes: {exc}; pass explicit "
                          "sensitivity_probes") from exc
@@ -142,11 +153,11 @@ def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[di
 def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any]:
     """The committed harness's opt-in setup (a v2 ``setup_command`` carried forward as v3 ``setup_steps``),
     ``setup_timeout``, other schema-v3 fields and the schema-v4 ``toolkit`` / ``gap_waivers`` (kept verbatim on
-    ``--force``), plus a prior schema v5 (never downgraded: unbatched hooks then fail validation); an invalid value
+    ``--force``), plus a prior schema v5 (never downgraded; a flat v5 plan stays valid); an invalid value
     fails closed instead of being silently dropped."""
     if not existing or not harness_json.is_file():
         return {}
-    prior = load_json(harness_json)
+    prior = prior_manifest(harness_json)
     # `version_key_errors` is silent on an unsupported version, so carrying its versioned keys needs a supported one.
     versioned = (V3_ONLY_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS).intersection(prior)
     # Carried v4 fields can restore Stack Packs from the prior `stack`, so an explicit malformed one (even `null`)

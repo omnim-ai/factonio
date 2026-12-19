@@ -53,6 +53,7 @@ from .schema_parts.batches import (
     batch_partition_error, validate_batch, BATCH_KEY as BATCH_KEY, batch_groups as batch_groups, blocked_names as blocked_names,
     declared_batch as declared_batch, lost_batch_prerequisites as lost_batch_prerequisites,
     reject_duplicate_batch as reject_duplicate_batch, stops_after as stops_after,
+    DuplicateBatchError as DuplicateBatchError, hooks_by_name as hooks_by_name,
 )
 from .schema_parts.glob_fields import (
     feature_map_errors, gap_waiver_paths, glob_closure, glob_step, is_str_list, merge_stars, nfa_glob_match,
@@ -80,7 +81,8 @@ from .schema_parts.hook_rules import (
     COVERED_FILE_MODES as COVERED_FILE_MODES, DEFAULT_SETUP_TIMEOUT as DEFAULT_SETUP_TIMEOUT,
     SETUP_STATUSES as SETUP_STATUSES, covered_content_digest as covered_content_digest,
     covered_digest_fresh as covered_digest_fresh, covered_file_mode as covered_file_mode, fmt_cmd as fmt_cmd,
-    gap_waiver_label as gap_waiver_label, md_json_argv as md_json_argv, str_feature_map as str_feature_map,
+    gap_waiver_label as gap_waiver_label, md_json_argv as md_json_argv,
+    str_feature_map as str_feature_map,
 )
 from .schema_parts.run_text import (
     BAD_SCENARIO_ENTRIES_ERROR, CONTAINER_CACHE_PREFIX, CONTAINER_CACHE_ROOT_RE, ENV_EXIT_CODES,
@@ -186,13 +188,12 @@ def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") 
 
 
 def batch_version_errors(version: Any, hooks: Any, label: str = "hooks") -> list[str]:
-    """One error per hook of ``hooks`` declaring ``batch`` unless ``version`` is 5, and per hook omitting it when it is
-    (a schema-v5 schedule is never partly implicit)."""
-    v5 = type(version) is int and version == V5_SCHEMA_VERSION
-    return [f"{label}[{idx}].{BATCH_KEY} is required in a schema_version 5 harness.json" if v5
-            else f"{label}[{idx}].{BATCH_KEY} requires a schema_version 5 harness.json"
-            for idx, hook in enumerate(parse_hooks_list(hooks))
-            if isinstance(hook, dict) and (BATCH_KEY in hook) is not v5]
+    """One error per hook of ``hooks`` declaring ``batch`` unless ``version`` is 5. A schema-v5 schedule is all or
+    none: no ``batch`` at all is a flat plan, a partial one fails `batch_partition_error`."""
+    if type(version) is int and version == V5_SCHEMA_VERSION:
+        return []
+    return [f"{label}[{idx}].{BATCH_KEY} requires a schema_version 5 harness.json"
+            for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict) and BATCH_KEY in hook]
 
 
 def reserved_kind_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
@@ -427,13 +428,9 @@ V4_FIELD_VALIDATORS: dict[str, Callable[[Any, Collection[str]], Any]] = {
 
 def _v3_plus_key_errors(manifest: Mapping[str, Any], version: int) -> list[str]:
     """Key errors of a schema v3, v4 or v5 manifest against its version's allowlist (`V3_MANIFEST_KEYS` /
-    `V4_MANIFEST_KEYS`, which v5 shares); a v3 manifest declaring a `V4_ONLY_MANIFEST_KEYS` key is told to migrate,
-    and a v5 manifest must declare its batched ``hooks`` itself (verify.md hooks cannot carry a schedule)."""
+    `V4_MANIFEST_KEYS`, which v5 shares); a v3 manifest declaring a `V4_ONLY_MANIFEST_KEYS` key is told to migrate."""
     errors: list[str] = []
     v4 = is_v4_plus_version(version)
-    if version == V5_SCHEMA_VERSION and manifest.get("hooks") is None:
-        errors.append(f"harness.json schema_version 5 must declare `hooks` (each with a `{BATCH_KEY}`); verify.md "
-                      "hooks cannot carry a batch schedule")
     if "setup_command" in manifest:
         errors.append(f"harness.json `setup_command` is not allowed in schema_version {version}; declare `setup_steps`")
     allowed = V4_MANIFEST_KEYS if v4 else V3_MANIFEST_KEYS

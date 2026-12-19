@@ -20,6 +20,7 @@ from .runtime_parts.fs_primitives import facade, make_tree_writable
 from .runtime_parts.git_repo import resolve_repo
 from .schema import (
     BAD_SCENARIO_ENTRIES_ERROR,
+    BATCH_KEY,
     DEFAULT_HOOK_TIMEOUT,
     is_ignored_scenario_dir,
     optional_unit_slug,
@@ -318,6 +319,16 @@ def optional_hook_evidence(chk: dict[str, Any]) -> list[dict[str, Any]]:
             if isinstance(r, dict) and r.get("optional") is True and r.get("name")]
 
 
+def batched_optional_fields(chk: Mapping[str, Any]) -> dict[str, Any]:
+    """``{"optional_hook_results": [...]}`` (`optional_hook_evidence`) when the run's hooks declare a schema-v5
+    ``batch`` and an optional hook completed, else ``{}``: display-only and apart from ``hook_results``, so an optional
+    failure stays visible without gating the next batch or the result, and an unbatched result keeps its legacy
+    bytes."""
+    batched = any(isinstance(h, Mapping) and BATCH_KEY in h for h in chk.get("hooks") or [])
+    optional = optional_hook_evidence(dict(chk)) if batched else []
+    return {"optional_hook_results": optional} if optional else {}
+
+
 def _path_spellings(path: Path) -> tuple[str, ...]:
     return tuple(dict.fromkeys([str(path), os.path.realpath(path)]))
 
@@ -408,5 +419,6 @@ def run_mechanical_checks(
         "errors": [public_error(str(e), hidden) for e in chk.get("errors") or []],
         **({} if clean_unit is None else {"unit": clean_unit}),
         **({"gate_loosening": gate} if "loosened_journeys" in gate else {}),
+        **batched_optional_fields(chk),
         **not_run_fields(chk),
     }

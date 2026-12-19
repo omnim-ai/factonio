@@ -229,6 +229,8 @@ def _print_harness_run_mechanical_checks(res: dict[str, Any]) -> None:
         print(f"  {key}: {la.get(key)}")
     for err in res.get("errors") or []:
         print(f"  Error: {err}")
+    for opt in res.get("optional_hook_results") or []:
+        print(f"  Optional: [{'OK  ' if opt.get('ok') else 'FAIL'}] {opt.get('name')} (display-only, never blocks)")
     for name in res.get("not_run_hooks") or []:
         print(f"  Not run: {name} (a required hook failed in an earlier batch)")
 

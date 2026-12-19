@@ -524,8 +524,7 @@ class TestBatchScheduleSchemaHardening(unittest.TestCase):
 
     def test_batch_version_errors_are_exact(self) -> None:
         hooks = [self._hook("a", 1), self._hook("b")]
-        self.assertEqual(hs.batch_version_errors(5, hooks, "L"),
-                         ["L[1].batch is required in a schema_version 5 harness.json"])
+        self.assertEqual(hs.batch_version_errors(5, hooks, "L"), [])  # all or none: `batch_partition_error`
         for version in (3, 4, None, "5", 5.0, True):
             with self.subTest(version=version):
                 self.assertEqual(hs.batch_version_errors(version, hooks, "L"),
@@ -534,15 +533,22 @@ class TestBatchScheduleSchemaHardening(unittest.TestCase):
         self.assertTrue(hs.is_v4_plus_version(5) and hs.is_v4_plus_version(4))
         self.assertFalse(any(hs.is_v4_plus_version(v) for v in (3, 6, True, 4.0, "4")))
 
-    def test_v5_declares_its_own_hooks_and_migrates_unchanged(self) -> None:
+    def test_hooks_by_name_keeps_the_first_named_declaration(self) -> None:
+        first, dup, unnamed = {"name": " lint ", "batch": 1}, {"name": "lint", "batch": 2}, {"name": None}
+        self.assertEqual(hs.hooks_by_name([first, "junk", unnamed, {"name": " "}, dup, {"name": "db"}]),
+                         {"lint": first, "db": {"name": "db"}})
+        self.assertEqual(hs.hooks_by_name([]), {})
+
+    def test_v5_batches_are_all_or_none_and_migrate_unchanged(self) -> None:
         base = {"schema_version": 5, "phases": {k: [] for k in hs.PHASE_KEYS}, "feature_map": []}
         self.assertEqual(validate_manifest({**base, "hooks": [self._hook("a", 1)]}), [])
+        self.assertEqual(validate_manifest({**base, "hooks": [self._hook("a"), self._hook("b")]}), [])
         self.assertEqual(validate_manifest({**base, "hooks": []}), [])
-        need = ("harness.json schema_version 5 must declare `hooks` (each with a `batch`); verify.md hooks cannot "
-                "carry a batch schedule")
-        self.assertEqual(validate_manifest(base), [need])
-        self.assertEqual(validate_manifest({**base, "hooks": None}), [need])
+        self.assertEqual(validate_manifest(base), [])
         self.assertEqual(validate_manifest({**base, "schema_version": 4}), [])
+        self.assertEqual(validate_manifest({**base, "hooks": [self._hook("a", 1), self._hook("b")]}),
+                         ["harness.json hooks invalid: partial batch schedule: hook(s) 'b' declare no `batch`; once "
+                          "any hook declares `batch`, every hook must"])
         v5 = {**base, "hooks": [self._hook("a", 1)]}
         self.assertEqual(hs.migrate_manifest(v5), v5)
         self.assertEqual(hs.migrate_manifest({**base, "schema_version": 3})["schema_version"], 4)

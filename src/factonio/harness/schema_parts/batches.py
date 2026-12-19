@@ -3,7 +3,8 @@ loosening and execution share.
 
 A hook's ``batch`` is a positive JSON integer; equal numbers form one group and groups run in ascending order, each
 finishing before the next is admitted. A completed required failure in a group stops every later group. Without
-any ``batch`` every hook forms a single group (today's flat execution).
+any ``batch`` every hook forms a single group (today's flat execution). `hooks_by_name` is the by-name matching every
+committed-base comparison shares.
 """
 
 from __future__ import annotations
@@ -18,25 +19,31 @@ BATCH_KEY = "batch"
 
 
 def validate_batch(value: Any, label: str) -> int:
-    """A real ``int`` (never ``bool``) of at least 1; ``ValueError`` naming ``label`` otherwise (the value is shown
-    only by type, so a huge or untrusted string never reaches the message)."""
+    """A real ``int`` (never ``bool``) of at least 1; ``ValueError`` naming ``label`` otherwise (a short integer is
+    shown, anything else only by type, so a huge or untrusted value never reaches the message)."""
     if type(value) is not int or value < 1:
-        shown = repr(value) if type(value) is int else f"a {type(value).__name__}"
+        shown = (f"a {type(value).__name__}" if type(value) is not int
+                 else repr(value) if value > -10**6 else "a large negative integer")
         raise ValueError(f"{label}.batch must be a positive JSON integer (1, 2, ...); got {shown}")
     return value
 
 
+class DuplicateBatchError(ValueError):
+    """A JSON object repeats ``batch``: a conflicting declaration that no reader may resolve last-wins."""
+
+
 def reject_duplicate_batch(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """JSON ``object_pairs_hook``: an object repeating ``batch`` is a conflicting declaration, never last-wins."""
+    """JSON ``object_pairs_hook``: an object repeating ``batch`` (conflicting or equal) raises `DuplicateBatchError`."""
     if sum(1 for key, _ in pairs if key == BATCH_KEY) > 1:
-        raise ValueError(f"a hook declares `{BATCH_KEY}` more than once")
+        raise DuplicateBatchError(f"a hook declares `{BATCH_KEY}` more than once")
     return dict(pairs)
 
 
 def batch_partition_error(hooks: Sequence[Mapping[str, Any]], *, dense: bool = True) -> Optional[str]:
     """Why validated ``hooks`` (each `batch` already a positive int) do not form a complete schedule, else ``None``:
     once any hook declares ``batch`` every hook must, and (when ``dense``, i.e. not a subset of an already validated
-    plan such as its required hooks) the numbers used must be exactly 1..N without gaps."""
+    plan such as its required hooks) the numbers used must be exactly 1..N without gaps. Work is bounded by the hook
+    count, never by a declared number."""
     batched = [h for h in hooks if BATCH_KEY in h]
     if not batched:
         return None
@@ -52,7 +59,8 @@ def batch_partition_error(hooks: Sequence[Mapping[str, Any]], *, dense: bool = T
     for expected, number in enumerate(sorted(first), start=1):
         if number != expected:
             return (f"hook batches must be numbered 1..N without gaps: hook {first[number]!r} follows batch "
-                    f"{expected - 1}, but no hook declares batch {expected}")
+                    f"{expected - 1}, but no hook declares batch {expected} ({len(hooks)} hook(s) can use at most "
+                    f"batches 1..{len(hooks)})")
     return None
 
 
@@ -85,11 +93,14 @@ def declared_batch(hook: Any) -> Optional[int]:
     return value if type(value) is int and value >= 1 else None
 
 
-def _first_by_name(hooks: Iterable[Any]) -> dict[str, tuple[int, Mapping[str, Any]]]:
-    out: dict[str, tuple[int, Mapping[str, Any]]] = {}
-    for index, hook in enumerate(hooks):
-        if isinstance(hook, Mapping) and str(hook.get("name") or "").strip():
-            out.setdefault(str(hook["name"]).strip(), (index, hook))
+def hooks_by_name(hooks: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
+    """Each named raw hook of ``hooks`` by its stripped ``name``, first declaration wins, in declaration order
+    (gate comparisons match committed and live hooks by name; non-mappings and blank names are skipped)."""
+    out: dict[str, Mapping[str, Any]] = {}
+    for hook in hooks:
+        name = str(hook.get("name") or "").strip() if isinstance(hook, Mapping) else ""
+        if name:
+            out.setdefault(name, hook)
     return out
 
 
@@ -98,24 +109,27 @@ def lost_batch_prerequisites(base_hooks: Iterable[Any], live_hooks: Iterable[Any
     base made wait for a required hook in a strictly earlier batch, where that prerequisite is now removed,
     optional, unbatched or no longer strictly earlier. Only a required predecessor is a barrier; adding barriers or
     moving a prerequisite while it still precedes each former successor costs nothing. Runs in O(n log n): each
-    hook checks only the worst predecessor of a prefix, never a materialized pairwise graph."""
-    base, live = _first_by_name(base_hooks), {name: hook for name, (_, hook) in _first_by_name(live_hooks).items()}
-    prereqs: list[tuple[int, int, float, str]] = []  # (base batch, base index, live batch or inf, name)
-    for name, (index, hook) in base.items():
+    hook checks only the worst predecessor of a prefix, never a materialized pairwise graph. Batch numbers stay
+    integers (``(0, batch)``; ``(1, 0)`` = no longer gating, ``(-1, 0)`` = unbatched successor), so an unvalidated
+    huge number never overflows."""
+    base, live = hooks_by_name(base_hooks), hooks_by_name(live_hooks)
+    prereqs: list[tuple[int, int, tuple[int, int], str]] = []  # (base batch, base position, live key, name)
+    for index, (name, hook) in enumerate(base.items()):
         number, now = declared_batch(hook), live.get(name)
         if number is None or hook.get("optional", False) is not False:
             continue
-        gates = now is not None and now.get("optional", False) is False and declared_batch(now) is not None
-        prereqs.append((number, index, float(declared_batch(now) or 0) if gates else float("inf"), name))
+        live_number = declared_batch(now) if now is not None and now.get("optional", False) is False else None
+        prereqs.append((number, index, (1, 0) if live_number is None else (0, live_number), name))
     prereqs.sort()
-    worst: list[tuple[float, int, str]] = []  # prefix maxima of (live batch, -base index, name)
+    worst: list[tuple[tuple[int, int], int, str]] = []  # prefix maxima of (live key, -base position, name)
     for _, index, key, name in prereqs:
         worst.append(max(worst[-1], (key, -index, name)) if worst else (key, -index, name))
     starts = [p[0] for p in prereqs]
     out: list[tuple[str, str]] = []
-    for name, (_, hook) in base.items():
+    for name, hook in base.items():
         number, current = declared_batch(hook), live.get(name)
         count = bisect_left(starts, number) if number is not None and current is not None else 0
-        if count and worst[count - 1][0] >= (declared_batch(current) or float("-inf")):
+        now_number = declared_batch(current)
+        if count and worst[count - 1][0] >= ((-1, 0) if now_number is None else (0, now_number)):
             out.append((worst[count - 1][2], name))
     return out

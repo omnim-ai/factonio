@@ -553,7 +553,7 @@ def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, Path
     flags = harness_flags(chk)
     required, results = hook_evidence(with_full_streams(chk, failed), timings=True, worktree_paths=public[0], hidden=hidden)
     removed = _removed_harness_files(work, base_ref)
-    blocked = not_run_hooks(chk)  # the receipt names them in public_errors (its schema has no not_run field)
+    blocked = not_run_hooks(chk)  # also named in public_errors, so older receipt readers still see why it failed
     errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or []),
               *(public_error(line, hidden) for line in map(failing_hook_error, results) if line),
               *([public_error(f"{NOT_RUN_ERROR}: {', '.join(blocked)}", hidden)] if blocked else [])]

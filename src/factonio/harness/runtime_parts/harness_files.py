@@ -14,7 +14,7 @@ from ..markdown import effective_hooks_and_phases, split_sections
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, hook_report_version_errors, is_str_list,
-    reject_duplicate_batch, schema_deprecation_error, validate_hooks, validate_sensitivity_probes, sanitize_mutation_paths,
+    DuplicateBatchError, reject_duplicate_batch, schema_deprecation_error, validate_hooks, validate_sensitivity_probes, sanitize_mutation_paths,
     setup_command_errors, version_key_errors,
 )
 from .fs_primitives import ABSENT_ERRNOS, path_is_file, read_confined_file
@@ -39,11 +39,15 @@ def harness_paths(repo_path: Path) -> tuple[Path, Path, Path]:
     return hdir, hdir / VERIFY_MD_NAME, hdir / HARNESS_JSON_NAME
 
 
-def load_json(path: Path) -> dict[str, Any]:
+def load_json(path: Path, *, strict_batch: bool = False) -> dict[str, Any]:
+    """The JSON object at ``path`` (``{}`` when absent, unreadable, malformed or not an object). ``strict_batch`` (a
+    harness.json) raises `DuplicateBatchError` on a repeated hook ``batch`` instead of reading it last-wins."""
     if not path_is_file(path):
         return {}
     try:
-        data = json.loads(read_text(path))
+        data = json.loads(read_text(path), object_pairs_hook=reject_duplicate_batch if strict_batch else None)
+    except DuplicateBatchError:
+        raise
     except (ValueError, OSError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}

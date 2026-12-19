@@ -171,6 +171,9 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
         **{k: fields[k] for k in MV_RECEIPT_FIELDS if k in fields},
     )
     receipt["unit"] = t["unit"]
+    names = fields.get("not_run_hooks")  # additive, only on a schema-v5 batch stop: never results, so never evidence
+    if isinstance(names, list) and (blocked := list(dict.fromkeys(n for n in names if isinstance(n, str) and n))):
+        receipt["not_run_hooks"] = [str(scrub_public(name)) for name in blocked]
     receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
     receipt["watched_file_changes"] = public_watched_files(fields.get("watched_file_changes"))
     return with_journey_acceptance(with_journey_fields(receipt, fields), fields)
