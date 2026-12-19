@@ -47,8 +47,9 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
             "the run's repro/ directory is linked automatically when it holds files.",
         },
         "unit": {**UNIT_SCHEMA, "description": UNIT_SCHEMA["description"] + " Enforces the unified Retry "
-                 "budget (max_retries) for repeat Build Cards on the same Unit; at the limit no Build is created and "
-                 "the refusal carries `retry_limit` (one assessment Card, then the owner's recorded decision)."},
+                 "budget (max_retries) for repeat Build Cards on the same Unit; at the limit, or earlier when the "
+                 "newest round repeats an earlier rejected blocking defect, no Build is created and the refusal "
+                 "carries `retry_limit` with its `trigger` (one assessment Card, then the owner's recorded decision)."},
         "allow_closed_workstream": ALLOW_CLOSED_SCHEMA,
     },
     "required": ["repo", "workstream", "title", "body"],

@@ -12,7 +12,9 @@ from ..config.config import in_worker_context, is_worker_profile
 from ..orchestrator.retry_limit import (
     OWNER_SURFACES, load_assessment_card, record_retry_decision, validate_retry_decision,
 )
-from ..verification.retry_assessment import OUTCOMES, assessment_handoff_failures, ledger_open_code_ids
+from ..verification.retry_assessment import (
+    OUTCOMES, assessment_handoff_failures, ledger_open_code_ids, recurrence_handoff_failures, requires_diagnosis,
+)
 from .agent_tools_common import completion_metadata, UNIT_SCHEMA
 from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
 
@@ -106,15 +108,20 @@ def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any,
 
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own assessment Card: block until its
-    metadata holds a valid outcome (`retry_assessment.assessment_handoff_failures`); ``None`` for any other Card."""
+    metadata holds a valid outcome (`retry_assessment.assessment_handoff_failures`) and, on a repeated-defect
+    assessment (`retry_assessment.requires_diagnosis`), its diagnosis (`retry_assessment.recurrence_handoff_failures`);
+    ``None`` for any other Card."""
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_assessment_card(card_id) if card_id else None
     if card is None:
         return None
-    failures = assessment_handoff_failures(completion_metadata(args), ledger_open_code_ids(card.get("body")))
+    meta, body = completion_metadata(args), card.get("body")
+    failures = assessment_handoff_failures(meta, ledger_open_code_ids(body))
+    failures += recurrence_handoff_failures(meta) if requires_diagnosis(body) else []
     if not failures:
         return None
     return {"action": "block", "message": (
-        "BLOCKED: kanban_complete of a Retry-limit assessment Card needs metadata with exactly one outcome, its why, "
-        f"a recommendation and, for complete_fix, the full inventory: {'; '.join(failures)}. Fix the metadata and "
+        "BLOCKED: kanban_complete of a Retry assessment Card needs metadata with exactly one outcome, its why, "
+        "a recommendation, for complete_fix the full inventory and, for a repeated defect, its diagnosis: "
+        f"{'; '.join(failures)}. Fix the metadata and "
         "retry kanban_complete.")}

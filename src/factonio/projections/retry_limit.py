@@ -22,8 +22,9 @@ from ..verification.panel import (
 )
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
-    assessment_metadata, assessment_stamps, bound_decision, can_assess, ledger_open_code_ids, newest_assessment,
-    newest_run_id, parse_amendment_stamp, parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
+    assessment_metadata, assessment_stamps, bound_decision, can_assess, early_assessment_due, ledger_open_code_ids,
+    newest_assessment, newest_run_id, parse_amendment_stamp, parse_retry_decision_stamp, recurrence_links,
+    requires_diagnosis, retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
 from . import actions
@@ -55,6 +56,7 @@ LANE_REASONS: dict[str, str] = {
     status: f"The Retry assessment is {word}. You decide what happens next when it finishes."
     for status, word in (("running", "running"), ("pending", "queued"), ("warn", "blocked"))}
 HEADLINE = "Retry limit reached: decide what happens to this Unit"
+REPEAT_HEADLINE = "Repeated defect: decide what happens to this Unit"
 WHO_CAN_ACT = ("The owner, in the dashboard, with `hermes factonio retry-decision` or the approval-gated "
                "`factonio_record_retry_decision` tool.")
 ENDPOINT = "/retry-decision"
@@ -263,6 +265,16 @@ def _amendment(ctx: _Ctx, decision: Optional[Mapping[str, Any]]) -> Optional[Car
     return stamped[-1] if stamped else None
 
 
+def _repeat_due(ctx: _Ctx, unit: Optional[str], builds: Sequence[Card], decision: Optional[Mapping[str, Any]]) -> bool:
+    """Does the Build guard refuse an allowed Build of ``unit`` for a repeated defect (`early_assessment_due`)?"""
+    if len(builds) < 2:
+        return False
+    card = _current_card(ctx, unit, builds[-1])
+    return early_assessment_due(recurrence_links(ctx.inp.tasks, ctx.inp.runs, unit=unit),
+                                unfinished=unfinished_verify_cards(ctx.inp.tasks, unit), decision=decision,
+                                current_assessment_id=str(card["id"]) if card is not None else None)
+
+
 def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], builds: Sequence[Card]
            ) -> tuple[Optional[str], Optional[Mapping[str, Any]], Optional[Card]]:
     """``(state, governing bound decision, current assessment Card)`` of §8.2 (``state`` ``None``: nothing served)."""
@@ -273,12 +285,11 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
                               budget=check_unit_retry_budget(entry, limit), runs=inp.runs)
     if verdict["awaiting"] in ("none", "amendment"):
         return ("stopped" if verdict["awaiting"] == "none" else "amendment"), decision, None
-    if verdict["allowed"]:
-        return ("build_allowed" if decision is not None else None), decision, None
     newest = builds[-1]
-    assessable = can_assess(newest, has_evidence=newest_round_has_evidence(inp.tasks, inp.runs, inp.receipts or (),
-                                                                           unit=unit),
-                            unfinished=unfinished_verify_cards(inp.tasks, unit))
+    if verdict["allowed"] and not _repeat_due(ctx, unit, builds, decision):
+        return ("build_allowed" if decision is not None else None), decision, None
+    assessable = can_assess(newest, runs=inp.runs.get(newest["id"]),
+                            unfinished=unfinished_verify_cards(inp.tasks, unit), has_evidence=newest_round_has_evidence(inp.tasks, inp.runs, inp.receipts or (), unit=unit))
     if not assessable:
         spent_fix = decision is not None and decision["choice"] == "complete_fix" \
             and parse_retry_decision_stamp(newest.get("body")) == decision["id"]
@@ -315,18 +326,21 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     item = {"state": state, "status": status, "card_id": safe_card_id(card.get("id")),
             "created_ms": epoch_ms(card.get("created_at")), "round": result.served["after_round"] if result else None,
             "used": used, "limit": limit, "outcome": result.outcome if result else None,
+            "repeated": requires_diagnosis(card.get("body")),
             "recommendation": result.served["recommendation"] if result else None} \
         if card is not None and state in ("assessment", "owner_decision") else None
-    return {"build_id": str(builds[-1]["id"]), "detail": detail, "actions": acts, "item": item,
+    served = [str(b["id"]) for b in builds if str(b["id"]) in ctx.cards] or [str(builds[-1]["id"])]
+    return {"build_id": served[-1], "detail": detail, "actions": acts, "item": item,
             "live": None if live is None else {"badge": "Assessing" if state == "assessment" else "Amending",
                                                "card_id": str(live["id"])}}
 
 
 def unit_views(inp: Optional[RetryInputs], workstream: str, cards: Sequence[Card], attempts: Mapping[str, Attempt],
                roots: Sequence[str] = ()) -> dict[str, dict[str, Any]]:
-    """Each stamped Unit's (the implicit one too) Retry-limit view, keyed by its newest Build Card id (the served
-    Unit holding that Card carries it): ``{build_id, detail, actions, item, live}``. Empty without inputs or while the
-    Decision Trail is unreadable (unknown evidence authorizes nothing)."""
+    """Each stamped Unit's (the implicit one too) Retry-limit view, keyed by its newest served Build Card id (the
+    served Unit holding that Card carries it; an archived newest Build is not served, but its assessment still is):
+    ``{build_id, detail, actions, item, live}``. Empty without inputs or while the Decision Trail is unreadable
+    (unknown evidence authorizes nothing)."""
     if inp is None or inp.decisions is None or inp.receipts is None:
         return {}
     ctx = _Ctx(inp, workstream, {str(c.get("id")): c for c in cards}, attempts, roots)
@@ -342,7 +356,7 @@ LIVE_LINES: dict[str, str] = {"Assessing": "Retry assessment · Running", "Amend
 
 def view_of(views: Mapping[str, Mapping[str, Any]], cards: Sequence[Card], terminal: bool
             ) -> Optional[Mapping[str, Any]]:
-    """The view of the served Unit holding a view's newest Build Card; ``None`` once it is merged or closed."""
+    """The view of the served Unit holding a view's newest served Build Card; ``None`` once it is merged or closed."""
     ids = {str(c.get("id")) for c in cards}
     return None if terminal else next((v for k, v in views.items() if k in ids), None)
 

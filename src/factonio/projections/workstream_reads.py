@@ -14,7 +14,7 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
 )
 from ..foundation.validators import FULL_SHA_RE
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
+from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.cards import load_card_parents
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION
@@ -74,23 +74,28 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Op
     return out
 
 
-def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> dict[str, int]:
+def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, int], set[str]]:
     """Each workstream's upper bound on the Build executions `guard_retry_limit` budgets: every worker Build Card
-    (archived too) counts its raw run count, at least one (a Card without a run reserves one, `task_budgeted_runs`)."""
-    col, out = KANBAN_WORKSTREAM_COLUMN, dict[str, int]()
+    (archived too) counts its raw run count, at least one (a Card without a run reserves one, `task_budgeted_runs`);
+    and the workstreams holding an assessment Card (a repeated defect spawns one before the limit)."""
+    col, out, assessed = KANBAN_WORKSTREAM_COLUMN, dict[str, int](), set[str]()
     for row in chunked_in_query(
             conn, f"SELECT t.{col}, t.title, t.skills, COUNT(r.id) FROM tasks t LEFT JOIN task_runs r ON "
                   f"r.task_id = t.id WHERE t.{col} IN ({{placeholders}}) AND t.assignee = ? GROUP BY t.id",
             list(names), suffix_params=(WORKER_PROFILE,)):
-        if classify_phase_from_card({"title": row[1], "skills": row[2]}) == "build":
+        phase = classify_phase_from_card({"title": row[1], "skills": row[2]})
+        if phase == "build":
             out[str(row[0])] = out.get(str(row[0]), 0) + max(1, int(row[3]))
-    return out
+        elif phase == ASSESS_PHASE:
+            assessed.add(str(row[0]))
+    return out, assessed
 
 
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
                       repos: dict[str, tuple[Optional[dict[str, Any]], Optional[int]]]) -> dict[str, RetryInputs]:
-    """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, or more Build
-    executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more): the very rows
+    """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, an assessment Card,
+    or more Build executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more): the very
+    rows
     `guard_retry_limit` reads (every Card, archived too,
     with its body, Kanban parents and idempotency key; full runs; the Trail rows), in one batch over the lent
     connections. ``repos``: each workstream's registered Repository entry and resolved ``max_retries``.
@@ -99,11 +104,12 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
 
     shortcut: a workstream at its limit re-parses its Card headers here (the Thread Card read already cut them once);
     share that read's header memo if limit-reaching workstreams ever dominate a scope."""
-    rows, bound = _retry_trail(tconn, names), _build_executions_bound(kconn, names) if names else {}
+    rows = _retry_trail(tconn, names)
+    bound, assessed = _build_executions_bound(kconn, names) if names else ({}, set())
 
     def over(name: str) -> bool:
         limit = repos.get(name, (None, None))[1]
-        return limit is None or bound.get(name, 0) > limit
+        return limit is None or bound.get(name, 0) > limit or name in assessed
 
     wanted = [n for n in names if rows is not None and (bool(rows[n]) or over(n))]
     if not wanted:

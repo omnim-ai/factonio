@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -1833,6 +1834,45 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
         self.assertNotIn("sentinel", beh_card)
 
 
+class TestEarlyAssessmentLinks(unittest.TestCase):
+    """New Verify Cards stamp the ids a blocking finding may link to; the worker hook refuses any other link."""
+
+    def test_early_assessment_new_verify_cards_stamp_linkable_findings_and_gate_related_prior(self):
+        with contextlib.ExitStack() as stack:
+            home = stack.enter_context(isolated_hermes_home())
+            hook = TestVerifyHandoffThroughTheHook()._hook(stack)
+            _register(home)
+            _round_two_board(builds=2)
+            with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn:
+                rid = str(conn.execute("SELECT id FROM task_runs WHERE task_id = 't_code'").fetchone()[0])
+            res = _spawn()
+            code_id, beh_id = res["verify_code_task_id"], res["verify_behavior_task_id"]
+            code, beh = _bodies()[code_id], _bodies()[beh_id]
+            self.assertEqual(rc.parse_linkable(code), {"t_code#1": rid, "t_code#2": rid})
+            self.assertEqual(list(rc.parse_linkable(beh) or {}), ["t_beh#1"])
+            self.assertIn("`related_prior`", code.split("\n## Verdict Report\n", 1)[1])
+            link = {"id": "t_code#1", "evidence": "the same unchecked bound on the sibling route"}
+            blocker = {**CODE, **CAUSE, "repro_detail": REPRO_DETAIL, "location": "b.py:2"}
+            both = [status("t_code#1", "fixed"), status("t_code#2", "fixed")]
+            self.assertIsNone(TestVerifyHandoffThroughTheHook._complete(
+                hook, code_id, meta("reject", [{**blocker, "related_prior": link}], both)))
+            for bad, line in (({**link, "id": "t_beh#1"}, ".id must name an id"),
+                              ({**link, "evidence": " "}, ".evidence must be a non-blank string")):
+                out = TestVerifyHandoffThroughTheHook._complete(
+                    hook, code_id, meta("reject", [{**blocker, "related_prior": bad}], both))
+                self.assertIn(f"findings[1].related_prior{line}", out["message"])
+            advisory = {**CODE, "severity": "non-blocking", "related_prior": link}
+            out = TestVerifyHandoffThroughTheHook._complete(hook, code_id, meta("pass", [advisory], both))
+            self.assertIn("allowed only on a blocking code finding", out["message"])
+        with isolated_hermes_home() as home:
+            _register(home)
+            _seed([card("t_b1", "build", 0)], {})
+            first_id = _spawn()["verify_code_task_id"]
+            first = _bodies()[first_id]
+        self.assertIn(f"\n{rc.LINKABLE_LABEL} none\n", first.split("\n## ", 1)[0])
+        self.assertNotIn("`related_prior`", first)
+
+
 # --- #561: a Behavior Check must not hand a malformed deferral to the land gate (Define regression) ------------
 
 
@@ -1866,7 +1906,6 @@ class TestBehaviorDeferralHandoff(unittest.TestCase):
             self.assertIsNotNone(refusal, 'Behavior completion accepted a bare deferred_criteria kind')
             self.assertEqual(refusal['action'], 'block')
             self.assertIn('deferred_criteria', refusal['message'])
-
 
 
 if __name__ == "__main__":

@@ -334,3 +334,62 @@ class TestReviewCorrectionHistoryBarrier(unittest.TestCase):
         reports = fl.review_reports(tasks, runs, unit="u1")
         self.assertEqual(reports[0]["metadata"]["note"], "holdout/u1/sentinel.md")
         self.assertNotIn("entinel", rc.render_review_history("code", [], reports, None, []))
+
+
+SIBLING = {**CODE, "location": "b.py:9", "cause": "paths are joined unescaped", "regression": "the join stays inside"}
+LINK = {"id": "t_v1#1", "evidence": "b.py:9 calls the same unescaped join the t_v1#1 fix skipped"}
+
+
+def entry(fid: str, lane: str = "code", kind: str = "code", severity: str = "blocking",
+          source: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    return {"id": fid, "lane": lane, "kind": kind, "severity": severity,
+            "source": {"card_id": fid.split("#")[0], "run_id": "11", "ordinal": 1} if source is None else source}
+
+
+class TestReviewCorrectionLinks(unittest.TestCase):
+    """early_assessment: the ids a new Verify Card may link to, its trusted stamp and the handoff of a link."""
+
+    def test_early_assessment_only_the_lanes_blocking_code_findings_are_linkable(self):
+        entries = [entry("t_a#1"), entry("t_a#2", severity="non-blocking"), entry("t_a#3", kind="scenario"),
+                   entry("t_b#1", lane="behavior"), entry("d_r#1", lane="code", source={"receipt_id": "d_r"})]
+        self.assertEqual([e["id"] for e in rc.linkable_entries(entries, "code")], ["t_a#1"])
+        self.assertEqual([e["id"] for e in rc.linkable_entries(entries, "behavior")], ["t_b#1"])
+
+    def test_early_assessment_the_linkable_stamp_binds_each_id_to_its_run_and_round_trips(self):
+        unknown = [entry("t_a#2", source={"card_id": "t_a", "run_id": None, "ordinal": 2}),
+                   entry("t_a#3", source={"card_id": "t_a", "run_id": "x1", "ordinal": 3})]
+        stamp = rc.linkable_stamp([entry("t_a#1"), *unknown])
+        self.assertEqual(stamp, f"{rc.LINKABLE_LABEL} `t_a#1`@`11` `t_a#2`@none `t_a#3`@none\n")
+        self.assertEqual(rc.parse_linkable(f"## C\n{stamp}\n## U\n"), {"t_a#1": "11", "t_a#2": None, "t_a#3": None})
+        self.assertEqual(rc.linkable_stamp([]), f"{rc.LINKABLE_LABEL} none\n")
+        self.assertEqual(rc.parse_linkable(f"## C\n{rc.LINKABLE_LABEL} none\n"), {})
+        self.assertIsNone(rc.parse_linkable("## C\n- Unit: `u1`\n\n## U\n" + stamp))  # below the header
+        for bad in ("`t_a#1`@`11` `t_a#1`@`12`", "`t_a#1`", "x", "`t_a#1`@`11` junk", "junk `t_a#1`@`11`", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                rc.parse_linkable(f"## C\n{rc.LINKABLE_LABEL} {bad}\n")
+        with self.assertRaises(ValueError):
+            rc.parse_linkable(f"## C\n{stamp}{stamp}")
+        self.assertIn("`related_prior`", rc.link_rule([entry("t_a#1")]))
+        self.assertEqual(rc.link_rule([]), "")
+
+    def test_early_assessment_a_link_must_name_a_stamped_id_with_evidence_on_a_blocking_code_finding(self):
+        linkable = {"t_v1#1": "11"}
+        ok = {"findings": [{**SIBLING, "related_prior": LINK}, dict(CODE), "plain", {**CODE, "kind": "scenario"}]}
+        self.assertEqual(rc.related_prior_failures(ok, linkable), [])
+        self.assertEqual(rc.related_prior_failures({"findings": "x"}, linkable), [])
+        self.assertEqual(rc.related_prior_failures(None, linkable), [])
+        bad = [{**SIBLING, "related_prior": {**LINK, "id": "t_x#1"}},
+               {**SIBLING, "severity": "non-blocking", "related_prior": LINK},
+               {**SIBLING, "kind": "scenario", "related_prior": LINK},
+               {**SIBLING, "related_prior": {**LINK, "evidence": " "}},
+               {**SIBLING, "related_prior": {**LINK, "why": "x"}}, {**SIBLING, "related_prior": None},
+               {**SIBLING, "related_prior": {"id": 7, "evidence": "e"}}, {**SIBLING, "related_prior": {"id": "t_v1#1"}}]
+        self.assertEqual(rc.related_prior_failures({"findings": bad}, linkable), [
+            "findings[1].related_prior.id must name an id of the Card's Linkable prior findings stamp",
+            "findings[2].related_prior is allowed only on a blocking code finding",
+            "findings[3].related_prior is allowed only on a blocking code finding",
+            "findings[4].related_prior.evidence must be a non-blank string",
+            "findings[5].related_prior must be an object with only id and evidence",
+            "findings[6].related_prior must be an object with only id and evidence",
+            "findings[7].related_prior.id must name an id of the Card's Linkable prior findings stamp",
+            "findings[8].related_prior.evidence must be a non-blank string"])
