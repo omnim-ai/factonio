@@ -1269,10 +1269,12 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
             self.assertEqual(fresh._schemas.API_VERSION, 1)
         history_path = schemas_path.with_name("schemas_history.py")
         self.assertEqual(fresh._schemas.MechanicalRoundV2.__module__, fresh._schemas.__name__)  # run in its namespace
+        self.assertEqual(fresh._schemas.DependencyPlanV2.__module__, fresh._schemas.__name__)
         self.assertTrue(fresh._schemas.__doc__.startswith("Pydantic wire schemas"))  # the sibling keeps its docstring
         for path, typing_only, allowed in (
-                (schemas_path, ["dashboard.schemas_history"], {"importlib", "pathlib", "sys"}),
-                (history_path, ["dashboard.schemas"], set()), (schemas_path.with_name("schemas_insights.py"), [], set())):
+                (schemas_path, ["dashboard.schemas_history", "dashboard.schemas_dependencies"], {"importlib", "pathlib", "sys"}),
+                (history_path, ["dashboard.schemas"], set()), (schemas_path.with_name("schemas_dependencies.py"), ["dashboard.schemas"], set()),
+                (schemas_path.with_name("schemas_insights.py"), [], set())):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             guarded = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING"]
             self.assertEqual([(n.body[0].module, n.orelse) for n in guarded if isinstance(n.body[0], ast.ImportFrom)

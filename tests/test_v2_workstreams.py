@@ -987,7 +987,7 @@ class TestUnitEnrichments(unittest.TestCase):
         self.assertEqual(_kinds(detail["units"][0])["land_change"]["label"], "Land #7")
         [unit] = ws.summary_of(detail, [])["units"]
         copied = ("badge", "tone", "change", "featured_stage", "merge_state", "activity", "status_line",
-                  "active_seconds", "live_anchors_ms", "need", "retry_summary")
+                  "active_seconds", "live_anchors_ms", "need", "retry_summary", "queue_reason")
         self.assertEqual(list(unit), ["key", "title", "state", "spine", *copied, "retry_limit"])
         self.assertEqual({k: unit[k] for k in copied}, {k: detail["units"][0][k] for k in copied})
         self.assertEqual((unit["status_line"], unit["need"]), ("Ready to merge", None))  # no inbox item: the badge
