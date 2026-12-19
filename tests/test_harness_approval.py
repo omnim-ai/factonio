@@ -461,7 +461,7 @@ class TestApprovalStore(unittest.TestCase):
             key = f"path:{repo.resolve()}"
             store = json.loads(_store_path(home).read_text(encoding="utf-8"))
             self.assertEqual(list(store["approvals"]), [key])
-            self.assertEqual(store["approvals"][key]["digest"], first["digest"])
+            self.assertEqual([g["digest"] for g in store["approvals"][key]["grants"]], [first["digest"]])
             self.assertEqual(_git(repo, "status", "--porcelain", "--untracked-files=all"), "")
             _write(repo, "svc/new.py", "x = 1\n")
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
@@ -472,6 +472,7 @@ class TestApprovalStore(unittest.TestCase):
             again = approve_harness(str(repo))
             self.assertEqual(again["previous_digest"], first["digest"])
             self.assertEqual(len(json.loads(_store_path(home).read_text(encoding="utf-8"))["approvals"]), 1)
+            self.assertEqual(again["approved_digests"], sorted([first["digest"], again["digest"]]))
             self.assertTrue(get_harness_approval_status(str(repo))["approved"])
             revoked = approve_harness(str(repo), revoke=True)
             self.assertEqual((revoked["revoked"], revoked["previous_digest"], revoked["approved_digest"]),

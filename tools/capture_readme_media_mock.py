@@ -362,10 +362,12 @@ const inh = (field) => ({ ...field, value: null, inherited: field.effective });
 const own = (value, field) => ({ value, inherited: field.effective, effective: value, source: 'repo' });
 const bad = (value, field) => ({ value, inherited: field.effective, effective: field.effective, source: 'invalid' });
 const V2_REPO_INHERIT = Object.fromEntries(Object.entries(V2_POLICY_DEFAULTS).map(([k, f]) => [k, inh(f)]));
-const V2_DIGEST = 'a3f9c2d17e5b40c8916f2a7d3e0b5c4f';
+const V2_DIGEST = 'a3f9c2d17e5b40c8916f2a7d3e0b5c4f8e1d2c3b4a5968778695a4b3c2d1e0f9';
+const V2_APPROVED = 'feedbeef00c0ffee5d1c3b2a49f8e7d6c5b4a3928170f6e5d4c3b2a1908f7e6d';
+const V2_APPROVED_PR = '7c2e9b41d0a8f6e3c5b7d9a1e2f4c6b8d0a2e4f6c8b1d3f5a7c9e0b2d4f6a8c1';
 const harnessAction = (slug, o) => v2Action({ endpoint: `/repos/${slug}/harness/approve`, ...o });
 const V2_HARNESS_OK = {
-  present: true, approved: true, reason: null, live_digest: 'feedbeef00c0ffee', approved_digest: 'feedbeef00c0ffee', approved_at: '2026-12-02T10:00:00Z',
+  present: true, approved: true, reason: null, live_digest: V2_APPROVED, approved_digest: V2_APPROVED, approved_digests: [V2_APPROVED], approved_at: '2026-12-02T10:00:00Z',
   approved_by: 'tozes', commands: ['bun test', 'bunx tsc --noEmit', 'bunx oxlint .'], added_commands: [], removed_commands: [], actions: [],
 };
 export const V2_REPOS = {
@@ -375,12 +377,12 @@ export const V2_REPOS = {
     ...V2_REPO_INHERIT, merge_policy: own('auto', V2_POLICY_DEFAULTS.merge_policy), models: {},
     harness: {
       present: true, approved: false, reason: 'the live .factonio/ commands differ from the approved digest', live_digest: V2_DIGEST,
-      approved_digest: 'feedbeef00c0ffee', approved_at: '2026-12-07T09:30:00Z', approved_by: 'tozes',
+      approved_digest: V2_APPROVED, approved_digests: [V2_APPROVED_PR, V2_APPROVED], approved_at: '2026-12-07T09:30:00Z', approved_by: 'tozes',
       commands: ['python3 tools/run_tests.py', 'uvx ruff check .', 'bun run desktop:test', 'bun run desktop:mutation'],
       added_commands: ['bun run desktop:mutation'], removed_commands: ['node --check desktop/plugin.js'],
       actions: [
         harnessAction(V2_REPO, { kind: 'approve_harness', label: 'Approve harness', consequence_label: `Approves the reviewed .factonio/ command digest ${V2_DIGEST.slice(0, 12)} of ${V2_REPO} for Mechanical Verification.`, pins: { expected_digest: V2_DIGEST }, confirmation: 'hold_or_sha' }),
-        harnessAction(V2_REPO, { kind: 'revoke_harness', label: 'Revoke harness approval', consequence_label: `Revokes the harness approval of ${V2_REPO}; Mechanical Verification stops until it is re-approved.`, pins: { revoke: true } }),
+        harnessAction(V2_REPO, { kind: 'revoke_harness', label: 'Revoke harness approval', consequence_label: `Revokes every harness approval of ${V2_REPO} (all approved digests, not only the live one); Mechanical Verification stops until a digest is approved again.`, pins: { revoke: true } }),
       ],
     },
   }, {
