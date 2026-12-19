@@ -205,7 +205,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, cardsScene, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, cardsScene, dependenciesScene, dependenciesQa, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -224,6 +224,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     // `retry-fallback` Cases 1, 3 and 6 as an older backend serves them, `retry-reruns` Case 1 with Behavior Check run
     // three times (`retryScene`); `?scene=retry-limit-all|owner|today|running|not-started|disabled|unknown|decide|older` serve the Retry
     // assessment step's Cases (`retryLimitScene`);
+    // `?scene=dependencies|dependencies-open|dependencies-no-plan|dependencies-stress|dependencies-legacy|dependencies-ids` serves Unit
+    // dependencies and Queued reasons (`dependenciesScene`; `&deps=open|closed` overrides where the row starts);
     // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
     // (`interventionScene`; `&check=present|unavailable` on `recovery`);
     // `?scene=mark-done` advertises `workstream_done`: the workstream menu offers `Mark Done`, whose POST succeeds, or
@@ -235,7 +237,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     const cards = interventionScene(qs.get('scene'), 'sidebar', qs.get('check') ?? undefined);
     const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
     const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene'));
-    const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? laneScene(qs.get('scene'), 'sidebar');
+    const deps = dependenciesScene(qs.get('scene'));
+    const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{
       const base = window.__fcV2Scene;
       window.__fcV2Scene = (route, query) => lanes(route, query) ?? base(route, query);
@@ -248,7 +251,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const {{ regs }} = await bootPlugin((path) => {{
       if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
       return markDone?.rest(path) ?? {{}};
-    }}, verify?.stored ?? cards?.stored ?? qaCards?.stored ?? {{ 'rail.disclosure': RAIL_OPEN, 'rail.items': RAIL_ITEMS_OPEN }});
+    }}, verify?.stored ?? cards?.stored ?? qaCards?.stored ?? deps?.stored ?? {{ 'rail.disclosure': RAIL_OPEN, 'rail.items': RAIL_ITEMS_OPEN }});
 
     const paneW = Number(qs.get('pane'));
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
@@ -270,8 +273,10 @@ SIDEBAR_HTML = f"""<!doctype html>
       document.querySelector('[data-action="ws-archive"]')?.click();
       await settle();
     }}
-    // The first workstream's `Decisions` disclosure opens (its newest human Ledger rows).
-    document.querySelector('.fc2-rws-dec .fc2-disc-btn')?.click();
+    // The first workstream's `Decisions` disclosure opens (its newest human Ledger rows); a dependencies scene keeps
+    // it closed and opens each `Dependencies` row its preset (or `&deps=open`) starts open.
+    if (!deps) document.querySelector('.fc2-rws-dec .fc2-disc-btn')?.click();
+    if (deps && (qs.has('deps') ? qs.get('deps') === 'open' : deps.open)) document.querySelectorAll('[data-action="toggle-deps"][aria-expanded="false"]').forEach(b => b.click());
     await settle();
     if (qs.get('popover') === '1') {{
       document.querySelector('.fc2-beacon')?.click();
@@ -281,6 +286,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     // (an intervention scene with no card rendered: `fc2-iv:missing`); `?qa=1` measures every card disclosure open.
     const found = await qaOverflow(['.fc2-rail'], settle, qs.get('qa') === '1');
     if (cards && !document.querySelector('.fc2-rail .fc2-iv')) found.push('fc2-iv:missing');
+    if (deps) found.push(...dependenciesQa(document.querySelector('.fc2-rail')));
     document.body.dataset.qaOverflow = found.join(',');
     window.__ready = true;
   </script>

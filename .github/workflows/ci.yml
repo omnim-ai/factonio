@@ -109,10 +109,11 @@ jobs:
       - name: Verify docs/images updated or no-visual-change label set
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          changed=$(git diff --name-only "$BASE...HEAD")
+          changed=$(python3 tools/pr_changed_files.py "$BASE" "$HEAD_SHA")
           if ! printf '%s\n' "$changed" | grep -qE '^(desktop/plugin\.js|src/desktop/.*|tools/capture_readme_media.*\.py)$'; then
             echo "No Desktop UI or media harness changes: skipped"
             exit 0

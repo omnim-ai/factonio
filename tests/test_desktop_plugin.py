@@ -61,7 +61,7 @@ React.__rerender(); counts.push(runs); deps.a = 2; React.__rerender(); counts.pu
 out.themes = JSON.parse(process.env.FC_SEARCHES).map(search => { const location = { search }, document = { documentElement: { dataset: {} } }; eval(process.env.FC_THEME_JS); return document.documentElement.dataset.theme ?? null })
 // The capture harness /v2 fixtures, bootPlugin's REST log (`window.__fcRestLog`) and the sidebar's `?status=` / `?v2=` faults (`railFault`).
 const mock = await import('mock-data')
-out.v2 = Object.fromEntries([...Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]), ...mock.laneSceneFixtures(), ...mock.verifySceneFixtures(), ...mock.interventionSceneFixtures(), ...mock.cardsSceneFixtures(), ...mock.retrySceneFixtures(), ...mock.retryLimitSceneFixtures(), ...mock.insightsSceneFixtures(), ...mock.workDepsSceneFixtures(), ['status=legacy /status', ['StatusResponse', mock.RAIL_LEGACY_STATUS]]])
+out.v2 = Object.fromEntries([...Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]), ...mock.laneSceneFixtures(), ...mock.verifySceneFixtures(), ...mock.interventionSceneFixtures(), ...mock.cardsSceneFixtures(), ...mock.retrySceneFixtures(), ...mock.retryLimitSceneFixtures(), ...mock.insightsSceneFixtures(), ...mock.dependenciesSceneFixtures(), ...mock.workDepsSceneFixtures(), ['status=legacy /status', ['StatusResponse', mock.RAIL_LEGACY_STATUS]]])
 const { ctx } = await mock.bootPlugin(() => 'scene')
 out.restLog = [await ctx.rest('/repos/acme/harness/audit', { method: 'POST', body: {} }), await ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r]), window.__harnessRequests === window.__fcRestLog]
 const settled = (p) => Promise.race([p.then(() => 'ok', e => `err ${e.status}`), new Promise(r => setTimeout(() => r('pending'), 20))]), paths = ['/status', '/v2/workstreams?scope=session', '/v2/inbox', '/v2/workstreams/ws1', '/v2/meta/taxonomy']
@@ -176,7 +176,7 @@ class TestCaptureStaticTargets(unittest.TestCase):
         calls = self._run(["sidebar"], qa_dir=True)
         self.assertEqual([c[1] for c in calls], ["sidebar.png", "sidebar-260.png", "sidebar-280.png", "sidebar-480.png", "sidebar-560.png",
             "sidebar-260-archive.png", "sidebar-280-archive.png", "sidebar-320-archive.png", "sidebar-480-archive.png", "sidebar-560-archive.png", "sidebar-320-calm.png",
-            "sidebar-560-calm.png", "sidebar-320-blocking.png", "sidebar-560-blocking.png", "sidebar-320-calm-light.png", "sidebar-320-blocking-light.png", *(f"sidebar-320-verify-{n}.png" for n in ("pending", "running", "pass", "disagreement", "failure", "missing", "plain", "fastpath")), "sidebar-260-verify-pending.png", "sidebar-560-verify-pending.png", "sidebar-320-verify-pending-light.png", "architecture.png", *(f"sidebar-{w}-{n}.png" for n in IV_SHOTS for w in (320, 260))])
+            "sidebar-560-calm.png", "sidebar-320-blocking.png", "sidebar-560-blocking.png", "sidebar-320-calm-light.png", "sidebar-320-blocking-light.png", *(f"sidebar-320-verify-{n}.png" for n in ("pending", "running", "pass", "disagreement", "failure", "missing", "plain", "fastpath")), "sidebar-260-verify-pending.png", "sidebar-560-verify-pending.png", "sidebar-320-verify-pending-light.png", "architecture.png", *(f"sidebar-{w}-{n}.png" for n in IV_SHOTS for w in (320, 260)), *(f"sidebar-{w}-dependencies{s}{t}.png" for s in ("", "-open", "-no-plan", "-stress", "-legacy", "-ids") for w in (260, 320, 560) for t in ("", "-light"))])
         dash = self._run(["dashboard"], qa_dir=True)
         self.assertEqual([c[1] for c in dash], ["dashboard.png", "insights.png", "insights-output.png", "insights-slow-hook.png", "dashboard-calm.png", "dashboard-blocking.png", "dashboard-blocking-light.png", "dashboard-ledger-ready-light.png", *(f"dashboard-{s}{x}.png" for s in ("dependencies", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy") for x in ("", "-1024-light")), "architecture.png", *(f"dashboard-{n}.png" for n in IV_SHOTS), *(f"dashboard-missing-{n}.png" for n in ("invalid", "schema", "withheld", "older")), "dashboard-insights.png", "dashboard-insights-390-light.png", "dashboard-insights-output-390-light.png", "dashboard-insights-slow-hook-390-light.png", *(f"dashboard-insights-{n}.png" for n in ("legacy", "loading", "empty", "calls-unavailable", "error", "refresh-error", "plots-only", "stale"))])
         self.assertIn(("http://h/__harness/sidebar.html?pane=260&scene=recovery&check=present", "sidebar-260-recovery-present.png", 1040, 2400, 2), calls)
@@ -188,8 +188,8 @@ class TestCaptureStaticTargets(unittest.TestCase):
 
     def test_intervention_scenes_render_their_cards_with_an_empty_qa_overflow_in_chromium(self):
         mod, pages = _capture_module("capture_readme_media_qa"), [f"{t}-{w}{n}.png" for n in IV_SHOTS for t, w in (("sidebar", "320-"), ("sidebar", "260-"), ("dashboard", ""))]
-        try:  # `None`: a page set no `data-qa-overflow` (it rendered no intervention card)
-            found = mod.qa_overflow(mod.find_chrome(), [v for t in ("sidebar", "dashboard") for v in mod.INTERVENTION_QA[t]])
+        try:  # `None`: a page set no `data-qa-overflow` (it rendered no card); dependency pages include a 24 px one-character link
+            found = mod.qa_overflow(mod.find_chrome(), [*(v for t in ("sidebar", "dashboard") for v in mod.INTERVENTION_QA[t]), *mod.DEPENDENCIES_QA["sidebar"]])
         except FileNotFoundError as exc:
             raise unittest.SkipTest(str(exc)) from exc
         self.assertEqual(found, dict.fromkeys([*found, *pages], ""))
