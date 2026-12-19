@@ -994,6 +994,8 @@ class TestHandoffVerdictSchema(unittest.TestCase):
     def test_behavior_kinds_and_symptoms(self):
         ok = [{"rule": "r", "kind": k, "severity": "non-blocking", **SYMPTOMS} for k in fl.FINDING_KINDS]
         self.assertEqual(fails("behavior", None, meta("inconclusive", ok)), [])
+        self.assertEqual([fails(lane, None, meta("pass", deferred_criteria=None)) for lane in ("code", "behavior")],
+                         [[], [fl.DEFERRED_CRITERIA_CONTRACT]])  # only a Behavior Check report defers criteria
         out = fails("behavior", None, meta("inconclusive", [{"rule": "r", "kind": "flaky", "severity": "blocking",
                                                              "input": 3, "observed": " ", "expected": "e"}]))
         self.assertEqual(out[:3], ["findings[1].kind must be code | scenario | verification",
