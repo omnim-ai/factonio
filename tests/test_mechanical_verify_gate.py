@@ -1618,7 +1618,7 @@ class TestSpawnGate(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home)
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
             red = _GateStub(_green(head, checks={"passed": [], "failed": ["ci"], "pending": []}))
             res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                           pr_gate_fn=red)
@@ -1660,7 +1660,8 @@ class TestSpawnGate(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home)
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
+            _holdout({"s1.md": "Export twice.\n"})  # a nonempty scope: its Exploratory Checks still run
             res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertTrue(res["ok"], res)
             did = res["mechanical_verify_decision_id"]
@@ -1681,15 +1682,14 @@ class TestSpawnGate(unittest.TestCase):
             row = _trail_rows("spawn_verify", WORKSTREAM)[0]
             self.assertEqual(row["evidence"]["mechanical_verify_decision_id"], did)
             self.assertEqual(row["evidence"]["mechanical_verify"]["status"], "pass")
-            self.assertEqual(sorted(res["spawned_cards"]), sorted([res["verify_code_task_id"],
-                                                                   res["verify_behavior_task_id"]]))
+            self.assertEqual(sorted(res["spawned_cards"]), sorted([res["verify_code_task_id"], res["verify_behavior_task_id"]]))
 
     def test_earned_fast_path_skips_blackbox_automatically(self):
         from factonio.orchestrator import spawn_verification_pair
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM, WORKSTREAM + "-ui"))
             res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head, has_ui=False)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["verification_mode"]["diff_mode"], "fast_path")
@@ -1705,7 +1705,7 @@ class TestSpawnGate(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
             res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head, has_ui=True,
                                           fast_path=_eligible_fast_path())
             self.assertEqual((res["verification_mode"]["diff_mode"], res["blackbox_mode"]), ("full", "full"))
@@ -1715,7 +1715,7 @@ class TestSpawnGate(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home, harness=False)
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
             _holdout({"check.py": "pass\n"})
             res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertTrue(res["ok"], res)
@@ -1746,7 +1746,7 @@ class TestSpawnGate(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home, harness=False)
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
             res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertTrue(res["ok"], res)
             self.assertEqual(len(res["spawned_cards"]), 2)
@@ -1770,7 +1770,7 @@ class TestSpawnGate(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             plain = home / "dev" / "svc"
             plain.mkdir(parents=True)
-            _register_repo(plain)
+            _register_repo(plain, specs=(WORKSTREAM,))
             res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=PR_SHA, pr_gate_fn=_GateStub(_green(PR_SHA)))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["mechanical_verify_status"], "pass")
@@ -1964,7 +1964,7 @@ class TestUnavailableGitBaseRef(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home, harness=False)
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
             res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", base_branch="main", head_sha=head)
             self.assertEqual((res["ok"], res["mechanical_verify_status"]), (True, "pass"))
             self.assertEqual((len(res["spawned_cards"]), _task_count()), (2, 2))
@@ -2107,7 +2107,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home)
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
             _holdout(_UNIT_LAYOUT)
             root = holdout_dir_path(WORKSTREAM)
             for unit, expected in (("api", root / "api"), ("cli", root), (None, root)):
@@ -2127,7 +2127,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo, _, head = _feature_repo(home)
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
             _holdout(_UNIT_LAYOUT)
             res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                           pr_gate_fn=_GateStub(_green(head)), unit="web")
@@ -2275,7 +2275,7 @@ class TestSurfaces(unittest.TestCase):
         run = _cli()
         with isolated_hermes_home(stores=True) as home, _offline():
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])
-            _register_repo(repo)
+            _register_repo(repo, specs=(WORKSTREAM,))
             target = ("--branch", "feat", "--head-sha", head, "--json")
             code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, "--mechanical-only")
             self.assertEqual(code, 0, out)

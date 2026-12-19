@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._harness_fixtures import (
     HAND_VERIFY_MD,
     TemplateRepoTestCase,
@@ -1424,7 +1424,7 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             repo = _make_repo(home)
             add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
             workstream = "acme-svc-h1"
-
+            write_spec(workstream)
             plain = spawn_verification_pair("acme/svc", workstream, pr_number=1, session_id="s")
             self.assertEqual((plain["harness_present"], plain["harness_path"]), (False, None))
             self.assertEqual(_format_harness_section(repo), "")
@@ -1530,7 +1530,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             self.assertIsNone(direct["acceptance_path"])
             defined = start_workstream("acme/svc", "Add a feature", mode="feature", session_id="s")
             self.assertNotIn("Repo Verification Contract", self._task(defined["task_id"]).body or "")
-
+            write_spec("acme-svc-c1")
             ver = spawn_verification_pair("acme/svc", "acme-svc-c1", pr_number=4, session_id="s")
             diff_body = self._task(ver["verify_code_task_id"]).body or ""
             self.assertNotIn("Repo Verification Contract", diff_body)
@@ -1803,7 +1803,7 @@ class TestBlackboxHarnessHookSanitization(unittest.TestCase):
 
     def _spawn_all_modes(self, sha: str) -> list[tuple[str, dict[str, Any]]]:
         from factonio.orchestrator import spawn_verification_pair
-
+        write_spec("acme-svc-bb1", "acme-svc-bb2", "acme-svc-bb3", "acme-svc-bb4")
         local = {"branch": "feat/x", "base_branch": "main", "head_sha": sha}
         high = {"rigor": "high", "panel_models": self.TWO_VENDORS}
         return [

@@ -13,7 +13,7 @@ import warnings
 from pathlib import Path
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -69,6 +69,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 clone=False,
                 inspect_remote=False,
             )
+            write_spec("acme-sample-i42")
             self.assertTrue(added["ok"])
             self.assertEqual(added["repo"]["merge_policy"], "ask")
 
@@ -205,6 +206,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             (local_repo / ".git").mkdir()
 
             add_repo("acme/uiapp", local_path=str(local_repo), clone=False, inspect_remote=False)
+            write_spec("acme-uiapp-i9")
             started = start_workstream(
                 "acme/uiapp",
                 "Redesign the dashboard cards and sidebar layout",
@@ -436,6 +438,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
                                  check=True).stdout.strip()
             workstream = "acme-acc-i3"
+            write_spec(workstream)
             acceptance = acceptance_file_path(workstream)
             acceptance.write_text("## Goals and acceptance criteria\n- works\n", encoding="utf-8")
             panel = ["openai/gpt-5", "anthropic/claude-sonnet-4"]
@@ -467,6 +470,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             self._repo(home)
             workstream = "acme-acc-i4"
+            write_spec(workstream)
             path = acceptance_file_path(workstream)
             real = home / "real-acceptance.md"
             real.write_text("## Goals\n- real\n", encoding="utf-8")

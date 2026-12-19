@@ -45,12 +45,14 @@ from .verify_cards import (
     mode_sections,
     panel_card_line,
     resolve_verify_target,
+    scope_is_zero,
     scoped_holdout_dir,
     verification_mode,
     verify_harness_hint,
     verify_models,
     verify_task_ids,
 )
+from .run_documents import require_linked_documents
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
@@ -148,13 +150,15 @@ def _create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str
 def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], local: Optional[dict[str, str]], *,
                    head_sha: Optional[str], impl_card_id: Optional[str], run_hint: Optional[str],
                    session_id: Optional[str], board: Optional[str],
-                   gate: Optional[dict[str, Any]] = None, unit: Optional[str] = None) -> dict[str, Any]:
+                   gate: Optional[dict[str, Any]] = None, unit: Optional[str] = None,
+                   mode: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """Everything both card bodies, the `spawn_verify` row and the result share for one verification target."""
     full_repo, repo_path = str(repo["repo"]), str(repo["path"])
     pr_ref = f"{full_repo}@{local['branch']}" if local else f"{full_repo}#{pr}"
-    stamps = mechanical_verify_sections(gate)
+    zero = scope_is_zero(workstream, unit, mode)
+    stamps = mechanical_verify_sections(gate, zero_scope=zero)
     proven = bool(stamps[0]) and mapping_or_empty((gate or {}).get("receipt")).get("harness_present") is True
-    hint_section, harness_section = verify_harness_hint(repo_path, local, run_hint, proven)
+    hint_section, harness_section = verify_harness_hint(repo_path, local, run_hint, proven, zero)
     journeys = format_journey_section(repo_path)
     target_why = (
         f"Local branch {local['branch']} (base {local['base_branch']}) at {local['head_sha'][:12]}"
@@ -172,6 +176,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "session_id": resolve_calling_session_id(session_id),
         "board": board,
         "holdout_dir": scoped_holdout_dir(workstream, unit),
+        "zero_scope": zero,
         "acceptance_path": has_acceptance_file(workstream),
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
@@ -283,7 +288,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
                           receipt: Optional[dict[str, Any]],
                           specialists: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """One Code Check + Behavior Check pair, or only Code Check when a Mechanical Checks ``receipt`` replaces it."""
-    diff_suffix, bb_suffix = mode_sections(mode)
+    diff_suffix, bb_suffix = mode_sections(mode, zero=ctx["zero_scope"])
     diff_suffix, bb_suffix = ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix
     code_lane_model = phase_model_kwargs("verify", ctx["slug"], subphase="verify_code")
     behavior_lane_model = None if receipt is not None else phase_model_kwargs("verify", ctx["slug"], subphase="verify_behavior")
@@ -361,7 +366,8 @@ def behavior_lane_body(ctx: dict[str, Any], suffix: str, *, panel_line: str = ""
     `## Prior Findings`; the stamp must parse back."""
     return lane_body(ctx["round"], "behavior", lambda stamp: blackbox_card_body(
         **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"], panel_line=panel_line,
-        acceptance_path=ctx["acceptance_path"], prior_line=stamp, head_sha=ctx["target_info"]["head_sha"]),
+        acceptance_path=ctx["acceptance_path"], prior_line=stamp, head_sha=ctx["target_info"]["head_sha"],
+        zero_scope=ctx["zero_scope"]),
         panel_note + suffix)
 
 
@@ -405,7 +411,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
                        specialists: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """One Code Check + Behavior Check pair per panel member under a shared ``panel_id`` (rigor=high)."""
     panel_id = f"vp_{uuid.uuid4().hex[:10]}"
-    diff_suffix, bb_suffix = mode_sections(mode)
+    diff_suffix, bb_suffix = mode_sections(mode, zero=ctx["zero_scope"])
     suffixes = (ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
     bodies = [panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
     require_verify_unit_stamps(ctx, [body for pair in bodies for body in pair])
@@ -572,12 +578,13 @@ def spawn_verification_pair(
     mode, evidence = mv_spawn_inputs(gate, fast_path, effective_rigor)
     ctx = verify_context(repo, workstream, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
-                         unit=clean_unit)
+                         unit=clean_unit, mode=mode)
     ctx["resume_of"], ctx["resume_nonce"] = resume_of, uuid.uuid4().hex[:12]
     ctx["resume_decision"] = resume_decision_id(workstream, resume_of) if resume_of is not None else None
     plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
     with board_lock(board):
+        receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
+        require_linked_documents(ctx, behavior=receipt is None)
         if panel is not None:
             return mv_spawned(spawn_panel_verify(ctx, panel, mode, plan), gate)
-        receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
         return mv_spawned(spawn_standard_verify(ctx, mode, receipt, plan), gate)

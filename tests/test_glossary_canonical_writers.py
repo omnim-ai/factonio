@@ -23,6 +23,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
+from tests._repo_fixtures import _register  # noqa: E402
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -34,14 +35,6 @@ DUAL_MODELS = (("code_model", "diff_model"), ("behavior_model", "blackbox_model"
 LEGACY_SKILL = {"factonio:build": "factonio:implement", "factonio:verify-code": "factonio:verify-diff",
                 "factonio:verify-behavior": "factonio:verify-blackbox"}
 LEGACY_PREFIX = {"[build]": "[implement]", "[verify:code]": "[verify:diff]", "[verify:behavior]": "[verify:blackbox]"}
-
-
-def _register(home: Path, spec: str = "acme/svc") -> None:
-    from factonio.repos import add_repo
-
-    local = home / "dev" / spec.split("/")[1]
-    (local / ".git").mkdir(parents=True, exist_ok=True)
-    add_repo(spec, local_path=str(local), clone=False, inspect_remote=False)
 
 
 def _task(task_id: str) -> dict[str, Any]:
@@ -140,7 +133,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
         from factonio.verification.panel import classify_phase, local_target_from_body
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, specs=("t-std", "t-loc"))
             res = spawn_verification_pair("acme/svc", "t-std", 5, head_sha=SHA)
             for canon, legacy in DUAL_IDS + DUAL_MODELS:
                 self.assertNotIn(legacy, res, canon)
@@ -174,7 +167,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
         from factonio.verification.panel import expected_panel_lane_ids, parse_panel_tag
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, specs=("t-hi",))
             save_settings({"verify_panel": TWO_VENDORS})
             res = spawn_verification_pair("acme/svc", "t-hi", 7, head_sha=SHA, rigor="high")
             lanes = res["panel"]["lanes"]
@@ -230,7 +223,7 @@ class TestMixedEraParity(unittest.TestCase):
     def _board(self, home: Path) -> list[str]:
         from factonio.orchestrator import spawn_build_card, spawn_verification_pair, start_workstream
 
-        _register(home)
+        _register(home, specs=("t-mix",))
         quick = start_workstream("acme/svc", "Quick fix", mode="quick")
         impl = spawn_build_card("acme/svc", "t-mix", "Unit A", "Do A", unit="unit-a")
         _complete(impl["task_id"], pr_number=5, repo="acme/svc", head_sha=SHA)
