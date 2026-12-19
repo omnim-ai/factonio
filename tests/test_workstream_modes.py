@@ -1157,11 +1157,15 @@ class TestInterventionProducer(unittest.TestCase):
             finally:
                 release.set()
 
-        with mock.patch.object(shell["iv"], "current_request_id", held):
+        # One environment binding until the resume, which still resolves the Trail, has joined: restoring it
+        # (clear, then update) would briefly point the resume's lookup at an empty home.
+        with self._env(card, run), mock.patch.object(shell["iv"], "current_request_id", held):
             thread = threading.Thread(target=resume)
             thread.start()
-            fixed = self._request(card, run, headline="Correction in flight")
-            thread.join(30)
+            try:
+                fixed = self._dispatch(headline="Correction in flight")
+            finally:
+                thread.join(30)
         self.assertFalse(thread.is_alive())
         self.assertEqual(contended, [True])
         self.assertEqual((fixed["ok"], fixed["supersedes_id"]), (True, first["request_id"]))
