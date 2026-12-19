@@ -8,7 +8,13 @@ import sqlite3
 from typing import Any, Mapping, Optional
 
 from ..config.config.specialists import brief_sha256
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board, open_board_ro
+from ..foundation.store_kanban import (
+    KANBAN_WORKSTREAM_COLUMN,
+    CardStateUnknown,
+    open_board,
+    open_board_ro,
+    preflight_card_creation,
+)
 from ..foundation.vocabulary import StateUnknown
 from ..trail import query_decisions_in_append_order
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, parse_unit_slug
@@ -20,7 +26,6 @@ from ..verification.pause import (
     round_lane_ids,
 )
 from .common import facade, phase_model_kwargs
-from .pause import board_errors, workstream_tasks
 from .specialists import subscribe_specialists
 from .verify_cards import mode_result, verify_task_ids
 
@@ -49,7 +54,8 @@ def request_identity(ctx: Mapping[str, Any], *, rigor: str, panel: Optional[Mapp
     return round_identity({
         "repo": ctx["full_repo"], "workstream": ctx["workstream"], "unit": ctx.get("unit"), "pr_number": ctx["pr"],
         "branch": target["branch"], "base_branch": base_branch, "head_sha": target["head_sha"], "rigor": rigor,
-        "ci_policy": ci_policy, "has_ui": has_ui, "verification_mode": mode, "panel": panel is not None,
+        "ci_policy": ci_policy, "has_ui": has_ui, "verification_mode": mode, "zero_scope": ctx["zero_scope"],
+        "panel": panel is not None,
         "behavior": BEHAVIOR_CHECK_MODE_FULL if receipt is None else "mechanical_only", "models": models,
         "specialists": reviewers,
     })
@@ -77,10 +83,18 @@ def decide_round(ctx: Mapping[str, Any], identity: Optional[Mapping[str, Any]]) 
         raise CardStateUnknown(f"the Decision Trail cannot be read to find an active Verify round ({exc})",
                                workstream) from None
     ids = sorted({i for r in rows if isinstance(r.get("evidence"), Mapping) for i in round_lane_ids(r["evidence"])})
-    with board_errors(workstream), open_board_ro(ctx["board"]) as conn:
-        cards = _cards(conn, ids)
-        live = [{"id": t["id"], "phase": card_phase(t), "unit": parse_unit_slug(t["body"]), "body": t["body"]}
-                for t in workstream_tasks(conn, workstream) if t["status"] not in TERMINAL_STATUSES]
+    try:
+        with open_board_ro(ctx["board"]) as conn:
+            cards = _cards(conn, ids)
+            live = [{"id": t["id"], "phase": card_phase(dict(t)), "unit": parse_unit_slug(t["body"]), "body": t["body"]}
+                    for t in conn.execute(f"SELECT id, title, skills, body, status FROM tasks WHERE "
+                                          f"{KANBAN_WORKSTREAM_COLUMN} = ?", (workstream,))
+                    if t["status"] not in TERMINAL_STATUSES]
+    except StateUnknown:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise CardStateUnknown(f"the board kanban.db cannot be read to find an active Verify round ({exc})",
+                               workstream) from None
     target = ctx["target_info"]
     request = {"workstream": workstream, "unit": ctx.get("unit"), "pr_number": ctx["pr"], "branch": target["branch"],
                "head_sha": target["head_sha"], "build": ctx.get("impl_card_id"), "identity": identity}
@@ -145,3 +159,15 @@ def reused_round(ctx: Mapping[str, Any], base: dict[str, Any], row: Mapping[str,
         **({} if specialists is None else {"specialists": specialists, "specialist_cards": specialist_cards}),
         "round_reused": True,
     }
+
+
+def active_round(ctx: Mapping[str, Any], base: dict[str, Any], mode: Optional[dict[str, Any]],
+                 panel: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """Under the board's creation lock, after the creation gate rechecks a pause: the reused round when an equivalent
+    one is still unfinished (``ctx["round_identity"]``), else ``None`` (create a fresh one). The owner's resume
+    (``resume_of``) always creates its fresh round."""
+    if ctx.get("resume_of") is not None:
+        return None
+    preflight_card_creation(ctx["workstream"], ctx["board"])
+    decision = decide_round(ctx, ctx["round_identity"])
+    return reused_round(ctx, base, decision["row"], mode, panel) if decision["action"] == "reuse" else None

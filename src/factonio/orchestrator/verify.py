@@ -59,7 +59,7 @@ from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_specialists
-from .verify_reuse import decide_round, request_identity, reused_round
+from .verify_reuse import active_round, request_identity
 
 
 def scrub_mechanical_checks_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -538,6 +538,7 @@ def spawn_verification_pair(
     fresh full round under the pause hold Card, each Card keyed uniquely to this call (`_resume_key`), and verifies
     the exact recorded ``head_sha`` of a local target whether or not its branch still points there (Mechanical
     Verification and the Card instructions check that commit, never the branch tip).
+    In that hold an equivalent unfinished round is returned instead of a new one (`verify_reuse.active_round`).
     """
     validate_workstream_slug(workstream)
     require_known_state(workstream, board)
@@ -592,12 +593,6 @@ def spawn_verification_pair(
         ctx["round_identity"] = request_identity(ctx, rigor=effective_rigor, panel=panel, mode=mode, receipt=receipt,
                                                  plan=plan, base_branch=base, ci_policy=gate.get("gate_verify_on_ci"),
                                                  has_ui=ui)
-        if resume_of is None:  # the owner's resume always replaces its rounds with fresh ones
-            preflight_card_creation(workstream, board)
-            decision = decide_round(ctx, ctx["round_identity"])
-            if decision["action"] == "reuse":
-                reused = reused_round(ctx, base_result(ctx, effective_rigor), decision["row"], mode, panel)
-                return mv_spawned(reused, gate)
-        if panel is not None:
-            return mv_spawned(spawn_panel_verify(ctx, panel, mode, plan), gate)
-        return mv_spawned(spawn_standard_verify(ctx, mode, receipt, plan), gate)
+        res = active_round(ctx, base_result(ctx, effective_rigor), mode, panel) or (
+            spawn_panel_verify(ctx, panel, mode, plan) if panel is not None else spawn_standard_verify(ctx, mode, receipt, plan))
+        return mv_spawned(res, gate)

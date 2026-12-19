@@ -316,6 +316,24 @@ def _orphans(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
             and c.get("unit") == request.get("unit") and head is not None and head in str(c.get("body") or "").lower()]
 
 
+def _row_verdict(row: Mapping[str, Any], key: str, legacy: Optional[tuple[Any, ...]],
+                 cards: Mapping[str, Mapping[str, Any]], workstream: str) -> tuple[bool, Optional[str]]:
+    """``(active match, refusal reason)`` of one ``spawn_verify`` row: an unsuperseded row with the request's key, or
+    an unkeyed one at its target, Unit and head, whose roster is unfinished."""
+    evidence = row.get("evidence")
+    if row.get("is_superseded") or not isinstance(evidence, Mapping):
+        return False, None
+    row_key = _row_key(evidence)
+    if row_key != key and (row_key is not None or verification_key(evidence, evidence.get("head_sha")) != legacy):
+        return False, None
+    state = _round_state(evidence, cards, workstream)
+    if state in ("retired", "uncommitted"):
+        return False, None
+    if state == "contradictory":
+        return True, "its Cards are missing or belong elsewhere"
+    return True, "it records no round identity to compare" if row_key is None else _roster_problem(evidence, cards)
+
+
 def round_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                    cards: Mapping[str, Mapping[str, Any]], live_cards: Sequence[Mapping[str, Any]] = ()
                    ) -> dict[str, Any]:
@@ -336,26 +354,12 @@ def round_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
         return {"action": "create"}
     workstream = str(request.get("workstream"))
     legacy = verification_key({k: request.get(k) for k in ("pr_number", "branch", "unit")}, request.get("head_sha"))
-    active: list[Mapping[str, Any]] = []
-    for row in rows:
-        evidence = row.get("evidence")
-        if row.get("is_superseded") or not isinstance(evidence, Mapping):
-            continue
-        row_key = _row_key(evidence)
-        if row_key is None and verification_key(evidence, evidence.get("head_sha")) != legacy:
-            continue
-        if row_key not in (None, key):
-            continue
-        state = _round_state(evidence, cards, workstream)
-        if state in ("retired", "uncommitted"):
-            continue
-        problem = ("it records no round identity to compare" if row_key is None and state == "live"
-                   else "its Cards are missing or belong elsewhere" if state == "contradictory"
-                   else _roster_problem(evidence, cards))
+    verdicts = [(row, *_row_verdict(row, key, legacy, cards, workstream)) for row in rows]
+    for row, _, problem in verdicts:
         if problem is not None:
             return {"action": "refuse", "why": f"the active Verify round {row.get('id')} at this head cannot be "
                                                f"reused safely: {problem}"}
-        active.append(row)
+    active = [row for row, hit, _ in verdicts if hit]
     if len(active) > 1:
         return {"action": "refuse", "why": "more than one active Verify round matches this request: "
                                            + ", ".join(str(r.get("id")) for r in active)}
