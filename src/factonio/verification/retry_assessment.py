@@ -21,8 +21,9 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   and either re-reports ``open`` with evidence a stamped ``code/blocking`` prior finding, or records a new open
   blocking ``code`` finding whose ``related_prior`` names one from the Card's `review_correction.LINKABLE_LABEL`
   stamp (bound to the run that recorded it; any other link is refused at handoff). That earlier finding came from an
-  earlier round's governing rejection of the same lane, on another full head of the same Change (one PR, or local
-  continuation). Equal wording, a shared rule, file or cause, a superseded or unfinished Verdict, another lane, Unit or
+  earlier round's governing rejection of the same lane, on another revision of the same Change (one PR, or local
+  continuation): each report verified exactly its own Build's Change and pinned head (`verify_pin` = `build_pin`),
+  so a foreign, stale or conflicting target never counts. Equal wording, a shared rule, file or cause, a superseded or unfinished Verdict, another lane, Unit or
   run, an advisory, a non-code finding or an unstamped link never count. Only the owner's decision on that assessment
   answers the episode; such an assessment (`TRIGGER_STAMP`) also owes a diagnosis (`recurrence_handoff_failures`).
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one.
@@ -32,16 +33,16 @@ from __future__ import annotations
 
 import re
 import shlex
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
-from ..foundation.vocabulary import ASSESS_PHASE, barrier_text, contains_holdout_reference, hidden_names
+from ..foundation.vocabulary import ASSESS_PHASE, barrier_text, contains_holdout_reference, hidden_names, names_any
 from .findings_ledger import (
     GROUP_OPEN_CODE, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, WITHHELD_BEHAVIOR_STATUS, build_findings_ledger,
-    inert_literal, parse_prior_findings_stamp, review_reports, unit_builds,
+    card_target_head, inert_literal, parse_prior_findings_stamp, review_reports, unit_builds,
 )
 from .panel import (
-    FULL_SHA_RE, card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug,
-    summarize_unit_retries,
+    FULL_SHA_RE, card_targets, check_unit_retry_budget, classify_phase_from_card, extract_pr_ref,
+    local_target_from_body, local_target_from_metadata, parse_json_dict, parse_unit_slug, summarize_unit_retries,
 )
 from .review_correction import CORRECTION_FIELDS, build_corrections, parse_linkable
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
@@ -433,12 +434,56 @@ def _rejecting(reports: Sequence[Mapping[str, Any]]) -> dict[tuple[int, str], li
     return out
 
 
-def _same_change(a: tuple[Any, Any], b: tuple[Any, Any]) -> bool:
-    """Do two Build rounds' ``(pr, local)`` targets name one Change: the same PR, or two local branches?"""
-    if a[0] and b[0]:
-        return str(a[0].get("repo")).casefold() == str(b[0].get("repo")).casefold() \
-            and a[0].get("number") == b[0].get("number")
-    return bool(a[1] and b[1])
+Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch), full head SHA)
+_PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`[ \t]*$", re.MULTILINE)
+_HEAD_LABEL = "- Expected HEAD SHA:"
+
+
+def _sha(value: Any) -> Optional[str]:
+    return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value.lower()) else None
+
+
+def _pr_key(pr: Optional[Mapping[str, Any]]) -> Optional[tuple[Any, ...]]:
+    return ("pr", str(pr["repo"]).casefold(), pr["number"]) if pr else None
+
+
+def build_pin(build: Mapping[str, Any], runs: Any) -> Optional[Pin]:
+    """The Change and revision a Build round pinned: its `card_targets` (one PR, or its local branch and head) and,
+    for a PR, the head its newest run reporting a full ``head_sha`` names; ``None`` when either is missing."""
+    listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    pr, local = card_targets(dict(build), listed)
+    heads = [h for r in listed if (h := _sha(parse_json_dict(r.get("metadata")).get("head_sha")))]
+    key, head = (("local", local["branch"]), _sha(local["head_sha"])) if local else \
+        (_pr_key(pr), heads[-1] if heads else None)
+    return (key, head) if key and head else None
+
+
+def verify_pin(body: Any, meta: Mapping[str, Any]) -> Optional[Pin]:
+    """The one Change and revision a Verify report claims to have checked: its Card's trusted header stamps
+    (``- Local branch target:``, or ``- Pull Request:`` with ``- Expected HEAD SHA:``) and the identity its selected
+    run's metadata reports. ``None`` when none is stamped, any is malformed, or two disagree (fail closed)."""
+    header = card_header_block(body)
+    local = local_target_from_body(header)
+    keys: set[Any] = {("local", local["branch"])} if local else set()
+    heads: set[Optional[str]] = {_sha(local["head_sha"])} if local else set()
+    stamps = [_PR_STAMP_RE.fullmatch(line.strip()) for line in header.splitlines()
+              if line.strip().startswith("- Pull Request:")]
+    keys |= {("pr", m[1].casefold(), int(m[2])) if m else None for m in stamps}
+    if _HEAD_LABEL in header:
+        heads.add(card_target_head(body))
+    if not keys:
+        return None
+    reported, branch = _pr_key(extract_pr_ref({}, [{"metadata": meta}])), local_target_from_metadata(meta)
+    keys |= {k for k in (reported, ("local", branch["branch"]) if local and branch else None) if k}
+    if "head_sha" in meta:
+        heads.add(_sha(meta["head_sha"]))
+    key, head = (keys.pop(), heads.pop()) if len(keys) == 1 and len(heads) == 1 else (None, None)
+    return (key, head) if key and head else None
+
+
+def _same_change(a: Pin, b: Pin) -> bool:
+    """Do two Build rounds' pins name one Change: the same PR, or local continuation (two local branches)?"""
+    return a[0] == b[0] if a[0][0] == "pr" else b[0][0] == "local"
 
 
 def _ref(e: Mapping[str, Any]) -> dict[str, Any]:
@@ -446,25 +491,35 @@ def _ref(e: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class _Round:
-    """The facts one detection reads: rejecting governing members, ledger entries by id, Card bodies, Build Changes."""
+    """The facts one detection reads: rejecting governing members, ledger entries by id, Card bodies, Build pins."""
 
     def __init__(self, entries: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]],
-                 bodies: Mapping[str, Any], changes: Mapping[int, Any], newest: int) -> None:
-        self.rejecting, self.bodies, self.changes, self.newest = _rejecting(reports), bodies, changes, newest
+                 bodies: Mapping[str, Any], pins: Mapping[int, Optional[Pin]], newest: int) -> None:
+        self.rejecting, self.bodies, self.pins, self.newest = _rejecting(reports), bodies, pins, newest
         self.by_id = {e["id"]: e for e in entries}
+
+    def bound(self, report: Mapping[str, Any], round_no: int) -> Optional[Pin]:
+        """Round ``round_no``'s Build pin when ``report`` (a governing member) verified exactly it: the same Change
+        and revision by its Card stamps, its selected run and its recorded head; else ``None``."""
+        pin = self.pins.get(round_no)
+        claimed = verify_pin(self.bodies.get(report["card_id"]), report["metadata"])
+        return pin if pin is not None and claimed == pin and report["head_sha"] == pin[1] else None
 
     def earlier(self, fid: Any, lane: str, member: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
         """The entry ``fid`` when it is an earlier rejected round's governing blocking ``code`` finding of ``lane``,
-        on another full head of the same Change as ``member``; else ``None``."""
+        recorded by the selected run of a report bound to its own Build's Change and revision, while ``member`` is
+        bound to the newest Build's: another revision of the same Change. Else ``None``."""
         e = self.by_id.get(fid) if isinstance(fid, str) else None
         if e is None or e["lane"] != lane or e["kind"] != "code" or e["severity"] != "blocking" \
                 or type(e["round"]) is not int or e["round"] >= self.newest:
             return None
-        governing = any(g["card_id"] == e["source"].get("card_id") for g in self.rejecting.get((e["round"], lane), []))
-        heads = [h for h in (e["head_sha"], member["head_sha"]) if isinstance(h, str) and FULL_SHA_RE.fullmatch(h)]
-        distinct = len(heads) == 2 and heads[0] != heads[1]
-        return e if governing and distinct and _same_change(self.changes[e["round"]], self.changes[self.newest]) \
-            else None
+        source = (e["source"].get("card_id"), e["source"].get("run_id"))
+        then = next((pin for g in self.rejecting.get((e["round"], lane), [])
+                     if (g["card_id"], g["run_id"]) == source and (pin := self.bound(g, e["round"]))), None)
+        now = self.bound(member, self.newest)
+        ok = then is not None and now is not None and e["head_sha"] == then[1] and then[1] != now[1] \
+            and _same_change(then, now)
+        return e if ok else None
 
     def stamp(self, parse: Any, card_id: str) -> Any:
         try:
@@ -507,14 +562,15 @@ class _Round:
 
 
 def repeat_links(entries: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]],
-                 bodies: Mapping[str, Any], changes: Mapping[int, Any], *, newest_round: int) -> list[dict[str, Any]]:
+                 bodies: Mapping[str, Any], pins: Mapping[int, Optional[Pin]], *, newest_round: int
+                 ) -> list[dict[str, Any]]:
     """Every evidenced repeat of an earlier rejected blocking ``code`` finding in the newest round's governing
     rejection (``[]``: none), each ``{lane, via, earlier, current, evidence}``.
 
     ``entries`` are the Unit's `build_findings_ledger` entries, ``reports`` its `review_reports`, ``bodies`` its Card
-    bodies by id and ``changes`` each Build round's `card_targets`, by round number.
+    bodies by id and ``pins`` each Build round's `build_pin`, by round number.
     """
-    facts = _Round(entries, reports, bodies, changes, newest_round)
+    facts = _Round(entries, reports, bodies, pins, newest_round)
     return [link for lane in VERIFY_LANES for m in facts.rejecting.get((newest_round, lane), [])
             for link in facts.reported_open(lane, m) + facts.linked(lane, m)]
 
@@ -523,11 +579,11 @@ def recurrence_links(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> l
     """`repeat_links` of ``unit`` from the Workstream's Cards (with their Kanban ``parents``) and runs."""
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     builds = unit_builds(tasks, unit)
-    changes = {n: card_targets(dict(b), list(runs.get(b["id"]) or [])) for n, b in enumerate(builds, start=1)}
+    pins = {n: build_pin(b, runs.get(b["id"])) for n, b in enumerate(builds, start=1)}
     bodies = {str(t.get("id")): t.get("body") for t in tasks if isinstance(t, Mapping)} \
         if isinstance(tasks, (list, tuple)) else {}
     return repeat_links(build_findings_ledger(tasks, runs, [], unit=unit)["entries"],
-                        review_reports(tasks, runs, unit=unit), bodies, changes, newest_round=len(builds))
+                        review_reports(tasks, runs, unit=unit), bodies, pins, newest_round=len(builds))
 
 
 def early_assessment_due(links: Sequence[Any], *, unfinished: Sequence[str], decision: Optional[Mapping[str, Any]],
@@ -558,11 +614,26 @@ def _where(ref: Mapping[str, Any]) -> str:
     return f"Card `{ref['card_id']}`, round {ref['round']}, head `{ref['head_sha']}`"
 
 
+UNAVAILABLE_ID = "an unavailable id (not a finding id of this Unit)"
+UNAVAILABLE_CLAIM = "unavailable: not recorded as a string"
+
+
+def _claimed_ids(value: Any, known: Collection[str], hidden: Optional[Collection[str]]) -> str:
+    """A correction's ``finding_ids`` as Card text: each known, unrestricted id in backticks, anything else
+    `UNAVAILABLE_ID`; never the worker's own text."""
+    if not isinstance(value, list) or not value:
+        return "unavailable: no finding_ids list recorded"
+    return ", ".join(f"`{f}`" if isinstance(f, str) and f in known and not names_any(f, hidden or ()) else
+                     UNAVAILABLE_ID for f in value)
+
+
 def render_recurrence(links: Sequence[Mapping[str, Any]], repairs: Sequence[tuple[str, Any]],
-                      restricted_names: Optional[Sequence[str]]) -> str:
+                      restricted_names: Optional[Sequence[str]], *, known_ids: Collection[str]) -> str:
     """The ``## Recurring Defect`` section of an early assessment Card: each link with both rounds and its safe
     evidence (Behavior Check: withheld, it stays in its lane), then the correction claims of each repair Build
-    ``(card id, runs)`` after the earlier round, all as inert JSON string literals after the Information Barrier."""
+    ``(card id, runs)`` after the earlier round, all as inert JSON string literals after the Information Barrier.
+    A claimed finding id shows only when it is one of the Unit's ``known_ids`` (its ledger's finding ids) and names
+    nothing restricted; any other claimed id, list or entry is untrusted worker text and shows as unavailable."""
     hidden = hidden_names([[link["evidence"] for link in links], [r for _, r in repairs]], restricted_names)
     lines = []
     for link in links:
@@ -573,11 +644,11 @@ def render_recurrence(links: Sequence[Mapping[str, Any]], repairs: Sequence[tupl
                   f"{_where(link['current'])}", f"  - evidence: {inert_literal(evidence)}"]
     for card_id, runs in repairs:
         claims = build_corrections(card_id, runs)
-        items = [i for i in (claims or {}).get("items", []) if isinstance(i, Mapping)]
+        items = (claims or {}).get("items") or []
         lines += [f"- repair Build `{card_id}`: " + ("no correction report recorded" if not items else "corrections")]
-        lines += [f"  - {', '.join(f'`{f}`' for f in _items(i.get('finding_ids')) if isinstance(f, str))}: "
-                  + "; ".join(f"{k} {inert_literal(barrier_text(str(i.get(k)), hidden))}" for k in CORRECTION_FIELDS)
-                  for i in items]
+        lines += [f"  - {_claimed_ids(i.get('finding_ids'), known_ids, hidden)}: " + "; ".join(
+            f"{k} {inert_literal(barrier_text(i[k], hidden) if isinstance(i.get(k), str) else UNAVAILABLE_CLAIM)}"
+            for k in CORRECTION_FIELDS) if isinstance(i, Mapping) else f"  - {UNAVAILABLE_CLAIM}" for i in items]
     return (f"\n{RECURRENCE_HEADING}\n"
             "Generated by Factonio: two governing rejections of this Unit, on distinct heads of one Change, recorded "
             "the same blocking defect class, so this assessment runs before Retry budget is spent. Each value is one "

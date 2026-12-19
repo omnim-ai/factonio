@@ -167,13 +167,13 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
     key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
     card_id = find_idempotent_task(resolve_kanban_db_path(board), key)
     if card_id is None:
-        ledger = render_findings_ledger(
-            build_findings_ledger(linked, runs, receipts, unit=unit,
-                                  restricted_names=restricted_scenario_names(workstream)),
-            retry_number=int(payload["retries_used"]), max_retries=payload["max_retries"],
-            snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit))
-        recurrence = render_recurrence(links, _repairs(builds, runs, links), restricted_scenario_names(workstream)) \
-            if links else ""
+        names = restricted_scenario_names(workstream)
+        history = build_findings_ledger(linked, runs, receipts, unit=unit, restricted_names=names)
+        ledger = render_findings_ledger(history, retry_number=int(payload["retries_used"]),
+                                        max_retries=payload["max_retries"],
+                                        snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit))
+        recurrence = render_recurrence(links, _repairs(builds, runs, links), names,
+                                       known_ids={str(e["id"]) for e in history["entries"]}) if links else ""
         card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger + recurrence, key, payload,
                                     links)
     status = next((t.get("status") for t in tasks if str(t.get("id")) == card_id), None)
