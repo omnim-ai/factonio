@@ -7,10 +7,9 @@ import hashlib
 from typing import Any, Mapping, Optional
 
 from ...foundation.confined_fs import read_confined
-from ...foundation.store_kanban import get_root_hermes_home_path
 from ...foundation.validators import safe_workstream_dirname
 from ...foundation.vocabulary import PLAN_APPROVAL_POLICIES, PLAN_MAX_BYTES, PLUGIN_ID as PLUGIN_ID
-from .settings import read_plugin_settings_strict
+from .settings import get_root_hermes_home_path, read_plugin_settings_strict
 
 PLAN_APPROVAL_FIELD = "plan_approval"
 PLAN_APPROVAL_DEFAULT = "auto"

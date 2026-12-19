@@ -14,7 +14,7 @@ import re
 import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
-from ..config.config import list_repos, read_plugin_settings_strict
+from ..config.config import list_repos, read_plugin_settings_strict, registered_entry
 from ..config.config.plan import PlanPolicyUnavailable, resolve_plan_approval
 from ..foundation.store_kanban import StateUnknown, open_board_ro
 from ..foundation.validators import validate_workstream_slug
@@ -22,7 +22,6 @@ from ..metrics.plan_facts import load_one, trail_ro
 from ..metrics.plan_review import PlanFacts, admission, parse_stamp, stamp_line
 from ..projections.served import RUNS_MARKER, path_markers, plan_presentable, withholds_line
 from ..verification.pause import card_phase
-from .common import facade
 
 GATED_PHASES = frozenset({"build", "design"})
 OWNER_ONLY = ("Plan decisions and the plan approval policy are owner-only: they cannot be set or recorded from the "
@@ -99,15 +98,18 @@ def require_direct_start_allowed(repo: Mapping[str, Any], workstream: str) -> No
             "was created.")
 
 
+def _registered(needle: Optional[str]) -> Optional[dict[str, Any]]:
+    """The registered entry named exactly by slug or ``owner/repo`` (read now; never a producer's patched seam)."""
+    return registered_entry(list_repos(), needle.strip().lower()) if needle and needle.strip() else None
+
+
 def _card_repo(facts: PlanFacts, card: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     """The Repository whose policy governs a Card: the Workstream's start entry, else (its first Card, created before
     that entry commits) the one the producer stamped in the body."""
     if facts.repo is not None:
-        entry = facade().get_repo(facts.repo)
-        return dict(entry) if entry else None
+        return _registered(facts.repo)
     found = _REPO_LINE_RE.search(str(card.get("body") or ""))
-    entry = facade().get_repo(found["repo"]) if found else None
-    return dict(entry) if entry else None
+    return _registered(found["repo"]) if found else None
 
 
 def plan_card_refusal(conn: Any, workstream: str, card: Mapping[str, Any]) -> Optional[str]:
@@ -174,7 +176,7 @@ def generic_create_refusal(args: Any, env_workstream: Optional[str]) -> Optional
     workstream = args.get("tenant") or args.get("workstream") or env_workstream
     try:
         facts, _, _ = read_plan(validate_workstream_slug(workstream), board=args.get("board"))
-        repo = facade().get_repo(facts.repo) if facts.repo else None
+        repo = _registered(facts.repo)
         if repo is None and not factonio:
             return None
         return GENERIC_CREATE_GUIDANCE if _policy(repo) != "auto" else None

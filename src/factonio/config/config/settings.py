@@ -12,7 +12,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ...foundation.store_kanban import get_root_hermes_home_path
+from ...foundation.store_kanban import get_root_hermes_home_path as get_root_hermes_home_path
 from ...foundation.validators import safe_workstream_dirname
 from ...foundation.vocabulary import PLUGIN_ID
 
