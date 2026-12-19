@@ -29,14 +29,15 @@ from ..foundation.vocabulary import HOLDOUT_REDACTED
 from ..metrics.workstream_summary import (
     change_lifecycle, unit_change, unit_gate_snapshot, unit_head, workstream_projection,
 )
-from ..metrics.workstream_summary.core import local_round_current
+from ..metrics.workstream_summary.core import local_round_current, ts_seconds
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
 from ..repos.specialist_gate import (
     RosterIndex, repo_spellings, review_applies, roster_index, specialist_reviews,
 )
 from . import actions
 from .served import served_text
-from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
+from .workstream_actions import (NO_RETIREMENTS, Chrono, Retirements, WorkstreamFacts, retirement, retry_reason,
+                                 retry_round, unit_policy)
 from .workstream_units import lifecycle_unit, safe_card_id
 
 TEXT_MAX = 2000
@@ -199,18 +200,27 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
                 ) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one Unit row of `workstreams.project_view` (``None`` when nothing applies),
     its countersign pinned to the registered slug of the Change's Repository, disabled while a Build retry runs
-    (also one in another group of the same Unit: ``retired``, `workstream_actions.retirements`) and withdrawn once a
-    newer round superseded it."""
+    (also a newer one in another group of the same Unit: ``retired``, `workstream_actions.retirement`) and withdrawn
+    once a Build newer than its roster round superseded it."""
     decided = facts.specialist_reviews.get(str(unit["key"]))
     if decided is None:
         return None
     retry, key = retry_round(unit["cards"]), str(unit["key"])
     slug = unit_policy({"repo": decided["repo"]}, facts)[2] if str(decided["repo"]).strip() else None
-    reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else retired.get(key)
+    done, reason = (True, retry_reason(retry, facts.meta.get("max_retries"))) if retry is not None else \
+        retirement(retired, key, _roster_newer(decided.get("review")), facts.meta.get("max_retries"))
     view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=reason)
-    if view is not None and reason is None and key in retired:
+    if view is not None and reason is None and done:
         view["actions"] = [a for a in view["actions"] if a["kind"] != "countersign_specialists"]
     return view
+
+
+def _roster_newer(review: Any) -> Optional[Callable[[Chrono], bool]]:
+    """Whether a Build (its `chrono_key`) was created after the review's roster round (its Trail ``ts``); ``None``
+    when that round or its time is unknown."""
+    round_ = review.get("round") if isinstance(review, Mapping) else None
+    ts = ts_seconds(round_.get("ts")) if isinstance(round_, Mapping) else None
+    return None if ts is None else (lambda at: at[0] > ts)
 
 
 # --- Unit reviews (thin shell) -------------------------------------------------------------------------------------

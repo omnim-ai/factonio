@@ -5,7 +5,7 @@ eligibility and the reasons a unit cannot land. Zero I/O.
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..metrics.workstream_summary import (
     can_publish,
@@ -116,7 +116,11 @@ def retry_view(cards: Sequence[Card], max_retries: Any, rounds: Optional[Sequenc
     return None if index is None else {"round": index, "max_rounds": max_rounds(max_retries)}
 
 
-Retirements = Mapping[str, Optional[str]]  # Unit key -> retry reason while a newer round runs, ``None`` once superseded
+Chrono = tuple[float, float, str]  # `chrono_key`
+Retired = tuple[tuple[Chrono, Optional[int]], ...]
+# Unit key -> every Build of the same logical Unit (`_logical_unit`) in another delivery group: ``(its chrono_key, its
+# 1-based round among that Unit's Builds while queued or running, else None)``.
+Retirements = Mapping[str, Retired]
 NO_RETIREMENTS: Retirements = MappingProxyType({})
 _UNRESOLVED: Policy = ("ask", None, None)
 
@@ -135,37 +139,50 @@ def _logical_unit(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[t
     return slugs.pop(), str(repos.pop())
 
 
-def retirements(units: Sequence[Mapping[str, Any]], rounds: Sequence[Sequence[Sequence[Card]]],
-                facts: WorkstreamFacts) -> dict[str, Optional[str]]:
-    """Each delivery group whose latest round a newer Build of the same logical Unit (`_logical_unit`) in another
-    group follows, in board creation order (`chrono_key`): the `retry_reason` while any such Build is queued or
-    running, else ``None`` (superseded). Groups split by target (an untargeted retry, a new Change) are related for
-    attention only; their evidence never merges. ``rounds``: each unit's `unit_rounds`."""
+def retirements(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> dict[str, Retired]:
+    """Each delivery group's `Retirements` entry: the Builds of its logical Unit in other groups, in board creation
+    order (`chrono_key`). Groups split by target (an untargeted retry, a new Change) are related for attention only;
+    their evidence never merges. Whether such a Build retires a rejection depends on that rejection's own round
+    (`retirement`), never on the age of the group's Build."""
     idents = [_logical_unit(u, facts) for u in units]
     builds: dict[tuple[str, str], list[Card]] = {}
     for unit, ident in zip(units, idents, strict=True):
         if ident is not None:
             builds.setdefault(ident, []).extend(c for c in unit["cards"] if norm_phase(c) == "build")
-    out: dict[str, Optional[str]] = {}
-    for unit, ident, unit_rnds in zip(units, idents, rounds, strict=True):
-        if ident is None or not unit_rnds:
-            continue
-        own, start = {id(c) for c in unit["cards"]}, chrono_key(unit_rnds[-1][0])
-        newer = [b for b in builds[ident] if id(b) not in own and chrono_key(b) > start]
-        pending = [chrono_key(b) for b in newer if b.get("status") in _PENDING_STATUSES]
-        if pending:
-            index = sum(1 for b in builds[ident] if chrono_key(b) <= max(pending))
-            out[str(unit["key"])] = retry_reason(index, facts.meta.get("max_retries"))
-        elif newer:
-            out[str(unit["key"])] = None
+    out: dict[str, Retired] = {}
+    for unit, ident in zip(units, idents, strict=True):
+        own = {id(c) for c in unit["cards"]}
+        others = () if ident is None else tuple(
+            (chrono_key(b), i if b.get("status") in _PENDING_STATUSES else None)
+            for i, b in enumerate(sorted(builds[ident], key=chrono_key), 1) if id(b) not in own)
+        if others:
+            out[str(unit["key"])] = others
     return out
 
 
+def retirement(retired: Retirements, key: str, newer: Optional[Callable[[Chrono], bool]], max_retries: Any
+               ) -> tuple[bool, Optional[str]]:
+    """``(retired, reason)`` of the rejection round that governs unit ``key``: retired only by a Build of
+    ``retired[key]`` that started after that round (``newer``; ``None`` when the round's start is unknown: never
+    retired), with the `retry_reason` of the newest such Build while one is queued or running, else ``None``
+    (superseded: nothing to decide)."""
+    later = [index for at, index in retired.get(key, ()) if newer is not None and newer(at)]
+    pending = [i for i in later if i is not None]
+    return bool(later), retry_reason(max(pending), max_retries) if pending else None
+
+
 def unit_round_facts(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts
-                     ) -> tuple[list[list[list[Card]]], dict[str, Optional[str]]]:
+                     ) -> tuple[list[list[list[Card]]], dict[str, Retired]]:
     """``(rounds, retired)``: each unit's rounds (`unit_plan`: its actions and detail) and their `retirements`."""
-    rounds = [[list(r.cards) for r in unit_plan(u)] for u in units]
-    return rounds, retirements(units, rounds, facts)
+    return [[list(r.cards) for r in unit_plan(u)] for u in units], retirements(units, facts)
+
+
+def _target_start(cards: Sequence[Card], target: Mapping[str, Any]) -> Optional[Chrono]:
+    """`chrono_key` of the earliest card of the countersign ``target``'s round (its failing cards and its panel's
+    lanes), else ``None``."""
+    ids, panel = {str(i) for i in target["verify_card_ids"]}, target["panel_id"]
+    return min((chrono_key(c) for c in cards
+                if str(c.get("id")) in ids or panel is not None and c.get("panel_id") == panel), default=None)
 
 
 def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
@@ -179,10 +196,9 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
                  ) -> list[dict[str, Any]]:
     """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge),
     pinned to the registered slug of the target's repository (none when it is unregistered); while a Build retry is
-    queued or running it pins the previous rounds and is disabled (a retry in another group of the same Unit:
-    ``retired``, `retirements`), and none once a newer round superseded it."""
-    key = str(unit["key"])
-    if unit["countersigned"] or (key in retired and retired[key] is None):
+    queued or running it pins the previous rounds and is disabled (a newer retry in another group of the same Unit:
+    ``retired``, `retirement`), and none once a Build newer than that round superseded it."""
+    if unit["countersigned"]:
         return []
     rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
     retry = retry_round(unit["cards"], rounds)
@@ -191,7 +207,13 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
     slug = _change_slug(target["repo"], facts) if target is not None else None
     if target is None or slug is None:
         return []
-    reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else retired.get(key)
+    reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
+    if retry is None:
+        start = _target_start(unit["cards"], target)
+        done, reason = retirement(retired, str(unit["key"]), None if start is None else (lambda at: at > start),
+                                  facts.meta.get("max_retries"))
+        if done and reason is None:
+            return []
     return [actions.countersign_action(
         repo=slug, change_id=target["change_id"], expected_head_sha=target["head_sha"],
         verify_card_ids=target["verify_card_ids"], panel_id=target["panel_id"], workstream=facts.workstream,

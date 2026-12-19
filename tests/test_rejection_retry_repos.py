@@ -166,7 +166,7 @@ class TestSpecialistRejectionByRepository(v2s._Home, _Steps):
         _register(self.home, FOREIGN)
         cards = lg._round(v2s.POLICY)
         lg._finish(cards["sdk"], "reject", "sdk")
-        offset = [100]
+        offset = [1000]  # `_insert_cards` dates a card ``now - 1000 + offset``: after the roster round
 
         def add(cid: str, stamped: str, stamped_unit: str, status: str) -> None:
             offset[0] += 10

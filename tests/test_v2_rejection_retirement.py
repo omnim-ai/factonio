@@ -7,6 +7,7 @@ Build stops, the old one asks for nothing. Pure `workstreams.project_view` + `in
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timezone
 from typing import Any
 
 from tests import test_v2_workstreams as fx
@@ -154,10 +155,24 @@ class TestReviewRejectionRetirement(unittest.TestCase):
 
     def test_board_insertion_order_breaks_a_same_second_tie(self):
         cards = [{**c, "seq": i} for i, c in enumerate(_rejected())]
-        later = _retry(at=T0, seq=5)
+        later = _retry(at=T0 + 10, seq=5)  # the rejection round starts with its Verify card ``t_vc`` (T0 + 10)
         self.assertEqual(_rejections(_view([*cards, later]))[KEY7]["lane"], "handled")
-        cards[0]["seq"] = 6
+        cards[1]["seq"] = 6
         self.assertEqual(_rejections(_view([*cards, later]))[KEY7]["lane"], "needs_you")
+
+    def test_only_a_build_newer_than_the_governing_round_retires_it(self):
+        fresh = [fx._card("t_f_vc", "verify-code", "done", T0 + 200, pr={"repo": "acme/api", "number": 7, "head_sha": SHA},
+                          verdict="reject", unit="u1")]
+        for status, lane in (("done", "needs_you"), ("running", "needs_you")):
+            with self.subTest(status):  # the retry predates the fresh rejection: it never retires it
+                item = _rejections(_view([*_rejected(), _retry(status), *fresh]))[KEY7]
+                self.assertEqual((item["lane"], _sign(item)["enabled"], _sign(item)["pins"]["verify_card_ids"]),
+                                 (lane, True, ["t_f_vc"]))
+        item = _rejections(_view([*_rejected(), _retry("done"), *fresh, _retry(at=T0 + 300, cid="t_r3")]))[KEY7]
+        self.assert_handled(item, "Retry 3 of 4 is running")
+        self.assertEqual(_sign(item)["pins"]["verify_card_ids"], ["t_f_vc"])
+        late = {**_rejected()[2], "id": "t_vb_late", "created_at": T0 + 12, "verdict": "reject"}
+        self.assertEqual(_rejections(_view([*_rejected(), late, _retry("done")])), {})  # late result: still retired
 
     def test_closed_merged_and_unconfirmed_changes_keep_their_protections(self):
         for name, gates, lane in (("closed", [{**_gate(7), "state": "closed"}], "maintenance"),
@@ -168,9 +183,11 @@ class TestReviewRejectionRetirement(unittest.TestCase):
                 self.assertEqual((item["lane"], item["needs_you"]), (lane, False))
 
 
-def _review_facts() -> dict[str, Any]:
+def _review_facts(at: float = T0 + 10, round_id: str = "d_r1") -> dict[str, Any]:
+    roster = {"id": round_id, "index": 1, "ts": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+              "head_sha": SHA, "policy_revision": "e" * 64, "pr_number": 7, "rostered": True}
     review = {"state": "blocked", "reason": "A required reviewer rejected.", "countersignable": True,
-              "failing_reviewer_ids": ["sec"], "policy_revision": "e" * 64, "countersign_id": None, "round": None,
+              "failing_reviewer_ids": ["sec"], "policy_revision": "e" * 64, "countersign_id": None, "round": roster,
               "history": [], "reviewers": [{"id": "sec", "name": "Security", "role": "required", "state": "reject"}]}
     return {KEY7: {"repo": "acme/api", "target": {"pr_number": 7}, "change_id": 7, "live_head": SHA,
                    "target_base": "main", "lifecycle": "open", "review": review}}
@@ -190,6 +207,23 @@ class TestSpecialistRejectionRetirement(unittest.TestCase):
         self.assertEqual((_rejections(view, "specialist_rejection"), view[0]["needs_you_count"]), ({}, 0))
         [unit] = [u for u in view[0]["units"] if u["key"] == KEY7]
         self.assertEqual((unit["specialist_review"]["state"], unit["specialist_review"]["actions"]), ("blocked", []))
+
+    def test_only_a_build_newer_than_the_governing_roster_retires_it(self):
+        passed = [{**c, "verdict": "pass"} for c in _rejected()]
+        cases = {"newer roster": (_review_facts(T0 + 200, "d_r2"), "needs_you"),
+                 "roster time unknown": ({KEY7: {**_review_facts()[KEY7], "review": {
+                     **_review_facts()[KEY7]["review"], "round": {"id": "d_r1", "ts": None}}}}, "needs_you")}
+        for name, (reviews, lane) in cases.items():
+            for status in ("done", "running"):
+                with self.subTest(name, status=status):
+                    view = _view([*passed, _retry(status)], specialist_reviews=reviews)
+                    item = _rejections(view, "specialist_rejection")[KEY7]
+                    self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["enabled"]), (lane, True))
+        view = _view([*passed, _retry("done"), _retry(at=T0 + 300, cid="t_r3")], specialist_reviews=_review_facts(
+            T0 + 200, "d_r2"))
+        item = _rejections(view, "specialist_rejection")[KEY7]
+        self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["disabled_reason"]),
+                         ("handled", "Retry 3 of 4 is running"))
 
 
 if __name__ == "__main__":
