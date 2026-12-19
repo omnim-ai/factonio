@@ -126,12 +126,14 @@ class TestAdmissionPolicy(unittest.TestCase):
     def test_only_the_documented_routes_are_served(self):
         p = vf.API_PREFIX
         for method, path in (("GET", "/status"), ("GET", "/cards"), ("GET", "/trail"), ("GET", "/v2/workstreams"),
-                             ("GET", "/v2/workstreams/w"), ("POST", "/workstreams/w/pause"),
+                             ("GET", "/v2/workstreams/w"), ("GET", "/v2/inbox"), ("GET", "/v2/inbox/x-0"),
+                             ("POST", "/workstreams/w/pause"),
                              ("POST", "/workstreams/w/resume")):
             self.assertTrue(vf.route_allowed(method, p + path), path)
         for method, path in (("POST", p + "/status"), ("GET", p + "/doctor"), ("POST", p + "/workstreams/w/done"),
                              ("POST", p + "/trail/decisions"), ("GET", p + "/v2/workstreams/w/x"), ("GET", "/docs"),
-                             ("GET", p + "/workstreams/w/pause"), ("GET", p)):
+                             ("GET", p + "/workstreams/w/pause"), ("GET", p), ("POST", p + "/v2/inbox"),
+                             ("POST", p + "/v2/inbox/x-0/recheck"), ("GET", p + "/v2/inbox/x-0/recheck")):
             self.assertFalse(vf.route_allowed(method, path), path)
 
     def test_default_parent_is_the_user_cache_else_the_user_home(self):
@@ -369,6 +371,25 @@ class _SessionChecks:
             self.assertIn("owner-only", body["detail"])
         self.assertEqual(_snapshot(ready, ws), before)
 
+    def _assert_inbox_reads(self, ready: dict[str, Any], ws: str) -> None:
+        """Block the seeded Card inside this session's own home (the in-process environment is the session's), then
+        read the Inbox and the item through the fixture: 200 with the header, 401 without it, actions 404."""
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        self.assertEqual(_call(ready, "/v2/inbox?scope=global")[1]["items"], [])
+        with connect_closing() as conn:
+            self.assertTrue(kanban_db.block_task(conn, ready["cards"][ws], reason="Which cases?", kind="needs_input"))
+        status, body = _call(ready, "/v2/inbox?scope=global")
+        item_id = next(i["id"] for i in body["items"] if i["card_id"] == ready["cards"][ws])
+        self.assertEqual((status, body["summary"]["need_you_count"]), (200, 1), body)
+        status, detail = _call(ready, f"/v2/inbox/{item_id}")
+        self.assertEqual((status, detail["item"]["id"]), (200, item_id), detail)
+        for path in ("/v2/inbox", f"/v2/inbox/{item_id}"):
+            self.assertEqual(_call(ready, path, header=None), (401, {"detail": "Unauthorized"}), path)
+        for path in (f"/v2/inbox/{item_id}/recheck", f"/v2/inbox/{item_id}/reply"):
+            self.assertEqual(_call(ready, path, body={})[0], 404, path)
+
 
 class TestInProcess(_SessionChecks, unittest.TestCase):
     """The same session and refusals driven through `main` in this process, so coverage measures them."""
@@ -380,6 +401,7 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
                 t["env"], ["--workstream", "verify-demo", "--workstream", "verify-second", "--parent", str(t["parent"])],
                 during=lambda ready: (self._assert_populated(ready, ["verify-demo", "verify-second"]),
                                       self._assert_owner_only(ready, "verify-second"),
+                                      self._assert_inbox_reads(ready, "verify-demo"),
                                       self.assertEqual(_call(ready, "/status", header=None)[0], 401),
                                       self.assertEqual(_call(ready, "/doctor")[0], 404)))
             self.assertEqual((code, err), (0, ""))
@@ -484,7 +506,8 @@ class TestSession(_SessionChecks, unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         for needle in ("--workstream verify-demo --workstream verify-second", "base_url", "header_file", "cards",
                        "curl -q --noproxy '*' -si -H \"@$H\" \"$B/status\"", "401", "403, owner-only", "--parent",
-                       "paused\": false", "start_workstream", "Ctrl-C", "removed", "unsafe"):
+                       "paused\": false", "start_workstream", "$B/v2/inbox?scope=global", "$B/v2/inbox/<item id>",
+                       "Ctrl-C", "removed", "unsafe"):
             self.assertIn(needle, res.stdout)
 
     def test_concurrent_sessions_serve_populated_isolated_worker_reads_then_tear_down(self):
