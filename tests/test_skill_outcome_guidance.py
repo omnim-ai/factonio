@@ -7,6 +7,8 @@ the outcome evaluator, where an alternative route passes and a dropped binding o
 
 from __future__ import annotations
 
+import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -440,6 +442,17 @@ class TestReviewCorrectionGuidance(unittest.TestCase):
         for needle in ("give findings with one mechanism the same `cause`", "on pass and reject alike",
                        "`coverage.checked` names at least one guarantee"):
             self.assertIn(needle, REVIEW_RULE)
+
+    def test_review_correction_report_examples_carry_every_field_a_blocking_finding_needs(self):
+        from factonio.verification.review_correction import CAUSE_FIELDS
+
+        for rel in ("skills/verify-code/SKILL.md", "skills/verify-code/references/review-reference.md"):
+            text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+            reports = [json.loads(b) for b in re.findall(r"```json\n(.*?)\n```", text, re.S) if '"findings"' in b]
+            with self.subTest(rel):
+                self.assertTrue(reports)
+                for finding in (f for r in reports for f in r["findings"]):
+                    self.assertTrue(set(CAUSE_FIELDS) <= finding.keys(), finding)
 
     def test_review_correction_paired_rechecks_accept_an_alternative_fix_and_reject_a_checklist_miss(self):
         def recheck(verdict: str, reason: str, exit_code: int) -> dict[str, Any]:

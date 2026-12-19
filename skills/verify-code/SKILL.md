@@ -93,7 +93,7 @@ Complete with `kanban_complete`: a short `summary` and this `metadata`:
   "head_sha": "<40-char commit sha>", "gate_integrity": "clean", "mechanical_verify_receipt": "d_<id>",
   "blast_radius": [{"change": "...", "safe_because": "...", "proof": "<command -> output>", "level": 4}],
   "dropped": [{"hypothesis": "...", "cleared_because": "..."}],
-  "findings": [{"rule": "...", "kind": "code", "severity": "blocking|non-blocking", "location": "src/x.py:84", "issue": "...", "repro": "<command -> output>", "attribution": "introduced by PR", "fix": "...", "cause": "..."}],
+  "findings": [{"rule": "...", "kind": "code", "severity": "blocking|non-blocking", "location": "src/x.py:84", "issue": "...", "repro": "<command -> output>", "attribution": "introduced by PR", "fix": "...", "cause": "...", "regression": "..."}],
   "coverage": {"checked": ["<what> -> <result>"], "unchecked": []}, "prior_findings": [{"id": "t_x#1", "status": "fixed|open", "evidence": "..."}]
 }
 ```

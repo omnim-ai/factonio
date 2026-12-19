@@ -1,8 +1,9 @@
 """review_correction pure-core cases: the review report contract, shared causes inside one report, the Retry Build's
 ``corrections`` against its mandatory ids and the lane-isolated review history.
 
-Not a ``test_*`` module: `tests.test_findings_ledger` imports these classes, so they run with the suite the
-`mutation-core` manifest runs for `findings_ledger.py`. The Card, hook and persisted-body shells are in
+Not a ``test_*`` module: `tests.test_findings_ledger` imports these classes so the full suite runs them. The
+`mutation-core` manifest runs this module first for `review_correction.py` (fail-fast kills in under a second), then
+`tests.test_findings_ledger`. The Card, hook and persisted-body shells are in
 `tests.test_verify_reports` (filter ``review_correction``).
 """
 

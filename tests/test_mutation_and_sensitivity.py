@@ -1037,8 +1037,9 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_mutation_hardening_land_gate"] if p.endswith("verification/land_gate.py") else
                           ["tests.test_deferred_criteria"] if p.endswith("verification/deferred_criteria.py") else
                           ["tests.test_build_progress.TestBuildProgressCore"] if p.endswith("metrics/build_progress.py") else
-                          ["tests.test_findings_ledger"] if p.endswith(("/findings_ledger.py", "/rounds.py",
-                                                                         "/review_correction.py")) else
+                          ["tests.test_findings_ledger"] if p.endswith(("/findings_ledger.py", "/rounds.py")) else
+                          ["tests.review_correction_cases", "tests.test_findings_ledger"]
+                          if p.endswith("/review_correction.py") else
                           ["tests.test_retry_limit"] if p.endswith("/retry_assessment.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening", *(["tests.test_findings_ledger"]
