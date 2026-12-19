@@ -419,13 +419,13 @@ def verify_state_outcome(
 ) -> VerifyOutcome:
     """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
     or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller workstream.
-    Any active Verification card is pending; the newest active ``spawn_verify`` round decides (a panel by
+    Any active Verification card is pending; the `select_round` active ``spawn_verify`` round decides (a panel by
     fail-closed consensus over its recorded roster, a standard pair by each card's explicit verdict). Without an
     active round, panel-stamped cards refuse (no roster proves consensus) and unpaneled legacy cards need the newest
     Code Check and Behavior Check (whatever their status) to be ``done`` passes; no matching cards at all is an
     ``untracked`` outcome (no refusal, nothing verified). A verdict that records a head SHA (the round's ``head_sha``, a legacy card's stamp or run metadata) must
     match the live ``head_sha`` unless ``allow_patch_continuity`` proves a mechanical rebase in ``cwd``. Unreadable
-    state refuses. Strictly read-only. Only the newest active round's rejected / inconclusive verdict or consensus
+    state refuses. Strictly read-only. Only the deciding round's rejected / inconclusive verdict or consensus
     carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``spawn`` is a
     `_latest_spawn_verify` result the caller already read (``None``: read it here)."""
     cards = _read_verify_cards()
