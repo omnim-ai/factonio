@@ -7,8 +7,8 @@ with Unit dependencies and an ordinary one beside it, and lands on the first one
   child waiting on its parent's Build (`upstream_unit`), a Queued Unit whose Verify has not started, an unspawned node
   and a follow-up outside the plan.
 - `dependencies-no-plan`: the same Units and reasons with `dependency_plan: null` (today's list plus reason lines).
-- `dependencies-stress`: twelve nodes with long titles, several parents, Units waiting on two Units and a node that
-  depends on an unspawned one.
+- `dependencies-stress`: twelve nodes with long titles and a one-character one (`A`, Change `#3`), several parents,
+  Units waiting on two Units and a node that depends on an unspawned one.
 - `dependencies-legacy`: the `dependencies` Units from a backend before both fields (neither is served).
 
 Not a production route and not a README capture.
@@ -59,11 +59,11 @@ const WD_STRESS_UNITS = [
   wdUnit('pr:606', 'Unit 4: webhook signatures', 'queued', wdReason('verify_not_started')),
   wdUnit('pr:605', 'Follow-up: one flaky test', 'merged'),
   wdUnit('pr:604', 'Unit 3: storage layer', 'merged'),
-  wdUnit('pr:603', 'Unit 2: schema', 'merged'),
+  wdUnit('pr:3', 'A', 'merged'),
   wdUnit('pr:602', `Unit 1: foundations${WD_LONG}`, 'merged'),
 ];
 const WD_STRESS_PLAN = { nodes: [
-  wdNode(1, `Unit 1: foundations${WD_LONG}`, 'pr:602'), wdNode(2, 'Unit 2: schema', 'pr:603', [1]), wdNode(3, 'Unit 3: storage layer', 'pr:604', [1, 2]),
+  wdNode(1, `Unit 1: foundations${WD_LONG}`, 'pr:602'), wdNode(2, 'A', 'pr:3', [1]), wdNode(3, 'Unit 3: storage layer', 'pr:604', [1, 2]),
   wdNode(4, 'Unit 4: webhook signatures', 'pr:606', [2]), wdNode(5, 'Unit 5: rate limits', 'pr:607', [3]), wdNode(6, `Unit 6: search index${WD_LONG}`, 'pr:608', [3, 4]),
   wdNode(7, 'Unit 7: audit rows', 'pr:609', [2, 3]), wdNode(8, `Unit 8: billing hooks${WD_LONG}`, 'pr:610', [4]),
   wdNode(9, `Unit 9: retention export${WD_LONG}`, 'pr:612', [5, 6, 7]), wdNode(10, 'Admin console', null, [8, 9]),

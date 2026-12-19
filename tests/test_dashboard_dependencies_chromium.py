@@ -37,6 +37,7 @@ MEASURE_JS = r"""(() => {
     outside: all('.fc2-dep-outside').map(e => e.textContent), reasons: all('.fc2-unit-reason').length,
     contrast: Math.min(99, ...text.map(ratio)), low: text.filter(e => ratio(e) < 4.5).map(e => `${e.className}:${ratio(e).toFixed(2)}`),
     small: controls.filter(e => box(e).width < 24 || box(e).height < 24).map(e => `${e.className}:${box(e).width}x${box(e).height}`),
+    short: controls.filter(e => e.dataset.action !== 'focus-dep' && e.textContent.length <= 2).map(e => [e.dataset.action, e.textContent, box(e).width, box(e).height]),
     clipped: all('.fc2-deps td, .fc2-deps td *, .fc2-unit-reason, .fc2-unit-reason *').filter(e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1).map(e => e.className || e.tagName),
     outside_table: all('.fc2-deps').filter(t => box(t).right > box(t.closest('.fc2-work-detail')).right + 0.5).length,
   };
@@ -91,6 +92,14 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
             with self.subTest(scene=name):
                 self.assertEqual((r["low"], r["small"]), ([], []))
                 self.assertGreaterEqual(r["contrast"], 4.5)
+
+    def test_one_character_title_and_one_digit_change_are_24_px_targets(self):
+        for (react, rows), width, theme in itertools.product(self.runs.items(), WIDTHS, ("dark", "light")):
+            short = rows[f"dependencies-stress {width} {theme}"]["short"]
+            with self.subTest(react=react, width=width, theme=theme):
+                self.assertEqual(sorted((a, t) for a, t, _, _ in short), [("open-change", "#3"), ("open-unit", "A")], json.dumps(short))
+                for action, label, w, h in short:
+                    self.assertGreaterEqual(min(w, h), 24, f"{action} {label}: {w}x{h}")
 
     def test_each_scene_renders_its_served_fields_only(self):
         for (react, rows), width, theme in itertools.product(self.runs.items(), WIDTHS, ("dark", "light")):
