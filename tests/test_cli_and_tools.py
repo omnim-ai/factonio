@@ -870,7 +870,8 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertIn("APPROVED:", out)
             self.assertIn(f"hooks: touch {marks}/hook", out)
-            digest = json.loads(store.read_text(encoding="utf-8"))["approvals"][f"path:{repo.resolve()}"]["digest"]
+            [grant] = json.loads(store.read_text(encoding="utf-8"))["approvals"][f"path:{repo.resolve()}"]["grants"]
+            digest = grant["digest"]
             self.assertIn(f"sha256: {digest}", out)
             code, out, _ = run("harness", "approve", str(repo), "--ref", "HEAD", "--json")
             payload = json.loads(out)

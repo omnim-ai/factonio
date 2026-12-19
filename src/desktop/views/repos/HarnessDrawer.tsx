@@ -26,6 +26,28 @@ function approvalText(h: RepoHarnessV2): string {
   return ['Approved', h.approved_by === null ? '' : `by ${h.approved_by}`, ago].filter(Boolean).join(' ')
 }
 
+/** The served approved digests, sorted (null: an older backend serves none, so only the singular detail shows). */
+function servedDigests(h: RepoHarnessV2): readonly string[] | null {
+  const served: unknown = h.approved_digests
+  return Array.isArray(served) ? served.filter((d): d is string => typeof d === 'string') : null
+}
+
+/** Every approved digest, each in full on hover, apart from the live digest (marked where they are equal). */
+function ApprovedDigests({ harness }: { harness: RepoHarnessV2 }) {
+  const digests = servedDigests(harness)
+  if (digests === null) return null
+  return <div className="fc2-drawer-sec" data-part="approved-digests">
+    <h5 key="h" className="fc2-drawer-sub">{`Approved digests · ${digests.length}`}</h5>
+    {digests.length === 0
+      ? <p key="n" className="fc2-help">{'No approved digests.'}</p>
+      : <ul key="l" className="fc2-digests" aria-label="Approved digests">
+          {digests.map(d => <li key={d} data-live={d === harness.live_digest ? 'true' : 'false'}>
+            <Digest key="d" value={d} />{d === harness.live_digest ? ' · live' : ''}
+          </li>)}
+        </ul>}
+  </div>
+}
+
 function CommandList({ commands }: { commands: readonly string[] }) {
   if (commands.length === 0) return <p className="fc2-help">{'No harness commands.'}</p>
   return <ul className="fc2-cmds">{commands.map(c => <li key={c}><code className="fc2-mono">{c}</code></li>)}</ul>
@@ -107,6 +129,7 @@ export function HarnessDrawer({ ctx, repo, name, onClose }: { ctx: PluginContext
       ['Live digest', <Digest key="l" value={h.live_digest} />],
       ['Approved digest', <Digest key="a" value={h.approved_digest} />],
     ]} />
+    <ApprovedDigests key="digests" harness={h} />
     <div key="cmds" className="fc2-drawer-sec">
       <h5 key="h" className="fc2-drawer-sub">{`Commands · ${h.commands.length}`}</h5>
       <CommandList key="l" commands={h.commands} />
