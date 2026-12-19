@@ -944,7 +944,8 @@ def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)
 
 
 @router.post("/plan-decision", status_code=201, responses={201: {"model": _schemas.PlanDecisionResponseV2}, **{
-    code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}},
+    code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422)}, 503: {
+    "model": _schemas.V2Error, "description": "store_unavailable, or PlanRevisionPendingV2 (revision_pending)"}},
     dependencies=[Depends(lambda: _plan_writes.refuse_worker(_v2_error))])  # 403 before the body is read
 def plan_decision_route(request: Request, payload: Any = Depends(_v2_json_body)):
     """The owner's one plan decision on the served review (`plan_writes.plan_decision`, actor ``human``): ``201``;

@@ -141,3 +141,11 @@ class PlanDecisionResponseV2(_Wire):  # `POST /plan-decision` 201: the owner's o
     ok: Literal[True]; choice: PlanChoiceV2; workstream: str; spec_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     decision_id: str; revision_card_id: Optional[str]  # the Define revision of ``request_changes``, else null
     message: str  # the next step; never claims that Design or Build ran
+
+
+class PlanRevisionPendingDetailV2(_Wire):  # the recorded ``request_changes`` whose Define revision is not delivered
+    code: Literal["revision_pending"]; message: str; decision_id: str
+
+
+class PlanRevisionPendingV2(_Wire):  # `POST /plan-decision` 503: retry the identical submission to complete it once
+    detail: PlanRevisionPendingDetailV2

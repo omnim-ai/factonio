@@ -553,10 +553,11 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
             "skill_eval", "countersign_rejection", "countersign_specialist", "update_specialist_policy", "journey_contract_acceptance", "role_drift", "retry_limit_decision", "spawn_assessment", "spawn_amendment",
-            "workstream_board"}))
+            "plan_decision", "spawn_plan_revision", "workstream_board"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
                      "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "countersign_rejection", " Countersign_Specialist ",
-                     " Countersign_Rejection\n", "COUNTERSIGN_REJECTION", " Intervention_Request ", "BLOCKER_RECHECK"):
+                     " Countersign_Rejection\n", "COUNTERSIGN_REJECTION", " Intervention_Request ", "BLOCKER_RECHECK",
+                     " Plan_Decision "):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
                 trail.validate_user_decision(name)
         for name in ("pivot", "fork", "merge_countersign", "override", "note", "arena_synthesis", "harness_drift",

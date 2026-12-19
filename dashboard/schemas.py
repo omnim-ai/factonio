@@ -38,7 +38,7 @@ __all__ = [
     "InterventionCommentV2", "InterventionClosedV2", "InterventionPriorDecisionV2", "InterventionPriorV2",
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
-    "PlanReviewSummaryV2", "PlanReviewDetailV2", "PlanDecisionResponseV2",
+    "PlanReviewSummaryV2", "PlanReviewDetailV2", "PlanDecisionResponseV2", "PlanRevisionPendingDetailV2", "PlanRevisionPendingV2",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -177,9 +177,8 @@ class ActionV2(_Wire):
 
 class V2ErrorDetail(_Wire):
     code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable", "busy", "not_recheckable",
-                  "stale_snapshot", "revision_pending"]
+                  "stale_snapshot"]
     message: str
-    decision_id: Optional[str] = None  # ``revision_pending`` only: the recorded decision whose revision to complete
 
 
 class V2Error(_Wire):
@@ -496,7 +495,7 @@ WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
     from dashboard.schemas_history import (CardV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2,
-                                           PlanDecisionResponseV2, PlanReviewDetailV2, PlanReviewSummaryV2, RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
+                                           PlanDecisionResponseV2, PlanReviewDetailV2, PlanReviewSummaryV2, PlanRevisionPendingDetailV2, PlanRevisionPendingV2, RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
     from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueReasonV2, _check_dependencies

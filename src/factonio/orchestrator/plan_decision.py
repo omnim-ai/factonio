@@ -13,7 +13,7 @@ import re
 import sqlite3
 from typing import Any, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, in_worker_context, kanban_spawn_lock
+from ..config.config import PLUGIN_ID, WORKER_PROFILE, in_worker_context, kanban_spawn_lock
 from ..config.config.plan import spec_input
 from ..foundation.store_kanban import (
     create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, read_task_row,
@@ -107,7 +107,7 @@ def record_plan_decision(args: Mapping[str, Any], *, board: Optional[str] = None
     Build: approval only makes the ordinary next step eligible."""
     _owner_only()
     pins = _pins(args)
-    if get_repo(pins["repo"]) is None:
+    if facade().get_repo(pins["repo"]) is None:
         raise LookupError(f"Repository {pins['repo']!r} is not registered")
     with state_unknown_boundary(pins["workstream"]), kanban_spawn_lock(resolve_kanban_db_path(board)):
         facts, view, _ = read_plan(pins["workstream"], board=board)
@@ -185,7 +185,7 @@ def _revision(facts: PlanFacts, decision_id: str, card_id: str, feedback: str, b
         if found is not None:
             return found
         source = read_task_row(db, card_id, "id, title, body, session_id, workspace_path")
-        repo = get_repo(str(facts.repo))
+        repo = facade().get_repo(str(facts.repo))
         if source is None or repo is None:
             raise ValueError("the reviewed Define Card or its Repository is gone")
         title = _TITLE_TAG_RE.sub("", str(source.get("title") or "")).removesuffix(_REVISION_SUFFIX).strip()

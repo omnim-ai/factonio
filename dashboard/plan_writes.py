@@ -70,7 +70,7 @@ def plan_decision_request(body: dict[str, Any]) -> dict[str, Any]:
 def _pending(exc: Any) -> HTTPException:
     detail = {"code": "revision_pending", "decision_id": exc.decision_id,
               "message": validation.scrub_public(str(exc))}
-    body = bootstrap.schemas.V2Error.model_validate({"detail": detail})
+    body = bootstrap.schemas.PlanRevisionPendingV2.model_validate({"detail": detail})
     return HTTPException(status_code=503, detail=body.model_dump(mode="json")["detail"])
 
 

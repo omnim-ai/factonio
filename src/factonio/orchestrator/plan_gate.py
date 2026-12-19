@@ -14,7 +14,7 @@ import re
 import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
-from ..config.config import get_repo, list_repos, read_plugin_settings_strict
+from ..config.config import list_repos, read_plugin_settings_strict
 from ..config.config.plan import PlanPolicyUnavailable, resolve_plan_approval
 from ..foundation.store_kanban import StateUnknown, open_board_ro
 from ..foundation.validators import validate_workstream_slug
@@ -22,6 +22,7 @@ from ..metrics.plan_facts import load_one, trail_ro
 from ..metrics.plan_review import PlanFacts, admission, parse_stamp, stamp_line
 from ..projections.served import RUNS_MARKER, path_markers, plan_presentable, withholds_line
 from ..verification.pause import card_phase
+from .common import facade
 
 GATED_PHASES = frozenset({"build", "design"})
 OWNER_ONLY = ("Plan decisions and the plan approval policy are owner-only: they cannot be set or recorded from the "
@@ -102,10 +103,10 @@ def _card_repo(facts: PlanFacts, card: Mapping[str, Any]) -> Optional[dict[str, 
     """The Repository whose policy governs a Card: the Workstream's start entry, else (its first Card, created before
     that entry commits) the one the producer stamped in the body."""
     if facts.repo is not None:
-        entry = get_repo(facts.repo)
+        entry = facade().get_repo(facts.repo)
         return dict(entry) if entry else None
     found = _REPO_LINE_RE.search(str(card.get("body") or ""))
-    entry = get_repo(found["repo"]) if found else None
+    entry = facade().get_repo(found["repo"]) if found else None
     return dict(entry) if entry else None
 
 
@@ -153,7 +154,6 @@ def card_refusal(conn: Any, workstream: str, resume_of: Optional[str], card: Opt
 
 # --- generic Kanban creation of Factonio Build / Design work ------------------------------------------------------
 
-FACTONIO_WORK_SKILLS = frozenset({"factonio:build", "factonio:implement", "factonio:design"})
 GENERIC_CREATE_GUIDANCE = ("Create Factonio Build work with factonio_spawn_build and Design work with "
                            "factonio_spawn_design: they check the owner's plan approval, which a generic kanban_create "
                            "never does. Nothing was created.")
@@ -170,11 +170,11 @@ def generic_create_refusal(args: Any, env_workstream: Optional[str]) -> Optional
     skills = {str(s).strip().lower() for s in raw} if isinstance(raw, (list, tuple)) else set()
     if card_phase({"skills": sorted(skills), "title": args.get("title")}) not in GATED_PHASES:
         return None
-    factonio = bool(skills & FACTONIO_WORK_SKILLS)
+    factonio = any(skill.startswith("factonio:") for skill in skills)  # a Build / Design skill, legacy ones too
     workstream = args.get("tenant") or args.get("workstream") or env_workstream
     try:
         facts, _, _ = read_plan(validate_workstream_slug(workstream), board=args.get("board"))
-        repo = get_repo(facts.repo) if facts.repo else None
+        repo = facade().get_repo(facts.repo) if facts.repo else None
         if repo is None and not factonio:
             return None
         return GENERIC_CREATE_GUIDANCE if _policy(repo) != "auto" else None

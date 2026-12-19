@@ -756,6 +756,7 @@
       "POST /countersign",
       "POST /land-change",
       "POST /panels/evaluate",
+      "POST /plan-decision",
       "POST /publish-change",
       "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
