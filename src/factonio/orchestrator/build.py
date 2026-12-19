@@ -171,7 +171,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs)
     ledger = retry_findings_ledger(workstream, board, unit, tasks, runs,
                                    retry_number=(limit["entry"] or {}).get("executions") or 0,
-                                   max_retries=resolve_repo_max_retries(repo))
+                                   max_retries=resolve_repo_max_retries(repo), repository=str(repo["repo"]))
     decision_id = limit["decision_id"]
     return {
         **({"retry_decision_id": decision_id} if decision_id else {}),
