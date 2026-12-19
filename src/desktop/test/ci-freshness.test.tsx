@@ -439,6 +439,33 @@ describe('CI freshness schedule', () => {
     leaveWatcher()
   })
 
+  test('panes with mixed evidence: a rejection qualifies only the pane still showing what it was about, a joining pane with that evidence too', async () => {
+    const posts: number[] = []
+    let fail: (e: unknown) => void = () => undefined
+    const ctx = ctxOf(posts, () => new Promise((_r, reject) => { fail = reject }))
+    const schedule = new CiSchedule(WS)
+    type Seen = { request: { requesting: boolean; failed: boolean } }[]
+    const railSeen: Seen = []
+    const inspSeen: Seen = []
+    const lateSeen: Seen = []
+    const railPane = sub(T0, railSeen)
+    const inspPane = sub(T0, inspSeen)
+    schedule.subscribe(railPane)
+    schedule.subscribe(inspPane)
+    schedule.update({ ctx, client: client([]), status: STATUS })
+    jest.advanceTimersByTime(1)
+    inspPane.at = T0 + 180_000  // the Inspector's read lands newer evidence while the request is out; the rail's lags
+    schedule.update({ ctx, client: client([]), status: STATUS })
+    fail({ status: 503 })
+    await flush()
+    schedule.subscribe(sub(T0, lateSeen))  // another pane showing the evidence the rejection was about
+    expect([posts.length, railSeen.at(-1)?.request, inspSeen.at(-1)?.request, lateSeen.at(-1)?.request.failed])
+      .toEqual([1, { requesting: false, failed: true }, { requesting: false, failed: false }, true])
+    railPane.at = T0 + 180_000  // the rail catches up: the failure no pane shows any more is gone
+    schedule.update({ ctx, client: client([]), status: STATUS })
+    expect([railSeen.at(-1)?.request.failed, inspSeen.at(-1)?.request.failed]).toEqual([false, false])
+  })
+
   test('disposal stops every schedule of the plugin context', async () => {
     const { ciScheduleFor } = await import('../api/ciRefresh')
     const posts: number[] = []

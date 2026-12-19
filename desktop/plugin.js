@@ -12262,7 +12262,8 @@ class CiSchedule {
   streak = false;
   request = CI_IDLE;
   generation = 0;
-  failedFor = null;
+  failedFor = new Set;
+  told = new WeakMap;
   deps = null;
   onVisibility = () => this.plan();
   heralds = new Map;
@@ -12273,7 +12274,7 @@ class CiSchedule {
     if (this.subs.size === 0)
       doc()?.addEventListener?.("visibilitychange", this.onVisibility);
     this.subs.add(sub);
-    sub.listener({ request: this.request, nowMs: Date.now() });
+    this.tell(sub, Date.now());
     this.plan();
     return () => {
       if (!this.subs.delete(sub))
@@ -12316,6 +12317,7 @@ class CiSchedule {
     this.recheckAt = 0;
     this.postAt = null;
     this.request = CI_IDLE;
+    this.failedFor.clear();
   }
   cancel() {
     if (this.timer !== null)
@@ -12333,12 +12335,16 @@ class CiSchedule {
   due() {
     return this.earliest([...this.subs].filter((s) => s.demand));
   }
-  shown() {
-    return this.earliest(this.subs);
-  }
   dropSupersededFailure() {
-    if (this.request.failed && !this.request.requesting && this.shown() !== this.failedFor)
-      this.setRequest(CI_IDLE);
+    const shown = new Set([...this.subs].map((s) => s.at));
+    for (const at of this.failedFor)
+      if (!shown.has(at))
+        this.failedFor.delete(at);
+    this.request = { ...this.request, failed: this.failedFor.size > 0 };
+    const now = Date.now();
+    for (const s of [...this.subs])
+      if (this.told.get(s) !== this.failedFor.has(s.at))
+        this.tell(s, now);
   }
   plan() {
     this.dropSupersededFailure();
@@ -12395,13 +12401,17 @@ class CiSchedule {
     if (sent === null)
       return;
     const generation = this.generation;
-    const about = this.shown();
+    const about = new Set([...this.subs].map((s) => s.at));
     this.setRequest({ requesting: true, failed: this.request.failed });
     const settle = (failed) => {
       if (generation !== this.generation)
         return;
-      this.failedFor = about;
-      this.setRequest({ requesting: false, failed: failed && this.shown() === about });
+      this.failedFor.clear();
+      if (failed)
+        for (const at of about)
+          this.failedFor.add(at);
+      this.setRequest({ requesting: false, failed });
+      this.dropSupersededFailure();
     };
     sent.then(() => settle(false), () => settle(true));
   }
@@ -12411,7 +12421,12 @@ class CiSchedule {
   }
   emit(nowMs) {
     for (const s of [...this.subs])
-      s.listener({ request: this.request, nowMs });
+      this.tell(s, nowMs);
+  }
+  tell(s, nowMs) {
+    const failed = this.failedFor.has(s.at);
+    this.told.set(s, failed);
+    s.listener({ request: { requesting: this.request.requesting, failed }, nowMs });
   }
 }
 var schedules = new WeakMap;

@@ -40,8 +40,11 @@ export class CiSchedule {
   private request: CiRequest = CI_IDLE
   /** Bumped on stop: a late reply of an earlier subscription never changes the state shown. */
   private generation = 0
-  /** The evidence (`shown()`) a failed request was about: newer served evidence drops the failure. */
-  private failedFor: number | null = null
+  /** The served evidence (pane deadlines) the last rejected request was about: only a pane still showing one of them
+   * reads as failed, so newer evidence in any pane is never qualified by an older failure. */
+  private readonly failedFor = new Set<number | null>()
+  /** What each pane was last told about the failure (re-told when its evidence supersedes it). */
+  private readonly told = new WeakMap<Sub, boolean>()
   private deps: RefreshDeps | null = null
   private readonly onVisibility = () => this.plan()
   /** Per unit key, the mounted panes that can announce its CI evidence, oldest first: only the first announces. */
@@ -52,7 +55,7 @@ export class CiSchedule {
   subscribe(sub: Sub): () => void {
     if (this.subs.size === 0) doc()?.addEventListener?.('visibilitychange', this.onVisibility)
     this.subs.add(sub)
-    sub.listener({ request: this.request, nowMs: Date.now() })
+    this.tell(sub, Date.now())
     this.plan()
     return () => {
       if (!this.subs.delete(sub)) return
@@ -96,6 +99,7 @@ export class CiSchedule {
     this.recheckAt = 0
     this.postAt = null
     this.request = CI_IDLE
+    this.failedFor.clear()
   }
 
   private cancel(): void {
@@ -114,12 +118,13 @@ export class CiSchedule {
   /** The earliest deadline a pane asks for. */
   private due(): number | null { return this.earliest([...this.subs].filter(s => s.demand)) }
 
-  /** The evidence every pane shows (its earliest served deadline), asking or only watching. */
-  private shown(): number | null { return this.earliest(this.subs) }
-
-  /** A settled failure about evidence no pane shows any more (newer served evidence) is dropped. */
+  /** Forget failures about evidence no pane shows any more; re-tell a pane whose newer evidence superseded one. */
   private dropSupersededFailure(): void {
-    if (this.request.failed && !this.request.requesting && this.shown() !== this.failedFor) this.setRequest(CI_IDLE)
+    const shown = new Set([...this.subs].map(s => s.at))
+    for (const at of this.failedFor) if (!shown.has(at)) this.failedFor.delete(at)
+    this.request = { ...this.request, failed: this.failedFor.size > 0 }
+    const now = Date.now()
+    for (const s of [...this.subs]) if (this.told.get(s) !== this.failedFor.has(s.at)) this.tell(s, now)
   }
 
   private plan(): void {
@@ -172,13 +177,15 @@ export class CiSchedule {
     this.postAt = sent === null && throttled && deps !== null ? workstreamRefreshAt(deps.ctx, this.workstream) : null
     if (sent === null) return
     const generation = this.generation
-    const about = this.shown()
+    const about = new Set([...this.subs].map(s => s.at))
     this.setRequest({ requesting: true, failed: this.request.failed })
-    // A failure counts only while the evidence it was about is still shown: a late rejection never qualifies newer evidence.
+    // A rejection is about the evidence shown when it was sent: a pane showing newer evidence by then is not qualified.
     const settle = (failed: boolean) => {
       if (generation !== this.generation) return
-      this.failedFor = about
-      this.setRequest({ requesting: false, failed: failed && this.shown() === about })
+      this.failedFor.clear()
+      if (failed) for (const at of about) this.failedFor.add(at)
+      this.setRequest({ requesting: false, failed })
+      this.dropSupersededFailure()
     }
     sent.then(() => settle(false), () => settle(true))
   }
@@ -189,7 +196,14 @@ export class CiSchedule {
   }
 
   private emit(nowMs: number): void {
-    for (const s of [...this.subs]) s.listener({ request: this.request, nowMs })
+    for (const s of [...this.subs]) this.tell(s, nowMs)
+  }
+
+  /** One pane's clock: the shared request state, failed only for the evidence that pane shows. */
+  private tell(s: Sub, nowMs: number): void {
+    const failed = this.failedFor.has(s.at)
+    this.told.set(s, failed)
+    s.listener({ request: { requesting: this.request.requesting, failed }, nowMs })
   }
 }
 
