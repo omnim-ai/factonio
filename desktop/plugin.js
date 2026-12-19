@@ -12280,7 +12280,36 @@ function InboxCount({ ctx }) {
 
 // src/desktop/api/ciRefresh.ts
 var CI_RECHECK_MS = 15000;
-var CI_IDLE = { requesting: false, failed: false };
+var CI_IDLE = { requesting: false, failed: new Set };
+var STATES = { fresh: true, expired: true, unavailable: true, outdated: true, missing: true };
+var finiteMs = (v) => typeof v === "number" && Number.isFinite(v);
+function servedFreshness(unit) {
+  const f = unit.ci_freshness;
+  if (f === undefined || f === null)
+    return f;
+  if (typeof f !== "object")
+    return "unsupported";
+  const { state, last_ok_ms: lastOk, refresh_at_ms: at } = f;
+  const known = typeof state === "string" && Object.hasOwn(STATES, state) && finiteMs(at) && (lastOk === null || finiteMs(lastOk));
+  return known ? f : "unsupported";
+}
+function evidenceOf(unit) {
+  const f = servedFreshness(unit);
+  if (f === null || f === undefined || f === "unsupported")
+    return null;
+  const observed = f.state === "expired" ? "fresh" : f.state;
+  const change = unit.change ?? null;
+  return { id: JSON.stringify([unit.key, change?.change_id ?? null, change?.head_sha ?? null, observed, f.last_ok_ms, f.refresh_at_ms]), at: f.refresh_at_ms };
+}
+function earliest(items, deadlineOf) {
+  let due = null;
+  for (const item of items) {
+    const at = deadlineOf(item);
+    if (at !== null && (due === null || at < due))
+      due = at;
+  }
+  return due;
+}
 var doc = () => globalThis.document;
 var visible = () => doc()?.visibilityState !== "hidden";
 
@@ -12292,10 +12321,9 @@ class CiSchedule {
   recheckAt = 0;
   postAt = null;
   streak = false;
-  request = CI_IDLE;
+  requesting = false;
   generation = 0;
-  failedFor = new Set;
-  told = new WeakMap;
+  failed = new Set;
   deps = null;
   onVisibility = () => this.plan();
   heralds = new Map;
@@ -12348,8 +12376,8 @@ class CiSchedule {
     this.streak = false;
     this.recheckAt = 0;
     this.postAt = null;
-    this.request = CI_IDLE;
-    this.failedFor.clear();
+    this.requesting = false;
+    this.failed = new Set;
   }
   cancel() {
     if (this.timer !== null)
@@ -12357,26 +12385,18 @@ class CiSchedule {
     this.timer = null;
     this.wakeAt = null;
   }
-  earliest(subs) {
-    let due = null;
-    for (const s of subs)
-      if (s.at !== null && (due === null || s.at < due))
-        due = s.at;
-    return due;
+  shown() {
+    return new Set([...this.subs].flatMap((s) => s.evidence.map((e) => e.id)));
   }
   due() {
-    return this.earliest([...this.subs].filter((s) => s.demand));
+    return earliest([...this.subs].filter((s) => s.demand).flatMap((s) => s.evidence), (e) => e.at);
   }
   dropSupersededFailure() {
-    const shown = new Set([...this.subs].map((s) => s.at));
-    for (const at of this.failedFor)
-      if (!shown.has(at))
-        this.failedFor.delete(at);
-    this.request = { ...this.request, failed: this.failedFor.size > 0 };
-    const now = Date.now();
-    for (const s of [...this.subs])
-      if (this.told.get(s) !== this.failedFor.has(s.at))
-        this.tell(s, now);
+    const shown = this.shown();
+    if ([...this.failed].every((id) => shown.has(id)))
+      return;
+    this.failed = new Set([...this.failed].filter((id) => shown.has(id)));
+    this.emit(Date.now());
   }
   plan() {
     this.dropSupersededFailure();
@@ -12412,7 +12432,7 @@ class CiSchedule {
     if (!this.streak || now >= this.recheckAt)
       this.recheckAt = now + CI_RECHECK_MS;
     this.streak = true;
-    if (this.request.requesting)
+    if (this.requesting)
       this.postAt = null;
     else
       this.post(now);
@@ -12433,32 +12453,26 @@ class CiSchedule {
     if (sent === null)
       return;
     const generation = this.generation;
-    const about = new Set([...this.subs].map((s) => s.at));
-    this.setRequest({ requesting: true, failed: this.request.failed });
-    const settle = (failed) => {
+    const about = [...this.subs].flatMap((s) => s.evidence).filter((e) => e.at <= now).map((e) => e.id);
+    this.requesting = true;
+    this.emit(Date.now());
+    const settle = (rejected) => {
       if (generation !== this.generation)
         return;
-      this.failedFor.clear();
-      if (failed)
-        for (const at of about)
-          this.failedFor.add(at);
-      this.setRequest({ requesting: false, failed });
+      this.requesting = false;
+      if (rejected)
+        this.failed = new Set([...this.failed, ...about]);
+      this.emit(Date.now());
       this.dropSupersededFailure();
     };
     sent.then(() => settle(false), () => settle(true));
-  }
-  setRequest(next) {
-    this.request = next;
-    this.emit(Date.now());
   }
   emit(nowMs) {
     for (const s of [...this.subs])
       this.tell(s, nowMs);
   }
   tell(s, nowMs) {
-    const failed = this.failedFor.has(s.at);
-    this.told.set(s, failed);
-    s.listener({ request: { requesting: this.request.requesting, failed }, nowMs });
+    s.listener({ request: { requesting: this.requesting, failed: this.failed }, nowMs });
   }
 }
 var schedules = new WeakMap;
@@ -12480,23 +12494,17 @@ function ciScheduleFor(ctx, workstream) {
   }
   return schedule;
 }
-function earliestDue(units) {
-  let due = null;
-  for (const u of units) {
-    const at = u.ci_freshness?.refresh_at_ms;
-    if (typeof at === "number" && Number.isFinite(at) && (due === null || at < due))
-      due = at;
-  }
-  return due;
-}
-function useCiClock(ctx, status, workstream, at, demand) {
+function useCiClock(ctx, status, workstream, units, demand) {
   const client = useQueryClient();
   const [clock, setClock] = useState(() => ({ request: CI_IDLE, nowMs: Date.now() }));
   const [expiredAt, setExpiredAt] = useState(0);
   const schedule = ciScheduleFor(ctx, workstream);
   const subRef = useRef(null);
+  const evidence = units.flatMap((u) => evidenceOf(u) ?? []);
+  const shown = JSON.stringify(evidence);
+  const at = earliest(evidence, (e) => e.at);
   useEffect(() => {
-    const own = { at: null, demand: false, listener: setClock };
+    const own = { evidence: [], demand: false, listener: setClock };
     subRef.current = own;
     const leave = schedule.subscribe(own);
     return () => {
@@ -12508,10 +12516,10 @@ function useCiClock(ctx, status, workstream, at, demand) {
     const own = subRef.current;
     if (own === null)
       return;
-    own.at = at;
+    own.evidence = JSON.parse(shown);
     own.demand = demand;
     schedule.update({ ctx, client, status });
-  }, [schedule, at, demand, status, ctx, client]);
+  }, [schedule, shown, demand, status, ctx, client]);
   useEffect(() => {
     if (at === null)
       return;
@@ -12547,18 +12555,21 @@ var NOTES = {
 var REQUESTING = "Requesting refresh";
 var STALE_GATE = "This Merge Gate snapshot is stale.";
 var REQUESTING_NOTE = "Requesting Workstream refresh…";
-var freshnessOf = (unit) => unit.ci_freshness;
 var OPEN_REMOTE = (c) => c != null && (c.forge === "github" || c.forge === "gitlab") && typeof c.change_id === "number" && c.state === "open";
-var legacyView = (unit) => OPEN_REMOTE(unit.change) ? { shown: "unconfirmed", historical: true, word: WORDS.unconfirmed, note: NOTES.unconfirmed ?? null, requesting: false, lastOk: null } : null;
+var unconfirmedView = (unit) => OPEN_REMOTE(unit.change) ? { shown: "unconfirmed", historical: true, word: WORDS.unconfirmed, note: NOTES.unconfirmed ?? null, requesting: false, lastOk: null } : null;
 var observedMs = (ms) => typeof ms === "number" && !Number.isNaN(new Date(ms).getTime()) ? ms : null;
 var stateAt = (f, nowMs) => f.state === "fresh" && nowMs >= f.refresh_at_ms ? "expired" : f.state;
+var failedFor = (unit, clock) => {
+  const id = evidenceOf(unit)?.id;
+  return id !== undefined && clock.request.failed.has(id);
+};
 function ciView(unit, clock) {
-  const f = unit === null ? null : freshnessOf(unit);
+  const f = unit === null ? null : servedFreshness(unit);
   if (unit === null || f === null || unit.merge_state === "merged")
     return null;
-  if (f === undefined)
-    return legacyView(unit);
-  const shown = clock.request.failed ? "failed" : stateAt(f, clock.nowMs);
+  if (f === undefined || f === "unsupported")
+    return unconfirmedView(unit);
+  const shown = failedFor(unit, clock) ? "failed" : stateAt(f, clock.nowMs);
   return {
     shown,
     historical: shown !== "fresh",
@@ -12575,6 +12586,7 @@ function compactWord(unit, view, served) {
   const word = view.word !== null && ciDerived(unit) ? view.word : served;
   return view.requesting ? `${word} · ${REQUESTING}` : word;
 }
+var gateHead = (gate, view) => view?.historical === true ? gate.observed_head_sha ?? null : gate.head_sha;
 var lastOf = (view, value) => view?.historical === true ? `Last: ${value}` : value;
 var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 var two = (n) => String(n).padStart(2, "0");
@@ -12637,7 +12649,7 @@ function CiHerald({ ctx, workstream, unit, view }) {
 }
 function useCiView(ctx, workstream, unit, demand) {
   const { status } = useStatusQuery(ctx);
-  const clock = useCiClock(ctx, status.data, workstream, earliestDue([unit]), demand);
+  const clock = useCiClock(ctx, status.data, workstream, [unit], demand);
   return { view: ciView(unit, clock), nowMs: clock.nowMs };
 }
 var spineOf = (states, view) => view?.historical === true ? states.map((s, i) => i === states.length - 1 ? "pending" : s) : states;
@@ -14210,18 +14222,19 @@ function AiDetail({ ctx, unit, taxonomy }) {
 var msAgo = (ms) => ms === null ? "—" : fmtAgo(new Date(ms).toISOString());
 var detailChecks = (open, live) => live ? open.slice(LIVE_MAX) : open;
 function GateFacts({ gate, ci }) {
+  const head = gateHead(gate, ci);
   return /* @__PURE__ */ jsxs46("p", {
     className: "fc2-facts",
     children: [
       /* @__PURE__ */ jsx53("span", {
         children: gate.method ?? "No method"
       }, "m"),
-      gate.head_sha ? /* @__PURE__ */ jsxs46("span", {
+      head ? /* @__PURE__ */ jsxs46("span", {
         children: [
           ci?.historical === true ? "Observed head " : "Head ",
           /* @__PURE__ */ jsx53("code", {
             className: "fc2-mono",
-            children: shortSha(gate.head_sha)
+            children: shortSha(head)
           })
         ]
       }, "h") : null,
@@ -15859,9 +15872,10 @@ function AiPanel({ ctx, unit }) {
 function GateFacts2({ gate, ci }) {
   const old = ci?.historical === true;
   const rows = [["State", old ? "Unconfirmed" : stageStateWord(gate.state)], ["Method", gate.method ?? "—"]];
-  rows.push([old ? "Observed head" : "Head", gate.head_sha ? /* @__PURE__ */ jsx57("code", {
+  const head = gateHead(gate, ci);
+  rows.push([old ? "Observed head" : "Head", head ? /* @__PURE__ */ jsx57("code", {
     className: "fc2-mono",
-    children: shortSha(gate.head_sha)
+    children: shortSha(head)
   }, "sha") : "—"]);
   if (ci === null)
     rows.push(["Checked", msAgo2(gate.snapshot_ms)]);
@@ -17522,7 +17536,7 @@ function InspectorBody({ ctx, ws, route, go }) {
   }, [ctx, statusData, ws]);
   const units = query.data?.units ?? [];
   const shown = units.filter((u) => u.key === route.unit);
-  const clock = useCiClock(ctx, statusData, ws, earliestDue(shown.length > 0 ? shown : units), true);
+  const clock = useCiClock(ctx, statusData, ws, shown.length > 0 ? shown : units, true);
   if (query.data === undefined && query.isError && parseV2Error(query.error).status === 404)
     return /* @__PURE__ */ jsx61(NotHere, {
       title: "That workstream is not here",

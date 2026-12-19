@@ -1,4 +1,11 @@
-"""`units[].ci_freshness` of the `/v2` Workstream reads: clock-applied at each read, list and detail alike, read-only."""
+"""`units[].ci_freshness` of the `/v2` Workstream reads: clock-applied at each read, list and detail alike, read-only.
+
+`TestTwoChangeWarmReads` is the self-contained warm-read API exercise (two completed remote Changes, no live board or
+forge). From a checkout root, with the CI-pinned Hermes checkout at ``$HERMES``::
+
+    t=$(mktemp -d) && env -i HOME="$t" TMPDIR="$t" PATH="$PATH" PYTHONDONTWRITEBYTECODE=1 \\
+        PYTHONPATH="src:.:$HERMES" python3 -m unittest -v tests.test_v2_ci_freshness.TestTwoChangeWarmReads
+"""
 
 from __future__ import annotations
 
@@ -26,19 +33,20 @@ def ms(at: datetime) -> int:
 
 
 def capture(at: datetime, checks: Optional[list[dict[str, Any]]] = None, *, ok: bool = True, head: str = HEAD,
-            state: str = "OPEN") -> None:
+            state: str = "OPEN", change_id: int = 7) -> None:
     from factonio.trail.gate_snapshots import capture_gate_snapshot
 
-    gate = {"ok": True, "repo": "acme/sample", "url": URL, "state": state, "head_sha": head,
+    url = URL.replace("/7", f"/{change_id}")
+    gate = {"ok": True, "repo": "acme/sample", "url": url, "state": state, "head_sha": head,
             "head_rollup_state": "PENDING" if checks is RUNNING else "SUCCESS", "check_details": checks or []} \
         if ok else {"ok": False, "repo": "acme/sample", "error": "HTTP 502 bad gateway"}
-    assert capture_gate_snapshot(gate, repo_slug="acme-sample", forge="github", change_id=7, url=URL, now=at)
+    assert capture_gate_snapshot(gate, repo_slug="acme-sample", forge="github", change_id=change_id, url=url, now=at)
 
 
 @contextmanager
-def seeded(build_at: datetime = T0 - timedelta(minutes=1)) -> Iterator[Path]:
-    """An isolated home with ``acme/sample`` registered and Workstream ``ws-ci``: one Build of #7 at ``build_at`` and
-    passing Code and Behavior Checks (all on `HEAD`)."""
+def seeded(build_at: datetime = T0 - timedelta(minutes=1), changes: tuple[int, ...] = (7,)) -> Iterator[Path]:
+    """An isolated home with ``acme/sample`` registered and Workstream ``ws-ci``: per Change (#7 by default) one Build
+    at ``build_at`` and passing Code and Behavior Checks (all on `HEAD`)."""
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect_closing
 
@@ -49,15 +57,18 @@ def seeded(build_at: datetime = T0 - timedelta(minutes=1)) -> Iterator[Path]:
         (repo / ".git").mkdir(parents=True)
         add_repo("acme/sample", local_path=str(repo), clone=False, inspect_remote=False)
         with connect_closing(db_path=home / "kanban.db") as conn, mock.patch("time.time", return_value=build_at.timestamp()):
-            task = kanban_db.create_task(conn, title="[build] Sample", assignee="factonio", tenant="ws-ci",
-                                         skills=["factonio:build"], initial_status="running")
-            assert kanban_db.complete_task(conn, task, summary="Built", fire_lifecycle_hook=False,
-                                           metadata={"repo": "acme/sample", "pr_number": 7, "head_sha": HEAD})
-            for lane in ("code", "behavior"):
-                check = kanban_db.create_task(conn, title=f"[verify:{lane}] #7", assignee="factonio", tenant="ws-ci",
-                                              skills=[f"factonio:verify-{lane}"], initial_status="running", parents=[task])
-                assert kanban_db.complete_task(conn, check, summary="Verified", fire_lifecycle_hook=False, metadata={
-                    "repo": "acme/sample", "pr_number": 7, "head_sha": HEAD, "verdict": "pass"})
+            for number in changes:
+                task = kanban_db.create_task(conn, title=f"[build] Sample #{number}", assignee="factonio",
+                                             tenant="ws-ci", skills=["factonio:build"], initial_status="running")
+                assert kanban_db.complete_task(conn, task, summary="Built", fire_lifecycle_hook=False,
+                                               metadata={"repo": "acme/sample", "pr_number": number, "head_sha": HEAD})
+                for lane in ("code", "behavior"):
+                    check = kanban_db.create_task(conn, title=f"[verify:{lane}] #{number}", assignee="factonio",
+                                                  tenant="ws-ci", skills=[f"factonio:verify-{lane}"],
+                                                  initial_status="running", parents=[task])
+                    assert kanban_db.complete_task(conn, check, summary="Verified", fire_lifecycle_hook=False,
+                                                   metadata={"repo": "acme/sample", "pr_number": number,
+                                                             "head_sha": HEAD, "verdict": "pass"})
         yield home
 
 
@@ -168,6 +179,21 @@ class TestCiFreshnessReads(unittest.TestCase):
             found = reads.freshness(T0 + timedelta(seconds=6))
             self.assertEqual((found["state"], found["last_ok_ms"]), ("outdated", ms(T0 - timedelta(seconds=30))))
 
+    def test_historical_evidence_names_the_head_it_observed_never_the_units_head(self) -> None:
+        with seeded(build_at=T0):
+            reads = _Reads()
+            capture(T0 + timedelta(seconds=5), PASSING, head=OTHER)  # snapshot A predates expected revision B
+            unit, row = reads.both(T0 + timedelta(seconds=6))
+            gate = unit["merge_gate"]
+            self.assertEqual((row["ci_freshness"]["state"], unit["ci_freshness"]["state"]), ("outdated", "outdated"))
+            self.assertEqual((gate["head_sha"], gate["observed_head_sha"], gate["stale"]), (HEAD, OTHER, True))
+            capture(T0 + timedelta(seconds=7), PASSING)  # control: an observation of the Unit's own head
+            gate = reads.both(T0 + timedelta(seconds=8))[0]["merge_gate"]
+            self.assertEqual((gate["head_sha"], gate["observed_head_sha"], gate["stale"]), (HEAD, HEAD, False))
+            capture(T0 + timedelta(seconds=9), ok=False)  # a failed read records no head: none is inferred
+            unit, _ = reads.both(T0 + timedelta(seconds=10))
+            self.assertEqual((unit["ci_freshness"]["state"], unit["merge_gate"]["observed_head_sha"]), ("unavailable", None))
+
     def test_missing_is_due_since_the_unit_and_settled_or_merged_work_has_no_target(self) -> None:
         from factonio import trail
 
@@ -199,6 +225,74 @@ class TestCiFreshnessReads(unittest.TestCase):
                 self.assertEqual(reads.freshness(T0 + timedelta(hours=1))["state"], "expired")
             self.assertEqual({p.name: os.stat(p).st_mtime_ns for p in gate_snapshots_dir().iterdir()}, files)
             boom.assert_not_called()
+
+
+class TestTwoChangeWarmReads(unittest.TestCase):
+    """Two completed remote Changes (#7, #8) of one Workstream through warm list and detail reads and the scoped
+    refresh: each Change's freshness is its own (sibling isolation), and only valid scoped bodies are accepted."""
+
+    @staticmethod
+    def _by_key(reads: _Reads, now: datetime) -> dict[str, Any]:
+        with mock.patch("factonio.projections.ci_freshness.now_ms", return_value=ms(now)):
+            detail = reads.client.get(f"{API}/v2/workstreams/ws-ci")
+            listed = reads.client.get(f"{API}/v2/workstreams")
+        assert detail.status_code == 200 and listed.status_code == 200, (detail.text, listed.text)
+        rows = {u["key"].rsplit("#", 1)[-1]: u["ci_freshness"] for w in listed.json()["workstreams"] if w["workstream"] == "ws-ci"
+                for u in w["units"]}
+        units = {u["key"].rsplit("#", 1)[-1]: u["ci_freshness"] for u in detail.json()["units"]}
+        assert rows == units, (rows, units)  # list and detail agree on every Unit
+        return units
+
+    def test_warm_reads_keep_each_changes_observation_and_deadline_apart(self) -> None:
+        with seeded(changes=(7, 8)):
+            capture(T0, RUNNING, change_id=7)
+            capture(T0, PASSING, change_id=8)
+            reads = _Reads()
+            first = self._by_key(reads, T0 + timedelta(seconds=1))
+            self.assertEqual(sorted(first), ["7", "8"])
+            sibling = served("fresh", T0, T0 + timedelta(seconds=180))
+            self.assertEqual((first["7"], first["8"]), (served("fresh", T0, T0 + timedelta(seconds=25)), sibling))
+            for _ in range(2):  # warm reads: #7 expires at its own deadline, #8 is untouched
+                now = self._by_key(reads, T0 + timedelta(seconds=25))
+                self.assertEqual((now["7"]["state"], now["8"]), ("expired", sibling))
+            failed = T0 + timedelta(seconds=30)
+            capture(failed, ok=False, change_id=7)  # #7's forge read fails: only #7 changes, keeping its last success
+            now = self._by_key(reads, failed + timedelta(seconds=1))
+            self.assertEqual((now["7"], now["8"]), (served("unavailable", T0, failed + timedelta(seconds=25)),
+                                                          sibling))
+            recovered = T0 + timedelta(seconds=60)
+            capture(recovered, PASSING, change_id=7)
+            now = self._by_key(reads, recovered + timedelta(seconds=1))
+            self.assertEqual((now["7"], now["8"]),
+                             (served("fresh", recovered, recovered + timedelta(seconds=180)), sibling))
+            self.assertEqual(self._by_key(reads, T0 + timedelta(seconds=180))["8"]["state"], "expired")
+
+    def test_scoped_refresh_answers_202_and_keeps_its_404_422_and_503(self) -> None:
+        from factonio.projections.watermark import StoreUnavailableError
+
+        with seeded(changes=(7, 8)):
+            capture(T0, PASSING, change_id=7)
+            capture(T0, PASSING, change_id=8)
+            reads = _Reads()
+            before = self._by_key(reads, T0 + timedelta(seconds=1))
+            post = reads.client.post
+            with mock.patch("factonio.repos.kick_gate_refresh_if_due", return_value=None) as kick:
+                ok = post(f"{API}/v2/refresh", json={"workstream": "ws-ci"})
+                self.assertEqual((ok.status_code, sorted(ok.json())), (202, ["gate_refresh_kicked", "summaries_kicked"]))
+                self.assertIs(ok.json()["gate_refresh_kicked"], False)  # nothing started: a no-op acknowledgement
+                self.assertEqual(sorted(t["change_id"] for t in kick.call_args.args[0]), [7, 8])
+                kick.return_value = object()
+                self.assertIs(post(f"{API}/v2/refresh", json={"workstream": "ws-ci"}).json()["gate_refresh_kicked"], True)
+                unknown = post(f"{API}/v2/refresh", json={"workstream": "ws-nope"})
+                invalid = post(f"{API}/v2/refresh", json={"workstream": 7})
+                with mock.patch("factonio.projections.workstreams.load_views",
+                                side_effect=StoreUnavailableError("store unavailable")):
+                    down = post(f"{API}/v2/refresh", json={"workstream": "ws-ci"})
+            self.assertEqual([(r.status_code, r.json()["detail"]["code"]) for r in (unknown, invalid, down)],
+                             [(404, "not_found"), (422, "invalid_request"), (503, "store_unavailable")])
+            self.assertEqual(kick.call_count, 2)
+            # Neither an acknowledgement nor an error is an observation: both Changes read as before.
+            self.assertEqual(self._by_key(reads, T0 + timedelta(seconds=1)), before)
 
 
 class TestScopedRefreshPersists(unittest.TestCase):

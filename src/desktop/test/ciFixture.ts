@@ -16,26 +16,30 @@ export const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_
 export const TAXONOMY = { version: '1', decision_types: [], results: [], categories: [], workstream_statuses: [], phases: [], inbox_kinds: [], intervention_types: [],
   merge_states: [{ code: 'checking', label: 'Checking' }, { code: 'held', label: 'Held' }], stages: [] }
 
-export interface Phase { readonly freshness: Rec | null; readonly ci: string; readonly cell: [string, string]; readonly merge: string; readonly gate: string; readonly line?: string }
+/** One served observation; `observed`: the snapshot's own head (default: the Unit's; null: none recorded). */
+export interface Phase { readonly freshness: Rec | null; readonly ci: string; readonly cell: [string, string]; readonly merge: string; readonly gate: string; readonly line?: string; readonly observed?: string | null }
 export const RUNNING: Phase = { freshness: { state: 'fresh', last_ok_ms: T0, refresh_at_ms: T0 + 25_000 }, ci: 'running', cell: ['info', 'Running'], merge: 'checking', gate: 'running' }
 export const unavailable = (at: number): Phase => ({ freshness: { state: 'unavailable', last_ok_ms: T0, refresh_at_ms: at + 25_000 }, ci: 'none', cell: ['warn', ''], merge: 'checking', gate: 'pending' })
 export const passing = (at: number): Phase => ({ freshness: { state: 'fresh', last_ok_ms: at, refresh_at_ms: at + 180_000 }, ci: 'pass', cell: ['ok', 'Passed'], merge: 'held', gate: 'pending', line: 'CI passed · CI 1/1' })
 export const rejected = (at: number): Phase => ({ freshness: { state: 'fresh', last_ok_ms: at, refresh_at_ms: at + 180_000 }, ci: 'fail', cell: ['bad', 'Failed'], merge: 'held', gate: 'fail', line: 'CI rejected · CI 0/1' })
 
 export const stage = (code: string, label: string, status: string) => ({ stage: code, label, status, started_ms: null, ended_ms: null })
-export function unitOf(p: Phase, legacy = false, head = HEAD): Rec {
+export function unitOf(p: Phase, legacy = false, head = HEAD, key = 'pr:7'): Rec {
   const u: Rec = {
-    key: 'pr:7', title: 'Cache build dependencies', state: 'gate_wait', spine: ['pass', 'pass', 'pass', p.gate], badge: p.merge === 'held' ? 'Held' : 'Checking', tone: 'info',
+    key, title: 'Cache build dependencies', state: 'gate_wait', spine: ['pass', 'pass', 'pass', p.gate], badge: p.merge === 'held' ? 'Held' : 'Checking', tone: 'info',
     change: { forge: 'github', change_id: 7, url: 'https://github.com/acme/runner/pull/7', head_sha: head, state: 'open', merged_ms: null },
     featured_stage: 'merge_gate', merge_state: p.merge, activity: 'running', retry_summary: null, queue_reason: null, ci_freshness: p.freshness,
     status_line: p.line ?? 'Waiting on CI · CI 0/1', active_seconds: 0, live_anchors_ms: [], need: null, fast_path: false, retry: null,
     stage_flow: [stage('build', 'Build', 'pass'), stage('mechanical_verification', 'Mechanical Verification', 'pass'), stage('ai_verification', 'AI Verification', 'pass'), stage('merge_gate', 'Merge Gate', p.gate)],
     checks: p.ci === 'none' ? [] : [{ group: 'ci', name: 'shard 5', state: p.ci, url: null, repro_command: null, duration_seconds: null }],
-    merge_gate: { state: p.gate, method: 'squash', head_sha: head, snapshot_ms: T0, stale: false, ready_to_land: false, cells: [
+    merge_gate: { state: p.gate, method: 'squash', head_sha: head, observed_head_sha: p.observed === undefined ? head : p.observed, snapshot_ms: T0, stale: false, ready_to_land: false, cells: [
       { key: 'ci', label: 'CI', state: p.cell[0], value: p.cell[1] || null }, { key: 'reviews', label: 'Reviews', state: 'warn', value: 'Pending' }, { key: 'branch', label: 'Branch', state: 'ok', value: 'Up to date' }] },
     rounds: [], panel: null, countersign: null, actions: [], wall_seconds: 10, anchor_epoch_ms: null, specialist_review: null,
   }
-  if (legacy) Reflect.deleteProperty(u, 'ci_freshness')
+  if (legacy) {  // an older backend: neither freshness nor the observed head
+    Reflect.deleteProperty(u, 'ci_freshness')
+    Reflect.deleteProperty(u['merge_gate'] as Rec, 'observed_head_sha')
+  }
   return u
 }
 export const wsOf = (units: Rec[]): Rec => ({ workstream: WS, title: 'CI freshness', repo: 'acme/runner', mode: 'feature', status: 'in_progress', status_label: 'In progress', status_reason: null, tone: 'info',
@@ -50,9 +54,11 @@ export class Server {
   detailPhase: Phase | null = null
   posts: { at: number; body: unknown }[] = []
   gets = 0
-  hold: ((settle: () => void) => void) | null = null
+  hold: ((settle: () => void, fail: () => void) => void) | null = null
   reject = false
   legacy = false
+  /** Due scoped requests answer these in turn (a rejection or a 202 body) without a new observation. */
+  replies: ('reject' | Rec)[] = []
   constructor(readonly steps: ((at: number) => Phase)[] = [unavailable, passing]) {}
   rest = (path: string, o?: PluginRestOptions): unknown => {
     if (path === '/status') return STATUS
@@ -68,14 +74,17 @@ export class Server {
   private post(body: unknown): Promise<unknown> {
     const at = Date.now()
     this.posts.push({ at, body })
-    if (this.reject) return Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'down' } } })
+    const down = { status: 503, body: { detail: { code: 'store_unavailable', message: 'down' } } }
+    if (this.reject) return Promise.reject(down)
     const due = typeof this.phase.freshness?.['refresh_at_ms'] === 'number' && at >= (this.phase.freshness['refresh_at_ms'] as number)
+    const canned = due ? this.replies.shift() : undefined
+    if (canned !== undefined) return canned === 'reject' ? Promise.reject(down) : Promise.resolve(canned)
     const next = due ? this.steps.shift() : undefined
     const answer = () => { if (next !== undefined) this.phase = next(at) }
     const reply = { summaries_kicked: false, gate_refresh_kicked: next !== undefined }
     if (this.hold === null) { answer(); return Promise.resolve(reply) }
     const hold = this.hold
-    return new Promise(resolve => { hold(() => { answer(); resolve(reply) }) })
+    return new Promise((resolve, reject) => { hold(() => { answer(); resolve(reply) }, () => reject(down)) })
   }
 }
 
@@ -135,6 +144,7 @@ export const inspector = (tree: unknown) => {
     badge: text(get(head, hasCls('fc2-badge'))), time: text(find(panel, hasCls('fc2-ci-time'))?.node ?? null), note: text(find(panel, hasCls('fc2-ci-note'))?.node ?? null),
     cells: findAll(panel, hasCls('fc2-cell')).map(h => normText(h.node)), step: text(get(tree, byAttr('id', 'fc2-step-merge_gate'))),
     spins: findAll(panel, n => n.props['data-kind'] === 'spin' || hasCls('fc2-spin')(n)).length,
+    facts: text(find(panel, hasCls('fc2-kv'))?.node ?? null),
   }
 }
 
@@ -151,7 +161,7 @@ export const rail = (tree: unknown) => {
   const toggle = find(row, n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'merge_gate')
   return { badge: text(get(row, hasCls('fc2-urow-badge'))), time: text(find(row, hasCls('fc2-ci-time'))?.node ?? null),
     note: text(find(row, hasCls('fc2-ci-note'))?.node ?? null), gate: gate === null ? null : text(gate.node), open: row.props['data-open'],
-    gateOpen: toggle?.node.props['aria-expanded'] ?? null }
+    gateOpen: toggle?.node.props['aria-expanded'] ?? null, facts: text(find(row, hasCls('fc2-facts'))?.node ?? null) }
 }
 
 // The harness's own `document` (and any `ResizeObserver`): restored after each test, so later files keep them.

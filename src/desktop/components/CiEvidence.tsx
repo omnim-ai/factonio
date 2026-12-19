@@ -54,15 +54,19 @@ const observedMs = (ms: number | null | undefined): number | null => (typeof ms 
 /** The served state at `nowMs`: past its served deadline a `fresh` observation is expired. */
 const stateAt = (f: CiFreshnessV2, nowMs: number): CiFreshnessV2['state'] => (f.state === 'fresh' && nowMs >= f.refresh_at_ms ? 'expired' : f.state)
 
+/** Whether `unit` shows an observation a rejected request was about (by identity, never by deadline: another
+ * observation, revision or Change sharing it stays as served). */
+const failedFor = (unit: FreshUnit, clock: CiClock): boolean => {
+  const id = evidenceOf(unit)?.id
+  return id !== undefined && clock.request.failed.has(id)
+}
+
 /** The CI evidence of one unit at `clock`; null when the server serves no CI to qualify (no target, merged, local). */
 export function ciView(unit: FreshUnit | null, clock: CiClock): CiView | null {
   const f = unit === null ? null : servedFreshness(unit)
   if (unit === null || f === null || unit.merge_state === 'merged') return null
   if (f === undefined || f === 'unsupported') return unconfirmedView(unit)
-  // Failed only while it shows an observation a rejected request was about (never by deadline: another observation,
-  // revision or Change sharing it stays as served).
-  const failed = clock.request.failed.has(evidenceOf(unit)?.id ?? '')
-  const shown: CiShown = failed ? 'failed' : stateAt(f, clock.nowMs)
+  const shown: CiShown = failedFor(unit, clock) ? 'failed' : stateAt(f, clock.nowMs)
   return {
     shown, historical: shown !== 'fresh', word: shown === 'fresh' ? null : WORDS[shown], note: NOTES[shown] ?? null,
     requesting: clock.request.requesting, lastOk: observedMs(f.last_ok_ms),

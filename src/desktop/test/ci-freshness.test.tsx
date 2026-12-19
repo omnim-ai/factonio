@@ -7,7 +7,7 @@ import type { PluginContext, PluginRestOptions, QueryClient } from '@hermes/plug
 import type { HostNode, Mounted } from './harness'
 import { byAttr, find, findAll, fire, get, makeStorage, mountAreas, normText, setLocation } from './harness'
 import type { Rec } from './ciFixture'
-import { CAPS, HEAD, RUNNING, S, STATUS, Server, T0, WS, ciClockPerTest, flush, hostCache, inspector, mountInspector, mountRail, passing, rail, rejected, scoped, settle, unavailable, until } from './ciFixture'
+import { HEAD, RUNNING, S, STATUS, Server, T0, WS, ciClockPerTest, flush, hostCache, inspector, mountInspector, mountRail, passing, rail, rejected, scoped, settle, unavailable, until } from './ciFixture'
 
 const { CiSchedule, CI_RECHECK_MS } = await import('../api/ciRefresh')
 const { utcStamp } = await import('../components/CiEvidence')
