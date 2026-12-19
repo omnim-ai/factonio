@@ -42,14 +42,15 @@ export function servedFreshness(unit: object): CiFreshnessV2 | null | undefined 
 type EvidenceUnit = { readonly key: string; readonly change?: Pick<ChangeV2, 'change_id' | 'head_sha'> | null }
 
 /** The observation a Unit shows, else null (no supported freshness: nothing to schedule or qualify). Its identity is
- * the Unit, Change and revision plus the observation's served facts: age alone (fresh → expired) is the same
- * observation; a new successful one moves `last_ok_ms`, a new failed or mismatched one its anchored deadline. */
+ * the Unit, Change and revision plus the observation's served kind and last success, never its deadline: that only
+ * schedules, and an undated, future-dated or missing observation is served a new one (the read's own time) on every
+ * read. Age alone (fresh → expired) is the same observation; a new successful one moves `last_ok_ms`. */
 export function evidenceOf(unit: EvidenceUnit): CiEvidence | null {
   const f = servedFreshness(unit)
   if (f === null || f === undefined || f === 'unsupported') return null
   const observed = f.state === 'expired' ? 'fresh' : f.state
   const change = unit.change ?? null
-  return { id: JSON.stringify([unit.key, change?.change_id ?? null, change?.head_sha ?? null, observed, f.last_ok_ms, f.refresh_at_ms]), at: f.refresh_at_ms }
+  return { id: JSON.stringify([unit.key, change?.change_id ?? null, change?.head_sha ?? null, observed, f.last_ok_ms]), at: f.refresh_at_ms }
 }
 
 /** The earliest of `items`' deadlines (null: none). */

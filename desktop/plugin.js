@@ -2588,6 +2588,7 @@ class ActionExecutor {
   ctx;
   makeKey;
   inflight = new PendingLocks;
+  running = new Map;
   attempts = new Map;
   constructor(ctx, makeKey = newIdempotencyKey) {
     this.ctx = ctx;
@@ -2595,6 +2596,9 @@ class ActionExecutor {
   }
   busy(action) {
     return this.inflight.has(actionId(action));
+  }
+  outstanding() {
+    return [...this.running.values()];
   }
   subscribe(listener) {
     return this.inflight.subscribe(listener);
@@ -2617,8 +2621,10 @@ class ActionExecutor {
     if (first !== undefined)
       return { ok: false, error: { status: null, code: "invalid_request", message: first }, fields };
     const id = actionId(action);
-    if (!this.inflight.claim(id))
+    if (this.inflight.has(id))
       return { ok: false, skipped: true };
+    this.running.set(id, action);
+    this.inflight.claim(id);
     const base = actionBody(action, values, null);
     const key = action.accepts_idempotency_key === true ? this.keyFor(id, JSON.stringify(base)) : null;
     try {
@@ -2635,6 +2641,7 @@ class ActionExecutor {
         refreshStale(client, error.message);
       return { ok: false, error };
     } finally {
+      this.running.delete(id);
       this.inflight.release(id);
     }
   }
@@ -12301,7 +12308,7 @@ function evidenceOf(unit) {
     return null;
   const observed = f.state === "expired" ? "fresh" : f.state;
   const change = unit.change ?? null;
-  return { id: JSON.stringify([unit.key, change?.change_id ?? null, change?.head_sha ?? null, observed, f.last_ok_ms, f.refresh_at_ms]), at: f.refresh_at_ms };
+  return { id: JSON.stringify([unit.key, change?.change_id ?? null, change?.head_sha ?? null, observed, f.last_ok_ms]), at: f.refresh_at_ms };
 }
 function earliest(items, deadlineOf) {
   let due = null;
@@ -12555,17 +12562,18 @@ var NOTES = {
   unconfirmed: "Observation time unknown."
 };
 var REQUESTING = "Requesting refresh";
+var REFRESHING_GATE = "Refreshing gate";
 var STALE_GATE = "This Merge Gate snapshot is stale.";
 var REQUESTING_NOTE = "Requesting Workstream refresh…";
 var OPEN_REMOTE = (c) => c != null && (c.forge === "github" || c.forge === "gitlab") && typeof c.change_id === "number" && c.state === "open";
-var unconfirmedView = (unit) => OPEN_REMOTE(unit.change) ? { shown: "unconfirmed", historical: true, word: WORDS.unconfirmed, note: NOTES.unconfirmed ?? null, requesting: false, lastOk: null } : null;
+var unconfirmedView = (unit) => OPEN_REMOTE(unit.change) ? { shown: "unconfirmed", historical: true, word: WORDS.unconfirmed, note: NOTES.unconfirmed ?? null, requesting: false, manual: false, lastOk: null } : null;
 var observedMs = (ms) => typeof ms === "number" && !Number.isNaN(new Date(ms).getTime()) ? ms : null;
 var stateAt = (f, nowMs) => f.state === "fresh" && nowMs >= f.refresh_at_ms ? "expired" : f.state;
 var failedFor = (unit, clock) => {
   const id = evidenceOf(unit)?.id;
   return id !== undefined && clock.request.failed.has(id);
 };
-function ciView(unit, clock) {
+function ciView(unit, clock, manual) {
   const f = unit === null ? null : servedFreshness(unit);
   if (unit === null || f === null || unit.merge_state === "merged")
     return null;
@@ -12578,6 +12586,7 @@ function ciView(unit, clock) {
     word: shown === "fresh" ? null : WORDS[shown],
     note: NOTES[shown] ?? null,
     requesting: clock.request.requesting,
+    manual,
     lastOk: observedMs(f.last_ok_ms)
   };
 }
@@ -12586,7 +12595,20 @@ function compactWord(unit, view, served) {
   if (view === null)
     return served;
   const word = view.word !== null && ciDerived(unit) ? view.word : served;
-  return view.requesting ? `${word} · ${REQUESTING}` : word;
+  const overlay = view.manual ? REFRESHING_GATE : view.requesting ? REQUESTING : null;
+  return overlay === null ? word : `${word} · ${overlay}`;
+}
+function refreshesGate(actions, workstream, change) {
+  if (change == null)
+    return false;
+  const tail = `/${encodeURIComponent(String(change.change_id))}/refresh-gate`;
+  return actions.some((a) => a.kind === "refresh_gate" && a.pins["workstream"] === workstream && a.endpoint.endsWith(tail));
+}
+function useManualRefresh(ctx, workstream, unit) {
+  const executor = actionExecutorFor(ctx);
+  const [, setVersion] = useState(0);
+  useEffect(() => executor.subscribe(() => setVersion((v) => v + 1)), [executor]);
+  return unit !== null && refreshesGate(executor.outstanding(), workstream, unit.change);
 }
 var gateHead = (gate, view) => view?.historical === true ? gate.observed_head_sha ?? null : gate.head_sha;
 var lastOf = (view, value) => view?.historical === true ? `Last: ${value}` : value;
@@ -12635,7 +12657,7 @@ function CiNote({ view }) {
   });
 }
 function heraldText(unit, view) {
-  const word = view === null ? unit.status_line : compactWord(unit, { ...view, requesting: false }, unit.status_line);
+  const word = view === null ? unit.status_line : compactWord(unit, { ...view, requesting: false, manual: false }, unit.status_line);
   return [`${unit.title}: ${word}`, view?.note ?? null].filter(Boolean).join(". ");
 }
 function CiHerald({ ctx, workstream, unit, view }) {
@@ -12652,7 +12674,8 @@ function CiHerald({ ctx, workstream, unit, view }) {
 function useCiView(ctx, workstream, unit, demand) {
   const { status } = useStatusQuery(ctx);
   const clock = useCiClock(ctx, status.data, workstream, [unit], demand);
-  return { view: ciView(unit, clock), nowMs: clock.nowMs };
+  const manual = useManualRefresh(ctx, workstream, unit);
+  return { view: ciView(unit, clock, manual), nowMs: clock.nowMs };
 }
 var spineOf = (states, view) => view?.historical === true ? states.map((s, i) => i === states.length - 1 ? "pending" : s) : states;
 
@@ -17456,7 +17479,7 @@ function designOf(detail, unit, items, item) {
 }
 function InspectorContent({ ctx, detail, route, go, clock }) {
   const unit = detail.units.find((u) => u.key === route.unit) ?? null;
-  const ci = ciView(unit, clock);
+  const ci = ciView(unit, clock, useManualRefresh(ctx, detail.workstream, unit));
   const taxonomy = useTaxonomy(ctx);
   const [jump, setJump] = useState(0);
   const items = useGlobalInbox(ctx).inbox.data?.items ?? [];
