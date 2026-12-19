@@ -111,6 +111,17 @@ describe('Work tab: the selected workstream\'s plan table', () => {
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&unit=pr%3A2`)
   })
 
+  test('a plan row\'s Change opens that Unit\'s served forge URL, without navigating', async () => {
+    v2Env()
+    const opened: string[] = []
+    const m = mountArea('page', { ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
+    const tree = open(m)
+    const before = env.navigations.length
+    for (const row of rows(tree).slice(0, 3)) fire(find(row, byAttr('data-action', 'open-change')))
+    await Promise.resolve(); await Promise.resolve()
+    expect([opened, env.navigations.length]).toEqual([[ROOT, CHILD, GRAND].map(u => (u.change as { url: string }).url), before])
+  })
+
   test('Outside the plan lists the served outside units as ordinary rows with their reason; none served, no heading', () => {
     v2Env()
     let tree = open(mountArea('page'))
