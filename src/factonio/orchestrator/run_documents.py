@@ -1,5 +1,5 @@
 """Run documents Verification Cards link: the direct Build Specification written at start and the Verify preflight
-that refuses a round whose linked document is missing."""
+that refuses a round whose linked document does not exist."""
 
 from __future__ import annotations
 
@@ -18,7 +18,8 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def read_run_document(path: Path) -> Optional[str]:
-    """The non-blank UTF-8 text of ``path`` when it is a regular non-symlink file of at most `DOCUMENT_MAX_BYTES` in a
+    """The optional `acceptance.md` candidate check. The non-blank UTF-8 text of ``path`` when it is a regular
+    non-symlink file of at most `DOCUMENT_MAX_BYTES` in a
     non-symlink directory, else ``None``. Opened with ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink, a
     directory, a FIFO, an unreadable, malformed-path, empty, whitespace-only, oversized or non-UTF-8 file is no
     document."""
@@ -42,6 +43,22 @@ def read_run_document(path: Path) -> Optional[str]:
     except UnicodeDecodeError:
         return None
     return text if text.strip() else None
+
+
+def _starts_with(path: Path, prefix: bytes) -> bool:
+    """Whether ``path`` is a regular non-symlink file in a non-symlink directory whose first bytes are ``prefix``;
+    reads only those bytes, so a document of any size is recognized."""
+    try:
+        if path.parent.is_symlink():
+            return False
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        return False
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            return stat.S_ISREG(os.fstat(fh.fileno()).st_mode) and fh.read(len(prefix)) == prefix
+    except OSError:
+        return False
 
 
 def _request_record(request: str) -> str:
@@ -77,8 +94,7 @@ def publish_direct_spec(path: Path, request: str, *, title: str, mode: str, work
     record as its first line (a retried start; any amendment is kept). Raises ``ValueError`` (no Card is created) for
     any other existing entry, which is never overwritten or merged, or for a failed write."""
     if os.path.lexists(path):
-        existing = read_run_document(path)
-        if existing is not None and existing.split("\n", 1)[0] == _request_record(request):
+        if _starts_with(path, f"{_request_record(request)}\n".encode("utf-8")):
             return False
         raise ValueError(
             f"Workstream `{workstream}` already has a Specification `{path}` that records a different request; it is "
@@ -113,11 +129,39 @@ def linked_documents(ctx: Mapping[str, Any], *, behavior: bool) -> list[tuple[Pa
             (Path(acceptance), "Acceptance Contract linked by Behavior Check")]
 
 
+def document_refusal(path: Path) -> Optional[str]:
+    """Why ``path`` is no linked document, or ``None`` when it exists as a regular, non-symlink, non-empty file in a
+    non-symlink directory. An existence check from ``lstat`` alone: the file is never read, so any size passes."""
+    try:
+        if path.parent.is_symlink():
+            return "is not a regular file (its run directory is a symbolic link)"
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "is missing"
+    except ValueError:
+        return "is not a valid path"
+    except OSError as exc:
+        return f"could not be checked ({exc.strerror or exc})"
+    if stat.S_ISLNK(info.st_mode):
+        return "is a symbolic link, not a regular file"
+    if not stat.S_ISREG(info.st_mode):
+        return "is not a regular file"
+    return "is empty" if info.st_size == 0 else None
+
+
+_REFUSAL_ACTIONS = {
+    "is missing": "Create or restore the intended document at that path",
+    "is empty": "Write the intended document into it",
+}
+
+
 def require_linked_documents(ctx: Mapping[str, Any], *, behavior: bool) -> None:
-    """``ValueError`` before any Card exists when a document the round would link is not a readable document."""
+    """``ValueError`` before any Card exists, naming the real reason (`document_refusal`), when a document the round
+    would link does not exist as a non-empty regular file."""
     for path, role in linked_documents(ctx, behavior=behavior):
-        if read_run_document(path) is None:
-            raise ValueError(
-                f"Verify refused before creating any Card: the {role} is missing, empty or not a regular file: "
-                f"`{path}`. Create or restore the intended document at that path, then run Verify again."
-            )
+        reason = document_refusal(path)
+        if reason is not None:
+            action = _REFUSAL_ACTIONS.get(reason, "Make its path readable" if reason.startswith("could not") else
+                                          "Replace it with a regular file holding the intended document")
+            raise ValueError(f"Verify refused before creating any Card: the {role} `{path}` {reason}. {action}, then "
+                             "run Verify again.")

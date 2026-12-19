@@ -218,6 +218,79 @@ class TestVerifyLinkPreflight(unittest.TestCase):
                           _get_task(res["verify_behavior_task_id"]).body)
 
 
+class TestSpecificationAboveDocumentLimit(unittest.TestCase):
+    """The Verify preflight checks that the Specification exists, not its size: a Specification above the optional
+    `acceptance.md` candidate limit (1 MiB) verifies, and each refusal names its real reason."""
+
+    BIG = "Keep every row of the exported report.\n" + "- Preserve row order and the final line.\n" * 26_000
+
+    def _verifies(self, run: Any, ws: str, head: str, spec: Path) -> None:
+        before = _task_count()
+        code, res = _verify(run, ws, head, "--rigor", "standard")
+        self.assertEqual(code, 0, res.get("error"))
+        self.assertEqual(_task_count(), before + 2)
+        self.assertIn(f"Specification: `{spec}`", _get_task(res["verify_code_task_id"]).body)
+        self.assertIn(f"Acceptance Contract: `{spec}`", _get_task(res["verify_behavior_task_id"]).body)
+
+    def test_direct_amended_and_define_specifications_above_the_limit_verify(self) -> None:
+        from factonio.orchestrator.run_documents import DOCUMENT_MAX_BYTES
+
+        self.assertGreater(len(self.BIG.encode("utf-8")), DOCUMENT_MAX_BYTES)
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            run = _cli()
+            for title, argv in (("Big quick", ("--mode", "quick")), ("Big direct", ("--skip-define",))):
+                with self.subTest(argv=argv):
+                    first = _start(run, self.BIG, *argv, "--title", title)
+                    spec, ws = Path(first["spec_path"]), first["workstream"]
+                    self.assertIn(self.BIG.strip(), _goals(spec.read_text(encoding="utf-8")))
+                    self._verifies(run, ws, head, spec)
+                    amended = spec.read_text(encoding="utf-8") + "\n## Amendment\n- Also keep the header row.\n"
+                    spec.write_text(amended, encoding="utf-8")
+                    retry = _start(run, self.BIG, *argv, "--title", title)  # a retried start keeps the amendment
+                    self.assertEqual((retry["workstream"], spec.read_text(encoding="utf-8")), (ws, amended))
+                    self._verifies(run, ws, head, spec)
+            define = _start(run, "A Define-led feature.", "--title", "Big defined")
+            spec = Path(define["spec_path"])
+            spec.write_text("# Defined\n\n## Goals and acceptance criteria\n" + self.BIG, encoding="utf-8")
+            self._verifies(run, define["workstream"], head, spec)
+
+    def test_missing_empty_and_non_regular_specifications_refuse_with_their_reason(self) -> None:
+        with isolated_hermes_home(stores=True) as home:
+            repo, _, head = _feature_repo(home, harness=False)
+            _register_repo(repo)
+            run = _cli()
+            start = _start(run, REQUEST, "--mode", "quick", "--title", "Rows")
+            spec, ws = Path(start["spec_path"]), start["workstream"]
+            target = home / "outside.md"
+            target.write_text("# Outside\n", encoding="utf-8")
+            cases = {
+                "missing": (spec.unlink, "is missing", "restore"),
+                "empty": (lambda: spec.write_bytes(b""), "is empty", "Write the intended document"),
+                "symlink": (lambda: os.symlink(target, spec), "is a symbolic link, not a regular file",
+                            "Replace it with a regular file"),
+                "directory": (spec.mkdir, "is not a regular file",
+                              "Replace it with a regular file"),
+            }
+            for case, (make, reason, action) in cases.items():
+                with self.subTest(case=case):
+                    make()
+                    before = _task_count()
+                    code, res = _verify(run, ws, head, "--rigor", "standard")
+                    self.assertEqual((code, res["ok"], _task_count()), (1, False, before))
+                    self.assertIn(f"`{spec}` {reason}", res["error"])
+                    self.assertIn(action, res["error"])
+                    for wrong in ("missing", "empty", "restore", "not a regular file"):
+                        if wrong not in reason and wrong not in action:
+                            self.assertNotIn(wrong, res["error"])
+                    if spec.is_dir() and not spec.is_symlink():
+                        spec.rmdir()
+                    elif os.path.lexists(spec):
+                        spec.unlink()
+            self.assertEqual(_trail_rows("spawn_verify", ws), [])
+
+
 class TestZeroScopeBriefing(unittest.TestCase):
     ZERO = "Exploratory Checks (prose / exploratory scenarios): skipped (zero hidden scenarios in this scope"
 
