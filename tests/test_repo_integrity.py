@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import itertools
 import json
 import os
 import re
@@ -1418,6 +1419,78 @@ class TestWorkflowPathGatesUsePrChangedFiles(unittest.TestCase):
         arch = (PLUGIN_ROOT / ".github/workflows/architecture.yml").read_text(encoding="utf-8")
         self.assertIn('git show "$HEAD_SHA:tests/test_architecture_invariants.py" > "$head_src"', arch)
         self.assertIn('python3 - "$base_src" "$head_src"', arch)
+
+
+class TestArchFreshnessStepOnGitFixtures(unittest.TestCase):
+    """Runs the real ARCHITECTURE.md freshness step under GitHub's `bash -eo pipefail` with a fixture `gh`."""
+
+    LAYER = "tests/test_architecture_invariants.py"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(_git_env())
+        self.tmp = Path(tmp.name).resolve()
+        text = (PLUGIN_ROOT / ".github/workflows/architecture.yml").read_text(encoding="utf-8")
+        body = text.split("- name: Verify ARCHITECTURE.md updated or no-arch-change label set\n", 1)[1]
+        lines = body.split("        run: |\n", 1)[1].splitlines()
+        run = itertools.takewhile(lambda line: not line.strip() or line.startswith(" " * 10), lines)
+        self.script = "\n".join(line[10:] for line in run) + "\n"
+        (self.tmp / "bin").mkdir()
+        gh = self.tmp / "bin/gh"
+        gh.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_LABEL"\n', encoding="utf-8")
+        gh.chmod(0o755)
+
+    def run_step(self, action: str, remedy: str) -> subprocess.CompletedProcess[str]:
+        repo = self.tmp / f"{action}-{remedy}"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        base = _commit(repo, {self.LAYER: 'LAYER_ORDER = ["foundation"]\nMODULE_LAYERS = {}\n',
+                              "docs/ARCHITECTURE.md": "before\n"}, "base")
+        if action == "delete":
+            _git(repo, "rm", "-q", self.LAYER)
+        elif action == "rename":
+            _git(repo, "mv", self.LAYER, "tests/test_architecture_layers.py")
+        elif action == "edit":
+            (repo / self.LAYER).write_text('LAYER_ORDER = ["foundation", "app"]\nMODULE_LAYERS = {}\n')
+        elif action == "reformat":
+            (repo / self.LAYER).write_text('LAYER_ORDER = [ "foundation" ]\nMODULE_LAYERS = {}\n# note\n')
+        head = _commit(repo, {"docs/ARCHITECTURE.md": "after\n"} if remedy == "docs" else {}, action)
+        (repo / "tools").mkdir()
+        shutil.copyfile(PLUGIN_ROOT / "tools/pr_changed_files.py", repo / "tools/pr_changed_files.py")
+        env = {**os.environ, "BASE": base, "HEAD_SHA": head, "RUNNER_TEMP": str(self.tmp), "PR": "1",
+               "GITHUB_REPOSITORY": "fixture/repo", "FIXTURE_LABEL": "no-arch-change" if remedy == "label" else "",
+               "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.script],
+                              cwd=repo, env=env, text=True, capture_output=True, check=False)
+
+    def test_deleting_or_moving_the_layer_spec_reaches_the_doc_and_label_checks(self) -> None:
+        for action in ("delete", "rename"):
+            for remedy, code in (("docs", 0), ("label", 0), ("none", 1)):
+                with self.subTest(action=action, remedy=remedy):
+                    proc = self.run_step(action, remedy)
+                    self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                    self.assertIn(f"Triggered: {self.LAYER} deleted or moved", proc.stdout)
+
+    def test_ordinary_layer_spec_edits_keep_their_results(self) -> None:
+        for remedy, code in (("docs", 0), ("label", 0), ("none", 1)):
+            with self.subTest(remedy=remedy):
+                proc = self.run_step("edit", remedy)
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                self.assertIn("Triggered: LAYER_ORDER or MODULE_LAYERS changed", proc.stdout)
+        proc = self.run_step("reformat", "none")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("No C4 Level 2 or layer-spec changes: skipped", proc.stdout)
+
+    def test_a_real_git_error_reading_the_head_tree_fails_closed(self) -> None:
+        real_git = shutil.which("git")
+        shim = self.tmp / "bin/git"
+        shim.write_text(f'#!/bin/sh\n[ "$1" = ls-tree ] && {{ echo "fatal: boom" >&2; exit 128; }}\nexec {real_git} "$@"\n',
+                        encoding="utf-8")
+        shim.chmod(0o755)
+        proc = self.run_step("delete", "label")
+        self.assertEqual(proc.returncode, 128, proc.stdout + proc.stderr)
+        self.assertNotIn("Triggered", proc.stdout)
 
 
 if __name__ == "__main__":

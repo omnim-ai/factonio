@@ -86,13 +86,19 @@ jobs:
           if grep -qE '^(plugin\.yaml|__init__\.py|src/factonio/__init__\.py|dashboard/plugin_api\.py|src/factonio/foundation/(ports|registries|store_kanban)\.py|src/factonio/(trail|summaries)/store\.py|src/desktop/index\.tsx|\.dependency-cruiser\.cjs)$' <<<"$changed"; then
             trigger="a C4 Level 2 container, store or seam file changed"
           elif grep -qxF 'tests/test_architecture_invariants.py' <<<"$changed"; then
+            # ls-tree prints nothing when the path is absent at the PR head and fails the step on a real git error.
+            head_entry=$(git ls-tree "$HEAD_SHA" -- tests/test_architecture_invariants.py)
             base_src="$RUNNER_TEMP/arch-invariants-base.py"
             head_src="$RUNNER_TEMP/arch-invariants-head.py"
             git show "$(git merge-base "$BASE" "$HEAD_SHA"):tests/test_architecture_invariants.py" > "$base_src" 2>/dev/null || : > "$base_src"
-            git show "$HEAD_SHA:tests/test_architecture_invariants.py" > "$head_src"
+            if [ -z "$head_entry" ]; then
+              trigger="tests/test_architecture_invariants.py deleted or moved"
+            else
+              git show "$HEAD_SHA:tests/test_architecture_invariants.py" > "$head_src"
+            fi
             # Exit 0 only when the AST of every top-level LAYER_ORDER / MODULE_LAYERS binding is unchanged, so
             # formatting-only or unrelated test edits never trigger; any parse failure counts as a change.
-            if ! python3 - "$base_src" "$head_src" <<'PY'
+            if [ -z "$trigger" ] && ! python3 - "$base_src" "$head_src" <<'PY'
           import ast, sys
 
           def layer_spec(path):
