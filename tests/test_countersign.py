@@ -196,6 +196,32 @@ class TestCountersignCore(unittest.TestCase):
             self.assertEqual(len(trail.query_decisions()), 1)
             self.assertFalse(any("countersign" in name for name in _tools()), "no agent tool writes a countersign")
 
+    def test_failing_set_refusal_names_the_request_and_the_failing_set(self):
+        from factonio.repos.countersign import CountersignConflictError, _failing_set_conflict
+        from factonio.repos.publish_merge import VerifyOutcome
+
+        panel = VerifyOutcome("rejected", panel_id="vp_1", panel_consensus="reject", round_head_sha=_HEAD)
+        cards = VerifyOutcome("rejected", verdicts={"t_b": "reject"}, round_head_sha=_HEAD)
+        cases = (
+            (panel, ["t_x"], "vp_1", "the request named verify_card_ids ['t_x'], panel_id 'vp_1', but the round's "
+                                     "failing set is verify_card_ids [], panel_id 'vp_1'; this Panel round has no "
+                                     "failing card ids: pass only --panel vp_1 without --card",
+             {"verify_card_ids": [], "panel_id": "vp_1"}),
+            (cards, ["t_a"], None, "the request named verify_card_ids ['t_a'], panel_id None, but the round's "
+                                   "failing set is verify_card_ids ['t_b'], panel_id None",
+             {"verify_card_ids": ["t_b"], "panel_id": None}),
+        )
+        for outcome, req_cards, req_panel, detail, expected in cases:
+            with self.subTest(cards=req_cards), self.assertRaises(CountersignConflictError) as ctx:
+                _failing_set_conflict(outcome, req_cards, req_panel, _HEAD)
+            self.assertEqual(str(ctx.exception), f"The countersign must name exactly the failing set: {detail}")
+            self.assertEqual(ctx.exception.expected, expected)
+        with self.assertRaises(CountersignConflictError) as ctx:
+            _failing_set_conflict(cards, [], "vp_1", _HEAD)
+        self.assertNotIn("--panel", str(ctx.exception), "a card round never suggests --panel")
+        self.assertIsNone(_failing_set_conflict(panel, [], "vp_1", _HEAD))
+        self.assertIsNone(_failing_set_conflict(cards, ["t_b"], None, _HEAD))
+
 
 _PR_REPO, _PR = "acme/sample", 21
 
@@ -278,6 +304,8 @@ class TestCountersignLandFlow(unittest.TestCase):
             with self.subTest(kw=kw), self.assertRaises(CountersignConflictError) as ctx:
                 self._countersign(**kw) if "verify_card_ids" in kw else self._countersign(verify_card_ids=[], **kw)
             self.assertEqual(ctx.exception.expected, {"verify_card_ids": [behavior], "panel_id": None})
+            if "expected_head_sha" not in kw:
+                self.assertIn(f"but the round's failing set is verify_card_ids ['{behavior}']", str(ctx.exception))
         for forge in (_FakeForge(head="b" * 40), _FakeForge(state="closed")):
             with self.subTest(state=forge.state), self.assertRaises(CountersignConflictError):
                 self._countersign(forge, verify_card_ids=[behavior])

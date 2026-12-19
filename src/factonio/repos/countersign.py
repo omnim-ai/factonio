@@ -133,9 +133,18 @@ def _failing_set_conflict(outcome: VerifyOutcome, cards: list[str], panel_id: Op
         raise CountersignConflictError(
             f"The verification round ran at {outcome.round_head_sha}, not the expected head {sha}", expected)
     if (cards, panel_id) != (outcome.failing_card_ids, outcome.panel_id):
-        raise CountersignConflictError(
-            f"The countersign must name exactly the failing set: verify_card_ids {outcome.failing_card_ids}, "
-            f"panel_id {outcome.panel_id!r}", expected)
+        raise CountersignConflictError(_failing_set_mismatch(outcome, cards, panel_id), expected)
+
+
+def _failing_set_mismatch(outcome: VerifyOutcome, cards: list[str], panel_id: Optional[str]) -> str:
+    """The refusal naming both what the request named and the round's failing set."""
+    message = (f"The countersign must name exactly the failing set: the request named verify_card_ids {cards}, "
+               f"panel_id {panel_id!r}, but the round's failing set is verify_card_ids {outcome.failing_card_ids}, "
+               f"panel_id {outcome.panel_id!r}")
+    if outcome.panel_id is not None and not outcome.failing_card_ids:
+        message += (f"; this Panel round has no failing card ids: pass only --panel {outcome.panel_id} "
+                    "without --card")
+    return message
 
 
 def _live_change(entry: Mapping[str, Any], cid: Any) -> Any:
