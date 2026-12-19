@@ -1,7 +1,8 @@
 """The Verify and Retry correction handoff gates: a worker's ``kanban_complete`` on its own Code Check / Behavior Check
 Card is blocked until its metadata is a complete Verdict report (`findings_ledger.verify_handoff_failures`, plus
-`review_correction.review_report_failures` on a Card under the review contract), and on its own Retry Build Card until
-its ``corrections`` account for every mandatory finding (`review_correction.correction_failures`)."""
+`review_correction.review_report_failures` on a Card under the review contract and
+`review_correction.related_prior_failures` on one stamped with linkable prior findings), and on its own Retry Build
+Card until its ``corrections`` account for every mandatory finding (`review_correction.correction_failures`)."""
 
 from __future__ import annotations
 
@@ -16,8 +17,8 @@ from ..verification.findings_ledger import (
 )
 from ..verification.panel_parts.stamps import classify_phase
 from ..verification.review_correction import (
-    correction_failures, correction_handoff_message, parse_mandatory_findings, requires_review_contract,
-    review_report_failures,
+    correction_failures, correction_handoff_message, parse_linkable, parse_mandatory_findings, related_prior_failures,
+    requires_review_contract, review_report_failures,
 )
 from .agent_tools_common import completion_metadata
 
@@ -37,6 +38,8 @@ def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
 def _verify_failures(lane: str, body: str, metadata: Any) -> list[str]:
     failures = verify_handoff_failures(lane, parse_prior_findings_stamp(body), metadata,
                                        repro_detail=requires_repro_detail(body))
+    linkable = parse_linkable(body)
+    failures += related_prior_failures(metadata, linkable) if linkable is not None else []
     return failures + (review_report_failures(metadata) if lane == "code" and requires_review_contract(body) else [])
 
 

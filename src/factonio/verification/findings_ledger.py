@@ -409,8 +409,7 @@ def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequen
 
 
 def _findings(meta: Mapping[str, Any]) -> list[Any]:
-    found = meta.get("findings")
-    return found if isinstance(found, list) else []
+    return meta["findings"] if isinstance(meta.get("findings"), list) else []
 
 
 def _history(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
@@ -693,11 +692,12 @@ def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str
 
 
 def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[dict[str, Any]]:
-    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head, recorded ``coverage`` and
-    whole ``metadata`` (read only to find restricted names, never rendered)."""
+    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head, verdict, panel, ``coverage``
+    and whole ``metadata`` (read to find restricted names and recurring defects, never rendered)."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
-    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "round", "head_sha")}, "coverage": v["meta"].get(
-        "coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
+    keys = ("card_id", "run_id", "lane", "round", "head_sha", "verdict", "panel_id")
+    return [{**{k: v[k] for k in keys}, "coverage": v["meta"].get("coverage"), "metadata": v["meta"]}
+            for v in _verdicts(cards, runs, rounds) if v["completed"]]
 
 
 def build_card_count(tasks: Any, unit: Optional[str]) -> int:

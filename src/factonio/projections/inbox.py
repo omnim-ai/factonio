@@ -173,9 +173,13 @@ def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], comm
     item = make_item("retry_limit_decision", ident, context=common["title"], actions_=acts,
                      reason=SENTENCES["retry_limit_decision"], **kw)
     why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
-    brief = {**item["intervention"], "type": "decision", "headline": retry_limit.HEADLINE,
+    repeated = facts.get("repeated") is True
+    budget = f"the Retry limit is {facts['limit']} Retries" if not repeated else \
+        f"a repeated blocking defect stopped the next repair before the Retry limit of {facts['limit']} Retries"
+    brief = {**item["intervention"], "type": "decision",
+             "headline": retry_limit.REPEAT_HEADLINE if repeated else retry_limit.HEADLINE,
              "who_can_act": retry_limit.WHO_CAN_ACT, "options": [],
-             "why": f"{why} after {facts['used']} Retries; the Retry limit is {facts['limit']} Retries.",
+             "why": f"{why} after {facts['used']} Retries; {budget}.",
              "recommendation": {"option_id": facts["outcome"], "why": facts["recommendation"]}}
     return [{**item, "intervention": brief}]
 

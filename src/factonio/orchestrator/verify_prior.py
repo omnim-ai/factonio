@@ -18,14 +18,16 @@ from ..verification.findings_ledger import (
     verdict_report_section,
 )
 from ..verification.review_correction import (
-    REVIEW_CONTRACT_STAMP, build_corrections, render_review_history, requires_review_contract,
+    REVIEW_CONTRACT_STAMP, build_corrections, link_rule, linkable_entries, linkable_stamp, parse_linkable,
+    render_review_history, requires_review_contract,
 )
 from .guards import linked_cards, restricted_scenario_names, unit_label
 
 
 def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[str]) -> dict[str, Any]:
     """``{"code" | "behavior": open prior entries (each with its ``recorded`` finding) or None, "builds": n,
-    "history": {lane: its ``## Prior Review History`` section}}`` for ``unit`` (``None``: the implicit Unit).
+    "history": {lane: its ``## Prior Review History`` section}, "linkable": {lane: its earlier blocking code entries
+    (`review_correction.linkable_entries`)}}`` for ``unit`` (``None``: the implicit Unit).
 
     A lane gets a list (possibly empty) only when the Unit already has a completed Verdict of that lane; ``None``
     means its Cards carry no Prior Findings. History comes from the same read: the lane's own completed Verdicts and,
@@ -37,12 +39,14 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
         raise ValueError(f"{unit_label(unit)}: kanban.db is unreadable; the Verify Cards' Prior Findings cannot be "
                          "assembled.")
     lanes = completed_verdict_lanes(tasks, runs, unit=unit) & set(VERIFY_LANES)
-    out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {}}
+    out: dict[str, Any] = {"code": None, "behavior": None, "builds": build_card_count(tasks, unit), "history": {},
+                           "linkable": {}}
     if lanes:
         cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
         recorded = recorded_findings(cards, runs, unit=unit)
         out.update({lane: prior_findings(ledger, lane, recorded) for lane in lanes})
+        out["linkable"] = {lane: linkable_entries(ledger["entries"], lane) for lane in lanes}
         builds, reports = unit_builds(cards, unit), review_reports(cards, runs, unit=unit)
         corrections = build_corrections(str(builds[-1]["id"]), runs.get(builds[-1]["id"])) if builds else None
         out["history"] = {lane: render_review_history(lane, ledger["entries"], reports, corrections, hidden)
@@ -58,12 +62,14 @@ def _sources(entries: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:
 def lane_additions(inputs: dict[str, Any], lane: str) -> tuple[str, str]:
     """``(header stamp lines, trailing sections)`` a ``lane`` Card adds: the Prior findings stamp, the source run and
     head each listed id was read from and the section when the lane has earlier Verdicts, then its review history,
-    plus (Code Check) the ``repro_detail`` and review contract stamps and, in a Retry round, the public-surface rule."""
-    entries = inputs.get(lane)
+    plus (Code Check) the ``repro_detail`` and review contract stamps and, in a Retry round, the public-surface rule.
+    Every new Card stamps the ids its blocking findings may link to (`review_correction.linkable_stamp`)."""
+    entries, linkable = inputs.get(lane), (inputs.get("linkable") or {}).get(lane, [])
     stamp, sections = ("", "") if entries is None else (
         prior_findings_stamp(entries) + prior_sources_stamp(_sources(entries)), render_prior_findings(entries))
-    sections += (inputs.get("history") or {}).get(lane, "")
-    stamp = (f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else "") + stamp
+    sections = link_rule(linkable) + sections + (inputs.get("history") or {}).get(lane, "")
+    stamp = (f"{REPRO_CONTRACT_STAMP}\n{REVIEW_CONTRACT_STAMP}\n" if lane == "code" else "") + stamp \
+        + linkable_stamp(linkable)
     if lane == "code" and inputs.get("builds", 0) > 1:
         sections += surface_rule_section(inputs["builds"])
     return stamp, sections
@@ -85,8 +91,9 @@ def require_prior_stamp(body: str, inputs: dict[str, Any], lane: str) -> None:
     entries = inputs.get(lane)
     expected = None if entries is None else {e["id"]: (e["kind"], e["severity"]) for e in entries}
     sources = None if entries is None else parse_prior_sources_stamp(prior_sources_stamp(_sources(entries)))
-    if parse_prior_findings_stamp(body) != expected or requires_repro_detail(body) != (lane == "code") \
-            or requires_review_contract(body) != (lane == "code") \
+    linkable = parse_linkable(linkable_stamp((inputs.get("linkable") or {}).get(lane, [])))
+    if parse_prior_findings_stamp(body) != expected or parse_linkable(body) != linkable \
+            or requires_repro_detail(body) != (lane == "code") or requires_review_contract(body) != (lane == "code") \
             or parse_prior_sources_stamp(body) != sources or set(sources or {}) != set(expected or {}):
         raise ValueError("Generated Verification card body: the Prior findings stamp does not parse back.")
 

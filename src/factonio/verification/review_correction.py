@@ -16,6 +16,10 @@ from the ids that owe a status.
   come from every source report at once (a restricted path in one entry hides its basename in all). Code Check gets
   no text naming a Behavior Check finding (any ``<behavior card>#`` id): such a correction claim, by ``finding_ids``,
   ``scope`` or ``proof``, is withheld whole. History is evidence to retest, never a status obligation.
+- **Links** (`related_prior_failures`, Verify Cards stamped `LINKABLE_LABEL` with their lane's earlier blocking
+  ``code`` findings, each bound to the run that recorded it): a new blocking ``code`` finding may carry
+  ``related_prior: {"id", "evidence"}`` naming one of them; any other link blocks the handoff, and one on an older Card
+  is never trusted (`retry_assessment.repeat_links` reads only stamped links).
 - **Stamps** are read only from `card_header_block`, so text below the header can never forge one.
 """
 
@@ -35,6 +39,7 @@ CORRECTION_FIELDS = ("scope", "proof")
 CORRECTION_HEADING = "## Correction Report"
 CORRECTION_HANDOFF_PREFIX = "BLOCKED: kanban_complete Retry correction handoff:"
 HISTORY_HEADING = "## Prior Review History"
+LINKABLE_LABEL = "- Linkable prior findings:"
 SURFACE_RULE = "no unrequested public surface"
 REVIEW_RULE = ("- every blocking finding also needs non-blank `cause` (the mechanism that makes it fail; give findings "
                "with one mechanism the same `cause`, each keeping its own location and proof) and `regression` (the "
@@ -43,6 +48,7 @@ REVIEW_RULE = ("- every blocking finding also needs non-blank `cause` (the mecha
 _FINDING_ID = r"[td]_[A-Za-z0-9_]+#[1-9][0-9]*"
 _FINDING_ID_RE = re.compile(_FINDING_ID)
 _STAMP_TOKEN_RE = re.compile(rf"`({_FINDING_ID})`")
+_LINK_TOKEN_RE = re.compile(rf"`({_FINDING_ID})`@(?:`([0-9]+)`|none)")
 _HISTORY_FIELDS = ("location", "issue", "cause", "input", "observed", "expected")
 
 
@@ -190,6 +196,67 @@ def build_corrections(card_id: str, runs: Any) -> Optional[dict[str, Any]]:
             return {"card_id": card_id, "run_id": None if run.get("id") is None else str(run["id"]),
                     "items": meta["corrections"]}
     return None
+
+
+# --- Link contract -----------------------------------------------------------------------------------------------
+
+
+def linkable_entries(entries: Sequence[Mapping[str, Any]], lane: str) -> list[Mapping[str, Any]]:
+    """The ledger ``entries`` a new ``lane`` Verify Card may link to: that lane's blocking ``code`` findings."""
+    return [e for e in entries if e["lane"] == lane and e["kind"] == "code" and e["severity"] == "blocking"
+            and "ordinal" in e["source"]]
+
+
+def linkable_stamp(entries: Sequence[Mapping[str, Any]]) -> str:
+    """The Verify Card header line listing each linkable id with the run that recorded it (``none``: unknown)."""
+    def run(e: Mapping[str, Any]) -> str:
+        rid = e["source"].get("run_id")
+        return f"`{rid}`" if isinstance(rid, str) and rid.isdigit() else "none"
+    tokens = " ".join(f"`{e['id']}`@{run(e)}" for e in entries)
+    return f"{LINKABLE_LABEL} {tokens or 'none'}\n"
+
+
+def parse_linkable(body: Any) -> Optional[dict[str, Optional[str]]]:
+    """``{id: run id}`` of the Card header's one `LINKABLE_LABEL` stamp (``{}`` for ``none``); ``None`` without one
+    (an older Card). A repeated or malformed stamp, or a repeated id, raises ``ValueError``."""
+    lines = [line.strip() for line in card_header_block(body).splitlines() if line.strip().startswith(LINKABLE_LABEL)]
+    if not lines:
+        return None
+    rest = lines[0][len(LINKABLE_LABEL):].strip()
+    found = list(_LINK_TOKEN_RE.finditer(rest))
+    if len(lines) > 1 or len({m[1] for m in found}) != len(found) \
+            or (rest != "none" and (not found or " ".join(m[0] for m in found) != rest)):
+        raise ValueError("the Card's Linkable prior findings stamp is malformed")
+    return {m[1]: m[2] for m in found}
+
+
+def link_rule(entries: Sequence[Mapping[str, Any]]) -> str:
+    """The Verdict Report line a Card with linkable ids adds (``""`` without any)."""
+    return "" if not entries else (
+        "- `related_prior` (optional, on a blocking `code` finding only): `{\"id\", \"evidence\"}` when the finding is "
+        "the same defect class as one id of this Card's `- Linkable prior findings:` stamp (the same mechanism on a "
+        "sibling path, or that failure back), with `evidence` showing the shared mechanism. Never link on shared "
+        "wording, rule, file or a guess; a link to any other id blocks `kanban_complete`.\n")
+
+
+def related_prior_failures(metadata: Any, linkable: Mapping[str, Any]) -> list[str]:
+    """Why the ``related_prior`` links of a report on a Card stamped with ``linkable`` ids cannot be handed off
+    (``[]``: they can); lines name fields and indexes only, never a recorded value."""
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    out: list[str] = []
+    for n, item in enumerate(_items(meta.get("findings")), start=1):
+        if not isinstance(item, Mapping) or "related_prior" not in item:
+            continue
+        link, where = item["related_prior"], f"findings[{n}].related_prior"
+        if item.get("kind") != "code" or item.get("severity") != "blocking":
+            out.append(f"{where} is allowed only on a blocking code finding")
+        elif not isinstance(link, Mapping) or set(link) - {"id", "evidence"}:
+            out.append(f"{where} must be an object with only id and evidence")
+        else:
+            out += [f"{where}.id must name an id of the Card's Linkable prior findings stamp"] \
+                if not isinstance(link.get("id"), str) or link["id"] not in linkable else []
+            out += [] if _nonblank(link.get("evidence")) else [f"{where}.evidence must be a non-blank string"]
+    return out
 
 
 # --- Review history ----------------------------------------------------------------------------------------------
