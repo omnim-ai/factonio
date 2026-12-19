@@ -30,7 +30,7 @@ from .absorption import (
     names_change,
     parent_refusal,
 )
-from .build_records import board_builds, readable_handoffs, recorded_target
+from .build_records import readable_handoffs, recorded_target, worker_builds
 from .forge import FORGE_ERRORS, change_url, entry_checkout, fetch_change_head, repo_forge, repo_forge_id, repo_identity
 from .git_ops import verify_commit
 
@@ -103,12 +103,12 @@ def _published_locator(row: Mapping[str, Any], full_repo: str, head_branch: str)
 def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: str) -> dict[int, tuple[str, str]]:
     """``{Change number: (Workstream, newest Build Card id or "")}`` of every tracked Change of the registered
     ``entry`` recorded against ``head_branch`` by a Build Card handoff / header or a published row (a locator only:
-    the forge proves the merge). A Change is dropped unless every ownership record of it (every Build Card and every
-    active publication row naming or locating it, `absorption.names_change`, whatever base it recorded) is scoped to
-    one known Workstream, and unless all their identity evidence agrees (`absorption.identity_refusal`): read raw,
+    the forge proves the merge). A Change is dropped unless every ownership record of it (every Build Card, with a
+    Workstream or none, and every active publication row naming or locating it, `absorption.names_change`, whatever
+    base it recorded) is scoped to one known Workstream, and unless all their identity evidence agrees (`absorption.identity_refusal`): read raw,
     never deduplicated."""
     full_repo = str(entry["repo"])
-    builds, runs = board_builds()
+    builds, runs = worker_builds()
     cards = [(b, r, _build_change(b, r)) for b in builds for r in [list(runs.get(b["id"]) or [])]]
     publications = _publications()
     found: dict[int, dict[str, str]] = {}

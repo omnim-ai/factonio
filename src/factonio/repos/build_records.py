@@ -14,14 +14,20 @@ from ..verification.panel import card_targets, parse_json_dict
 from ..verification.pause import build_handoff, build_target, card_phase
 
 
-def board_builds() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Every worker Build Card of a Workstream (any status), oldest first, and its runs by Card id; `sqlite3.Error` /
-    `OSError` when the board cannot be read."""
+def worker_builds(*, scoped: bool = False) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Every worker Build Card (any status; with any Workstream, or none unless ``scoped``), oldest first, and its
+    runs by Card id; `sqlite3.Error` / `OSError` when the board cannot be read."""
+    scope = f" AND COALESCE({KANBAN_WORKSTREAM_COLUMN}, '') != ''" if scoped else ""
     with open_board_ro() as conn:
-        rows = conn.execute(f"SELECT * FROM tasks WHERE assignee = ? AND COALESCE({KANBAN_WORKSTREAM_COLUMN}, '') "
-                            "!= '' ORDER BY created_at ASC, rowid ASC", (WORKER_PROFILE,)).fetchall()
+        rows = conn.execute(f"SELECT * FROM tasks WHERE assignee = ?{scope} ORDER BY created_at ASC, rowid ASC",
+                            (WORKER_PROFILE,)).fetchall()
         builds = [dict(r) for r in rows if card_phase(dict(r)) == "build"]
         return builds, load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
+
+
+def board_builds() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """`worker_builds` of a Workstream: Cards whose Workstream is NULL or empty are left out."""
+    return worker_builds(scoped=True)
 
 
 def run_handoffs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
