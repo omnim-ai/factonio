@@ -682,10 +682,10 @@ def _policy(registry: Mapping[str, Any], repo: Any, cache: Optional[dict[str, Po
 
 
 def _card_repos(cards: Sequence[Card]) -> set[str]:
-    """Every repository a card's ``pr`` / ``local_target`` names (the unit repositories `unit_policy` looks up)."""
+    """Every repository a card's ``pr`` / ``local_target`` / ``repo_stamp`` names (`unit_policy`, `retirements`)."""
     out = set()
     for card in cards:
-        for target in (card.get("pr"), card.get("local_target")):
+        for target in (card.get("pr"), card.get("local_target"), {"repo": card.get("repo_stamp")}):
             repo = target.get("repo") if isinstance(target, Mapping) else None
             if isinstance(repo, str) and repo.strip():
                 out.add(repo.strip())

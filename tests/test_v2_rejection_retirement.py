@@ -34,11 +34,17 @@ def _rejected(unit: str = "u1", number: int = 7, at: float = T0, prefix: str = "
 
 def _retry(status: str = "running", at: float = T0 + 100, unit: Any = "u1", cid: str = "t_r", **kw: Any
            ) -> dict[str, Any]:
-    return fx._card(cid, "build", status, at, unit=unit, **kw)
+    return fx._card(cid, "build", status, at, unit=unit, **{"repo_stamp": "acme/api", **kw})
 
 
-def _view(cards: list[dict[str, Any]], gates: list[dict[str, Any]] | None = None, **kw: Any) -> ws.WorkstreamView:
-    return ws.project_view(fx._facts(cards, meta={"change_gates": gates if gates is not None else [_gate(7)]}, **kw))
+POLICIES = {"acme/api": ("ask", "squash", "acme-api"), "acme/other": ("ask", "squash", "acme-other")}
+
+
+def _view(cards: list[dict[str, Any]], gates: list[dict[str, Any]] | None = None, meta: dict[str, Any] | None = None,
+          **kw: Any) -> ws.WorkstreamView:
+    """`project_view` with every card repository registered (`_facts` resolves ``repo_policies`` per card)."""
+    meta = {"change_gates": gates if gates is not None else [_gate(7)], **(meta or {})}
+    return ws.project_view(fx._facts(cards, meta=meta, **{"repo_policies": POLICIES, **kw}))
 
 
 def _rejections(view: ws.WorkstreamView, kind: str = "review_rejection") -> dict[Any, dict[str, Any]]:
@@ -115,10 +121,36 @@ class TestReviewRejectionRetirement(unittest.TestCase):
         [item] = _rejections(_view([*conflicting, _retry()])).values()
         self.assertEqual(item["lane"], "needs_you")  # conflicting stamps never bridge
         foreign = _rejected(repo="acme/other")
-        policies = {"acme/other": ("ask", "squash", "acme-other")}
-        [item] = _rejections(_view([*foreign, _retry()], [_gate(7, repo="acme/other")],
-                                   repo_policies=policies)).values()
-        self.assertEqual(item["lane"], "needs_you")  # an untargeted retry is the Workstream Repository's
+        [item] = _rejections(_view([*foreign, _retry()], [_gate(7, repo="acme/other")])).values()
+        self.assertEqual(item["lane"], "needs_you")  # the untargeted retry is stamped for another Repository
+
+    def test_an_untargeted_build_counts_only_for_its_own_stamped_repository(self):
+        noise = {"none": [], "home unrelated": [_retry("done", T0 + 300, "u7", "t_x")],
+                 "foreign unrelated": [_retry("done", T0 + 300, "u7", "t_x", repo_stamp="acme/other")]}
+        for name, extra in noise.items():
+            for home in ("acme/api", "acme/other"):  # the Workstream repository never names a card's Repository
+                for status in ("running", "done"):
+                    with self.subTest(name, home=home, status=status):
+                        foreign = _retry(status, repo_stamp="acme/other")
+                        [item] = _rejections(_view([*_rejected(), foreign, *extra], meta={"repo": home})).values()
+                        self.assertEqual((item["lane"], _sign(item)["enabled"]), ("needs_you", True))
+                        own = _rejections(_view([*_rejected(), _retry(), *extra], meta={"repo": home}))[KEY7]
+                        self.assertEqual((own["lane"], _sign(own)["enabled"]), ("handled", False))
+                        done = _view([*_rejected(), _retry("done"), *extra], meta={"repo": home})
+                        self.assertEqual(_rejections(done), {})
+
+    def test_missing_unregistered_or_conflicting_repository_identity_never_retires(self):
+        cases = {"unstamped": [_retry(repo_stamp=None)], "unregistered": [_retry(repo_stamp="acme/ghost")],
+                 "conflicting group": [_retry(), {**_retry(cid="t_r2", at=T0 + 101), "parents": ["t_r"],
+                                                  "repo_stamp": "acme/other"}],
+                 "conflicting rejection": [_retry()]}
+        for name, extra in cases.items():
+            with self.subTest(name):
+                cards = _rejected()
+                if name == "conflicting rejection":
+                    cards = [*cards[:2], {**cards[2], "repo_stamp": "acme/other"}]
+                [item] = _rejections(_view([*cards, *extra])).values()
+                self.assertEqual((item["lane"], _sign(item)["enabled"]), ("needs_you", True))
 
     def test_board_insertion_order_breaks_a_same_second_tie(self):
         cards = [{**c, "seq": i} for i, c in enumerate(_rejected())]

@@ -118,19 +118,21 @@ def retry_view(cards: Sequence[Card], max_retries: Any, rounds: Optional[Sequenc
 
 Retirements = Mapping[str, Optional[str]]  # Unit key -> retry reason while a newer round runs, ``None`` once superseded
 NO_RETIREMENTS: Retirements = MappingProxyType({})
+_UNRESOLVED: Policy = ("ask", None, None)
 
 
-def _logical_unit(unit: Mapping[str, Any], home: Any) -> Optional[tuple[str, str]]:
-    """``(Unit stamp, lowercase repository)`` of one delivery group: its cards' one trusted ``- Unit:`` stamp (none or
-    conflicting stamps: ``None``) and its Change's repository, an untargeted group's the Workstream's (``home``).
-    shortcut: an untargeted Build's own ``- Repository:`` stamp is not on the card; carry it once multi-repository
-    Workstreams reuse one Unit slug."""
+def _logical_unit(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[tuple[str, str]]:
+    """``(Unit stamp, registered slug)`` of one delivery group: its cards' one trusted ``- Unit:`` stamp and the one
+    registered Repository (`WorkstreamFacts.repo_policies`) its Change and its cards' own ``- Repository:`` stamps
+    name. No, several or an unregistered Repository: ``None`` (the group relates to no other)."""
     slugs = {s for c in unit["cards"] if (s := unit_slug(c))}
     change = unit_change(str(unit["key"]), unit["cards"])
-    repo = change[0] if change is not None else home
-    if len(slugs) != 1 or not isinstance(repo, str) or not repo.strip():
+    named = {c.get("repo_stamp") for c in unit["cards"]} | ({change[0]} if change is not None else set())
+    repos = {facts.repo_policies.get(r.strip().lower(), _UNRESOLVED)[2] if isinstance(r, str) else None
+             for r in named - {None}}
+    if len(slugs) != 1 or len(repos) != 1 or None in repos:
         return None
-    return slugs.pop(), repo.strip().lower()
+    return slugs.pop(), str(repos.pop())
 
 
 def retirements(units: Sequence[Mapping[str, Any]], rounds: Sequence[Sequence[Sequence[Card]]],
@@ -139,8 +141,7 @@ def retirements(units: Sequence[Mapping[str, Any]], rounds: Sequence[Sequence[Se
     group follows, in board creation order (`chrono_key`): the `retry_reason` while any such Build is queued or
     running, else ``None`` (superseded). Groups split by target (an untargeted retry, a new Change) are related for
     attention only; their evidence never merges. ``rounds``: each unit's `unit_rounds`."""
-    home = facts.meta.get("repo")
-    idents = [_logical_unit(u, home) for u in units]
+    idents = [_logical_unit(u, facts) for u in units]
     builds: dict[tuple[str, str], list[Card]] = {}
     for unit, ident in zip(units, idents, strict=True):
         if ident is not None:

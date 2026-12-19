@@ -12,7 +12,8 @@ from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
 from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode
-from ..verification.panel_parts.stamps import card_header_block
+from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
+from .workstream_summary.core import barrier_str
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
 # ``(kind, card or run id)`` -> parse result of one read.
@@ -35,6 +36,13 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
         return None
     header: str = _once(memo, ("header", task["id"]), partial(card_header_block, body))
     return header if body.startswith(header) else None
+
+
+def header_stamps(header: str) -> dict[str, Optional[str]]:
+    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``) and its one ``- Repository:`` stamp
+    (``repo_stamp``; none or several: ``None``)."""
+    repos = REPO_LINE_RE.findall(header)
+    return {"unit": parse_unit_slug(header), "repo_stamp": barrier_str(repos[0].strip()) if len(repos) == 1 else None}
 
 
 def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]) -> Targets:

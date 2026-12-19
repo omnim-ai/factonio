@@ -1351,7 +1351,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "v2_taxonomy", "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
               "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause",
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies", "ci_snapshot_freshness", "v2_ci_freshness",
-              "rejection_retry", "v2_rejection_retirement"),
+              "rejection_retry", "rejection_retry_repos", "v2_rejection_retirement"),
     **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium",
               "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
