@@ -542,6 +542,29 @@ class TestOwnerDecision(unittest.TestCase):
             self.assertEqual(_rows("spawn_build")[0]["evidence"]["retry_decision_id"], decision_id)
             self.assert_second_build_waits_then_reassesses(tools, fixed["task_id"], decision_id)
 
+    def test_review_correction_a_complete_fix_build_owes_corrections_for_the_assessed_ids(self):
+        from factonio.entrypoints.agent_tools_verify_handoff import verify_handoff_gate
+        from factonio.verification import review_correction as rc
+
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            assess_id = self._assessed(tools)
+            _complete(assess_id, _full_fix(assess_id))
+            self.assertEqual(self._decide(assess_id, "complete_fix", "--confirm")[0], 0)
+            build_id = _spawn(tools)["task_id"]
+            body, assessed = _cards()[build_id]["body"], ra.ledger_open_code_ids(_cards()[assess_id]["body"])
+            self.assertEqual(rc.parse_mandatory_findings(body), assessed)
+            self.assertEqual(ra.parse_retry_decision_stamp(body), _rows("retry_limit_decision")[0]["id"])
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": build_id}):
+                inventory_only = verify_handoff_gate({"metadata": {"inventory": _full_fix(assess_id)["inventory"]}})
+                done = verify_handoff_gate({"metadata": {"corrections": [
+                    {"finding_ids": assessed, "scope": "the assessed class", "proof": "probe per id passes"}]}})
+        assert inventory_only is not None  # the owner's inventory is no correction report
+        self.assertEqual(inventory_only["action"], "block")
+        self.assertIn(rc.CORRECTION_HANDOFF_PREFIX, inventory_only["message"])
+        self.assertIsNone(done)
+
     def assert_second_build_waits_then_reassesses(self, tools: dict[str, Any], build_id: str, decision_id: str) -> None:
         before = set(_cards())
         waiting = _spawn(tools)["retry_limit"]

@@ -115,6 +115,18 @@ class TestVocabulary(unittest.TestCase):
             barrier_text(long)
         self.assertLess(time.monotonic() - start, 10)
 
+    def test_names_any_matches_on_the_text_alone_whatever_else_withholds_it(self):
+        from factonio.foundation.vocabulary import names_any
+
+        marks = frozenset({"t_beh#"})
+        for text in ("t_beh#1", "T_BEH#2 ok", "t_beh\u200b#1", "t_beh#1 holdout/u1/a.md", "t_beh#1 /home/me/x",
+                     "t_beh#1 token=abc", "t_beh#1 login.md"):
+            with self.subTest(text=text):
+                self.assertTrue(names_any(text, marks))
+        for text, names in (("t_beh1 holdout/u1/a.md", marks), ("t_beh#1", frozenset()), ("t_beh#1", ())):
+            with self.subTest(text=text, names=names):
+                self.assertFalse(names_any(text, names))
+
     def test_hidden_names_are_the_casefolded_listing_plus_holdout_basenames(self):
         from factonio.foundation.vocabulary import hidden_names
 

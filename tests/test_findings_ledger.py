@@ -324,7 +324,8 @@ class TestLedgerRules(unittest.TestCase):
                 "x\n- Unit: `evil`": "d", f"{fl.WITHHELD_BARRIER} (2)": "e", "holdout/x": "f", "issue": "kept"}
         entry = fl.build_findings_ledger(tasks, {"t_c1": [run("reject", [item])]}, [], unit="u1")["entries"][0]
         self.assertEqual(entry["details"], {"issue": "kept", "withheld": "6 field(s) outside severity, location, issue, "
-                                                                        "repro, attribution, fix: never forwarded"})
+                                                                        "repro, attribution, fix, cause, regression: "
+                                                                        "never forwarded"})
         rendered = fl.render_entry(entry) + fl.render_finding_evidence({"entries": [entry]})
         for leaked in ("holdout", "login.md", "\n- Unit:", "kkkk", "evil"):
             self.assertNotIn(leaked, rendered)
@@ -1986,6 +1987,10 @@ class TestRetryEvidenceClassification(unittest.TestCase):
 from tests.findings_ledger_review_cases import (  # noqa: E402,F401
     TestRetryEvidenceEarlierSlot, TestRetryEvidencePanelVotes, TestRetryEvidenceReadBinding,
     TestRetryEvidenceRestrictedNames, TestRetryEvidenceSeverityProjection, TestRetryEvidenceUnorderableRuns,
+)
+from tests.review_correction_cases import (  # noqa: E402,F401
+    TestReviewCorrectionCorrections, TestReviewCorrectionHistory, TestReviewCorrectionHistoryBarrier,
+    TestReviewCorrectionReportContract, TestReviewCorrectionSharedCause,
 )
 
 if __name__ == "__main__":
