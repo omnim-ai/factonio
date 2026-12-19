@@ -298,14 +298,21 @@ def _print_verify(res: dict[str, Any]) -> None:
     mode = res.get("verification_mode")
     if isinstance(mode, dict) and not res.get("blocked_by"):
         print(f"Verification: diff_mode={mode.get('diff_mode')} blackbox_mode={res.get('blackbox_mode')}")
+    _print_round(res)
+    for reviewer in (res.get("specialists") or {}).get("reviewers") or []:
+        print(f"Specialist {reviewer['id']} ({reviewer['role']}): {reviewer['card_id'] or 'not started'}")
+
+
+def _print_round(res: dict[str, Any]) -> None:
+    """The round's built-in Cards: none (blocked), the reused round's (with its panel id) or the new ones."""
     if res.get("blocked_by"):
         print("Blocked: no Verify Cards were spawned.")
     elif res.get("round_reused") is True:
         print("Reused the active Verify round (no new Cards): " + ", ".join(res.get("spawned_cards") or []))
+        if (res.get("panel") or {}).get("panel_id"):
+            print(f"  panel: {res['panel']['panel_id']}")
     elif res.get("spawned_cards"):
         print("Spawned: " + ", ".join(res["spawned_cards"]))
-    for reviewer in (res.get("specialists") or {}).get("reviewers") or []:
-        print(f"Specialist {reviewer['id']} ({reviewer['role']}): {reviewer['card_id'] or 'not started'}")
 
 
 def handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:

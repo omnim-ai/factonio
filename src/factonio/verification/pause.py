@@ -17,7 +17,18 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Seque
 from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
-from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
+from .findings_ledger import card_target_head
+from .panel import local_target_from_body, parse_unit_slug
+from .panel_parts.stamps import (
+    BEHAVIOR_TASK_KEYS,
+    CODE_TASK_KEYS,
+    card_header_block,
+    classify_phase,
+    has_pr_metadata,
+    parse_json_list,
+    parse_panel_tag,
+    parse_specialist_stamp,
+)
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     PAUSE_HOLD_KEY_PREFIX,
@@ -244,29 +255,49 @@ def verification_key(fact: Mapping[str, Any], head: Any) -> Optional[tuple[Any, 
 
 
 # --- reusing an active Verify round (#583) -------------------------------------------------------------------------
-# Version of the `round_identity` digest a ``spawn_verify`` row records: a new identity fact means a new version.
-ROUND_IDENTITY_VERSION = 1
+# Version of the `round_identity` digest a ``spawn_verify`` row records: a new identity fact means a new version, and
+# a row of another version is compared like an unkeyed one (never as a wildcard). v2 adds the pinned base revision,
+# the specialist policy revision and each reviewer's model selection.
+ROUND_IDENTITY_VERSION = 2
 ROUND_IDENTITY_FIELD = "round_identity"
+JOURNEY_BASE_KEY = "journey_base_sha"
+_UNPINNABLE = "unpinnable"
+
+
+def pinned_base_sha(receipt: Any) -> Optional[str]:
+    """The base revision the governing Mechanical Verification ``receipt`` pins (its journey evidence's
+    ``journey_base_sha``, lower-cased), ``None`` when it pins none; a malformed pin is returned as a non-SHA marker,
+    so `round_identity` has no identity for it."""
+    if not isinstance(receipt, Mapping) or JOURNEY_BASE_KEY not in receipt:
+        return None
+    return _head(receipt[JOURNEY_BASE_KEY]) or _UNPINNABLE
 
 
 def round_identity(facts: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-    """The identity a ``spawn_verify`` row records, ``{version, key, base_branch}``: ``key`` is a versioned SHA-256
-    of the resolved request ``facts`` (Repository, Workstream, Unit, target, base, head and the effective review
-    plan), so equivalent spellings and defaults match and any real difference does not. ``None`` without a full
-    head, a target or a base: missing data never matches anything."""
+    """The identity a ``spawn_verify`` row records, ``{version, key, base_branch, base_sha}``: ``key`` is a versioned
+    SHA-256 of the resolved request ``facts`` (Repository, Workstream, Unit, target, base branch and any pinned base
+    revision ``base_sha``, head and the effective review plan), so equivalent spellings and defaults match and any
+    real difference does not. ``None`` without a full head, a target or a base, or with a malformed ``base_sha``:
+    missing data never matches anything."""
     head, base = _head(facts.get("head_sha")), _text(facts.get("base_branch"))
-    target = _target(facts)
-    if head is None or base is None or target is None:
+    target, raw_pin = _target(facts), facts.get("base_sha")
+    pin = None if raw_pin is None else _head(raw_pin)
+    if head is None or base is None or target is None or (raw_pin is not None and pin is None):
         return None
-    canonical = {**facts, "repo": _repo(facts), "head_sha": head, "base_branch": base, "target": list(target)}
+    canonical = {**facts, "repo": _repo(facts), "head_sha": head, "base_branch": base, "base_sha": pin,
+                 "target": list(target)}
     digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return {"version": ROUND_IDENTITY_VERSION, "key": f"v{ROUND_IDENTITY_VERSION}:{digest}", "base_branch": base}
+    return {"version": ROUND_IDENTITY_VERSION, "key": f"v{ROUND_IDENTITY_VERSION}:{digest}", "base_branch": base,
+            "base_sha": pin}
 
 
 def _row_key(evidence: Mapping[str, Any]) -> Optional[str]:
+    """The row's identity key of this `ROUND_IDENTITY_VERSION`, else ``None`` (unkeyed or another version)."""
     identity = evidence.get(ROUND_IDENTITY_FIELD)
-    key = identity.get("key") if isinstance(identity, Mapping) else None
-    return key if isinstance(key, str) and key else None
+    if not isinstance(identity, Mapping) or identity.get("version") != ROUND_IDENTITY_VERSION:
+        return None
+    key = identity.get("key")
+    return key if isinstance(key, str) and key.startswith(f"v{ROUND_IDENTITY_VERSION}:") else None
 
 
 def _round_state(evidence: Mapping[str, Any], cards: Mapping[str, Mapping[str, Any]], workstream: str) -> str:
@@ -305,6 +336,93 @@ def _roster_problem(evidence: Mapping[str, Any], cards: Mapping[str, Mapping[str
     return None
 
 
+def _expected_cards(evidence: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Card id -> the ``phase``, ``panel_id`` and ``specialist`` stamp each Card of a well-formed recorded round
+    (`_roster_problem` found none) must carry: its lane's check, the round's panel id on a Panel lane (none
+    elsewhere) and a reviewer's id, role, policy revision and brief digest."""
+    lanes = evidence.get("panel_lanes")
+    panel_id = _text(evidence.get("panel_id")) if isinstance(lanes, list) else None
+    expected: dict[str, dict[str, Any]] = {}
+    for lane in lanes if isinstance(lanes, list) else [evidence]:
+        for keys, phase in ((CODE_TASK_KEYS, "verify-code"), (BEHAVIOR_TASK_KEYS, "verify-behavior")):
+            card = _first_id(lane, keys)
+            if card is not None:
+                expected[str(card)] = {"phase": phase, "panel_id": panel_id, "specialist": None}
+    raw = evidence.get("specialists")
+    roster: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    for r in roster.get("reviewers") or ():
+        if r.get("card_id"):
+            expected[str(r["card_id"])] = {"phase": SPECIALIST_PHASE, "panel_id": None, "specialist": {
+                "reviewer_id": r.get("id"), "role": r.get("role"), "policy_revision": roster.get("policy_revision"),
+                "brief_sha256": r.get("brief_sha256")}}
+    return expected
+
+
+_PR_LINE_RE = re.compile(r"^- Pull Request: `([^`\n]+)`[ \t]*$", re.MULTILINE)
+
+
+def card_facts(task: Mapping[str, Any], parents: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """The facts `round_decision` checks of one board Card (``id``, ``status``, ``workstream``, ``title``,
+    ``skills``, ``body``) and its ``parents`` (each ``id``, ``idempotency_key``, ``assignee``), read only from what
+    the orchestrator wrote: status and Workstream, its phase (`card_phase`), the trusted header's Unit,
+    ``- Pull Request:`` reference, local target, pinned head (`card_target_head`), panel id, specialist stamp and its
+    parents other than a pause hold Card (the owner's resume holds its round there)."""
+    body = task.get("body")
+    refs = _PR_LINE_RE.findall(card_header_block(body))
+    local, panel = local_target_from_body(body), parse_panel_tag(body)
+    return {"status": task.get("status"), "workstream": task.get("workstream"), "phase": card_phase(task),
+            "unit": parse_unit_slug(body), "head_sha": card_target_head(body),
+            "pr_ref": refs[0] if len(refs) == 1 else None,
+            "local": None if local is None else {"branch": local["branch"], "base_branch": local["base_branch"]},
+            "panel_id": None if panel is None else panel["panel_id"], "specialist": parse_specialist_stamp(body),
+            "parents": sorted({str(p["id"]) for p in parents if not is_hold(p)})}
+
+
+def _card_target(card: Mapping[str, Any]) -> Optional[tuple[Any, ...]]:
+    local = card.get("local")
+    if isinstance(local, Mapping):
+        return ("branch", local.get("branch"), local.get("base_branch"))
+    ref = card.get("pr_ref")
+    return ("pr", ref.lower()) if isinstance(ref, str) and ref else None
+
+
+def _request_target(request: Mapping[str, Any]) -> Optional[tuple[Any, ...]]:
+    number, repo = request.get("pr_number"), _repo(request)
+    if isinstance(number, int) and not isinstance(number, bool):
+        return ("pr", f"{repo}#{number}") if repo else None
+    return ("branch", request.get("branch"), _text(request.get("base_branch")))
+
+
+def _card_problem(card_id: str, card: Mapping[str, Any], want: Mapping[str, Any], request: Mapping[str, Any],
+                  owner: Optional[str]) -> Optional[str]:
+    """Why a named Card's own trusted facts (`card_facts`) contradict the round it is recorded in, or ``None``:
+    its check, Unit, target, pinned head, panel binding, reviewer binding and Build."""
+    checks = (
+        (card.get("phase") == want["phase"], f"is not a {want['phase']} Card"),
+        (card.get("unit") == request.get("unit"), "is stamped for another Unit"),
+        (card.get("head_sha") is not None and card.get("head_sha") == _head(request.get("head_sha")),
+         "is not pinned to this head"),
+        (_card_target(card) is not None and _card_target(card) == _request_target(request),
+         "names another target"),
+        (card.get("panel_id") == want["panel_id"], "carries another panel binding"),
+        (card.get("specialist") == want["specialist"], "carries another reviewer binding"),
+        (list(card.get("parents") or ()) == ([owner] if owner else []), "has other parents than the round's Build"),
+    )
+    problem = next((why for ok, why in checks if not ok), None)
+    return None if problem is None else f"Card {card_id} {problem}"
+
+
+def _cards_problem(row: Mapping[str, Any], cards: Mapping[str, Mapping[str, Any]],
+                   request: Mapping[str, Any]) -> Optional[str]:
+    """The first contradiction between a well-formed live round and the actual facts of a Card it names."""
+    owner = _text(row.get("card_id"))
+    for card_id, want in _expected_cards(row["evidence"]).items():
+        problem = _card_problem(card_id, cards[card_id], want, request, owner)
+        if problem is not None:
+            return problem
+    return None
+
+
 def _orphans(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
              live_cards: Sequence[Mapping[str, Any]]) -> list[str]:
     """Live built-in or specialist Verify Cards (``live_cards``: ``id``, ``phase``, ``unit``, ``body``) stamped with
@@ -317,44 +435,47 @@ def _orphans(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
 
 
 def _row_verdict(row: Mapping[str, Any], key: str, legacy: Optional[tuple[Any, ...]],
-                 cards: Mapping[str, Mapping[str, Any]], workstream: str) -> tuple[bool, Optional[str]]:
+                 cards: Mapping[str, Mapping[str, Any]], request: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
     """``(active match, refusal reason)`` of one ``spawn_verify`` row: an unsuperseded row with the request's key, or
-    an unkeyed one at its target, Unit and head, whose roster is unfinished."""
+    one unkeyed (or of another identity version) at its target, Unit and head, whose roster is unfinished."""
     evidence = row.get("evidence")
     if row.get("is_superseded") or not isinstance(evidence, Mapping):
         return False, None
     row_key = _row_key(evidence)
     if row_key != key and (row_key is not None or verification_key(evidence, evidence.get("head_sha")) != legacy):
         return False, None
-    state = _round_state(evidence, cards, workstream)
+    state = _round_state(evidence, cards, str(request.get("workstream")))
     if state in ("retired", "uncommitted"):
         return False, None
     if state == "contradictory":
         return True, "its Cards are missing or belong elsewhere"
-    return True, "it records no round identity to compare" if row_key is None else _roster_problem(evidence, cards)
+    if row_key is None:
+        return True, "it records no round identity of this version to compare"
+    return True, _roster_problem(evidence, cards) or _cards_problem(row, cards, request)
 
 
 def round_decision(request: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                    cards: Mapping[str, Mapping[str, Any]], live_cards: Sequence[Mapping[str, Any]] = ()
                    ) -> dict[str, Any]:
     """Whether a Verify ``request`` creates a fresh round, reuses an active one or refuses, from facts read under the
-    board's creation lock: ``request`` (``workstream``, ``unit``, ``pr_number`` / ``branch``, ``head_sha``, ``build``
-    and its `round_identity` or ``None``), the Workstream's ``spawn_verify`` ``rows`` in append order, every Card
-    those rows name (``cards``: id -> ``status``, ``workstream``; archived included, absent when missing) and the
-    Workstream's unarchived Verify Cards (`_orphans`).
+    board's creation lock: ``request`` (``repo``, ``workstream``, ``unit``, ``pr_number`` / ``branch``,
+    ``base_branch``, ``head_sha``, ``build`` and its `round_identity` or ``None``), the Workstream's ``spawn_verify``
+    ``rows`` in append order, the actual facts of every Card those rows name (``cards``: id -> `card_facts`;
+    archived and completed included, absent when missing) and the Workstream's unarchived Verify Cards (`_orphans`).
 
     ``{"action": "reuse", "row": row}`` for the one unsuperseded row with the same identity key whose roster is
-    still unfinished (any Card neither done nor archived) and proven whole; ``{"action": "create"}`` when no such
-    round exists (retired, uncommitted, unrelated or unkeyed history never locks); ``{"action": "refuse", "why"}``
-    when it cannot be decided safely: two active matches, a contradictory or malformed matching roster, a live
-    unkeyed round at the same target, Unit and head, an orphaned matching Card, or a round of another Build."""
+    still unfinished (any Card neither done nor archived) and proven whole, each Card bound to this round's check,
+    Unit, target, head, panel, reviewer and Build; ``{"action": "create"}`` when no such round exists (retired,
+    uncommitted, unrelated or unkeyed history never locks); ``{"action": "refuse", "why"}`` when it cannot be
+    decided safely: two active matches, a contradictory or malformed matching roster, a Card whose own facts
+    contradict it, a live unkeyed (or older-version) round at the same target, Unit and head, an orphaned matching
+    Card, or a round of another Build."""
     identity = request.get("identity")
     key = identity.get("key") if isinstance(identity, Mapping) else None
     if key is None:
         return {"action": "create"}
-    workstream = str(request.get("workstream"))
     legacy = verification_key({k: request.get(k) for k in ("pr_number", "branch", "unit")}, request.get("head_sha"))
-    verdicts = [(row, *_row_verdict(row, key, legacy, cards, workstream)) for row in rows]
+    verdicts = [(row, *_row_verdict(row, key, legacy, cards, request)) for row in rows]
     for row, _, problem in verdicts:
         if problem is not None:
             return {"action": "refuse", "why": f"the active Verify round {row.get('id')} at this head cannot be "
@@ -657,6 +778,7 @@ __all__ = [
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "counted", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key", "ROUND_IDENTITY_FIELD", "round_decision", "round_identity",
+    "card_facts", "pinned_base_sha",
 ]
 
 

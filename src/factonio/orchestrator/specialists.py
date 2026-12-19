@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import shlex
 import sqlite3
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.config.specialists import (
     POLICY_KEY,
@@ -199,3 +199,14 @@ def subscribe_specialists(ctx: Mapping[str, Any], conn: Any, out: Mapping[str, A
     """Subscribe every created specialist Card (after its round committed): ``False`` when any subscription failed
     (the Card stays ``pending``)."""
     return all([_subscribe(ctx, conn, card) for card in out["specialist_cards"]])
+
+
+def subscribe_round_cards(ctx: Mapping[str, Any], conn: Any, builtin_ids: Sequence[Optional[str]],
+                          specialists: Optional[Mapping[str, Any]]) -> bool:
+    """Subscribe the caller's session to a committed round, fresh or reused: every built-in Card in order (each one,
+    even after one failed), then any specialist Cards (``specialists``: ``{"specialist_cards"}``, ``None`` with no
+    reviewer). ``False`` when any subscription failed."""
+    subscribed = all([facade().auto_subscribe_task(conn, i, session_id=ctx["session_id"]) for i in builtin_ids if i])
+    if specialists is not None:
+        subscribed = subscribe_specialists(ctx, conn, specialists) and subscribed
+    return bool(subscribed)

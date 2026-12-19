@@ -23,7 +23,7 @@ from ..trail import scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
-from ..verification.pause import ROUND_IDENTITY_FIELD
+from ..verification.pause import ROUND_IDENTITY_FIELD, pinned_base_sha
 from .common import (
     facade,
     has_design_artifacts,
@@ -58,7 +58,7 @@ from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
-from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_specialists
+from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_round_cards
 from .verify_reuse import active_round, request_identity
 
 
@@ -262,15 +262,10 @@ def specialist_round(ctx: dict[str, Any], conn: Any, plan: Optional[dict[str, An
     return None if plan is None else spawn_specialist_cards(ctx, conn, plan, create_verify_card)
 
 
-def specialist_result(ctx: dict[str, Any], conn: Any, out: Optional[dict[str, Any]], subscribed: bool
-                      ) -> dict[str, Any]:
-    """The result additions of the specialist Cards ``out``, subscribed once their round committed. ``subscribed``
-    (the built-in Cards' aggregate) turns ``False`` when any specialist subscription failed. With no reviewer only
-    ``subscribed`` is returned, so legacy keys stay byte-identical."""
-    if out is None:
-        return {"subscribed": bool(subscribed)}
-    subscribed = subscribe_specialists(ctx, conn, out) and subscribed
-    return {"specialists": out["specialists"], "specialist_cards": out["specialist_cards"], "subscribed": subscribed}
+def specialist_fields(out: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """The result additions of the specialist Cards ``out`` (none with no reviewer, so legacy keys stay
+    byte-identical)."""
+    return {} if out is None else {"specialists": out["specialists"], "specialist_cards": out["specialist_cards"]}
 
 
 @contextmanager
@@ -317,18 +312,16 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
                 **verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **fields, **diff_mode,
                 **({"specialists": sp["roster"]} if sp is not None else {}),
             })
-        # A list, not a generator: every card is subscribed even after one subscription fails.
-        subscribed = all([facade().auto_subscribe_task(conn, tid, session_id=ctx["session_id"]) for tid in (diff_id, bb_id) if tid])
-        sp_result = specialist_result(ctx, conn, sp, subscribed)
+        subscribed = subscribe_round_cards(ctx, conn, [diff_id, bb_id], sp)
     return {
         **base_result(ctx, "standard"),
         **verify_task_ids(diff_id, bb_id),
         **models,
-        "subscribed": bool(subscribed),
+        "subscribed": subscribed,
         "panel": None,
         **fields,
         **mode_result(mode),
-        **sp_result,
+        **specialist_fields(sp),
     }
 
 
@@ -403,13 +396,6 @@ def spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], memb
     }
 
 
-def panel_lane_subscribed(ctx: dict[str, Any], conn: Any, lane: Mapping[str, Any]) -> bool:
-    """Subscribe both Cards of a committed panel lane (each one, even after the first failed)."""
-    subscribed = facade().auto_subscribe_task(conn, lane["verify_code_task_id"], session_id=ctx["session_id"])
-    return bool(facade().auto_subscribe_task(conn, lane["verify_behavior_task_id"], session_id=ctx["session_id"])
-                and subscribed)
-
-
 def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optional[dict[str, Any]],
                        specialists: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """One Code Check + Behavior Check pair per panel member under a shared ``panel_id`` (rigor=high)."""
@@ -441,14 +427,12 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
                 ],
                 **({"specialists": sp["roster"]} if sp is not None else {}),
             })
-        # A list, not a generator: every lane is subscribed even after one subscription fails.
-        all_subscribed = all([panel_lane_subscribed(ctx, conn, lane) for lane in lanes])
-        sp_result = specialist_result(ctx, conn, sp, all_subscribed)
+        subscribed = subscribe_round_cards(ctx, conn, [lane[k] for lane in lanes for k in LANE_ID_KEYS], sp)
     return {
         **base_result(ctx, "high"),
         **verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),
         **models,
-        "subscribed": bool(all_subscribed),
+        "subscribed": subscribed,
         "panel": {
             "panel_id": panel_id,
             "vendors": list(panel["vendors"]),
@@ -458,7 +442,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
         },
         **fields,
         **mode_result(mode),
-        **sp_result,
+        **specialist_fields(sp),
     }
 
 
@@ -592,7 +576,7 @@ def spawn_verification_pair(
         require_linked_documents(ctx, behavior=receipt is None)
         ctx["round_identity"] = request_identity(ctx, rigor=effective_rigor, panel=panel, mode=mode, receipt=receipt,
                                                  plan=plan, base_branch=base, ci_policy=gate.get("gate_verify_on_ci"),
-                                                 has_ui=ui)
+                                                 has_ui=ui, base_sha=pinned_base_sha(gate.get("receipt")))
         res = active_round(ctx, base_result(ctx, effective_rigor), mode, panel) or (
             spawn_panel_verify(ctx, panel, mode, plan) if panel is not None else spawn_standard_verify(ctx, mode, receipt, plan))
         return mv_spawned(res, gate)

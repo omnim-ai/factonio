@@ -7,29 +7,30 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Mapping, Optional
 
-from ..config.config.specialists import brief_sha256
+from ..config.config.specialists import brief_sha256, model_selection
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     CardStateUnknown,
+    chunked_in_query,
     open_board,
     open_board_ro,
     preflight_card_creation,
 )
 from ..foundation.vocabulary import StateUnknown
+from ..metrics import load_card_parents
 from ..trail import query_decisions_in_append_order
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, parse_unit_slug
 from ..verification.pause import (
     TERMINAL_STATUSES,
+    card_facts,
     card_phase,
     round_decision,
     round_identity,
     round_lane_ids,
 )
-from .common import facade, phase_model_kwargs
-from .specialists import subscribe_specialists
+from .common import phase_model_kwargs
+from .specialists import subscribe_round_cards
 from .verify_cards import mode_result, verify_task_ids
-
-_ID_CHUNK = 500  # stays under SQLite's bound-parameter limit
 
 
 def _model(resolved: Mapping[str, Any]) -> dict[str, Any]:
@@ -40,35 +41,43 @@ def _model(resolved: Mapping[str, Any]) -> dict[str, Any]:
 def request_identity(ctx: Mapping[str, Any], *, rigor: str, panel: Optional[Mapping[str, Any]],
                      mode: Optional[Mapping[str, Any]], receipt: Optional[Mapping[str, Any]],
                      plan: Optional[Mapping[str, Any]], base_branch: Optional[str], ci_policy: Any,
-                     has_ui: Optional[bool]) -> Optional[dict[str, Any]]:
-    """`round_identity` of this request's resolved target and effective review plan (``None`` when unpinned)."""
+                     has_ui: Optional[bool], base_sha: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """`round_identity` of this request's resolved target (with the base revision ``base_sha`` its governing
+    Mechanical Verification evidence pins, `pinned_base_sha`) and effective review plan, including the specialist
+    policy revision and each reviewer's model selection (``None`` when unpinned)."""
     if panel is None:
         lanes = ["verify_code"] + (["verify_behavior"] if receipt is None else [])
         models = [_model(phase_model_kwargs("verify", ctx["slug"], subphase=lane)["resolved"]) for lane in lanes]
     else:
         models = [{"vendor": e.get("vendor"), **_model(e)} for e in panel["entries"]]
     reviewers = [{"id": e["reviewer"]["id"], "role": e["reviewer"]["role"],
-                  "brief_sha256": brief_sha256(e["reviewer"]["brief"]), "model": _model(e["model"]["resolved"])}
+                  "brief_sha256": brief_sha256(e["reviewer"]["brief"]), "model": _model(e["model"]["resolved"]),
+                  "model_selection": model_selection(e["reviewer"])}
                  for e in (plan or {}).get("entries") or ()]
     target = ctx["target_info"]
     return round_identity({
         "repo": ctx["full_repo"], "workstream": ctx["workstream"], "unit": ctx.get("unit"), "pr_number": ctx["pr"],
-        "branch": target["branch"], "base_branch": base_branch, "head_sha": target["head_sha"], "rigor": rigor,
+        "branch": target["branch"], "base_branch": base_branch, "base_sha": base_sha, "head_sha": target["head_sha"],
+        "rigor": rigor,
         "ci_policy": ci_policy, "has_ui": has_ui, "verification_mode": mode, "zero_scope": ctx["zero_scope"],
         "panel": panel is not None,
         "behavior": BEHAVIOR_CHECK_MODE_FULL if receipt is None else "mechanical_only", "models": models,
-        "specialists": reviewers,
+        "specialists": reviewers, "specialist_policy_revision": (plan or {}).get("policy_revision"),
     })
 
 
 def _cards(conn: sqlite3.Connection, ids: list[str]) -> dict[str, dict[str, Any]]:
-    found: dict[str, dict[str, Any]] = {}
-    for start in range(0, len(ids), _ID_CHUNK):
-        chunk = ids[start:start + _ID_CHUNK]
-        rows = conn.execute(f"SELECT id, status, {KANBAN_WORKSTREAM_COLUMN} AS workstream FROM tasks WHERE id IN "
-                            f"({','.join('?' for _ in chunk)})", chunk).fetchall()
-        found.update({str(r["id"]): {"status": r["status"], "workstream": r["workstream"]} for r in rows})
-    return found
+    """`card_facts` of every named Card that exists (completed and archived included), with its parents."""
+    if not ids:
+        return {}
+    links = load_card_parents(conn, ids, strict=True)
+    parent_ids = sorted({p for found in links.values() for p in found})
+    parents = {str(t["id"]): dict(t) for t in chunked_in_query(
+        conn, "SELECT id, idempotency_key, assignee FROM tasks WHERE id IN ({placeholders})", parent_ids)}
+    query = (f"SELECT id, status, {KANBAN_WORKSTREAM_COLUMN} AS workstream, title, skills, body FROM tasks "
+             f"WHERE id IN ({{placeholders}})")
+    return {str(t["id"]): card_facts(dict(t), [parents.get(p, {"id": p}) for p in links.get(str(t["id"]), ())])
+            for t in chunked_in_query(conn, query, ids)}
 
 
 def decide_round(ctx: Mapping[str, Any], identity: Optional[Mapping[str, Any]]) -> dict[str, Any]:
@@ -96,7 +105,8 @@ def decide_round(ctx: Mapping[str, Any], identity: Optional[Mapping[str, Any]]) 
         raise CardStateUnknown(f"the board kanban.db cannot be read to find an active Verify round ({exc})",
                                workstream) from None
     target = ctx["target_info"]
-    request = {"workstream": workstream, "unit": ctx.get("unit"), "pr_number": ctx["pr"], "branch": target["branch"],
+    request = {"repo": ctx["full_repo"], "workstream": workstream, "unit": ctx.get("unit"), "pr_number": ctx["pr"],
+               "branch": target["branch"], "base_branch": (identity or {}).get("base_branch"),
                "head_sha": target["head_sha"], "build": ctx.get("impl_card_id"), "identity": identity}
     decision = round_decision(request, rows, cards, live)
     if decision["action"] == "refuse":
@@ -137,9 +147,8 @@ def reused_round(ctx: Mapping[str, Any], base: dict[str, Any], row: Mapping[str,
     specialists = _specialists(evidence)
     specialist_cards = [r["card_id"] for r in (specialists or {}).get("reviewers", []) if r["card_id"]]
     with open_board(ctx["board"]) as conn:
-        subscribed = all([facade().auto_subscribe_task(conn, i, session_id=ctx["session_id"]) for i in builtins])
-        if specialists is not None:
-            subscribed = subscribe_specialists(ctx, conn, {"specialist_cards": specialist_cards}) and subscribed
+        subscribed = subscribe_round_cards(ctx, conn, builtins, None if specialists is None else
+                                           {"specialist_cards": specialist_cards})
     mechanical_only = evidence.get("blackbox_mode") != BEHAVIOR_CHECK_MODE_FULL and panel is None
     fields = {"blackbox_card_id": None if mechanical_only else behavior_id,
               "blackbox_mode": evidence.get("blackbox_mode") or BEHAVIOR_CHECK_MODE_FULL,
@@ -148,7 +157,7 @@ def reused_round(ctx: Mapping[str, Any], base: dict[str, Any], row: Mapping[str,
         **base,
         **verify_task_ids(code_id, behavior_id),
         "code_model": first.get("code_model"), "behavior_model": first.get("behavior_model"),
-        "subscribed": bool(subscribed),
+        "subscribed": subscribed,
         "panel": None if panel is None else {
             "panel_id": evidence.get("panel_id"), "vendors": list(evidence.get("vendors") or []),
             "source": evidence.get("panel_source"), "advisories": list(panel.get("advisories") or []),
