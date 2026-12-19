@@ -39,16 +39,31 @@ def _criterion_ok(entry: Any) -> bool:
 
 def deferred_kinds(metadata: Any) -> Optional[frozenset[str]]:
     """The kinds a Verdict's ``metadata`` defers: an empty set when ``deferred_criteria`` is absent; ``None`` (fail
-    closed) when the metadata is not a mapping or the value is not a list of exactly ``{"kind", "criterion"}`` objects
-    with a vocabulary ``kind`` and a non-blank, NUL-free ``criterion`` string."""
+    closed) when the metadata is not a mapping, the value is not a list of exactly ``{"kind", "criterion"}`` objects
+    with a vocabulary ``kind`` and a non-blank, NUL-free ``criterion`` string (explicit ``null`` included), or the
+    ``inconclusive_cause`` is ``deferred_criteria`` and nothing is deferred."""
     if not isinstance(metadata, Mapping):
         return None
+    cause = metadata.get(INCONCLUSIVE_CAUSE_FIELD) == INCONCLUSIVE_CAUSE_DEFERRED
     if DEFERRED_CRITERIA_FIELD not in metadata:
-        return frozenset()
+        return None if cause else frozenset()
     raw = metadata[DEFERRED_CRITERIA_FIELD]
-    if not isinstance(raw, list) or not all(_criterion_ok(e) for e in raw):
+    if not isinstance(raw, list) or not all(_criterion_ok(e) for e in raw) or (cause and not raw):
         return None
     return frozenset(e["kind"] for e in raw)
+
+
+def deferral_handoff_failures(metadata: Mapping[str, Any]) -> list[str]:
+    """Why a Behavior Check report's ``deferred_criteria`` cannot be handed off (`deferred_kinds` is ``None``), one
+    line naming the field and the expected shape; never a submitted value."""
+    if deferred_kinds(metadata) is not None:
+        return []
+    if deferred_kinds({k: v for k, v in metadata.items() if k != INCONCLUSIVE_CAUSE_FIELD}) is not None:
+        return [f"{INCONCLUSIVE_CAUSE_FIELD} {INCONCLUSIVE_CAUSE_DEFERRED} needs a non-empty {DEFERRED_CRITERIA_FIELD} "
+                "list naming each deferred criterion"]
+    return [f'{DEFERRED_CRITERIA_FIELD} must be a list of {{"kind", "criterion"}} objects with exactly those keys (kind '
+            f'{" | ".join(DEFERRED_CRITERIA_KINDS)}; criterion non-blank text without NUL), or omitted / an empty '
+            "list when nothing is deferred"]
 
 
 def _created_at(lane: Mapping[str, Any]) -> Optional[float]:

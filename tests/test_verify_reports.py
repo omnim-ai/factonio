@@ -266,6 +266,48 @@ class TestVerifyHandoffThroughTheHook(unittest.TestCase):
             self.assertIsNone(reject(beh_id, behs, "t_beh#1", "inconclusive"))
             self.assertEqual(reject(beh_id, behs, "t_beh#2", "inconclusive")["action"], "block")
 
+    def test_a_behavior_report_needs_well_formed_deferred_criteria_on_every_verdict_and_lane(self):
+        from factonio.verification import deferred_criteria as dc
+        from tests.test_verify_panel import TWO_VENDORS
+
+        good = [{"kind": "forge_checks", "criterion": "CI concludes success at the published head."}]
+        leak = "LEAKED-DEFERRAL"
+        bad = [None, leak, [leak], ["forge_review"], [{"kind": "forge_checks"}], [{**good[0], "extra": leak}],
+               [{"kind": leak, "criterion": "c"}], [{"kind": "forge_review", "criterion": " \t"}],
+               [{"kind": "forge_review", "criterion": f"{leak}\x00"}], [{"kind": "forge_review", "criterion": 3}],
+               {"kind": "forge_review", "criterion": leak}, [*good, None]]
+        found = {"pass": [], "reject": [{"rule": "r", "kind": "code", "severity": "blocking", **SYMPTOMS}],
+                 "inconclusive": [{"rule": "r", "kind": "scenario", "severity": "non-blocking", **SYMPTOMS}]}
+        shape = fl.verify_handoff_message(dc.deferral_handoff_failures({"deferred_criteria": None}))
+        cause = fl.verify_handoff_message(dc.deferral_handoff_failures({"inconclusive_cause": "deferred_criteria"}))
+        self.assertNotEqual(shape, cause)
+        for spawn in ({}, {"rigor": "high", "panel_models": TWO_VENDORS}):
+            with contextlib.ExitStack() as stack:
+                home = stack.enter_context(isolated_hermes_home())
+                hook = self._hook(stack)
+                _register(home)
+                _seed([card("t_b1", "build", 0)], {})
+                res = _spawn(**spawn)
+                lanes = [lane["verify_behavior_task_id"] for lane in res["panel"]["lanes"]] if spawn \
+                    else [res["verify_behavior_task_id"]]
+                for beh_id, (verdict, items) in [(b, v) for b in lanes for v in found.items()]:
+                    for value in bad:
+                        with self.subTest(spawn=bool(spawn), verdict=verdict, value=value):
+                            out = self._complete(hook, beh_id, meta(verdict, items, deferred_criteria=value))
+                            self.assertEqual(out, {"action": "block", "message": shape})
+                            self.assertNotIn(leak, out["message"])
+                    for value in ([], good):  # omitted, empty or well formed: accepted, and a corrected report passes
+                        self.assertIsNone(self._complete(hook, beh_id, meta(verdict, items, deferred_criteria=value)))
+                    self.assertIsNone(self._complete(hook, beh_id, meta(verdict, items)))
+                    deferral = {"inconclusive_cause": "deferred_criteria"}
+                    for missing in ({}, {"deferred_criteria": []}):
+                        self.assertEqual(self._complete(hook, beh_id, meta(verdict, items, **deferral, **missing)),
+                                         {"action": "block", "message": cause})
+                    self.assertIsNone(self._complete(hook, beh_id, meta(verdict, items, **deferral,
+                                                                        deferred_criteria=good)))
+                code_id = res["panel"]["lanes"][0]["verify_code_task_id"] if spawn else res["verify_code_task_id"]
+                self.assertIsNone(self._complete(hook, code_id, meta("pass", deferred_criteria=None)))  # Code Check
+
     def test_the_gate_fails_closed(self):
         with contextlib.ExitStack() as stack:
             stack.enter_context(isolated_hermes_home())

@@ -52,6 +52,7 @@ from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
     explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
+from .deferred_criteria import deferral_handoff_failures
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
 from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
@@ -921,11 +922,10 @@ def _repro_failures(n: int, item: Any) -> list[str]:
 
 def verify_handoff_failures(lane: str, prior: Optional[Mapping[str, tuple[str, str]]], metadata: Any, *,
                             repro_detail: bool = False) -> list[str]:
-    """Why a Code Check (``lane="code"``) or Behavior Check (``"behavior"``) Verdict cannot be handed off, one line per
-    failed check (``[]``: it can). ``prior`` is the Card's Prior findings stamp (`parse_prior_findings_stamp`);
-    ``repro_detail`` (`requires_repro_detail`) holds a Code Check Card to the ``repro_detail`` contract, an older Card
-    finishes under its original shape. Lines name fields, indexes and listed finding ids only, never a recorded
-    value."""
+    """Why a Code Check (``lane="code"``) or Behavior Check (``"behavior"``, `deferral_handoff_failures` too) Verdict
+    cannot be handed off, one line per failed check (``[]``: it can). ``prior``: the Card's Prior findings stamp
+    (`parse_prior_findings_stamp`); ``repro_detail`` (`requires_repro_detail`) holds a Code Check Card to that contract,
+    an older Card finishes under its original shape. Lines name fields, indexes and listed ids, never a recorded value."""
     meta = metadata if isinstance(metadata, Mapping) else {}
     failures = [] if isinstance(metadata, Mapping) else ["metadata must be a JSON object"]
     verdict = meta.get("verdict") if meta.get("verdict") in LANE_VERDICTS[lane] else None
@@ -938,7 +938,7 @@ def verify_handoff_failures(lane: str, prior: Optional[Mapping[str, tuple[str, s
     failures += [line for n, item in enumerate(findings, start=1) for line in _finding_failures(lane, n, item)]
     if repro_detail and lane == "code":
         failures += [line for n, item in enumerate(findings, start=1) for line in _repro_failures(n, item)]
-    failures += _coverage_failures(meta.get("coverage"))
+    failures += _coverage_failures(meta.get("coverage")) + (deferral_handoff_failures(meta) if lane == "behavior" else [])
     statuses, prior_failures = _reported_prior(meta.get("prior_findings"))
     failures += prior_failures + _prior_id_failures(prior, statuses)
     open_prior = {i: ks for i, ks in (prior or {}).items() if statuses.get(i) == "open"}
