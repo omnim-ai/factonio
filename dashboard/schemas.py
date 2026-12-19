@@ -23,6 +23,7 @@ __all__ = [
     "InsightsPerformance", "InsightsPerformanceResponse", "InsightsDetailGroup", "InsightsDetailContributor",
     "InsightsDetailResponse", "InsightsCallDistribution", "InsightsHookTiming", "InsightsContributorResponse",
     "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
+    "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
     "CountersignV2", "EarlierRunV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
@@ -486,6 +487,9 @@ if TYPE_CHECKING:
     from dashboard.schemas_history import (CardV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2,
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
+if TYPE_CHECKING:
+    from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueReasonV2, _check_dependencies
+with open(__file__.removesuffix("schemas.py") + "schemas_dependencies.py", encoding="utf-8") as _deps: exec(compile(_deps.read(), _deps.name, "exec"))  # the same way
 
 
 def _non_negative(value: Optional[int], field: str) -> None:
@@ -580,6 +584,7 @@ class _UnitFieldsV2(_Wire):
     featured_stage: UnitStageV2
     merge_state: MergeStateV2
     activity: UnitActivityV2; retry_summary: Optional[RetrySummaryV2] = None  # summary and detail alike; absent from an older backend
+    queue_reason: Optional[QueueReasonV2] = None  # a Queued Unit's served reason; absent from an older backend
 
     @model_validator(mode="after")
     def _merge_truth(self) -> "_UnitFieldsV2":
@@ -643,6 +648,7 @@ class _WorkstreamFieldsV2(_Wire):
     human_decision_count: Optional[int] = Field(ge=0)  # unsuperseded `GET /v2/trail?preset=human` rows of the ws
     framing_steps: list[FramingStepV2]  # exactly Define, then Design
     paused: Optional[bool]  # null: the pause state cannot be established (offer neither Pause nor Resume)
+    dependency_plan: Optional[DependencyPlanV2] = None  # null: no usable Task DAG or ambiguous matching; absent: older backend
 
     @model_validator(mode="after")
     def _workstream_consistent(self) -> "_WorkstreamFieldsV2":
@@ -652,6 +658,7 @@ class _WorkstreamFieldsV2(_Wire):
         _non_blank(self.title, "title")
         if [s.phase for s in self.framing_steps] != ["define", "design"]:
             raise ValueError("framing_steps must be the define and design steps, in order")
+        _check_dependencies(self.dependency_plan, getattr(self, "units", []))  # summary or detail units
         return self
 
 

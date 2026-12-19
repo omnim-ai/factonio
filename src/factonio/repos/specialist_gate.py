@@ -413,7 +413,9 @@ Gathered = tuple[Optional[str], bool, list[tuple[dict[str, Any], Any]], dict[str
 _TRAIL_UNREADABLE = "trail.db could not be read"
 # Private `specialist_reviews` key (never served): the recorded rounds an active owner countersign covers.
 SIGNED_ROUNDS = "_signed_round_ids"
+UNSHOWN_HISTORY = "_unshown_history"  # Private `landed_review` key: earlier rounds of a malformed recorded round.
 _KANBAN_UNREADABLE = "kanban.db could not be read"
+_MALFORMED_ROSTER = "the newest Verify round's specialist roster is malformed"
 
 
 def _card_ids(rounds: list[tuple[dict[str, Any], Any]]) -> list[str]:
@@ -421,9 +423,8 @@ def _card_ids(rounds: list[tuple[dict[str, Any], Any]]) -> list[str]:
 
 
 def _gathered(index: RepoRounds, rounds: list[tuple[dict[str, Any], Any]], cards: dict[str, Any]) -> Gathered:
-    if rounds and rounds[0][1] is None:
-        return "the newest Verify round's specialist roster is malformed", False, rounds, cards, []
-    return None, False, rounds, cards, index.countersigns_for(rounds)
+    error = _MALFORMED_ROSTER if rounds and rounds[0][1] is None else None  # earlier rounds keep their countersigns
+    return error, False, rounds, cards, index.countersigns_for(rounds)
 
 
 def _gather(entry: Mapping[str, Any], target: Target) -> Gathered:
@@ -568,11 +569,8 @@ def _landing_rows(entry: Mapping[str, Any], conn: Optional[sqlite3.Connection]) 
 
 
 def _landed_round(rounds: list[tuple[dict[str, Any], Any]], recorded: Mapping[str, Any]) -> Optional[int]:
-    """Position (newest first) of the rostered round the landing's ``recorded`` review names, else ``None``."""
-    for i, (row, roster) in enumerate(rounds):
-        if str(row["id"]) == recorded.get("round_id") and roster is not None:
-            return i
-    return None
+    """Position (newest first) of the round, rostered or malformed, the landing's ``recorded`` review names."""
+    return next((i for i, (row, _) in enumerate(rounds) if str(row["id"]) == recorded.get("round_id")), None)
 
 
 def _landing(target: Target, landings: Optional[list[dict[str, Any]]]) -> Mapping[str, Any]:
@@ -584,8 +582,8 @@ def _landing(target: Target, landings: Optional[list[dict[str, Any]]]) -> Mappin
 
 def _pinned_rounds(rounds: list[tuple[dict[str, Any], Any]], landing: Mapping[str, Any]
                    ) -> list[tuple[dict[str, Any], Any]]:
-    """The rounds a ``landing`` may read, newest first: its recorded round and the target's earlier rounds; none when
-    it recorded no review or its recorded round is missing, superseded or malformed."""
+    """The rounds a ``landing`` may read, newest first: its recorded round (even malformed: its earlier rounds keep
+    their retry history) and the target's earlier rounds; none when it recorded no review or that round is missing or superseded."""
     recorded = landing.get("specialist_review")
     at = _landed_round(rounds, recorded) if isinstance(recorded, Mapping) else None
     return [] if at is None else rounds[at:]
@@ -598,7 +596,8 @@ def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
     reviewed (a result arriving after landing included; its Cards bound only by the rounds `_pinned_rounds` keeps)
     and the earlier rounds in ``history``. A landing that recorded no review is ``not_recorded``: no round is inferred
     from its head, the current policy or a later round. A recorded round that is missing, superseded or malformed is
-    ``blocked``, never replaced by another round. Never a live head; never countersignable."""
+    ``blocked``, never replaced by another round (a malformed one's earlier rounds go only to the unserved
+    `UNSHOWN_HISTORY`, for retry history). Never a live head; never countersignable."""
     error, _, rounds, cards, _ = gathered
     error = error or (_TRAIL_UNREADABLE if landings is None else None)
     review: dict[str, Any] = {"state": "not_applicable", "reason": "no specialist reviewer is required",
@@ -610,20 +609,19 @@ def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
     recorded = landing.get("specialist_review")
     if not isinstance(recorded, Mapping):
         return {**review, "state": "not_recorded", "reason": NOT_RECORDED_REASON}
-    at = _landed_round(rounds, recorded)
-    if at is None:
-        return {**review, "state": "blocked", "reason": UNAVAILABLE_REASON}
+    at, repo = _landed_round(rounds, recorded), str(entry.get("repo") or "")
+    indexed = [(row, roster, len(rounds) - i) for i, (row, roster) in enumerate(rounds)]
+    history = [] if at is None else _history(repo, [r for r in indexed[at + 1:] if r[1] is not None], cards)
+    if at is None or rounds[at][1] is None:  # none shown in its place; retry history still marks the earlier rounds
+        return {**review, "state": "blocked", "reason": UNAVAILABLE_REASON, UNSHOWN_HISTORY: history}
     state = recorded.get("state")
     review.update(state=state if isinstance(state, str) else "blocked", reason=LANDED_REASON,
                   policy_revision=recorded.get("policy_revision"),
                   countersign_id=landing.get("specialist_countersign_decision_id"))
-    repo = str(entry.get("repo") or "")
-    indexed = [(row, roster, len(rounds) - i) for i, (row, roster) in enumerate(rounds)]
     row, roster, index = indexed[at]
     shown, decision = _recorded_decision(repo, indexed[at], cards)
     return {**review, "round": _round_view(row, roster, index), "failing_reviewer_ids": list(decision.failing),
-            "reviewers": [{**r, "action": None} for r in shown["reviewers"]],
-            "history": _history(repo, [r for r in indexed[at + 1:] if r[1] is not None], cards)}
+            "reviewers": [{**r, "action": None} for r in shown["reviewers"]], "history": history}
 
 
 def _recorded_decision(repo: str, indexed: tuple[dict[str, Any], dict[str, Any], int], cards: Mapping[str, Any]
@@ -642,7 +640,7 @@ def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) 
     """Ids of the target's recorded rounds whose own failing required set an active owner countersign covers at that
     round's head and base (`countersign_expectation` of `_recorded_decision`; a revoked countersign is inactive)."""
     error, _, rounds, cards, countersigns = gathered
-    if error is not None or not countersigns:
+    if error not in (None, _MALFORMED_ROSTER) or not countersigns:
         return []
     by_round: dict[str, list[Mapping[str, Any]]] = {}
     for cs in countersigns:
@@ -740,7 +738,7 @@ def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str
                                          if ro is not None], cards)}
     expected = countersign_expectation(entry, target, review, live_head=live_head, target_base=target_base)
     covering = covering_specialist_countersign_id(countersigns, expected) if expected is not None else None
-    if covering is not None:
+    if covering is not None and error is None:  # a countersign never clears or signs a review with an evidence error
         signed = specialist_gate(**facts, countersigned=True)
         review.update(state=signed.state, reason=signed.reason, countersign_id=covering)
     return review

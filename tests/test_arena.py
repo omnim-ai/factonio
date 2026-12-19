@@ -928,7 +928,7 @@ class TestArenaReasoningEffort(unittest.TestCase):
             props = _tools()["factonio_spawn_arena"]["schema"]["parameters"]["properties"]
             for schema in (props["candidate_models"]["items"], props["judge_model"]):
                 effort = schema["anyOf"][1]["properties"]["reasoning_effort"]
-                self.assertEqual((effort["type"], effort["enum"][0], effort["enum"][-1]), ("string", "none", "ultra"))
+                self.assertEqual((effort["type"], effort["enum"][0], effort["enum"][-1]), ("string", "none", "persistent"))
 
 
 class TestArenaToolsAndCli(unittest.TestCase):
