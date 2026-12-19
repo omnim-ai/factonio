@@ -874,6 +874,12 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-dep-node { padding: 2px 0 4px; }
 .fc2-dep-title { margin: 2px 0 1px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); overflow-wrap: anywhere; }
 .fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-why { justify-content: center; min-width: 24px; min-height: 24px; padding: 0 2px; margin-left: -2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); font-weight: 400; text-decoration-style: dotted; }
+/* Line 2 with Why? stays one 24 px row in a narrow pane (260 px, wide fallback fonts): tighter gaps, no forge ↗. */
+.fc2-rail .fc2-urow-sub:has(> .fc2-urow-meta > .fc2-urow-why) { container: fc2-why-line / inline-size; }
+@container fc2-why-line (max-width: 239.98px) {
+  .fc2-urow-meta { column-gap: 4px; }
+  .fc2-urow-pr > .fc2-urow-ext { display: none; }
+}
 .fc2-rws-units > .fc2-u[data-lit="true"] { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 7%, var(--fc2-rail-bg)); box-shadow: inset 3px 0 0 var(--fc2-ws-mark); }
 @media (prefers-reduced-motion: no-preference) { .fc2-rws-units > .fc2-u[data-lit="true"] { animation: fc2-lit 1.2s var(--fc2-ease); } }
 @keyframes fc2-lit { from { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 18%, var(--fc2-rail-bg)); } }

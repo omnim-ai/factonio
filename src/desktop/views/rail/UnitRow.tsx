@@ -47,13 +47,14 @@ function RightSlot({ unit }: { unit: UnitSummaryV2 }) {
   return unit.need ? <span className="fc2-urow-need" data-tone="warn"><Glyph key="g" kind="dia" label={null} />{'Needs you'}</span> : null
 }
 
-/** The change: a forge number as `#<n> ↗` opening its served URL outside the app; a local branch by name, no link. */
+/** The change: a forge number as `#<n> ↗` opening its served URL outside the app; a local branch by name, no link.
+ * A narrow line 2 with `Why?` drops the `↗` (its title still names the forge) so the line stays one 24 px row. */
 function ChangeRef({ ctx, change, title }: { ctx: PluginContext; change: ChangeV2; title: string }) {
   const name = typeof change.change_id === 'number' ? `#${change.change_id}` : String(change.change_id)
   const url = text(change.url)
   if (url === '') return <code className="fc2-mono fc2-urow-pr">{name}</code>
   return <button type="button" className="fc2-link fc2-mono fc2-urow-pr" data-action="open-change" title={`Open ${name} of ${title} on the forge`}
-    onClick={() => openExternalUrl(ctx, url)}>{`${name} \u2197`}</button>
+    onClick={() => openExternalUrl(ctx, url)}>{name}<span key="x" className="fc2-urow-ext">{' \u2197'}</span></button>
 }
 
 const DAY = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' })
