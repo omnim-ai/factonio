@@ -97,13 +97,7 @@ export function dependenciesScene(scene) {
   const list = railList('session', DEP_LISTS[scene]());
   const details = Object.fromEntries(list.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w)]));
   const inbox = railInbox('session', []);
-  const answer = (route, query = '') => {
-    const q = new URLSearchParams(query);
-    if (route === '/v2/workstreams') return q.has('status') ? railList('global', []) : (q.get('scope') === 'session' ? list : { ...list, scope: 'global' });
-    if (route === '/v2/inbox') return q.get('scope') === 'session' ? inbox : { ...inbox, scope: 'global' };
-    if (route === '/v2/trail' && !q.has('unit')) return { ...RAIL_TRAIL, items: RAIL_TRAIL.items.map(i => ({ ...i, workstream: q.get('workstream') })) };
-    return details[route];
-  };
+  const answer = (route, query = '') => sceneRoute(route, query, { list: rescoped(list), details, inbox: rescoped(inbox), trail: RAIL_TRAIL });
   return { answer, stored: { 'rail.disclosure': [], 'rail.filter': 'all' }, open: scene === 'dependencies-open' || scene === 'dependencies-stress' };
 }
 /** A rendered rail's dependency findings: clipped new text (`wide:`), a line 2 with a Queued reason control taller than

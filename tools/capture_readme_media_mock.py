@@ -496,6 +496,24 @@ export const railInbox = (scope, items, outside = 0) => {
   return { scope, version: `ri-${items.length}`, items, summary: { need_you_count: need.length, running_count: 0, audit_count: 0, preview: need.slice(0, 5).map(i => ({ kind: i.kind, title: i.title })),
     outside_need_you_count: scope === 'session' ? outside : null, maintenance_count: items.filter(i => i.lane === 'maintenance').length } };
 };
+/** A session payload read at `scope`: itself for `session`, else the same payload marked with that scope. */
+const rescoped = (payload) => (scope) => (scope === 'session' ? payload : { ...payload, scope });
+/**
+ * The one list-and-detail routing of the QA scenes' `__fcV2Scene` answers. `/v2/workstreams` with any `status` param
+ * is the empty global list, else `list(scope)`; an exact `/v2/workstreams/{ws}` path is its entry in `details` (keyed
+ * by path). Given, `inbox(scope)` answers `/v2/inbox`, `taxonomy` `/v2/meta/taxonomy`, and `trail` a `/v2/trail`
+ * without a `unit`, its items moved to the queried Workstream. `scope` is `session` for `scope=session`, else `global`.
+ * Undefined for anything else (the page's fallbacks answer).
+ */
+function sceneRoute(route, query, { list, details, inbox = null, taxonomy = null, trail = null }) {
+  const q = new URLSearchParams(query);
+  const scope = q.get('scope') === 'session' ? 'session' : 'global';
+  if (route === '/v2/workstreams') return q.has('status') ? railList('global', []) : list(scope);
+  if (route === '/v2/inbox' && inbox !== null) return inbox(scope);
+  if (route === '/v2/meta/taxonomy' && taxonomy !== null) return taxonomy;
+  if (route === '/v2/trail' && trail !== null && !q.has('unit')) return { ...trail, items: trail.items.map(i => ({ ...i, workstream: q.get('workstream') })) };
+  return Object.hasOwn(details, route) ? details[route] : undefined;
+}
 const RW_UI = 'omnim-ai-factonio-ui-v2-w2';
 const RW_PILL = 'omnim-ai-factonio-status-pill';
 const RW_CHK = 'omnim-ai-factonio-checkout-retry';

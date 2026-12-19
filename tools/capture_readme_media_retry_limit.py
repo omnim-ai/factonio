@@ -209,7 +209,6 @@ export function retryLimitScene(scene, page = 'sidebar') {
   let decided = false;
   let state = rlState(name, decided);
   const answer = (route, query = '') => {
-    const q = new URLSearchParams(query);
     if (route === '/retry-decision') {
       if (!['owner', 'decide', 'older'].includes(name) || decided) return Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'A decision is already recorded on this Retry assessment.' } } });
       decided = true;
@@ -220,10 +219,7 @@ export function retryLimitScene(scene, page = 'sidebar') {
         ? { ...base, choice: 'spec_conflict', notified: false, message: "Decision recorded, but Factonio could not wake the Workstream's session: tell the Workstream's session to continue." }
         : { ...base, notified: true, message: "Decision recorded. The Workstream's session was asked to continue with it." };
     }
-    if (route === '/v2/meta/taxonomy') return RL_TAXONOMY;
-    if (route === '/v2/workstreams') return q.has('status') ? railList('global', []) : state.list;
-    if (route === '/v2/inbox') return q.get('scope') === 'session' ? state.inbox : { ...state.inbox, scope: 'global' };
-    return state.details[route];
+    return sceneRoute(route, query, { list: () => state.list, details: state.details, inbox: rescoped(state.inbox), taxonomy: RL_TAXONOMY });
   };
   return { answer, page, href: `?tab=work&ws=${RL_INSIGHTS}&unit=${encodeURIComponent('pr:571')}`, stored: { 'rail.disclosure': [], 'rail.filter': 'all' } };
 }
