@@ -65,7 +65,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 3. On pass, present a Human Handoff (Ketchup) (`pr_title`, `pr_body`, `head_sha`, diff stat, Verdicts): `publish` or `hold`?
 4. Only after explicit user approval, call `factonio_publish_change(repo, branch, expected_head_sha=..., title=<pr_title>, body=<pr_body>, base_branch=...)`; never on silence.
 5. Then CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).
-6. **Merge Gate criteria** (`forge_checks`, `forge_review`) defer by rule (`deferred_criteria`): no `run_hint`. On a deferral-only `inconclusive` (`inconclusive_cause`), amend the acceptance contract (reference), re-verify the same SHA. Never archive a `reject` / `inconclusive` Verify card to unblock publishing, or the newer of two same-head rounds.
+6. **Merge Gate criteria** (`forge_checks`, `forge_review`) defer by rule (`deferred_criteria`): no `run_hint`. On a deferral-only `inconclusive` (`inconclusive_cause`), amend the acceptance contract (reference), re-verify the same SHA. Never archive a `reject` / `inconclusive` Verify card to unblock publishing.
 
 ### 5. Merge Gate
 
