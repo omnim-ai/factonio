@@ -343,11 +343,9 @@ def valid_grant(record: Any) -> bool:
 
 
 def entry_grants(entry: Any) -> Optional[list[dict[str, Any]]]:
-    """The grants of one Repository key in grant order (``[]`` when absent): a v1 record is a singleton grant, a v2
-    entry is exactly ``{"grants": [...]}``. None when malformed, inconsistent or pinning a (digest, commit) twice:
+    """The grants of one present Repository entry in grant order: a v1 record is a singleton grant, a v2 entry is
+    exactly ``{"grants": [...]}``. None when malformed (including an explicit ``null``), inconsistent or pinning a (digest, commit) twice:
     such an entry confers no trust and is never overwritten."""
-    if entry is None:
-        return []
     if isinstance(entry, dict) and "grants" not in entry:
         return [dict(entry)] if valid_grant(entry) else None
     grants = entry.get("grants") if isinstance(entry, dict) and set(entry) == {"grants"} else None
@@ -369,14 +367,17 @@ def grant_digests(grants: Iterable[dict[str, Any]]) -> list[str]:
     return sorted({str(g["digest"]) for g in grants})
 
 
-def plan_grant(grants: list[dict[str, Any]], record: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
-    """``(approval_change, resulting grants)`` of granting ``record``: ``added`` (new digest), ``extended`` (a new
-    explicit commit of an approved digest) or ``unchanged`` (already granted; a live approval of an approved digest
-    pins nothing new). A grant never replaces another."""
+def plan_grant(grants: list[dict[str, Any]], record: dict[str, Any]
+               ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    """``(approval_change, resulting grants, persisted grant)`` of granting ``record``: ``added`` (new digest),
+    ``extended`` (a new explicit commit of an approved digest) or ``unchanged`` (already granted; a live approval of
+    an approved digest pins nothing new). A grant never replaces another; the persisted grant is ``record`` when
+    appended, else the existing grant it duplicates (the pinned commit, or `select_grant` of a live approval)."""
     same = [g for g in grants if g["digest"] == record["digest"]]
-    if same and (record.get("commit") is None or any(g.get("commit") == record["commit"] for g in same)):
-        return "unchanged", grants
-    return ("extended" if same else "added"), [*grants, record]
+    pinned = [g for g in same if g.get("commit") == record["commit"]] if record.get("commit") is not None else same
+    if pinned:
+        return "unchanged", grants, pinned[-1]
+    return ("extended" if same else "added"), [*grants, record], record
 
 
 NOT_A_REGISTERED_WORKTREE = "not a Worktree of a registered Repository"
@@ -492,8 +493,9 @@ def _load_store(*, strict: bool, raise_unreadable: bool = False) -> dict[str, An
             raise ValueError(f"{APPROVALS_FILE} is unreadable or corrupt ({type(exc).__name__}); fix or remove it "
                              "and re-approve") from exc
         return {}
-    version = data.get("store_version") if isinstance(data, dict) else None
-    if version is not None and not (type(version) is int and 1 <= version <= STORE_VERSION):
+    # An absent store_version is a v1 store; an explicit null is unsupported, never read as absent.
+    version = data.get("store_version", 1) if isinstance(data, dict) else 1
+    if not (type(version) is int and 1 <= version <= STORE_VERSION):
         if strict:
             raise ValueError(f"{APPROVALS_FILE} has an unsupported store_version; nothing was written")
         return {}
@@ -526,7 +528,8 @@ def _write_store(approvals: dict[str, Any]) -> None:
 def load_approval_grants(approval_key: str) -> list[dict[str, Any]]:
     """Every valid grant of ``approval_key`` in grant order (read-only; ``[]`` when absent, malformed or the store is
     unreadable)."""
-    return entry_grants(_load_store(strict=False).get(approval_key)) or []
+    approvals = _load_store(strict=False)
+    return (entry_grants(approvals[approval_key]) if approval_key in approvals else None) or []
 
 
 def load_approval_record(approval_key: str, digest: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -724,25 +727,28 @@ def _validate_approve_args(actor: Any, revoke: bool, ref: Any, expected_digest: 
 def _store_approval(approval_key: str, record: Optional[dict[str, Any]]) -> dict[str, Any]:
     """Under the store lock, merge ``record`` into the latest grants of ``approval_key`` (`plan_grant`) or, with
     ``record`` None, clear all of them; only that key is written, and only when it changes. Returns
-    ``{approval_change, previous_digest, approved_digests, revoked_digests}``; a malformed key is refused."""
+    ``{approval_change, previous_digest, approved_digests, revoked_digests}`` plus, for a grant, the persisted grant's
+    ``approved_at``; a malformed (or explicit ``null``) key is refused."""
     with approval_store_lock():
         approvals = _load_store(strict=True)
-        grants = entry_grants(approvals.get(approval_key))
+        grants = entry_grants(approvals[approval_key]) if approval_key in approvals else []
         if grants is None:
             raise ValueError(f"{APPROVALS_FILE} holds a corrupt or unsupported approval for {approval_key}; fix or "
                              "remove it and re-approve (nothing was written)")
         result: list[dict[str, Any]] = []
+        provenance: dict[str, Any] = {}
         if record is None:
             change = "revoked" if grants else "unchanged"
             approvals.pop(approval_key, None)
         else:
-            change, result = plan_grant(grants, record)
+            change, result, persisted = plan_grant(grants, record)
             approvals[approval_key] = {"grants": result}
+            provenance = {"approved_at": persisted.get("approved_at")}
         if change != "unchanged":
             _write_store(approvals)
     return {"approval_change": change, "previous_digest": grants[-1]["digest"] if grants else None,
             "approved_digests": grant_digests(result),
-            "revoked_digests": grant_digests(grants) if record is None else []}
+            "revoked_digests": grant_digests(grants) if record is None else [], **provenance}
 
 
 def _refuse_linked_worktree(repo_spec: Any, path: Path, key: str) -> None:
@@ -779,8 +785,7 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
     record = {"digest": digest, "commands": commands, "approved_at": _now_iso(), "actor": actor, "ref": ref,
               "commit": commit}
     change = _store_approval(key, record)
-    return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest,
-            "approved_at": record["approved_at"], **change}
+    return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest, **change}
 
 
 def get_harness_approval_status(repo_spec: str) -> dict[str, Any]:
