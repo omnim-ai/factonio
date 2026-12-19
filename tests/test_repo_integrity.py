@@ -1,6 +1,6 @@
 """In-process tests for tools/check_repo_integrity.py manifest, skill-frontmatter, ARCHITECTURE.md, entrypoint and
-generated-API-type and watermark checks, and for tools/generate_arch_map.py, tools/generate_api_types.py and
-tools/generate_watermark.py on temp fixtures."""
+generated-API-type and watermark checks, and for tools/generate_arch_map.py, tools/generate_api_types.py,
+tools/generate_watermark.py and tools/pr_changed_files.py (with the workflow path gates using it) on temp fixtures."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
+from tests._repo_fixtures import _commit, _git, _git_env
+
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 sys.path.insert(0, str(PLUGIN_ROOT / "tools"))
@@ -29,6 +31,7 @@ try:
     import generate_api_types as apitypes
     import generate_arch_map as archmap
     import generate_watermark as watermark
+    import pr_changed_files as prfiles
 finally:
     sys.path.pop(0)
 
@@ -1341,6 +1344,80 @@ class TestDescriptorChmodRecovery(unittest.TestCase):
         st = self.locked.lstat()
         owner_rwx(self.fd, "locked", (st.st_dev, st.st_ino))
         self.assertEqual(self.modes(), (0o700, 0))
+
+
+class TestPrChangedFiles(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(_git_env())
+        self.repo = Path(tmp.name).resolve()
+        _git(self.repo, "init", "-q", "-b", "main")
+        self.stale_base = _commit(self.repo, {"README.md": "r\n", "desktop/plugin.js": "a\n"}, "base")
+        _git(self.repo, "checkout", "-q", "-b", "pr")
+        self.pr_head = _commit(self.repo, {"src/factonio/x.py": "x = 1\n"}, "pr change")
+        _git(self.repo, "checkout", "-q", "main")
+        self.main_tip = _commit(self.repo, {"desktop/plugin.js": "b\n", "src/desktop/a.tsx": "a\n"}, "main only")
+        # The synthetic refs/pull/N/merge checkout: the PR head merged onto the current base tip.
+        _git(self.repo, "merge", "-q", "--no-ff", "-m", "merge pr", self.pr_head)
+        self.merge = _git(self.repo, "rev-parse", "HEAD")
+
+    def changed(self, base: str, head: str) -> list[str]:
+        return prfiles.pr_changed_files(self.repo, base, head)
+
+    def test_stale_base_excludes_base_branch_only_files(self) -> None:
+        # The retired `git diff BASE...HEAD` on the merge checkout attributes main's own Desktop commit to the PR.
+        old = _git(self.repo, "diff", "--name-only", f"{self.stale_base}...{self.merge}").splitlines()
+        self.assertIn("desktop/plugin.js", old)
+        self.assertEqual(self.changed(self.stale_base, self.pr_head), ["src/factonio/x.py"])
+
+    def test_up_to_date_base_gives_the_same_files(self) -> None:
+        self.assertEqual(self.changed(self.main_tip, self.pr_head), ["src/factonio/x.py"])
+
+    def test_pr_desktop_change_and_both_rename_paths_still_count(self) -> None:
+        _git(self.repo, "checkout", "-q", "pr")
+        _git(self.repo, "mv", "desktop/plugin.js", "desktop/renamed.js")
+        head = _commit(self.repo, {"docs/images/a.png": "p"}, "pr touches desktop")
+        self.assertEqual(self.changed(self.stale_base, head),
+                         ["desktop/plugin.js", "desktop/renamed.js", "docs/images/a.png", "src/factonio/x.py"])
+
+    def test_cli_prints_one_path_per_line_and_fails_closed(self) -> None:
+        out = io.StringIO()
+        with mock.patch.object(prfiles.Path, "cwd", return_value=self.repo), contextlib.redirect_stdout(out):
+            self.assertEqual(prfiles.main([self.stale_base, self.pr_head]), 0)
+        self.assertEqual(out.getvalue(), "src/factonio/x.py\n")
+        with mock.patch.object(prfiles.Path, "cwd", return_value=self.repo), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(prfiles.main(["deadbeef" * 5, self.pr_head]), 2)
+            self.assertEqual(prfiles.main(["--output=x", self.pr_head]), 2)
+            self.assertEqual(prfiles.main(["", self.pr_head]), 2)
+            self.assertEqual(prfiles.main([self.pr_head]), 2)
+        self.assertIn("pr_changed_files:", err.getvalue())
+
+    def test_newline_in_a_path_fails_closed(self) -> None:
+        _git(self.repo, "checkout", "-q", "pr")
+        head = _commit(self.repo, {"evil\nname.py": "e"}, "newline path")
+        with self.assertRaisesRegex(prfiles.ChangedFilesError, "newline"):
+            self.changed(self.stale_base, head)
+
+
+class TestWorkflowPathGatesUsePrChangedFiles(unittest.TestCase):
+    STEPS = {
+        "ci.yml": "Verify docs/images updated or no-visual-change label set",
+        "architecture.yml": "Verify ARCHITECTURE.md updated or no-arch-change label set",
+    }
+
+    def test_each_pr_path_gate_diffs_the_pr_head_not_the_merge_checkout(self) -> None:
+        for name, step in self.STEPS.items():
+            text = (PLUGIN_ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            body = text.split(f"- name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+            with self.subTest(workflow=name):
+                self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}", body)
+                self.assertIn('changed=$(python3 tools/pr_changed_files.py "$BASE" "$HEAD_SHA")', body)
+                self.assertIsNone(re.search(r"\.\.\.HEAD\b|git diff", body))
+        arch = (PLUGIN_ROOT / ".github/workflows/architecture.yml").read_text(encoding="utf-8")
+        self.assertIn('git show "$HEAD_SHA:tests/test_architecture_invariants.py" > "$head_src"', arch)
+        self.assertIn('python3 - "$base_src" "$head_src"', arch)
 
 
 if __name__ == "__main__":

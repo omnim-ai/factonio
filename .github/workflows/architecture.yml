@@ -77,19 +77,22 @@ jobs:
       - name: Verify ARCHITECTURE.md updated or no-arch-change label set
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          changed=$(git diff --name-only "$BASE...HEAD")
+          changed=$(python3 tools/pr_changed_files.py "$BASE" "$HEAD_SHA")
           trigger=""
           if grep -qE '^(plugin\.yaml|__init__\.py|src/factonio/__init__\.py|dashboard/plugin_api\.py|src/factonio/foundation/(ports|registries|store_kanban)\.py|src/factonio/(trail|summaries)/store\.py|src/desktop/index\.tsx|\.dependency-cruiser\.cjs)$' <<<"$changed"; then
             trigger="a C4 Level 2 container, store or seam file changed"
           elif grep -qxF 'tests/test_architecture_invariants.py' <<<"$changed"; then
             base_src="$RUNNER_TEMP/arch-invariants-base.py"
-            git show "$BASE:tests/test_architecture_invariants.py" > "$base_src" 2>/dev/null || : > "$base_src"
+            head_src="$RUNNER_TEMP/arch-invariants-head.py"
+            git show "$(git merge-base "$BASE" "$HEAD_SHA"):tests/test_architecture_invariants.py" > "$base_src" 2>/dev/null || : > "$base_src"
+            git show "$HEAD_SHA:tests/test_architecture_invariants.py" > "$head_src"
             # Exit 0 only when the AST of every top-level LAYER_ORDER / MODULE_LAYERS binding is unchanged, so
             # formatting-only or unrelated test edits never trigger; any parse failure counts as a change.
-            if ! python3 - "$base_src" tests/test_architecture_invariants.py <<'PY'
+            if ! python3 - "$base_src" "$head_src" <<'PY'
           import ast, sys
 
           def layer_spec(path):
