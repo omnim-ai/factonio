@@ -4,9 +4,9 @@
 Pure stdlib (Python 3.12+). Runs each ``tests/test_*.py`` module in its own subprocess across a
 bounded worker pool, scheduling the slowest targets first so wall-clock time approaches the
 critical-path target instead of the serial sum. The oversized modules in ``_EXPAND_MODULES`` are
-split into one ``tests.<mod>.<TestCase>`` target per class (via ``unittest.TestLoader`` in one
-clean-room subprocess), falling back to the whole module whenever the split cannot be proven to
-cover exactly the same tests; with ``--shard`` any such fallback is an error (exit 2) instead, so every
+split into one ``tests.<mod>.<TestCase>`` target per class, or per method for an ``_EXPAND_CLASSES``
+class (via ``unittest.TestLoader`` in one clean-room subprocess), falling back to the whole module (or
+class) whenever the split cannot be proven to cover exactly the same tests; with ``--shard`` any such fallback is an error (exit 2) instead, so every
 shard partitions the identical target list. ``--shard I/N`` balances the measured seconds of ``tools/test_durations.json``
 over the N shards (greedy longest-first); refresh it from the CI shard logs' ``-v`` lines when they drift.
 
@@ -78,6 +78,12 @@ _EXPAND_MODULES: frozenset[str] = frozenset({
 # shortcut: listed and timed before PR #624 adds the module, so main's plan applies to #624's merge ref;
 # drop this set (keep the _EXPAND_MODULES entry) once tests/test_absorbed_stack.py lands on main.
 _PENDING_MODULES: frozenset[str] = frozenset({"tests.test_absorbed_stack"})
+# Classes of a split module too slow for one target; split per test method instead.
+_EXPAND_CLASSES: frozenset[str] = frozenset({
+    "tests.test_absorbed_stack.TestAttribution",
+    # Only one method launches Chromium; the affected-base filter skips it and keeps the static checks.
+    "tests.test_desktop_plugin.TestCaptureStaticTargets",
+})
 
 # Keep proposal, strict-bound, codec and restart checks in everyday discovery.
 _FULL_ONLY = frozenset({
@@ -103,12 +109,14 @@ _EXPAND_TIMEOUT_S = 120
 _NPX_PACKAGES: tuple[str, ...] = ("@informalsystems/quint@0.35.0", "jscpd@4.0.5")
 _NPX_WARM_TIMEOUT_S = 600
 
-# Runs inside the clean-room subprocess: argv = [out_json_path, json_module_list]. A module maps to
-# its per-class targets, or to a reason string (run whole) when it defines load_tests, has no classes,
-# fails to import/load, or its class counts do not sum to loadTestsFromModule's count.
+# Runs inside the clean-room subprocess: argv = [out_json_path, json_module_list, json_method_split_classes].
+# A module maps to its per-class targets (per-method for a listed class whose method names match its test
+# count, else the class stays whole), or to a reason string (run whole) when it defines load_tests, has no
+# classes, fails to import/load, or its target counts do not sum to loadTestsFromModule's count.
 _EXPAND_SCRIPT = """
 import importlib, json, sys, unittest
 loader = unittest.TestLoader()
+by_method = set(json.loads(sys.argv[3]))
 def expand(name):
     mod = importlib.import_module(name)
     if callable(getattr(mod, "load_tests", None)):
@@ -121,9 +129,9 @@ def expand(name):
             seen.add(obj)
             cnt = loader.loadTestsFromTestCase(obj).countTestCases()
             target = name + "." + attr
-            if target == "tests.test_desktop_plugin.TestCaptureStaticTargets":
-                # Only one method launches Chromium; preserve the static checks.
-                out.extend([target + "." + method, 1] for method in loader.getTestCaseNames(obj))
+            methods = loader.getTestCaseNames(obj) if target in by_method else []
+            if methods and len(methods) == cnt:
+                out.extend([target + "." + method, 1] for method in methods)
             elif cnt > 0:
                 out.append([target, cnt])
     if full <= 0 or not out:
@@ -316,8 +324,9 @@ def _load_expansion(root: Path, modules: list[str], python_exe: str) -> tuple[ob
     with tempfile.TemporaryDirectory(prefix="factonio-test-expand-") as tmp:
         out_path = Path(tmp) / "expansion.json"
         try:
+            classes = json.dumps(sorted(_EXPAND_CLASSES))
             proc = subprocess.run(
-                [python_exe, "-c", _EXPAND_SCRIPT, str(out_path), json.dumps(modules)],
+                [python_exe, "-c", _EXPAND_SCRIPT, str(out_path), json.dumps(modules), classes],
                 cwd=str(root), env=_build_env(root), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_EXPAND_TIMEOUT_S, check=False,
             )
