@@ -19,8 +19,10 @@ from ..verification.land_gate import VerifyOutcome
 
 @dataclass(frozen=True)
 class ParentLanding:
-    """The confirmed parent landing: its gated, landed full ``head_sha`` from ``head_branch`` onto ``base_branch``,
-    the forge's ``merged_at`` and ``verified_head_sha`` (the head its own Verify passed at exactly, else ``None``)."""
+    """The confirmed parent landing in the registered ``repo``: its gated, landed full ``head_sha`` from
+    ``head_branch`` onto ``base_branch``, the forge's ``merged_at`` and ``verified_head_sha`` (the head its own Verify
+    passed at exactly, else ``None``), and the repository its head branch lives in as its forge attested it
+    (``head_repository``, ``is_cross_repository``; ``None``: unknown)."""
 
     change_id: Any
     head_branch: Any
@@ -29,6 +31,9 @@ class ParentLanding:
     default_branch: Any
     merged_at: Any
     verified_head_sha: Any
+    repo: Any = None
+    head_repository: Any = None
+    is_cross_repository: Any = None
 
 
 def forge_instant(value: Any) -> Optional[datetime]:
@@ -58,11 +63,13 @@ def exact_verified_head(outcome: VerifyOutcome, *, countersigned: bool, head_sha
 @dataclass(frozen=True)
 class IdentityRecord:
     """One recorded identity claim about a Change, exactly as recorded (``None`` / ``""``: not recorded): a Build
-    run's handoff or one publication row, with its repository, Change numbers and raw Change URLs."""
+    run's handoff or one publication row, with its repository, Change numbers and raw Change URLs. ``unreadable``: a
+    recorded handoff that cannot be read, so its claim is unknown."""
 
     repo: Any
     numbers: tuple[Any, ...]
     urls: tuple[Any, ...]
+    unreadable: bool = False
 
 
 # Any URL that reads as a Change of some repository path on any scheme, host or forge, in any letter case: only to
@@ -97,6 +104,8 @@ def identity_refusal(canonical_url: Optional[str], repo: str, number: int,
     ``number`` and each URL exactly ``canonical_url`` (the registered forge's URL of that Change; with none, any
     recorded URL refuses): one conflicting or unreadable item refuses, whatever its order or age."""
     for record in records:
+        if record.unreadable:
+            return "a record cannot be read"
         if _recorded(record.repo) and record.repo != repo:
             return "a record names another repository"
         if any(_recorded(n) and not (_number(n) and n == number) for n in record.numbers):
@@ -124,6 +133,9 @@ def parent_refusal(parent: ParentLanding) -> Optional[str]:
         return "the parent did not land on the default branch"
     if not _branch(parent.head_branch) or parent.head_branch == parent.default_branch:
         return "the parent's head branch is unknown"
+    if parent.is_cross_repository is not False or not isinstance(parent.repo, str) or not parent.repo \
+            or not isinstance(parent.head_repository, str) or parent.head_repository.lower() != parent.repo.lower():
+        return "the parent's head branch is not in the registered repository"
     if forge_instant(parent.merged_at) is None:
         return "the parent's merge time is unknown"
     return None

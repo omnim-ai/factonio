@@ -386,6 +386,8 @@ def _merge_base_result(
         "url": gate["url"],
         "head_sha": gate["head_sha"],
         "head_branch": gate.get("head_branch"),
+        "head_repository": gate.get("head_repository"),
+        "is_cross_repository": gate.get("is_cross_repository"),
         "method": method,
         "base_branch": gate.get("base_branch"),
         "default_branch": gate.get("default_branch"),
@@ -749,7 +751,8 @@ def _land_via_forge(
         repo_spec, entry, cid, verified_head_sha=sha, check_trunk_drift=check_trunk_drift, fetch=fetch, remote="origin",
         merge_pinned=True, source="land_change", raw_conclusions=True))
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"),
-               head_branch=gate.get("head_branch"), default_branch=gate.get("default_branch"))
+               head_branch=gate.get("head_branch"), default_branch=gate.get("default_branch"),
+               head_repository=gate.get("head_repository"), is_cross_repository=gate.get("is_cross_repository"))
     local = forge == "local"
     if local and str(cid) == gate.get("base_branch"):  # before the MERGED shortcut, which would skip this refusal
         return _refusal(res, f"cannot land {cid!r} onto itself")

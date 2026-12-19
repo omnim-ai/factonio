@@ -270,13 +270,33 @@ class _Stack:
         return result.json()
 
 
+# Recorded run metadata that cannot be read as a handoff object, and blank metadata that records nothing.
+_UNREADABLE = {"truncated JSON": '{"repo": "acme/sample", "pr_number": 7', "an array": "[7]",
+               "a JSON string": '"acme/sample#7"', "a JSON number": "7"}
+_BLANK = {"none": None, "empty": "", "whitespace": "  ", "empty object": "{}"}
+
+
+def _add_run(task_id: str, metadata: Optional[str], *, older: bool) -> None:
+    """Record one more run of ``task_id`` with raw ``metadata``, before (``older``) or after every existing run."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        rid = conn.execute("SELECT MIN(id) - 1 FROM task_runs").fetchone()[0] if older else None
+        conn.execute("INSERT INTO task_runs (id, task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                     "VALUES (?, ?, 'factonio', 'done', 1, 1, 'completed', ?)", (rid, task_id, metadata))
+        conn.commit()
+
+
 class _Case(unittest.TestCase):
     def run_stack(self, home: Path, *, setup: Optional[Callable[[_Stack], Any]] = None, follow_up: bool = True,
+                  seeded: Optional[Callable[[dict[str, str]], Any]] = None,
                   **seed: Any) -> tuple[_Stack, int, dict[str, Any]]:
         stack = _Stack(self, home, follow_up=follow_up)
         if setup is not None:
             setup(stack)
         self.ids = _seed(stack.head, [(CHILD[0], CHILD[1], stack.fx.child_sha, CHILD[2])], **seed)
+        if seeded is not None:
+            seeded(self.ids)
         rc, res = stack.land()
         return stack, rc, res
 
@@ -297,7 +317,7 @@ class TestCoverage(_Case):
         from factonio.foundation.ports import ChangeMerge
         from factonio.repos.absorption import ParentLanding, absorption_refusal
 
-        parent = ParentLanding(5, "feat/parent", SHA_A, "main", "main", PARENT_AT, SHA_A)
+        parent = ParentLanding(5, "feat/parent", SHA_A, "main", "main", PARENT_AT, SHA_A, REPO, REPO, False)
         child = ChangeMerge(7, "merged", "feat/child", "feat/parent", SHA_C, "2026-12-17T10:00:00Z", SHA_B, False)
         self.assertIsNone(absorption_refusal(parent, child, True))
         parents = {"unverified": dict(verified_head_sha=None), "other head verified": dict(verified_head_sha=SHA_C),
@@ -306,7 +326,9 @@ class TestCoverage(_Case):
                    "stack landing": dict(base_branch="feat/base"), "no default": dict(default_branch=None),
                    "no head branch": dict(head_branch=""), "head is trunk": dict(head_branch="main"),
                    "naive time": dict(merged_at="2026-12-17T11:00:00"), "no time": dict(merged_at=None),
-                   "padded time": dict(merged_at=f" {PARENT_AT}")}
+                   "padded time": dict(merged_at=f" {PARENT_AT}"), "fork head": dict(is_cross_repository=True),
+                   "unknown fork": dict(is_cross_repository=None), "fork-named head": dict(head_repository="fork/sample"),
+                   "unknown head repository": dict(head_repository=None), "unregistered": dict(repo=None)}
         children = {"same change": dict(change_id=5), "zero": dict(change_id=0), "open": dict(state="open"),
                     "closed": dict(state="closed"), "fork": dict(is_cross_repository=True),
                     "unknown fork": dict(is_cross_repository=None), "other base": dict(base_branch="feat/other"),
@@ -323,6 +345,7 @@ class TestCoverage(_Case):
         for ancestry in (False, None):
             self.assertIsNotNone(absorption_refusal(parent, child, ancestry))
         self.assertIsNone(absorption_refusal(parent, replace(child, merged_at=PARENT_AT), True))
+        self.assertIsNone(absorption_refusal(replace(parent, head_repository="Acme/Sample"), child, True))
         # Instants, not text: 11:30+01:00 is 10:30Z (before the parent) though it sorts after it as a string.
         self.assertIsNone(absorption_refusal(parent, replace(child, merged_at="2026-12-17T11:30:00+01:00"), True))
         self.assertIsNotNone(absorption_refusal(parent, replace(child, merged_at="2026-12-17T10:30:00-01:00"), True))
@@ -469,7 +492,7 @@ class TestAttribution(_Case):
         bad = [IdentityRecord(REPO, (7,), (url,)) for url in _URL_FORMS.values()]
         bad += [IdentityRecord("acme/other", (7,), (CANONICAL,)), IdentityRecord("ACME/sample", (7,), ()),
                 IdentityRecord(REPO, (8,), ()), IdentityRecord(REPO, (True,), ()), IdentityRecord(REPO, ("7",), ()),
-                IdentityRecord(REPO, (7,), (7,)), IdentityRecord(7, (7,), ())]
+                IdentityRecord(REPO, (7,), (7,)), IdentityRecord(7, (7,), ()), IdentityRecord(None, (), (), True)]
         for record in bad:
             for order in permutations([good, record, good]):
                 with self.subTest(record=record, order=order):
@@ -615,6 +638,47 @@ class TestAttribution(_Case):
                                     actor="orchestrator")
             self.assertEqual(_merged_rows(7), [])
 
+    def test_an_unreadable_build_handoff_refuses_the_child_whatever_its_age(self) -> None:
+        """A child Build run whose recorded metadata is not a readable handoff object is an unknown identity claim,
+        older or newer than its canonical handoff: the parent lands alone. Blank metadata records nothing and settles;
+        the pause gate's `run_handoffs` still reads either as ``{}``."""
+        from factonio.repos.build_records import readable_handoffs, run_handoffs
+
+        for name, raw in {**_UNREADABLE, **_BLANK}.items():
+            runs = [{"metadata": raw}]
+            self.assertEqual((run_handoffs(runs), readable_handoffs(runs)), ([{}], [None if name in _UNREADABLE else {}]))
+            for older in (True, False):
+                with self.subTest(name, older=older), _world() as home:
+                    stack, rc, res = self.run_stack(
+                        home, seeded=lambda ids, raw=raw, older=older: _add_run(ids["child"], raw, older=older))
+                    self.assertEqual(rc, 0, res)
+                    if name in _UNREADABLE:
+                        self.assert_unsettled(stack, res)
+                    else:
+                        self.assertEqual((len(_merged_rows(5)), len(_merged_rows(7))), (1, 1), res)
+
+    def test_a_parent_whose_head_is_not_in_the_registered_repository_delivers_no_child(self) -> None:
+        """The child merged into ``acme/sample:feat/parent``; a parent whose head is a same-named fork branch, or
+        whose head repository the forge does not attest, lands alone. The same-repository parent settles it."""
+        fork = {"nameWithOwner": "fork-owner/sample"}
+        cases: dict[str, tuple[dict[str, Any], bool]] = {
+            "fork head": (dict(isCrossRepository=True, headRepository=fork), False),
+            "fork head, no flag": (dict(isCrossRepository=None, headRepository=fork), False),
+            "fork-named head, same-repository flag": (dict(headRepository=fork), False),
+            "unknown cross-repository flag": (dict(isCrossRepository=None), False),
+            "unreadable head repository": (dict(headRepository={"nameWithOwner": 7}), False),
+            "registered head repository": (dict(headRepository={"nameWithOwner": REPO}), True),
+            "same repository, head not named": ({}, True),
+        }
+        for name, (parent, settled) in cases.items():
+            with self.subTest(name), _world() as home:
+                stack, rc, res = self.run_stack(home, setup=lambda s, parent=parent: s.nodes[5].update(parent))
+                self.assertEqual(rc, 0, res)
+                if settled:
+                    self.assertEqual((len(_merged_rows(5)), len(_merged_rows(7))), (1, 1), res)
+                else:
+                    self.assert_unsettled(stack, res)
+
 
 def _register_gitlab(local: Path) -> None:
     from factonio.repos import add_repo
@@ -675,7 +739,9 @@ class TestMixedStack(_Case):
             result = GitLabForgeAdapter().land_change(LandReq(repo, 5, SHA_A, "squash"))
         self.assertEqual((result.merged, result.merged_at, result.landed_sha), (True, PARENT_AT, SHA_C))
 
-    def land_gitlab(self, home: Path, child: dict[str, Any], **seed: Any) -> tuple[_Stack, dict[str, Any]]:
+    def land_gitlab(self, home: Path, child: dict[str, Any], *, parent_cross: Optional[bool] = False,
+                    seeded: Optional[Callable[[dict[str, str]], Any]] = None,
+                    **seed: Any) -> tuple[_Stack, dict[str, Any]]:
         """Land MR !5 through the registered CLI on a GitLab registration whose MR !7 merged into its branch."""
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
         from factonio.foundation.ports import ChangeState, LandResult
@@ -683,12 +749,14 @@ class TestMixedStack(_Case):
         stack = _Stack(self, home, register=_register_gitlab)
         self.ids = _seed(stack.head, [(CHILD[0], CHILD[1], stack.fx.child_sha, CHILD[2])],
                          url=lambda repo, n: f"https://gitlab.com/{repo}/-/merge_requests/{n}", **seed)
+        if seeded is not None:
+            seeded(self.ids)
         mrs = {7: _mr(7, "feat/child", "feat/parent", stack.fx.child_sha, merged_at="2026-12-17T10:00:00Z",
                       **{"merge_commit_sha": stack.merge, **child})}
         if mrs[7]["squash_commit_sha"] == "?":  # a squash merge request names only its squash commit
             mrs[7]["squash_commit_sha"] = stack.merge
         live = ChangeState(forge="gitlab", change_id=5, state="open", head_sha=stack.head, head_branch="feat/parent",
-                           base_branch="main", mergeable=True, approved=True,
+                           base_branch="main", mergeable=True, approved=True, is_cross_repository=parent_cross,
                            url=f"https://gitlab.com/{REPO}/-/merge_requests/5")
 
         def land(adapter: Any, req: Any) -> LandResult:
@@ -716,6 +784,17 @@ class TestMixedStack(_Case):
                                  ("feat/parent", "main", stack.head))
                 self.assertEqual(len(_merged_rows(7)), int(settled))
                 self.assertEqual(stack.detail()["done_units"], 1 + int(settled))
+        for name, cross in (("cross-project parent", True), ("unknown parent project", None)):
+            with self.subTest(name), _world() as home:
+                stack, res = self.land_gitlab(home, {}, parent_cross=cross)
+                self.assertEqual((res["merged"], res["is_cross_repository"], res["head_repository"]), (True, cross, None))
+                self.assertEqual((len(_merged_rows(5)), _merged_rows(7)), (1, []))
+        for raw in _UNREADABLE.values():
+            for older in (True, False):
+                with self.subTest(raw, older=older), _world() as home:
+                    stack, res = self.land_gitlab(
+                        home, {}, seeded=lambda ids, raw=raw, older=older: _add_run(ids["child"], raw, older=older))
+                    self.assertEqual((res["merged"], len(_merged_rows(5)), _merged_rows(7)), (True, 1, []))
         with _world() as home:  # a legacy Verify that records no head lands the merge request alone
             stack, res = self.land_gitlab(home, {}, verify="legacy")
             self.assertEqual((res["merged"], res["verified_head_sha"], _merged_rows(7)), (True, None, []), res)

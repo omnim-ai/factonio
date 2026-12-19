@@ -30,7 +30,7 @@ from .absorption import (
     names_change,
     parent_refusal,
 )
-from .build_records import board_builds, recorded_target, run_handoffs
+from .build_records import board_builds, readable_handoffs, recorded_target
 from .forge import FORGE_ERRORS, change_url, entry_checkout, fetch_change_head, repo_forge, repo_forge_id, repo_identity
 from .git_ops import verify_commit
 
@@ -70,9 +70,11 @@ def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Option
 
 
 def _run_records(runs: list[dict[str, Any]]) -> list[IdentityRecord]:
-    """Every run's recorded handoff identity, oldest first: none is preferred over another."""
-    return [IdentityRecord(m.get("repo"), (m.get("pr_number"),), (m.get("published_pr"), m.get("pr_url")))
-            for m in run_handoffs(runs)]
+    """Every run's recorded handoff identity, oldest first: none is preferred over another, and one that cannot be
+    read is an unknown claim (never an absent one)."""
+    return [IdentityRecord(None, (), (), unreadable=True) if m is None
+            else IdentityRecord(m.get("repo"), (m.get("pr_number"),), (m.get("published_pr"), m.get("pr_url")))
+            for m in readable_handoffs(runs)]
 
 
 def _publications() -> list[dict[str, Any]]:
@@ -184,11 +186,13 @@ def record_absorbed(repo_spec: str, full_repo: str, parent_row: Mapping[str, Any
     )
 
 
-def parent_landing(change_id: Any, res: Mapping[str, Any]) -> ParentLanding:
+def parent_landing(change_id: Any, res: Mapping[str, Any], repo: Any = None) -> ParentLanding:
+    """The parent landing of ``change_id`` in the registered ``repo`` from its land result ``res``."""
     return ParentLanding(
         change_id=change_id, head_branch=res.get("head_branch"), head_sha=res.get("head_sha"),
         base_branch=res.get("base_branch"), default_branch=res.get("default_branch"), merged_at=res.get("merged_at"),
-        verified_head_sha=res.get("verified_head_sha"),
+        verified_head_sha=res.get("verified_head_sha"), repo=repo, head_repository=res.get("head_repository"),
+        is_cross_repository=res.get("is_cross_repository"),
     )
 
 
@@ -214,8 +218,10 @@ def settle_absorbed_children(entry: Optional[Mapping[str, Any]], repo_spec: str,
     child unsettled; the parent's landing and ``res`` status never change."""
     if not res.get("merged") or not isinstance(parent_row, Mapping) or parent_row.get("result") != "merged":
         return
-    parent = parent_landing(change_id, res)
-    if entry is None or repo_forge_id(entry) not in _REMOTE_FORGES or parent_refusal(parent) is not None:
+    if entry is None or repo_forge_id(entry) not in _REMOTE_FORGES:
+        return
+    parent = parent_landing(change_id, res, entry.get("repo"))
+    if parent_refusal(parent) is not None:
         return
     try:
         children = tracked_children(entry, int(change_id), str(parent.head_branch))

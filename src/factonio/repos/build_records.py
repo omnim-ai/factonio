@@ -5,6 +5,7 @@ failure policy.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping, Optional
 
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro
@@ -26,6 +27,24 @@ def board_builds() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]
 def run_handoffs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every run's recorded handoff (its metadata object, ``{}`` when unreadable), oldest first."""
     return [parse_json_dict(r.get("metadata")) for r in runs]
+
+
+def readable_handoffs(runs: list[dict[str, Any]]) -> list[Optional[dict[str, Any]]]:
+    """`run_handoffs`, keeping what cannot be read: ``None`` for a recorded, non-blank metadata value that is not a
+    JSON object (malformed JSON, an array, a string, ...); ``{}`` only when nothing was recorded."""
+    return [_handoff(r.get("metadata")) for r in runs]
+
+
+def _handoff(raw: Any) -> Optional[dict[str, Any]]:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]]
