@@ -66,7 +66,7 @@ DASHBOARD_HTML = f"""<!doctype html>
     // `?tab=insights&scene=insights-legacy|loading|empty|calls-unavailable|error|refresh-error`: Insights from an older backend,
     // a pending, empty, call-less or failing (retryable) performance answer, or a live refresh that fails over loaded plots
     // (`insightsScene`). Requests: `window.__harnessRequests`.
-    // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|all` opens the Retry assessment Unit in the
+    // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|decide|older|all` opens the Retry assessment Unit in the
     // Inspector (`retryLimitScene`); the owner scene's `POST /retry-decision` succeeds once, then serves the decision.
     const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard');
     const deps = workDepsScene(qs.get('scene'));
@@ -222,7 +222,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     // `?scene=cards` serves the Workstream and Unit card states the default sidebar never shows together (`cardsScene`);
     // `?scene=retry-1`…`retry-7` serve the approved retry / rerun / Specialist reviews cases, `retry-all` all seven and
     // `retry-fallback` Cases 1, 3 and 6 as an older backend serves them, `retry-reruns` Case 1 with Behavior Check run
-    // three times (`retryScene`); `?scene=retry-limit-all|owner|today|running|not-started|disabled|unknown` serve the Retry
+    // three times (`retryScene`); `?scene=retry-limit-all|owner|today|running|not-started|disabled|unknown|decide|older` serve the Retry
     // assessment step's Cases (`retryLimitScene`);
     // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
     // (`interventionScene`; `&check=present|unavailable` on `recovery`);

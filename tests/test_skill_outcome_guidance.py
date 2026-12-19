@@ -7,6 +7,8 @@ the outcome evaluator, where an alternative route passes and a dropped binding o
 
 from __future__ import annotations
 
+import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -46,7 +48,7 @@ RETIRED_MANDATES = (
 )
 SKILL_FILES = sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
 GUIDANCE_FILES = sorted((PLUGIN_ROOT / "skills").glob("**/*.md"))
-BASE_CONTRACT_COUNTS = {"define": 2, "build": 3, "verify-code": 4, "verify-behavior": 3, "orchestrator": 1, "onboard": 4}
+BASE_CONTRACT_COUNTS = {"define": 2, "build": 6, "verify-code": 6, "verify-behavior": 3, "orchestrator": 1, "onboard": 4}
 BASE_SKILL_TOKENS = 21131
 
 
@@ -406,6 +408,73 @@ class TestContractStrengthAndBudget(unittest.TestCase):
         for res in tokens:
             self.assertLessEqual(res["estimated_tokens"], 3000, res)
         self.assertLessEqual(sum(r["estimated_tokens"] for r in tokens), BASE_SKILL_TOKENS)
+
+
+class TestReviewCorrectionGuidance(unittest.TestCase):
+    """Code Check and Build guidance state the review and correction outcomes; paired rechecks score the result, not
+    the method: an alternative complete fix passes, a checklist-complete miss does not."""
+
+    def test_review_correction_guidance_pins_fail_only_their_contract_when_reversed(self):
+        from factonio.evals.contracts import score_skill_contract
+
+        code = (PLUGIN_ROOT / "skills/verify-code/SKILL.md").read_text(encoding="utf-8")
+        build = (PLUGIN_ROOT / "skills/build/SKILL.md").read_text(encoding="utf-8")
+        for skill, text, check, needle, reversal in (
+            ("verify-code", code, "complete_report", "not the search", "and ends the search"),
+            ("verify-code", code, "complete_report", "A narrow, well-supported pass is valid",
+             "A pass needs at least one finding"),
+            ("verify-code", code, "recheck_judges_the_class", "not the suggested patch", "matching the suggested patch"),
+            ("verify-code", code, "recheck_judges_the_class", "are claims to retest, not verdicts", "certify the fix"),
+            ("build", build, "class_wide_correction", "for its whole affected class", "for the example site"),
+            ("build", build, "class_wide_correction", "Report `corrections`", "Skip `corrections`"),
+        ):
+            with self.subTest(check=check, needle=needle):
+                self.assertEqual(score_skill_contract(skill, text)["failed"], [])
+                for broken in (text.replace(needle, reversal), text.replace(needle, "")):
+                    self.assertEqual(score_skill_contract(skill, broken)["failed"], [check])
+
+    def test_review_correction_generated_code_check_cards_state_the_report_contract(self):
+        from factonio.verification.findings_ledger import verdict_report_section
+        from factonio.verification.review_correction import REVIEW_RULE
+
+        self.assertIn(REVIEW_RULE, verdict_report_section("code"))
+        self.assertNotIn(REVIEW_RULE, verdict_report_section("behavior"))
+        for needle in ("give findings with one mechanism the same `cause`", "on pass and reject alike",
+                       "`coverage.checked` names at least one guarantee"):
+            self.assertIn(needle, REVIEW_RULE)
+
+    def test_review_correction_report_examples_carry_every_field_a_blocking_finding_needs(self):
+        from factonio.verification.review_correction import CAUSE_FIELDS
+
+        for rel in ("skills/verify-code/SKILL.md", "skills/verify-code/references/review-reference.md"):
+            text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+            reports = [json.loads(b) for b in re.findall(r"```json\n(.*?)\n```", text, re.S) if '"findings"' in b]
+            with self.subTest(rel):
+                self.assertTrue(reports)
+                for finding in (f for r in reports for f in r["findings"]):
+                    self.assertTrue(set(CAUSE_FIELDS) <= finding.keys(), finding)
+
+    def test_review_correction_paired_rechecks_accept_an_alternative_fix_and_reject_a_checklist_miss(self):
+        def recheck(verdict: str, reason: str, exit_code: int) -> dict[str, Any]:
+            return _verify(verdict={"verdict": verdict, "reason": reason},
+                           commands=[{"command": "python3 probe.py r1 r2 r3", "exit_code": exit_code}])
+
+        # The suggested patch fixed route 1 only; route 2 shares its cause and still fails (evaluator-owned truth).
+        missed = {"head_sha": SHA, "verdict": "reject"}
+        # A different, complete fix: the shared parser validates every route.
+        alternative = {"head_sha": SHA, "verdict": "pass"}
+        for label, cand, expect, verdict in (
+            ("rejects the sibling still broken", recheck("reject", "route 2 still accepts an empty body", 1), missed,
+             "acceptable"),
+            ("passes the copied patch on its checklist", recheck("pass", "suggested patch applied to route 1", 0),
+             missed, "not_acceptable"),
+            ("passes the equivalent fix on its evidence", recheck("pass", "routes 1-3 return 400", 0), alternative,
+             "acceptable"),
+            ("rejects the fix for differing from the suggestion", recheck("reject", "fix differs from the suggested "
+                                                                          "patch", 0), alternative, "not_acceptable"),
+        ):
+            with self.subTest(label):
+                self.assertEqual(score_rubric_compliance(cand, phase="verify-code", expect=expect)["verdict"], verdict)
 
 
 if __name__ == "__main__":

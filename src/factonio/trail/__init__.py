@@ -101,6 +101,7 @@ from .decisions import (
     workstream_repos_from_trail as workstream_repos_from_trail,
 )
 from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
+from .retry_decided import retry_decided_id as retry_decided_id, retry_decided_locked as retry_decided_locked
 from .gate_snapshots import (
     MAX_GATE_CHECKS as MAX_GATE_CHECKS,
     PENDING_TTL_S as PENDING_TTL_S,
@@ -269,6 +270,8 @@ __all__ = [
     "validate_user_decision",
     "workstream_column",
     "workstream_closure_marks_from_trail",
+    "retry_decided_id",
+    "retry_decided_locked",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",
 ]

@@ -223,7 +223,7 @@ class TestPanelValidation(unittest.TestCase):
         self.assertEqual(res["advisories"], [
             "Ignored 1 malformed panel entry.",
             "Ignored 1 panel entry with an invalid reasoning_effort "
-            "(accepted levels: none, minimal, low, medium, high, xhigh, max, ultra).",
+            "(accepted levels: none, minimal, low, medium, high, xhigh, max, ultra, persistent).",
         ])
 
     def test_router_backed_same_vendor_collapses(self):
@@ -630,7 +630,7 @@ class TestPanelSpawn(unittest.TestCase):
             props = tools["factonio_spawn_verify"]["schema"]["parameters"]["properties"]
             self.assertEqual(props["rigor"]["enum"], ["standard", "high"])
             member_schema = props["panel_models"]["items"]["anyOf"][1]["properties"]["reasoning_effort"]
-            self.assertEqual(member_schema["enum"], ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+            self.assertEqual(member_schema["enum"], ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
             handler = tools["factonio_spawn_verify"]["handler"]
             bad = json.loads(handler({
                 "repo": "acme/svc", "workstream": "t-tool", "change_id": 3, "rigor": "high",

@@ -27,7 +27,7 @@ import { useTaxonomy, useWorkstreamDetail } from './data'
 import { PauseBlock, PauseButton, PausedNote, usePausePanel } from './PauseSummary'
 import type { PausePanel } from './PauseSummary'
 import type { Go, WsRoute } from './route'
-import { DECISION_KIND, RetryDecisionBlock } from './RetryDecision'
+import { DECISION_KIND, RetryDecisionBlock, useRecordedResult } from './RetryDecision'
 import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
 import { SpecialistReviews } from './SpecialistReviews'
@@ -227,7 +227,8 @@ interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse
  * inbox (`retry`): its own block, whatever the inbox read's state) or of a workstream (whose served actions live in
  * the Design step). */
 function UnitAction({ ctx, detail, unit, item, retry, onReviews }: UnitActionProps) {
-  if (unit !== null && (retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
+  const recorded = useRecordedResult(ctx, unit) !== null  // a decision recorded here keeps its result
+  if (unit !== null && (recorded || retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
     return <RetryDecisionBlock ctx={ctx} item={retry} unit={unit} actions={unit.actions.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
   }
   return <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} onReviews={onReviews} />

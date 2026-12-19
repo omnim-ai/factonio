@@ -124,8 +124,8 @@ class TestActions(unittest.TestCase):
                    f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
                    "/retry-decision": api._v2_writes.RETRY_DECISION_FIELDS}
         built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM), actions.record_retry_decision_action(
-            repo="acme", workstream="ws-a", unit=None, assessment_card_id="t_as", choice="complete_fix", label="L",
-            consequence="C")]
+            repo="acme", workstream="ws-a", unit=None, assessment_card_id="t_as", expected_run_id=4, choice="complete_fix",
+            label="L", consequence="C")]
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
         for act in built:
             with self.subTest(kind=act["kind"]):

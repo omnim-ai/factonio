@@ -143,7 +143,8 @@ export const getEvents = (ctx: Rest, query?: EventsQuery, opts?: PluginRestOptio
   ctx.rest<EventsResponse>(withQuery('/v2/events', QUERY_PARAMS.events, query), opts)
 export const getWorkstreams = (ctx: Rest, query?: WorkstreamsQuery) =>
   ctx.rest<WorkstreamListResponse>(withQuery('/v2/workstreams', QUERY_PARAMS.workstreams, query))
-export const getWorkstream = (ctx: Rest, workstream: string) => ctx.rest<WorkstreamDetailResponse>(`/v2/workstreams/${seg(workstream)}`)
+export const getWorkstream = (ctx: Rest, workstream: string, opts?: PluginRestOptions) =>
+  ctx.rest<WorkstreamDetailResponse>(`/v2/workstreams/${seg(workstream)}`, opts)
 export const getInbox = (ctx: Rest, query?: InboxQuery) => ctx.rest<InboxResponse>(withQuery('/v2/inbox', QUERY_PARAMS.inbox, query))
 /** `GET /v2/inbox/{item_id}` (`v2_interventions`): one item's worker message, comments, attempts, earlier blocks, ids. */
 export const getInboxItem = (ctx: Rest, itemId: string, query?: InboxItemQuery) =>

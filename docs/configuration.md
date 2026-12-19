@@ -50,7 +50,7 @@ auxiliary:
 ```
 
 - Set on an `auxiliary.factonio_*` slot, a per-Repository `models.<key>` mapping entry, or a Panel or Arena (rival candidates, one judge) member mapping (`repos.<slug>.models.verify_panel`, `auxiliary.factonio_verify_panel`, `settings.verify_panel`, `panel_models`, `candidate_models`, `judge_model`).
-- **Levels:** `none` (thinking off), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, normalized with `.strip().lower()`. A missing key, `null`, `""` or whitespace means unset: the Card (Kanban task) inherits the worker profile's `agent.reasoning_effort` (or the provider default).
+- **Levels:** `none` (thinking off), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`, normalized with `.strip().lower()`. A missing key, `null`, `""` or whitespace means unset: the Card (Kanban task) inherits the worker profile's `agent.reasoning_effort` (or the provider default).
 - **Precedence (independent of the model):** `repos.<slug>.models.<key>` mapping entries in model-key order (`verify_code` / `verify_behavior` before `verify`, `build` before `implement`), then `auxiliary.factonio_<phase>` (`factonio_build` before `factonio_implement`). The first layer that sets it wins.
 - A Repository model override without `reasoning_effort` (a string entry included) keeps the auxiliary effort. `models.design: {reasoning_effort: low}` overrides only the effort.
 - **Invalid values fail closed:** unknown strings and non-strings (YAML `true`/`false`, numbers, lists, mappings) stop the chain with `reasoning_effort: null`, `reasoning_effort_source: invalid` and a `reasoning_effort_warning` naming the config path.

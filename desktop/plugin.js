@@ -1706,7 +1706,7 @@ var getStatus = (ctx) => ctx.rest("/status");
 var getTaxonomy = (ctx) => ctx.rest("/v2/meta/taxonomy");
 var getEvents = (ctx, query, opts) => ctx.rest(withQuery("/v2/events", QUERY_PARAMS.events, query), opts);
 var getWorkstreams = (ctx, query) => ctx.rest(withQuery("/v2/workstreams", QUERY_PARAMS.workstreams, query));
-var getWorkstream = (ctx, workstream) => ctx.rest(`/v2/workstreams/${seg(workstream)}`);
+var getWorkstream = (ctx, workstream, opts) => ctx.rest(`/v2/workstreams/${seg(workstream)}`, opts);
 var getInbox = (ctx, query) => ctx.rest(withQuery("/v2/inbox", QUERY_PARAMS.inbox, query));
 var getInboxItem = (ctx, itemId, query) => ctx.rest(withQuery(`/v2/inbox/${seg(itemId)}`, QUERY_PARAMS.inboxItem, query)).then((d) => isRecord(d) ? { ...d, message: messageOf(d["message"]) } : d);
 function messageOf(raw) {
@@ -2486,6 +2486,8 @@ var useRefusals = (ctx, kind) => useSubscribed(storeFor(refusals, ctx, kind, () 
 
 // src/desktop/api/actions.ts
 var INSPECTOR_ONLY_ACTIONS = new Set(["record_retry_decision"]);
+var SELF_SETTLED_ACTIONS = new Set(["record_retry_decision"]);
+var refreshesOnStale = (action, error) => isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind);
 var rowActions = (actions) => actions.filter((a) => !INSPECTOR_ONLY_ACTIONS.has(a.kind));
 var valueOf = (values, name) => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined;
@@ -2578,7 +2580,7 @@ class ActionExecutor {
       return { ok: true, result };
     } catch (err) {
       const error = parseV2Error(err);
-      if (isStaleState(error))
+      if (refreshesOnStale(action, error))
         refreshStale(client, error.message);
       return { ok: false, error };
     } finally {
@@ -10045,7 +10047,7 @@ function serverField(message, rows) {
 
 // src/desktop/views/repos/ReviewerForm.tsx
 import { jsx as jsx35, jsxs as jsxs28 } from "react/jsx-runtime";
-var EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+var EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 var ROLE_HELP = { required: "Publish and landing wait for its Verdict.", advisory: "Its Verdict is shown and never waited for." };
 var ID_HELP = "Lowercase letters, digits and hyphens. It cannot be changed later.";
 var BRIEF_HELP = "What this reviewer checks and when it rejects, in plain words. Up to 8,000 characters.";
@@ -15439,12 +15441,20 @@ import { jsx as jsx57, jsxs as jsxs50 } from "react/jsx-runtime";
 var DECISION_KIND = "record_retry_decision";
 var LOCK = "retry-decision";
 var RECORDED = "retry-decision-recorded";
+var UNKNOWN = "retry-decision-unknown";
+var CLOSED = "retry-decision-closed";
+var RESULT = "retry-decision-result";
 var TRAIL_NOTICE = "Your decision is recorded once on the Decision Trail and cannot be changed.";
 var RECOMMENDED = "Recommended by the Retry assessment.";
 var OTHER_ASSESSMENT = "The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.";
 var DISAGREE = "The Unit and the inbox disagree on which choices are available. No choice is offered until both reads agree.";
 var AWAITING = "Your decision is recorded. The Unit refreshes in a moment.";
+var CHECKING = "Checking whether your decision was recorded. No choice is offered until that read answers.";
+var UNCHECKED = "Couldn’t check state: Refresh before choosing again.";
+var CLOSED_NOTE = "This Retry assessment no longer takes a choice. The Unit refreshes in a moment.";
+var READ_TIMEOUT_MS = 15000;
 var cardOf = (a) => String(a.pins["assessment_card_id"] ?? "");
+var pinText = (pins, name) => String(pins[name] ?? "");
 var choiceOf = (a) => String(a.pins["choice"] ?? "");
 var domSafe2 = (s) => s.replace(/[^A-Za-z0-9_-]+/g, "-");
 var availability = (acts) => new Map(acts.filter((a) => a.kind === DECISION_KIND).map((a) => [choiceOf(a), a.enabled]));
@@ -15465,7 +15475,9 @@ function retrySnapshot(unit, item) {
   const choices = unit.actions.filter((a) => a.kind === DECISION_KIND);
   const card = servedRetryDetail(unit)?.assessment?.card.id ?? "";
   const recommended = names(item, card) ? item.intervention?.recommendation?.option_id ?? null : null;
-  return { card, choices, held: heldReason(choices, card, item), recommended };
+  const pins = choices[0]?.pins ?? {};
+  const run = pinText(pins, "expected_run_id");
+  return { card, run, scope: `${card}@${run}`, workstream: pinText(pins, "workstream"), unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended };
 }
 var EMPTY2 = { open: null, text: {} };
 var drafts = new WeakMap;
@@ -15551,6 +15563,7 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
         className: "fc2-act-row",
         children: [
           /* @__PURE__ */ jsx57("button", {
+            ref: input === undefined ? ref : undefined,
             type: "button",
             className: "fc2-btn fc2-btn--pri",
             "data-action": "confirm",
@@ -15572,43 +15585,151 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
     ]
   });
 }
-function useSubmit(ctx, card) {
+var isUnknownOutcome = (error) => error.status === null ? error.code === "network" : error.status === 405 || error.status >= 500;
+var isObj2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isUnit = (u) => isObj2(u) && typeof u["key"] === "string" && Array.isArray(u["actions"]);
+var isAction = (a) => isObj2(a) && typeof a["kind"] === "string" && typeof a["enabled"] === "boolean" && isObj2(a["pins"]);
+var RETRY_CHOICES = new Set(["complete_fix", "different_approach", "spec_conflict", "verification_problem"]);
+var nonBlank2 = (v) => typeof v === "string" && v.trim() !== "";
+var isDecisionPins = ({ pins }) => nonBlank2(pins["assessment_card_id"]) && nonBlank2(pins["workstream"]) && nonBlank2(pins["choice"]) && (pins["unit"] === null || pins["unit"] === undefined || typeof pins["unit"] === "string") && (pins["expected_run_id"] === undefined || Number.isInteger(pins["expected_run_id"]) && pins["expected_run_id"] > 0);
+var boundTo = (w) => ({ pins }) => pins["workstream"] === w.workstream && pins["repo"] === w.repo && Object.hasOwn(pins, "unit") === w.hasUnit && pins["unit"] === w.unit && RETRY_CHOICES.has(String(pins["choice"])) && (w.run === "" ? pins["expected_run_id"] === undefined : pins["expected_run_id"] !== undefined);
+function stateFromRead(body, w) {
+  const raw = isObj2(body) ? body["units"] : undefined;
+  const units = Array.isArray(raw) ? raw.filter(isUnit) : [];
+  if (!Array.isArray(raw) || units.length !== raw.length)
+    return null;
+  const unit = units.find((u) => u.key === w.unitKey);
+  if (unit === undefined)
+    return "closed";
+  const acts = unit.actions.filter(isAction);
+  const decisions = acts.filter((a) => a.kind === DECISION_KIND);
+  if (acts.length !== unit.actions.length || !decisions.every(isDecisionPins))
+    return null;
+  const mine = decisions.filter((a) => a.pins["assessment_card_id"] === w.card);
+  if (!mine.every(boundTo(w)))
+    return null;
+  return mine.some((a) => a.enabled && pinText(a.pins, "expected_run_id") === w.run) ? "open" : "closed";
+}
+async function readState(ctx, w) {
+  try {
+    return stateFromRead(await getWorkstream(ctx, w.workstream, { timeoutMs: READ_TIMEOUT_MS }), w);
+  } catch (err) {
+    return parseV2Error(err).status === 404 ? "closed" : null;
+  }
+}
+var messageOf2 = (result) => {
+  const r = result;
+  return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
+};
+function settle(out, card, { recorded, unknown, closed, refusals, results, setFields }, assessment) {
+  if (out.ok) {
+    recorded.claim(assessment);
+    const said = messageOf2(out.result);
+    if (said !== null)
+      results.set(assessment, said.message);
+    if (said?.notified === false)
+      host.notify({ kind: "warning", message: said.message });
+    return "recorded";
+  }
+  if ("skipped" in out)
+    return "refused";
+  if (out.fields !== undefined) {
+    setFields(out.fields);
+    return "refused";
+  }
+  if (!isUnknownOutcome(out.error)) {
+    refusals.set(card, out.error.message);
+    if (out.error.status === 409)
+      closed.claim(card);
+    return "refused";
+  }
+  unknown.claim(assessment);
+  return "unknown";
+}
+var pendingWrites = new WeakMap;
+function useSubmit(ctx, snap) {
+  const { scope: card, card: assessment, run, workstream, unitKey } = snap;
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, LOCK);
   const recorded = usePendingLocks(ctx, RECORDED);
+  const unknown = usePendingLocks(ctx, UNKNOWN);
+  const closed = usePendingLocks(ctx, CLOSED);
   const refusals = useRefusals(ctx, LOCK);
+  const results = useRefusals(ctx, RESULT);
   const [fields, setFields] = useState({});
-  const submit = async (a, values) => {
-    if (recorded.has(card) || !locks.claim(card))
-      return false;
-    refusals.set(card, null);
+  const writes = contextMapFor(pendingWrites, ctx);
+  const recheck = async () => {
+    const w = writes.get(assessment);
+    if (!unknown.has(assessment) || w === undefined || !locks.claim(assessment))
+      return;
+    const at = `${w.card}@${w.run}`;
+    refusals.set(assessment, null);
     try {
-      const out = await actionExecutorFor(ctx).run(a, values, client);
-      if (out.ok) {
-        recorded.claim(card);
-        return true;
+      const state = await readState(ctx, w);
+      if (state === null) {
+        refusals.set(assessment, UNCHECKED);
+        return;
       }
-      if ("skipped" in out)
-        return false;
-      if (out.fields !== undefined)
-        setFields(out.fields);
-      else
-        refusals.set(card, out.error.message);
-      return false;
+      if (state === "closed")
+        closed.claim(at);
+      writes.delete(assessment);
+      unknown.release(assessment);
+      client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
+        return;
+      });
     } finally {
-      locks.release(card);
+      locks.release(assessment);
     }
   };
-  return { busy: locks.has(card), recorded: recorded.has(card), error: refusals.get(card), fields, setFields, submit };
+  const submit = async (a, values) => {
+    if (recorded.has(assessment) || closed.has(card) || unknown.has(assessment) || !locks.claim(assessment))
+      return "refused";
+    refusals.set(card, null);
+    writes.set(assessment, { card: assessment, run, workstream, unitKey, repo: a.pins["repo"], unit: a.pins["unit"], hasUnit: Object.hasOwn(a.pins, "unit") });
+    let result = "refused";
+    try {
+      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment);
+      return result;
+    } finally {
+      if (result !== "unknown")
+        writes.delete(assessment);
+      locks.release(assessment);
+      if (result === "unknown")
+        recheck();
+    }
+  };
+  const unchecked = unknown.has(assessment) && refusals.get(assessment) === UNCHECKED;
+  return {
+    busy: locks.has(assessment),
+    recorded: recorded.has(assessment),
+    unknown: unknown.has(assessment),
+    closed: closed.has(card),
+    unchecked,
+    error: unchecked ? UNCHECKED : refusals.get(card),
+    result: results.get(assessment),
+    fields,
+    setFields,
+    submit,
+    recheck
+  };
 }
 var awaitingRefresh = (snap, recorded) => recorded && (snap.held !== null || snap.choices.some((a) => a.enabled));
+function noteOf(s, awaiting, held) {
+  if (awaiting)
+    return s.result ?? AWAITING;
+  if (s.unknown)
+    return s.unchecked ? null : CHECKING;
+  if (s.closed)
+    return CLOSED_NOTE;
+  return held;
+}
 function RetryChoices({ ctx, snap }) {
-  const { card, choices, held, recommended } = snap;
-  const [draft, setDraft] = useDraft(ctx, card);
-  const s = useSubmit(ctx, card);
+  const { scope, choices, held, recommended } = snap;
+  const [draft, setDraft] = useDraft(ctx, scope);
+  const s = useSubmit(ctx, snap);
   const [moved, setMoved] = useState({ to: "", n: 0 });
   const awaiting = awaitingRefresh(snap, s.recorded);
-  const offered = held === null && !s.recorded;
+  const offered = held === null && !(s.recorded || s.unknown || s.closed);
   const open = offered ? choices.find((a) => a.enabled && actionId(a) === draft.open) : undefined;
   const move = (to) => setMoved((m) => ({ to, n: m.n + 1 }));
   const press = (a) => {
@@ -15625,18 +15746,36 @@ function RetryChoices({ ctx, snap }) {
   };
   const confirm = async (a) => {
     const name = a.inputs[0]?.name;
-    const ok = await s.submit(a, name === undefined ? {} : { [name]: draft.text[actionId(a)] ?? "" });
-    if (ok)
-      setDraft(EMPTY2);
-    else
+    const out = await s.submit(a, name === undefined ? {} : { [name]: draft.text[actionId(a)] ?? "" });
+    if (out === "refused")
       move(actionId(a));
+    else
+      setDraft(EMPTY2);
   };
   const focusFor = (to) => moved.to === to ? moved : undefined;
-  const note = awaiting ? AWAITING : held;
+  const note = noteOf(s, awaiting, held);
+  const row = (a) => a === open ? /* @__PURE__ */ jsx57(ChoiceForm, {
+    a,
+    text: draft.text[actionId(a)] ?? "",
+    busy: s.busy,
+    error: s.fields[a.inputs[0]?.name ?? ""],
+    focus: focusFor(actionId(a)),
+    onText: (v) => setDraft({ ...draft, text: { ...draft.text, [actionId(a)]: v } }),
+    onConfirm: () => {
+      confirm(a);
+    },
+    onCancel: () => cancel(a)
+  }, actionId(a)) : /* @__PURE__ */ jsx57(ChoiceRow, {
+    a,
+    recommended: recommended !== null && choiceOf(a) === recommended,
+    locked: !offered || s.busy,
+    onOpen: () => press(a),
+    focus: focusFor(`back:${actionId(a)}`)
+  }, actionId(a));
   return /* @__PURE__ */ jsxs50("div", {
     className: "fc2-ra-decide",
     "data-part": "choices",
-    "data-held": note === null ? undefined : "true",
+    "data-held": note === null && !s.unchecked ? undefined : "true",
     children: [
       note === null ? null : /* @__PURE__ */ jsx57("p", {
         className: "fc2-note",
@@ -15644,41 +15783,49 @@ function RetryChoices({ ctx, snap }) {
         "data-part": "held",
         children: note
       }, "n"),
-      awaiting ? null : choices.map((a) => a === open ? /* @__PURE__ */ jsx57(ChoiceForm, {
-        a,
-        text: draft.text[actionId(a)] ?? "",
-        busy: s.busy,
-        error: s.fields[a.inputs[0]?.name ?? ""],
-        focus: focusFor(actionId(a)),
-        onText: (v) => setDraft({ ...draft, text: { ...draft.text, [actionId(a)]: v } }),
-        onConfirm: () => {
-          confirm(a);
-        },
-        onCancel: () => cancel(a)
-      }, actionId(a)) : /* @__PURE__ */ jsx57(ChoiceRow, {
-        a,
-        recommended: recommended !== null && choiceOf(a) === recommended,
-        locked: !offered || s.busy,
-        onOpen: () => press(a),
-        focus: focusFor(`back:${actionId(a)}`)
-      }, actionId(a))),
-      s.error === null ? null : /* @__PURE__ */ jsx57("p", {
-        className: "fc2-err",
-        role: "alert",
-        children: s.error
-      }, "e"),
-      awaiting ? null : /* @__PURE__ */ jsx57("p", {
-        className: "fc2-help",
-        "data-part": "effect",
-        children: "Each choice asks for your reason and a confirmation before anything is recorded."
-      }, "h")
+      awaiting ? null : choices.map(row),
+      /* @__PURE__ */ jsx57(ChoicesFooter, {
+        s,
+        awaiting,
+        typed: choices.some((a) => a.inputs.length > 0)
+      }, "f")
     ]
   });
 }
-function Decide({ ctx, snap, others }) {
+function ChoicesFooter({ s, awaiting, typed }) {
+  return [
+    s.error === null ? null : /* @__PURE__ */ jsx57("p", {
+      className: "fc2-err",
+      role: "alert",
+      children: s.error
+    }, "e"),
+    s.unchecked ? /* @__PURE__ */ jsx57("button", {
+      type: "button",
+      className: "fc2-btn",
+      "data-action": "recheck",
+      disabled: s.busy,
+      "aria-busy": s.busy ? "true" : "false",
+      onClick: () => {
+        s.recheck();
+      },
+      children: "Refresh"
+    }, "r") : null,
+    awaiting ? null : /* @__PURE__ */ jsx57("p", {
+      className: "fc2-help",
+      "data-part": "effect",
+      children: typed ? "Each choice asks for your reason and a confirmation before anything is recorded." : "Each choice asks for a confirmation before anything is recorded. The Retry assessment’s recommendation is recorded as the reason."
+    }, "h")
+  ];
+}
+function useRecordedResult(ctx, unit) {
+  const card = (unit === null ? null : servedRetryDetail(unit))?.assessment?.card.id ?? "";
+  const said = useRefusals(ctx, RESULT).get(card);
+  return card === "" || said === undefined ? null : said;
+}
+function Decide({ ctx, snap, others, result }) {
   const decides = snap.choices.length > 0 || snap.held !== null;
   return [
-    decides ? /* @__PURE__ */ jsxs50("section", {
+    decides || result !== null ? /* @__PURE__ */ jsxs50("section", {
       className: "fc2-iv-sec fc2-ra-decide-sec",
       "data-sec": "Your decision",
       children: [
@@ -15686,10 +15833,15 @@ function Decide({ ctx, snap, others }) {
           className: "fc2-stage-sub",
           children: "Your decision"
         }, "h"),
-        /* @__PURE__ */ jsx57(RetryChoices, {
+        decides ? /* @__PURE__ */ jsx57(RetryChoices, {
           ctx,
           snap
-        }, snap.card)
+        }, snap.scope) : /* @__PURE__ */ jsx57("p", {
+          className: "fc2-note",
+          role: "status",
+          "data-part": "recorded",
+          children: result
+        }, "r")
       ]
     }, "d") : null,
     others.length === 0 ? null : /* @__PURE__ */ jsxs50("div", {
@@ -15715,7 +15867,8 @@ function RetryDecisionBlock({ ctx, unit, item, actions }) {
   const decide = /* @__PURE__ */ jsx57(Decide, {
     ctx,
     snap,
-    others
+    others,
+    result: useRecordedResult(ctx, unit)
   });
   const card = carded(item, snap.card);
   const slot = {
@@ -16485,7 +16638,8 @@ function ReviewsPointer({ ctx, item, acts, onReviews }) {
   });
 }
 function UnitAction({ ctx, detail, unit, item, retry, onReviews }) {
-  if (unit !== null && (retry?.needs_you === true || unit.actions.some((a) => a.kind === DECISION_KIND))) {
+  const recorded = useRecordedResult(ctx, unit) !== null;
+  if (unit !== null && (recorded || retry?.needs_you === true || unit.actions.some((a) => a.kind === DECISION_KIND))) {
     return /* @__PURE__ */ jsx60(RetryDecisionBlock, {
       ctx,
       item: retry,

@@ -51,6 +51,10 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             "**Journey contracts:** never edit one, its `probe` or `fixtures` (no Specification authorizes it);"
             " block `needs_input` instead.",
         )),
+        ("class_wide_correction", "A Retry corrects each owed finding's whole class and reports its corrections", (
+            "(each with a test or a stated proof) for its whole affected class",
+            "Report `corrections` for each `- Mandatory findings:` id.",
+        )),
     ),
     "verify-code": (
         ("mechanical_verify_no_rerun", "Never re-runs deterministic checks a pinned Mechanical Verification receipt proved", (
@@ -69,6 +73,15 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             "**Agent-facing prose audit:** flag added or bloated agent-facing prose (`AGENTS.md`, rules, skills,"
             " architecture markdown) restating code/types/file layouts or documenting a mechanically enforceable rule"
             " instead of encoding it in executable checks.",
+        )),
+        ("complete_report", "Keeps checking past a blocker, keeps shared causes and states coverage on any verdict", (
+            "a blocker settles the verdict, not the search.", "one `cause` per shared mechanism",
+            "`coverage` states what you checked (how, result) and material limits.",
+            "A narrow, well-supported pass is valid; never speculation, nits or unchecked areas as findings.",
+        )),
+        ("recheck_judges_the_class", "Rechecks the affected class; history and Build claims certify nothing", (
+            "judge the whole affected class against `spec.md`, not the suggested patch;",
+            "earlier passes and the Build's `corrections` are claims to retest, not verdicts.",
         )),
         ("journey_probe_fidelity", "Judges journey probe fidelity beyond mechanical loosening", (
             "**Journey probe fidelity:** a changed journey `probe`/`fixtures` must observe the real end boundary,"

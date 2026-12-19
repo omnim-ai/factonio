@@ -33,7 +33,7 @@ LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".
-REASONING_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+REASONING_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 # Remote GitHub CI pre-gate before AI Verification: `auto` gates only `rigor: high`, `always` gates every PR, `never` none.
 GATE_VERIFY_ON_CI_POLICIES: tuple[str, ...] = ("auto", "always", "never")
 # Merge Gate trunk-overlap handling: `strict` blocks any overlap; `conflicts_only` waives GitHub-MERGEABLE overlap.
@@ -787,13 +787,15 @@ def barrier_text(text: str, hidden: Optional[Collection[str]] = ()) -> str:
     """``text`` in full: withheld when it mentions a holdout or any reading (`_readings`) of it contains a ``hidden``
     name (``None``: always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is
     `WITHHELD_SENSITIVE`."""
-    if hidden is None or contains_holdout_reference(text):
+    if hidden is None or contains_holdout_reference(text) or names_any(text, hidden):
         return WITHHELD_BARRIER
-    if hidden:
-        readings = _readings(text)
-        if any(name in reading for reading in readings for name in hidden):
-            return WITHHELD_BARRIER
     return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
+
+
+def names_any(text: str, names: Collection[str]) -> bool:
+    """Does any reading (`_readings`) of ``text`` contain one of the casefolded ``names``? Decided on ``text`` alone, so
+    no other reason `barrier_text` withholds it masks a match."""
+    return bool(names) and any(name in reading for reading in _readings(text) for name in names)
 
 
 # --- gate-loosening vocabulary -------------------------------------------------------------------
