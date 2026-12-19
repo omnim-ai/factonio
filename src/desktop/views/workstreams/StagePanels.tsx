@@ -7,7 +7,7 @@ import { openExternalUrl } from '../../api/host'
 import { RETRY_STAGE } from '../../api/routes'
 import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
-import { CiNote, LastChecked, STALE_GATE, lastOf, useCiView } from '../../components/CiEvidence'
+import { CiNote, LastChecked, STALE_GATE, gateHead, lastOf, useCiView } from '../../components/CiEvidence'
 import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
@@ -140,7 +140,8 @@ function AiPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
 function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
   const old = ci?.historical === true
   const rows: [string, ReactNode][] = [['State', old ? 'Unconfirmed' : stageStateWord(gate.state)], ['Method', gate.method ?? '—']]
-  rows.push([old ? 'Observed head' : 'Head', gate.head_sha ? <code key="sha" className="fc2-mono">{shortSha(gate.head_sha)}</code> : '—'])
+  const head = gateHead(gate, ci)
+  rows.push([old ? 'Observed head' : 'Head', head ? <code key="sha" className="fc2-mono">{shortSha(head)}</code> : '—'])
   if (ci === null) rows.push(['Checked', msAgo(gate.snapshot_ms)])
   return <KeyValue rows={rows} />
 }

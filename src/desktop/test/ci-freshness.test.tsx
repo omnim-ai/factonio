@@ -2,175 +2,17 @@
 // from served deadlines only, with a quiet feed and a fake clock. Responses change only after a due scoped request:
 // the first yields an unavailable observation, the next passing CI. Also the shared schedule (one request for both
 // panes), hide / resume, collapse, disposal, transport failure, a late reply and an older backend.
-import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test'
-import type { PluginContext, PluginRestOptions, QueryClient, UseQueryOptions } from '@hermes/plugin-sdk'
-import type { HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, mountAreas, normText, setLocation } from './harness'
+import { describe, expect, jest, test } from 'bun:test'
+import type { PluginContext, PluginRestOptions, QueryClient } from '@hermes/plugin-sdk'
+import type { HostNode, Mounted } from './harness'
+import { byAttr, find, findAll, fire, get, makeStorage, mountAreas, normText, setLocation } from './harness'
+import type { Rec } from './ciFixture'
+import { CAPS, HEAD, RUNNING, S, STATUS, Server, T0, WS, ciClockPerTest, flush, hostCache, inspector, mountInspector, mountRail, passing, rail, rejected, scoped, settle, unavailable, until } from './ciFixture'
 
 const { CiSchedule, CI_RECHECK_MS } = await import('../api/ciRefresh')
 const { utcStamp } = await import('../components/CiEvidence')
 
-type Rec = Record<string, unknown>
-const T0 = Date.UTC(2026, 11, 18, 5, 52, 54)
-const WS = 'ws-ci'
-const S = 'sess_ci'
-const HEAD = 'a'.repeat(40)
-const CAPS = ['v2_events', 'v2_inbox', 'v2_workstreams', 'v2_refresh', 'v2_meta_taxonomy']
-const STATUS = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: null }
-const TAXONOMY = { version: '1', decision_types: [], results: [], categories: [], workstream_statuses: [], phases: [], inbox_kinds: [], intervention_types: [],
-  merge_states: [{ code: 'checking', label: 'Checking' }, { code: 'held', label: 'Held' }], stages: [] }
-
-interface Phase { readonly freshness: Rec | null; readonly ci: string; readonly cell: [string, string]; readonly merge: string; readonly gate: string; readonly line?: string }
-const RUNNING: Phase = { freshness: { state: 'fresh', last_ok_ms: T0, refresh_at_ms: T0 + 25_000 }, ci: 'running', cell: ['info', 'Running'], merge: 'checking', gate: 'running' }
-const unavailable = (at: number): Phase => ({ freshness: { state: 'unavailable', last_ok_ms: T0, refresh_at_ms: at + 25_000 }, ci: 'none', cell: ['warn', ''], merge: 'checking', gate: 'pending' })
-const passing = (at: number): Phase => ({ freshness: { state: 'fresh', last_ok_ms: at, refresh_at_ms: at + 180_000 }, ci: 'pass', cell: ['ok', 'Passed'], merge: 'held', gate: 'pending', line: 'CI passed · CI 1/1' })
-const rejected = (at: number): Phase => ({ freshness: { state: 'fresh', last_ok_ms: at, refresh_at_ms: at + 180_000 }, ci: 'fail', cell: ['bad', 'Failed'], merge: 'held', gate: 'fail', line: 'CI rejected · CI 0/1' })
-
-const stage = (code: string, label: string, status: string) => ({ stage: code, label, status, started_ms: null, ended_ms: null })
-function unitOf(p: Phase, legacy = false, head = HEAD): Rec {
-  const u: Rec = {
-    key: 'pr:7', title: 'Cache build dependencies', state: 'gate_wait', spine: ['pass', 'pass', 'pass', p.gate], badge: p.merge === 'held' ? 'Held' : 'Checking', tone: 'info',
-    change: { forge: 'github', change_id: 7, url: 'https://github.com/acme/runner/pull/7', head_sha: head, state: 'open', merged_ms: null },
-    featured_stage: 'merge_gate', merge_state: p.merge, activity: 'running', retry_summary: null, queue_reason: null, ci_freshness: p.freshness,
-    status_line: p.line ?? 'Waiting on CI · CI 0/1', active_seconds: 0, live_anchors_ms: [], need: null, fast_path: false, retry: null,
-    stage_flow: [stage('build', 'Build', 'pass'), stage('mechanical_verification', 'Mechanical Verification', 'pass'), stage('ai_verification', 'AI Verification', 'pass'), stage('merge_gate', 'Merge Gate', p.gate)],
-    checks: p.ci === 'none' ? [] : [{ group: 'ci', name: 'shard 5', state: p.ci, url: null, repro_command: null, duration_seconds: null }],
-    merge_gate: { state: p.gate, method: 'squash', head_sha: head, snapshot_ms: T0, stale: false, ready_to_land: false, cells: [
-      { key: 'ci', label: 'CI', state: p.cell[0], value: p.cell[1] || null }, { key: 'reviews', label: 'Reviews', state: 'warn', value: 'Pending' }, { key: 'branch', label: 'Branch', state: 'ok', value: 'Up to date' }] },
-    rounds: [], panel: null, countersign: null, actions: [], wall_seconds: 10, anchor_epoch_ms: null, specialist_review: null,
-  }
-  if (legacy) Reflect.deleteProperty(u, 'ci_freshness')
-  return u
-}
-const wsOf = (units: Rec[]): Rec => ({ workstream: WS, title: 'CI freshness', repo: 'acme/runner', mode: 'feature', status: 'in_progress', status_label: 'In progress', status_reason: null, tone: 'info',
-  framing: { define: 'done', design: 'done' }, planned_units: 1, done_units: 0, running_count: 0, needs_you_count: 0, active: true, audit_count: 0, latest_activity_ms: T0, created_ms: T0,
-  version: 'v', human_decision_count: 0, framing_steps: [], paused: false, units })
-
-/** A fake backend: a due scoped POST advances `phases`; `post` may hold or reject it. GETs are counted, never advance. */
-class Server {
-  phase: Phase = RUNNING
-  head = HEAD
-  /** The detail read's own observation (a detail cached apart from the list), else `phase`. */
-  detailPhase: Phase | null = null
-  posts: { at: number; body: unknown }[] = []
-  gets = 0
-  hold: ((settle: () => void) => void) | null = null
-  reject = false
-  legacy = false
-  constructor(readonly steps: ((at: number) => Phase)[] = [unavailable, passing]) {}
-  rest = (path: string, o?: PluginRestOptions): unknown => {
-    if (path === '/status') return STATUS
-    if (path.startsWith('/v2/meta/taxonomy')) return TAXONOMY
-    if (path.startsWith('/v2/events')) return { cursor: 'c1', reset: false, events: [] }  // a live, quiet feed
-    if (o?.method === 'POST') return this.post(o.body)
-    if (path.startsWith('/v2/workstreams/')) { this.gets++; return { ...wsOf([unitOf(this.detailPhase ?? this.phase, this.legacy, this.head)]), arenas: [], actions: [], framing_cards: [], pause: null } }
-    if (path.startsWith('/v2/workstreams')) return { scope: 'session', next_cursor: null, has_more: false, total_count: 1, counts: {}, workstreams: [wsOf([unitOf(this.phase, this.legacy, this.head)])] }
-    if (path.startsWith('/v2/inbox')) return { scope: 'session', version: 'i', summary: { need_you_count: 0, running_count: 0, preview: [] }, items: [] }
-    return {}
-  }
-
-  private post(body: unknown): Promise<unknown> {
-    const at = Date.now()
-    this.posts.push({ at, body })
-    if (this.reject) return Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'down' } } })
-    const due = typeof this.phase.freshness?.['refresh_at_ms'] === 'number' && at >= (this.phase.freshness['refresh_at_ms'] as number)
-    const next = due ? this.steps.shift() : undefined
-    const answer = () => { if (next !== undefined) this.phase = next(at) }
-    const reply = { summaries_kicked: false, gate_refresh_kicked: next !== undefined }
-    if (this.hold === null) { answer(); return Promise.resolve(reply) }
-    const hold = this.hold
-    return new Promise(resolve => { hold(() => { answer(); resolve(reply) }) })
-  }
-}
-
-/** A stateful host cache shared by `ms` (one host query client): an invalidation marks entries stale; a read of a
- * stale entry refetches once. */
-function hostCache(...ms: Mounted[]): void {
-  const cache = new Map<string, { data: unknown; fetching: boolean; stale: boolean }>()
-  env.queryData = { v2: (o: UseQueryOptions<unknown>): QueryResult => {
-    if (o.enabled === false) return { data: undefined, isLoading: false, isError: false }
-    const k = JSON.stringify(o.queryKey)
-    const was = cache.get(k)
-    if (was === undefined || (was.stale && !was.fetching)) {
-      const e = { data: was?.data, fetching: true, stale: false }
-      cache.set(k, e)
-      Promise.resolve(o.queryFn({} as never)).then(data => { if (cache.get(k) === e) cache.set(k, { data, fetching: false, stale: false }) }, () => { if (cache.get(k) === e) cache.set(k, { ...e, fetching: false }) })
-    }
-    const e = cache.get(k) as { data: unknown; fetching: boolean }
-    return { data: e.data, isLoading: e.data === undefined, isError: false, isFetching: e.fetching } as QueryResult
-  } }
-  for (const m of ms) {
-    Object.assign(m.client, { invalidateQueries: ({ queryKey }: { queryKey: readonly unknown[] }) => {
-      m.client.invalidated.push(queryKey.join('/'))
-      const prefix = JSON.stringify(queryKey).slice(0, -1)
-      for (const [k, e] of cache) if (k.startsWith(prefix)) cache.set(k, { ...e, stale: true })
-      return Promise.resolve()
-    } })
-  }
-}
-
-async function flush(): Promise<void> { for (let i = 0; i < 20; i++) await Promise.resolve() }
-async function settle(m: Mounted, n = 6): Promise<unknown> {
-  for (let i = 0; i < n; i++) { m.render(); await flush() }
-  return m.render()
-}
-/** Advance fake time to `T0 + ms` in 1 s steps, rendering each step. */
-async function until(m: Mounted, ms: number): Promise<unknown> {
-  while (Date.now() < T0 + ms) {
-    jest.advanceTimersByTime(Math.min(1000, T0 + ms - Date.now()))
-    await settle(m, 2)
-  }
-  return settle(m)
-}
-
-const scoped = (s: Server) => s.posts.filter(p => (p.body as Rec | undefined)?.['workstream'] === WS)
-const text = (n: HostNode | null) => (n === null ? null : normText(n))
-
-function mountInspector(s: Server): Mounted {
-  const m = mountArea('page', { storage: makeStorage(), rest: s.rest })
-  hostCache(m)
-  setLocation(`#/factonio?tab=work&ws=${WS}&unit=pr%3A7&stage=merge_gate`)
-  return m
-}
-const inspector = (tree: unknown) => {
-  const panel = get(tree, byAttr('id', 'fc2-stage-panel'))
-  const head = get(tree, hasCls('fc2-insp-head'))
-  return {
-    badge: text(get(head, hasCls('fc2-badge'))), time: text(find(panel, hasCls('fc2-ci-time'))?.node ?? null), note: text(find(panel, hasCls('fc2-ci-note'))?.node ?? null),
-    cells: findAll(panel, hasCls('fc2-cell')).map(h => normText(h.node)), step: text(get(tree, byAttr('id', 'fc2-step-merge_gate'))),
-    spins: findAll(panel, n => n.props['data-kind'] === 'spin' || hasCls('fc2-spin')(n)).length,
-  }
-}
-
-function mountRail(s: Server): Mounted {
-  ;(globalThis as Rec)['ResizeObserver'] = class { constructor(private readonly cb: (e: unknown[]) => void) {} observe() { this.cb([{ contentRect: { width: 260 } }]) } disconnect() { /* none */ } }
-  const m = mountArea('pane', { focused: S, storage: makeStorage(), rest: s.rest })
-  hostCache(m)
-  setLocation('')
-  return m
-}
-const rail = (tree: unknown) => {
-  const row = get(tree, n => n.type === 'li' && n.props['data-unit'] === 'pr:7', 'unit pr:7')
-  const gate = find(row, byAttr('data-stage', 'merge_gate'))
-  const toggle = find(row, n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'merge_gate')
-  return { badge: text(get(row, hasCls('fc2-urow-badge'))), time: text(find(row, hasCls('fc2-ci-time'))?.node ?? null),
-    note: text(find(row, hasCls('fc2-ci-note'))?.node ?? null), gate: gate === null ? null : text(gate.node), open: row.props['data-open'],
-    gateOpen: toggle?.node.props['aria-expanded'] ?? null }
-}
-
-let doc: (EventTarget & { visibilityState: string }) | null = null
-// The harness's own `document` (and any `ResizeObserver`): restored after each test, so later files keep them.
-const HOST_GLOBALS = ['document', 'ResizeObserver'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
-beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(T0) })
-afterEach(() => {
-  jest.useRealTimers()
-  env.queryData = {}
-  for (const [k, d] of HOST_GLOBALS) {
-    if (d === undefined) Reflect.deleteProperty(globalThis, k)
-    else Object.defineProperty(globalThis, k, d)
-  }
-  doc = null
-})
+ciClockPerTest()
 
 describe('CI freshness', () => {
   test('the Inspector alone rechecks a quiet Change: fresh, expired at the served deadline, requesting, unavailable, then passing', async () => {
@@ -329,7 +171,15 @@ describe('CI freshness schedule', () => {
   }) as unknown as PluginContext
   const disposers: (() => void)[] = []
   const client = (reads: string[]) => ({ invalidateQueries: ({ queryKey }: { queryKey: readonly unknown[] }) => { reads.push(queryKey.join('/')); return Promise.resolve() } }) as unknown as QueryClient
-  const sub = (due: number | null, seen: unknown[] = []) => ({ at: due, demand: true, listener: (c: unknown) => { seen.push(c) } })
+  /** One observation per deadline here (`obs@<ms>`): the identity is what qualifies, the deadline only schedules. */
+  const ev = (due: number) => [{ id: `obs@${due}`, at: due }]
+  const sub = (due: number | null, seen: unknown[] = []) => ({ evidence: due === null ? [] : ev(due), demand: true, listener: (c: unknown) => { seen.push(c) } })
+  type Seen = { request: { requesting: boolean; failed: ReadonlySet<string> } }[]
+  /** The request state one pane renders: failed when it shows an observation a rejection was about. */
+  const of = (seen: Seen, pane: { evidence: readonly { id: string }[] }) => {
+    const c = seen.at(-1)
+    return c === undefined ? undefined : { requesting: c.request.requesting, failed: pane.evidence.some(e => c.request.failed.has(e.id)) }
+  }
 
   test('two panes share one schedule and one request; one leaving keeps it, the last leaving stops it', async () => {
     const posts: number[] = []
@@ -356,7 +206,7 @@ describe('CI freshness schedule', () => {
   })
 
   test('a hidden document runs no loop; becoming visible reconsiders overdue work; a late reply after leaving is ignored', async () => {
-    doc = Object.assign(new EventTarget(), { visibilityState: 'hidden' })
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'hidden' })
     Object.defineProperty(globalThis, 'document', { value: doc, configurable: true, writable: true })
     const posts: number[] = []
     let answer: (v: unknown) => void = () => undefined
@@ -411,31 +261,31 @@ describe('CI freshness schedule', () => {
     let fail: (e: unknown) => void = () => undefined
     const ctx = ctxOf(posts, () => new Promise((_r, reject) => { fail = reject }))
     const schedule = new CiSchedule(WS)
-    const seen: { request: { requesting: boolean; failed: boolean } }[] = []
+    const seen: Seen = []
     const asks = sub(T0, seen)
     const leaveAsks = schedule.subscribe(asks)
     schedule.update({ ctx, client: client([]), status: STATUS })
     jest.advanceTimersByTime(1)
-    expect([posts.map(t => Math.floor(t / 1000)), seen.at(-1)?.request]).toEqual([[0], { requesting: true, failed: false }])
-    asks.at = T0 + 180_000  // a newer served observation lands while the request is out
+    expect([posts.map(t => Math.floor(t / 1000)), of(seen, asks)]).toEqual([[0], { requesting: true, failed: false }])
+    asks.evidence = ev(T0 + 180_000)  // a newer served observation lands while the request is out
     schedule.update({ ctx, client: client([]), status: STATUS })
     fail({ status: 503 })
     await flush()
-    expect(seen.at(-1)?.request).toEqual({ requesting: false, failed: false })
+    expect(of(seen, asks)).toEqual({ requesting: false, failed: false })
     // A failure about evidence still shown stands; once only a watching pane remains, its newer evidence drops it.
     jest.setSystemTime(T0 + 200_000)
-    const watching: { request: { failed: boolean } }[] = []
+    const watching: Seen = []
     const watcher = { ...sub(T0 + 180_000, watching), demand: false }
     const leaveWatcher = schedule.subscribe(watcher)
     jest.advanceTimersByTime(1)
     fail({ status: 503 })
     await flush()
-    expect([posts.length, watching.at(-1)?.request.failed]).toEqual([2, true])
+    expect([posts.length, of(watching, watcher)?.failed]).toEqual([2, true])
     leaveAsks()
-    expect(watching.at(-1)?.request.failed).toBe(true)
-    watcher.at = T0 + 400_000
+    expect(of(watching, watcher)?.failed).toBe(true)
+    watcher.evidence = ev(T0 + 400_000)
     schedule.update({ ctx, client: client([]), status: STATUS })
-    expect(watching.at(-1)?.request.failed).toBe(false)
+    expect(of(watching, watcher)?.failed).toBe(false)
     leaveWatcher()
   })
 
@@ -444,7 +294,6 @@ describe('CI freshness schedule', () => {
     let fail: (e: unknown) => void = () => undefined
     const ctx = ctxOf(posts, () => new Promise((_r, reject) => { fail = reject }))
     const schedule = new CiSchedule(WS)
-    type Seen = { request: { requesting: boolean; failed: boolean } }[]
     const railSeen: Seen = []
     const inspSeen: Seen = []
     const lateSeen: Seen = []
@@ -454,16 +303,17 @@ describe('CI freshness schedule', () => {
     schedule.subscribe(inspPane)
     schedule.update({ ctx, client: client([]), status: STATUS })
     jest.advanceTimersByTime(1)
-    inspPane.at = T0 + 180_000  // the Inspector's read lands newer evidence while the request is out; the rail's lags
+    inspPane.evidence = ev(T0 + 180_000)  // the Inspector's read lands newer evidence while the request is out; the rail's lags
     schedule.update({ ctx, client: client([]), status: STATUS })
     fail({ status: 503 })
     await flush()
-    schedule.subscribe(sub(T0, lateSeen))  // another pane showing the evidence the rejection was about
-    expect([posts.length, railSeen.at(-1)?.request, inspSeen.at(-1)?.request, lateSeen.at(-1)?.request.failed])
+    const latePane = sub(T0, lateSeen)
+    schedule.subscribe(latePane)  // another pane showing the evidence the rejection was about
+    expect([posts.length, of(railSeen, railPane), of(inspSeen, inspPane), of(lateSeen, latePane)?.failed])
       .toEqual([1, { requesting: false, failed: true }, { requesting: false, failed: false }, true])
-    railPane.at = T0 + 180_000  // the rail catches up: the failure no pane shows any more is gone
+    railPane.evidence = ev(T0 + 180_000)  // the rail catches up: only the joining pane still shows the failed observation
     schedule.update({ ctx, client: client([]), status: STATUS })
-    expect([railSeen.at(-1)?.request.failed, inspSeen.at(-1)?.request.failed]).toEqual([false, false])
+    expect([of(railSeen, railPane)?.failed, of(inspSeen, inspPane)?.failed, of(lateSeen, latePane)?.failed]).toEqual([false, false, true])
   })
 
   test('disposal stops every schedule of the plugin context', async () => {

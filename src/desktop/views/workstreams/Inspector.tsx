@@ -4,7 +4,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId } from '../../api/actions'
-import { earliestDue, useCiClock } from '../../api/ciRefresh'
+import { useCiClock } from '../../api/ciRefresh'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { RETRY_KIND, RETRY_STAGE, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
@@ -393,7 +393,7 @@ function InspectorBody({ ctx, ws, route, go }: { ctx: PluginContext; ws: string;
   // While open and visible it asks for the shown Unit's (else every Unit's) due CI refresh: one shared schedule.
   const units = query.data?.units ?? []
   const shown = units.filter(u => u.key === route.unit)
-  const clock = useCiClock(ctx, statusData, ws, earliestDue(shown.length > 0 ? shown : units), true)
+  const clock = useCiClock(ctx, statusData, ws, shown.length > 0 ? shown : units, true)
   if (query.data === undefined && query.isError && parseV2Error(query.error).status === 404) return <NotHere title="That workstream is not here" go={go} />
   return <ScreenState query={query} paused={paused}>
     {detail => <InspectorContent key={`${detail.workstream}\u0000${route.unit ?? ''}`} ctx={ctx} detail={detail} route={route} go={go} clock={clock} />}

@@ -1,27 +1,70 @@
 // Visible-only, Workstream-scoped CI refresh demand shared by the rail and the Inspector. An expanded rail Unit and
-// an open Inspector each subscribe their Workstream with the earliest served `ci_freshness.refresh_at_ms` they show
-// (null: they only watch its request state). One schedule per plugin context and Workstream wakes at that served
+// an open Inspector each subscribe their Workstream with the CI evidence they show (each Unit's observation identity
+// and served `ci_freshness.refresh_at_ms`). One schedule per plugin context and Workstream wakes at the earliest served
 // deadline (so the presentation expires then, even while a POST must wait) and, while evidence stays due, requests
 // `POST /v2/refresh {workstream}` under the shared 60 s throttle and re-reads the Workstream at most every
 // `CI_RECHECK_MS`, so a quiet or interrupted feed still picks up a persisted result. A hidden document, the last
-// subscriber leaving or disposal stops it; becoming visible re-evaluates overdue work. Deadlines are always served.
+// subscriber leaving or disposal stops it; becoming visible re-evaluates overdue work. Deadlines are always served
+// and only schedule: a rejected request qualifies the observations it was about (by identity), never a deadline.
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
-import type { StatusResponse } from '../types/api.generated'
+import type { ChangeV2, CiFreshnessV2, StatusResponse } from '../types/api.generated'
 import { useEffect, useQueryClient, useRef, useState } from './runtime'
 import { hasCapability, requestWorkstreamRefresh, v2Key, workstreamRefreshAt } from './v2'
 
 /** While evidence stays due, the Workstream is re-read (GET only) at most this often. */
 export const CI_RECHECK_MS = 15_000
 
-/** The Workstream's scoped request: one outstanding (`requesting`), and whether the last one was rejected or lost. */
-export interface CiRequest { readonly requesting: boolean; readonly failed: boolean }
+/** The Workstream's scoped request: one outstanding (`requesting`), and the observations (`CiEvidence.id`) a rejected
+ * or lost request was about and no valid newer observation has superseded yet. */
+export interface CiRequest { readonly requesting: boolean; readonly failed: ReadonlySet<string> }
 /** What a subscriber renders from: the request state and the time the schedule last woke. */
 export interface CiClock { readonly request: CiRequest; readonly nowMs: number }
-export const CI_IDLE: CiRequest = { requesting: false, failed: false }
+export const CI_IDLE: CiRequest = { requesting: false, failed: new Set() }
+
+/** One shown observation: its identity (Unit, Change, revision and observation) and its served refresh deadline. */
+export interface CiEvidence { readonly id: string; readonly at: number }
+
+const STATES: Readonly<Record<CiFreshnessV2['state'], true>> = { fresh: true, expired: true, unavailable: true, outdated: true, missing: true }
+const finiteMs = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+
+/** A Unit's served `ci_freshness` at the client boundary: `undefined` from an older backend (no field), null without
+ * an automatic target, the descriptor when this client supports it, else `'unsupported'` (an unknown state or
+ * malformed values: unconfirmed and never scheduled; no TTL is inferred). */
+export function servedFreshness(unit: object): CiFreshnessV2 | null | undefined | 'unsupported' {
+  const f: unknown = (unit as { ci_freshness?: unknown }).ci_freshness
+  if (f === undefined || f === null) return f
+  if (typeof f !== 'object') return 'unsupported'
+  const { state, last_ok_ms: lastOk, refresh_at_ms: at } = f as Record<string, unknown>
+  const known = typeof state === 'string' && Object.hasOwn(STATES, state) && finiteMs(at) && (lastOk === null || finiteMs(lastOk))
+  return known ? f as CiFreshnessV2 : 'unsupported'
+}
+
+type EvidenceUnit = { readonly key: string; readonly change?: Pick<ChangeV2, 'change_id' | 'head_sha'> | null }
+
+/** The observation a Unit shows, else null (no supported freshness: nothing to schedule or qualify). Its identity is
+ * the Unit, Change and revision plus the observation's served facts: age alone (fresh → expired) is the same
+ * observation; a new successful one moves `last_ok_ms`, a new failed or mismatched one its anchored deadline. */
+export function evidenceOf(unit: EvidenceUnit): CiEvidence | null {
+  const f = servedFreshness(unit)
+  if (f === null || f === undefined || f === 'unsupported') return null
+  const observed = f.state === 'expired' ? 'fresh' : f.state
+  const change = unit.change ?? null
+  return { id: JSON.stringify([unit.key, change?.change_id ?? null, change?.head_sha ?? null, observed, f.last_ok_ms, f.refresh_at_ms]), at: f.refresh_at_ms }
+}
+
+/** The earliest of `items`' deadlines (null: none). */
+function earliest<T>(items: Iterable<T>, deadlineOf: (item: T) => number | null): number | null {
+  let due: number | null = null
+  for (const item of items) {
+    const at = deadlineOf(item)
+    if (at !== null && (due === null || at < due)) due = at
+  }
+  return due
+}
 
 type Status = Pick<StatusResponse, 'capabilities'> | null | undefined
-/** A pane: the earliest served deadline it shows (`at`), whether it asks for that refresh (`demand`), its listener. */
-interface Sub { at: number | null; demand: boolean; readonly listener: (clock: CiClock) => void }
+/** A pane: the observations it shows, whether it asks for their due refresh (`demand`), its listener. */
+interface Sub { evidence: readonly CiEvidence[]; demand: boolean; readonly listener: (clock: CiClock) => void }
 /** What a schedule needs to request and re-read: the plugin context, its query client and the served capabilities. */
 interface RefreshDeps { readonly ctx: PluginContext; readonly client: QueryClient; readonly status: Status }
 
@@ -37,14 +80,12 @@ export class CiSchedule {
   /** While due and throttled: when the throttle next accepts this Workstream's request (else null). */
   private postAt: number | null = null
   private streak = false
-  private request: CiRequest = CI_IDLE
+  private requesting = false
   /** Bumped on stop: a late reply of an earlier subscription never changes the state shown. */
   private generation = 0
-  /** The served evidence (pane deadlines) the last rejected request was about: only a pane still showing one of them
-   * reads as failed, so newer evidence in any pane is never qualified by an older failure. */
-  private readonly failedFor = new Set<number | null>()
-  /** What each pane was last told about the failure (re-told when its evidence supersedes it). */
-  private readonly told = new WeakMap<Sub, boolean>()
+  /** The observations rejected requests were about (`CiEvidence.id`), while some pane still shows them: an
+   * acknowledgement (a no-op or a kick) changes nothing; only a pane's newer observation supersedes one. */
+  private failed: ReadonlySet<string> = new Set()
   private deps: RefreshDeps | null = null
   private readonly onVisibility = () => this.plan()
   /** Per unit key, the mounted panes that can announce its CI evidence, oldest first: only the first announces. */
@@ -80,7 +121,7 @@ export class CiSchedule {
     }
   }
 
-  /** A subscriber's deadline or the capabilities changed. */
+  /** A subscriber's evidence or the capabilities changed. */
   update(deps: RefreshDeps): void {
     this.deps = deps
     this.plan()
@@ -98,8 +139,8 @@ export class CiSchedule {
     this.streak = false
     this.recheckAt = 0
     this.postAt = null
-    this.request = CI_IDLE
-    this.failedFor.clear()
+    this.requesting = false
+    this.failed = new Set()
   }
 
   private cancel(): void {
@@ -108,23 +149,17 @@ export class CiSchedule {
     this.wakeAt = null
   }
 
-  /** The earliest served deadline among `subs` (null: none). */
-  private earliest(subs: Iterable<Sub>): number | null {
-    let due: number | null = null
-    for (const s of subs) if (s.at !== null && (due === null || s.at < due)) due = s.at
-    return due
-  }
+  private shown(): Set<string> { return new Set([...this.subs].flatMap(s => s.evidence.map(e => e.id))) }
 
   /** The earliest deadline a pane asks for. */
-  private due(): number | null { return this.earliest([...this.subs].filter(s => s.demand)) }
+  private due(): number | null { return earliest([...this.subs].filter(s => s.demand).flatMap(s => s.evidence), e => e.at) }
 
-  /** Forget failures about evidence no pane shows any more; re-tell a pane whose newer evidence superseded one. */
+  /** Forget failures about observations no pane shows any more (a newer one superseded them), telling every pane. */
   private dropSupersededFailure(): void {
-    const shown = new Set([...this.subs].map(s => s.at))
-    for (const at of this.failedFor) if (!shown.has(at)) this.failedFor.delete(at)
-    this.request = { ...this.request, failed: this.failedFor.size > 0 }
-    const now = Date.now()
-    for (const s of [...this.subs]) if (this.told.get(s) !== this.failedFor.has(s.at)) this.tell(s, now)
+    const shown = this.shown()
+    if ([...this.failed].every(id => shown.has(id))) return
+    this.failed = new Set([...this.failed].filter(id => shown.has(id)))
+    this.emit(Date.now())
   }
 
   private plan(): void {
@@ -159,7 +194,7 @@ export class CiSchedule {
     if (this.streak && now >= this.recheckAt) this.reread()
     if (!this.streak || now >= this.recheckAt) this.recheckAt = now + CI_RECHECK_MS
     this.streak = true
-    if (this.request.requesting) this.postAt = null
+    if (this.requesting) this.postAt = null
     else this.post(now)
   }
 
@@ -177,33 +212,26 @@ export class CiSchedule {
     this.postAt = sent === null && throttled && deps !== null ? workstreamRefreshAt(deps.ctx, this.workstream) : null
     if (sent === null) return
     const generation = this.generation
-    const about = new Set([...this.subs].map(s => s.at))
-    this.setRequest({ requesting: true, failed: this.request.failed })
-    // A rejection is about the evidence shown when it was sent: a pane showing newer evidence by then is not qualified.
-    const settle = (failed: boolean) => {
+    // A rejection is about the due observations shown when it was sent, whatever any pane shows by its reply.
+    const about = [...this.subs].flatMap(s => s.evidence).filter(e => e.at <= now).map(e => e.id)
+    this.requesting = true
+    this.emit(Date.now())
+    const settle = (rejected: boolean) => {
       if (generation !== this.generation) return
-      this.failedFor.clear()
-      if (failed) for (const at of about) this.failedFor.add(at)
-      this.setRequest({ requesting: false, failed })
+      this.requesting = false
+      if (rejected) this.failed = new Set([...this.failed, ...about])
+      this.emit(Date.now())
       this.dropSupersededFailure()
     }
     sent.then(() => settle(false), () => settle(true))
-  }
-
-  private setRequest(next: CiRequest): void {
-    this.request = next
-    this.emit(Date.now())
   }
 
   private emit(nowMs: number): void {
     for (const s of [...this.subs]) this.tell(s, nowMs)
   }
 
-  /** One pane's clock: the shared request state, failed only for the evidence that pane shows. */
   private tell(s: Sub, nowMs: number): void {
-    const failed = this.failedFor.has(s.at)
-    this.told.set(s, failed)
-    s.listener({ request: { requesting: this.request.requesting, failed }, nowMs })
+    s.listener({ request: { requesting: this.requesting, failed: this.failed }, nowMs })
   }
 }
 
@@ -226,26 +254,20 @@ export function ciScheduleFor(ctx: PluginContext, workstream: string): CiSchedul
   return schedule
 }
 
-/** The earliest served refresh deadline of `units` (their `ci_freshness`), else null (nothing to demand). */
-export function earliestDue(units: readonly { ci_freshness?: { refresh_at_ms: number } | null }[]): number | null {
-  let due: number | null = null
-  for (const u of units) {
-    const at = u.ci_freshness?.refresh_at_ms
-    if (typeof at === 'number' && Number.isFinite(at) && (due === null || at < due)) due = at
-  }
-  return due
-}
-
-/** Subscribe `workstream`'s schedule while mounted; with `demand`, ask for a refresh once `at` (the earliest served
- * deadline shown) is due, else only watch. Re-renders at `at` either way, so a shown observation expires on time. */
-export function useCiClock(ctx: PluginContext, status: Status, workstream: string, at: number | null, demand: boolean): CiClock {
+/** Subscribe `workstream`'s schedule while mounted with the observations `units` show; with `demand`, ask for a
+ * refresh once the earliest served deadline among them is due, else only watch. Re-renders at that deadline either
+ * way, so a shown observation expires on time. */
+export function useCiClock(ctx: PluginContext, status: Status, workstream: string, units: readonly EvidenceUnit[], demand: boolean): CiClock {
   const client = useQueryClient()
   const [clock, setClock] = useState<CiClock>(() => ({ request: CI_IDLE, nowMs: Date.now() }))
   const [expiredAt, setExpiredAt] = useState(0)
   const schedule = ciScheduleFor(ctx, workstream)
   const subRef = useRef<Sub | null>(null)
+  const evidence = units.flatMap(u => evidenceOf(u) ?? [])
+  const shown = JSON.stringify(evidence)
+  const at = earliest(evidence, e => e.at)
   useEffect(() => {
-    const own: Sub = { at: null, demand: false, listener: setClock }
+    const own: Sub = { evidence: [], demand: false, listener: setClock }
     subRef.current = own
     const leave = schedule.subscribe(own)
     return () => {
@@ -256,10 +278,10 @@ export function useCiClock(ctx: PluginContext, status: Status, workstream: strin
   useEffect(() => {
     const own = subRef.current
     if (own === null) return
-    own.at = at
+    own.evidence = JSON.parse(shown) as CiEvidence[]
     own.demand = demand
     schedule.update({ ctx, client, status })
-  }, [schedule, at, demand, status, ctx, client])
+  }, [schedule, shown, demand, status, ctx, client])
   useEffect(() => {
     if (at === null) return undefined
     const timer = setTimeout(() => setExpiredAt(Date.now()), Math.max(0, at - Date.now()))

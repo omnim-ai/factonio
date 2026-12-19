@@ -15,7 +15,7 @@ import { RETRY_KIND, RETRY_STAGE, gateHref, inspectorHref, specialistsHref } fro
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
-import { CiNote, LastChecked, STALE_GATE, ciDerived, lastOf, useCiView } from '../../components/CiEvidence'
+import { CiNote, LastChecked, STALE_GATE, ciDerived, gateHead, lastOf, useCiView } from '../../components/CiEvidence'
 import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { Cell, RunningGlyph, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
@@ -212,9 +212,10 @@ const detailChecks = (open: readonly CheckV2[], live: boolean) => (live ? open.s
 
 /** Method, the (observed) head and, without served freshness, its relative `Checked` time. */
 function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
+  const head = gateHead(gate, ci)
   return <p className="fc2-facts">
     <span key="m">{gate.method ?? 'No method'}</span>
-    {gate.head_sha ? <span key="h">{ci?.historical === true ? 'Observed head ' : 'Head '}<code className="fc2-mono">{shortSha(gate.head_sha)}</code></span> : null}
+    {head ? <span key="h">{ci?.historical === true ? 'Observed head ' : 'Head '}<code className="fc2-mono">{shortSha(head)}</code></span> : null}
     {gate.snapshot_ms === null || ci !== null ? null : <span key="c">{`Checked ${msAgo(gate.snapshot_ms)}`}</span>}
   </p>
 }

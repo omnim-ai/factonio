@@ -3,10 +3,10 @@
 // Words only: the server decides every state and deadline; past its served deadline a `fresh` observation reads as
 // expired, and anything but fresh evidence is historical (static, qualified `Last:`, never a live or verdict glyph).
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { earliestDue, useCiClock, useCiHerald } from '../api/ciRefresh'
+import { evidenceOf, servedFreshness, useCiClock, useCiHerald } from '../api/ciRefresh'
 import type { CiClock } from '../api/ciRefresh'
 import { useStatusQuery } from '../api/live'
-import type { CiFreshnessV2, ChangeV2, UnitSummaryV2 } from '../types/api.generated'
+import type { CiFreshnessV2, ChangeV2, MergeGateV2, UnitSummaryV2 } from '../types/api.generated'
 
 export type CiShown = CiFreshnessV2['state'] | 'failed' | 'unconfirmed'
 
@@ -37,17 +37,15 @@ export const REQUESTING = 'Requesting refresh'
 export const STALE_GATE = 'This Merge Gate snapshot is stale.'
 export const REQUESTING_NOTE = 'Requesting Workstream refresh\u2026'
 
-type FreshUnit = Pick<UnitSummaryV2, 'merge_state' | 'featured_stage' | 'change'>
-type HeraldUnit = FreshUnit & Pick<UnitSummaryV2, 'key' | 'title' | 'status_line'>
-
-/** A unit's served freshness: `undefined` from an older backend (no field), null without an automatic target. */
-export const freshnessOf = (unit: object): CiFreshnessV2 | null | undefined => (unit as { ci_freshness?: CiFreshnessV2 | null }).ci_freshness
+type FreshUnit = Pick<UnitSummaryV2, 'key' | 'merge_state' | 'featured_stage' | 'change'>
+type HeraldUnit = FreshUnit & Pick<UnitSummaryV2, 'title' | 'status_line'>
 
 /** A served open, numbered GitHub / GitLab Change. */
 const OPEN_REMOTE = (c: ChangeV2 | null | undefined) => c != null && (c.forge === 'github' || c.forge === 'gitlab') && typeof c.change_id === 'number' && c.state === 'open'
 
-/** An older backend serves no freshness: open remote work has CI of unknown age (no schedule, no request invented). */
-const legacyView = (unit: FreshUnit): CiView | null => (OPEN_REMOTE(unit.change)
+/** An older backend (no freshness) or one this client does not support (an unknown state): open remote work has CI
+ * of unknown age, historical with no trusted time (no schedule, no request invented). */
+const unconfirmedView = (unit: FreshUnit): CiView | null => (OPEN_REMOTE(unit.change)
   ? { shown: 'unconfirmed', historical: true, word: WORDS.unconfirmed, note: NOTES.unconfirmed ?? null, requesting: false, lastOk: null } : null)
 
 /** A served observation time `Date` can show; any other value (e.g. out of range) is no known time. */
@@ -58,10 +56,13 @@ const stateAt = (f: CiFreshnessV2, nowMs: number): CiFreshnessV2['state'] => (f.
 
 /** The CI evidence of one unit at `clock`; null when the server serves no CI to qualify (no target, merged, local). */
 export function ciView(unit: FreshUnit | null, clock: CiClock): CiView | null {
-  const f = unit === null ? null : freshnessOf(unit)
+  const f = unit === null ? null : servedFreshness(unit)
   if (unit === null || f === null || unit.merge_state === 'merged') return null
-  if (f === undefined) return legacyView(unit)
-  const shown: CiShown = clock.request.failed ? 'failed' : stateAt(f, clock.nowMs)
+  if (f === undefined || f === 'unsupported') return unconfirmedView(unit)
+  // Failed only while it shows an observation a rejected request was about (never by deadline: another observation,
+  // revision or Change sharing it stays as served).
+  const failed = clock.request.failed.has(evidenceOf(unit)?.id ?? '')
+  const shown: CiShown = failed ? 'failed' : stateAt(f, clock.nowMs)
   return {
     shown, historical: shown !== 'fresh', word: shown === 'fresh' ? null : WORDS[shown], note: NOTES[shown] ?? null,
     requesting: clock.request.requesting, lastOk: observedMs(f.last_ok_ms),
@@ -79,6 +80,11 @@ export function compactWord(unit: FreshUnit, view: CiView | null, served: string
   const word = view.word !== null && ciDerived(unit) ? view.word : served
   return view.requesting ? `${word} \u00b7 ${REQUESTING}` : word
 }
+
+/** The head a gate fact names: the Unit's head for current evidence, else (historical) the snapshot's own observed
+ * head when served, never the Unit's head in its place (null: not shown). */
+export const gateHead = (gate: Pick<MergeGateV2, 'head_sha'> & { observed_head_sha?: string | null }, view: CiView | null): string | null =>
+  (view?.historical === true ? gate.observed_head_sha ?? null : gate.head_sha)
 
 /** A historical fact keeps its word, qualified. */
 export const lastOf = (view: CiView | null, value: string): string => (view?.historical === true ? `Last: ${value}` : value)
@@ -136,7 +142,7 @@ export interface CiShownAt { readonly view: CiView | null; readonly nowMs: numbe
  * (an expanded rail Unit, an open Inspector), else it only watches. */
 export function useCiView(ctx: PluginContext, workstream: string, unit: FreshUnit & { ci_freshness?: CiFreshnessV2 | null }, demand: boolean): CiShownAt {
   const { status } = useStatusQuery(ctx)
-  const clock = useCiClock(ctx, status.data, workstream, earliestDue([unit]), demand)
+  const clock = useCiClock(ctx, status.data, workstream, [unit], demand)
   return { view: ciView(unit, clock), nowMs: clock.nowMs }
 }
 
