@@ -1332,9 +1332,13 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             self.assertNotIn("verification_mode", res)
             self.assertNotIn("## Verification Mode", diff.body)
             self.assertNotIn("## Behavior Check Execution", bb.body)
-            res_none, diff_none, bb_none = self._spawn(home, register=False, fast_path=None)
+        # A fresh round in its own home: the PR's unresolvable base never reuses (nor duplicates) a live one.
+        with isolated_hermes_home(stores=True) as other:
+            res_none, diff_none, bb_none = self._spawn(other, fast_path=None)
             self.assertNotIn("verification_mode", res_none)
-            self.assertEqual((diff.body, bb.body), (diff_none.body, bb_none.body))
+            self.assertNotEqual(res_none["spawned_cards"], res["spawned_cards"])
+            self.assertEqual((diff.body.replace(str(home), "<home>"), bb.body.replace(str(home), "<home>")),
+                             (diff_none.body.replace(str(other), "<home>"), bb_none.body.replace(str(other), "<home>")))
 
     def test_fast_path_stamps_modes_without_leaking_blackbox_reasons(self):
         with isolated_hermes_home(stores=True) as home:
