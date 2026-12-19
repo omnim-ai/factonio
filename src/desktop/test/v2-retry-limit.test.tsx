@@ -514,7 +514,10 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
     const units = good['units'] as Rec[]
     const first = units[0] as Rec
     for (const bad of [{ ...good, units: [null] }, { ...good, units: [42] }, { ...good, units: [{}] }, { ...good, units: [{ key: first['key'] }] },
-      { ...good, units: [{ ...first, actions: [null] }] }, { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: 'yes', pins: {} }] }] }]) {
+      { ...good, units: [{ ...first, actions: [null] }] }, { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: 'yes', pins: {} }] }] },
+      { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: true, pins: {} }] }] },
+      { ...good, units: [{ ...first, actions: [{ kind: 'record_retry_decision', enabled: true, pins: { assessment_card_id: 't_417e5c9f' } }] }] },
+      { ...good, units: [{ ...first, actions: [{ ...ACTIONS[0], pins: { ...ACTIONS[0]?.pins, expected_run_id: '3' } }] }] }]) {
       serve(OWNER)
       const m = mount(http(500), [() => bad, () => detail(OWNER)])
       atLocation(INSPECT, () => again(m))
@@ -559,6 +562,27 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
         else expect(confirmForm(tree)?.node.props['data-choice']).toBe(c)  // a 422 keeps its form open to try again
       }
     }
+  })
+
+  test('a re-run 409 closes only that run: the same Card\u2019s fresh choices for its newer run are offered and post their own pin', async () => {
+    serve(OWNER)
+    const m = page((_path: string, o?: { method?: string; body?: unknown }) => {
+      if (o?.method !== 'POST') return {}
+      return (o.body as Rec | undefined)?.['expected_run_id'] === 3
+        ? Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'assessment Card t_417e5c9f was re-run since run 3; refresh and decide on its newest outcome' } } })
+        : { ok: true, decision_id: 'd2', choice: 'spec_conflict', assessment_card_id: 't_417e5c9f', workstream: WS, unit: 'perf', notified: true, message: 'Decision recorded.' }
+    })
+    atLocation(INSPECT, () => again(m))
+    decideOn(m, 'complete_fix')
+    await settle()
+    expect(offered(again(m))).toEqual([])
+    const rerun = ACTIONS.map(a => ({ ...a, pins: { ...a.pins, expected_run_id: 4 } }))
+    serve(OWNER, [{ ...ITEM_ROW, actions: rerun }], { actions: rerun })  // the live feed serves run 4 of the same Card
+    const tree = again(m)
+    expect([offered(tree), held(tree), err(tree)]).toEqual([CHOICES, null, null])
+    decideOn(m, 'spec_conflict')
+    await settle()
+    expect(posts(m).map(p => (p.opts === null ? undefined : (p.opts.body as Rec))?.['expected_run_id'])).toEqual([3, 4])
   })
 
   test('a recorded decision shows the server message; without a wake it also warns to tell the session to continue', async () => {

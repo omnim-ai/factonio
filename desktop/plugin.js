@@ -15382,6 +15382,7 @@ var UNCHECKED = "Couldn’t check state: Refresh before choosing again.";
 var CLOSED_NOTE = "This Retry assessment no longer takes a choice. The Unit refreshes in a moment.";
 var READ_TIMEOUT_MS = 15000;
 var cardOf = (a) => String(a.pins["assessment_card_id"] ?? "");
+var pinText = (pins, name) => String(pins[name] ?? "");
 var choiceOf = (a) => String(a.pins["choice"] ?? "");
 var domSafe2 = (s) => s.replace(/[^A-Za-z0-9_-]+/g, "-");
 var availability = (acts) => new Map(acts.filter((a) => a.kind === DECISION_KIND).map((a) => [choiceOf(a), a.enabled]));
@@ -15402,8 +15403,9 @@ function retrySnapshot(unit, item) {
   const choices = unit.actions.filter((a) => a.kind === DECISION_KIND);
   const card = servedRetryDetail(unit)?.assessment?.card.id ?? "";
   const recommended = names(item, card) ? item.intervention?.recommendation?.option_id ?? null : null;
-  const workstream = String(choices[0]?.pins["workstream"] ?? "");
-  return { card, workstream, unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended };
+  const pins = choices[0]?.pins ?? {};
+  const run = pinText(pins, "expected_run_id");
+  return { card, run, scope: `${card}@${run}`, workstream: pinText(pins, "workstream"), unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended };
 }
 var EMPTY2 = { open: null, text: {} };
 var drafts = new WeakMap;
@@ -15515,7 +15517,9 @@ var isUnknownOutcome = (error) => error.status === null ? error.code === "networ
 var isObj2 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var isUnit = (u) => isObj2(u) && typeof u["key"] === "string" && Array.isArray(u["actions"]);
 var isAction = (a) => isObj2(a) && typeof a["kind"] === "string" && typeof a["enabled"] === "boolean" && isObj2(a["pins"]);
-function stateFromRead(body, unitKey, card) {
+var nonBlank2 = (v) => typeof v === "string" && v.trim() !== "";
+var isDecisionPins = ({ pins }) => nonBlank2(pins["assessment_card_id"]) && nonBlank2(pins["workstream"]) && nonBlank2(pins["choice"]) && (pins["unit"] === null || pins["unit"] === undefined || typeof pins["unit"] === "string") && (pins["expected_run_id"] === undefined || Number.isInteger(pins["expected_run_id"]) && pins["expected_run_id"] > 0);
+function stateFromRead(body, unitKey, card, run = "") {
   const raw = isObj2(body) ? body["units"] : undefined;
   const units = Array.isArray(raw) ? raw.filter(isUnit) : [];
   if (!Array.isArray(raw) || units.length !== raw.length)
@@ -15524,13 +15528,14 @@ function stateFromRead(body, unitKey, card) {
   if (unit === undefined)
     return "closed";
   const acts = unit.actions.filter(isAction);
-  if (acts.length !== unit.actions.length)
+  if (acts.length !== unit.actions.length || !acts.filter((a) => a.kind === DECISION_KIND).every(isDecisionPins))
     return null;
-  return acts.some((a) => a.kind === DECISION_KIND && a.enabled && a.pins["assessment_card_id"] === card) ? "open" : "closed";
+  const pinned = (a) => a.pins["assessment_card_id"] === card && pinText(a.pins, "expected_run_id") === run;
+  return acts.some((a) => a.kind === DECISION_KIND && a.enabled && pinned(a)) ? "open" : "closed";
 }
-async function readState(ctx, workstream, unitKey, card) {
+async function readState(ctx, workstream, unitKey, card, run) {
   try {
-    return stateFromRead(await getWorkstream(ctx, workstream, { timeoutMs: READ_TIMEOUT_MS }), unitKey, card);
+    return stateFromRead(await getWorkstream(ctx, workstream, { timeoutMs: READ_TIMEOUT_MS }), unitKey, card, run);
   } catch (err) {
     return parseV2Error(err).status === 404 ? "closed" : null;
   }
@@ -15539,9 +15544,9 @@ var messageOf2 = (result) => {
   const r = result;
   return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
 };
-function settle(out, card, { recorded, unknown, closed, refusals, results, setFields }) {
+function settle(out, card, { recorded, unknown, closed, refusals, results, setFields }, assessment) {
   if (out.ok) {
-    recorded.claim(card);
+    recorded.claim(assessment);
     const said = messageOf2(out.result);
     if (said !== null)
       results.set(card, said.message);
@@ -15565,7 +15570,7 @@ function settle(out, card, { recorded, unknown, closed, refusals, results, setFi
   return "unknown";
 }
 function useSubmit(ctx, snap) {
-  const { card, workstream, unitKey } = snap;
+  const { scope: card, card: assessment, run, workstream, unitKey } = snap;
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, LOCK);
   const recorded = usePendingLocks(ctx, RECORDED);
@@ -15579,7 +15584,7 @@ function useSubmit(ctx, snap) {
       return;
     refusals.set(card, null);
     try {
-      const state = await readState(ctx, workstream, unitKey, card);
+      const state = await readState(ctx, workstream, unitKey, assessment, run);
       if (state === null) {
         refusals.set(card, UNCHECKED);
         return;
@@ -15595,12 +15600,12 @@ function useSubmit(ctx, snap) {
     }
   };
   const submit = async (a, values) => {
-    if (recorded.has(card) || closed.has(card) || unknown.has(card) || !locks.claim(card))
+    if (recorded.has(assessment) || closed.has(card) || unknown.has(card) || !locks.claim(card))
       return "refused";
     refusals.set(card, null);
     let result = "refused";
     try {
-      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields });
+      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment);
       return result;
     } finally {
       locks.release(card);
@@ -15610,7 +15615,7 @@ function useSubmit(ctx, snap) {
   };
   return {
     busy: locks.has(card),
-    recorded: recorded.has(card),
+    recorded: recorded.has(assessment),
     unknown: unknown.has(card),
     closed: closed.has(card),
     unchecked: unknown.has(card) && refusals.get(card) === UNCHECKED,
@@ -15633,8 +15638,8 @@ function noteOf(s, awaiting, held) {
   return held;
 }
 function RetryChoices({ ctx, snap }) {
-  const { card, choices, held, recommended } = snap;
-  const [draft, setDraft] = useDraft(ctx, card);
+  const { scope, choices, held, recommended } = snap;
+  const [draft, setDraft] = useDraft(ctx, scope);
   const s = useSubmit(ctx, snap);
   const [moved, setMoved] = useState({ to: "", n: 0 });
   const awaiting = awaitingRefresh(snap, s.recorded);
@@ -15740,7 +15745,7 @@ function Decide({ ctx, snap, others }) {
         /* @__PURE__ */ jsx57(RetryChoices, {
           ctx,
           snap
-        }, snap.card)
+        }, snap.scope)
       ]
     }, "d") : null,
     others.length === 0 ? null : /* @__PURE__ */ jsxs50("div", {

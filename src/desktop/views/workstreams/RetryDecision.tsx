@@ -50,6 +50,7 @@ const READ_TIMEOUT_MS = 15_000
 
 /** The served assessment Card a choice records on (its pin). */
 const cardOf = (a: ActionV2): string => String(a.pins['assessment_card_id'] ?? '')
+const pinText = (pins: Readonly<Record<string, unknown>>, name: string): string => String(pins[name] ?? '')
 const choiceOf = (a: ActionV2): string => String(a.pins['choice'] ?? '')
 const domSafe = (s: string) => s.replace(/[^A-Za-z0-9_-]+/g, '-')
 
@@ -60,6 +61,10 @@ const domSafe = (s: string) => s.replace(/[^A-Za-z0-9_-]+/g, '-')
  */
 export interface RetrySnapshot {
   readonly card: string
+  /** The assessed run the choices pin (`expected_run_id`; '' from an older server): with `card`, the `scope` every
+   * kept lock, refusal and draft is keyed by, so a re-run's fresh choices never inherit an earlier run's state. */
+  readonly run: string
+  readonly scope: string
   /** The Workstream and Unit key the choices belong to (the direct state read after an unknown answer). */
   readonly workstream: string
   readonly unitKey: string
@@ -91,8 +96,9 @@ export function retrySnapshot(unit: UnitDetailV2, item: InboxItemV2 | undefined)
   const choices = unit.actions.filter(a => a.kind === DECISION_KIND)
   const card = servedRetryDetail(unit)?.assessment?.card.id ?? ''
   const recommended = names(item, card) ? item.intervention?.recommendation?.option_id ?? null : null
-  const workstream = String(choices[0]?.pins['workstream'] ?? '')
-  return { card, workstream, unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended }
+  const pins: Readonly<Record<string, unknown>> = choices[0]?.pins ?? {}
+  const run = pinText(pins, 'expected_run_id')
+  return { card, run, scope: `${card}@${run}`, workstream: pinText(pins, 'workstream'), unitKey: unit.key, choices, held: heldReason(choices, card, item), recommended }
 }
 
 /** One assessment Card's drafts: the open choice (its action id) and, for an older server that still serves a `why`
@@ -160,26 +166,34 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 const isUnit = (u: unknown): u is { key: string; actions: unknown[] } => isObj(u) && typeof u['key'] === 'string' && Array.isArray(u['actions'])
 const isAction = (a: unknown): a is { kind: string; enabled: boolean; pins: Record<string, unknown> } =>
   isObj(a) && typeof a['kind'] === 'string' && typeof a['enabled'] === 'boolean' && isObj(a['pins'])
+const nonBlank = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
+/** A served Retry decision's pins as evidence: the bound Card, Workstream and choice, a string-or-null Unit and, when
+ * pinned, a positive integer run (an older server pins none). Anything else is not evidence of open or closed. */
+const isDecisionPins = ({ pins }: { pins: Record<string, unknown> }): boolean =>
+  nonBlank(pins['assessment_card_id']) && nonBlank(pins['workstream']) && nonBlank(pins['choice'])
+  && (pins['unit'] === null || pins['unit'] === undefined || typeof pins['unit'] === 'string')
+  && (pins['expected_run_id'] === undefined || (Number.isInteger(pins['expected_run_id']) && (pins['expected_run_id'] as number) > 0))
 
-/** What one direct read of the Workstream says about assessment Card `card` of Unit `unitKey`: `open` while it still
- * serves an enabled choice on that Card, `closed` when it serves none (decided, replaced, or the Unit or Workstream is
+/** What one direct read of the Workstream says about run `run` of assessment Card `card` of Unit `unitKey`: `open`
+ * while it still serves an enabled choice pinning that Card and run, `closed` when it serves none (decided, replaced, or the Unit or Workstream is
  * gone), `null` when the read failed or any Unit or action it needs as evidence is malformed (nothing is known). */
-export function stateFromRead(body: unknown, unitKey: string, card: string): 'open' | 'closed' | null {
+export function stateFromRead(body: unknown, unitKey: string, card: string, run = ''): 'open' | 'closed' | null {
   const raw = isObj(body) ? body['units'] : undefined
   const units = Array.isArray(raw) ? raw.filter(isUnit) : []
   if (!Array.isArray(raw) || units.length !== raw.length) return null
   const unit = units.find(u => u.key === unitKey)
   if (unit === undefined) return 'closed'
   const acts = unit.actions.filter(isAction)
-  if (acts.length !== unit.actions.length) return null
-  return acts.some(a => a.kind === DECISION_KIND && a.enabled && a.pins['assessment_card_id'] === card) ? 'open' : 'closed'
+  if (acts.length !== unit.actions.length || !acts.filter(a => a.kind === DECISION_KIND).every(isDecisionPins)) return null
+  const pinned = (a: { pins: Record<string, unknown> }) => a.pins['assessment_card_id'] === card && pinText(a.pins, 'expected_run_id') === run
+  return acts.some(a => a.kind === DECISION_KIND && a.enabled && pinned(a)) ? 'open' : 'closed'
 }
 
 /** One direct read of `workstream` (never the query cache): `stateFromRead`, `closed` on a 404 (no live Workstream),
  * `null` on any other failure. */
-async function readState(ctx: Pick<PluginContext, 'rest'>, workstream: string, unitKey: string, card: string): Promise<'open' | 'closed' | null> {
+async function readState(ctx: Pick<PluginContext, 'rest'>, workstream: string, unitKey: string, card: string, run: string): Promise<'open' | 'closed' | null> {
   try {
-    return stateFromRead(await getWorkstream(ctx, workstream, { timeoutMs: READ_TIMEOUT_MS }), unitKey, card)
+    return stateFromRead(await getWorkstream(ctx, workstream, { timeoutMs: READ_TIMEOUT_MS }), unitKey, card, run)
   } catch (err) {
     return parseV2Error(err).status === 404 ? 'closed' : null
   }
@@ -197,11 +211,11 @@ interface Stores {
   readonly setFields: (fields: Readonly<Record<string, string>>) => void
 }
 
-/** Settle one POST's outcome on `card`: `recorded` (its message kept, a warning when no session was woken), `unknown`
+/** Settle one POST's outcome on run scope `card` of Card `assessment`: `recorded` (its message kept, a warning when no session was woken), `unknown`
  * (locked until a read answers) or `refused` (skipped, or a definite refusal kept to show). */
-function settle(out: ActionOutcome, card: string, { recorded, unknown, closed, refusals, results, setFields }: Stores): SubmitResult {
+function settle(out: ActionOutcome, card: string, { recorded, unknown, closed, refusals, results, setFields }: Stores, assessment: string): SubmitResult {
   if (out.ok) {
-    recorded.claim(card)
+    recorded.claim(assessment)  // a recorded decision consumes the whole Card, every run
     const said = messageOf(out.result)
     if (said !== null) results.set(card, said.message)
     if (said?.notified === false) host.notify({ kind: 'warning', message: said.message })
@@ -225,7 +239,7 @@ function settle(out: ActionOutcome, card: string, { recorded, unknown, closed, r
  * good (never offered again) and keeps the server's message; a refusal is kept until the next try; an unknown answer
  * locks the Card until a direct read answers (`recheck`, also the Refresh button). */
 function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
-  const { card, workstream, unitKey } = snap
+  const { scope: card, card: assessment, run, workstream, unitKey } = snap
   const client = useQueryClient()
   const locks = usePendingLocks(ctx, LOCK)
   const recorded = usePendingLocks(ctx, RECORDED)
@@ -238,7 +252,7 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
     if (!unknown.has(card) || !locks.claim(card)) return
     refusals.set(card, null)
     try {
-      const state = await readState(ctx, workstream, unitKey, card)
+      const state = await readState(ctx, workstream, unitKey, assessment, run)
       if (state === null) {
         refusals.set(card, UNCHECKED)
         return
@@ -251,11 +265,11 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
     }
   }
   const submit = async (a: ActionV2, values: Readonly<Record<string, string>>): Promise<SubmitResult> => {
-    if (recorded.has(card) || closed.has(card) || unknown.has(card) || !locks.claim(card)) return 'refused'
+    if (recorded.has(assessment) || closed.has(card) || unknown.has(card) || !locks.claim(card)) return 'refused'
     refusals.set(card, null)
     let result: SubmitResult = 'refused'
     try {
-      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields })
+      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment)
       return result
     } finally {
       locks.release(card)
@@ -263,7 +277,7 @@ function useSubmit(ctx: PluginContext, snap: RetrySnapshot) {
     }
   }
   return {
-    busy: locks.has(card), recorded: recorded.has(card), unknown: unknown.has(card), closed: closed.has(card),
+    busy: locks.has(card), recorded: recorded.has(assessment), unknown: unknown.has(card), closed: closed.has(card),
     unchecked: unknown.has(card) && refusals.get(card) === UNCHECKED, error: refusals.get(card), result: results.get(card),
     fields, setFields, submit, recheck,
   }
@@ -285,8 +299,8 @@ function noteOf(s: ReturnType<typeof useSubmit>, awaiting: boolean, held: string
  * the snapshot is held, a POST's answer is unknown or the Card is closed every row is inert under its reason; once
  * recorded, no row until the reads show it consumed. */
 export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySnapshot }) {
-  const { card, choices, held, recommended } = snap
-  const [draft, setDraft] = useDraft(ctx, card)
+  const { scope, choices, held, recommended } = snap
+  const [draft, setDraft] = useDraft(ctx, scope)
   const s = useSubmit(ctx, snap)
   // Bumped to move focus: to the opened form's Confirm, or back to a cancelled choice's button.
   const [moved, setMoved] = useState<{ readonly to: string; readonly n: number }>({ to: '', n: 0 })
@@ -334,7 +348,7 @@ function Decide({ ctx, snap, others }: { ctx: PluginContext; snap: RetrySnapshot
   return [
     decides ? <section key="d" className="fc2-iv-sec fc2-ra-decide-sec" data-sec="Your decision">
       <h3 key="h" className="fc2-stage-sub">{'Your decision'}</h3>
-      <RetryChoices key={snap.card} ctx={ctx} snap={snap} />
+      <RetryChoices key={snap.scope} ctx={ctx} snap={snap} />
     </section> : null,
     others.length === 0 ? null : <div key="o" className="fc2-ra-other" data-part="other-actions">
       <h3 key="h" className="fc2-stage-sub">{'Other actions on this Unit'}</h3>
