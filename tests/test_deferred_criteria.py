@@ -51,6 +51,9 @@ class DeferredKinds(unittest.TestCase):
         self.assertEqual(deferred_kinds({"deferred_criteria": []}), frozenset())
         both = [_crit("forge_checks"), {"kind": "forge_review", **REVIEW}, _crit("forge_checks")]
         self.assertEqual(deferred_kinds({"deferred_criteria": both}), frozenset(DEFERRED_CRITERIA_KINDS))
+        cause = {"inconclusive_cause": "deferred_criteria", "deferred_criteria": [_crit("forge_checks")]}
+        self.assertEqual(deferred_kinds(cause), frozenset({"forge_checks"}))
+        self.assertEqual(deferred_kinds({"inconclusive_cause": "flaky", "deferred_criteria": []}), frozenset())
 
     def test_malformed_is_none(self):
         cases = {
@@ -70,6 +73,8 @@ class DeferredKinds(unittest.TestCase):
             "non-string criterion": {"deferred_criteria": [_crit("forge_checks", criterion=1)]},
             "extra key": {"deferred_criteria": [_crit("forge_checks", note="x")]},
             "one bad among good": {"deferred_criteria": [_crit("forge_checks"), _crit("forge_ci")]},
+            "deferral cause, absent": {"inconclusive_cause": "deferred_criteria"},
+            "deferral cause, empty": {"inconclusive_cause": "deferred_criteria", "deferred_criteria": []},
         }
         for name, meta in cases.items():
             with self.subTest(name):

@@ -670,6 +670,33 @@ class TestMergePrHardening(unittest.TestCase):
         self._refused(res, gh, f"Verify card {newer} is archived")
         self.assertEqual(res["check"], "verify_state")
 
+    def test_an_archived_newer_duplicate_round_refuses_and_archiving_the_older_ones_lands(self):
+        # #557: archiving the newer of two same-head rounds never hands the decision to the older pass
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tests._repo_fixtures import _complete
+
+        def round_() -> list[str]:
+            pair = [_verify_card("code"), _verify_card("behavior")]
+            for card in pair:
+                _complete(card, "pass")
+            _spawn_row(verify_code_task_id=pair[0], verify_behavior_task_id=pair[1], head_sha=SHA)
+            return pair
+
+        def archive(*cards: str) -> None:
+            with connect_closing() as conn:
+                self.assertTrue(all([kb.archive_task(conn, c) for c in cards]))
+
+        older, newer = round_(), round_()
+        archive(*newer)
+        res, gh = self._merge(workstream="t-m")
+        self._refused(res, gh, f"Verify card {newer[0]} is archived with verdict pass")
+        self.assertEqual(res["check"], "verify_state")
+        round_()  # the documented remedy: the newest round live, every older duplicate archived
+        archive(*older)
+        res, gh = self._merge(workstream="t-m")
+        self.assertEqual((res["merged"], [c[:2] for c in gh.calls].count(["pr", "merge"])), (True, 1), res)
+
     def test_a_corrupt_kanban_db_refuses_while_an_empty_board_is_no_state(self):
         board = Path(os.environ["HERMES_KANBAN_DB"])
         board.write_bytes(b"definitely not sqlite" * 64)

@@ -42,6 +42,12 @@ OVERLAP_REBASE_POLICIES: tuple[str, ...] = ("strict", "conflicts_only")
 REPO_OPT_IN_FIELDS: tuple[str, ...] = ("o11y_check", "flag_audit")
 OPT_IN_STATES: tuple[str, ...] = ("off", "on")
 OPT_IN_DEFAULT = "off"
+# A Behavior Check's `deferred_criteria` items: the closed kind vocabulary and the handoff contract its report keeps.
+DEFERRED_CRITERIA_KINDS: tuple[str, ...] = ("forge_checks", "forge_review")
+DEFERRED_CRITERIA_CONTRACT = (
+    'deferred_criteria must be a list of {"kind", "criterion"} objects with exactly those keys (kind '
+    f'{" | ".join(DEFERRED_CRITERIA_KINDS)}; criterion non-blank text without NUL), non-empty when inconclusive_cause '
+    "is deferred_criteria; omit it or send [] when nothing is deferred")
 # Mechanical Verification states (overall, Mechanical Checks, formal spec and CI sub-gates).
 MECHANICAL_VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
 # Live Mechanical Verification progress (`GET /cards` wire contract): check_groups, their states and per-hook statuses.

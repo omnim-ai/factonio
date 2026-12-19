@@ -911,7 +911,7 @@ def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: T
     unless it is ``None``); a numbered Change's PR-target card unless its recorded head (`_card_head`) is
     known and differs from a given ``head_sha`` (an unknown head stays bound: fail closed), or a local-target card at a
     ``(head_sha, base_branch)`` a ``published`` ``publish_change`` row links to it (`_published_branches`, the rule
-    `target_rounds` applies)."""
+    `target_rounds` applies) and, given ``head_sha``, at exactly that head (an older-head card binds no deferral)."""
     try:
         pr, local = card_targets(task, runs)
     except (TypeError, ValueError):
@@ -921,7 +921,8 @@ def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: T
     if "branch" in target:
         return local is not None and local["branch"] == target["branch"] and head_sha in (None, local["head_sha"])
     if local is not None:
-        return (local["head_sha"], local["base_branch"]) in links.get(local["branch"], [])
+        return (local["head_sha"], local["base_branch"]) in links.get(local["branch"], []) \
+            and head_sha in (None, local["head_sha"])
     return (pr is not None and str(pr.get("repo") or "").lower() == key and pr.get("number") == target["pr_number"]
             and (not head_sha or _card_head(task, runs) in (None, head_sha)))
 
