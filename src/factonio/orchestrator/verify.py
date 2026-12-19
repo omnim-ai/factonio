@@ -361,7 +361,8 @@ def behavior_lane_body(ctx: dict[str, Any], suffix: str, *, panel_line: str = ""
     `## Prior Findings`; the stamp must parse back."""
     return lane_body(ctx["round"], "behavior", lambda stamp: blackbox_card_body(
         **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"], panel_line=panel_line,
-        acceptance_path=ctx["acceptance_path"], prior_line=stamp), panel_note + suffix)
+        acceptance_path=ctx["acceptance_path"], prior_line=stamp, head_sha=ctx["target_info"]["head_sha"]),
+        panel_note + suffix)
 
 
 def panel_lane_bodies(ctx: dict[str, Any], panel_id: str, entry: dict[str, Any],

@@ -327,11 +327,14 @@ class OwnedDir:
         self.identity: Identity = (mine.st_dev, mine.st_ino)
 
     def intact(self) -> bool:
+        """Still this run's directory, reachable at the absolute path the session publishes (a renamed ancestor fails)."""
         try:
-            st = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+            held = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+            named = os.stat(self.path, follow_symlinks=False)
         except OSError:
             return False
-        return stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == self.identity and self.path.resolve() == self.path
+        return (stat.S_ISDIR(held.st_mode) and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino) == self.identity
+                and self.path.resolve() == self.path)
 
     def remove(self) -> None:
         try:

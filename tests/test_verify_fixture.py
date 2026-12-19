@@ -217,9 +217,23 @@ def _tree() -> Iterator[dict[str, Any]]:
         assert _inventory(live) == before, "the protected tree changed"
 
 
-def _launch(env: dict[str, str], *args: str) -> subprocess.Popen[str]:
-    return subprocess.Popen([sys.executable, "-B", str(TOOL), *args], env=env, cwd=str(PLUGIN_ROOT), text=True,
+def _launch(test: unittest.TestCase, env: dict[str, str], *args: str) -> subprocess.Popen[str]:
+    """A fixture session whose teardown is registered before anything else can fail."""
+    proc = subprocess.Popen([sys.executable, "-B", str(TOOL), *args], env=env, cwd=str(PLUGIN_ROOT), text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    test.addCleanup(_reap, proc)
+    return proc
+
+
+def _reap(proc: subprocess.Popen[str]) -> None:
+    """Stop a session a test left running: SIGTERM, then kill once graceful shutdown times out; always reap it."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    proc.communicate()
 
 
 def _ready(proc: subprocess.Popen[str], timeout: float = 120.0) -> dict[str, Any]:
@@ -235,7 +249,12 @@ def _ready(proc: subprocess.Popen[str], timeout: float = 120.0) -> dict[str, Any
 
 def _stop(proc: subprocess.Popen[str], sig: int = signal.SIGTERM) -> tuple[int, str, str]:
     proc.send_signal(sig)
-    out, err = proc.communicate(timeout=60)
+    try:
+        out, err = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
     return proc.returncode, out, err
 
 
@@ -414,6 +433,21 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
                     self.assertIn(needle, err)
                     self.assertEqual(list(t["parent"].iterdir()), [])
 
+    def test_a_run_directory_moved_after_readiness_is_never_published_and_is_removed(self):
+        real_check = vf.check_ready
+        with _tree() as t:
+            moved = t["base"] / "moved"
+
+            def check_then_rename_parent(*a: Any) -> None:
+                real_check(*a)
+                t["parent"].rename(moved)
+
+            with mock.patch.object(vf, "check_ready", check_then_rename_parent):
+                code, ready, err = _main_in_process(t["env"], ["--parent", str(t["parent"])])
+            self.assertEqual((code, ready), (1, None), err)
+            self.assertIn("replaced during setup", err)
+            self.assertEqual(list(moved.iterdir()), [])
+
     def test_readiness_refuses_every_unobservable_read(self):
         cards = {"w": "t_1"}
         good = {
@@ -454,56 +488,47 @@ class TestSession(_SessionChecks, unittest.TestCase):
             self.assertIn(needle, res.stdout)
 
     def test_concurrent_sessions_serve_populated_isolated_worker_reads_then_tear_down(self):
-        with _tree() as t:
-            first = _launch(t["env"], "--workstream", "verify-demo", "--workstream", "verify-second",
-                            "--parent", str(t["parent"]))
-            second = _launch(t["env"], "--parent", str(t["parent"]))
-            try:
-                a, b = _ready(first), _ready(second)
-            except BaseException:
-                for proc in (first, second):
-                    proc.kill()
-                    proc.communicate()
-                raise
-            self._assert_populated(a, ["verify-demo", "verify-second"])
-            self._assert_populated(b, ["verify-demo"])
-            self.assertNotEqual(a["cards"]["verify-demo"], b["cards"]["verify-demo"])
-            for ready in (a, b):
-                home = Path(ready["home"])
-                self.assertEqual(home.parent.parent.resolve(), t["parent"].resolve())
-                self.assertFalse(home.resolve().is_relative_to(t["live"].resolve()))
-                self.assertEqual(stat.S_IMODE(os.stat(ready["header_file"]).st_mode), 0o600)
-                self.assertEqual(stat.S_IMODE(os.stat(home.parent).st_mode), 0o700)
-                self.assertTrue((home / "kanban.db").is_file())
-                self.assertTrue((home / "plugin-data" / "factonio" / "trail.db").is_file())
-            self.assertNotEqual((a["home"], a["base_url"], _header(a)), (b["home"], b["base_url"], _header(b)))
-            for header in (None, "Authorization: Bearer invalid", _header(b)):
-                status, body = _call(a, "/status", header=header)
-                self.assertEqual((status, body), (401, {"detail": "Unauthorized"}), header)
-            self.assertEqual(_call(a, "/doctor")[0], 404)
-            self._assert_owner_only(a, "verify-second")
-            self._assert_owner_only(b, "verify-demo")
-            tokens = [_header(a).split()[-1], _header(b).split()[-1]]
-            results = [_stop(first, signal.SIGTERM), _stop(second, signal.SIGINT)]
-            for (code, out, err), ready in zip(results, (a, b), strict=True):
-                self.assertEqual(code, 0, err)
-                self.assertEqual(out, "")
-                self.assertFalse(os.path.lexists(Path(ready["home"]).parent))
-                self.assertTrue(_port_closed(ready))
-                self.assertFalse([tok for tok in tokens if tok in out + err])
-            self.assertEqual(list(t["parent"].iterdir()), [])
+        t = self.enterContext(_tree())
+        first = _launch(self, t["env"], "--workstream", "verify-demo", "--workstream", "verify-second",
+                        "--parent", str(t["parent"]))
+        second = _launch(self, t["env"], "--parent", str(t["parent"]))
+        a, b = _ready(first), _ready(second)
+        self._assert_populated(a, ["verify-demo", "verify-second"])
+        self._assert_populated(b, ["verify-demo"])
+        self.assertNotEqual(a["cards"]["verify-demo"], b["cards"]["verify-demo"])
+        for ready in (a, b):
+            home = Path(ready["home"])
+            self.assertEqual(home.parent.parent.resolve(), t["parent"].resolve())
+            self.assertFalse(home.resolve().is_relative_to(t["live"].resolve()))
+            self.assertEqual(stat.S_IMODE(os.stat(ready["header_file"]).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(home.parent).st_mode), 0o700)
+            self.assertTrue((home / "kanban.db").is_file())
+            self.assertTrue((home / "plugin-data" / "factonio" / "trail.db").is_file())
+        self.assertNotEqual((a["home"], a["base_url"], _header(a)), (b["home"], b["base_url"], _header(b)))
+        for header in (None, "Authorization: Bearer invalid", _header(b)):
+            status, body = _call(a, "/status", header=header)
+            self.assertEqual((status, body), (401, {"detail": "Unauthorized"}), header)
+        self.assertEqual(_call(a, "/doctor")[0], 404)
+        self._assert_owner_only(a, "verify-second")
+        self._assert_owner_only(b, "verify-demo")
+        tokens = [_header(a).split()[-1], _header(b).split()[-1]]
+        results = [_stop(first, signal.SIGTERM), _stop(second, signal.SIGINT)]
+        for (code, out, err), ready in zip(results, (a, b), strict=True):
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out, "")
+            self.assertFalse(os.path.lexists(Path(ready["home"]).parent))
+            self.assertTrue(_port_closed(ready))
+            self.assertFalse([tok for tok in tokens if tok in out + err])
+        self.assertEqual(list(t["parent"].iterdir()), [])
 
     def test_a_non_worker_invoker_still_reaches_only_worker_authority(self):
-        with _tree() as t:
-            env = {k: v for k, v in t["env"].items() if k not in WORKER_KEYS and k != "HERMES_KANBAN_DB"}
-            proc = _launch(env, "--parent", str(t["parent"]))
-            ready = _ready(proc)
-            try:
-                self._assert_owner_only(ready, "verify-demo")
-            finally:
-                code, _, err = _stop(proc)
-            self.assertEqual(code, 0, err)
-            self.assertEqual(list(t["parent"].iterdir()), [])
+        t = self.enterContext(_tree())
+        env = {k: v for k, v in t["env"].items() if k not in WORKER_KEYS and k != "HERMES_KANBAN_DB"}
+        proc = _launch(self, env, "--parent", str(t["parent"]))
+        self._assert_owner_only(_ready(proc), "verify-demo")
+        code, _, err = _stop(proc)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(list(t["parent"].iterdir()), [])
 
     def test_protected_invalid_and_deny_all_launches_fail_closed_without_side_effects(self):
         with _tree() as t:
@@ -531,20 +556,22 @@ class TestSession(_SessionChecks, unittest.TestCase):
 
 
 class TestDiscovery(unittest.TestCase):
-    def _bodies(self, repo_path: Path) -> list[str]:
+    def _bodies(self, repo_path: Path, sha: str = "a" * 40) -> list[str]:
         from factonio.orchestrator.verify_cards import blackbox_card_body
 
         common: dict[str, Any] = {
             "full_repo": "omnim-ai/factonio", "repo_path": str(repo_path), "pr_ref": "omnim-ai/factonio#1",
-            "pr_number": 1, "sha_line": f"- Expected HEAD SHA: `{'a' * 40}`\n", "workstream": "w",
+            "pr_number": 1, "sha_line": f"- Expected HEAD SHA: `{sha}`\n", "workstream": "w",
             "spec_path": Path("/runs/w/spec.md"), "design_dir": None, "holdout_dir": Path("/runs/w/holdout"),
             "hint_section": ""}
-        local = {"branch": "feat", "base_branch": "main", "head_sha": "a" * 40}
-        return [blackbox_card_body(**common), blackbox_card_body(**common, panel_line="- Verification panel: `vp_1`\n"),
+        local = {"branch": "feat", "base_branch": "main", "head_sha": sha}
+        return [blackbox_card_body(**common, head_sha=sha),
+                blackbox_card_body(**common, head_sha=sha, panel_line="- Verification panel: `vp_1`\n"),
                 blackbox_card_body(**common, local=local)]
 
     def test_the_behavior_brief_points_to_the_fixture_only_on_factonio_itself(self):
-        for body in self._bodies(PLUGIN_ROOT):
+        for body in self._bodies(PLUGIN_ROOT):  # the target commit is not in the checkout: conditional pointer
+            self.assertIn("(only if your checkout contains `tools/verify_fixture.py`)", body)
             self.assertIn("`python3 -B tools/verify_fixture.py`", body)
             self.assertIn("local and Panel", body)
         with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as other:
@@ -553,10 +580,49 @@ class TestDiscovery(unittest.TestCase):
             for body in self._bodies(Path(other)):
                 self.assertNotIn("verify_fixture", body)
 
+    def test_the_pointer_follows_the_target_commit_not_the_registered_worktree(self):
+        with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as tmp:
+            repo = Path(tmp)
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+
+            def commit(*paths: str) -> str:
+                for rel in paths:
+                    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / rel).write_text("")
+                subprocess.run([*git, "add", "-A"], cwd=repo, check=True, capture_output=True)
+                subprocess.run([*git, "commit", "-qm", "c"], cwd=repo, check=True, capture_output=True)
+                return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+            base = commit("src/factonio/__init__.py")
+            target = commit("tools/verify_fixture.py")
+            for checked_out, sha, present in ((base, target, True), (target, base, False)):
+                subprocess.run(["git", "checkout", "-q", "--detach", checked_out], cwd=repo, check=True,
+                               capture_output=True)
+                with self.subTest(sha=sha[:7], present=present):
+                    for body in self._bodies(repo, sha):
+                        self.assertEqual("`python3 -B tools/verify_fixture.py`" in body, present)
+                        self.assertNotIn("only if your checkout contains", body)
+
     def test_the_verify_skills_link_the_public_help(self):
         for skill in ("verify-behavior", "verify-specialist"):
             text = (PLUGIN_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("`python3 -B tools/verify_fixture.py --help`", text, skill)
+            self.assertIn("tools/verify_fixture.py", text, skill)
+            self.assertIn("`--help`", text, skill)
+
+    def test_fixture_users_skip_the_manual_hermes_pin_and_help_is_not_proof(self):
+        text = (PLUGIN_ROOT / "skills" / "verify-behavior" / "SKILL.md").read_text(encoding="utf-8")
+        fixture = next(line for line in text.splitlines() if "run `python3 -B tools/verify_fixture.py`" in line)
+        self.assertIn("skip this pin", fixture)
+        self.assertIn("inherited env", fixture)
+        self.assertNotIn("HERMES_KANBAN_DB", fixture)
+        self.assertLess(text.index(fixture), text.index('export HERMES_KANBAN_DB="$HERMES_HOME/kanban.db"'))
+        specialist = (PLUGIN_ROOT / "skills" / "verify-specialist" / "SKILL.md").read_text(encoding="utf-8")
+        step = next(line for line in specialist.splitlines() if "tools/verify_fixture.py" in line)
+        for needle in ("`--help` is reference only", "request a `tools/verify_fixture.py` session", "source trace",
+                       "`inconclusive`"):
+            self.assertIn(needle, step)
 
 
 if __name__ == "__main__":
