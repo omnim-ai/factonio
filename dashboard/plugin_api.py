@@ -867,9 +867,9 @@ def v2_workstreams(request: Request):
 
     if read.focus is not None:
         return page()
-    # Equal view versions, pause states and served freshness name the very same page: one rendered body serves them all.
-    return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items()), ci.page_key(clocks)),
-                                                    read.versions, lambda: JSONResponse(page()).body),
+    # Equal view versions, pause states and served freshness (a version, never a key: a deadline replaces, never adds) name one page.
+    return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
+                                                    (read.versions, ci.page_key(clocks)), lambda: JSONResponse(page()).body),
                     media_type="application/json")
 
 

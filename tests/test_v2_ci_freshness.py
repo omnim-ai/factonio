@@ -134,6 +134,19 @@ class TestCiFreshnessReads(unittest.TestCase):
             self.assertEqual(reads.freshness(settled + timedelta(seconds=180)),
                              served("expired", settled, settled + timedelta(seconds=180)))
 
+    def test_a_deadline_at_each_read_replaces_the_rendered_list_page_instead_of_adding_entries(self) -> None:
+        from factonio.projections import memo
+
+        with seeded():
+            capture(T0 + timedelta(hours=1), RUNNING)  # future-dated: due at every read's own clock
+            reads = _Reads()
+            memo.clear()
+            for second in range(5):
+                now = T0 + timedelta(seconds=second)
+                self.assertEqual(reads.freshness(now)["refresh_at_ms"], ms(now))
+            pages = [k for k in memo._ENTRIES if isinstance(k, tuple) and k[:1] == ("v2_workstreams_page",)]
+            self.assertEqual(len(pages), 1)
+
     def test_a_failed_read_is_unavailable_and_keeps_only_the_last_success(self) -> None:
         with seeded():
             failed = T0 + timedelta(minutes=1)
