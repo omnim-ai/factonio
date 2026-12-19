@@ -1989,8 +1989,8 @@ from tests.findings_ledger_review_cases import (  # noqa: E402,F401
     TestRetryEvidenceRestrictedNames, TestRetryEvidenceSeverityProjection, TestRetryEvidenceUnorderableRuns,
 )
 from tests.review_correction_cases import (  # noqa: E402,F401
-    TestReviewCorrectionCorrections, TestReviewCorrectionHistory, TestReviewCorrectionReportContract,
-    TestReviewCorrectionSharedCause,
+    TestReviewCorrectionCorrections, TestReviewCorrectionHistory, TestReviewCorrectionHistoryBarrier,
+    TestReviewCorrectionReportContract, TestReviewCorrectionSharedCause,
 )
 
 if __name__ == "__main__":
