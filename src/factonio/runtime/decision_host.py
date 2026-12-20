@@ -9,7 +9,8 @@ owner, and it never claims attested human presence.
 
 A probe's only effects are its own reserved Trail rows (`trail.decision_host`) and, after a new choice commits, one
 fixed notice to the session key the owner named when opening it, through the host's public keyed
-``inject_message``. Host acceptance is recorded as accepted, never as proof that the session acted.
+``inject_message``. Host acceptance is recorded as accepted, never as proof that the session acted. Mobile is
+deferred (omnim-ai/factonio#675): no chat command, chat message or phone page is offered.
 """
 
 from __future__ import annotations
@@ -19,12 +20,10 @@ import os
 import re
 import sqlite3
 import sys
-import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
-from ..config import config as _config
 from ..config.config import ancestor_environs, in_worker_context
 from ..summaries import get_plugin_host
 from ..trail import decision_host as store
@@ -32,13 +31,11 @@ from ..verification.decision_host import (
     HTTP_SURFACES,
     INTENT_PREFIX_CHARS,
     Caller,
-    ChatOrigin,
     HostFacts,
     Terms,
     Verdict,
     caller_environs,
     caller_verdict,
-    chat_verdict,
     env_markers,
     http_markers,
     intent_digest,
@@ -53,12 +50,6 @@ PROBE_QUESTION = "Confirm this harmless decision-host probe?"
 PROBE_EFFECT = ("Records your choice on the Decision Trail and sends one fixed notice to the session named when the "
                 "probe was opened. Nothing else changes.")
 _SESSION_KEY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,255}\Z")
-# The live chat summary handle and expiry of each probe opened from a chat, in this gateway process only (the host's
-# `post_message` handle cannot be rebuilt after a restart; the outcome then reads ``not_live``).
-_SUMMARIES: dict[str, tuple[Any, datetime]] = {}
-_SUMMARIES_LOCK = threading.Lock()
-
-
 class DecisionRefused(Exception):
     """A refused decision-host request: nothing was written. ``status`` follows the public error contract."""
 
@@ -93,7 +84,6 @@ def host_facts() -> HostFacts:
         host_admission=_importable("hermes_cli.dashboard_auth"),
         process_ancestry=sys.platform.startswith("linux"),
         keyed_injection=callable(getattr(host, "inject_message", None)),
-        conversation_messages=callable(getattr(host, "post_message", None)),
     )
 
 
@@ -123,7 +113,7 @@ def cli_caller(*, interactive: bool) -> Caller:
 
 
 def http_caller(surface: str, *, user_agent: Optional[str], fetch_site: Optional[str]) -> Caller:
-    """One Dashboard / Desktop / phone request. The process chain that started the server must carry no worker or
+    """One Dashboard / Desktop request. The process chain that started the server must carry no worker or
     agent markers (a server an agent started is not the owner's), and the request must not come from a known
     automated client."""
     markers = http_markers(user_agent, fetch_site) + env_markers(_serving_environs())
@@ -154,44 +144,6 @@ def open_probe(caller: Caller, *, driver_session: Optional[str], now: Callable[[
     """Open one disposable probe for the owner (refused like a decision for any non-owner caller)."""
     _refuse(caller_verdict(caller, support()), 403)
     return _open(driver_session, "cli" if caller.surface == "cli" else "human", caller.surface, now)
-
-
-_CHAT_ID_RE = re.compile(r"\A[^\s\x00]{1,256}\Z")
-
-
-def _text(value: Any) -> str:
-    return value if isinstance(value, str) and _CHAT_ID_RE.fullmatch(value) else ""
-
-
-def chat_origin(platform: Any, session_id: Any, source: Any) -> Optional[ChatOrigin]:
-    """The documented identity of a chat command: its ``platform`` and ``session_id`` keywords and its ``source``
-    (`gateway.session.SessionSource`); ``None`` when the host passed no source (the command then fails closed)."""
-    if source is None:
-        return None
-    source_platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
-    shared = getattr(source, "shared_session", False) is not False or getattr(source, "is_bot", False) is not False
-    return ChatOrigin(platform=_text(platform).lower(), source_platform=str(source_platform or "").strip().lower(),
-                      chat_type=str(getattr(source, "chat_type", "") or "").strip().lower(),
-                      user_id=_text(getattr(source, "user_id", None)), chat_id=_text(getattr(source, "chat_id", None)),
-                      session_id=_text(session_id), shared=shared)
-
-
-def open_chat_probe(session_key: str, now: Callable[[], datetime] = _now) -> dict[str, Any]:
-    """Open one probe from the owner's own chat command, bound to that chat's session. Opening is harmless and
-    grants nothing: the choice still needs an owner caller on the authenticated review sheet."""
-    if in_worker_context():
-        raise DecisionRefused(403, "forbidden", "Probes cannot be opened from a Factonio worker.")
-    return _open(session_key, "human", "mobile", now)
-
-
-def register_summary(probe_id: str, handle: Any, expires_at: datetime, now: Callable[[], datetime] = _now) -> None:
-    """Keep the live chat summary handle of ``probe_id`` until its probe expires, for the in-place update after the
-    choice; handles of expired probes (which can no longer take a choice) are dropped here."""
-    current = now()
-    with _SUMMARIES_LOCK:
-        for stale in [k for k, (_, until) in _SUMMARIES.items() if until <= current]:
-            del _SUMMARIES[stale]
-        _SUMMARIES[probe_id] = (handle, expires_at)
 
 
 @dataclass(frozen=True)
@@ -246,12 +198,6 @@ def _continuation(probe: _Probe) -> str:
     return {True: "accepted", None: "unknown"}.get(outcome.get("accepted"), "not_delivered")
 
 
-def _summary(probe: _Probe) -> Optional[str]:
-    """The recorded outcome of the chat summary's update, ``None`` before one."""
-    outcome = _outcome(probe)
-    return str(outcome["summary"]) if outcome and outcome.get("summary") else None
-
-
 def _view(probe: _Probe, surface: str, now: datetime) -> dict[str, Any]:
     state, choice = probe.state(now), probe.record["choice"]
     choices = [{"id": c, "label": c.capitalize(), "intent": intent_digest(probe.terms(c, surface))}
@@ -262,8 +208,7 @@ def _view(probe: _Probe, surface: str, now: datetime) -> dict[str, Any]:
             "state": state, "question": probe.evidence["question"], "effect": probe.evidence["effect"],
             "expires_at": probe.evidence["expires_at"], "terms_digest": probe.digest(),
             "driver": probe.evidence.get("driver_session") is not None, "choices": choices,
-            "intent_prefix_chars": INTENT_PREFIX_CHARS, "receipt": receipt, "continuation": _continuation(probe),
-            "summary": _summary(probe)}
+            "intent_prefix_chars": INTENT_PREFIX_CHARS, "receipt": receipt, "continuation": _continuation(probe)}
 
 
 def _read(probe_id: str, surface: str, now: Callable[[], datetime] = _now) -> dict[str, Any]:
@@ -276,46 +221,25 @@ def probe_view(probe_id: str, surface: str, now: Callable[[], datetime] = _now) 
 
 
 def result_text(probe_id: str, receipt: Mapping[str, Any]) -> str:
-    """The fixed text of a recorded choice (the chat summary's update and the continuation notice)."""
+    """The fixed text of the continuation notice of a recorded choice."""
     return (f"Factonio decision-host probe {probe_id}: the owner's choice ({receipt['evidence'].get('choice')}) is "
             f"recorded as receipt {receipt['id']} via {receipt['evidence'].get('surface')}. This was a harmless "
             "test; no action is needed.")
 
 
-def _update_summary(probe_id: str, text: str) -> str:
-    """Edit the probe's live chat summary in place: ``updated``, ``no_viewer`` (a native chat's notice was replaced
-    but no client was attached to receive it), ``posted_new`` (the host fell back to a new message), ``failed`` or
-    ``not_live`` (no handle in this process, e.g. after a restart). Never posts on its own."""
-    with _SUMMARIES_LOCK:
-        handle, _ = _SUMMARIES.pop(probe_id, (None, None))
-    if handle is None:
-        return "not_live"
-    try:
-        result = handle.edit(text)
-    except Exception:  # the host's edit never raises by contract; a failure is reported, never retried
-        return "failed"
-    if not isinstance(result, Mapping) or not result.get("ok"):
-        return "failed"
-    if result.get("fallback"):
-        return "posted_new"
-    return "no_viewer" if result.get("delivered") is False else "updated"
-
-
 def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> None:
-    """After a new choice: update the chat summary in place, then send one fixed continuation notice to the named
-    session; both outcomes are recorded."""
+    """After a new choice: send one fixed continuation notice to the named session and record the host's answer."""
     key = probe.evidence.get("driver_session")
     if key is None:
         return
     text = result_text(probe.id, receipt)
-    summary = _update_summary(probe.id, text)
     inject = getattr(get_plugin_host(), "inject_message", None)
     try:
         accepted = callable(inject) and inject(text, role="user", session_key=key) is True
     except Exception:  # a host failure is reported as not delivered, never retried blindly
         accepted = False
     try:
-        store.record_continuation(probe.id, str(receipt["id"]), accepted=accepted, summary=summary)
+        store.record_continuation(probe.id, str(receipt["id"]), accepted=accepted)
     except (sqlite3.Error, OSError):  # the choice stands; a replay records the lost outcome as unknown
         pass
 
@@ -327,7 +251,7 @@ def _recover_continuation(probe: _Probe) -> None:
     if probe.evidence.get("driver_session") is None or choice is None or probe.record["continuations"]:
         return
     with contextlib.suppress(sqlite3.Error, OSError):
-        store.record_continuation(probe.id, str(choice["id"]), accepted=None, summary="unknown")
+        store.record_continuation(probe.id, str(choice["id"]), accepted=None)
 
 
 def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[], datetime]) -> tuple[Any, bool]:
@@ -369,56 +293,3 @@ def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempote
         _wake(probe, row)
     view = _view(_load(probe_id), caller.surface, now())
     return {"request": view, "receipt": view["receipt"], "replayed": replayed}
-
-
-SHEET_PATH = "/api/plugins/factonio/v2/decision-host/probes/{probe_id}?format=sheet"
-
-
-def _webapp_url() -> Optional[str]:
-    """The root config's ``webapp.public_url`` when it is a plain ``https://`` origin (read-only), else ``None``."""
-    path = _config.get_root_hermes_home_path() / "config.yaml"
-    try:
-        node = _config.load_yaml_text(path, path.read_text(encoding="utf-8"))
-        url = node["webapp"]["public_url"]
-    except Exception:  # absent, unreadable or not a mapping: the summary names the path instead
-        return None
-    ok = isinstance(url, str) and re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?", url)
-    return url.rstrip("/") if ok else None
-
-
-def summary_text(view: Mapping[str, Any]) -> str:
-    """The chat summary of a newly opened probe: what it is, where to review it and until when."""
-    path = SHEET_PATH.format(probe_id=view["id"])
-    base = _webapp_url()
-    where = f"{base}{path}" if base else f"your Hermes Webapp at {path}"
-    return (f"Factonio decision-host probe {view['id']} (harmless test): {view['question']} "
-            f"Review and choose on the signed-in sheet: {where} . Expires {view['expires_at']}.")
-
-
-def _chat_refusal(session_key: str, origin: Optional[ChatOrigin]) -> Optional[str]:
-    """Why a chat command may not open a probe (before anything is written or posted), else ``None``."""
-    verdict = chat_verdict(origin)
-    if not verdict.allowed:
-        return verdict.reason
-    return None if _SESSION_KEY_RE.fullmatch(session_key or "") else "This chat has no session to continue."
-
-
-async def open_from_chat(*, session_key: str, origin: Optional[ChatOrigin], post: Callable[[str], Any]) -> str:
-    """`/factonio-probe` in the owner's private native Hermes chat (`chat_verdict`): open a probe bound to that
-    session's routing key and post its summary there (kept for the in-place update). Any other or unknown chat is
-    refused before anything is written or posted. Returns the command's reply."""
-    refusal = _chat_refusal(session_key, origin)
-    if refusal:
-        return f"{refusal} Nothing was opened."
-    try:
-        view = open_chat_probe(session_key)
-    except DecisionRefused as exc:
-        return f"{exc.message} Nothing was opened."
-    try:
-        handle = await post(summary_text(view))
-    except Exception as exc:  # e.g. `plugins.isolation: host`, where the host refuses conversation messages
-        return f"Opened probe {view['id']}, but its summary could not be posted ({type(exc).__name__})."
-    if getattr(handle, "ok", False):
-        register_summary(str(view["id"]), handle, datetime.fromisoformat(str(view["expires_at"])))
-        return f"Opened probe {view['id']}."
-    return f"Opened probe {view['id']}, but its summary could not be posted ({getattr(handle, 'error', None)})."

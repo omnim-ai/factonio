@@ -51,7 +51,9 @@ export const V2_ATTENTION = {
 const UNPROVEN = (what) => ({ state: 'unproven', reason: `Not yet demonstrated on a real configuration: ${what}.`,
   owner_input: true, review: true, edit_in_place: false, driver: false });
 export const V2_DECISION_SUPPORT = {
-  desktop: UNPROVEN('driver'), dashboard: UNPROVEN('driver'), mobile: UNPROVEN('edit in place, driver'),
+  desktop: UNPROVEN('owner input, driver'), dashboard: UNPROVEN('driver'),
+  mobile: { state: 'unavailable', reason: 'Deferred to omnim-ai/factonio#675 pending upstream Hermes support; no mobile owner controls.',
+    owner_input: false, review: false, edit_in_place: false, driver: false },
   cli: { state: 'supported', reason: null, owner_input: true, review: true, edit_in_place: false, driver: false },
 };
 export const V2_STATUS = {

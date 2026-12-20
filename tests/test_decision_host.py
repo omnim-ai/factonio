@@ -5,18 +5,14 @@ isolated `/api/plugins/factonio` router and the human CLI against throwaway stor
 from __future__ import annotations
 
 import argparse
-import asyncio
 import base64
 import contextlib
 import hashlib
-import importlib.util
-import inspect
 import io
 import json
 import re
 import sqlite3
 import sys
-import types
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -24,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -35,8 +31,7 @@ from factonio.trail.decisions import RESERVED_SYSTEM_DECISIONS, validate_user_de
 from factonio.verification import decision_host as core  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
-FULL = core.HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True,
-                      conversation_messages=True)
+FULL = core.HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True)
 BROWSER = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 PROBE_DECISIONS = ("decision_host_probe", "decision_host_choice", "decision_host_continuation")
 
@@ -94,7 +89,7 @@ def intent_of(probe: dict[str, Any], choice: str = "confirm") -> str:
 
 
 class TestCapabilityReport(unittest.TestCase):
-    def test_capability_full_host_supports_local_owner_paths_and_reports_device_paths_unproven(self):
+    def test_capability_full_host_supports_local_owner_paths_and_reports_session_paths_unproven(self):
         report = core.support_report(FULL)
         self.assertEqual(report["cli"], {"state": "supported", "reason": None, "owner_input": True, "review": True,
                                          "edit_in_place": False, "driver": False})
@@ -104,27 +99,29 @@ class TestCapabilityReport(unittest.TestCase):
         desktop = report["desktop"]
         self.assertEqual((desktop["state"], desktop["owner_input"], desktop["review"]), ("unproven", False, True))
         self.assertIn("owner input, driver", desktop["reason"], "Desktop forwarding is the host's, so it needs a demo")
-        mobile = report["mobile"]
-        self.assertEqual((mobile["state"], mobile["owner_input"], mobile["review"]), ("unproven", True, True))
-        self.assertFalse(mobile["edit_in_place"] or mobile["driver"], "no device delivery is claimed without evidence")
-        self.assertIn("edit in place, driver", mobile["reason"])
+        self.assertFalse(any(report[s]["edit_in_place"] for s in core.SURFACES), "no surface edits a chat message")
+
+    def test_capability_mobile_is_deferred_with_no_owner_controls_whatever_the_host_offers(self):
+        everything = frozenset((s, c) for s in core.SURFACES for c in core.CAPABILITIES)
+        for facts in (FULL, replace(FULL, demonstrated=everything), replace(FULL, hermes_version=None)):
+            mobile = core.support_report(facts)["mobile"]
+            self.assertEqual(mobile, {"state": "unavailable", "reason": core.DEFERRED["mobile"], "owner_input": False,
+                                      "review": False, "edit_in_place": False, "driver": False})
+        self.assertIn("#675", core.DEFERRED["mobile"])
+        phone = core.Caller(surface="mobile", worker=False, automation=(), interactive=True)
+        self.assertEqual(core.caller_verdict(phone, core.support_report(FULL)).code, "owner_input_unavailable")
+        self.assertNotIn("mobile", core.HTTP_SURFACES)
 
     def test_capability_missing_hermes_makes_every_surface_unavailable(self):
         report = core.support_report(replace(FULL, hermes_version=None))
         for surface, entry in report.items():
             self.assertEqual(entry["state"], "unavailable", surface)
-            self.assertIn("Hermes host", entry["reason"])
+            self.assertIn("#675" if surface == "mobile" else "Hermes host", entry["reason"])
             self.assertFalse(entry["owner_input"], surface)
-
-    def test_capability_partial_host_without_message_edits_makes_only_mobile_unavailable(self):
-        report = core.support_report(replace(FULL, conversation_messages=False))
-        self.assertEqual(report["mobile"]["state"], "unavailable")
-        self.assertIn("in-place edits", report["mobile"]["reason"])
-        self.assertEqual((report["cli"]["state"], report["dashboard"]["state"]), ("supported", "unproven"))
 
     def test_capability_partial_host_without_keyed_injection_has_no_driver_but_keeps_owner_input(self):
         report = core.support_report(replace(FULL, keyed_injection=False))
-        for surface in ("desktop", "dashboard", "mobile"):
+        for surface in ("desktop", "dashboard"):
             self.assertEqual(report[surface]["state"], "unavailable", surface)
             self.assertIn("keyed session injection", report[surface]["reason"])
         self.assertTrue(report["dashboard"]["owner_input"])
@@ -137,22 +134,20 @@ class TestCapabilityReport(unittest.TestCase):
         verdict = core.caller_verdict(owner_cli(), no_proc)
         self.assertEqual(verdict.code, "owner_input_unavailable")
         self.assertIn("process ancestry", verdict.reason)
-        for surface in ("dashboard", "mobile"):  # a non-Linux server cannot show an agent started it
-            self.assertEqual((no_proc[surface]["state"], no_proc[surface]["owner_input"]), ("unavailable", False))
-            phone = core.Caller(surface=surface, worker=False, automation=(), interactive=True)
-            self.assertEqual(core.caller_verdict(phone, no_proc).code, "owner_input_unavailable", surface)
+        # a non-Linux server cannot show an agent started it
+        self.assertEqual((no_proc["dashboard"]["state"], no_proc["dashboard"]["owner_input"]), ("unavailable", False))
+        web = core.Caller(surface="dashboard", worker=False, automation=(), interactive=True)
+        self.assertEqual(core.caller_verdict(web, no_proc).code, "owner_input_unavailable")
         no_gate = core.support_report(replace(FULL, host_admission=False))
         self.assertFalse(no_gate["dashboard"]["owner_input"])
-        web = core.Caller(surface="dashboard", worker=False, automation=(), interactive=True)
         self.assertEqual(core.caller_verdict(web, no_gate).code, "owner_input_unavailable")
 
     def test_capability_only_demonstrated_evidence_counts_as_device_coverage(self):
         self.assertEqual(core.DEMONSTRATED, frozenset(), "no device or session path is demonstrated in code yet")
-        shown = frozenset(("mobile", c) for c in core.CAPABILITIES) | {("dashboard", "driver")}
+        shown = frozenset({("dashboard", "driver")})
         report = core.support_report(replace(FULL, demonstrated=shown))
-        self.assertEqual((report["mobile"]["state"], report["dashboard"]["state"]), ("supported", "supported"))
-        self.assertEqual(report["desktop"]["state"], "unproven")
-        self.assertFalse(core.support_report(replace(FULL, demonstrated=shown, hermes_version=None))["mobile"]["review"])
+        self.assertEqual((report["dashboard"]["state"], report["desktop"]["state"]), ("supported", "unproven"))
+        self.assertFalse(core.support_report(replace(FULL, demonstrated=shown, hermes_version=None))["dashboard"]["review"])
 
     def test_capability_status_route_serves_decision_support_by_surface(self):
         _, client = _client()
@@ -164,7 +159,7 @@ class TestCapabilityReport(unittest.TestCase):
         self.assertIn("decision_host_probe", body["capabilities"])
         for entry in body["decision_support"].values():
             self.assertEqual(set(entry), {"state", "reason", "owner_input", "review", "edit_in_place", "driver"})
-        self.assertNotEqual(body["decision_support"]["mobile"]["state"], "supported")
+        self.assertEqual(body["decision_support"]["mobile"]["state"], "unavailable")
 
     def test_capability_status_with_an_unknown_host_is_never_ready(self):
         _, client = _client()
@@ -180,14 +175,14 @@ class TestCapabilityReport(unittest.TestCase):
             cli.handle_decision_host(argparse.Namespace(action="status", probe_id=None, choice=None,
                                                         driver_session=None), False, PLUGIN_ROOT)
             self.assertEqual(trail_rows(home), [])
-        self.assertIn("mobile    unproven", out.getvalue())
+        self.assertIn("mobile    unavailable Deferred to omnim-ai/factonio#675", out.getvalue())
 
 
 class TestAuthorityCore(unittest.TestCase):
     def test_authority_worker_origin_is_refused_in_every_approval_mode(self):
         report = core.support_report(FULL)
         for mode in (None, "off", "smart", "manual", "yolo"):
-            for surface in ("dashboard", "cli", "mobile"):
+            for surface in ("dashboard", "cli"):
                 caller = core.Caller(surface=surface, worker=True, automation=(), interactive=True,
                                      declared_actor="owner", approval_mode=mode)
                 self.assertEqual(core.caller_verdict(caller, report).code, "worker_origin", (mode, surface))
@@ -227,9 +222,9 @@ class TestAuthorityCore(unittest.TestCase):
         with mock.patch.dict(dh.os.environ, live, clear=True), \
                 mock.patch("factonio.config.config.is_worker_profile", return_value=False):
             with mock.patch.object(dh, "ancestor_environs", return_value=[{"SHELL": "/bin/zsh"}]):
-                owner = dh.http_caller("mobile", user_agent=BROWSER, fetch_site="same-origin")
+                owner = dh.http_caller("dashboard", user_agent=BROWSER, fetch_site="same-origin")
             with mock.patch.object(dh, "ancestor_environs", return_value=[{"HERMES_SESSION_KEY": "agent:main"}]):
-                agent = dh.http_caller("mobile", user_agent=BROWSER, fetch_site="same-origin")
+                agent = dh.http_caller("dashboard", user_agent=BROWSER, fetch_site="same-origin")
         self.assertEqual(owner.automation, ())
         self.assertEqual(agent.automation, ("HERMES_SESSION_KEY",))
 
@@ -315,15 +310,18 @@ class TestAuthorityHttp(unittest.TestCase):
             before = trail_rows(home)
             cases = [(headers(ua="curl/8.9.1"), "dashboard"), (headers(ua=None), "dashboard"),
                      (headers(ua="Mozilla/5.0 HeadlessChrome/140.0"), "dashboard"), (headers(site="cross-site"), "dashboard"),
-                     (headers(), "cli"), (headers(), "watch"), (headers(), "desktop")]
+                     (headers(), "cli"), (headers(), "watch"), (headers(), "desktop"), (headers(), "mobile")]
             codes = [api.post(probe["id"], choice_body(probe), h, surface).status_code for h, surface in cases]
             unknown = api.post("d_ffffffffffff", {"garbage": True}, headers(ua="curl/8.9.1")).json()
             with mock.patch("factonio.config.config.is_worker_profile", return_value=True):
-                worker = api.post(probe["id"], choice_body(probe))
+                workers = [api.post(probe["id"], choice_body(probe)).status_code]
+            for kind in WORKER_ORIGINS:  # the #674 worker origins `is_worker_profile` alone misses
+                with self.subTest(origin=kind), worker_origin(kind):
+                    workers.append(api.post(probe["id"], choice_body(probe)).status_code)
             self.assertEqual(trail_rows(home), before)
         self.assertEqual(codes, [403] * len(cases))
         self.assertEqual(unknown["detail"]["code"], "forbidden", "403 comes before the target lookup")
-        self.assertEqual(worker.status_code, 403)
+        self.assertEqual(workers, [403] * (1 + len(WORKER_ORIGINS)))
 
     def test_authority_a_server_started_by_an_agent_is_not_the_owners(self):
         api = _Http()
@@ -341,7 +339,7 @@ class TestAuthorityHttp(unittest.TestCase):
             intent = intent_of(probe)
             results = {
                 "other_choice_intent": api.post(probe["id"], choice_body(probe, intent=intent_of(probe, "decline"))),
-                "other_surface_intent": api.post(probe["id"], choice_body(probe), surface="mobile"),
+                "other_surface_intent": api.post(probe["id"], choice_body(probe), surface="desktop"),
                 "prefix_intent": api.post(probe["id"], choice_body(probe, intent=intent[:8])),
                 "stale_version": api.post(probe["id"], {**choice_body(probe), "version": "2"}),
                 "extra_field": api.post(probe["id"], {**choice_body(probe), "actor": "owner"}),
@@ -357,7 +355,7 @@ class TestAuthorityHttp(unittest.TestCase):
             reused = api.post(probe["id"], choice_body(probe, "decline"))
             self.assertEqual([r[0] for r in trail_rows(home)], ["decision_host_probe", "decision_host_choice"])
         codes = {k: (v.status_code, v.json()["detail"]["code"]) for k, v in results.items()}
-        self.assertEqual(codes, {"other_choice_intent": (409, "stale_snapshot"), "other_surface_intent": (409, "stale_snapshot"),
+        self.assertEqual(codes, {"other_choice_intent": (409, "stale_snapshot"), "other_surface_intent": (403, "forbidden"),
                                  "prefix_intent": (409, "stale_snapshot"), "no_intent": (422, "invalid_request"),
                                  "stale_version": (409, "stale_snapshot"), "extra_field": (422, "invalid_request"),
                                  "inputs": (422, "invalid_request"), "unknown_choice": (422, "invalid_request"),
@@ -395,181 +393,39 @@ class TestAuthorityHttp(unittest.TestCase):
             later = api.post(probe["id"], choice_body(probe))
         self.assertEqual((first.status_code, first.json()["request"]["continuation"]), (201, "pending"))
         self.assertEqual((again.status_code, again.json()["request"]["continuation"]), (200, "unknown"))
-        self.assertEqual(later.json()["request"]["summary"], "unknown")
+        self.assertEqual(later.json()["request"]["continuation"], "unknown")
         self.assertEqual(len(host.calls), 1, "the notice is never sent twice")
 
     def test_authority_probe_read_refuses_a_surface_no_choice_could_confirm(self):
         api = _Http()
         with owner_home():
             probe = api.open()
-            codes = [api.get(probe["id"], surface).status_code for surface in ("watch", "cli", "", "mobile")]
-        self.assertEqual(codes, [422, 422, 422, 200])
+            codes = [api.get(probe["id"], surface).status_code for surface in ("watch", "cli", "", "mobile", "desktop")]
+        self.assertEqual(codes, [422, 422, 422, 422, 200])
 
 
-class FakeSummary:
-    def __init__(self, ok: bool = True, fallback: bool = False, delivered: Optional[bool] = None) -> None:
-        self.ok, self.fallback, self.delivered, self.edits = ok, fallback, delivered, []
+class TestAuthorityContinuation(unittest.TestCase):
+    def test_authority_each_choice_continues_only_its_own_named_session_once(self):
+        api, host = _Http(), FakeHost()
+        driver, sibling = "agent:main:local:dm:local-driver", "agent:main:local:dm:local-sibling"
+        with owner_home(host):
+            mine, other = api.open(session=driver), api.open(session=sibling)
+            first = api.post(mine["id"], choice_body(mine, key="key-mine"))
+            replay = api.post(mine["id"], choice_body(mine, key="key-mine"))
+            after_mine = [c[2] for c in host.calls]
+            api.post(other["id"], choice_body(other, "decline", key="key-other"))
+        self.assertEqual((first.status_code, replay.status_code), (201, 200))
+        self.assertEqual(after_mine, [driver], "the sibling session gets nothing; a replay sends nothing")
+        self.assertEqual([c[2] for c in host.calls], [driver, sibling])
+        self.assertIn(mine["id"], host.calls[0][0])
+        self.assertNotIn(mine["id"], host.calls[1][0])
 
-    def edit(self, text: str) -> dict[str, Any]:
-        self.edits.append(text)
-        seen = {} if self.delivered is None else {"delivered": self.delivered}
-        return {"ok": True, "message_id": "m1", "edited": not self.fallback, **seen,
-                **({"fallback": True} if self.fallback else {})}
-
-
-class FakeChat:
-    def __init__(self, summary: FakeSummary) -> None:
-        self.summary, self.posts = summary, []
-
-    async def post(self, text: str) -> FakeSummary:
-        self.posts.append(text)
-        return self.summary
-
-
-# A gateway-owned local session as pinned Hermes hands its command to a plugin (observed on a disposable 050b618
-# daemon): platform `local`, a `dm` source whose chat id is the session id, the operator principal as user id.
-SID = "local-" + "a" * 64
-KEY = f"agent:main:local:dm:{SID}"
-
-
-def source(platform: str = "local", user_id: Any = "uid:1000", chat_type: Any = "dm", **extra: Any) -> Any:
-    """A host `SessionSource` as a plugin command receives it (transport identity only)."""
-    fields = {"chat_id": SID, "thread_id": None, "shared_session": False, "is_bot": False, **extra}
-    return types.SimpleNamespace(platform=types.SimpleNamespace(value=platform), user_id=user_id, chat_type=chat_type,
-                                 **fields)
-
-
-DM = object()
-
-
-def chat_open(chat: FakeChat, src: Any = DM, key: str = KEY, platform: str = "local", session_id: str = SID) -> str:
-    origin = dh.chat_origin(platform, session_id, source() if src is DM else src)
-    return asyncio.run(dh.open_from_chat(session_key=key, origin=origin, post=chat.post))
-
-
-class TestAuthorityChat(unittest.TestCase):
-    def _choose_on_sheet(self, api: _Http, probe_id: str) -> Any:
-        probe = api.get(probe_id, "mobile").json()["request"]
-        return api.post(probe_id, choice_body(probe, key=f"sheet-{probe_id}"), surface="mobile")
-
-    def test_authority_chat_probe_posts_one_summary_and_updates_it_in_place_after_the_sheet_choice(self):
-        api, host, chat = _Http(), FakeHost(), FakeChat(FakeSummary(delivered=True))
-        with owner_home(host) as home:
-            reply = chat_open(chat)
-            probe_id = re.search(r"probe (d_[0-9a-f]{12})", reply).group(1)
-            res = self._choose_on_sheet(api, probe_id)
-            rows = trail_rows(home)
-        self.assertEqual(res.status_code, 201, res.text)
-        self.assertEqual(len(chat.posts), 1)
-        self.assertIn(f"/api/plugins/factonio/v2/decision-host/probes/{probe_id}?format=sheet", chat.posts[0])
-        self.assertEqual(chat.summary.edits, [host.calls[0][0]])
-        self.assertIn("via mobile", chat.summary.edits[0])
-        self.assertEqual([c[2] for c in host.calls], [KEY], "the notice reaches only the chat's own session")
-        body = res.json()["request"]
-        self.assertEqual((body["summary"], body["continuation"]), ("updated", "accepted"))
-        self.assertEqual([r[0] for r in rows], list(PROBE_DECISIONS))
-
-    def test_authority_chat_summary_is_never_reposted_after_restart_or_reported_edited_on_fallback(self):
-        api, chat, fallback = _Http(), FakeChat(FakeSummary()), FakeChat(FakeSummary(fallback=True))
-        unseen = FakeChat(FakeSummary(delivered=False))
-        with owner_home(FakeHost()):
-            lost = re.search(r"d_[0-9a-f]{12}", chat_open(chat)).group(0)
-            dh._SUMMARIES.clear()  # a gateway restart drops the host's in-memory message handle
-            first = self._choose_on_sheet(api, lost).json()["request"]
-            moved = re.search(r"d_[0-9a-f]{12}", chat_open(fallback)).group(0)
-            second = self._choose_on_sheet(api, moved).json()["request"]
-            nobody = re.search(r"d_[0-9a-f]{12}", chat_open(unseen)).group(0)
-            third = self._choose_on_sheet(api, nobody).json()["request"]
-        self.assertEqual((first["summary"], len(chat.posts), chat.summary.edits), ("not_live", 1, []))
-        self.assertEqual(second["summary"], "posted_new")
-        self.assertEqual((third["summary"], len(unseen.posts)), ("no_viewer", 1), "an unseen edit is never reposted")
-
-    def test_authority_summary_handles_of_expired_probes_are_dropped(self):
-        now = datetime.now(timezone.utc)
-        with mock.patch.dict(dh._SUMMARIES, clear=True):
-            dh.register_summary("d_000000000001", FakeSummary(), now + timedelta(minutes=1), now=lambda: now)
-            dh.register_summary("d_000000000002", FakeSummary(), now + timedelta(minutes=30), now=lambda: now)
-            dh.register_summary("d_000000000003", FakeSummary(), now + timedelta(minutes=30),
-                                now=lambda: now + timedelta(minutes=2))
-            kept = sorted(dh._SUMMARIES)
-        self.assertEqual(kept, ["d_000000000002", "d_000000000003"])
-
-    def test_authority_chat_probe_needs_the_native_chat_and_is_refused_in_workers(self):
-        chat = FakeChat(FakeSummary())
-        bot_dms = [("telegram", source("telegram", user_id="42", chat_id="42")), ("signal", source("signal")),
-                   ("local", source("telegram")), ("telegram", source()), ("", source()), ("api_server", source())]
-        with owner_home() as home:
-            replies = [chat_open(chat, src, platform=p) for p, src in bot_dms]
-            replies.append(chat_open(chat, key=""))
-            with mock.patch("factonio.config.config.is_worker_profile", return_value=True):
-                replies.append(chat_open(chat))
-            self.assertEqual(trail_rows(home), [])
-        self.assertEqual(chat.posts, [])
-        self.assertTrue(all("nothing was opened" in r.lower() for r in replies), replies)
-        self.assertIn("not the native driving chat", replies[0])
-
-    def test_authority_chat_probe_refuses_group_shared_unknown_and_inconsistent_chats_without_effects(self):
-        refused = {
-            "no source": None, "group": source(chat_type="group"), "channel": source(chat_type="channel"),
-            "thread": source(chat_type="thread"), "blank type": source(chat_type=""), "no type": source(chat_type=None),
-            "shared": source(shared_session=True), "bot": source(is_bot=True), "no sender": source(user_id=None),
-            "blank sender": source(user_id=" "), "numeric sender": source(user_id=1000), "no chat": source(chat_id=""),
-            "other session": source(chat_id="local-" + "b" * 64),
-        }
-        chat = FakeChat(FakeSummary())
-        with owner_home(FakeHost()) as home:
-            replies = {name: chat_open(chat, src) for name, src in refused.items()}
-            replies["no session id"] = chat_open(chat, session_id="")
-            self.assertEqual(trail_rows(home), [])
-        self.assertEqual(chat.posts, [])
-        for name, reply in replies.items():
-            self.assertIn("Nothing was opened.", reply, name)
-        self.assertIn("private one-to-one chat", replies["group"])
-        self.assertIn("could not be verified", replies["no source"])
-        self.assertIn("session could not be verified", replies["other session"])
-
-    def test_authority_chat_command_handler_reads_only_the_hosts_calling_session(self):
-        registered: dict[str, Any] = {}
-        chat = FakeChat(FakeSummary())
-        ctx = types.SimpleNamespace(register_command=lambda name, handler, **kw: registered.update({name: handler}),
-                                    apost_message=chat.post)
-        cli.register_probe_command(ctx)
-        handler = registered["factonio-probe"]
-        native = {"session_key": KEY, "session_id": SID, "platform": "local"}
-        with owner_home(FakeHost()) as home:
-            refused = asyncio.run(handler("", **native, source=source(chat_type="group")))
-            missing = asyncio.run(handler("", **native))
-            self.assertEqual(trail_rows(home), [])
-            opened = asyncio.run(handler("", **native, source=source()))
-            rows = trail_rows(home)
-        self.assertTrue({"source", "session_id", "platform", "session_key"} <= set(inspect.signature(handler).parameters))
-        self.assertNotIn("Opened", refused + missing)
-        self.assertIn("Opened probe d_", opened)
-        self.assertEqual((rows, len(chat.posts)), ([("decision_host_probe", "human")], 1))
-
-    @unittest.skipUnless(importlib.util.find_spec("gateway"), "needs the pinned Hermes gateway on sys.path")
-    def test_authority_chat_entry_reads_the_real_hosts_source_through_its_dispatcher(self):
-        from gateway.config import Platform
-        from gateway.session import SessionSource
-        from hermes_cli.plugin_command_dispatch import invoke_plugin_command
-        registered: dict[str, Any] = {}
-        chat = FakeChat(FakeSummary())
-        cli.register_probe_command(types.SimpleNamespace(
-            register_command=lambda name, handler, **kw: registered.update({name: handler}), apost_message=chat.post))
-        native = SessionSource(platform=Platform.LOCAL, chat_id=SID, chat_type="dm", user_id="uid:1000")
-        bot_dm = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42")
-
-        def run(src: Any, platform: str = "local", key: str = KEY) -> str:
-            return asyncio.run(invoke_plugin_command(registered["factonio-probe"], "", source=src, session_id=SID,
-                                                     session_key=key, platform=platform))
-        with owner_home(FakeHost()) as home:
-            refused = [run(bot_dm, "telegram", "agent:main:telegram:dm:42"), run(replace(native, chat_type="group")),
-                       run(None)]
-            self.assertEqual(trail_rows(home), [])
-            opened = run(native)
-        self.assertTrue(all("Nothing was opened." in r for r in refused), refused)
-        self.assertIn("Opened probe d_", opened)
-        self.assertEqual(len(chat.posts), 1)
+    def test_authority_no_mobile_chat_command_or_chat_message_entry_point_exists(self):
+        package = PLUGIN_ROOT / "src" / "factonio"
+        uses = [str(path.relative_to(package)) for path in package.rglob("*.py")
+                if re.search(r"\b(register_command|a?post_message|post_card)\b", path.read_text(encoding="utf-8"))]
+        self.assertEqual(uses, [], "mobile and chat delivery are deferred to #675")
+        self.assertFalse(hasattr(dh, "open_from_chat") or hasattr(cli, "register_probe_command"))
 
     def test_authority_sheet_is_static_text_rendering_under_a_strict_policy(self):
         api = _Http()

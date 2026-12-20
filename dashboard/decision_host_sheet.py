@@ -1,4 +1,4 @@
-"""The phone-sized review sheet of a disposable decision-host probe (static page, no probe data inside).
+"""The signed-in review page of a disposable decision-host probe (static page, no probe data inside).
 
 The page reads the probe through ``GET /v2/decision-host/probes/{id}`` and records a choice through ``POST
 .../choices`` with that choice's served ``intent``, same-origin in the owner's signed-in browser. It renders every
@@ -32,14 +32,14 @@ SHEET_SCRIPT = r"""(() => {
     }
     if (p.receipt) {
       say(`Recorded: ${p.receipt.choice} (receipt ${p.receipt.id}) via ${p.receipt.surface}. ` +
-          `Session notice: ${p.continuation}. Chat summary: ${p.summary || "none"}.`);
+          `Session notice: ${p.continuation}.`);
     } else {
       say(p.state === "open" ? "Choose once." : `This probe is ${p.state}; nothing can be recorded.`);
     }
   }
   async function load() {
     if (!api) { say("This is not a probe link."); return null; }
-    const res = await fetch(api + "?surface=mobile", { credentials: "same-origin" });
+    const res = await fetch(api + "?surface=dashboard", { credentials: "same-origin" });
     const body = await res.json().catch(() => null);
     if (!res.ok || !body) { say(problem(res, body)); return null; }
     render(body.request);
@@ -50,7 +50,7 @@ SHEET_SCRIPT = r"""(() => {
     say("Recording…");
     let res = null, body = null;
     try {
-      res = await fetch(api + "/choices?surface=mobile", {
+      res = await fetch(api + "/choices?surface=dashboard", {
         method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ version: p.version, choice: c.id, inputs: {}, idempotency_key: crypto.randomUUID(),
                                intent: c.intent }),

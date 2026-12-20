@@ -103,19 +103,3 @@ def handle_decision_host(args: Any, as_json: bool, plugin_dir: Path) -> None:
     else:
         _print(args.action, res)
 
-
-def register_probe_command(ctx: Any) -> None:
-    """`/factonio-probe`: open a harmless probe from the owner's private native Hermes chat (Desktop, the Webapp or
-    Hermes Mobile) and post its summary there (skipped on a host without slash commands or async conversation
-    messages). Only the host's documented calling-session keywords identify the chat; a command without a ``source``
-    is refused."""
-    register, post = getattr(ctx, "register_command", None), getattr(ctx, "apost_message", None)
-    if not callable(register) or not callable(post):
-        return
-
-    async def handler(raw_args: str, session_key: str = "", session_id: str = "", platform: str = "",
-                      source: Any = None) -> str:
-        return await dh.open_from_chat(session_key=session_key, origin=dh.chat_origin(platform, session_id, source),
-                                       post=post)
-
-    register("factonio-probe", handler, description="Open a harmless Factonio decision-host probe in this chat.")

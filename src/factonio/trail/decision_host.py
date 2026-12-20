@@ -90,13 +90,11 @@ def record_choice(probe_id: str, evidence: Mapping[str, Any], *, expires_at: str
     return row, status == "replayed"
 
 
-def record_continuation(probe_id: str, receipt_id: str, *, accepted: Optional[bool], summary: str,
+def record_continuation(probe_id: str, receipt_id: str, *, accepted: Optional[bool],
                         db_path: Optional[Path] = None) -> dict[str, Any]:
     """Append the outcome of the fixed continuation notice for ``receipt_id`` (``accepted``: the host accepted it;
-    never proof that the session acted on it; ``None``: the outcome was lost and is unknown) and of the chat
-    summary's in-place update (``summary``)."""
+    never proof that the session acted on it; ``None``: the outcome was lost and is unknown)."""
     return log_decision(CONTINUATION_DECISION, actor="orchestrator", phase="decision_host",
                         why="Fixed continuation notice for a decision-host probe choice.",
-                        evidence={"probe_id": probe_id, "receipt_id": receipt_id, "accepted": accepted,
-                                  "summary": summary},
+                        evidence={"probe_id": probe_id, "receipt_id": receipt_id, "accepted": accepted},
                         result={True: "accepted", None: "unknown"}.get(accepted, "not_delivered"), db_path=db_path)

@@ -50,12 +50,12 @@ def _domain(error: Error, call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
 
 
 def view(probe_id: str, query: Mapping[str, str], error: Error) -> Any:
-    """`GET /v2/decision-host/probes/{probe_id}`: ``{request}``, or with ``format=sheet`` the static phone review page
+    """`GET /v2/decision-host/probes/{probe_id}`: ``{request}``, or with ``format=sheet`` the static review page
     (`decision_host_sheet`; any other format is a ``422``)."""
     if "format" not in query:
         surface = _surface(query)
         if surface not in _core.HTTP_SURFACES:  # an intent bound to any other audience could never be confirmed
-            raise error(422, "invalid_request", "surface must be desktop, dashboard or mobile.")
+            raise error(422, "invalid_request", "surface must be desktop or dashboard.")
         return {"request": _domain(error, lambda: _dh.probe_view(probe_id, surface))}
     if query["format"] != "sheet":
         raise error(422, "invalid_request", "format must be sheet.")

@@ -76,10 +76,12 @@ Who may propose, authorize and execute an owner decision is one server-side rule
 `decision_support` report that `GET /status` serves for `desktop`, `dashboard`, `cli` and `mobile`. Each surface
 reports `state` `supported` / `unavailable` / `unproven`, a safe `reason` and the booleans `owner_input`, `review`,
 `edit_in_place` and `driver`. The report describes the installation and is never authority for one caller. Checks
-Factonio enforces itself count once their host prerequisites hold: review everywhere, and owner input on the CLI, the
-Dashboard and the phone's signed-in review sheet. Desktop owner input, in-place delivery and exact-session
-continuation depend on how the host forwards or delivers them. They count only after the owner demonstrates them on
-a real configuration and the evidence is recorded in `DEMONSTRATED`. A simulated channel never does.
+Factonio enforces itself count once their host prerequisites hold: review everywhere, and owner input on the CLI and
+the Dashboard's signed-in review page. Desktop owner input and exact-session continuation depend on how the host
+forwards or delivers them. They count only after the owner demonstrates them on a real configuration and the evidence
+is recorded in `DEMONSTRATED`. A simulated channel never does. Mobile is deferred to
+[#675](https://github.com/omnim-ai/factonio/issues/675) pending upstream Hermes support: it reports `unavailable`
+with every capability false, and Factonio registers no chat command and posts no chat message.
 
 The same core decides whether one caller may record a choice. It refuses a worker, any agent, agent-terminal or
 known automation marker (process-chain environment, HTTP client User-Agent, a request another page made) and a
@@ -89,21 +91,10 @@ approval mode grants nothing. [runtime/decision_host.py](../src/factonio/runtime
 and runs the disposable probe end to end. `hermes factonio decision-host` and `/v2/decision-host/probes/*` are thin
 adapters. The reserved `decision_host_probe`, `decision_host_choice` and `decision_host_continuation` rows
 ([trail/decision_host.py](../src/factonio/trail/decision_host.py)) hold at most one choice per probe. A new choice
-sends one fixed notice to the session the owner named, through the host's keyed `inject_message`. The owner can also
-open a probe with `/factonio-probe` in their own native Hermes chat. That is a gateway-owned `local` session shared
-by Desktop, the Webapp and the Hermes Mobile app, so Mobile resumes it with Desktop offline. Only the host's documented
-command keywords identify it: platform and source `local`, a `dm` that is not shared, an authenticated principal and
-a chat id equal to the calling session. Only operators this gateway authenticated can command such a session. A
-messaging bot chat, group, shared or unknown origin is refused before anything is written or posted. Factonio then
-posts one summary there with `post_message`, a keyed viewer notice in a `local` session. It links the signed-in phone
-review sheet (`?format=sheet`) and edits that summary in place after the choice (`no_viewer` when no client was
-attached). The sheet checks the process chain that started its server, not the gateway's own environment, which gains
-agent session keys as it runs turns. The edit handle and the keyed injector live only in the gateway process, so the
-sheet must be served by that
-gateway (the Webapp on its listener, plugins in-process). A separately started `hermes dashboard` records the choice
-with summary `not_live` and continuation `not_delivered`. After a gateway restart the summary reads `not_live`. Nothing
-is posted again. A continuation outcome
-lost to a store failure reads `unknown` on replay, without a second notice. Host acceptance is
+sends one fixed notice to the session key the owner named when opening the probe, through the host's keyed
+`inject_message`, and never to another session. A replay sends nothing. HTTP owner input checks the process chain
+that started the server, not the gateway's own environment, which gains agent session keys as it runs turns. A
+continuation outcome lost to a store failure reads `unknown` on replay, without a second notice. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ### Storage write ownership

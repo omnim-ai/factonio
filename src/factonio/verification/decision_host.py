@@ -16,15 +16,18 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Optional
 
 SURFACES: tuple[str, ...] = ("desktop", "dashboard", "cli", "mobile")
-HTTP_SURFACES: tuple[str, ...] = ("desktop", "dashboard", "mobile")
+HTTP_SURFACES: tuple[str, ...] = ("desktop", "dashboard")
 CAPABILITIES: tuple[str, ...] = ("owner_input", "review", "edit_in_place", "driver")
 STATES: tuple[str, ...] = ("supported", "unavailable", "unproven")
-# What each surface needs before it is reported supported; `edit_in_place` is required for the phone, not the CLI.
+# What each surface needs before it is reported supported. No surface here edits a chat message in place.
 REQUIRED: Mapping[str, tuple[str, ...]] = {
     "desktop": ("owner_input", "review", "driver"),
     "dashboard": ("owner_input", "review", "driver"),
     "cli": ("owner_input", "review"),
-    "mobile": ("owner_input", "review", "edit_in_place", "driver"),
+}
+# Surfaces this delivery reports unavailable whatever the host offers, with no owner controls (owner amendment 3).
+DEFERRED: Mapping[str, str] = {
+    "mobile": "Deferred to omnim-ai/factonio#675 pending upstream Hermes support; no mobile owner controls.",
 }
 # (surface, capability) pairs that depend on a real device, delivery or session and were demonstrated by the owner on
 # a real configuration. Empty until the Unit 1 owner checkpoint records evidence: a simulated channel, a test double
@@ -58,7 +61,6 @@ class HostFacts:
     host_admission: bool  # the host gates plugin routes behind its own sign-in (dashboard auth seam present)
     process_ancestry: bool  # this OS exposes the initial environments of the caller's process chain
     keyed_injection: bool  # the host exposes keyed `inject_message` to this plugin
-    conversation_messages: bool  # the host exposes conversation-bound `post_message` with in-place edits
     demonstrated: frozenset[tuple[str, str]] = DEMONSTRATED
 
 
@@ -66,7 +68,6 @@ _HERMES = "a Hermes host with a known version"
 _ANCESTRY = "process ancestry to tell a human launch from an agent terminal"
 _ADMISSION = "the host's authenticated plugin routes"
 _INJECTION = "keyed session injection"
-_MESSAGES = "conversation-bound messages with in-place edits"
 
 
 def _prerequisites(surface: str, capability: str, facts: HostFacts) -> list[str]:
@@ -81,16 +82,14 @@ def _prerequisites(surface: str, capability: str, facts: HostFacts) -> list[str]
     missing += [] if facts.host_admission else [_ADMISSION]
     if capability == "driver" and not facts.keyed_injection:
         missing.append(_INJECTION)
-    if capability == "edit_in_place" and not facts.conversation_messages:
-        missing.append(_MESSAGES)
     return missing
 
 
 def _capability(surface: str, capability: str, facts: HostFacts) -> bool:
-    """Review, and owner input on the CLI, Dashboard and phone sheet (the host's signed-in plugin route in a
+    """Review, and owner input on the CLI and the Dashboard review page (the host's signed-in plugin route in a
     browser), are checks Factonio enforces itself, so they count once their prerequisites hold. Desktop owner input
-    (the host forwards `ctx.rest` calls as it sees fit), in-place delivery and exact-session continuation depend on
-    the real host, device or session and also need `HostFacts.demonstrated` evidence."""
+    (the host forwards `ctx.rest` calls as it sees fit) and exact-session continuation depend on the real host and
+    session and also need `HostFacts.demonstrated` evidence."""
     if capability not in REQUIRED[surface] or _prerequisites(surface, capability, facts):
         return False
     local = capability == "review" or (capability == "owner_input" and surface != "desktop")
@@ -99,6 +98,8 @@ def _capability(surface: str, capability: str, facts: HostFacts) -> bool:
 
 def surface_support(surface: str, facts: HostFacts) -> dict[str, Any]:
     """``{state, reason, owner_input, review, edit_in_place, driver}`` for one surface of this installation."""
+    if surface in DEFERRED:
+        return {"state": "unavailable", "reason": DEFERRED[surface], **dict.fromkeys(CAPABILITIES, False)}
     caps = {capability: _capability(surface, capability, facts) for capability in CAPABILITIES}
     missing = list(dict.fromkeys(m for c in REQUIRED[surface] for m in _prerequisites(surface, c, facts)))
     if missing:
@@ -219,43 +220,6 @@ def typed_prefix_verdict(typed: Optional[str], current: Terms) -> Verdict:
     expected = intent_digest(current)[:INTENT_PREFIX_CHARS]
     if (typed or "").strip().lower() != expected:
         return Verdict(False, "intent_mismatch", "The typed confirmation does not match; nothing was recorded.")
-    return ALLOWED
-
-
-# The routing platform of a gateway-owned local session: the private conversation Hermes Desktop, the Webapp and the
-# native Hermes Mobile app drive (Mobile resumes it with Desktop offline). Only authenticated operators of this gateway
-# can create, attach to or command one (the host's `session:operator` boundary); a messaging bot chat is another
-# conversation. A local session's command reaches a plugin as a `dm` whose chat id is the session id.
-NATIVE_CHAT_PLATFORM = "local"
-
-
-@dataclass(frozen=True)
-class ChatOrigin:
-    """The host's identity of one chat command (its ``platform`` keyword and `SessionSource`): never a grant."""
-
-    platform: str  # the calling platform the host passed (`local` for the native chat)
-    source_platform: str
-    chat_type: str
-    user_id: str
-    chat_id: str
-    session_id: str
-    shared: bool  # the host marks the session shared by every participant, or the sender is a bot
-
-
-def chat_verdict(origin: Optional[ChatOrigin]) -> Verdict:
-    """Whether a chat command comes from the owner's private native Hermes conversation: a gateway-owned local
-    session (both the calling platform and its source), one-to-one and unshared, with an authenticated principal and
-    a chat id that is the calling session. Messaging bot chats and any unknown or inconsistent origin are refused."""
-    if origin is None or not origin.user_id or not origin.chat_id:
-        return Verdict(False, "chat_unknown", "This chat's sender could not be verified.")
-    if NATIVE_CHAT_PLATFORM != origin.platform or NATIVE_CHAT_PLATFORM != origin.source_platform:
-        return Verdict(False, "not_native_chat", "Run /factonio-probe in your own Hermes chat (Desktop, the Webapp or "
-                                                 "Hermes Mobile); a messaging bot chat is not the native driving chat.")
-    if origin.chat_type != "dm" or origin.shared:
-        return Verdict(False, "not_private", "Probes open only in a private one-to-one chat, never a group, channel "
-                                             "or shared chat.")
-    if origin.session_id != origin.chat_id:
-        return Verdict(False, "chat_unknown", "This chat's session could not be verified.")
     return ALLOWED
 
 
