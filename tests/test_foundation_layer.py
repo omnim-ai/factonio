@@ -164,6 +164,27 @@ class TestVocabulary(unittest.TestCase):
         self.assertEqual(scrub_loosening_hints(why, "fallback"), "PR #4 is stacked; merge the parent first")
         self.assertEqual(scrub_loosening_hints("use bypass gate", "PR gate blocked"), "PR gate blocked")
 
+    def test_workstream_archived_needs_a_nonempty_all_archived_set_of_worker_cards(self):
+        from factonio.foundation.vocabulary import workstream_archived
+
+        def w(cid: str, status: str, ws: Any = "ws", assignee: str = "factonio") -> dict[str, Any]:
+            return {"id": cid, "status": status, "workstream": ws, "assignee": assignee}
+
+        cases = {
+            "no cards": ([], False), "all archived": ([w("a", "archived"), w("b", "archived")], True),
+            "mixed": ([w("a", "archived"), w("b", "todo")], False), "done": ([w("a", "done")], False),
+            "unassigned hold only": ([w("h", "archived", assignee="")], False),
+            "other assignee only": ([w("x", "archived", assignee="someone")], False),
+            "open hold beside archived": ([w("a", "archived"), w("h", "blocked", assignee="")], True),
+            "other workstream only": ([w("a", "archived", ws="other")], False),
+            "other workstream live": ([w("a", "archived"), w("b", "todo", ws="other")], True),
+            "no id": ([w("", "archived")], False), "padded workstream": ([w("a", "archived", ws=" ws ")], True),
+            "non-string workstream": ([w("a", "archived", ws=None)], False),
+        }
+        for name, (tasks, expected) in cases.items():
+            with self.subTest(name):
+                self.assertIs(workstream_archived("ws", tasks), expected)
+
 
 class TestValidators(unittest.TestCase):
     def test_full_sha_regex_accepts_40_or_64_hex_only(self):

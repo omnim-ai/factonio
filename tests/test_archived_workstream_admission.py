@@ -48,29 +48,16 @@ def _archive_all(ws: str = ledger.WS) -> None:
 
 
 class TestArchivedPredicate(unittest.TestCase):
-    """The one archive rule (`workstream_archived`), shared by admission and `plan_workstream_archive`."""
+    """The one archive rule (`workstream_archived`, table in `test_foundation_layer`) is `plan_workstream_archive`'s
+    idempotent ``already_archived``, and its board read fails closed."""
 
-    def test_only_a_nonempty_all_archived_set_of_worker_cards_is_archived(self):
+    def test_admission_and_the_archive_plan_share_one_rule(self):
         from factonio.repos.close_archive import plan_workstream_archive
 
-        cases = {
-            "no cards": ([], False),
-            "all archived": ([_w("a", "archived"), _w("b", "archived")], True),
-            "mixed": ([_w("a", "archived"), _w("b", "todo")], False),
-            "done is not archived": ([_w("a", "done")], False),
-            "unassigned hold only": ([_w("h", "archived", assignee="")], False),
-            "other assignee only": ([_w("x", "archived", assignee="someone")], False),
-            "hold left open": ([_w("a", "archived"), _w("h", "blocked", assignee="")], True),
-            "other workstream": ([_w("a", "archived", ws=OTHER)], False),
-            "other workstream live": ([_w("a", "archived"), _w("b", "todo", ws=OTHER)], True),
-            "no id": ([{**_w("a", "archived"), "id": ""}], False),
-            "padded workstream": ([_w("a", "archived", ws=f" {WS} ")], True),
-            "non-string workstream": ([{**_w("a", "archived"), "workstream": None}], False),
-        }
-        for name, (tasks, expected) in cases.items():
-            with self.subTest(name):
-                self.assertIs(workstream_archived(WS, tasks), expected)
-                self.assertIs(plan_workstream_archive(WS, tasks)["already_archived"], expected)
+        for tasks in ([], [_w("a", "archived")], [_w("a", "archived"), _w("b", "todo")], [_w("a", "done")],
+                      [_w("h", "archived", assignee="")], [_w("a", "archived", ws=OTHER)]):
+            with self.subTest(tasks=tasks):
+                self.assertIs(plan_workstream_archive(WS, tasks)["already_archived"], workstream_archived(WS, tasks))
 
     def test_an_unreadable_board_is_state_unknown_never_not_archived(self):
         from factonio.foundation.store_kanban import CardStateUnknown
