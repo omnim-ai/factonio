@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 from tests.test_watchdog_metrics_api import _kanban_conn
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -120,7 +120,7 @@ def _worker_profile(root: Path) -> Path:
     profile = root / "profiles" / "factonio"
     (profile / "plugins").mkdir(parents=True)
     os.symlink(str(PLUGIN_ROOT), str(profile / "plugins" / "factonio"))
-    (profile / "config.yaml").write_text("plugins:\n  enabled:\n    - factonio\n", encoding="utf-8")
+    (profile / "config.yaml").write_text(BEHAVIOR_PLUGIN_CONFIG, encoding="utf-8")
     return profile
 
 
@@ -1386,6 +1386,7 @@ else:
     # The worker invokes the hooks and exits normally: only the observer's automatic exit flush persists anything.
     m = PluginManager()
     m.discover_and_load(force=True)
+    assert not m.failed_loads(), [p.error for p in m.failed_loads()]
     loaded = sys.modules[next(cb.__module__ for cb in m._hooks["post_api_request"] if "worker_observation" in cb.__module__)]
     events, hold = json.loads(sys.argv[3]), float(sys.argv[4])
     if hold:  # keep the writer busy past the interpreter's own exit, yet well inside the exit flush bound
