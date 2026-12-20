@@ -50,13 +50,13 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 1. Read the Card's Acceptance Contract: all of `acceptance.md` when the Card links it (do not open `spec.md` at all); otherwise the Goals and Acceptance Criteria section of `spec.md` (stop before Technical approach).
 2. Read every scenario file in the Card's `holdout/` directory.
    - **Per-Unit scoping:** when scenarios carry `Unit: <unit-slug>` tags, run this Card's Unit plus untagged ones. Other Units' scenarios and criteria are listed as `out-of-scope (unit <slug>)` under `disclosed_limits`; they never make this PR `reject` or `inconclusive`.
-3. Build or start the app (documented command or `run_hint`).
+3. Build or start the app (documented or `run_hint`).
    - **Repository Harness:** with a `## Repo Verification Harness` section (or `.factonio/verify.md`), run `Launch -> Doctor -> Drive -> Evidence -> Cleanup`. A failing Doctor is `inconclusive`, never `pass`. A failing required hook is a `reject`; a failing optional hook goes in `disclosed_limits`.
    - **Live Harness pass:** (proven under a pinned receipt) run `hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json` and `hermes factonio harness audit . --json`: a gate that cannot run is a Harness gap (`inconclusive`); `gate_loosening` findings are findings, never the bar to `pass`.
    - Frozen `visual_diff` baselines are never regenerated or loosened (mismatch is `reject`); a stale required `formal_spec` or dead `covers` glob is `reject`, an unresolved `sync_commit` or unrunnable formal spec `inconclusive`; a read-only probe side effect is `reject`.
    - **Journey contracts:** where reachable, re-run each journey `probe` and evaluate its evidence yourself (`harness journeys . --evidence <file>`); never trust a probe's statistic. Judge fidelity (reference): real outcome, honest proxy, realistic workload.
 4. **Drive from the user's point of view.** No probes that lie:
-   - **Fresh state:** clean, isolated, no cached build.
+   - **Fresh state:** clean, isolated, uncached.
    - **Real entrypoints only:** documented CLI, API or UI.
    - **Observe, don't assume:** check exit codes, bodies, files, rendered UI.
    - **API and client flows (conditional):** run `## API and Client Behavioral Probes` (`skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`).
@@ -75,7 +75,7 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 | `inconclusive` | Required scenarios/surfaces could not run, or only a `pre-existing-scenario-mismatch` failed. | Blocks auto-merge. |
 
 - **Merge Gate criteria** (`forge_checks`, `forge_review`): the land gate enforces them; never run or judge one: record it in `deferred_criteria` (`pass` if all else passes). Undeclared and needing publication, or a named check: `inconclusive`, `inconclusive_cause: "deferred_criteria"` (reference).
-- A skipped **required** scenario is never `pass`. Vary a passing case's criteria-bound Repository, base, actor or input (missing, conflicting, unreadable); on failure, check the broken rule's other paths and surfaces; report every confirmed violation, what you checked and did not (`coverage`, never findings).
+- A skipped **required** scenario is never `pass`. Vary a passing case's criteria-bound Repository, base, actor or input (missing, conflicting, unreadable), alone or combined; on failure, check the rule's other paths and surfaces; report every confirmed violation, what you checked and did not (`coverage`, never findings).
 - `inconclusive` must never silently pass: mention it and any `disclosed_limits` in `summary`; list **every** skipped or unrunnable surface.
 - **`verified-unreachable` reporting rule:** a required surface proven unreachable goes in `disclosed_limits` as `verified-unreachable: <scenario or surface> — <command> -> <observed output>` and makes the Verdict `verdict: "inconclusive"`, never `pass`. It is outranked by `reject`. "I did not try" is not `verified-unreachable`. Also a `verification` finding.
 - **Owner-only surfaces:** never bypass an owner-only guard (`harness approve`, `cache prune`, `countersign`); verify its worker-context refusal and every worker-reachable/read-only surface. A refusal the contract asks for passes. A check needing owner success, even in setup, is defective, not `verified-unreachable`: run the rest; report a blocking `scenario` finding and `owner-authority: <surface> — <command> -> <refusal>` in `disclosed_limits`; Verdict `inconclusive` (outranked by `reject`).
