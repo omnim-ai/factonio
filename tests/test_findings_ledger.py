@@ -24,26 +24,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import findings_ledger as fl  # noqa: E402  (sys.path set above)
 from factonio.verification.panel import summarize_unit_retries  # noqa: E402
 
-REPO = "acme/svc"
-WS = "acme-svc-ledger"
-SHA1, SHA2, SHA3, SHA4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+from tests._ledger_fixtures import REPO, SHA1, SHA2, SHA3, SHA4, SPECIALIST, WS, card, run  # noqa: E402,F401
+
 HIDDEN = "/home/x/plugin-data/factonio/runs/ws/holdout/u1/login.md"
-SKILLS = {"build": "factonio:build", "code": "factonio:verify-code", "behavior": "factonio:verify-behavior",
-          "specialist": "factonio:verify-specialist"}
-SPECIALIST = "- Specialist reviewer: `sec` (role=`{role}`, policy=`none`, brief=`" + "a" * 64 + "`)\n"
-
-
-def card(cid: str, kind: str, n: int, *, unit: Optional[str] = "u1", status: str = "done", header: str = "",
-         ) -> dict[str, Any]:
-    stamp = f"- Unit: `{unit}`\n" if unit is not None else ""
-    return {"id": cid, "title": f"[{kind}] {cid}", "status": status, "workstream": WS, "created_at": 100 + n,
-            "skills": json.dumps([SKILLS[kind]]), "body": f"## Factonio Card\n{stamp}{header}\n## Unit\nwork\n"}
-
-
-def run(verdict: Optional[str] = None, findings: Optional[list[Any]] = None, **meta: Any) -> dict[str, Any]:
-    data = {**({"verdict": verdict} if verdict else {}), **({"findings": findings} if findings is not None else {}),
-            **meta}
-    return {"metadata": json.dumps(data), "outcome": "completed"}
 
 
 def receipt(rid: str, status: str, errors: list[Any], *, unit: Optional[str] = "u1", card_id: str = "",
@@ -285,15 +268,29 @@ class TestLedgerRules(unittest.TestCase):
         ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
         self.assertEqual([(e["id"], e["details"]) for e in ledger["entries"]], [("t_c1#1", {"finding": "new"})])
 
-    def test_required_specialists_only_and_fixed_by_a_later_pass_of_the_same_reviewer(self):
+    def test_required_specialist_findings_are_fixed_by_a_later_pass_of_the_same_reviewer_advisory_ones_never(self):
+        adv = SPECIALIST.format(role="advisory")
         tasks = [card("t_b1", "build", 0), card("t_s1", "specialist", 1, header=SPECIALIST.format(role="required")),
-                 card("t_a1", "specialist", 2, header=SPECIALIST.format(role="advisory")),
-                 card("t_b2", "build", 3), card("t_s2", "specialist", 4, header=SPECIALIST.format(role="required"))]
-        runs = {"t_s1": [run("reject", ["leak"])], "t_a1": [run("reject", ["style"])], "t_s2": [run("pass", [])]}
+                 card("t_a1", "specialist", 2, header=adv), card("t_a0", "specialist", 3, header=adv),
+                 card("t_b2", "build", 4), card("t_s2", "specialist", 5, header=SPECIALIST.format(role="required"))]
+        runs = {"t_s1": [run("reject", ["leak"])], "t_a1": [run("reject", ["style"])], "t_s2": [run("pass", [])],
+                "t_a0": [run("inconclusive", ["notes only"])]}
         ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
-        self.assertEqual([(e["id"], e["lane"], e["status"]) for e in ledger["entries"]],
-                         [("t_s1#1", "specialist:sec", "fixed")])
+        self.assertEqual([(e["id"], e["lane"], e["status"], e["severity"]) for e in ledger["entries"]],
+                         [("t_s1#1", "specialist:sec", "fixed", "blocking"),
+                          ("t_a1#1", "specialist:sec", "open", "non-blocking")])  # a pass is no recorded fix
+        runs["t_s2"] = [run("reject", ["still"])]
+        groups = fl.ledger_groups(ledger := fl.build_findings_ledger(tasks, runs, [], unit="u1"))
+        self.assertEqual([[e["id"] for e in groups[g]] for g in (fl.GROUP_OPEN_CODE, fl.GROUP_OPEN_ADVISORY)],
+                         [["t_s1#1", "t_s2#1"], ["t_a1#1"]])
+        text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3, optional=["t_a1#1"])
+        self.assertIn("Open advisories are optional. This Retry was requested for the open advisories `t_a1#1`; "
+                      "fixing them stays optional.", text)
+        self.assertNotIn("requested for", fl.render_findings_ledger(ledger, retry_number=1, max_retries=3))
+        self.assertIn('"finding": "style"', text.split(f"### {fl.GROUP_OPEN_ADVISORY}", 1)[1])
         self.assertEqual(fl.unfinished_verify_cards([{**tasks[2], "status": "running"}], "u1"), [])
+        self.assertEqual((fl.card_lane(tasks[2]), fl.card_lane(tasks[2], advisory=True)), (None, "specialist:sec"))
+        self.assertEqual(fl.completed_verdict_lanes(tasks[2:4], runs, unit="u1"), frozenset())
 
     def test_the_newest_card_of_the_same_reviewer_decides_a_specialist_finding(self):
         req = SPECIALIST.format(role="required")
@@ -1228,46 +1225,10 @@ def nc_fix_row(*tokens: Any, unit: Optional[str] = "u1", fix: Any = "rewrote the
     return {"id": "d_fix", "decision": "verification_fix", "evidence": {**evidence, **over}}
 
 
-class TestNonCodeOnly(unittest.TestCase):
-    def test_open_non_code_findings_without_open_code_are_listed(self):
-        ledger = fl.build_findings_ledger(*nc_first_round(), [], unit="u1")
-        self.assertEqual(fl.open_non_code_only(ledger), ["t_b1#1"])
-
-    def test_an_open_code_finding_lets_the_build_carry_both_groups(self):
-        tasks, runs = nc_first_round()
-        runs["t_c1"] = [run("reject", [{"rule": "x", "kind": "code", "issue": "bad"}])]
-        ledger = fl.build_findings_ledger(tasks, runs, [], unit="u1")
-        self.assertEqual(fl.open_non_code_only(ledger), [])
-        groups = fl.ledger_groups(ledger)
-        self.assertEqual(([e["id"] for e in groups[fl.GROUP_OPEN_CODE]], [e["id"] for e in groups[fl.GROUP_OPEN_NON_CODE]]),
-                         (["t_c1#1"], ["t_b1#1"]))
-
-    def test_fixed_or_code_kind_findings_are_not_non_code_only(self):
-        self.assertEqual(fl.open_non_code_only(fl.build_findings_ledger(*nc_reverified("fixed"), [], unit="u1")), [])
-        legacy = fl.build_findings_ledger(*nc_first_round({"rule": "r", "kind": "bogus"}, "reject"), [], unit="u1")
-        self.assertEqual(fl.open_non_code_only(legacy), [])  # an invalid kind reads as code (fail closed)
-        self.assertEqual(fl.open_non_code_only({"entries": []}), [])
-
-
 class TestAdvisoryOnlyFacts(unittest.TestCase):
-    """The facts the Retry guard decides an advisory-only request on: what is open, and the newest round's pass."""
+    """The facts the Retry guard decides an advisory-only request on (the decision: tests/test_retry_limit.py)."""
 
     PANEL = "- Verification panel: `vp_a` (rigor=`high`, vendor=`{}`, model=`m`)\n"
-
-    def test_only_open_advisories_are_listed_and_anything_else_open_empties_the_list(self):
-        def entry(eid: str, lane: str = "code", kind: str = "code", sev: Optional[str] = "non-blocking",
-                  st: str = "open") -> dict[str, Any]:
-            return {"id": eid, "lane": lane, "kind": kind, "severity": sev, "status": st}
-
-        alone = [entry("a#1"), entry("b#1", lane="behavior"), entry("f#1", sev=None, st="fixed")]
-        self.assertEqual(fl.open_advisories_only({"entries": alone}), ["a#1", "b#1"])
-        for other in (entry("c#1", sev=None), entry("c#2", sev="blocking"), entry("m#1", lane="mechanical"),
-                      entry("s#1", lane="specialist:sec"), entry("n#1", kind="scenario"),
-                      entry("v#1", lane="behavior", kind="verification")):
-            with self.subTest(other=other["id"]):
-                self.assertEqual(fl.open_advisories_only({"entries": [*alone, other]}), [])
-        self.assertEqual(fl.open_advisories_only({"entries": [entry("f#1", st="fixed")]}), [])
-        self.assertEqual(fl.open_advisories_only({}), [])
 
     def test_the_newest_rounds_governing_verdicts_must_all_pass(self):
         base = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2)]
@@ -1991,10 +1952,19 @@ from tests.findings_ledger_review_cases import (  # noqa: E402,F401
     TestRetryEvidenceEarlierSlot, TestRetryEvidencePanelVotes, TestRetryEvidenceReadBinding,
     TestRetryEvidenceRestrictedNames, TestRetryEvidenceSeverityProjection, TestRetryEvidenceUnorderableRuns,
 )
+from tests.retry_eligibility_cases import TestRetryEligibilityBinding  # noqa: E402,F401
 from tests.review_correction_cases import (  # noqa: E402,F401
     TestReviewCorrectionCorrections, TestReviewCorrectionHistory, TestReviewCorrectionHistoryBarrier,
     TestReviewCorrectionReportContract, TestReviewCorrectionSharedCause,
 )
+
+
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: Optional[str]) -> unittest.TestSuite:
+    """The pure eligibility cases first, so a failfast `mutation-core` run of `rounds.py` kills there quickly."""
+    rest = [suite for suite in tests if not isinstance(suite, unittest.TestSuite)
+            or not any(isinstance(t, TestRetryEligibilityBinding) for t in suite)]
+    return unittest.TestSuite([loader.loadTestsFromTestCase(TestRetryEligibilityBinding), *rest])
+
 
 if __name__ == "__main__":
     unittest.main()

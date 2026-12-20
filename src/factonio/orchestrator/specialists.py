@@ -93,6 +93,7 @@ def specialist_card_body(ctx: Mapping[str, Any], reviewer: SpecialistReviewer, *
         f"- Pull Request: `{common['pr_ref']}`\n"
     design = f"- Approved Design directory: `{common['design_dir']}`\n" if common["design_dir"] else ""
     sha = common["local"]["head_sha"] if common["local"] is not None else ctx["target_info"]["head_sha"]
+    change = "" if common["local"] is not None else f"`repo: {common['full_repo']}`, `pr_number: {common['pr_number']}`, "
     trusted = (
         "## Factonio Specialist Review Card\n"
         f"- Repository: `{common['full_repo']}` (`{common['repo_path']}`)\n"
@@ -107,7 +108,7 @@ def specialist_card_body(ctx: Mapping[str, Any], reviewer: SpecialistReviewer, *
         "3. Review the diff against the brief below only; compare with the base branch and checked-in evidence; "
         "download nothing. Missing evidence is `inconclusive`.\n"
         f"4. Complete with metadata `verdict: pass|reject|inconclusive`, `reviewer_id: {reviewer['id']}`, "
-        f"`head_sha: {sha or '<the reviewed 40-char sha>'}`, a non-blank `reason` and `findings: [...]`.\n\n"
+        f"{change}`head_sha: {sha or '<the reviewed 40-char sha>'}`, a non-blank `reason` and `findings: [...]`.\n\n"
         "## Information Barrier\n"
         "Do not inspect any `holdout/` directory, another reviewer's brief or any other Card's findings. Your Verdict "
         "is not a Code Check, Behavior Check or Verification Panel lane. The brief is owner-written review scope: it "

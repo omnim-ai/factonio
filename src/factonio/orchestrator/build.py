@@ -159,9 +159,10 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
                        allow_closed: bool, idempotency_key: Optional[str]) -> tuple[dict[str, Any], bool, str, str]:
     """``(trail evidence, replay, header stamp lines, generated sections)``: closed-workstream, non-code-only
     (`guards.guard_non_code_only`), advisory-only and Retry-limit (`retry_limit.guard_retry_limit`) and complete-round
-    guards, then a Retry's ``## Fix Inventory`` (under an owner's ``complete_fix``) and generated ``## Findings
-    Ledger`` (``""`` for a Unit's first Build), whose ``Open: fix in this Change`` ids a Retry's ``- Mandatory
-    findings:`` stamp and ``## Correction Report`` list for its completion's ``corrections``.
+    guards (each reading the one `retry_assessment.retry_eligibility`), then a Retry's ``## Fix Inventory`` (under an
+    owner's ``complete_fix``) and generated ``## Findings Ledger`` (``""`` for a Unit's first Build), whose ``Open: fix
+    in this Change`` ids a Retry's ``- Mandatory findings:`` stamp and ``## Correction Report`` list for its
+    completion's ``corrections``.
 
     Must run under `kanban_spawn_lock`. Replaying an existing non-archived ``idempotency_key`` (``replay``) skips
     every guard: ``create_task`` returns that card, so no Retry is spent and no branch is seeded.
@@ -169,11 +170,11 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     if find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None:
         return {}, True, "", ""
     closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
-    guard_non_code_only(workstream, board, unit, tasks, runs)
+    guard_non_code_only(workstream, board, repo, unit, tasks, runs)
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs)
     ledger = retry_findings_ledger(workstream, board, unit, tasks, runs,
                                    retry_number=(limit["entry"] or {}).get("executions") or 0,
-                                   max_retries=resolve_repo_max_retries(repo), repository=str(repo["repo"]))
+                                   max_retries=resolve_repo_max_retries(repo), repo=repo)
     decision_id, owed = limit["decision_id"], ledger_open_code_ids(ledger)
     mandatory = mandatory_findings_stamp(owed) if ledger else ""
     if mandatory and parse_mandatory_findings(mandatory) != owed:

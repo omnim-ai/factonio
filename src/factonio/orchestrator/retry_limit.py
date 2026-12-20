@@ -23,7 +23,7 @@ from ..harness import resolve_holdout_scope
 from ..trail import log_decision_once, query_decisions_in_append_order, record_transition, retry_decided_id
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
-    open_advisories_only, render_findings_ledger,
+    render_findings_ledger,
     unfinished_verify_cards, unit_builds,
 )
 from ..verification.panel import (
@@ -41,7 +41,7 @@ from ..verification.retry_assessment import (
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     closure_cards, guard_closed_workstream, ledger_snapshot, linked_cards, mechanical_receipts,
-    restricted_scenario_names, unit_label, workstream_mode,
+    local_target_note, restricted_scenario_names, unit_eligibility, unit_label, workstream_mode,
 )
 
 OWNER_SURFACES = ("the Desktop Inbox (the dashboard's Retry assessment step), `hermes factonio retry-decision <repo> --workstream W "
@@ -85,17 +85,18 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> dict[str, Any]:
     """Allow another Build of ``unit`` or raise `RetryLimitReached` (spawning the one assessment Card at the limit).
 
-    A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no
-    Card, assessment or Retry. Returns ``{entry, decision_id, fix_inventory}``: the Unit's retry entry, the governing
-    decision the Build is stamped with (``None`` under the plain budget) and the ``## Fix Inventory`` a
-    ``complete_fix`` Build carries. Must run under `kanban_spawn_lock`.
+    A request whose only reason would be open advisories that `retry_eligibility` does not bind to the reviewed
+    Change (`advisory_only_retry`) raises ``ValueError`` first: no Card, assessment or Retry. Returns ``{entry,
+    decision_id, fix_inventory}``: the Unit's retry entry, the governing decision the Build is stamped with (``None``
+    under the plain budget) and the ``## Fix Inventory`` a ``complete_fix`` Build carries. Must run under
+    `kanban_spawn_lock`.
     """
     limit = resolve_repo_max_retries(repo)
     entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
     builds = unit_builds(tasks, unit)
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if builds else None
-    _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
+    _refuse_advisory_only(workstream, board, repo, unit, tasks, runs, builds, decision)
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=runs)
     if verdict["allowed"]:
@@ -108,18 +109,18 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     raise RetryLimitReached(_refusal_message(unit, verdict["reason"], payload), payload)
 
 
-def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
-                          runs: Mapping[str, Any], builds: list[dict[str, Any]],
+def _refuse_advisory_only(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+                          tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
                           decision: Optional[Mapping[str, Any]]) -> None:
-    linked = linked_cards(board, tasks)
-    ids = advisory_only_retry(
-        open_advisories_only(build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)), builds,
-        round_passed=newest_round_passed(linked, runs, unit=unit), unfinished=unfinished_verify_cards(tasks, unit),
-        decision=decision)
+    eligible = unit_eligibility(workstream, board, repo, unit, tasks, runs)[1]
+    ids = advisory_only_retry(eligible["advice_only"], builds,
+                              round_passed=newest_round_passed(linked_cards(board, tasks), runs, unit=unit),
+                              unfinished=unfinished_verify_cards(tasks, unit), decision=decision)
     if ids:
         raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
-                         "advisory is optional and never spends a Retry or starts an assessment. No Build Card was "
-                         "created.")
+                         "advisory not bound to the Unit's reviewed Change is optional and never spends a Retry or "
+                         f"starts an assessment.{local_target_note([i for i in ids if i in eligible['local_target']])}"
+                         " No Build Card was created.")
 
 
 def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any]) -> str:

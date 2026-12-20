@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 
 from ..foundation.validators import is_full_sha
 from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, parse_json_list
+from .rounds import round_card_entries
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     PAUSE_HOLD_KEY_PREFIX,
@@ -203,16 +204,9 @@ def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
 
 
 def round_lane_ids(evidence: Mapping[str, Any]) -> list[str]:
-    """Every Card id a ``spawn_verify`` row names, whole or partial (lanes and reviewers): what a superseded round
-    leaves on the board."""
-    lanes = evidence.get("panel_lanes")
-    found = [_first_id(lane, keys) for lane in lanes if isinstance(lane, Mapping)
-             for keys in (CODE_TASK_KEYS, BEHAVIOR_TASK_KEYS)] if isinstance(lanes, list) else []
-    found += [_first_id(evidence, CODE_TASK_KEYS), _first_id(evidence, BEHAVIOR_TASK_KEYS)]
-    roster = evidence.get("specialists")
-    reviewers = roster.get("reviewers") if isinstance(roster, Mapping) else None
-    found += [r.get("card_id") for r in reviewers if isinstance(r, Mapping)] if isinstance(reviewers, list) else []
-    return list(dict.fromkeys(str(i) for i in found if isinstance(i, str) and i))
+    """Every Card id a ``spawn_verify`` row names, whole or partial (lanes and reviewers, `round_card_entries`, each
+    once): what a superseded round leaves on the board."""
+    return list(dict.fromkeys(card_id for card_id, _, _ in round_card_entries(evidence)))
 
 
 def _head(value: Any) -> Optional[str]:

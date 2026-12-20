@@ -236,6 +236,17 @@ def _malformed_result(meta: Mapping[str, Any], reviewer_id: str, head_sha: Any) 
             or not isinstance(findings, list) or not all(isinstance(f, str) for f in findings))
 
 
+def specialist_result_valid(entry: Mapping[str, Any], stamp: Any, meta: Any, *, role: Any, policy_revision: Any,
+                            head_sha: Any) -> bool:
+    """Is ``meta`` exactly rostered reviewer ``entry``'s result at ``head_sha`` from a Card stamped for it: ``stamp``
+    names the entry's reviewer and brief, ``role`` and ``policy_revision``, and the result is not `_malformed_result`.
+    The one specialist result contract, for landing (`specialist_reviewer_state`) and Retry eligibility
+    (`retry_assessment._specialist_reject`); each caller checks its own round and target identity."""
+    want = {"reviewer_id": entry.get("id"), "role": role, "policy_revision": policy_revision,
+            "brief_sha256": entry.get("brief_sha256")}
+    return stamp == want and isinstance(meta, Mapping) and not _malformed_result(meta, str(entry.get("id")), head_sha)
+
+
 def specialist_reviewer_state(entry: Mapping[str, Any], card: Optional[Mapping[str, Any]], *, role: str,
                               policy_revision: Optional[str], head_sha: Any,
                               round_identity: Mapping[str, Any]) -> str:
@@ -254,12 +265,11 @@ def specialist_reviewer_state(entry: Mapping[str, Any], card: Optional[Mapping[s
         return "pending"
     if card.get("status") != "done" or card.get("outcome") != "completed":
         return "crashed"
-    stamp = {"reviewer_id": entry.get("id"), "role": role, "policy_revision": policy_revision,
-             "brief_sha256": entry.get("brief_sha256")}
-    meta = card.get("metadata")
-    if entry.get("role") != role or not isinstance(meta, Mapping) or card.get("phase") != SPECIALIST_PHASE \
-            or card.get("stamp") != stamp or not round_identity or card.get("identity") != round_identity \
-            or _malformed_result(meta, str(entry.get("id")), head_sha):
+    meta: Any = card.get("metadata")
+    if entry.get("role") != role or card.get("phase") != SPECIALIST_PHASE or not round_identity \
+            or card.get("identity") != round_identity \
+            or not specialist_result_valid(entry, card.get("stamp"), meta, role=role, policy_revision=policy_revision,
+                                           head_sha=head_sha):
         return "malformed"
     return str(meta["verdict"])
 

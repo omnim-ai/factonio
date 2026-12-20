@@ -553,7 +553,7 @@
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/publish_merge_trace.json",
-      "covered_sha256": "d6419e83856423b8d3e178e128dc215fbcaca61e970331556212b31f93c353d2"
+      "covered_sha256": "37c4a69bf2a7256cfe96b7ae3924035a9447285afa9ded0e41737e889af5f608"
     },
     {
       "name": "desktop-syntax",

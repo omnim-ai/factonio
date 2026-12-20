@@ -148,6 +148,21 @@ class TestOrchestratorRouting(unittest.TestCase):
                        "then re-Verify", "never a Build Retry or countersign"):
             self.assertIn(phrase, verify)
 
+    def test_the_skill_separates_choosing_a_retry_from_what_landing_requires(self):
+        root = PLUGIN_ROOT / "skills" / "orchestrator"
+        skill = (root / "SKILL.md").read_text(encoding="utf-8")
+        verify = skill.split("### 4. Isolated Parallel Verify", 1)[1].split("### 5. Merge Gate", 1)[0]
+        for phrase in ("Retry on `reject` or optional advice", "(never gates landing)",
+                       "blocking code and required specialist findings stay owed"):
+            self.assertIn(phrase, verify)
+        reference = (root / "references" / "workflow-reference.md").read_text(encoding="utf-8")
+        self.assertNotIn("advisory results never do", reference)
+        for phrase in ("Choosing what to fix is separate from what landing requires", "advisory specialist `reject`", "numbered Change (one Pull Request at one full head",
+                       "never a mandatory correction or landing prerequisite", "never wait on advisory reviewers",
+                       "Blocking code findings and required specialist rejections stay mandatory corrections and landing "
+                       "obligations; only advice"):
+            self.assertIn(phrase, reference)
+
 
 class TestOwnerAuthorityHandoff(unittest.TestCase):
     """A check needing owner success is a blocking `scenario` finding: `inconclusive` alone, `reject` beside a

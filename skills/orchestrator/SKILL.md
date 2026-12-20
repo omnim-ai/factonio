@@ -45,18 +45,18 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 ### 4. Isolated Parallel Verify
 
-1. For a finished Change, call `factonio_spawn_verify(repo, workstream, change_id, impl_card_id, head_sha, unit)`. Two stages:
+1. For a finished Change, call `factonio_spawn_verify(repo, workstream, change_id, impl_card_id, head_sha, unit)`:
    - **Mechanical Verification (zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `mechanical_verify` receipt. `fail` / `pending` fails fast with zero cards: route `public_errors` to a Retry. `holdout/` is never executed.
    - **AI Verification:** `factonio:verify-code` (Code Check: `spec.md` + diff, never `holdout/`) and `factonio:verify-behavior` (Behavior Check, Exploratory Checks only: artifact + acceptance + `holdout/`, never source); neither repeats Mechanical Verification checks.
 2. `.factonio/verify.md` is Behavior Check's playbook and Build's contract, never Code Check's. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh on `severity: stale`.
-   - **Formal upkeep:** on `stale_formal_specs`, run `factonio:verify-formal` upkeep before trusting it.
+   - **Formal upkeep:** on `stale_formal_specs`, run `factonio:verify-formal` before trusting it.
    - **Earned fast path:** derived from the passing receipt (or explicit `fast_path`) by `evaluate_verification_fast_path`; Mechanical Checks always run, only a clean pass skips Behavior Check.
-3. **High-Rigor Verification Panel:** `rigor: "high"` **fails closed** without >= 2 vendor families in `verify_panel`; only `factonio_evaluate_panel` `consensus: pass` counts (quote `disagreement_summary`).
-4. On `reject`, spawn a Retry. Non-code findings (any Verdict) get a scenario fix (Define amendment) or a verification fix, then re-Verify; never a Build Retry or countersign.
+3. **High-Rigor Verification Panel:** `rigor: "high"` **fails closed** without >= 2 vendor families in `verify_panel`; only `factonio_evaluate_panel` `consensus: pass` counts.
+4. Retry on `reject` or optional advice (never gates landing); blocking code and required specialist findings stay owed. Non-code findings (any Verdict): scenario fix (Define amendment) or verification fix, then re-Verify; never a Build Retry or countersign.
 5. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge; fix `disclosed_limits` or ask.
 6. **Fresh worker by default:** each Retry is a new Card.
-7. **Retry limit:** at `max_retries` one `[assess]` Card decides an outcome; ask the owner once (Desktop Inbox, CLI or tool). On the recorded decision or its wake, resume only its action; never on silence.
-8. **Smart Retry re-Verify (`rigor: "high"`):** log the cheapest tier with `factonio_log_decision`: **Identical `git patch-id --stable`** carry the panel Verdict over; **Minor non-behavioral fix or mechanical conflict resolution** a single cross-vendor re-check; **New behavior, redesign, contract change, or large diff** the full `rigor: "high"` panel.
+7. **Retry limit:** at `max_retries` one `[assess]` Card decides an outcome; ask the owner once. On the recorded decision or its wake, resume only its action; never on silence.
+8. **Smart Retry re-Verify (`rigor: "high"`):** log the cheapest tier (`factonio_log_decision`): **Identical `git patch-id --stable`** carry the panel Verdict over; **Minor non-behavioral fix or mechanical conflict resolution** a single cross-vendor re-check; **New behavior, redesign, contract change, or large diff** the full `rigor: "high"` panel.
 
 ### 4b. Local-First Verify and Publish (`publish_policy: ask`)
 

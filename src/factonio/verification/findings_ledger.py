@@ -5,7 +5,7 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
 
 - **Identity** is recorded, never matched on text: ``<source>#<n>``, the Verify Card id (or Mechanical receipt id) and
   the 1-based index in that Verdict's ``findings`` (receipt: ``public_errors``).
-- **Lanes:** ``code``, ``behavior``, ``mechanical`` and ``specialist:<reviewer_id>`` (required reviewers only).
+- **Lanes:** ``code``, ``behavior``, ``mechanical`` and ``specialist:<reviewer_id>`` (an advisory one: `card_lane`).
 - **Unit:** the card's ``- Unit:`` stamp; unstamped cards and receipts form the Workstream's implicit Unit (``None``).
 - **Order** is Kanban Card creation order (`board_order`: ``created_at``, then the board rowid): a finding's status is
   decided only by a same-lane Verdict on a Card created after the finding's Card (re-verifying the same Build counts),
@@ -13,17 +13,19 @@ the Workstream's Mechanical Verification receipts (oldest first); nothing here r
   verified (its **round**, `unit_rounds`) may set the finding ``open`` but never ``fixed``.
 - **Head**: the target stamp the Verify Card was created with, else its run's metadata (history: the earlier run's).
 - **Status** is exactly ``fixed`` or ``open`` (`_verify_status`; a receipt's: ``fixed`` once a later receipt passes); a
-  required specialist's finding follows the same Card-order rule per reviewer, ``fixed`` only by that reviewer's
-  ``pass``. A Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence;
-  a stamped Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass``
-  without a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only
-  that evidenced ``fixed`` status fixes: a pass is never itself a fix. Only a Card that saw the finding's own run
-  decides, by the run and head its header recorded when it read the finding (`prior_sources_stamp`; an older Card:
-  inferred, `rounds.run_seen`); a panel member that saw another run votes nothing and keeps its panel from ``fixed``.
-  A report on a run its Card's rerun replaced, or on an id past the selected run's findings (**history**,
-  `_history`: never an entry, a count or a repair), decides nothing and stays as history.
-- **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``. It may
-  stay ``open`` beside a ``pass``, is listed apart from the repairs a Retry owes and never counts toward them.
+  required specialist's finding follows the same Card-order rule per required reviewer, ``fixed`` only by that
+  reviewer's ``pass``; an advisory specialist's stays ``open`` and an advisory pass decides nothing (`_decides_after`).
+  A Card whose ``- Prior findings:`` stamp lists the id fixes it only by one ``fixed`` status with evidence; a stamped
+  Card that does not list it decides nothing, so an earlier resolution stands. An unstamped (legacy) ``pass`` without
+  a status, or legacy ``fixed`` status, fixes every finding but an **advisory** (`is_advisory`), which only that
+  evidenced ``fixed`` status fixes: a pass is never itself a fix. Only a Card that saw the finding's own run decides,
+  by the run and head its header recorded when it read the finding (`prior_sources_stamp`; an older Card: inferred,
+  `rounds.run_seen`); a panel member that saw another run votes nothing and keeps its panel from ``fixed``. A report
+  on a run its Card's rerun replaced, or on an id past the selected run's findings (**history**, `_history`: never an
+  entry, a count or a repair), decides nothing and stays as history.
+- **Advisory:** a built-in lane's finding recorded explicitly as ``kind: code`` and ``severity: non-blocking``, or a
+  finding of an advisory specialist's ``reject``. It may stay ``open`` beside a ``pass``, is listed apart from the
+  repairs a Retry owes and never counts toward them; whether it may drive a Retry is `retry_assessment.retry_eligibility`.
 - **Barrier** (`vocabulary.barrier_text`): an entry carries explicit text fields only (Behavior Check: ``rule``,
   ``input``, ``observed``, ``expected``; else ``rule``, ``severity`` (a `SEVERITIES` value, else unavailable),
   `CODE_EVIDENCE`, ``message`` outside Code Check and Code Check's ``cause``, ``regression`` and ``repro_detail``
@@ -49,7 +51,7 @@ from ..foundation.vocabulary import (
 )
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
-    FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
+    INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
     deferred_kinds, explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
@@ -57,7 +59,8 @@ from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
 from .rounds import (
-    board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds,
+    board_order, full_sha as _full_sha, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen,
+    stamped_run_seen, unit_rounds,
 )
 
 LEDGER_HEADING = "## Findings Ledger"
@@ -100,25 +103,28 @@ _NEW_OR_PRIOR_BLOCKER = "(new, or a blocking prior one reported open)"
 # --- Cards of one Unit -------------------------------------------------------------------------------------------
 
 
-def card_lane(card: Mapping[str, Any]) -> Optional[str]:
-    """The ledger lane of a Verify Card: ``code``, ``behavior``, ``specialist:<id>`` (required only), else ``None``."""
+def card_lane(card: Mapping[str, Any], *, advisory: bool = False) -> Optional[str]:
+    """The ledger lane of a Verify Card: ``code``, ``behavior``, ``specialist:<id>`` (required; with ``advisory`` an
+    advisory reviewer too, which only the ledger's entries read: never a round's pass or an unfinished Card), else
+    ``None``."""
     phase = classify_phase_from_card(card)
     if phase in _LANE_OF_PHASE:
         return _LANE_OF_PHASE[phase]
     stamp = parse_specialist_stamp(card.get("body")) if phase == SPECIALIST_PHASE else None
-    if stamp is not None and stamp["role"] == "required":
+    if stamp is not None and (stamp["role"] == "required" or advisory and stamp["role"] == "advisory"):
         return f"specialist:{stamp['reviewer_id']}"
     return None
 
 
-def unit_cards(tasks: Any, unit: Optional[str]) -> list[dict[str, Any]]:
-    """The Build and ledger-lane Verify Cards stamped ``unit`` (``None``: unstamped), input order, with ``phase``."""
+def unit_cards(tasks: Any, unit: Optional[str], *, advisory: bool = False) -> list[dict[str, Any]]:
+    """The Build and ledger-lane Verify Cards (`card_lane`) stamped ``unit`` (``None``: unstamped), input order, with
+    ``phase``."""
     out: list[dict[str, Any]] = []
     for task in tasks if isinstance(tasks, (list, tuple)) else []:
         if not isinstance(task, Mapping) or task.get("id") is None or parse_unit_slug(task.get("body")) != unit:
             continue
         projected = {**task, "phase": classify_phase_from_card(task)}
-        if projected["phase"] == "build" or card_lane(projected) is not None:
+        if projected["phase"] == "build" or card_lane(projected, advisory=advisory) is not None:
             out.append(projected)
     return out
 
@@ -147,10 +153,6 @@ def _verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], li
     return None, None, listed
 
 
-def _full_sha(value: Any) -> Optional[str]:
-    return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value.lower()) else None
-
-
 def card_target_head(body: Any) -> Optional[str]:
     """The full head SHA a Verify Card was created to verify: its header's ``- Local branch target:`` head, else its
     one ``- Expected HEAD SHA:`` stamp; missing, malformed or conflicting stamps -> ``None``."""
@@ -167,7 +169,7 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
               ) -> list[dict[str, Any]]:
     out = []
     for index, card in enumerate(cards):
-        lane = card_lane(card) if card["phase"] != "build" else None
+        lane = card_lane(card, advisory=True) if card["phase"] != "build" else None
         verdict, run, listed = _verdict_run(runs_by_task.get(card["id"])) if lane else (None, None, [])
         if run is None:
             continue
@@ -181,7 +183,8 @@ def _verdicts(cards: Sequence[Mapping[str, Any]], runs_by_task: Mapping[Any, Any
                     "round": rounds[str(card["id"])], "panel_id": panel["panel_id"] if panel else None,
                     "target": (target := card_target_head(card.get("body"))),
                     "head_sha": target or _full_sha(meta.get("head_sha")),
-                    "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES})
+                    "completed": str(card.get("status") or "").strip().lower() in _COMPLETED_STATUSES,
+                    "advisory": card_lane(card) is None})
     return out
 
 
@@ -202,9 +205,11 @@ def _prior_mark(meta: Mapping[str, Any], finding_id: str) -> Optional[str]:
 
 
 def _decides_after(verdict: Mapping[str, Any], source: Mapping[str, Any]) -> bool:
-    """``verdict`` may decide ``source``'s findings: same lane, a later Card, outside ``source``'s panel."""
+    """``verdict`` may decide ``source``'s findings: same lane, a later Card, outside ``source``'s panel; never an
+    advisory specialist's Verdict or finding (a pass is no recorded fix; required ones keep `_specialist_outcome`)."""
     return verdict["lane"] == source["lane"] and verdict["index"] > source["index"] \
-        and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"])
+        and (source["panel_id"] is None or verdict["panel_id"] != source["panel_id"]) \
+        and not (verdict["advisory"] or source["advisory"])
 
 
 def _card_stamp(parse: Callable[[Any], Any], card: Mapping[str, Any]) -> Any:
@@ -249,7 +254,7 @@ def _outcome(finding_id: str, deciding: Sequence[Mapping[str, Any]], advisory: b
 
 
 def _specialist_outcome(_finding_id: str, deciding: Sequence[Mapping[str, Any]], _advisory: bool) -> str:
-    """A specialist finding is ``fixed`` only by a ``pass`` of the same reviewer."""
+    """A required specialist's finding is ``fixed`` only by a ``pass`` of the same required reviewer."""
     return "fixed" if all(v["verdict"] == "pass" for v in deciding) else "open"
 
 
@@ -355,15 +360,17 @@ def _fields(lane: str, item: Any, hidden: Optional[Collection[str]]) -> dict[str
 
 def _entry(finding_id: str, lane: str, item: Any, *, round_no: Optional[int], head_sha: Optional[str],
            status: str, source: Mapping[str, Any], reports: Sequence[Mapping[str, Any]] = (),
-           restricted_names: Optional[Sequence[str]] = (), shared: Sequence[str] = ()) -> dict[str, Any]:
+           restricted_names: Optional[Sequence[str]] = (), shared: Sequence[str] = (), advisory: bool = False
+           ) -> dict[str, Any]:
     hidden = hidden_names(item, restricted_names)
     rule = _full_rule(item, hidden)
     fields = {**_fields(lane, item, hidden), **({"shared cause with": ", ".join(shared)} if shared else {})}
     return {"id": finding_id, "lane": lane, "round": round_no, "head_sha": head_sha, "kind": _kind(item),
-            "severity": recorded_severity(item) if lane in VERIFY_LANES else "blocking",
+            "severity": recorded_severity(item) if lane in VERIFY_LANES else "non-blocking" if advisory else "blocking",
             "rule": _preview(rule, finding_id), "status": status, "source": dict(source),
             "details": {k: _preview(v, finding_id) for k, v in fields.items() if not k.startswith("repro_detail")},
-            "evidence": {"rule": rule, **fields}, "status_reports": list(reports)}
+            "evidence": {"rule": rule, **fields}, "status_reports": list(reports),
+            **({"advisory": True} if advisory else {})}
 
 
 def _observed(run: Optional[Mapping[str, Any]], source: Mapping[str, Any], n: int, hide: Optional[Sequence[str]]
@@ -429,16 +436,17 @@ def _history(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]],
 def _card_entries(source: Mapping[str, Any], verdicts: Sequence[Mapping[str, Any]], rounds: Mapping[str, int],
                   restricted_names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
     lane, out = source["lane"], []
-    outcome_of = _specialist_outcome if lane.startswith("specialist:") else _outcome
     siblings = cause_siblings(_findings(source["meta"])) if lane == "code" else {}  # one report's shared causes
     for n, item in enumerate(_findings(source["meta"]), start=1):
         fid = f"{source['card_id']}#{n}"
+        outcome_of = _specialist_outcome if lane.startswith("specialist:") else _outcome
         status = _verify_status(fid, source, verdicts, outcome_of, is_advisory(lane, item))
         where = {"card_id": source["card_id"], "run_id": source["run_id"], "ordinal": n}
         out.append(_entry(fid, lane, item, round_no=rounds.get(source["card_id"]), head_sha=source["head_sha"],
                           status=status, source=where, reports=_status_reports(fid, source, verdicts, restricted_names),
                           restricted_names=restricted_names,
-                          shared=[f"`{source['card_id']}#{m}`" for m in siblings.get(n, [])]))
+                          shared=[f"`{source['card_id']}#{m}`" for m in siblings.get(n, [])],
+                          advisory=source["advisory"]))
     return out
 
 
@@ -499,11 +507,11 @@ def _receipt_entries(receipts: Sequence[Mapping[str, Any]], cards: Sequence[Mapp
 # --- Assembly and rendering --------------------------------------------------------------------------------------
 
 
-def _unit_rounds(tasks: Any, runs_by_task: Any, unit: Optional[str]
+def _unit_rounds(tasks: Any, runs_by_task: Any, unit: Optional[str], advisory: bool = False
                  ) -> tuple[Mapping[Any, Any], list[dict[str, Any]], dict[str, int]]:
-    """The runs, the Unit's Cards in Kanban Card order and each Card's round number."""
+    """The runs, the Unit's Cards (`unit_cards`) in Kanban Card order and each Card's round number."""
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
-    cards = board_order(unit_cards(tasks, unit))
+    cards = board_order(unit_cards(tasks, unit, advisory=advisory))
     return runs, cards, {str(c.get("id")): n for n, rnd in enumerate(unit_rounds(cards), start=1) for c in rnd}
 
 
@@ -513,12 +521,14 @@ def build_findings_ledger(tasks: Any, runs_by_task: Any, receipts: Any, *, unit:
 
     ``tasks`` are the Workstream's cards in creation order, ``receipts`` its Mechanical Verification trail rows
     oldest first, ``restricted_names`` the basenames of its hidden scenario files (``None``: unknown). Entries list
-    Verify Card findings in card order, then receipt findings in receipt order.
+    Verify Card findings in card order (an advisory specialist's only from a ``reject``), then receipt findings in
+    receipt order.
     """
-    runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
-    verdicts = _verdicts(cards, runs, rounds)
-    entries = [e for source in verdicts for e in _card_entries(source, verdicts, rounds, restricted_names)]
-    entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, rounds, restricted_names)
+    runs, cards, numbers = _unit_rounds(tasks, runs_by_task, unit, advisory=True)
+    verdicts = _verdicts(cards, runs, numbers)
+    entries = [e for source in verdicts if not source["advisory"] or source["verdict"] == "reject"
+               for e in _card_entries(source, verdicts, numbers, restricted_names)]
+    entries += _receipt_entries(unit_receipts(receipts, unit), cards, runs, numbers, restricted_names)
     return {"unit": unit, "entries": entries,
             "history": [h for source in verdicts for h in _history(source, verdicts, restricted_names)]}
 
@@ -554,7 +564,8 @@ def newest_round_passed(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -
 
 
 def _advisory_entry(entry: Mapping[str, Any]) -> bool:
-    return entry["lane"] in VERIFY_LANES and entry["kind"] == "code" and entry.get("severity") == "non-blocking"
+    return entry.get("advisory") is True \
+        or entry["lane"] in VERIFY_LANES and entry["kind"] == "code" and entry.get("severity") == "non-blocking"
 
 
 def ledger_groups(ledger: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -652,19 +663,22 @@ def render_finding_evidence(ledger: Mapping[str, Any], snapshot: Optional[Mappin
 
 
 def render_findings_ledger(ledger: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
-                           snapshot: Optional[Mapping[str, Any]] = None) -> str:
+                           snapshot: Optional[Mapping[str, Any]] = None, optional: Sequence[str] = ()) -> str:
     """The generated ``## Findings Ledger`` section of a Retry Build Card (counts line, then four groups, then the
-    `render_finding_evidence` of every entry)."""
+    `render_finding_evidence` of every entry); ``optional`` names the open advisories this Retry was requested for
+    (`retry_assessment.retry_eligibility`), still optional."""
     groups = ledger_groups(ledger)
     counts = (f"Counts: open code {len(groups[GROUP_OPEN_CODE])}, open non-code {len(groups[GROUP_OPEN_NON_CODE])}, "
               f"fixed {len(groups[GROUP_FIXED])}; this is Retry {retry_number} of max_retries {max_retries}. "
               f"Open advisories (no repair owed): {len(groups[GROUP_OPEN_ADVISORY])}.")
+    chosen = (f" This Retry was requested for the open advisories {', '.join(f'`{i}`' for i in optional)}; fixing them "
+              "stays optional.") if optional else ""
     parts = [
         f"\n{LEDGER_HEADING}\n",
         "Generated by Factonio from the recorded Verdicts and Mechanical Verification receipts of this Unit.\n",
         f"{counts}\n",
         f"Resolve every `{GROUP_OPEN_CODE}` entry (each with a test or a stated proof) and keep every `Fixed` entry "
-        f"fixed. Open advisories are optional. {NO_UNREQUESTED_SURFACE}\n",
+        f"fixed. Open advisories are optional.{chosen} {NO_UNREQUESTED_SURFACE}\n",
     ]
     for title, entries in groups.items():
         body = "\n".join(render_entry(e) for e in entries) if entries else "none"
@@ -952,23 +966,9 @@ def verify_handoff_message(failures: Sequence[str]) -> str:
             "Fix each one in the kanban_complete metadata, then call kanban_complete again.")
 
 
-# --- Non-code findings: never a Build Retry; a recurrence blocks Verify until its fix record -----------------------
+# --- Non-code findings: never a Build Retry alone; a recurrence blocks Verify until its fix record ------------------
 
 VERIFICATION_FIX = "verification_fix"
-
-
-def open_non_code_only(ledger: Mapping[str, Any]) -> list[str]:
-    """Ids of the ledger's open ``scenario`` / ``verification`` findings when it has no open ``code`` finding (a Build
-    cannot fix them), else ``[]``."""
-    groups = ledger_groups(ledger)
-    return [] if groups[GROUP_OPEN_CODE] else [e["id"] for e in groups[GROUP_OPEN_NON_CODE]]
-
-
-def open_advisories_only(ledger: Mapping[str, Any]) -> list[str]:
-    """Ids of the ledger's open advisories when nothing else is open (no repair owed, no non-code fix), else ``[]``."""
-    groups = ledger_groups(ledger)
-    return [] if groups[GROUP_OPEN_CODE] or groups[GROUP_OPEN_NON_CODE] else \
-        [e["id"] for e in groups[GROUP_OPEN_ADVISORY]]
 
 
 def _non_code_findings(verdicts: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], str]]:
