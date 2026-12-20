@@ -101,8 +101,9 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     *WORKSTREAM_PAUSE_DECISIONS,
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
-    # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`).
-    "decision_host_probe", "decision_host_choice", "decision_host_continuation",
+    # Owner-opened disposable probes, their one owner choice and its continuation outcome, and the owner's enrolled
+    # private chats (`trail.decision_host`).
+    "decision_host_probe", "decision_host_choice", "decision_host_continuation", "decision_host_owner_chat",
 })
 
 

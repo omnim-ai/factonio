@@ -32,14 +32,17 @@ from ..verification.decision_host import (
     HTTP_SURFACES,
     INTENT_PREFIX_CHARS,
     Caller,
+    ChatOrigin,
     HostFacts,
     Terms,
     Verdict,
     caller_environs,
     caller_verdict,
+    chat_verdict,
     env_markers,
     http_markers,
     intent_digest,
+    owner_chat_digest,
     request_verdict,
     support_report,
     terms_digest,
@@ -83,15 +86,27 @@ def _importable(name: str) -> bool:
         return False
 
 
+def _owner_chats() -> frozenset[str]:
+    try:
+        return store.owner_chats()
+    except (sqlite3.Error, OSError):
+        raise DecisionRefused(503, "store_unavailable", "The Decision Trail is unavailable; nothing was recorded.") from None
+
+
 def host_facts() -> HostFacts:
     """What this process can observe about the installation (read-only)."""
     host = get_plugin_host()
+    try:
+        owner_chat = bool(_owner_chats())
+    except DecisionRefused:
+        owner_chat = False
     return HostFacts(
         hermes_version=_hermes_version(),
         host_admission=_importable("hermes_cli.dashboard_auth"),
         process_ancestry=sys.platform.startswith("linux"),
         keyed_injection=callable(getattr(host, "inject_message", None)),
         conversation_messages=callable(getattr(host, "post_message", None)),
+        owner_chat=owner_chat,
     )
 
 
@@ -143,6 +158,46 @@ def open_probe(caller: Caller, *, driver_session: Optional[str], now: Callable[[
     """Open one disposable probe for the owner (refused like a decision for any non-owner caller)."""
     _refuse(caller_verdict(caller, support()), 403)
     return _open(driver_session, "cli" if caller.surface == "cli" else "human", caller.surface, now)
+
+
+_CHAT_ID_RE = re.compile(r"\A[^\s\x00]{1,256}\Z")
+
+
+def parse_owner_chat(value: Any) -> tuple[str, str]:
+    """``<platform>:<user id>`` as typed by the owner: ``(platform, user_id)``, else a 422 refusal."""
+    platform, sep, user_id = str(value or "").partition(":")
+    platform = platform.strip().lower()
+    if not sep or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", platform) or not _CHAT_ID_RE.fullmatch(user_id):
+        raise DecisionRefused(422, "invalid_request", "Name the chat as <platform>:<user id>; nothing was recorded.")
+    return platform, user_id
+
+
+def enroll_owner_chat(caller: Caller, chat: str, *, enrolled: bool, confirm: Callable[[str], bool]) -> dict[str, Any]:
+    """Enroll (or revoke) the owner's private chat ``<platform>:<user id>``: an owner caller only, after ``confirm``
+    returns true for the exact chat; the Trail keeps only its digest."""
+    _refuse(caller_verdict(caller, support()), 403)
+    platform, user_id = parse_owner_chat(chat)
+    if not confirm(f"{platform}:{user_id}"):
+        raise DecisionRefused(409, "stale_snapshot", "The typed confirmation does not match; nothing was recorded.")
+    store.set_owner_chat(owner_chat_digest(platform, user_id), enrolled=enrolled)
+    return {"chat": f"{platform}:{user_id}", "enrolled": enrolled}
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) and _CHAT_ID_RE.fullmatch(value) else ""
+
+
+def chat_origin(source: Any) -> Optional[ChatOrigin]:
+    """The documented transport identity of a chat command's ``source`` (`gateway.session.SessionSource`); ``None``
+    when the host passed none (a sensitive command then fails closed)."""
+    if source is None:
+        return None
+    platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
+    shared = getattr(source, "shared_session", False) is not False or getattr(source, "is_bot", False) is not False
+    return ChatOrigin(platform=str(platform or "").strip().lower(),
+                      chat_type=str(getattr(source, "chat_type", "") or "").strip().lower(),
+                      user_id=_text(getattr(source, "user_id", None)), chat_id=_text(getattr(source, "chat_id", None)),
+                      shared=shared)
 
 
 def open_chat_probe(session_key: str, now: Callable[[], datetime] = _now) -> dict[str, Any]:
@@ -338,7 +393,6 @@ def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempote
 
 
 SHEET_PATH = "/api/plugins/factonio/v2/decision-host/probes/{probe_id}?format=sheet"
-NON_CHAT_PLATFORMS = frozenset({"", "cli", "tui", "desktop", "acp", "api", "local", "webapp"})
 
 
 def _webapp_url() -> Optional[str]:
@@ -362,11 +416,24 @@ def summary_text(view: Mapping[str, Any]) -> str:
             f"Review and choose on the signed-in sheet: {where} . Expires {view['expires_at']}.")
 
 
-async def open_from_chat(*, session_key: str, platform: str, post: Callable[[str], Any]) -> str:
-    """`/factonio-probe` in the owner's private messaging chat: open a probe bound to that chat's session and post
-    its summary there (kept for the in-place update). Returns the command's reply."""
-    if not session_key or (platform or "").strip().lower() in NON_CHAT_PLATFORMS:
-        return "Run /factonio-probe in your private messaging chat with Hermes; nothing was opened."
+def _chat_refusal(session_key: str, source: Any) -> Optional[str]:
+    """Why a chat command may not open a probe (before anything is written or posted), else ``None``."""
+    try:
+        verdict = chat_verdict(chat_origin(source), _owner_chats())
+    except DecisionRefused as exc:
+        return exc.message
+    if not verdict.allowed:
+        return verdict.reason
+    return None if _SESSION_KEY_RE.fullmatch(session_key or "") else "This chat has no session to continue."
+
+
+async def open_from_chat(*, session_key: str, source: Any, post: Callable[[str], Any]) -> str:
+    """`/factonio-probe` in the owner's enrolled private messaging chat (`chat_verdict`): open a probe bound to that
+    chat's session and post its summary there (kept for the in-place update). Any other or unknown chat is refused
+    before anything is written or posted. Returns the command's reply."""
+    refusal = _chat_refusal(session_key, source)
+    if refusal:
+        return f"{refusal} Nothing was opened."
     try:
         view = open_chat_probe(session_key)
     except DecisionRefused as exc:

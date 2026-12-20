@@ -5,6 +5,9 @@ A probe is a harmless owner-opened question whose only effects are its own Trail
 the fixed notice sent to the session the owner named. All three names are reserved system decisions, so no note,
 agent tool or ``POST /trail/decisions`` can forge or supersede one. The choice is appended once per probe inside one
 ``BEGIN IMMEDIATE`` transaction; a replay of the same idempotency key returns the original receipt.
+
+``decision_host_owner_chat`` rows enroll (or revoke) one private owner chat from the human CLI, stored only as the
+digest of its platform and sender id; the newest row per digest decides.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from . import (
 PROBE_DECISION = "decision_host_probe"
 CHOICE_DECISION = "decision_host_choice"
 CONTINUATION_DECISION = "decision_host_continuation"
+OWNER_CHAT_DECISION = "decision_host_owner_chat"
 PROBE_SCHEMA_VERSION = 1
 
 
@@ -100,3 +104,20 @@ def record_continuation(probe_id: str, receipt_id: str, *, accepted: Optional[bo
                         evidence={"probe_id": probe_id, "receipt_id": receipt_id, "accepted": accepted,
                                   "summary": summary},
                         result={True: "accepted", None: "unknown"}.get(accepted, "not_delivered"), db_path=db_path)
+
+
+def owner_chats(*, db_path: Optional[Path] = None) -> frozenset[str]:
+    """The digests of the currently enrolled owner chats (read-only; a missing store has none)."""
+    latest: dict[str, bool] = {}
+    for row in query_decisions_in_append_order((OWNER_CHAT_DECISION,), workstream="", db_path=db_path):
+        evidence = row.get("evidence")
+        if isinstance(evidence, Mapping) and isinstance(evidence.get("chat"), str):
+            latest[evidence["chat"]] = evidence.get("enrolled") is True
+    return frozenset(chat for chat, enrolled in latest.items() if enrolled)
+
+
+def set_owner_chat(chat_digest: str, *, enrolled: bool, db_path: Optional[Path] = None) -> dict[str, Any]:
+    """Append one owner enrollment (``enrolled``) or revocation of the chat ``chat_digest``."""
+    return log_decision(OWNER_CHAT_DECISION, actor="cli", phase="decision_host",
+                        why="Owner " + ("enrolled" if enrolled else "revoked") + " a private decision-host chat.",
+                        evidence={"chat": chat_digest, "enrolled": enrolled}, db_path=db_path)
