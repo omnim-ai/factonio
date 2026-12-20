@@ -56,9 +56,7 @@ from ..verification.pause import (
 )
 from .common import facade
 from .pause import (
-    block_reason,
-    board_errors,
-    board_lock,
+    block_reason, board_errors, board_lock,
     ensure_hold,
     held_ids,
     is_verify_card,
@@ -74,7 +72,7 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
-from .pause_owner import decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug, reported_pending, unknown_workstream
+from .pause_owner import archived_refusal, decision_why, pending_decisions, preflight, record_pause_once, refused, repo_slug, reported_pending, unknown_workstream
 
 def _pending_decisions(workstream: str, board: Optional[str]) -> int:
     return pending_decisions(workstream, board)
@@ -424,7 +422,9 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
     not get past its row), else ``(None, pause row, plan)`` with the resume row committed, then the hold Card
     present and every earlier unfinished Verify Card archived. Nothing is created before the row commits, so a Trail
     that refuses it leaves no replacement hold behind."""
-    state = read_state(conn, workstream)
+    state = read_state(conn, workstream)  # once it is known, an archived Workstream is refused before any row
+    if (archive := archived_refusal(conn, workstream)) is not None:
+        return archive, None, None
     row = state["decision"]
     if not state["paused"]:
         found = work_cards(workstream_tasks(conn, workstream))

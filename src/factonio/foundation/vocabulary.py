@@ -575,6 +575,15 @@ def canonical_or_legacy(mapping: Mapping[Any, Any], key: str, legacy_key: str, d
     return mapping[legacy_key] if legacy_key in mapping else default
 
 
+def workstream_archived(workstream: str, tasks: Collection[Mapping[str, Any]]) -> bool:
+    """Whether ``workstream`` is archived: it has at least one worker Card (``WORKER_PROFILE``, with an id) and every
+    one is ``archived``. Unassigned holds and other assignees never count; no Card or a partial archive is not."""
+    statuses = [t.get("status") for t in tasks
+                if t.get("assignee") == WORKER_PROFILE and t.get("id") and isinstance(t.get("workstream"), str)
+                and str(t["workstream"]).strip() == workstream]
+    return bool(statuses) and all(status == "archived" for status in statuses)
+
+
 def mechanical_check_failed_flags(receipt: Mapping[Any, Any]) -> list[str]:
     """Sorted Mechanical Checks boolean sub-flags (`MECHANICAL_CHECK_BOOL_FLAGS`,
     `LEGACY_MECHANICAL_CHECK_BOOL_FLAGS` or any ``*_ok`` key) whose value is not exactly ``True``.
