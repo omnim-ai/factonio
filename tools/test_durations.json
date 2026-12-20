@@ -44,6 +44,7 @@
   "tests.test_generated_drift_restack": 34.4,
   "tests.test_glossary_canonical_writers": 10.3,
   "tests.test_glossary_read_compat": 105.8,
+  "tests.test_handoff_rediscovery": 6.3,
   "tests.test_harness_approval": 21.8,
   "tests.test_harness_cache_env": 24.9,
   "tests.test_harness_exclusive_hooks": 14.5,
