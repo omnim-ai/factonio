@@ -135,6 +135,19 @@ class TestAdjudicatedRoundsHardening(unittest.TestCase):
             _spawn(None, None)
             self.assertFalse(_hard()._status(db)["verified"], "a newest round naming no card never borrows older ones")
 
+    def test_a_superseded_round_row_never_replaces_history(self) -> None:
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = _board(home, [("c1", DIFF, "done", "pass"), ("b1", BB, "done", "reject"),
+                               ("c2", DIFF, "done", "pass"), ("b2", BB, "done", "pass")])
+            _spawn("c1", "b1")
+            _spawn("c2", "b2")
+            self.assertTrue(_hard()._status(db)["verified"])
+            newest = next(r for r in trail.query_decisions(limit=5) if r["decision"] == "spawn_verify")
+            trail.log_decision("note", why="withdrawn round", supersedes_id=newest["id"])
+            self.assertFalse(_hard()._status(db)["verified"])
+
     def test_local_panel_beside_a_failing_standard_round_marks_the_panel_passed(self) -> None:
         with isolated_hermes_home() as home:
             panel = [(f"p{i}", skills, "done", "pass") for i, skills in enumerate((DIFF, BB, DIFF, BB))]
