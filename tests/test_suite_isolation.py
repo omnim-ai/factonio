@@ -65,6 +65,40 @@ class TestSuiteIsolation(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in real.rglob("*")), ["cache", "factonio", "profiles", "scratch"])
             self.assertFalse(Path(env["HOME"]).parent.exists())  # removed at exit
 
+    def test_missing_tmpdir_under_hermes_root_is_redirected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user = Path(tmp) / "user"
+            real = user / ".hermes"
+            (real / "profiles" / "factonio").mkdir(parents=True)
+            missing = real / "profiles" / "factonio" / "cache" / "scratch"
+            out, _ = self._probe({"HOME": str(user), "HERMES_HOME": str(real / "profiles" / "factonio"),
+                                  "TMPDIR": str(missing)})
+            self.assertNotEqual(out["env"]["TMPDIR"], str(missing))
+            for path in (out["env"]["TMPDIR"], out["temp"], out["env"]["HOME"]):
+                self.assertFalse(_within(path, real), path)
+            self.assertFalse(missing.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes into a read-only directory")
+    def test_read_only_cache_falls_back_and_import_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user = Path(tmp) / "user"
+            real = user / ".hermes"
+            scratch = real / "profiles" / "factonio" / "cache" / "scratch"
+            scratch.mkdir(parents=True)
+            cache = user / ".cache"
+            cache.mkdir()
+            cache.chmod(0o555)
+            try:
+                out, _ = self._probe({"HOME": str(user), "HERMES_HOME": str(real / "profiles" / "factonio"),
+                                      "TMPDIR": str(scratch)})
+            finally:
+                cache.chmod(0o755)
+            for path in (out["env"]["TMPDIR"], out["temp"], out["env"]["HOME"]):
+                self.assertFalse(_within(path, real), path)
+                self.assertFalse(_within(path, cache), path)
+            self.assertEqual(os.listdir(cache), [])
+            self.assertFalse(Path(out["env"]["HOME"]).parent.exists())  # removed at exit
+
     def test_ci_environment_keeps_its_temp_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             out, _ = self._probe({"HOME": str(Path(tmp) / "runner"), "TMPDIR": tmp})

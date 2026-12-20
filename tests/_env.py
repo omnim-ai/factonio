@@ -35,11 +35,20 @@ def isolate_test_process() -> Path:
         active = Path(os.environ["HERMES_HOME"])
         real_homes.add(active.parent.parent if active.parent.name == "profiles" else active)
     roots = [p.resolve() for p in real_homes]
-    temp = Path(tempfile.gettempdir()).resolve()
-    if any(_is_within(temp, root) for root in roots):
+    # An inherited TMPDIR counts even when missing: gettempdir() then silently falls back elsewhere.
+    temps = [Path(tempfile.gettempdir()), Path(os.environ.get("TMPDIR") or tempfile.gettempdir())]
+    relocate = any(_is_within(t.resolve(), root) for t in temps for root in roots)
+    candidates = [Path(tempfile.gettempdir())]
+    if relocate:
         cache = (Path.home() / ".cache").resolve()
-        temp = cache if cache.is_dir() and not any(_is_within(cache, root) for root in roots) else Path("/tmp")
-    proc = Path(tempfile.mkdtemp(prefix="suite-proc-", dir=temp))
+        candidates = [cache, Path("/tmp")] if not any(_is_within(cache, root) for root in roots) else [Path("/tmp")]
+    for index, temp in enumerate(candidates):
+        try:
+            proc = Path(tempfile.mkdtemp(prefix="suite-proc-", dir=temp))
+            break
+        except OSError:  # missing or read-only: try the next candidate; the last one's error propagates
+            if index == len(candidates) - 1:
+                raise
     owner = os.getpid()
     atexit.register(lambda: os.getpid() == owner and shutil.rmtree(proc, ignore_errors=True))
     for key in [k for k in os.environ if k.startswith("HERMES_")]:
@@ -47,7 +56,7 @@ def isolate_test_process() -> Path:
     (proc / "home" / ".hermes").mkdir(parents=True)
     os.environ["HOME"] = str(proc / "home")
     os.environ["HERMES_HOME"] = str(proc / "home" / ".hermes")
-    if temp != Path(tempfile.gettempdir()).resolve():
+    if relocate:
         (proc / "tmp").mkdir()
         os.environ["TMPDIR"] = str(proc / "tmp")
         tempfile.tempdir = None
