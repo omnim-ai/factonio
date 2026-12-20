@@ -32,6 +32,7 @@ from ..config.config import (
     KANBAN_WORKSTREAM_COLUMN,
     PLUGIN_ID,
     StoreProblem,
+    chunked_in_query,
     get_root_hermes_home_path,
     open_kanban_ro,
     resolve_kanban_db_path,
@@ -815,6 +816,21 @@ def enrich(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, 
         d["superseded_by"] = sup.get(d["id"], [])
         d["is_superseded"] = bool(d["superseded_by"])
     return items
+
+
+def grouped_decision_rows(conn: sqlite3.Connection, names: Iterable[str], decision_kinds: Iterable[str]
+                          ) -> dict[str, list[dict[str, Any]]]:
+    """Each of ``names``' `decisions` rows of ``decision_kinds`` (`enrich`ed) in Decision Trail append order, read in
+    one batched query on ``conn``; callers keep their own missing-store policy."""
+    keys, kinds = list(names), tuple(decision_kinds)
+    col = workstream_column(conn, "decisions")
+    rows = enrich(conn, chunked_in_query(conn, f"SELECT * FROM decisions WHERE {col} IN ({{placeholders}}) AND decision "
+                                         f"IN ({', '.join('?' for _ in kinds)}) ORDER BY rowid", keys,
+                                         suffix_params=kinds))
+    out: dict[str, list[dict[str, Any]]] = {n: [] for n in keys}
+    for row in rows:
+        out.setdefault(str(row.get("workstream")), []).append(row)
+    return out
 
 
 # --- shared `decisions` WHERE builder (queries, summaries, audit) -------------------------------

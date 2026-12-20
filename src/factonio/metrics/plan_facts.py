@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from ..config.config.plan import PLUGIN_ID, plan_approval_policy, spec_input
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, chunked_in_query, table_columns
-from ..trail.store import enrich, query_trail_ro, resolve_db_path, trail_db_exists, workstream_column
+from ..trail.store import grouped_decision_rows, query_trail_ro, resolve_db_path, trail_db_exists
 from ..verification.panel_parts.stamps import classify_phase
 from .plan_review import PLAN_DECISION, DefineFact, PlanFacts, review
 
@@ -71,16 +71,9 @@ def _defines(kconn: sqlite3.Connection, names: Sequence[str]) -> dict[str, tuple
 
 def plan_rows(tconn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
     """Each workstream's ``start_workstream`` and ``plan_decision`` rows in Decision Trail append order."""
-    out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
     if tconn is None or not has_table(tconn, "decisions"):
-        return out
-    col = workstream_column(tconn, "decisions")
-    rows = enrich(tconn, chunked_in_query(
-        tconn, f"SELECT * FROM decisions WHERE {col} IN ({{placeholders}}) AND decision IN ('start_workstream', ?) "
-               "ORDER BY rowid", list(names), suffix_params=(PLAN_DECISION,)))
-    for row in rows:
-        out.setdefault(str(row.get("workstream")), []).append(row)
-    return out
+        return {n: [] for n in names}
+    return grouped_decision_rows(tconn, names, ("start_workstream", PLAN_DECISION))
 
 
 def _start(rows: Sequence[Mapping[str, Any]], registry: Mapping[str, Any]) -> tuple[Optional[str], bool]:

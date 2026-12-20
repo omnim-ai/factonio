@@ -19,7 +19,7 @@ from ..metrics.cards import load_card_parents
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from .retry_limit import RetryInputs
-from .watermark import enrich, has_table, trail_db_exists
+from .watermark import has_table, trail_db_exists
 
 _RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha")
 
@@ -64,14 +64,7 @@ def _retry_trail(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Op
     `guard_retry_limit` reads); ``None`` when a `trail.db` exists but could not be opened (unknown, never empty)."""
     if conn is None or not has_table(conn, "decisions"):
         return None if conn is not None or trail_db_exists(trail.trail_db_path()) else {n: [] for n in names}
-    col = trail.workstream_column(conn, "decisions")
-    rows = enrich(conn, chunked_in_query(conn, f"SELECT * FROM decisions WHERE {col} IN ({{placeholders}}) AND decision "
-                                         f"IN ({', '.join('?' for _ in _RETRY_ROWS)}) ORDER BY rowid", list(names),
-                                         suffix_params=_RETRY_ROWS))
-    out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
-    for row in rows:
-        out.setdefault(str(row.get("workstream")), []).append(row)
-    return out
+    return trail.grouped_decision_rows(conn, names, _RETRY_ROWS)
 
 
 def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> dict[str, int]:

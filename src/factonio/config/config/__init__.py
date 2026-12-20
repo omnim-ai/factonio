@@ -21,6 +21,7 @@ from ...foundation.store_kanban import BoardUnavailable, mark_spawn_lock_held
 from ...foundation.store_kanban import (  # re-exports for the Decision Trail, which sits on config, not on the board
     KANBAN_WORKSTREAM_COLUMN as KANBAN_WORKSTREAM_COLUMN,
     StoreProblem as StoreProblem,
+    chunked_in_query as chunked_in_query,
     open_kanban_ro as open_kanban_ro,
     resolve_kanban_db_path as resolve_kanban_db_path,
     sqlite_problem as sqlite_problem,
