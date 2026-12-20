@@ -10,7 +10,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 
 # Allow importing the plugin package by name `factonio` during unit tests.
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -36,6 +36,7 @@ def readme_and_guides() -> str:
 class TestPluginRegistration(unittest.TestCase):
     def test_hermes_plugin_manager_loads_factonio_cleanly(self):
         from hermes_cli.plugins import PluginManager
+        from hermes_cli.plugins_loader import _LOAD_TIMEOUT_SECS, _resolve_plugin_load_timeout
         from hermes_cli.plugins_manifest import parse_manifest_file
 
         with isolated_hermes_home() as home:
@@ -43,11 +44,7 @@ class TestPluginRegistration(unittest.TestCase):
             plugin_link.parent.mkdir(parents=True, exist_ok=True)
             os.symlink(str(PLUGIN_ROOT), str(plugin_link))
 
-            # Write minimal vanilla config enabling factonio
-            (home / "config.yaml").write_text(
-                "plugins:\n  enabled:\n    - factonio\n",
-                encoding="utf-8",
-            )
+            (home / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
 
             manifest = parse_manifest_file(plugin_link / "plugin.yaml", plugin_link, "user", "")
             self.assertIsNotNone(manifest)
@@ -56,6 +53,8 @@ class TestPluginRegistration(unittest.TestCase):
 
             mgr = PluginManager()
             mgr.discover_and_load(force=True)
+            self.assertEqual(mgr.failed_loads(), [])
+            self.assertEqual(_resolve_plugin_load_timeout(), _LOAD_TIMEOUT_SECS)  # host default deadline (10 s)
 
             # 1. All 6 phase auxiliary tasks registered
             aux_keys = set(mgr._aux_tasks.keys())

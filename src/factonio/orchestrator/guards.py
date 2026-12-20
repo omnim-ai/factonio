@@ -133,9 +133,10 @@ def workstream_closure_status(
     return facade()._closure_snapshot(workstream, board, trail_db)[0]
 
 
-def guard_closed_workstream(workstream: str, board: Optional[str], allow: bool
+def guard_closed_workstream(workstream: str, board: Optional[str], allow: Optional[bool]
                             ) -> tuple[bool, list[dict[str, Any]], Mapping[str, Any]]:
-    """Refuse (``ValueError``) to spawn onto a closed or undeterminable workstream unless ``allow``.
+    """Refuse (``ValueError``) to spawn onto a closed or undeterminable workstream unless ``allow``. ``None`` means
+    the caller has no ``allow_closed_workstream`` override, so the refusal never advertises one.
 
     Returns ``(override_used, workstream tasks, runs_by_task)``.
     """
@@ -143,9 +144,10 @@ def guard_closed_workstream(workstream: str, board: Optional[str], allow: bool
     if not closure["ok"]:
         raise ValueError(f"Refusing to spawn onto workstream {workstream!r}: {closure['error']}.")
     if closure["closed"] and not allow:
+        override = "" if allow is None else " or pass allow_closed_workstream=True"
         raise ValueError(
             f"Workstream {workstream!r} is closed ({closure['reason']}). Start a new workstream "
-            "(factonio_start(..., escaped_from=<card id>) for a regression) or pass allow_closed_workstream=True."
+            f"(factonio_start(..., escaped_from=<card id>) for a regression){override}."
         )
     return bool(closure["closed"]), tasks, runs
 

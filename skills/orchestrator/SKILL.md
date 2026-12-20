@@ -15,7 +15,7 @@ license: MIT
 
 - The Repository is registered (`hermes factonio add owner/repo`) and the worker profile is initialized (`hermes factonio init`).
 - **Forge:** `github` (`gh`), `gitlab` (`glab`) or `local` (no remote; `change_id=<branch>`).
-- Details: [references/workflow-reference.md](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
+- Details: [reference](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
 
 ## Workflow
 
@@ -23,7 +23,7 @@ license: MIT
 
 1. Confirm registration with `factonio_status` (else `factonio_add_repo`). Clarify only ambiguous scope.
    - **"No is an acceptable answer":** push back with evidence and an alternative on an unsafe, solved, or not-worth-it request.
-2. Change `merge_method`, `max_retries`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` (Build opens the PR) or `ask` (local-only until the user approves, §4b).
+2. Change `merge_method`, `max_retries`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` or `ask` (local-only, §4b).
 3. Modes: **Feature (`mode="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`mode="bug"`):** diagnosis first; **Quick (`mode="quick"`):** Build first; **Refactor (`mode="refactor"`):** characterization tests, zero drift; **Performance (`mode="perf"`):** baseline, target, benchmark (`benchmark-checklist`); **Investigation (`mode="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> '<request>' --mode investigate`).
 4. For an Escaped Regression, pass `escaped_from="<verify_card_id>"` to `factonio_start` (Define then owes a `Verification Gap Analysis`).
 
@@ -33,7 +33,7 @@ license: MIT
 
 ### 2. Optional Design (UI Work)
 
-When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`, call `factonio_spawn_design(repo, workstream, title=..., brief=..., parents=[define_task_id])`; `brief` states outcomes. UI Units wait on Design (and approval if `ask`).
+When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`, call `factonio_spawn_design(repo, workstream, title=..., brief=..., parents=[define_task_id])`; `brief` states outcomes. UI Units wait on Design (and approval if `ask`), resumed only by its recorded decision or wake; log `design_approved` only for chat approval.
 
 ### 3. Fan-Out Build
 
@@ -46,13 +46,13 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 ### 4. Isolated Parallel Verify
 
 1. For a finished Change, call `factonio_spawn_verify(repo, workstream, change_id, impl_card_id, head_sha, unit)`. Two stages:
-   - **Mechanical Verification (zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `mechanical_verify` receipt in `trail.db`. `fail` / `pending` fails fast with zero cards: route `public_errors` to a Retry. `holdout/` is never executed.
+   - **Mechanical Verification (zero-LLM):** local Harness + Formal Check at the exact `head_sha`, plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `mechanical_verify` receipt. `fail` / `pending` fails fast with zero cards: route `public_errors` to a Retry. `holdout/` is never executed.
    - **AI Verification:** `factonio:verify-code` (Code Check: `spec.md` + diff, never `holdout/`) and `factonio:verify-behavior` (Behavior Check, Exploratory Checks only: artifact + acceptance + `holdout/`, never source); neither repeats Mechanical Verification checks.
 2. `.factonio/verify.md` is Behavior Check's playbook and Build's contract, never Code Check's. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh on `severity: stale`.
    - **Formal upkeep:** on `stale_formal_specs`, run `factonio:verify-formal` upkeep before trusting it.
    - **Earned fast path:** derived from the passing receipt (or explicit `fast_path`) by `evaluate_verification_fast_path`; Mechanical Checks always run, only a clean pass skips Behavior Check.
 3. **High-Rigor Verification Panel:** `rigor: "high"` **fails closed** without >= 2 vendor families in `verify_panel`; only `factonio_evaluate_panel` `consensus: pass` counts (quote `disagreement_summary`).
-4. On `reject`, spawn a Retry (it carries the generated findings ledger); non-code findings get a scenario fix (Define amendment) or a verification fix, never a Build Retry.
+4. On `reject`, spawn a Retry. Non-code findings (any Verdict) get a scenario fix (Define amendment) or a verification fix, then re-Verify; never a Build Retry or countersign.
 5. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge; fix `disclosed_limits` or ask.
 6. **Fresh worker by default:** each Retry is a new Card.
 7. **Retry limit:** at `max_retries` one `[assess]` Card decides an outcome; ask the owner once (Desktop Inbox, CLI or tool). On the recorded decision or its wake, resume only its action; never on silence.

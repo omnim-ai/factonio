@@ -174,13 +174,18 @@ def merge_from_mr(mr: Mapping[str, Any]) -> ChangeMerge:
     if state is None:
         raise ForgeError(f"glab api returned an unknown merge request state {mr.get('state')!r}")
     merged = state == "merged"
-    landed = full_sha_or_none(mr.get("merge_commit_sha")) or full_sha_or_none(mr.get("squash_commit_sha"))
+    landed = _attested_commit(mr)
     summary = _mr_summary(mr)
     return ChangeMerge(
         change_id=summary.change_id, state=state, head_branch=summary.head_branch, base_branch=summary.base_branch,
         head_sha=full_sha_or_none(mr.get("sha")) or "", merged_at=(text_field(mr, "merged_at") or None) if merged
         else None, merge_sha=landed if merged else None, is_cross_repository=_mr_cross_project(mr), url=summary.url,
     )
+
+
+def _attested_commit(mr: Mapping[str, Any]) -> Optional[str]:
+    """The full commit a merged MR put on its target branch: ``merge_commit_sha``, else ``squash_commit_sha``."""
+    return full_sha_or_none(mr.get("merge_commit_sha")) or full_sha_or_none(mr.get("squash_commit_sha"))
 
 
 def _mr_cross_project(mr: Mapping[str, Any]) -> bool:
@@ -414,9 +419,11 @@ class GitLabForgeAdapter:
         if text_field(after, "sha").lower() != sha:
             return land_refusal(req, iid, f"!{iid} was merged at {after.get('sha')}, not the requested {sha}", url)
         landed = text_field(after, "merge_commit_sha") or text_field(after, "squash_commit_sha") or sha
+        attested = _attested_commit(after)
         return LandResult(ok=True, change_id=iid, method=req.method, merged=True, landed_sha=landed.lower(), url=url,
                           error=None if failure is None else f"merged, but {failure}",
-                          merged_at=text_field(after, "merged_at") or None)
+                          merged_at=text_field(after, "merged_at") or None,
+                          merged_base_branch=text_field(after, "target_branch") or None, merge_commit_sha=attested)
 
     def close_change(self, req: CloseChangeReq) -> CloseChangeResult:
         try:

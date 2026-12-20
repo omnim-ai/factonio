@@ -30,6 +30,7 @@ from ..harness import (
 from ..repos.issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
 from ..metrics import capture_metrics_snapshot
 from ..orchestrator import define_guardrails, spawn_build_card
+from ..orchestrator.design_decision import design_choice, record_design_decision
 from ..orchestrator.retry_limit import OWNER_SURFACES, RetryLimitReached
 from ..repos import inspect_change_gate, inspect_stack_gate, land_change, publish_pr, restack_pr, restack_stack
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
@@ -768,18 +769,19 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     evidence = args.get("evidence")
     if isinstance(evidence, str) and evidence.strip():
         evidence = json.loads(evidence)
-    row = log_decision(
-        str(args.get("decision") or ""),
-        repo_slug=args.get("repo"),
-        phase=args.get("phase"),
-        why=args.get("why"),
-        evidence=evidence,
-        result=args.get("result"),
-        supersedes_id=args.get("supersedes_id"),
-        reject_reserved=True,
-        **_trail_context(args, kwargs.get("plugin_ctx")),
-    )
-    out: dict[str, Any] = {"ok": True, "decision": row}
+    decision, context = str(args.get("decision") or ""), _trail_context(args, kwargs.get("plugin_ctx"))
+    fields: dict[str, Any] = {"repo_slug": args.get("repo"), "phase": args.get("phase"), "why": args.get("why"),
+                              "evidence": evidence, "result": args.get("result"),
+                              "supersedes_id": args.get("supersedes_id"), "reject_reserved": True}
+    choice = design_choice(decision, phase=fields["phase"], workstream=context["workstream"],
+                           card_id=context["card_id"], supersedes_id=fields["supersedes_id"])
+    out: dict[str, Any] = {"ok": True}
+    if choice is None:
+        row = log_decision(decision, **fields, **context)
+    else:  # a Design Card records one decision: echoing a recorded (human) one returns it, writes nothing
+        row, status = record_design_decision(decision, choice, **fields, **context)
+        out["replayed"] = status != "written"
+    out["decision"] = row
     if str(row.get("phase") or "").lower() == "retro":
         snapshot = capture_metrics_snapshot(
             source="retro",

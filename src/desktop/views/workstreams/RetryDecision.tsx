@@ -12,6 +12,7 @@
 // evidence. The server revalidates every POST: placement and availability here are never authorization.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { actionExecutorFor, actionId } from '../../api/actions'
+import { messageOf } from '../../api/designOutcome'
 import type { ActionOutcome } from '../../api/actions'
 import { useFocusWhen } from '../../api/host'
 import { contextMapFor, usePendingLocks, useRefusals } from '../../api/locks'
@@ -216,12 +217,6 @@ async function readState(ctx: Pick<PluginContext, 'rest'>, w: PendingWrite): Pro
   } catch (err) {
     return parseV2Error(err).status === 404 ? 'closed' : null
   }
-}
-
-const messageOf = (result: unknown): { message: string; notified: boolean } | null => {
-  const r = result as { message?: unknown; notified?: unknown } | null
-  return r !== null && typeof r === 'object' && typeof r.message === 'string' && typeof r.notified === 'boolean'
-    ? { message: r.message, notified: r.notified } : null
 }
 
 interface Stores {

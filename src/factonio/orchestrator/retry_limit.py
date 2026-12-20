@@ -547,7 +547,7 @@ def _spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Opti
                             idempotency_key: Optional[str], session_id: Optional[str], board: Optional[str]
                             ) -> dict[str, Any]:
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any read or Card
-    _, tasks, runs = guard_closed_workstream(workstream, board, False)
+    _, tasks, runs = guard_closed_workstream(workstream, board, None)  # amendments have no closed override
     decision, ledger = _amendment_target(workstream, board, repo, unit, reason, tasks, runs)
     decision_id = decision["id"] if decision else None
     key = amendment_idempotency_key(workstream, unit, decision_id, idempotency_key)

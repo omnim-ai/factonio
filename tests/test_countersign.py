@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import unittest
+from unittest import mock
 from unittest.mock import ANY
 from typing import Any
 
@@ -24,7 +26,8 @@ _CS_EVIDENCE = {"repo": "acme/sample", "forge": "github", "change_id": 7, "head_
 class TestCountersignCore(unittest.TestCase):
     """`trail.countersign`: strict evidence builder, pure coverage predicate, read-only finder, reserved name."""
 
-    def _countersign(self, *, actor: str = "cli", supersedes_id: Any = None, result: str = "countersigned",
+    @staticmethod
+    def _countersign(*, actor: str = "cli", supersedes_id: Any = None, result: str = "countersigned",
                      **evidence: Any) -> dict[str, Any]:
         from factonio import trail
         from factonio.trail import countersign as cs
@@ -224,6 +227,98 @@ class TestCountersignCore(unittest.TestCase):
 
 
 _PR_REPO, _PR = "acme/sample", 21
+
+
+class TestOptionalTrailReaders(unittest.TestCase):
+    """`active_publications` and `find_countersigns`: an absent `trail.db` reads ``[]`` and is never created, an
+    unreadable one ``None`` (unknown, never empty), and successful rows keep their shape and order."""
+
+    _READERS = (("publications", lambda cs, **kw: cs.active_publications(**kw)),
+                ("countersigns", lambda cs, **kw: cs.find_countersigns("acme/sample", 7, **kw)))
+
+    def test_an_absent_store_reads_empty_and_is_never_created(self):
+        from factonio import trail
+        from factonio.trail import countersign as cs
+
+        with isolated_hermes_home(fresh=True) as home:
+            for name, read in self._READERS:
+                for db_path in (None, home / "nested" / "trail.db"):
+                    with self.subTest(name, db_path=db_path):
+                        self.assertEqual(read(cs, db_path=db_path), [])
+                        self.assertFalse(trail.trail_db_path().exists())
+                        self.assertFalse((home / "nested").exists())
+            init_trail_store()
+            for name, read in self._READERS:
+                self.assertEqual(read(cs), [], name)
+
+    def test_an_unreadable_store_is_unknown_and_its_connection_closed(self):
+        from factonio.trail import countersign as cs
+
+        with isolated_hermes_home() as home:
+            (home / "dir.db").mkdir()
+            (home / "corrupt.db").write_bytes(b"not a database" * 100)
+            failures: dict[str, tuple[str, BaseException]] = {
+                "sqlite open": ("query_trail_ro", sqlite3.OperationalError("unable to open")),
+                "os open": ("query_trail_ro", PermissionError("denied")),
+                "os path": ("resolve_db_path", OSError("no home")),
+                "sqlite read": ("enrich", sqlite3.DatabaseError("malformed")),
+                "os read": ("enrich", OSError("io")),
+            }
+            real_open = cs.query_trail_ro
+            for name, read in self._READERS:
+                for shape in ("dir", "corrupt"):
+                    with self.subTest(name, shape=shape):
+                        self.assertIsNone(read(cs, db_path=home / f"{shape}.db"))
+                for failure, (seam, exc) in failures.items():
+                    opened: list[sqlite3.Connection] = []
+
+                    def tracked(path: Any, opened: list[sqlite3.Connection] = opened) -> sqlite3.Connection:
+                        opened.append(real_open(path))
+                        return opened[-1]
+
+                    with self.subTest(name, failure=failure), mock.patch.object(cs, "query_trail_ro", tracked), \
+                            mock.patch.object(cs, seam, side_effect=exc):
+                        self.assertIsNone(read(cs))
+                        for conn in opened:
+                            with self.assertRaises(sqlite3.ProgrammingError):
+                                conn.execute("SELECT 1")
+
+    def test_invalid_countersign_targets_fail_before_any_io(self):
+        from factonio.trail import countersign as cs
+
+        io = AssertionError("no I/O before validation")
+        with mock.patch.object(cs, "resolve_db_path", side_effect=io), \
+                mock.patch.object(cs, "trail_db_exists", side_effect=io), \
+                mock.patch.object(cs, "query_trail_ro", side_effect=io):
+            for repo, change in (("sample", 7), ("acme/sample", 0), ("acme/sample", True), ("acme/sample", "HEAD"),
+                                 (None, 7), ("acme/sample", 7.0)):
+                with self.subTest(repo=repo, change=change), self.assertRaises(ValueError):
+                    cs.find_countersigns(repo, change)
+
+    def test_successful_rows_keep_their_shape_and_order(self):
+        from factonio import trail
+        from factonio.trail import countersign as cs
+        from tests.test_absorbed_stack_readback import _rewrite
+
+        with isolated_hermes_home():
+            ev = {"repo": "acme/sample", "change_id": 7}
+            first = trail.log_decision("publish_change", workstream="ws-1", why="p", evidence=ev, result="published")
+            historical = trail.log_decision("publish_pr", workstream="ws-2", why="p", evidence=ev, result="error")
+            superseded = trail.log_decision("publish_change", why="p", evidence=ev)
+            trail.log_decision("publish_change_note", why="s", supersedes_id=superseded["id"])
+            damaged = trail.log_decision("publish_change", why="p", evidence=ev)
+            _rewrite(damaged["id"], {"evidence_json": "[7]"})
+            duplicate = trail.log_decision("publish_change", workstream="ws-1", why="p", evidence=ev,
+                                           result="published")
+            trail.log_decision("note", why="not a publication", evidence=ev)
+            expected = [(duplicate, True), (damaged, False), (historical, True), (first, True)]
+            self.assertEqual(cs.active_publications(),
+                             [{**trail.get_decision(row["id"]), "evidence_readable": ok} for row, ok in expected])
+            self.assertEqual(cs.active_publications()[1]["evidence"], {"value": [7]})
+            old = TestCountersignCore._countersign()
+            new = TestCountersignCore._countersign(supersedes_id=old["id"], result="revoked", actor="human")
+            self.assertEqual(cs.find_countersigns("acme/sample", 7),
+                             [trail.get_decision(new["id"]), trail.get_decision(old["id"])])
 
 
 class _FakeForge:

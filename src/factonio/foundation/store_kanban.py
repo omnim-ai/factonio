@@ -302,10 +302,11 @@ class WorkstreamOnOtherBoard(CardCreationRefused):
         self.recorded, self.here = recorded, here
 
 
-# ``(conn, workstream, resume_of, card {title, skills, body, parents}) -> refusal or None``: the pause gate, installed
-# once by the package (`register_card_gate`; Foundation cannot import the Trail it reads). It raises `StateUnknown`
-# when the state cannot be established, and `WorkstreamOnOtherBoard` on a board the Workstream does not live on.
-CardGate = Callable[[Any, str, Optional[str], Mapping[str, Any]], Optional[str]]
+# ``(conn, workstream, resume_of, card {title, skills, body, parents}, pause_hold) -> refusal or None``: the pause gate,
+# installed once by the package (`register_card_gate`; Foundation cannot import the Trail it reads). It raises
+# `StateUnknown` when the state cannot be established, and `WorkstreamOnOtherBoard` on a board the Workstream does not
+# live on; ``pause_hold`` exempts the hold Card from the pause, never from archive.
+CardGate = Callable[[Any, str, Optional[str], Mapping[str, Any], bool], Optional[str]]
 _CARD_GATE: list[CardGate] = []
 # ``(conn, workstream)``: records, before the Card's board transaction commits, the board of a Workstream whose
 # Trail names none yet (`register_card_gate`), so the gate reads the board the Workstream's first Card is on.
@@ -576,14 +577,14 @@ def _require_exemption_shape(workstream: str, kwargs: Mapping[str, Any], *, paus
 
 
 def gate_state(conn: Any, workstream: str, resume_of: Optional[str] = None,
-               card: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+               card: Optional[Mapping[str, Any]] = None, pause_hold: bool = False) -> Optional[str]:
     """The registered pause gate's verdict for ``workstream`` on board ``conn``: its refusal, or ``None``. Raises
     `CardStateUnknown` when the state cannot be established (any gate error counts) and `CardCreationRefused`
     (`WorkstreamOnOtherBoard`) when the gate refuses with a structured error."""
     if not _CARD_GATE:
         raise CardStateUnknown("no pause gate is registered, so the pause state cannot be checked", workstream)
     try:
-        return _CARD_GATE[0](conn, workstream, resume_of, card or {})
+        return _CARD_GATE[0](conn, workstream, resume_of, card or {}, pause_hold)
     except (CardStateUnknown, CardCreationRefused):
         raise
     except StateUnknown as exc:  # a store's own failure (the Trail's `TrailUnavailable`) refuses the Card as is
@@ -609,16 +610,15 @@ def _require_card_creation(conn: Any, workstream: str, *, resume_of: Optional[st
                           pause_hold: bool = False, card: Optional[Mapping[str, Any]] = None) -> None:
     """Raise `CardCreationRefused` (or `CardStateUnknown`) unless this thread holds `kanban_spawn_lock` for ``conn``'s board and the pause
     gate, reading the Workstream's governing pause / resume row under that lock, allows a Card. ``resume_of`` (the
-    owner's resume of that pause) and ``pause_hold`` (the hold Card itself) are the two exemptions."""
+    owner's resume of that pause) and ``pause_hold`` (the hold Card itself) are the two pause exemptions; neither
+    exempts an archived Workstream."""
     board = board_file(conn)
     if board is None or board not in _thread_list(_SPAWN_LOCKS):
         raise CardCreationRefused("a Factonio Card is created only while holding kanban_spawn_lock for its board")
     if not any(c is conn for c in _thread_list(_OPEN_BOARDS)):
         raise CardCreationRefused("a Factonio Card is created only on a board opened with open_board, which never "
                                   "creates a missing kanban.db")
-    if pause_hold:
-        return
-    refusal = gate_state(conn, workstream, resume_of, card)
+    refusal = gate_state(conn, workstream, resume_of, card, pause_hold)
     if refusal is not None:
         raise CardCreationRefused(refusal)
 

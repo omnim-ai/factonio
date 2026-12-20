@@ -34,8 +34,8 @@ from .pause import (
     work_cards,
     workstream_tasks,
 )
-from .pause_owner import (decision_why, pending_on_board, preflight, record_pause_once, refused, repo_slug,
-                          unknown_workstream)
+from .pause_owner import (archived_refusal, decision_why, pending_on_board, preflight, record_pause_once, refused,
+                          repo_slug, unknown_workstream)
 
 # --- pause -----------------------------------------------------------------------------------------------------------
 
@@ -98,8 +98,11 @@ def _locked_pause(conn: sqlite3.Connection, workstream: str, why: Optional[str],
     """`pause_workstream` under the board lock on the existing board ``conn``, which the pause entry records: its
     hold lives there only. While another board holds the pause, this one holds nothing; a Workstream that lives on
     another board is refused. Every Trail read comes before the hold, and the hold comes before the row, so a
-    dispatcher tick never starts a Card that was queued when the row committed."""
+    dispatcher tick never starts a Card that was queued when the row committed. Once the state is known, an archived
+    Workstream is refused before any hold."""
     state = read_state(conn, workstream)
+    if (archive := archived_refusal(conn, workstream)) is not None:
+        return archive
     row = state["decision"]
     tasks = workstream_tasks(conn, workstream)
     board = board_file(conn)

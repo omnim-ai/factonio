@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import sys
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Union
 
 from ..foundation.store_kanban import task_workstream
 from ..foundation.vocabulary import StateUnknown, canonical_or_legacy
@@ -27,6 +27,7 @@ from .absorption import (
     absorption_refusal,
     child_refusal,
     identity_refusal,
+    merge_is_head,
     names_change,
     parent_refusal,
 )
@@ -48,6 +49,8 @@ class ChildClosed(RuntimeError):
 
 
 _CHILD_ERRORS: tuple[type[BaseException], ...] = (*FORGE_ERRORS, sqlite3.Error, ParentNotActive, ChildClosed)
+# A registry, board or Trail read that fails after the parent's row is durable: no child is settled.
+_DISCOVERY_ERRORS: tuple[type[BaseException], ...] = (*FORGE_ERRORS, sqlite3.Error, StateUnknown)
 
 
 def _number(value: Any) -> Optional[int]:
@@ -55,9 +58,11 @@ def _number(value: Any) -> Optional[int]:
 
 
 def _build_change(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[tuple[str, int, str]]:
-    """``(repo, Change number, base branch)`` a Build Card recorded (handoff first, then its trusted header)."""
+    """``(repo, Change number, base branch)`` a Build Card recorded in structured fields only (handoff first, then its
+    trusted header, which supplies the repository and base but never a number): a Change reference in its title, body
+    or result is no record."""
     try:
-        handoff, _pr, target = recorded_target(task, runs)
+        handoff, _pr, target = recorded_target(task, runs, free_text=False)
     except (TypeError, ValueError):
         return None
     stamped_repo, stamped_base = card_stamps(task.get("body"))
@@ -77,10 +82,16 @@ def _run_records(runs: list[dict[str, Any]]) -> list[IdentityRecord]:
             for m in readable_handoffs(runs)]
 
 
-def _publications() -> list[dict[str, Any]]:
+def _publications(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every active publication row; `StateUnknown` when the Trail cannot be read, or when one row of the registered
+    ``entry`` (its slug or full repository, any letter case) recorded evidence that is not a JSON object: that claim
+    is unknown and cannot be narrowed to one Change, whatever its result or Workstream."""
     rows = active_publications()
     if rows is None:
         raise StateUnknown("the Decision Trail's publication records cannot be read")
+    scope = {str(entry.get(key) or "").strip().lower() for key in ("slug", "repo")} - {""}
+    if any(not r["evidence_readable"] and str(r.get("repo_slug") or "").strip().lower() in scope for r in rows):
+        raise StateUnknown(f"an active publication of {entry.get('repo')} recorded unreadable evidence")
     return rows
 
 
@@ -110,7 +121,7 @@ def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: 
     full_repo = str(entry["repo"])
     builds, runs = worker_builds()
     cards = [(b, r, _build_change(b, r)) for b in builds for r in [list(runs.get(b["id"]) or [])]]
-    publications = _publications()
+    publications = _publications(entry)
     found: dict[int, dict[str, str]] = {}
     for build, _runs, change in cards:
         if change is not None and change[0].lower() == full_repo.lower() and change[2] == head_branch:
@@ -140,9 +151,13 @@ def tracked_children(entry: Mapping[str, Any], parent_change: int, head_branch: 
     return {n: next(iter(by_ws.items())) for n, by_ws in found.items() if n != parent_change and settles(n)}
 
 
-def merge_in_head(entry: Mapping[str, Any], parent_change: int, merge_sha: str, head_sha: str) -> Optional[bool]:
-    """Whether ``merge_sha`` equals or is an ancestor of ``head_sha`` in the registered checkout (replacement refs
-    disabled; the parent head is fetched through its forge refspec when missing); ``None`` when unknown."""
+def merge_in_head(entry: Mapping[str, Any], parent_change: int, merge_sha: Any, head_sha: Any) -> Optional[bool]:
+    """Whether ``merge_sha`` equals ``head_sha`` (both valid full commit ids, `absorption.merge_is_head`: no Git
+    lookup) or is its ancestor in the registered checkout (replacement refs disabled; the parent head is fetched
+    through its forge refspec when missing); ``None`` when unknown."""
+    same = merge_is_head(merge_sha, head_sha)
+    if same is not False:
+        return same
     cwd = entry_checkout(entry)
     if cwd is None:
         return None
@@ -198,46 +213,62 @@ def parent_landing(change_id: Any, res: Mapping[str, Any], repo: Any = None) -> 
         change_id=change_id, head_branch=res.get("head_branch"), head_sha=res.get("head_sha"),
         base_branch=res.get("base_branch"), default_branch=res.get("default_branch"), merged_at=res.get("merged_at"),
         verified_head_sha=res.get("verified_head_sha"), repo=repo, head_repository=res.get("head_repository"),
-        is_cross_repository=res.get("is_cross_repository"),
+        is_cross_repository=res.get("is_cross_repository"), merged_base_branch=res.get("merged_base_branch"),
+        merge_commit_sha=res.get("merge_commit_sha"),
     )
 
 
 def _settle_one(entry: Mapping[str, Any], repo_spec: str, parent_row: Mapping[str, Any], parent: ParentLanding,
-                res: Mapping[str, Any], number: int, tracked: tuple[str, str], actor: str) -> Optional[dict[str, Any]]:
+                number: int, tracked: tuple[str, str], actor: str) -> Optional[dict[str, Any]]:
     full_repo = str(entry["repo"])
     merge = repo_forge(entry).inspect_merge(repo_identity(entry), number)
     if child_refusal(parent, merge) is not None:
         return None
-    ancestry = merge_in_head(entry, int(parent.change_id), str(merge.merge_sha), str(parent.head_sha))
+    ancestry = merge_in_head(entry, int(parent.change_id), merge.merge_sha, parent.head_sha)
     if absorption_refusal(parent, merge, ancestry) is not None:
         return None
-    row, status = record_absorbed(repo_spec, full_repo, parent_row, parent, res.get("landed_sha"), merge,
+    row, status = record_absorbed(repo_spec, full_repo, parent_row, parent, parent.merge_commit_sha, merge,
                                   workstream=tracked[0], card_id=tracked[1], actor=actor)
     return {"change_id": number, "decision_id": row.get("id"), "status": status}
 
 
-def settle_absorbed_children(entry: Optional[Mapping[str, Any]], repo_spec: str, change_id: Any, res: dict[str, Any],
+EntryLookup = Union[Optional[Mapping[str, Any]], Callable[[], Optional[Mapping[str, Any]]]]
+
+
+def _discover(entry: EntryLookup, change_id: Any, res: Mapping[str, Any]
+              ) -> Optional[tuple[Mapping[str, Any], ParentLanding, dict[int, tuple[str, str]]]]:
+    """``(registered entry, parent landing, tracked children)`` to settle, else ``None``. ``entry`` may be the registry
+    lookup itself, so that lookup runs inside the caller's failure boundary."""
+    found = entry() if callable(entry) else entry
+    if found is None or repo_forge_id(found) not in _REMOTE_FORGES:
+        return None
+    parent = parent_landing(change_id, res, found.get("repo"))
+    if parent_refusal(parent) is not None:
+        return None
+    return found, parent, tracked_children(found, int(change_id), str(parent.head_branch))
+
+
+def settle_absorbed_children(entry: EntryLookup, repo_spec: str, change_id: Any, res: dict[str, Any],
                              parent_row: Optional[Mapping[str, Any]], *, actor: str) -> None:
-    """After ``change_id``'s (of the registered ``entry``) merged ``land_change`` row (``parent_row``) is durable: settle each tracked direct child
-    the forge merged into its head branch and whose merge commit is in the exact verified head it landed
-    (`absorption.absorption_refusal`); ``res["absorbed_changes"]`` lists them. Every failure is logged and leaves that
-    child unsettled; the parent's landing and ``res`` status never change."""
+    """After ``change_id``'s merged ``land_change`` row (``parent_row``) of the registered ``entry`` (or the lookup
+    returning it) is durable: settle each tracked direct child the forge merged into its head branch and whose merge
+    commit is in the exact verified head it landed (`absorption.absorption_refusal`); ``res["absorbed_changes"]``
+    lists them. A registry or discovery failure settles no child, a child's own failure only that child; each is
+    logged, and the parent's landing and ``res`` status never change."""
     if not res.get("merged") or not isinstance(parent_row, Mapping) or parent_row.get("result") != "merged":
         return
-    if entry is None or repo_forge_id(entry) not in _REMOTE_FORGES:
-        return
-    parent = parent_landing(change_id, res, entry.get("repo"))
-    if parent_refusal(parent) is not None:
-        return
     try:
-        children = tracked_children(entry, int(change_id), str(parent.head_branch))
-    except (StateUnknown, sqlite3.Error, OSError) as exc:
+        discovered = _discover(entry, change_id, res)
+    except _DISCOVERY_ERRORS as exc:
         logger.warning("factonio: absorbed-stack lookup for #%s skipped: %s", change_id, exc)
         return
+    if discovered is None:
+        return
+    found, parent, children = discovered
     settled = []
     for number, tracked in sorted(children.items()):
         try:
-            outcome = _settle_one(entry, repo_spec, parent_row, parent, res, number, tracked, actor)
+            outcome = _settle_one(found, repo_spec, parent_row, parent, number, tracked, actor)
         except _CHILD_ERRORS as exc:
             logger.warning("factonio: absorbed Change #%s left unsettled: %s", number, exc)
             continue

@@ -5,12 +5,11 @@ failure policy.
 
 from __future__ import annotations
 
-import json
 from typing import Any, Mapping, Optional
 
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro
 from ..foundation.vocabulary import WORKER_PROFILE
-from ..verification.panel import card_targets, parse_json_dict
+from ..verification.panel import card_targets, parse_json_dict, parse_json_object_or_none
 from ..verification.pause import build_handoff, build_target, card_phase
 
 
@@ -44,19 +43,15 @@ def readable_handoffs(runs: list[dict[str, Any]]) -> list[Optional[dict[str, Any
 def _handoff(raw: Any) -> Optional[dict[str, Any]]:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}
-    if isinstance(raw, dict):
-        return raw
-    try:
-        parsed = json.loads(raw) if isinstance(raw, str) else None
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+    return parse_json_object_or_none(raw)
 
 
-def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]]
+def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]], *, free_text: bool = True
                     ) -> tuple[Mapping[str, Any], Optional[dict[str, Any]], dict[str, Any]]:
     """``(newest handoff, Change reference, target)`` a Build Card recorded (`build_handoff`, `card_targets`,
-    `build_target`); `TypeError` / `ValueError` when its recorded target cannot be parsed."""
+    `build_target`); `TypeError` / `ValueError` when its recorded target cannot be parsed. Without ``free_text`` only
+    structured records count: a Change reference in the Card's title, body or result is never read, while its
+    header still stamps a local target."""
     handoff = build_handoff(run_handoffs(runs))
-    pr, local = card_targets(dict(task), runs)
+    pr, local = card_targets(dict(task), runs) if free_text else card_targets({}, runs, header=task.get("body"))
     return handoff, pr, build_target(pr, local, handoff)
