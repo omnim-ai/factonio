@@ -1044,7 +1044,7 @@ class TestSharedResources(unittest.TestCase):
                              [("t_gone", "", "", 1), ("t_p", "[redacted]", "ws-p", 1)])
 
     def test_an_unusable_store_is_unavailable_not_idle(self):
-        from factonio.harness.runtime_parts.resource_store import ResourceStoreError, Reservation, live_rows
+        from factonio.harness.runtime_parts.resource_store import ResourceStoreError, Reservation, live_rows, plugin_dir
 
         for kind in STORE_BREAKS:
             with self.subTest(kind=kind), _home() as (home, client, _):
@@ -1060,6 +1060,7 @@ class TestSharedResources(unittest.TestCase):
                     live_rows()
                 with self.assertRaises(ResourceStoreError):
                     Reservation({"browser": 1}, "e2e", "web")
+                self.assertEqual(list((plugin_dir() / "resource-holds").glob("*.lock")), [])  # a failed claim leaves none
         with _home() as (home, client, _):  # only an absent store is idle
             _write_settings(home, {"resources": {"browser": 1}})
             self.assertEqual(client.get(f"{API}/v2/resources").json()["items"][0]["slots"], [{"label": "0", "holder": None}])
