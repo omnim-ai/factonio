@@ -15,7 +15,7 @@ license: MIT
 
 - The Repository is registered (`hermes factonio add owner/repo`) and the worker profile is initialized (`hermes factonio init`).
 - **Forge:** `github` (`gh`), `gitlab` (`glab`) or `local` (no remote; `change_id=<branch>`).
-- Details: [workflow-reference.md](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
+- Details: [reference](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
 
 ## Workflow
 
@@ -33,7 +33,7 @@ license: MIT
 
 ### 2. Optional Design (UI Work)
 
-When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`, call `factonio_spawn_design(repo, workstream, title=..., brief=..., parents=[define_task_id])`; `brief` states outcomes. UI Units wait on Design (and approval if `ask`); its recorded decision or wake resumes only those Units; log `design_approved` only for chat approval.
+When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`, call `factonio_spawn_design(repo, workstream, title=..., brief=..., parents=[define_task_id])`; `brief` states outcomes. UI Units wait on Design (and approval if `ask`), resumed only by its recorded decision or wake; log `design_approved` only for chat approval.
 
 ### 3. Fan-Out Build
 
