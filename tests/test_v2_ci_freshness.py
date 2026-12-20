@@ -380,8 +380,21 @@ class _SyntheticStore:
             stack.enter_context(mock.patch("factonio.config.config.list_repos", return_value=self.REGISTRY))
             stack.enter_context(mock.patch("factonio.repos.inspect_pr_gate", boom))
             yield _Reads()
-            self.untouched = not any((home / name).exists() for name in ("kanban.db", "trail.db", "gate_snapshots"))
+            self.persisted = sorted(str(path.relative_to(home)) for path in self.stores(home) if os.path.lexists(path))
         boom.assert_not_called()
+
+    @staticmethod
+    def stores(home: Path) -> set[Path]:
+        """The active home's canonical store locations, each inside ``home``: its `kanban.db`, the board Factonio
+        resolves (Hermes ``kanban_db_path``), `trail.db` and the gate snapshot directory."""
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.trail.gate_snapshots import gate_snapshots_dir
+        from factonio.trail.store import trail_db_path
+
+        paths = {home / "kanban.db", resolve_kanban_db_path(), trail_db_path(), gate_snapshots_dir()}
+        outside = [str(path) for path in paths if not path.resolve().is_relative_to(home.resolve())]
+        assert not outside, f"store locations outside the isolated home: {outside}"
+        return paths
 
 
 class TestTwoChangeSyntheticReads(TestTwoChangeWarmReads):
@@ -396,7 +409,7 @@ class TestTwoChangeSyntheticReads(TestTwoChangeWarmReads):
         self.store = _SyntheticStore(build_at)
         with self.store.serving():
             yield
-        self.assertTrue(self.store.untouched, "a synthetic read persisted a store")
+        self.assertEqual(self.store.persisted, [], "a synthetic read persisted a store")
 
     def _capture(self, at: datetime, checks: Optional[list[dict[str, Any]]] = None, *, ok: bool = True,
                  change_id: int = 7, **_: Any) -> None:
@@ -411,6 +424,34 @@ class TestTwoChangeSyntheticReads(TestTwoChangeWarmReads):
             self.assertEqual(unit["ci_freshness"], served("missing", None, T0 - timedelta(minutes=1)))  # no snapshot of #8
             self.assertEqual([a["endpoint"] for a in unit["actions"] if a["kind"] == "refresh_gate"],
                              ["/changes/acme-sample/8/refresh-gate"])
+
+    def test_a_store_written_during_the_exercise_fails_it(self) -> None:
+        """Negative controls: the board, `trail.db` or a gate snapshot written during an otherwise clean exercise
+        fails `_seeded` and is reported alone; it is created with plain I/O and Factonio's own writers, never a
+        fenced Kanban connection."""
+        import sqlite3
+        from contextlib import closing
+
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.trail.gate_snapshots import write_gate_snapshot
+
+        from tests._env import init_trail_store
+
+        def board() -> Path:
+            with closing(sqlite3.connect(resolve_kanban_db_path())) as conn:
+                conn.execute("CREATE TABLE tasks (id TEXT)")
+            return resolve_kanban_db_path()
+
+        writers = {"kanban.db": board, "plugin-data/factonio/trail.db": init_trail_store,
+                   "plugin-data/factonio/pr-gates": lambda: write_gate_snapshot(self.store.snapshots[7]).parent}
+        for name, write in writers.items():
+            with self.subTest(store=name):
+                with self.assertRaisesRegex(AssertionError, "a synthetic read persisted a store"):
+                    with self._seeded(changes=(7, 8)):
+                        self._capture(T0, RUNNING, change_id=7)
+                        self.assertEqual(_Reads().client.get(f"{API}/v2/workstreams/ws-ci").status_code, 200)
+                        self.assertTrue(write().exists())
+                self.assertEqual(self.store.persisted, [name])
 
 
 class TestScopedRefreshPersists(unittest.TestCase):
