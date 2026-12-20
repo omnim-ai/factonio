@@ -192,7 +192,7 @@ def get_repo_harness_approval(slug: str) -> Any:
 
 
 def approve_repo_harness(slug: str, payload: Any) -> Any:
-    if _config.is_worker_profile():
+    if _config.in_worker_context():
         raise validation.forbidden(_harness.approval.OWNER_ONLY_ERROR)
     body = validation.require_json_object(payload)
     validation.reject_unknown_keys(body, ("confirmed", "expected_digest", "revoke"))

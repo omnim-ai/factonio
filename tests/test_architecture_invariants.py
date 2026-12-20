@@ -246,9 +246,10 @@ class TestImportGraph(unittest.TestCase):
         allowed = {
             "foundation.vocabulary": set(),
             "foundation.git_cli": set(),
+            "foundation.sqlite_tx": set(),
             "foundation.validators": {"foundation.vocabulary"},
             "foundation.kanban_subscribe": set(),
-            "foundation.store_kanban": {"foundation.kanban_subscribe", "foundation.vocabulary"},
+            "foundation.store_kanban": {"foundation.kanban_subscribe", "foundation.sqlite_tx", "foundation.vocabulary"},
             "foundation.journey_contract": set(),
             "foundation.ports": {"foundation.journey_contract"},
             "foundation.registries": {"foundation.journey_contract", "foundation.ports", "foundation.validators",

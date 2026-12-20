@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -823,6 +824,23 @@ class TestStoreKanban(unittest.TestCase):
                 query_workstreams_cards(db, workstreams=["t1", None])  # type: ignore[list-item]
             with self.assertRaisesRegex(ValueError, "workstreams must be strings"):
                 query_workstreams_cards(db, workstreams=["t1", []])  # type: ignore[list-item]
+
+    def test_immediate_transaction_commits_or_rolls_back_and_reraises(self):
+        from factonio.foundation.sqlite_tx import immediate_transaction
+
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+            conn.execute("CREATE TABLE t (v)")
+            with immediate_transaction(conn) as same:
+                self.assertIs(same, conn)
+                self.assertTrue(conn.in_transaction)
+                conn.execute("INSERT INTO t VALUES (1)")
+            self.assertFalse(conn.in_transaction)
+            for exc in (RuntimeError, KeyboardInterrupt):
+                with self.subTest(exc=exc), self.assertRaises(exc), immediate_transaction(conn):
+                    conn.execute("INSERT INTO t VALUES (2)")
+                    raise exc
+                self.assertFalse(conn.in_transaction)
+            self.assertEqual(conn.execute("SELECT v FROM t").fetchall(), [(1,)])
 
     def test_table_columns_and_select_list(self):
         from factonio.foundation.store_kanban import select_list, table_columns

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
 from tests.test_harness_approval import _harness_repo, _register
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -881,6 +881,20 @@ class TestSharedResources(unittest.TestCase):
                 res = self._put(client, {"resources": {"browser": ["0", "1"]}, "confirmed": True})
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"))
             self.assertEqual((home / "config.yaml").read_bytes(), before)
+
+    def test_put_refuses_every_worker_origin_before_touching_settings(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1}})
+            before = (home / "config.yaml").read_bytes()
+            for kind in WORKER_ORIGINS:
+                with self.subTest(origin=kind), worker_origin(kind), \
+                        mock.patch.object(config, "read_plugin_settings_strict", side_effect=AssertionError("read")):
+                    res = self._put(client, {"resources": {"browser": ["0", "1"]}, "tab": True, "confirmed": True})
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"), res.text)
+            self.assertEqual((home / "config.yaml").read_bytes(), before)
+            res = self._put(client, {"resources": {"browser": ["0", "1"]}, "confirmed": True})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(config.load_settings(use_root=True)["resources"], {"browser": 2})
 
     def test_put_sets_the_resources_tab_alone_or_with_resources_in_one_write(self):
         with _home() as (home, client, _):

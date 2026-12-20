@@ -179,3 +179,17 @@ def write_spec(*workstreams: str) -> list[Path]:
         path.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- The fixture's change behaves.\n",
                         encoding="utf-8")
     return paths
+
+
+WORKER_ORIGINS = ("workspace", "ancestor")
+
+
+@contextlib.contextmanager
+def worker_origin(kind: str) -> Iterator[None]:
+    """A Kanban worker origin that `is_worker_profile` alone misses: ``workspace`` (only ``HERMES_KANBAN_WORKSPACE``
+    is set) or ``ancestor`` (a clean env under a worker-marked ancestor process)."""
+    env = {"HERMES_KANBAN_WORKSPACE": "/w"} if kind == "workspace" else {}
+    ancestors = [{"HERMES_KANBAN_TASK": "t_parent"}] if kind == "ancestor" else []
+    with mock.patch.dict(os.environ, env), mock.patch("factonio.config.config._ancestor_environs",
+                                                      return_value=ancestors):
+        yield
