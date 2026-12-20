@@ -52,6 +52,7 @@ from .pr_gate import (
     enqueue_gate_hold,
     inspect_forge_gate,
     inspect_pr_gate,
+    inspect_stack_gate as inspect_forge_stack_gate,
     record_change_gate,
     record_gate_row,
     split_conclusions,
@@ -632,6 +633,13 @@ def inspect_change_gate(
     if record_trail:
         record_change_gate(repo_spec, cid, gate, workstream=workstream, card_id=card_id, actor=actor)
     return gate
+
+
+def inspect_stack_gate(repo_spec: str, pr_numbers: Any, **kwargs: Any) -> dict[str, Any]:
+    """The public stack gate (`pr_gate.inspect_stack_gate`), each PR behind its Verify barrier like `change_gate`."""
+    entry = get_repo(repo_spec)
+    return inspect_forge_stack_gate(repo_spec, pr_numbers, gate_overlay=lambda gate: with_verify_barrier(gate, entry),
+                                    **kwargs)
 
 
 def _refusal(res: dict[str, Any], error: str, *, refused: bool = True) -> dict[str, Any]:

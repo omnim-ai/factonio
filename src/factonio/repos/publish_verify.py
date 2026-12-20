@@ -60,12 +60,8 @@ from ..foundation.vocabulary import (
 )
 from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuity
 from ..verification.land_gate import VerifyOutcome
-from ..verification.verify_rounds import (
-    combine_tier_outcomes,
-    deciding_rounds,
-    malformed_round_outcome,
-    round_tier,
-)
+from ..verification.round_outcome import combine_tier_outcomes, malformed_round_outcome
+from ..verification.verify_rounds import deciding_rounds, round_tier
 
 
 TaskRuns = Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]

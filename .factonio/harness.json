@@ -115,7 +115,9 @@
         "src/factonio/verification/retry_assessment.py",
         "src/factonio/verification/retry_wake_notice.py",
         "src/factonio/verification/review_correction.py",
-        "src/factonio/verification/use_cases.py"
+        "src/factonio/verification/use_cases.py",
+        "src/factonio/verification/round_outcome.py",
+        "src/factonio/verification/verify_rounds.py"
       ],
       "commands": [
         "PYTHONPATH=src python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v",

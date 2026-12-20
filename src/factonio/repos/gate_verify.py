@@ -9,7 +9,7 @@ from typing import Any, Mapping, Optional
 
 from ..foundation.validators import is_full_sha
 from ..verification.land_gate import VerifyOutcome, held_refusal
-from ..verification.verify_rounds import failing_set_label
+from ..verification.round_outcome import failing_set_label
 from .forge import entry_checkout
 from .publish_verify import branch_countersign_gate, journey_receipt_refusal, verify_gate
 

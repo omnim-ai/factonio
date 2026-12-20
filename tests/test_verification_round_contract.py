@@ -93,7 +93,8 @@ class _Stores(unittest.TestCase):
 class TestRoundOrder(_Stores):
     def test_pure_tier_selection_and_combination(self) -> None:
         from factonio.verification.land_gate import VerifyOutcome
-        from factonio.verification.verify_rounds import combine_tier_outcomes, deciding_rounds, round_tier
+        from factonio.verification.round_outcome import combine_tier_outcomes
+        from factonio.verification.verify_rounds import deciding_rounds, round_tier
 
         def row(rid: str, head: Optional[str], **ev: Any) -> dict[str, Any]:
             return {"id": rid, "evidence": {"head_sha": head, **ev}}
