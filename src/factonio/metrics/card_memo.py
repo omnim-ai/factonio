@@ -20,7 +20,7 @@ from .workstream_summary.core import barrier_str
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
 # `orchestrator.build.stack_sections`'s ``- Stack parent Change: `owner/repo#N` `` (the same `#` on every forge).
 _STACK_PARENT_PREFIX = "- Stack parent Change:"
-_STACK_PARENT_RE = re.compile(r"- Stack parent Change: `([^`\s#]+)#([1-9][0-9]{0,9})`[ \t]*")
+_STACK_PARENT_RE = re.compile(r"- Stack parent Change: `([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})`[ \t]*")
 # ``(kind, card or run id)`` -> parse result of one read.
 CardMemo = dict[tuple[str, Any], Any]
 
@@ -43,15 +43,20 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
     return header if body.startswith(header) else None
 
 
-def header_stamps(header: str) -> dict[str, Any]:
-    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``), its one ``- Repository:`` stamp
-    (``repo_stamp``; none or several: ``None``) and its one valid ``- Stack parent Change:`` stamp (``stack_parent``
-    ``{repo, number}``; none, several, malformed or barrier-tainted: ``None``)."""
+def header_stamps(header: str) -> dict[str, Optional[str]]:
+    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``) and its one ``- Repository:`` stamp
+    (``repo_stamp``; none or several: ``None``)."""
+    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE)}
+
+
+def _stack_parent(header: str) -> Optional[dict[str, Any]]:
+    """The header's one valid ``- Stack parent Change:`` stamp as ``{repo, number}``; none, several, malformed (not
+    ``owner/repo#N``) or barrier-tainted: ``None``. Internal to the `/v2` stack reason (`build_stamps`), never on a
+    card row: it is unvalidated worker-visible text until `card_repos.stack_parent_targets` binds it to the registry."""
     lines = [line for line in header.split("\n") if line.startswith(_STACK_PARENT_PREFIX)]
     stack = _STACK_PARENT_RE.fullmatch(lines[0]) if len(lines) == 1 else None
-    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE),
-            "stack_parent": {"repo": stack.group(1), "number": int(stack.group(2))}
-            if stack is not None and barrier_str(stack.group(1)) else None}
+    return {"repo": stack.group(1), "number": int(stack.group(2))} \
+        if stack is not None and barrier_str(stack.group(1)) else None
 
 
 def _stamped_once(header: str, *patterns: Pattern[str]) -> Optional[str]:
@@ -62,9 +67,9 @@ def _stamped_once(header: str, *patterns: Pattern[str]) -> Optional[str]:
 
 def build_stamps(rows: Iterable[Mapping[str, Any]], seq: Mapping[str, int]) -> list[dict[str, Any]]:
     """Each Build Card of ``rows`` (a Workstream's archival-inclusive snapshot) as the narrow facts retirement reads:
-    ``id``, ``created_at``, its board order ``seq``, ``status`` and the trusted header's ``unit`` and ``repo_stamp``,
-    each ``None`` unless the header stamps it exactly once and validly (a missing, repeated or conflicting stamp
-    identifies nothing). A row's memoized ``header`` (`with_units`) is read instead of cutting its body again."""
+    ``id``, ``created_at``, its board order ``seq``, ``status`` and the trusted header's ``unit``, ``repo_stamp`` and
+    ``stack_parent`` (`_stack_parent`), each ``None`` unless the header stamps it exactly once and validly (a missing,
+    repeated or conflicting stamp identifies nothing). A row's memoized ``header`` (`with_units`) is read instead of cutting its body again."""
     out = []
     for row in rows:
         if classify_phase(dict(row)) != "build":
@@ -73,7 +78,8 @@ def build_stamps(rows: Iterable[Mapping[str, Any]], seq: Mapping[str, int]) -> l
         header = header if isinstance(header, str) else card_header_block(row.get("body"))
         unit = unit_slug_anywhere(header) if _stamped_once(header, UNIT_STAMP_RE, UNIT_BARE_RE) is not None else None
         out.append({"id": cid, "created_at": row.get("created_at"), "seq": seq.get(cid), "status": row.get("status"),
-                    "unit": unit, "repo_stamp": _stamped_once(header, REPO_LINE_RE)})
+                    "unit": unit, "repo_stamp": _stamped_once(header, REPO_LINE_RE),
+                    "stack_parent": _stack_parent(header)})
     return out
 
 

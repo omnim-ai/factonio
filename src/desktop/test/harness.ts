@@ -7,7 +7,7 @@
 // `renderDirty()` re-invokes only components whose state changed (and their subtrees), reusing the
 // cached output of clean ancestors, so tests can assert which components a state update re-renders.
 // Every mount's effect cleanups run when its test (or describe / file) ends: no leaked intervals.
-import { afterAll, mock } from 'bun:test'
+import { afterAll, expect, mock } from 'bun:test'
 import type { PluginContext, PluginContribution, PluginRestOptions, QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 
 export type Props = Record<string, unknown>
@@ -616,4 +616,12 @@ export function mountPage(tab: string, opts: MountOptions = {}): Mounted {
   const m = mountArea('page', opts)
   setLocation(`#/factonio?tab=${tab}`)
   return m
+}
+
+/** Activates the served stack parent reference in `node`: the host opens exactly `url` (pushed to `opened`) and the
+ *  page navigation count stays `navigations` (default: unchanged), so the child never opens instead. */
+export async function expectParentChange(node: HostNode, opened: string[], url: string, navigations = env.navigations.length): Promise<void> {
+  fire(find(node, byAttr('data-action', 'open-parent-change')))
+  await Promise.resolve(); await Promise.resolve()
+  expect([opened, env.navigations.length]).toEqual([[url], navigations])
 }

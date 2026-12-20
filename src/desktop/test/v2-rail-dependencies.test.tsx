@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, must, normText } from './harness'
+import { byAttr, env, expectParentChange, find, findAll, fire, get, hasCls, makeStorage, mountArea, must, normText } from './harness'
 
 const { STYLES } = await import('../styles/styles')
 
@@ -246,9 +246,7 @@ describe('rail Unit dependencies', () => {
       fire(find(card(section(m.render()), 'pr:570'), byAttr('data-action', 'why')))
       const why = must(lines(section(m.render()), 'pr:570')).node
       expect([normText(get(why, hasCls('fc2-dep-why'))).replace('#568 ,', '#568,'), controls(why).slice(0, plan === null ? undefined : wanted.length)]).toEqual([STACKED, wanted]) // then plan parents
-      fire(find(why, byAttr('data-action', 'open-parent-change')))
-      await Promise.resolve(); await Promise.resolve()
-      expect([opened, env.navigations.length]).toEqual([[PR], 0])
+      await expectParentChange(why, opened, PR, 0)
       if (key !== null) {
         fire(find(must(lines(section(m.render()), 'pr:570')).node, byAttr('data-action', 'go-unit')))
         m.render()

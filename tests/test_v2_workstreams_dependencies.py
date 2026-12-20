@@ -595,13 +595,13 @@ def _stack_body(unit: str, stamp: Optional[str]) -> str:
 
 
 def _task(conn: Any, title: str, body: str, at: float, done: bool, number: int, skill: str = "build",
-          parents: tuple[str, ...] = (), verdict: Optional[str] = None) -> str:
+          parents: tuple[str, ...] = (), verdict: Optional[str] = None, tenant: str = "ws-st") -> str:
     from unittest import mock
 
     from hermes_cli import kanban_db
 
     with mock.patch("time.time", return_value=at):
-        cid = kanban_db.create_task(conn, title=title, body=body, assignee="factonio", tenant="ws-st",
+        cid = kanban_db.create_task(conn, title=title, body=body, assignee="factonio", tenant=tenant,
                                     skills=[f"factonio:{skill}"], initial_status="running", parents=parents)
         if done:
             meta = {"repo": "acme/sample", "pr_number": number, "head_sha": STACK_HEAD, **({"verdict": verdict} if verdict else {})}
@@ -643,14 +643,14 @@ def _stacked(stamp: Optional[str] = "acme/sample#7", *, parent_card: bool = True
 
 
 def _observe(change: int = 7, *, state: str = "OPEN", ok: bool = True, at: float = STACK_T0 + 60,
-             forge: str = "github") -> None:
+             forge: str = "github", head: str = STACK_HEAD, checks: tuple[str, ...] = ()) -> None:
     from datetime import datetime, timezone
 
     from factonio.trail.gate_snapshots import capture_gate_snapshot
 
     url = f"https://github.com/acme/sample/pull/{change}"
-    gate = {"ok": True, "repo": "acme/sample", "url": url, "state": state, "head_sha": STACK_HEAD,
-            "head_rollup_state": "SUCCESS", "check_details": []} if ok else \
+    gate = {"ok": True, "repo": "acme/sample", "url": url, "state": state, "head_sha": head,
+            "head_rollup_state": "SUCCESS", "check_details": [{"name": "ci", "status": c} for c in checks]} if ok else \
         {"ok": False, "repo": "acme/sample", "error": "HTTP 502 bad gateway"}
     assert capture_gate_snapshot(gate, repo_slug="acme-sample", forge=forge, change_id=change, url=url,
                                  now=datetime.fromtimestamp(at, timezone.utc))
@@ -766,6 +766,123 @@ class TestStackParentRoutes(unittest.TestCase):
         self.assertEqual((stacked[0], plain[0]), ("stack_parent", "verify_not_started"))
         self.assertEqual(stacked[1:], plain[1:])
         self.assertNotIn(("acme-sample", 7), stacked[4])
+
+
+def _sibling_stack(conn: Any, title: str, at: float, tenant: str, number: Optional[int]) -> str:
+    """Another Build stacked on ``acme/sample#7`` on ``tenant``: finished as Change ``number``, else still running."""
+    return _task(conn, f"[build] {title}", _stack_body(title.lower(), "acme/sample#7"), at, number is not None,
+                 number or 0, tenant=tenant)
+
+
+def _reasons(client: Any, now: float = STACK_T0 + 61, cold: bool = True) -> dict[str, dict[str, Any]]:
+    """Each Workstream's Unit title -> ``(key, queue_reason)``, equal in a joint global list read and in each detail
+    read (alone and cold unless ``cold`` is false)."""
+    from unittest import mock
+
+    out: dict[str, dict[str, Any]] = {}
+    with mock.patch("factonio.projections.ci_freshness.now_ms", return_value=int(now * 1000)):
+        if cold:
+            ws.memo.clear()
+        listing = client.get(f"{API}/v2/workstreams", params={"scope": "global"}).json()["workstreams"]
+        for name in ("ws-st", "ws-other"):
+            if cold:
+                ws.memo.clear()
+            detail = client.get(f"{API}/v2/workstreams/{name}").json()
+            summary = next(w for w in listing if w["workstream"] == name)
+            out[name] = {u["title"]: (u["key"], u["queue_reason"]) for u in detail["units"]}
+            assert out[name] == {u["title"]: (u["key"], u["queue_reason"]) for u in summary["units"]}, (name, summary)
+    return out
+
+
+class TestStackParentRetry1(unittest.TestCase):
+    def _two_workstreams(self) -> Any:
+        stack = _stacked()
+        home, client = stack.__enter__()
+        self.addCleanup(stack.__exit__, None, None, None)
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing(db_path=home / "kanban.db") as conn:
+            _sibling_stack(conn, "Other", STACK_T0 + 4, "ws-other", 9)
+        return home, client
+
+    def test_stack_parent_one_observation_reads_alike_in_every_projection_scope(self):
+        _, client = self._two_workstreams()
+        _observe()
+        for cold in (True, False):
+            with self.subTest(cold=cold):
+                found = _reasons(client, cold=cold)
+                parent_key, child = found["ws-st"]["Parent"][0], found["ws-st"]["Child"][1]
+                other = found["ws-other"]["Other"][1]
+                self.assertEqual(child, {"kind": "stack_parent", "sentence": _stack_sentence("#7"), "on": [], "parent": {
+                    "ref": "#7", "url": "https://github.com/acme/sample/pull/7", "unit_key": parent_key}})
+                self.assertEqual(other, {**child, "parent": {**child["parent"], "unit_key": None}})  # never another Workstream's card
+
+    def test_stack_parent_deadline_is_the_same_on_every_workstream(self):
+        for head in (STACK_HEAD, "b" * 40):
+            with self.subTest(head=head):
+                _, client = self._two_workstreams()
+                _observe(head=head, checks=("pass",))
+                for now, want in ((STACK_T0 + 84, "stack_parent"), (STACK_T0 + 90, "verify_not_started")):
+                    found = _reasons(client, now)
+                    self.assertEqual([found[w][t][1]["kind"] for w, t in (("ws-st", "Child"), ("ws-other", "Other"))],
+                                     [want] * 2, now)
+
+    def test_stack_parent_a_sibling_on_the_same_parent_never_owns_it(self):
+        for parent_card in (False, True):
+            with self.subTest(parent_card=parent_card), _stacked(parent_card=parent_card) as (home, client):
+                from hermes_cli.kanban_db_connect import connect_closing
+
+                with connect_closing(db_path=home / "kanban.db") as conn:
+                    _sibling_stack(conn, "Sibling", STACK_T0 + 4, "ws-st", None)  # still building: no handoff
+                _observe()
+                reason, detail = _stack_reads(client)
+                titles = {u["key"]: u["title"] for u in detail["units"]}
+                self.assertEqual(reason["kind"], "stack_parent")
+                self.assertEqual(titles.get(reason["parent"]["unit_key"]), "Parent" if parent_card else None, reason)
+                if not parent_card:
+                    self.assertIsNone(reason["parent"]["unit_key"])
+
+    def test_stack_parent_a_conflicting_build_repository_vetoes_the_stamp(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.repos import add_repo
+
+        for conflict in (None, "pr", "local"):
+            with self.subTest(conflict=conflict), _stacked(parent_card=False) as (home, client):
+                other = home / "dev" / "other"
+                (other / ".git").mkdir(parents=True)
+                add_repo("acme/other", local_path=str(other), clone=False, inspect_remote=False)
+                _observe()
+                with connect_closing(db_path=home / "kanban.db") as conn:
+                    for run_id, raw in conn.execute("SELECT id, metadata FROM task_runs").fetchall():
+                        meta = json.loads(raw)
+                        if conflict and meta.get("pr_number") == 8:
+                            meta["repo"] = "acme/other"
+                            if conflict == "local":
+                                meta.pop("pr_number")
+                                meta.update(branch="child", base_branch="main")
+                            conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?", (json.dumps(meta), run_id))
+                    conn.commit()
+                ws.memo.clear()
+                reason, detail = _stack_reads(client)
+                self.assertEqual(reason["kind"], "verify_not_started" if conflict else "stack_parent")
+                if conflict:
+                    self.assertEqual(reason, ORDINARY)
+                    self.assertNotIn("acme/sample/pull/7", json.dumps(detail))
+
+    def test_stack_parent_stamp_never_reaches_the_cards_response(self):
+        for stamp in ("acme/sample#7", "/home/u/.hermes/profiles/x#7", "acme-sample#7"):
+            with self.subTest(stamp=stamp), _stacked(stamp) as (_, client):
+                _observe()
+                for params in ({"workstream": "ws-st"}, {}):
+                    response = client.get(f"{API}/cards", params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    cards = response.json()["cards"]
+                    self.assertTrue(cards)
+                    self.assertFalse([c for c in cards if "stack_parent" in c], params)
+                    self.assertNotIn(stamp, response.text)
+                want = "stack_parent" if stamp == "acme/sample#7" else "verify_not_started"
+                self.assertEqual(_stack_reads(client)[0]["kind"], want)  # shape-checked before serving
 
 
 class TestStackParentContract(unittest.TestCase):

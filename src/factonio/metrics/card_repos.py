@@ -321,17 +321,23 @@ def _remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, st
     (local-forge, local-only and unreadable entries are left out)."""
     index: dict[str, tuple[str, str, str]] = {}
     for slug, info in repos.items():
-        if not isinstance(info, Mapping) or not isinstance(info.get("repo"), str) or is_local_only_entry(info):
-            continue
-        try:
-            forge = resolve_repo_forge_id(info)
-        except ValueError:
-            continue
-        if forge in _GATE_FORGES:
-            hit = (str(info.get("slug") or slug), forge, info["repo"].strip())
-            index[info["repo"].strip().lower()] = hit
+        hit = _remote_gate_identity(slug, info)
+        if hit is not None:
+            index[hit[2].lower()] = hit
             index.setdefault(str(slug).lower(), hit)
     return index
+
+
+def _remote_gate_identity(key: Any, info: Any) -> Optional[tuple[str, str, str]]:
+    """``(slug, forge, owner/repo)`` of registry entry ``key`` on a numbered forge (GitHub / GitLab); a local-forge,
+    local-only or unreadable entry: ``None``."""
+    if not isinstance(info, Mapping) or not isinstance(info.get("repo"), str) or is_local_only_entry(info):
+        return None
+    try:
+        forge = resolve_repo_forge_id(info)
+    except ValueError:
+        return None
+    return (str(info.get("slug") or key), forge, info["repo"].strip()) if forge in _GATE_FORGES else None
 
 
 def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -363,34 +369,33 @@ def open_gate_targets(entry: Mapping[str, Any], targets: Iterable[Mapping[str, A
     return [{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged} for t in targets]
 
 
-def stack_parent_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Build Card id -> the `change_gate_targets` target (plus its registry ``entry`` key) of its header's stack parent
-    Change (`card_memo.header_stamps` ``stack_parent``): only when the stamp and the Build's own ``- Repository:``
-    stamp name the same one registered GitHub / GitLab repository (none or several: ambiguous) and the parent is not
-    the Build's own Change. Pure: the stamp is the only proof; branch names, mentions and plan edges never are."""
-    owners: dict[str, list[str]] = {}
-    for key, info in repos.items():
-        if isinstance(info, Mapping) and isinstance(info.get("repo"), str) and not is_local_only_entry(info):
-            owners.setdefault(info["repo"].strip().lower(), []).append(str(key))
+def stack_parent_targets(cards: Iterable[Mapping[str, Any]], stamps: Mapping[str, Any], repos: Mapping[str, Any]
+                         ) -> dict[str, dict[str, Any]]:
+    """Build Card id -> the `change_gate_targets` target (plus its registry ``entry`` key) of its stack parent Change
+    (``stamps``: card id -> `card_memo.build_stamps` ``stack_parent``): only when the stamp, the Build's own
+    ``- Repository:`` stamp and its ``pr`` / ``local_target`` repository (when set) all name the same one registered
+    GitHub / GitLab repository (none, several or another: ambiguous) and the parent is not the Build's own Change.
+    Pure: the stamp is the only proof; branch names, mentions and plan edges never are."""
+    def entries(name: Any) -> list[str]:  # registry keys a repository name (``owner/repo`` or slug) resolves to
+        want = name.strip().lower() if isinstance(name, str) else None
+        return [str(k) for k, info in repos.items() if want and isinstance(info, Mapping) and want in (
+            str(k).lower(), str(info.get("repo") or "").strip().lower())]
+
     out: dict[str, dict[str, Any]] = {}
     for card in cards:
-        stamp, own = card.get("stack_parent"), card.get("repo_stamp")
-        if card.get("phase") != "build" or not isinstance(stamp, Mapping) or not isinstance(own, str):
+        stamp = stamps.get(str(card.get("id")))
+        if card.get("phase") != "build" or not isinstance(stamp, Mapping):
             continue
-        keys, number = owners.get(str(stamp.get("repo")).strip().lower(), []), positive_int(stamp.get("number"))
-        info = repos[keys[0]] if len(keys) == 1 and owners.get(own.strip().lower()) == keys else None
-        try:
-            forge = resolve_repo_forge_id(info) if number is not None and info is not None else None
-        except ValueError:
-            forge = None
-        if forge not in _GATE_FORGES or info is None:
-            continue
-        slug, full, pr = str(info.get("slug") or keys[0]), info["repo"].strip(), card.get("pr")
-        if isinstance(pr, Mapping) and positive_int(pr.get("number")) == number \
-                and str(pr.get("repo") or "").strip().lower() in (full.lower(), slug.lower()):
-            continue  # a self-link proves nothing
-        out[str(card.get("id"))] = {"forge": forge, "repo": full, "repo_slug": slug, "change_id": number,
-                                    "head_sha": None, "entry": keys[0]}
+        keys, number = entries(stamp.get("repo")), positive_int(stamp.get("number"))
+        named = [card.get("repo_stamp"), *(t.get("repo") for t in (card.get("pr"), card.get("local_target"))
+                                           if isinstance(t, Mapping))]
+        hit = _remote_gate_identity(keys[0], repos[keys[0]]) if len(keys) == 1 and number is not None \
+            and all(entries(name) == keys for name in named) else None
+        pr = card.get("pr")
+        if hit is None or (isinstance(pr, Mapping) and positive_int(pr.get("number")) == number):
+            continue  # ambiguous or conflicting identity, or a self-link: proves nothing
+        out[str(card.get("id"))] = {"forge": hit[1], "repo": hit[2], "repo_slug": hit[0], "change_id": number,
+                                    "entry": keys[0]}
     return out
 
 

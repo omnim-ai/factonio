@@ -283,11 +283,14 @@ def attach(detail: Mapping[str, Any], spec_text: Any, units: Sequence[Sequence[C
 
 def _parent_unit(index: int, target: Mapping[str, Any], unit_rows: Sequence[Mapping[str, Any]]) -> Optional[list[int]]:
     """The other Units whose own remote Change is ``target`` (canonical Repository and number, never a title or a
-    number alone); ``None`` when one of them has landed (a known landing beats any open observation)."""
-    names = {str(target["repo"]).lower(), str(target["repo_slug"]).lower()}
+    number alone) through one of its ``owners`` (Builds handing it off, never a stack stamp or mention); ``None``
+    when any Unit on that Change has landed (a known landing beats any open observation)."""
+    names, owners = {str(target["repo"]).lower(), str(target["repo_slug"]).lower()}, set(target.get("owners") or ())
     hits = [j for j, u in enumerate(unit_rows) if j != index and u.get("kind") == "pr"
             and u.get("number") == target["change_id"] and str(u.get("repo") or "").strip().lower() in names]
-    return None if any(unit_rows[j].get("merged") for j in hits) else hits
+    if any(unit_rows[j].get("merged") for j in hits):
+        return None
+    return [j for j in hits if any(str(c.get("id")) in owners for c in unit_rows[j]["cards"])]
 
 
 def _observation(target: Mapping[str, Any], gates: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
@@ -303,7 +306,7 @@ def _observation(target: Mapping[str, Any], gates: Sequence[Mapping[str, Any]]) 
 def stack_candidates(served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Mapping[str, Any]],
                      rounds: Sequence[Sequence[Sequence[Card]]], targets: Mapping[str, Mapping[str, Any]],
                      gates: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Clock-free ``{reason, observation, head_sha, change}`` by served key of each Queued Unit whose served reason is
+    """Clock-free ``{reason, observation, change}`` by served key of each Queued Unit whose served reason is
     ``verify_not_started`` and whose newest round's Build (also its latest Build: a tie gives nothing) carries a
     stack parent target (`card_repos.stack_parent_targets`) with one `_observation`: ``reason`` is the
     ``stack_parent`` reason (``parent.unit_key`` the one other served Unit owning that Change, else ``None``; several:
@@ -333,21 +336,26 @@ def _candidate(i: int, served: Sequence[Mapping[str, Any]], unit_rows: Sequence[
     raw_ci = snap.get("ci")
     ci = {k: raw_ci.get(k) for k in ("checks_passed", "checks_failed", "checks_pending")} \
         if isinstance(raw_ci, Mapping) else {}  # what its deadline reads
-    deadline = {**{k: snap.get(k) for k in ("ok", "checked_at", "head_sha", "has_required_checks")}, "ci": ci}
+    deadline = {**{k: snap.get(k) for k in ("ok", "checked_at", "has_required_checks")}, "ci": ci}
     return {"reason": {"kind": "stack_parent", "sentence": STACK_PARENT.format(ref=ref), "on": [], "parent": parent},
-            "observation": deadline, "head_sha": target["head_sha"], "change": [str(target["repo"]).lower(), target["change_id"]]}
+            "observation": deadline, "change": [str(target["repo"]).lower(), target["change_id"]]}
+
+
+# Never a stored head: the parent's head pins no stack deadline. Any Workstream may know another (or none), so
+# every read clocks one observation alike, at the deadline of a moved head (`gate_snapshot_ttl_s`): doubt is due.
+_UNPROVEN_HEAD = "unproven"
 
 
 def stack_at(candidates: Any, now_ms: int, landed: Optional[frozenset[tuple[str, int]]]) -> dict[str, dict[str, Any]]:
     """The ``stack_parent`` reason of each `stack_candidates` entry still proven at ``now_ms`` (UTC epoch ms): its
-    observation is neither future-dated nor due (`trail.is_gate_snapshot_due`, pinned to the parent's head when
-    known) and ``landed`` (the governing landings read for this request; ``None``: unreadable) does not settle its
-    Change. A view that predates the candidates serves none."""
+    observation is neither future-dated nor due (`trail.is_gate_snapshot_due` at `_UNPROVEN_HEAD`) and ``landed``
+    (the governing landings read for this request; ``None``: unreadable) does not settle its Change. A view that
+    predates the candidates serves none."""
     if landed is None or not isinstance(candidates, Mapping):
         return {}
     now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
     return {key: c["reason"] for key, c in candidates.items() if tuple(c["change"]) not in landed
-            and not is_gate_snapshot_due(c["observation"], now, head_sha=c["head_sha"])}
+            and not is_gate_snapshot_due(c["observation"], now, head_sha=_UNPROVEN_HEAD)}
 
 
 def apply_stack(payload: Mapping[str, Any], reasons: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:

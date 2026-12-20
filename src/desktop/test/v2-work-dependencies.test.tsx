@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText } from './harness'
+import { atLocation, byAttr, env, expectParentChange, find, findAll, fire, get, hasCls, mountArea, normText } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -242,10 +242,7 @@ describe('Work tab: a stack_parent reason', () => {
     expect(said(child)).toBe(`${STACKED} ${ROOT.title}`)
     expect(controls(get(child, hasCls('fc2-unit-reason')))).toEqual([['open-parent-change', '#568'], ['go-unit', ROOT.title]])
     expect(nested(child)).toBe(false)
-    const before = env.navigations.length
-    fire(find(child, byAttr('data-action', 'open-parent-change')))
-    await Promise.resolve(); await Promise.resolve()
-    expect([opened, env.navigations.length]).toEqual([[PR], before])
+    await expectParentChange(child, opened, PR)
     fire(find(child, byAttr('data-action', 'go-unit')))
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&unit=pr%3A1`)
   })
@@ -262,9 +259,7 @@ describe('Work tab: a stack_parent reason', () => {
       expect(find(button, hasCls('fc2-unit-reason'))).toBeNull()
       const wanted = hash === INSPECT ? [['open-parent-change', '#568'], ['go-unit', ROOT.title]] : [['open-parent-change', '#568']]
       expect([said(row), controls(get(row, hasCls('fc2-unit-after')))]).toEqual([hash === INSPECT ? `${STACKED} ${ROOT.title}` : STACKED, wanted])
-      fire(find(row, byAttr('data-action', 'open-parent-change')))
-      await Promise.resolve(); await Promise.resolve()
-      expect(opened).toEqual([PR])
+      await expectParentChange(row, opened, PR)
     }
   })
 
