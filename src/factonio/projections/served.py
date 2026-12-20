@@ -7,7 +7,7 @@ from __future__ import annotations
 import codecs
 import functools
 import re
-from typing import Any, Iterable, Iterator, NamedTuple, Optional, Sequence
+from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED, PLAN_MAX_BYTES, contains_holdout_reference, is_host_path_value
 from ..metrics.workstream_summary.core import clip_line
@@ -145,39 +145,65 @@ def serve_path(raw: Any, roots: Sequence[str] = ()) -> Optional[str]:
     return served if len(served) <= PATH_MAX_CHARS else None
 
 
-def served_plan(text: str, roots: Sequence[str] = ()) -> ServedLines:
-    """A plan (`spec.md`) as served (#472): every unsafe line (barrier, host path, terminal control) withheld."""
-    return served_lines(text, path_markers([*roots, RUNS_MARKER]), max_bytes=PLAN_MAX_BYTES, host_paths=True)
+HOST_PATH_PLACEHOLDER = "[host path]"
+_PATH_CHARS = r"[^\s`'\"<>(){}\[\],;]"  # a path runs to whitespace, a quote, a bracket or a separator
+_PATH_HEAD = r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)/|~[/\\]|[A-Za-z]:[/\\])"
+_TOKEN_START = r"(?<![^\s`'\"<>(){}\[\],;])"  # only at a token start, so a long token is scanned once, never per char
 
 
-_HEADING_RE = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
-_FENCE_RE = re.compile(r" {0,3}(?:```|~~~)")
+@functools.lru_cache(maxsize=16)
+def _plan_path_re(markers: tuple[str, ...]) -> re.Pattern[str]:
+    """The host paths `served_plan` replaces inline (what `is_host_path_value` and ``markers`` find on a line): a quoted
+    path to its closing quote, a rooted path opening the line, one after a delimiter, and any token naming a Hermes
+    marker or a host root."""
+    named = "|".join([r"\.hermes", "hermes[_-]home", "plugin-data",
+                      *(re.escape(m).replace("/", r"[/\\]") for m in markers)])
+    quoted = "|".join(rf"(?<={q}){_PATH_HEAD}[^{q}]*(?={q})" for q in "\"'`")  # a quoted path may hold spaces
+    return re.compile(rf"{quoted}|\A(?:/|~[/\\]|[A-Za-z]:[/\\]){_PATH_CHARS}*"
+                      rf"|(?:\A|(?<=[\s\"'=(\[:,`])){_PATH_HEAD}{_PATH_CHARS}*"
+                      rf"|{_TOKEN_START}{_PATH_CHARS}*?(?i:{named}){_PATH_CHARS}*")
 
 
-def _sections(source: Sequence[str], served: Sequence[str]) -> Iterator[tuple[bool, list[str]]]:
-    """Each Markdown section of a plan as ``(heading withheld, served non-blank body lines)`` (the text before the first
-    heading is a section without a heading; a ``#`` line inside a fenced code block is body, not a heading)."""
-    heading_withheld, body, fenced = False, list[str](), False
-    for raw, shown in zip(source, served, strict=True):
-        if not fenced and _HEADING_RE.match(raw):
-            yield heading_withheld, body
-            heading_withheld, body = shown == HOLDOUT_REDACTED, []
-            continue
-        if _FENCE_RE.match(raw):
-            fenced = not fenced  # a fence line is markup, never the section's content
-        elif raw.strip():
-            body.append(shown)
-    yield heading_withheld, body
+def _inline_paths(line: str, pattern: re.Pattern[str]) -> tuple[str, int]:
+    body = line.lstrip()
+    shown, count = pattern.subn(HOST_PATH_PLACEHOLDER, body)
+    return line[:len(line) - len(body)] + shown, count
+
+
+class ServedPlan(NamedTuple):
+    text: str  # every line of the plan, each host path replaced inline by `HOST_PATH_PLACEHOLDER`
+    placeholders: int  # host paths replaced inline
+    withheld_lines: int  # lines withheld whole (`HOLDOUT_REDACTED`): a holdout reference, a terminal control, a path
+    truncated: bool  # longer than `PLAN_MAX_BYTES` of UTF-8 once served
+
+    @property
+    def presentable(self) -> bool:
+        """Served whole for a decision (#472): no line withheld whole, nothing clipped, and some text besides the
+        placeholders. Anything else is ``unavailable``: Define must revise the plan."""
+        return not self.withheld_lines and not self.truncated and bool(
+            self.text.replace(HOST_PATH_PLACEHOLDER, "").strip())
+
+
+def served_plan(text: str, roots: Sequence[str] = ()) -> ServedPlan:
+    """A plan (`spec.md`) as served (#472): each host path replaced inline (the rest of its line stays, so a bug's repro
+    artifact path never costs the line), and every line the line policy still withholds (`withholds_line`, or naming a
+    holdout before the replacement) withheld whole."""
+    markers = path_markers([*roots, RUNS_MARKER])
+    pattern, lines, placeholders, withheld = _plan_path_re(markers), [], 0, 0
+    for line in text.split("\n"):
+        shown, count = _inline_paths(line, pattern)
+        if contains_holdout_reference(line) or withholds_line(shown, markers, host_paths=True):
+            shown, withheld = HOLDOUT_REDACTED, withheld + 1
+        else:
+            placeholders += count
+        lines.append(shown)
+    joined = "\n".join(lines)
+    if contains_holdout_reference(text) or contains_holdout_reference(joined):
+        return ServedPlan(HOLDOUT_REDACTED, 0, len(lines), False)
+    served, trimmed = trim_utf8(joined, PLAN_MAX_BYTES)
+    return ServedPlan(served, placeholders, withheld, trimmed)
 
 
 def plan_presentable(text: Optional[str], roots: Sequence[str] = ()) -> bool:
-    """Whether a plan can be served whole for a decision (#472): never clipped, never withheld whole, and no section
-    loses its heading or every non-blank body line to the line policy, so each part of the scope, the proposed work
-    and the acceptance criteria the plan states stays visible; an incidental withheld line is only indicated."""
-    if text is None:
-        return False
-    served = served_plan(text, roots)
-    if served.truncated or not safe_lines(served).strip():
-        return False
-    return not any(withheld or (body and all(line == HOLDOUT_REDACTED for line in body))
-                   for withheld, body in _sections(text.split("\n"), served.text.split("\n")))
+    """Whether a plan can be served whole for a decision (`ServedPlan.presentable`)."""
+    return text is not None and served_plan(text, roots).presentable

@@ -4,7 +4,9 @@
 Run from the checkout under review. Each run creates a private Hermes home under an existing safe parent, initializes
 its `kanban.db` and `trail.db`, records a `start_workstream` decision and one ready Build Card per Workstream through
 Factonio's own Card creation gate, and serves this checkout's Dashboard API router on IPv4 loopback behind a fresh
-per-run bearer header. The worker identity, ancestry checks and delegation fence stay in force: reads (status, Cards,
+per-run bearer header. `--scene plan-review` adds a disposable registered Repository with `plan_approval: ask` and
+two Workstreams whose Define completed a public `spec.md`: one awaiting the owner's plan review, one whose review asked
+for changes. The worker identity, ancestry checks and delegation fence stay in force: reads (status, Cards,
 trail, Workstreams, the Inbox and its items) succeed, Inbox actions are not served (404), and owner-only actions
 (pause, resume) return the Dashboard's own 403. Nothing is copied from, or written to, a real Hermes
 home; Ctrl-C or SIGTERM stops the listener and removes this run's files.
@@ -39,6 +41,14 @@ MAX_WORKSTREAMS = 8
 RUN_PREFIX = "factonio-verify-"
 WORKER_PROFILE = "factonio"
 FENCE_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
+PLAN_SCENE = "plan-review"
+PLAN_REPO = "verify/sample"
+# The plan-review scene's Workstreams and the plan review state each serves (`GET /v2/workstreams/<name>`).
+PLAN_WORKSTREAMS = {"verify-plan": "pending", "verify-plan-revision": "revision_requested"}
+PLAN_SPEC = ("# Verify fixture plan\n\n## Goals\n- Rename the sample greeting.\n\n## Proposed work\n- Update "
+             "`README.md` and its test.\n\n## Acceptance criteria\n- The greeting reads Hello.\n\n## Task DAG\n"
+             "1. `rename`: Rename the greeting (depends on: none)\n")
+PLAN_FEEDBACK = "Keep the old greeting as an alias."
 # Worker identity the session keeps exactly as inherited (the ancestry probe also still reads the parent processes).
 IDENTITY_KEYS = frozenset({"HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_RUN_ID",
                            "HERMES_KANBAN_CLAIM_LOCK", "HERMES_TENANT", FENCE_MARKER})
@@ -72,6 +82,15 @@ example (two terminals; `--json` needs curl >= 7.82):
   curl -q --noproxy '*' -si -H "@$H" --json '{"confirmed":true}' "$B/workstreams/$W/pause"   # 403, owner-only
   (the same POST to .../resume is 403 too; repeat the reads: nothing changed)
   Ctrl-C (or kill -TERM <pid>) stops the session: the listener closes and the home and header file are removed.
+
+plan-review scene (adds "plan_reviews" to the ready record: each Workstream's Define Card and served state):
+  python3 -B tools/verify_fixture.py --scene plan-review
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/workstreams/verify-plan"            # 200, "plan_review" "pending"
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/workstreams/verify-plan-revision"   # 200, "revision_requested"
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/inbox?scope=global"   # 200, one "plan_review" item (verify-plan)
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/inbox/<that item id>" # 200, "plan_review": text, digest, actions
+    (its approve / request_changes / hold actions are disabled for the worker; POST /plan-decision is not served)
+  verify-plan-revision: the owner's recorded request_changes and its ready Define revision; no Inbox item.
 
 refusals: an invalid or duplicate --workstream, or a parent that is missing, untrusted, or at or inside a real Hermes
 home (its root above a named profile, an alias, a symlink or a pinned store included) exits 2 before anything is
@@ -390,6 +409,68 @@ def verify_isolation(run: Path, fence: Fence) -> None:
         raise SetupError("the original pinned board would not stay fenced")
 
 
+def _git_checkout(path: Path) -> None:
+    """A real one-commit Git checkout at ``path`` (the scene's registered Repository; nothing is pushed)."""
+    import subprocess
+
+    git = ["git", "-c", "user.name=verify-fixture", "-c", "user.email=verify-fixture@example.invalid",
+           "-c", "commit.gpgsign=false", "-C", str(path)]
+    path.mkdir(parents=True, mode=0o700)
+    (path / "README.md").write_text("# sample\nHi\n", encoding="utf-8")
+    for args in (["init", "-q", "-b", "main"], ["add", "README.md"], ["commit", "-qm", "initial"]):
+        subprocess.run([*git, *args], check=True, capture_output=True, timeout=60)
+
+
+def seed_plan_review(run: Path) -> dict[str, dict[str, str]]:
+    """The plan-review scene: a registered Repository under plan ``ask`` and, per `PLAN_WORKSTREAMS`, a completed
+    canonical Define with a public `spec.md`; the revision Workstream adds the owner's ``request_changes`` (written
+    like `orchestrator.plan_decision`, the owner's own write, which a worker cannot make) and its ready Define
+    revision."""
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from factonio import trail
+    from factonio.config.config import PLUGIN_ID, kanban_spawn_lock, spec_file_path
+    from factonio.foundation import store_kanban
+    from factonio.metrics import plan_review
+    from factonio.orchestrator.plan_gate import read_plan
+    from factonio.repos import add_repo, update_repo
+
+    _git_checkout(run / "home" / "dev" / "sample")
+    slug = str(add_repo(PLAN_REPO, local_path=str(run / "home" / "dev" / "sample"), clone=False,
+                        inspect_remote=False)["repo"]["slug"])
+    update_repo(slug, plan_approval="ask", actor="human")
+    board, out = store_kanban.resolve_kanban_db_path(), {}
+    for ws, state in PLAN_WORKSTREAMS.items():
+        trail.log_decision("start_workstream", workstream=ws, repo_slug=slug, phase="define", result="spawned",
+                           evidence={"mode": "feature"}, why="Disposable Verify fixture (tools/verify_fixture.py)")
+        card_kw: dict[str, Any] = dict(
+            workstream=ws, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, skills=["factonio:define"],
+            body=f"- Repository: `{PLAN_REPO}`\nSeeded by tools/verify_fixture.py; never dispatched.")
+        with kanban_spawn_lock(board), store_kanban.open_board() as conn:
+            card = str(store_kanban.create_workstream_task(conn, title=f"[define] {ws}: plan review", **card_kw))
+        spec = spec_file_path(ws)
+        spec.parent.mkdir(parents=True, exist_ok=True)
+        spec.write_text(PLAN_SPEC, encoding="utf-8")
+        with connect_closing() as conn:
+            if kanban_db.claim_task(conn, card) is None or not kanban_db.complete_task(conn, card, summary="plan"):
+                raise SetupError(f"the Define Card of {ws!r} could not be completed")
+        out[ws] = {"define_card": card, "state": state}
+        if state == "revision_requested":
+            facts, view, _ = read_plan(ws)
+            if view is None or view["state"] != "pending":
+                raise SetupError(f"the plan of {ws!r} is not pending review")
+            row = trail.log_decision(
+                plan_review.PLAN_DECISION, workstream=ws, repo_slug=slug, phase="define", card_id=card, actor="human",
+                why="Owner request changes (seeded by tools/verify_fixture.py)", result="changes_requested",
+                evidence=plan_review.decision_evidence(facts, view, "request_changes", PLAN_FEEDBACK))
+            with kanban_spawn_lock(board), store_kanban.open_board() as conn:
+                out[ws]["revision_card"] = str(store_kanban.create_workstream_task(
+                    conn, title=f"[define] {ws}: plan review (plan revision)", **card_kw,
+                    idempotency_key=plan_review.revision_key(str(row["id"]))))
+    return out
+
+
 def seed(names: Sequence[str]) -> dict[str, str]:
     """Initialize both stores and give each Workstream its `start_workstream` decision and one ready Build Card."""
     from hermes_cli.kanban_db_connect import connect_closing
@@ -493,8 +574,10 @@ def fetch(base: str, path: str, header: Optional[str] = None, body: Optional[byt
         conn.close()
 
 
-def check_ready(base: str, header: str, cards: Mapping[str, str]) -> None:
+def check_ready(base: str, header: str, cards: Mapping[str, str],
+                plans: Optional[Mapping[str, Mapping[str, str]]] = None) -> None:
     """Readiness is real: the guard refuses a missing header, and every populated read works over the listener."""
+    plans = plans or {}
     if fetch(base, "/status")[0] != 401:
         raise SetupError("the session accepted a request without its header")
     code, body = fetch(base, "/status", header)
@@ -502,12 +585,35 @@ def check_ready(base: str, header: str, cards: Mapping[str, str]) -> None:
         raise SetupError(f"GET /status returned {code}")
     code, body = fetch(base, "/v2/workstreams", header)
     listed = {w.get("workstream") for w in body.get("workstreams", [])} if code == 200 else None
-    if listed != set(cards):
+    if listed != set(cards) | set(plans):
         raise SetupError("GET /v2/workstreams does not list exactly the seeded Workstreams")
     for ws, card in cards.items():
         problems = _read_problems(base, header, ws, card)
         if problems:
             raise SetupError(f"Workstream {ws!r} is not observable: {'; '.join(problems)}")
+    problems = _plan_problems(base, header, plans) if plans else []
+    if problems:
+        raise SetupError(f"the plan-review scene is not observable: {'; '.join(problems)}")
+
+
+def _plan_problems(base: str, header: str, plans: Mapping[str, Mapping[str, str]]) -> list[str]:
+    """Each scene Workstream serves its plan review state, and the Inbox exactly one readable pending review."""
+    problems = []
+    for ws, seeded in plans.items():
+        code, body = fetch(base, f"/v2/workstreams/{ws}", header)
+        if code != 200 or (body.get("plan_review") or {}).get("state") != seeded["state"]:
+            problems.append(f"GET /v2/workstreams/{ws} returned {code} without plan_review {seeded['state']!r}")
+    code, body = fetch(base, "/v2/inbox?scope=global", header)
+    items = [i for i in body.get("items", []) if i.get("kind") == "plan_review"] if code == 200 else []
+    pending = [ws for ws, seeded in plans.items() if seeded["state"] == "pending"]
+    if [i.get("workstream") for i in items] != pending:
+        return [*problems, f"GET /v2/inbox returned {code} without exactly the pending plan review"]
+    for item in items:
+        code, detail = fetch(base, f"/v2/inbox/{item['id']}", header)
+        review = detail.get("plan_review") if code == 200 else None
+        if not review or review.get("state") != "pending" or not review.get("text") or not review.get("actions"):
+            problems.append(f"GET /v2/inbox/<plan item> returned {code} without the pending plan text and actions")
+    return problems
 
 
 def _read_problems(base: str, header: str, ws: str, card: str) -> list[str]:
@@ -568,7 +674,7 @@ def gather_facts(args: argparse.Namespace, env: Mapping[str, str]) -> tuple[Pare
     return parent, protected, fence, list(args.workstream or [])
 
 
-def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence) -> int:
+def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence, scene: Optional[str] = None) -> int:
     before = {t.ident for t in threading.enumerate() if t.ident is not None}
     listener: Optional[Listener] = None
     try:
@@ -577,16 +683,18 @@ def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence) -> int
         tempfile.tempdir = None
         verify_isolation(run, fence)
         cards = seed(names)
+        plans = seed_plan_review(run) if scene == PLAN_SCENE else {}
         token = secrets.token_urlsafe(32)
         header_file = write_header(run, token)
         listener = Listener(token)
         listener.start()
         base = f"http://127.0.0.1:{listener.port}{API_PREFIX}"
-        check_ready(base, f"Authorization: Bearer {token}", cards)
+        check_ready(base, f"Authorization: Bearer {token}", cards, plans)
         if not owned.intact():
             raise SetupError("the run directory was replaced during setup")
-        print(json.dumps({"home": str(run / "hermes"), "base_url": base, "header_file": str(header_file),
-                          "cards": cards}), flush=True)
+        record: dict[str, Any] = {"home": str(run / "hermes"), "base_url": base, "header_file": str(header_file),
+                                  "cards": cards}
+        print(json.dumps({**record, "plan_reviews": plans} if plans else record), flush=True)
         try:
             while listener.thread.is_alive():
                 listener.thread.join(0.5)
@@ -615,6 +723,8 @@ def run(args: argparse.Namespace) -> int:
     from factonio.foundation.validators import validate_workstream_slug
 
     names = admit_workstreams(requested, validate_workstream_slug)
+    if args.scene == PLAN_SCENE and set(names) & set(PLAN_WORKSTREAMS):
+        raise Refused(f"duplicate --workstream: {', '.join(PLAN_WORKSTREAMS)} belong to --scene {PLAN_SCENE}")
     admit_parent(parent, protected, fence)
     _hold_signals()  # a handled signal before `owned` exists and its cleanup is armed would leak the directory
     try:
@@ -624,7 +734,7 @@ def run(args: argparse.Namespace) -> int:
         raise
     try:
         _release_signals()
-        return serve(planned, owned, names, fence)
+        return serve(planned, owned, names, fence, args.scene)
     finally:
         _ignore_signals()
         owned.remove()
@@ -636,6 +746,8 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
         epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workstream", action="append", metavar="NAME",
                         help=f"seed this Workstream (repeatable; default: {DEFAULT_WORKSTREAM})")
+    parser.add_argument("--scene", choices=(PLAN_SCENE,),
+                        help=f"also seed the {PLAN_SCENE} scene: {', '.join(PLAN_WORKSTREAMS)} (see below)")
     parser.add_argument("--parent", metavar="DIR",
                         help="existing safe directory for this run's new unique directory "
                              "(default: the user's ~/.cache, else the user's home)")

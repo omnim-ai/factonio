@@ -34,6 +34,12 @@ _TITLE_TAG_RE = re.compile(r"^(?:\s*\[(?:define|arena:[^\]]*)\])+\s*", re.IGNORE
 _REVISION_SUFFIX = " (plan revision)"
 PIN_MAX_CHARS = 200
 UNSAFE_FEEDBACK = "feedback must not name private verification scenarios, host paths or terminal control characters"
+UNDECIDABLE = {  # the states that offer no choice, and what the owner does instead
+    "unavailable": "this plan cannot be reviewed (missing, unreadable, over 1 MiB, or a line would have to be withheld "
+                   "or the text clipped): ask Define for a revision, then review the revised plan",
+    "revision_requested": "changes were requested on this plan: no choice is offered until the Define revision "
+                          "completes (an undelivered revision is retried with the identical change request)",
+}
 
 
 class PlanDecisionConflict(ValueError):
@@ -128,6 +134,8 @@ def record_plan_decision(args: Mapping[str, Any], *, board: Optional[str] = None
         settled = _settled_replay(facts, pins)
         if settled is not None:
             return _replayed(facts, settled, pins, board)
+        if view is not None and view["state"] in UNDECIDABLE:
+            raise PlanDecisionConflict(UNDECIDABLE[view["state"]])
         if facts.repo != pins["repo"] or not _matches(view, pins) or view is None:
             raise PlanDecisionConflict("this review is no longer current (a newer plan, policy or decision replaced "
                                        "it): reload the review and decide again")

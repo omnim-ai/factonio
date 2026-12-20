@@ -106,12 +106,12 @@ def _registered(needle: Optional[str]) -> Optional[dict[str, Any]]:
     return registered_entry(list_repos(), needle.strip().lower()) if needle and needle.strip() else None
 
 
-def _card_repo(facts: PlanFacts, card: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-    """The Repository whose policy governs a Card: the Workstream's start entry, else (its first Card, created before
-    that entry commits) the one the producer stamped in the body."""
-    if facts.repo is not None:
+def _work_repo(facts: Optional[PlanFacts], body: Any) -> Optional[dict[str, Any]]:
+    """The Repository whose policy governs Design or Build work: its Workstream's start entry, else (no Workstream, or
+    its first Card, created before that entry commits) the ``- Repository:`` line of its ``body``."""
+    if facts is not None and facts.repo is not None:
         return _registered(facts.repo)
-    found = _REPO_LINE_RE.search(str(card.get("body") or ""))
+    found = _REPO_LINE_RE.search(str(body or ""))
     return _registered(found["repo"]) if found else None
 
 
@@ -121,7 +121,7 @@ def plan_card_refusal(conn: Any, workstream: str, card: Mapping[str, Any]) -> Op
     if card_phase(dict(card)) not in GATED_PHASES:
         return None
     facts, _, _ = read_plan(workstream, conn)
-    if _policy(_card_repo(facts, card)) == "auto":
+    if _policy(_work_repo(facts, card.get("body"))) == "auto":
         return None
     verdict = admission(facts, work="Design" if card_phase(dict(card)) == "design" else "Build")
     if not verdict.allowed:
@@ -170,18 +170,13 @@ def _auto_everywhere() -> bool:
 
 
 def _generic_repo(args: Mapping[str, Any], workstream: Any) -> Optional[dict[str, Any]]:
-    """The registered Repository of generic work: its Workstream's start entry, else its body's ``- Repository:`` line
-    (``None``: it cannot be told)."""
+    """The registered Repository of generic work (`_work_repo`; ``None``: it cannot be told)."""
     try:
         slug: Optional[str] = validate_workstream_slug(workstream)
     except (ValueError, TypeError):
         slug = None  # no usable Workstream: the body alone can name the Repository
-    if slug is not None:
-        facts, _, _ = read_plan(slug, board=args.get("board"))
-        if facts.repo is not None:
-            return _registered(facts.repo)
-    found = _REPO_LINE_RE.search(str(args.get("body") or ""))
-    return _registered(found["repo"]) if found else None
+    facts = read_plan(slug, board=args.get("board"))[0] if slug is not None else None
+    return _work_repo(facts, args.get("body"))
 
 
 def generic_create_refusal(args: Any, env_workstream: Optional[str]) -> Optional[str]:

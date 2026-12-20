@@ -51,12 +51,12 @@ def plan_actions(facts: PlanFacts, view: Mapping[str, Any], worker: bool) -> lis
 
 def detail_block(facts: PlanFacts, view: Mapping[str, Any], text: Optional[str], roots: Sequence[str],
                  worker: bool) -> dict[str, Any]:
-    """The `GET /v2/inbox/{item_id}` ``plan_review``: identity, the whole served public text (``redacted`` and
-    ``withheld_lines`` say what the line policy withheld) and the actions of this review only."""
+    """The `GET /v2/inbox/{item_id}` ``plan_review``: identity, the whole served public text (``redacted``: host paths
+    shown as placeholders; a presentable plan withholds no line) and the actions of this review only."""
     served = served_plan(text, roots) if text is not None and view["state"] != "unavailable" else None
     return {"state": view["state"], "spec_digest": view["spec_digest"], "card_id": view["card_id"],
             "run_id": view["run_id"], "request_key": view["request_key"], "unchanged": bool(view["unchanged"]),
             "text": None if served is None else served.text,
-            "redacted": bool(served is not None and served.withheld_lines),
+            "redacted": bool(served is not None and served.placeholders),
             "withheld_lines": 0 if served is None else served.withheld_lines,
             "actions": plan_actions(facts, view, worker) if served is not None else []}

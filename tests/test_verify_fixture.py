@@ -394,6 +394,66 @@ class _SessionChecks:
 class TestInProcess(_SessionChecks, unittest.TestCase):
     """The same session and refusals driven through `main` in this process, so coverage measures them."""
 
+    def _assert_plan_scene(self, ready: dict[str, Any]) -> None:
+        """The plan-review scene: one pending review readable in full with worker-disabled actions, one whose owner
+        requested changes (its Define revision ready, no Inbox item); no decision route is served."""
+        plans = ready["plan_reviews"]
+        self.assertEqual({ws: p["state"] for ws, p in plans.items()}, dict(vf.PLAN_WORKSTREAMS))
+        listed = {w["workstream"] for w in _call(ready, "/v2/workstreams")[1]["workstreams"]}
+        self.assertEqual(listed, {"verify-demo", *vf.PLAN_WORKSTREAMS})
+        for ws, seeded in plans.items():
+            self.assertEqual(_call(ready, f"/v2/workstreams/{ws}")[1]["plan_review"]["state"], seeded["state"])
+        status, body = _call(ready, "/v2/inbox?scope=global")
+        [item] = [i for i in body["items"] if i["kind"] == "plan_review"]
+        self.assertEqual((status, item["workstream"], item["card_id"]), (200, "verify-plan",
+                                                                         plans["verify-plan"]["define_card"]))
+        status, detail = _call(ready, f"/v2/inbox/{item['id']}")
+        review = detail["plan_review"]
+        self.assertEqual((status, review["state"], review["text"]), (200, "pending", vf.PLAN_SPEC))
+        self.assertEqual([(a["pins"]["choice"], bool(a["disabled_reason"])) for a in review["actions"]],
+                         [("approve", True), ("request_changes", True), ("hold", True)])
+        self.assertEqual(_call(ready, "/plan-decision", body={**review["actions"][0]["pins"], "confirmed": True})[0],
+                         404)
+        cards = _call(ready, "/cards?workstream=verify-plan-revision")[1]["cards"]
+        revision = plans["verify-plan-revision"]
+        self.assertEqual(sorted((c["id"], c["status"]) for c in cards),
+                         sorted([(revision["define_card"], "done"), (revision["revision_card"], "ready")]))
+        trail = [d["decision"] for d in _call(ready, "/trail?workstream=verify-plan-revision")[1]["decisions"]]
+        self.assertEqual(sorted(trail), ["plan_decision", "start_workstream"])
+
+    def test_the_plan_review_scene_serves_a_pending_and_a_revision_requested_plan(self):
+        with _tree() as t:
+            code, ready, err = _main_in_process(t["env"], ["--scene", "plan-review", "--parent", str(t["parent"])],
+                                                during=self._assert_plan_scene)
+            self.assertEqual((code, err), (0, ""))
+            assert ready is not None
+            self.assertFalse(os.path.lexists(Path(ready["home"]).parent))
+            code, ready, err = _main_in_process(
+                t["env"], ["--scene", "plan-review", "--workstream", "verify-plan", "--parent", str(t["parent"])])
+            self.assertEqual((code, ready), (2, None))
+            self.assertIn("belong to --scene plan-review", err)
+            self.assertEqual(list(t["parent"].iterdir()), [])
+
+    def test_plan_scene_readiness_refuses_every_unobservable_read(self):
+        plans = {"p": {"state": "pending"}, "r": {"state": "revision_requested"}}
+        item = {"id": "i", "kind": "plan_review", "workstream": "p"}
+        review = {"state": "pending", "text": "# Plan", "actions": [{}]}
+        good = {"/v2/workstreams/p": (200, {"plan_review": {"state": "pending"}}),
+                "/v2/workstreams/r": (200, {"plan_review": {"state": "revision_requested"}}),
+                "/v2/inbox?scope=global": (200, {"items": [item]}), "/v2/inbox/i": (200, {"plan_review": review})}
+        with mock.patch.object(vf, "fetch", lambda base, path, header=None: good[path]):
+            self.assertEqual(vf._plan_problems("b", "h", plans), [])
+        for path, reply, needle in (
+            ("/v2/workstreams/r", (200, {"plan_review": None}), "without plan_review 'revision_requested'"),
+            ("/v2/inbox?scope=global", (200, {"items": []}), "without exactly the pending plan review"),
+            ("/v2/inbox?scope=global", (503, {}), "returned 503"),
+            ("/v2/inbox/i", (200, {"plan_review": {**review, "actions": []}}), "without the pending plan text"),
+            ("/v2/inbox/i", (404, {}), "returned 404"),
+        ):
+            replies = {**good, path: reply}
+            with self.subTest(path=path), mock.patch.object(vf, "fetch", lambda b, p, header=None, r=replies: r[p]):
+                self.assertIn(needle, "; ".join(vf._plan_problems("b", "h", plans)))
+
     def test_main_serves_a_ready_session_and_removes_it_on_sigterm(self):
         with _tree() as t:
             before = dict(os.environ)
@@ -507,7 +567,8 @@ class TestSession(_SessionChecks, unittest.TestCase):
         for needle in ("--workstream verify-demo --workstream verify-second", "base_url", "header_file", "cards",
                        "curl -q --noproxy '*' -si -H \"@$H\" \"$B/status\"", "401", "403, owner-only", "--parent",
                        "paused\": false", "start_workstream", "$B/v2/inbox?scope=global", "$B/v2/inbox/<item id>",
-                       "Ctrl-C", "removed", "unsafe"):
+                       "Ctrl-C", "removed", "unsafe", "--scene plan-review", "$B/v2/workstreams/verify-plan\"",
+                       "\"revision_requested\"", "one \"plan_review\" item", "POST /plan-decision is not served"):
             self.assertIn(needle, res.stdout)
 
     def test_concurrent_sessions_serve_populated_isolated_worker_reads_then_tear_down(self):

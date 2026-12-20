@@ -33,6 +33,20 @@ API = "/api/plugins/factonio"
 # Under the 1 MiB read bound, yet each short host-path line grows into a longer placeholder past the served bound.
 EXPANDING = ("# Migration plan\n\n## Goals\n- Reversible migration.\n\n## Proposed work\n" + "/h/x\n" * 160_000
              + "\n## Acceptance criteria\n- LAST_REQUIRED_CRITERION\n")
+# Each necessary item sits on a line withheld whole (a private scenario reference or a terminal control) behind an
+# introduction, or under a Setext heading: the plan is unavailable, never approvable from the scaffolding (#472).
+UNPRESENTABLE = tuple(
+    "# Migration plan\n\n## Goals\n- Reversible migration.\n\n" + body for body in (
+        "## Scope\nThe requested scope is:\n- Keep the rows listed in holdout/rows.md\n",
+        "## Proposed work\nImplement these steps:\n- Add the \x1b[8mhidden\x1b[0m migration.\n",
+        "## Acceptance criteria\nThe following checks are required:\n- Matches the holdout scenario output.\n",
+        "Proposed work\n-------------\n- Add migration.\n\nAcceptance criteria\n-------------------\n"
+        "- Verify the output named in hold-out/expected.txt\n"))
+# A bug-mode Specification naming its repro artifacts: approvable, each host path shown as a placeholder.
+BUG_SPEC = ("# Bug: crash on empty input\n\n## Acceptance criteria\n- The repro test "
+            "`/home/u/.hermes/plugin-data/factonio/runs/acme-i3/repro/test_empty.py` fails on main and passes with the "
+            "fix.\n- Run \"/home/u/My Repro/run.sh\" in a fresh shell.\n- The checkout /srv/checkouts/acme/src is "
+            "untouched; --out=/tmp/out stays.\n- `GET /v2/inbox` still lists it.\n")
 WITHHELD_CRITERIA = ("# Migration plan\n\n## Goals\n- Reversible migration.\n\n## Proposed work\n- Add migration.\n\n"
                      "## Acceptance criteria\n- Verify output in /home/u/out.txt\n")
 
@@ -107,6 +121,17 @@ class TestPlanReviewCore(unittest.TestCase):
         self.assertEqual((view["state"], view["choices"], view["unchanged"]), ("pending", ["request_changes"], True))
         changed = core.review(same._replace(spec_digest="a" * 64))
         self.assertEqual(changed and changed["choices"], list(core.CHOICES))
+        # No Define run completed since the change request (its dispatch failed): an edited Specification, an
+        # unpresentable one or a new unfinished Card never reopens approval; only retrying the delivery remains.
+        for facts in (_facts(decisions=(asked,)), _facts(spec_digest="e" * 64, decisions=(asked,)),
+                      _facts(presentable=False, decisions=(asked,)),
+                      _facts(defines=(core.DefineFact("t_def", "done", 2),), decisions=(asked,))):
+            view = core.review(facts)
+            assert view is not None
+            self.assertEqual((view["state"], view["choices"], view["request_key"], view["spec_digest"]),
+                             ("revision_requested", [], "k1", DIGEST), facts)
+            self.assertFalse(core.admission(facts).allowed)
+            self.assertIn("requested changes", core.admission(facts).refusal or "")
 
     def test_only_the_owners_bound_plan_decision_counts(self):
         forged = [_row("approve", actor="orchestrator"), _row("approve", phase="design"),
@@ -143,22 +168,33 @@ class TestPlanReviewCore(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 core.clean_feedback(bad)
 
-    def test_a_clipped_or_section_withheld_plan_is_never_presentable(self):
-        from factonio.projections.served import plan_presentable, served_plan
+    def test_host_paths_show_inline_and_any_line_withheld_whole_or_clipping_makes_the_plan_unavailable(self):
+        from factonio.projections.served import HOST_PATH_PLACEHOLDER, plan_presentable, served_plan
 
-        clipped = EXPANDING
-        self.assertLessEqual(len(clipped.encode()), 1 << 20)
-        self.assertTrue(served_plan(clipped).truncated)  # the placeholders outgrow the served bound
-        self.assertFalse(plan_presentable(clipped))
-        self.assertFalse(plan_presentable(WITHHELD_CRITERIA))
-        self.assertFalse(plan_presentable("# Plan\n## /home/u/criteria\n- a\n"))  # a withheld heading
-        self.assertFalse(plan_presentable("# T\n```sh\n/home/u/run\n```\n"))  # fences are not content
-        # An incidental redaction is indicated without disabling an otherwise complete plan.
-        incidental = WITHHELD_CRITERIA + "- Reversible down step.\n"
-        self.assertTrue(plan_presentable(incidental))
-        self.assertEqual(served_plan(incidental).withheld_lines, 1)
-        self.assertTrue(plan_presentable("# T\n```sh\n# comment\n/home/u/run\n```\n"))
+        self.assertLessEqual(len(EXPANDING.encode()), 1 << 20)
+        self.assertTrue(served_plan(EXPANDING).truncated)  # the placeholders outgrow the served bound
+        self.assertFalse(plan_presentable(EXPANDING))
+        for text in UNPRESENTABLE:  # an introduction or a Setext heading never stands in for a withheld item
+            self.assertGreaterEqual(served_plan(text).withheld_lines, 1, text)
+            self.assertFalse(plan_presentable(text), text)
+        for text in (f"{HOST_PATH_PLACEHOLDER}\n", "/home/u/a\n", "", " \n"):  # nothing but placeholders or blanks
+            self.assertFalse(plan_presentable(text), text)
+        # A host path is replaced inline: the rest of its line, the criterion, stays visible and reviewable.
+        for text in (WITHHELD_CRITERIA, BUG_SPEC):
+            served = served_plan(text, roots=("/srv/checkouts/acme",))
+            self.assertTrue(served.presentable, text)
+            self.assertEqual(served.withheld_lines, 0)
+            self.assertNotIn("/home/", served.text)
+            self.assertNotIn("/srv/", served.text)
+            self.assertNotIn(".hermes", served.text)
+        self.assertIn(f"- Verify output in {HOST_PATH_PLACEHOLDER}", served_plan(WITHHELD_CRITERIA).text)
+        bug = served_plan(BUG_SPEC, roots=("/srv/checkouts/acme",))
+        self.assertEqual(bug.placeholders, 4)
+        for kept in ("- The repro test `[host path]` fails on main and passes with the fix.",
+                     f'- Run "{HOST_PATH_PLACEHOLDER}" in a fresh shell.', "--out=[host path] stays", "GET /v2/inbox"):
+            self.assertIn(kept, bug.text)
         self.assertTrue(plan_presentable(SPEC))
+        self.assertEqual(served_plan(SPEC), (SPEC, 0, 0, False))
 
     def test_arena_candidates_and_foreign_cards_are_never_canonical_defines(self):
         rows = [("t_c", "[define] [arena:a] X", "done", '["factonio:define"]', "factonio", 2),
@@ -221,6 +257,12 @@ def _pins(workstream: str, choice: str, feedback: str | None = None) -> dict[str
     return {"repo": "acme-sample", "workstream": workstream, "card_id": view["card_id"],
             "expected_run_id": view["run_id"], "spec_digest": view["spec_digest"], "request_key": view["request_key"],
             "choice": choice, "feedback": feedback}
+
+
+def read_plan_facts(workstream: str) -> core.PlanFacts:
+    from factonio.orchestrator.plan_gate import read_plan
+
+    return read_plan(workstream)[0]
 
 
 def _build(workstream: str, **kw: Any) -> dict[str, Any]:
@@ -478,6 +520,37 @@ class TestPlanDecision(unittest.TestCase):
             self.assertEqual(_task_count(), before + 1)
             self.assertEqual(len([r for r in query_decisions(workstream=ws) if r["decision"] == "plan_decision"]), 1)
 
+    def test_a_failed_revision_dispatch_then_a_spec_edit_never_reopens_approval(self):
+        from factonio.config.config import spec_file_path
+        from factonio.orchestrator import plan_decision as pd
+        from factonio.orchestrator.plan_gate import PlanApprovalRequired
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            pins = _pins(ws, "request_changes", "Make the migration reversible.")
+            with mock.patch.object(pd, "create_workstream_task", side_effect=OSError("disk full")):
+                with self.assertRaises(pd.RevisionPending):
+                    pd.record_plan_decision(pins)
+            spec_file_path(ws).write_text(SPEC + "\n2. hand-edited down step\n", encoding="utf-8")
+            view = _view(ws)
+            self.assertEqual((view["state"], view["choices"], view["request_key"]),
+                             ("revision_requested", [], pins["request_key"]))
+            for choice in ("approve", "hold"):
+                edited = {**pins, "spec_digest": hashlib.sha256((SPEC + "\n2. hand-edited down step\n").encode())
+                          .hexdigest(), "choice": choice, "feedback": None}
+                facts = read_plan_facts(ws)  # the key a review of the edited bytes would present
+                fresh = core.request_key(facts, view["card_id"], view["run_id"], edited["spec_digest"],
+                                         core.governing(facts))
+                for attempt in (edited, {**edited, "request_key": fresh}):
+                    with self.assertRaisesRegex(pd.PlanDecisionConflict, "changes were requested|already decided"):
+                        pd.record_plan_decision(attempt)
+            with self.assertRaisesRegex(PlanApprovalRequired, "requested changes"):
+                _build(ws)
+            out = pd.record_plan_decision(pins)  # the identical retry delivers the one revision
+            self.assertEqual(_view(ws)["state"], "revision_requested")
+            _complete(out["revision_card_id"])
+            self.assertEqual(_view(ws)["choices"], list(core.CHOICES))  # the completed revision is reviewed afresh
+
     def test_workers_can_neither_decide_nor_set_the_policy(self):
         from factonio.orchestrator.plan_decision import record_plan_decision
         from factonio.repos import owner_only_fields_error
@@ -623,11 +696,11 @@ class TestPlanReviewHttp(unittest.TestCase):
             self.assertTrue(detail["decision_id"])
             self.assertEqual(post(approve)[1]["code"], "conflict")  # the recorded change request settled it
 
-    def test_a_clipped_or_criteria_withheld_plan_is_served_unavailable_and_cannot_be_decided(self):
+    def test_a_clipped_or_line_withheld_plan_is_served_unavailable_and_cannot_be_decided(self):
         from factonio.config.config import spec_file_path
         from factonio.orchestrator.plan_gate import PlanApprovalRequired, read_plan
 
-        for text in (EXPANDING, WITHHELD_CRITERIA):
+        for text in (EXPANDING, *UNPRESENTABLE):
             with _owner_home():
                 ws, client = _defined()["workstream"], self._client()
                 item = next(i for i in client.get(f"{API}/v2/inbox", params={"scope": "global"}).json()["items"]
@@ -649,6 +722,20 @@ class TestPlanReviewHttp(unittest.TestCase):
                                                         None), "confirmed": True}
                 resp = client.post(f"{API}/plan-decision", json=pins)
                 self.assertEqual((resp.status_code, resp.json()["detail"]["code"]), (409, "conflict"))
+                self.assertIn("ask Define for a revision", resp.json()["detail"]["message"])
+
+    def test_a_bug_spec_naming_repro_artifacts_stays_approvable_with_placeholders(self):
+        with _owner_home() as home:
+            _defined(BUG_SPEC.replace("/home/u", str(home)))
+            client = self._client()
+            item = next(i for i in client.get(f"{API}/v2/inbox", params={"scope": "global"}).json()["items"]
+                        if i["kind"] == "plan_review")
+            review = client.get(f"{API}/v2/inbox/{item['id']}").json()["plan_review"]
+            self.assertEqual((review["state"], review["redacted"], review["withheld_lines"]), ("pending", True, 0))
+            self.assertIn("- The repro test `[host path]` fails on main", review["text"])
+            self.assertNotIn(str(home), review["text"])
+            ok = client.post(f"{API}/plan-decision", json={**review["actions"][0]["pins"], "confirmed": True})
+            self.assertEqual((ok.status_code, ok.json()["choice"]), (201, "approve"), ok.text)
 
     def test_add_takes_no_plan_policy_and_update_does(self):
         import argparse

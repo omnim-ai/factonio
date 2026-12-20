@@ -127,7 +127,8 @@ class PlanReviewDetailV2(_Wire):  # `GET /v2/inbox/{item_id}` of a ``plan_review
     card_id: Optional[str]; run_id: Optional[int] = Field(ge=1); request_key: Optional[str]
     unchanged: bool  # the revision came back with the very bytes changes were requested on: no approval offered
     text: Optional[str]  # every served line; ``null`` when the plan cannot be presented (``unavailable``)
-    redacted: bool; withheld_lines: int = Field(ge=0)  # lines the barrier / host-path policy withheld
+    redacted: bool  # host paths are shown inline as placeholders
+    withheld_lines: int = Field(ge=0)  # lines withheld whole: always 0, such a plan is ``unavailable``
     actions: list[ActionV2]  # this review's choices only; disabled in a worker context
 
     @model_validator(mode="after")

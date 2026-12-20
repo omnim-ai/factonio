@@ -49,7 +49,7 @@ class PlanFacts(NamedTuple):
     policy: Optional[str]  # effective ``plan_approval`` (``None``: the policy store is unreadable)
     defines: tuple[DefineFact, ...]  # canonical Define Cards, oldest first
     spec_digest: Optional[str]  # SHA-256 of the exact `spec.md` bytes (``None``: missing or unreadable)
-    presentable: bool  # the shell can serve the whole public plan text (unclipped, no section withheld whole)
+    presentable: bool  # the shell can serve the whole public plan text (unclipped, no line withheld whole)
     decisions: tuple[Mapping[str, Any], ...] = ()  # ``plan_decision`` rows in Decision Trail append order
 
 
@@ -106,17 +106,20 @@ def review(facts: PlanFacts) -> Optional[dict[str, Any]]:
 
     ``pending``: a completed revision awaits the owner (``unchanged``: a revision that came back with the very bytes
     the owner asked to change offers only another change request); ``held``: the owner held this revision (approve or
-    request changes later); ``revision_requested``: the owner asked for changes and the revision is not completed yet;
-    ``approved``: this exact revision is approved; ``unavailable``: the revision cannot be presented whole.
+    request changes later); ``revision_requested``: the owner asked for changes and no Define run completed since
+    (no choice: only retrying an undelivered revision, the identical submission, completes it); ``approved``: this exact
+    revision is approved; ``unavailable``: the revision cannot be presented whole (no choice: Define must revise it).
     """
     if facts.policy == "auto" or not facts.delivery or not facts.defines:
         return None
     decision = governing(facts)
     newest = facts.defines[-1]
+    if decision is not None and decision.choice == "request_changes" and not (
+            newest.status == "done" and newest.run_id is not None and newest.run_id > decision.run_id):
+        # Only a Define revision completed after the change request reopens review: never an edited Specification.
+        return _view("revision_requested", facts, decision_id=decision.decision_id, card_id=decision.card_id,
+                     run_id=decision.run_id, spec_digest=decision.spec_digest, request_key=decision.request_key)
     if newest.status != "done":
-        if decision is not None and decision.choice == "request_changes":
-            return _view("revision_requested", facts, decision_id=decision.decision_id, card_id=decision.card_id,
-                         run_id=decision.run_id, spec_digest=decision.spec_digest)
         return None
     digest = facts.spec_digest
     if facts.policy is None or facts.repo is None or newest.run_id is None or digest is None \
@@ -132,7 +135,6 @@ def review(facts: PlanFacts) -> Optional[dict[str, Any]]:
             return _view("approved", facts, **present)
         if decision.choice == "hold":
             return _view("held", facts, ("approve", "request_changes"), **present)
-        return _view("revision_requested", facts, **present)
     unchanged = decision is not None and decision.choice == "request_changes" and decision.spec_digest == digest
     return _view("pending", facts, ("request_changes",) if unchanged else CHOICES, unchanged=unchanged, **present)
 
@@ -171,9 +173,10 @@ def refusal(facts: PlanFacts, view: Optional[Mapping[str, Any]], work: str) -> s
         "held": f"the owner held the plan; it waits for Approve plan or Request changes with {OWNER_SURFACES}",
         "revision_requested": "the owner requested changes: wait for the Define revision to complete, then the owner "
                               "reviews the revised plan",
-        "unavailable": "the plan (spec.md) is missing, unreadable, unsafe, empty or over 1 MiB, or redaction would "
-                       "clip it or withhold a whole section, so it cannot be reviewed: let Define write it again, then "
-                       "the owner reviews it",
+        "unavailable": "the plan (spec.md) cannot be reviewed: it is missing, unreadable, empty or over 1 MiB, or a "
+                       "line would have to be withheld (a private scenario reference, a secret or a control "
+                       "character) or the served text clipped. Ask Define for a revision that fixes it (host paths "
+                       "are fine: they show as placeholders), then the owner reviews it",
     }[state]
     return f"{head}: {nxt}. Silence is not approval; nothing was created and no Retry was spent."
 
