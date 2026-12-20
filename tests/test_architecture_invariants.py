@@ -1362,7 +1362,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports",
               "mutation_hardening_arch_rules", "mutation_hardening_land_gate", "mutation_hardening_cold_read"),
-    **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_approval_coexistence", "harness_approval_provenance","harness_gates_and_baselines",
+    **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_approval_coexistence", "harness_approval_provenance", "harness_approve_dry_run","harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",

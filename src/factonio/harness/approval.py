@@ -735,12 +735,13 @@ def _validate_approve_args(actor: Any, revoke: bool, ref: Any, expected_digest: 
         raise ValueError("expected_digest must be a 64-character lowercase hex SHA-256 digest")
 
 
-def _store_approval(approval_key: str, record: Optional[dict[str, Any]]) -> dict[str, Any]:
+def _store_approval(approval_key: str, record: Optional[dict[str, Any]], *, dry_run: bool = False) -> dict[str, Any]:
     """Under the store lock, merge ``record`` into the latest grants of ``approval_key`` (`plan_grant`) or, with
     ``record`` None, clear all of them; only that key is written, and only when it changes. Returns
     ``{approval_change, previous_digest, approved_digests, revoked_digests}`` plus, for a grant, the persisted grant's
-    ``approved_at``; a malformed (or explicit ``null``) key is refused."""
-    with approval_store_lock():
+    ``approved_at``; a malformed (or explicit ``null``) key is refused. ``dry_run`` plans the same change from a
+    lock-free read (the store is replaced atomically) and writes nothing, not even the lock file."""
+    with contextlib.nullcontext() if dry_run else approval_store_lock():
         approvals = _load_store(strict=True)
         grants = entry_grants(approvals[approval_key]) if approval_key in approvals else []
         if grants is None:
@@ -755,7 +756,7 @@ def _store_approval(approval_key: str, record: Optional[dict[str, Any]]) -> dict
             change, result, persisted = plan_grant(grants, record)
             approvals[approval_key] = {"grants": result}
             provenance = {"approved_at": persisted.get("approved_at")}
-        if change != "unchanged":
+        if change != "unchanged" and not dry_run:
             _write_store(approvals)
     return {"approval_change": change, "previous_digest": grants[-1]["digest"] if grants else None,
             "approved_digests": grant_digests(result),
@@ -772,18 +773,22 @@ def _refuse_linked_worktree(repo_spec: Any, path: Path, key: str) -> None:
 
 
 def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
-                    expected_digest: Optional[str] = None, actor: str = "cli") -> dict[str, Any]:
+                    expected_digest: Optional[str] = None, actor: str = "cli", dry_run: bool = False) -> dict[str, Any]:
     """Owner-only: grant the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
     `git show` and pinned to its commit) alongside the Repository's other grants, or ``revoke`` all of them. Every actor (``cli`` and the Dashboard's
     ``human``) is refused inside the factonio worker profile or a Kanban worker run; ``expected_digest`` (Dashboard) must equal the digest being
-    approved, else nothing is written (``refused``)."""
+    approved, else nothing is written (``refused``). ``dry_run`` returns the same result plus ``dry_run: True`` and
+    writes nothing (the owner-only refusal still applies)."""
+    if not isinstance(dry_run, bool):
+        raise ValueError("dry_run must be a boolean")
     _validate_approve_args(actor, revoke, ref, expected_digest)
     path, key, label = _resolve_target(repo_spec)
     _refuse_linked_worktree(repo_spec, path, key)
-    base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor}
+    base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor,
+            **({"dry_run": True} if dry_run else {})}
     if revoke:
         return {**base, "ok": True, "approved": False, "revoked": True, "approved_digest": None,
-                **_store_approval(key, None)}
+                **_store_approval(key, None, dry_run=dry_run)}
     manifest, md, commit = read_harness_at_ref(path, ref) if ref is not None else (*read_live_harness(path), None)
     if manifest is None and md is None:
         raise ValueError(f"No {_VERIFY_MD_REL} or {_HARNESS_JSON_REL} to approve"
@@ -795,7 +800,7 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
                 "error": "expected_digest does not match the harness commands; review the current list and retry"}
     record = {"digest": digest, "commands": commands, "approved_at": _now_iso(), "actor": actor, "ref": ref,
               "commit": commit}
-    change = _store_approval(key, record)
+    change = _store_approval(key, record, dry_run=dry_run)
     return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest, **change}
 
 

@@ -205,8 +205,8 @@ BOOTSTRAP_VERIFY_PARAMETERS: dict[str, Any] = {
         "repo": {"type": "string", "description": "Registered Repository slug, 'owner/repo', or local checkout path."},
         "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
         "dry_run": {"type": "boolean", "default": False,
-                    "description": "init / migrate: return generated or migrated content without writing "
-                    "(migrate writes are owner-only: refused in worker runs unless dry_run)."},
+                    "description": "init / migrate (other actions refuse it): return generated or migrated content "
+                    "without writing (migrate writes are owner-only: refused in worker runs unless dry_run)."},
         "prove": {
             "type": "boolean",
             "default": False,

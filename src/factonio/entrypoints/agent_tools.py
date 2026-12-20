@@ -719,6 +719,9 @@ def _tool_bootstrap_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
     run = _HARNESS_ACTIONS.get(action)
     if run is None:
         raise ValueError(f"action must be one of {', '.join(_HARNESS_ACTIONS)}; got {action!r}")
+    if action not in ("init", "migrate") and args.get("dry_run") not in (None, False):
+        raise ValueError(f"action={action} has no dry run (nothing was run or written); dry_run applies only to "
+                         "action=init and action=migrate")
     return {"action": action, **run(repo, args)}
 
 

@@ -248,6 +248,8 @@ def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
 
 
 def _print_harness_approve(res: dict[str, Any]) -> None:
+    if res.get("dry_run"):
+        print("DRY RUN: nothing was written; a real run would report:")
     change = res.get("approval_change")
     if res.get("revoked"):
         removed = res.get("revoked_digests") or []
@@ -450,6 +452,11 @@ def print_harness(action: str, res: dict[str, Any]) -> None:
     _HARNESS_PRINTERS.get(action, _print_harness_audit)(res)
 
 
+# The harness actions that honor --dry-run by writing nothing; every other action refuses the flag.
+HARNESS_DRY_RUN_ACTIONS = ("init", "migrate", "approve", "formal-starter", "o11y-starter", "flag-starter",
+                           "arch-starter", "structure-starter")
+
+
 def build_harness_parser(p: Any) -> Any:
     p.add_argument("action", choices=["init", "check", "show", "journeys", "audit", "prove-red", "prove-sensitivity",
                                       "verify-trace", "verify-model", "run-mechanical-checks", "approve", "migrate",
@@ -461,8 +468,9 @@ def build_harness_parser(p: Any) -> Any:
                    "checkout or one of its linked Worktrees).")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
     p.add_argument("--dry-run", action="store_true",
-                   help="init / migrate: print the generated or migrated harness without writing (migrate "
-                        "--dry-run --json prints the full migrated manifest, including the converted setup argv).")
+                   help="init / migrate / approve / *-starter: report what would be written, writing nothing "
+                        "(migrate --dry-run --json prints the full migrated manifest, including the converted setup "
+                        "argv); every other action refuses it.")
     p.add_argument(
         "--base",
         dest="base_ref",
