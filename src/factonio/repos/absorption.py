@@ -13,16 +13,17 @@ from datetime import datetime
 from typing import Any, Iterable, Optional
 
 from ..foundation.ports import ChangeMerge
-from ..foundation.validators import is_full_sha
+from ..foundation.validators import full_sha_or_none, is_full_sha
 from ..verification.land_gate import VerifyOutcome
 
 
 @dataclass(frozen=True)
 class ParentLanding:
     """The confirmed parent landing in the registered ``repo``: its gated, landed full ``head_sha`` from
-    ``head_branch`` onto ``base_branch``, the forge's ``merged_at`` and ``verified_head_sha`` (the head its own Verify
-    passed at exactly, else ``None``), and the repository its head branch lives in as its forge attested it
-    (``head_repository``, ``is_cross_repository``; ``None``: unknown)."""
+    ``head_branch`` onto the gated ``base_branch``, the forge's ``merged_at`` and ``verified_head_sha`` (the head its own Verify
+    passed at exactly, else ``None``), the repository its head branch lives in as its forge attested it
+    (``head_repository``, ``is_cross_repository``; ``None``: unknown), and what the forge attested after the merge:
+    its destination ``merged_base_branch`` and the trunk commit ``merge_commit_sha`` (``None``: not attested)."""
 
     change_id: Any
     head_branch: Any
@@ -34,6 +35,8 @@ class ParentLanding:
     repo: Any = None
     head_repository: Any = None
     is_cross_repository: Any = None
+    merged_base_branch: Any = None
+    merge_commit_sha: Any = None
 
 
 def forge_instant(value: Any) -> Optional[datetime]:
@@ -123,14 +126,24 @@ def _number(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def merge_is_head(merge_sha: Any, head_sha: Any) -> Optional[bool]:
+    """Whether the child merge commit is exactly the parent head: both must be valid full commit ids (``None``
+    otherwise: nothing is proven); ``False`` only means ancestry is still to be proven."""
+    merge, head = full_sha_or_none(merge_sha), full_sha_or_none(head_sha)
+    return None if merge is None or head is None else merge == head
+
+
 def parent_refusal(parent: ParentLanding) -> Optional[str]:
     """Why ``parent`` cannot deliver a stacked child (``None``: it can)."""
     if not _number(parent.change_id):
         return "the parent is not a numbered Change"
     if not is_full_sha(parent.head_sha) or parent.verified_head_sha != parent.head_sha:
         return "the parent's Verify did not pass at its exact landed head"
-    if not _branch(parent.default_branch) or parent.base_branch != parent.default_branch:
+    if not _branch(parent.default_branch) or parent.base_branch != parent.default_branch \
+            or parent.merged_base_branch != parent.default_branch:
         return "the parent did not land on the default branch"
+    if not is_full_sha(parent.merge_commit_sha):
+        return "the forge attests no parent merge or squash commit"
     if not _branch(parent.head_branch) or parent.head_branch == parent.default_branch:
         return "the parent's head branch is unknown"
     if parent.is_cross_repository is not False or not isinstance(parent.repo, str) or not parent.repo \

@@ -374,14 +374,20 @@ _PUBLICATIONS_SQL = (
 
 def active_publications(*, db_path: Optional[Path] = None) -> Optional[list[dict[str, Any]]]:
     """Every unsuperseded ``publish_change`` (or historical ``publish_pr``) row, enriched and exactly as recorded,
-    whatever its result, Workstream or repository spelling: never deduplicated, projected or windowed. Strictly
-    read-only: an absent `trail.db` yields ``[]``, an unreadable one ``None`` (callers fail closed)."""
+    whatever its result, Workstream or repository spelling: never deduplicated, projected or windowed. Each row adds
+    ``evidence_readable``: whether its stored evidence is a JSON object (`audit.evidence_object`), read in the same
+    snapshot, since the public ``evidence`` reads a malformed or non-object value as an object. Strictly read-only: an
+    absent `trail.db` yields ``[]``, an unreadable one ``None`` (callers fail closed)."""
     try:
         path = resolve_db_path(db_path)
         if not trail_db_exists(path):
             return []
         with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-            return [r for r in enrich(conn, conn.execute(_PUBLICATIONS_SQL).fetchall()) if r["is_superseded"] is False]
+            stored = conn.execute(_PUBLICATIONS_SQL).fetchall()
+            rows = enrich(conn, stored)
+            for row, raw in zip(rows, stored, strict=True):
+                row["evidence_readable"] = evidence_object(raw["evidence_json"]) is not None
+            return [r for r in rows if r["is_superseded"] is False]
     except (sqlite3.Error, OSError):
         return None
 
