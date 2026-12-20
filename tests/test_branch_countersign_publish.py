@@ -89,7 +89,8 @@ class _BranchCase(unittest.TestCase):
         self.cli = _cli()
         self.repo = "acme/sample"
 
-    def card(self, kind: str, verdict: str, *, sha: str = "", base: str = "main") -> str:
+    def card(self, kind: str, verdict: str | None, *, sha: str = "", base: str = "main",
+             created_at: int | None = None, **meta: object) -> str:
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
@@ -97,7 +98,10 @@ class _BranchCase(unittest.TestCase):
         with connect_closing() as conn:
             card = kb.create_task(conn, title=f"[verify:{kind}] {self.repo}@feat/x", body=body, assignee="factonio",
                                   tenant="t-pub", skills=[f"factonio:verify-{kind}"])
-        _complete(card, verdict)
+            if created_at is not None:
+                conn.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (created_at, card))
+                conn.commit()
+        _complete(card, verdict, **meta)
         return card
 
     def run_json(self, *argv: str) -> tuple[int, dict]:
@@ -117,6 +121,14 @@ class _BranchCase(unittest.TestCase):
     def assert_unpublished(self) -> None:
         self.assertIsNone(self.fx.origin_ref("feat/x"))
         self.assertEqual(self.gh.calls, [])
+
+    def assert_local_verification_refused(self, *args: str) -> dict:
+        """`publish` refuses at local verification, with no push and no forge call; returns the refusal."""
+        rc, refused = self.publish(*args)
+        self.assertEqual((rc, refused.get("check")), (1, "local_verification"), refused)
+        self.assertNotIn("countersign_decision_id", refused)
+        self.assert_unpublished()
+        return refused
 
     def rows(self) -> list[dict]:
         return _trail_rows("countersign_rejection")
@@ -145,9 +157,7 @@ class TestBranchCountersignGates(_BranchCase):
         self.assert_unpublished()
         rc, gone = self.run_json("countersign", self.repo, "feat/x", "--revoke", first["id"], *_WHY)
         self.assertEqual((rc, gone["revoked"]["supersedes_id"]), (0, first["id"]), gone)
-        rc, refused = self.publish()
-        self.assertEqual((rc, refused["check"]), (1, "local_verification"), refused)
-        self.assert_unpublished()
+        refused = self.assert_local_verification_refused()
         rc, res = self.countersign("--card", behavior, *_WHY)
         self.assertEqual(rc, 0, res)
         rc, published = self.publish()
@@ -174,14 +184,11 @@ class TestBranchCountersignGates(_BranchCase):
         _git(self.fx.local, "branch", "-f", "feat/x", self.fx.sha)
         _git(self.fx.local, "branch", "release", self.fx.base_sha)
         _git(self.fx.local, "push", "-q", "origin", "release")
-        rc, base = self.publish("--base", "release")
-        self.assertEqual((rc, base["check"]), (1, "local_verification"), base)
+        self.assert_local_verification_refused("--base", "release")
         rc, res = self.countersign("--card", behavior, *_WHY, branch="feat/none")
         self.assertEqual(rc, 1, res)
         later = self.card("code", "reject")
-        rc, uncovered = self.publish()
-        self.assertEqual((rc, uncovered["check"]), (1, "local_verification"), uncovered)
-        self.assertIn(later, uncovered["error"])
+        self.assertIn(later, self.assert_local_verification_refused()["error"])
         self.assertEqual(len(self.rows()), 1)
         self.assert_unpublished()
 
@@ -195,9 +202,7 @@ class TestBranchCountersignGates(_BranchCase):
         self.card("code", "pass", base="release")
         rc, res = self.countersign("--card", behavior, *_WHY)
         self.assertEqual((rc, res["countersign"]["evidence"]["base_branch"]), (0, "release"), res)
-        rc, default = self.publish()
-        self.assertEqual((rc, default["check"]), (1, "local_verification"), default)
-        self.assert_unpublished()
+        self.assert_local_verification_refused()
         rc, published = self.publish("--base", "release")
         self.assertEqual((rc, published.get("published"), published.get("countersign_decision_id")),
                          (0, True, res["countersign"]["id"]), published)
@@ -218,10 +223,7 @@ class TestBranchCountersignGates(_BranchCase):
         rc, res = self.countersign("--card", behavior, *_WHY)
         self.assertEqual(rc, 0, res)
         receipt(True)
-        rc, held = self.publish()
-        self.assertEqual((rc, held["check"]), (1, "local_verification"), held)
-        self.assertNotIn("countersign_decision_id", held)
-        self.assert_unpublished()
+        self.assert_local_verification_refused()
         receipt(False)
         rc, published = self.publish()
         self.assertEqual((rc, published.get("published")), (0, True), published)
@@ -239,9 +241,7 @@ class TestBranchCountersignGates(_BranchCase):
                 **rows[0]["evidence"], "forge": "gitlab"}}]), ("other base", [{**rows[0], "evidence": {
                 **rows[0]["evidence"], "base_branch": "release"}}])):
             with self.subTest(name), mock.patch.object(publish_verify, "find_countersigns", return_value=found):
-                rc, refused = self.publish()
-                self.assertEqual((rc, refused["check"]), (1, "local_verification"), refused)
-        self.assert_unpublished()
+                self.assert_local_verification_refused()
         with mock.patch.object(publish_verify, "find_countersigns", return_value=rows):
             rc, published = self.publish()
         self.assertEqual((rc, published.get("published")), (0, True), published)
@@ -293,8 +293,9 @@ class TestBranchCountersignGates(_BranchCase):
                 _change_target(bad, "github")
 
 
-def _rejected_panel(repo: str, sha: str) -> str:
-    """A spawned two-vendor local panel round of ``repo@feat/x`` at ``sha`` whose second Behavior lane rejects."""
+def _rejected_panel(repo: str, sha: str, *, unfinished: bool = False) -> str:
+    """A spawned two-vendor local panel round of ``repo@feat/x`` at ``sha`` whose second Behavior lane rejects (and,
+    when ``unfinished``, whose first Behavior lane is done without a verdict)."""
     from factonio.harness import bootstrap_verify_harness
     from factonio.orchestrator import spawn_verification_pair
     from tests._env import write_spec
@@ -306,7 +307,7 @@ def _rejected_panel(repo: str, sha: str) -> str:
                                     panel_models=TWO_VENDORS)["panel"]
     for i, lane in enumerate(panel["lanes"]):
         _complete(lane["verify_code_task_id"], "pass")
-        _complete(lane["verify_behavior_task_id"], "reject" if i else "pass")
+        _complete(lane["verify_behavior_task_id"], "reject" if i else None if unfinished else "pass")
     return str(panel["panel_id"])
 
 
@@ -353,3 +354,117 @@ class TestGitLabBranchCountersign(unittest.TestCase):
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/feat/x"), sha)
             published, = [r for r in _trail_rows("publish_change") if r["result"] == "published"]
             self.assertEqual(published["evidence"]["countersign_decision_id"], row["id"])
+
+
+class TestBranchCountersignCoverage(_BranchCase):
+    """A branch decision covers exactly the current failing set of its exact registration, branch, base and head."""
+
+    def test_a_panel_acceptance_never_clears_a_standard_failure_it_does_not_name(self):
+        panel = _rejected_panel(self.repo, self.fx.sha)
+        extra = self.card("code", "reject")
+        rc, res = self.countersign("--panel", panel, *_WHY)
+        self.assertEqual(rc, 1, res)
+        self.assertIn(f"failing set is verify_card_ids ['{extra}'], panel_id '{panel}'", res["error"])
+        self.assertEqual(self.rows(), [])
+        self.assert_local_verification_refused()
+        rc, res = self.countersign("--panel", panel, "--card", extra, *_WHY)
+        self.assertEqual(rc, 0, res)
+        ev = res["countersign"]["evidence"]
+        self.assertEqual((ev["verify_card_ids"], ev["verdicts"], ev["panel_id"], ev["panel_consensus"]),
+                         ([extra], {extra: "reject"}, panel, "reject"))
+        rc, published = self.publish()
+        self.assertEqual((rc, published.get("countersign_decision_id")), (0, res["countersign"]["id"]), published)
+
+    def test_a_standard_failure_recorded_after_a_panel_acceptance_blocks_publication(self):
+        panel = _rejected_panel(self.repo, self.fx.sha)
+        rc, res = self.countersign("--panel", panel, *_WHY)
+        self.assertEqual(rc, 0, res)
+        later = self.card("behavior", "inconclusive")
+        self.assert_local_verification_refused()
+        rc, again = self.countersign("--panel", panel, *_WHY)
+        self.assertEqual(rc, 1, again)
+        self.assertIn(later, again["error"])
+        rc, res = self.countersign("--panel", panel, "--card", later, *_WHY)
+        self.assertEqual(rc, 0, res)
+        rc, published = self.publish()
+        self.assertEqual((rc, published.get("countersign_decision_id")), (0, res["countersign"]["id"]), published)
+
+    def test_a_panel_lane_without_a_verdict_is_never_countersignable(self):
+        panel = _rejected_panel(self.repo, self.fx.sha, unfinished=True)
+        rc, res = self.countersign("--panel", panel, *_WHY)
+        self.assertEqual(rc, 1, res)
+        self.assertIn("Only a rejected or inconclusive verdict can be countersigned", res["error"])
+        self.assertEqual(self.rows(), [])
+        self.assert_local_verification_refused()
+
+    def test_a_superseded_deferral_is_not_part_of_the_failing_set(self):
+        from tests.test_deferred_criteria import aggregate_pass_example, named_check_example
+
+        def deferral(meta: dict) -> dict:
+            return {k: meta[k] for k in ("inconclusive_cause", "deferred_criteria") if k in meta}
+
+        code = self.card("code", "reject")
+        stale = self.card("behavior", "inconclusive", created_at=100, **deferral(named_check_example()))
+        self.card("behavior", "pass", created_at=101, **deferral(aggregate_pass_example()))
+        rc, res = self.countersign("--card", code, "--card", stale, *_WHY)
+        self.assertEqual(rc, 1, res)
+        self.assertIn(f"failing set is verify_card_ids ['{code}']", res["error"])
+        rc, res = self.countersign("--card", code, *_WHY)
+        self.assertEqual((rc, res.get("countersign", {}).get("evidence", {}).get("verify_card_ids")), (0, [code]), res)
+
+    def test_a_decision_for_an_older_verified_base_is_never_reported_as_current(self):
+        from factonio.repos import CountersignConflictError, countersign_change
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tests._repo_fixtures import _git
+
+        cards = [self.card("code", "pass"), self.card("behavior", "reject")]
+        sign = {"expected_head_sha": self.fx.sha, "verify_card_ids": [cards[1]], "why": "owner accepts",
+                "actor": "cli", "idempotency_key": "k-base"}
+        old = countersign_change(self.repo, "feat/x", **sign)["countersign"]
+        self.assertEqual(countersign_change(self.repo, "feat/x", **sign).get("replayed"), True)
+        _git(self.fx.local, "branch", "release", self.fx.base_sha)
+        _git(self.fx.local, "push", "-q", "origin", "release")
+        with connect_closing() as conn:
+            for card in cards:
+                body = conn.execute("SELECT body FROM tasks WHERE id = ?", (card,)).fetchone()[0]
+                conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body.replace("base=`main`", "base=`release`"),
+                                                                        card))
+            conn.commit()
+        with self.assertRaises(CountersignConflictError):
+            countersign_change(self.repo, "feat/x", **sign)
+        rc, res = self.countersign("--card", cards[1], *_WHY)
+        self.assertEqual(rc, 0, res)
+        self.assertNotIn("already_countersigned", res)
+        self.assertNotEqual(res["countersign"]["id"], old["id"])
+        self.assertEqual(res["countersign"]["evidence"]["base_branch"], "release")
+        rc, again = self.countersign("--card", cards[1], *_WHY)
+        self.assertEqual((rc, again.get("already_countersigned"), again["countersign"]["id"]),
+                         (0, True, res["countersign"]["id"]))
+        self.gh.base = "release"
+        rc, published = self.publish("--base", "release")
+        self.assertEqual((rc, published.get("countersign_decision_id")), (0, res["countersign"]["id"]), published)
+
+    def test_a_decision_never_outlives_its_repository_registration(self):
+        from factonio.repos import add_repo, remove_repo
+        from tests._repo_fixtures import _git
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        rc, first = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 0, first)
+        for forge, host in (("github", "ghe.example.com"), ("gitlab", None)):
+            with self.subTest(forge=forge, host=host):
+                remove_repo("acme-sample")
+                origin = f"https://{host}/acme/sample.git" if host else str(self.fx.origin)
+                _git(self.fx.local, "remote", "set-url", "origin", origin)
+                add_repo("acme/sample", local_path=str(self.fx.local), clone=False, inspect_remote=False,
+                         forge=forge, host=host)
+                _git(self.fx.local, "remote", "set-url", "origin", str(self.fx.origin))
+                if forge == "github":
+                    self.assert_local_verification_refused()
+                rc, res = self.countersign("--card", behavior, *_WHY)
+                self.assertEqual(rc, 0, res)
+                self.assertNotIn("already_countersigned", res)
+                ev = res["countersign"]["evidence"]
+                self.assertEqual((ev["forge"], ev.get("host")), (forge, host))
+        self.assertEqual(len(self.rows()), 3)
