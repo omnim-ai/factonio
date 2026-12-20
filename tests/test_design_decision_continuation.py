@@ -72,6 +72,13 @@ class _Fixture(unittest.TestCase):
 
         return trail.query_decisions_in_append_order(DESIGN_NAMES, workstream=WS)
 
+    def log(self, decision, card=None):
+        """The registered `factonio_log_decision` tool, as the driving session calls it."""
+        from factonio.entrypoints.agent_tools import _tool_log_decision
+
+        return _tool_log_decision({"decision": decision, "phase": "design", "workstream": WS,
+                                   "card_id": card or self.design, "why": "owner approved"})
+
     def notices(self):
         return [c.args[0] for c in self.host.inject_message.call_args_list]
 
@@ -214,14 +221,64 @@ class TestDesignDecisionOnce(_Fixture):
         self.assertEqual(self.rows(), [])
 
 
+class TestDesignDecisionScope(_Fixture):
+    """The once-only key and the wake read the scoped (Workstream, Design Card, phase ``design``) decision only."""
+
+    def offered(self, card):
+        items = self.client.get(API + "/v2/inbox").json()["items"]
+        return any(i["kind"] == "approve_design" and i["card_id"] == card for i in items)
+
+    def test_rows_of_another_workstream_phase_or_none_never_settle_the_design(self):
+        from factonio import trail
+
+        for n, extra in enumerate(({"workstream": "other-workstream"}, {"phase": "build"}, {"workstream": None})):
+            with self.subTest(extra=extra):
+                card = self.card("design", "spawn_design")
+                fields = {"workstream": WS, "phase": "design", "card_id": card, "why": "generic", **extra}
+                unrelated = trail.log_decision("approve_design", **fields)
+                self.assertTrue(self.offered(card))
+                res = self.post(card=card)
+                self.assertEqual(res.status_code, 201, res.text)
+                row = res.json()["decision"]
+                self.assertNotEqual(row["id"], unrelated["id"])
+                self.assertEqual((row["workstream"], row["phase"], row["card_id"], res.json()["notified"]),
+                                 (WS, "design", card, True))
+                self.assertEqual(self.host.inject_message.call_count, n + 1)
+                self.assertEqual(self.post(card=card).json()["decision"]["id"], row["id"])
+
+    def test_an_echo_with_an_equivalent_card_id_returns_the_human_decision(self):
+        human = self.post().json()["decision"]
+        for card in (f"{self.design} ", f" {self.design}", f"\t{self.design}\n"):
+            with self.subTest(card=card):
+                echo = self.log("design_approved", card)
+                self.assertEqual((echo["decision"]["id"], echo["replayed"]), (human["id"], True))
+                with self.assertRaisesRegex(ValueError, "decided once"):
+                    self.log("design_revision_requested", card)
+        self.assertEqual((len(self.rows()), self.host.inject_message.call_count), (1, 1))
+
+    def test_a_design_another_effective_decision_settled_records_but_never_wakes(self):
+        from factonio import trail
+
+        for n, (decision, fields) in enumerate((
+                ("design_approved", {"phase": "design"}),  # legacy unpinned chat approval
+                ("design_revision_requested", {"phase": "design"}),
+                ("design_approved", {"phase": None, "card_id": "<card>"}))):  # legacy pinned, no phase
+            with self.subTest(decision=decision, fields=fields):
+                with isolated_hermes_home(stores=True) as home:
+                    self.home = home
+                    self.card("define", "start_workstream")
+                    self.design = self.card("design", "spawn_design")
+                    card = {"card_id": self.design} if fields.get("card_id") else {}
+                    trail.log_decision(decision, workstream=WS, why="prior chat decision", **{**fields, **card})
+                    self.assertFalse(self.offered(self.design))
+                    res = self.post(("approve_design", "request_design_revision")[n % 2], card=self.design)
+                    self.assertEqual(res.status_code, 201, res.text)
+                    self.assertIs(res.json()["notified"], False)
+                self.host.inject_message.assert_not_called()
+
+
 class TestDrivingSessionContinuation(_Fixture):
     """A controlled driver consumes the real notice and uses the registered `factonio_log_decision` tool."""
-
-    def log(self, decision, card=None):
-        from factonio.entrypoints.agent_tools import _tool_log_decision
-
-        return _tool_log_decision({"decision": decision, "phase": "design", "workstream": WS,
-                                   "card_id": card or self.design, "why": "owner approved"})
 
     def test_woken_driver_uses_the_recorded_decision_without_a_second_row(self):
         from factonio import trail

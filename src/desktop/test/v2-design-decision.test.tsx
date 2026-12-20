@@ -1,7 +1,7 @@
-// The Inspector's Design decision (#635): a confirmed Approve design / Request revision shows the served outcome as
-// text in the Design step, kept after the refresh removes the actions and the item; a decision no session was asked
-// to continue also raises a warning; an older server's success (no wake fields) gets neutral feedback; a replacement
-// Design Card's actions drop the previous outcome.
+// The owner's Design decision (#635): a confirmed Approve design / Request revision, from Needs you or the Inspector,
+// announces the served outcome (a warning when no session was asked to continue) and keeps it as text in the
+// Inspector's Design step after the refresh removes the actions and the item; an older server's success (no wake
+// fields) gets neutral feedback; a replacement Design Card's actions drop the previous outcome.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
@@ -50,10 +50,12 @@ const outcome = (tree: unknown): string | null => {
   return hit === null ? null : normText(hit.node)
 }
 
-/** Confirm `kind` with a typed why against a server answering `answer`; then the refresh clears the decision. */
-async function decide(answer: unknown, kind = 'approve_design'): Promise<{ m: Mounted; tree: unknown }> {
+/** Confirm `kind` with a typed why at `from` against a server answering `answer`; then the refresh clears the
+ * decision and the tree is drawn there again. */
+async function decide(answer: unknown, kind = 'approve_design', from = INSPECT): Promise<{ m: Mounted; tree: unknown }> {
   serve(detailOf([APPROVE, REVISE]), [itemOf([APPROVE, REVISE])])
   const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? answer : {}) })
+  const render = (mm: Mounted): unknown => atLocation(from, () => { mm.render(); return mm.render() })
   let tree = render(m)
   const act = get(tree, n => n.props['data-kind'] === kind && n.props['className'] === 'fc2-act', kind)
   fire(find(act, byAttr('data-action', 'open-confirm')))
@@ -68,6 +70,46 @@ async function decide(answer: unknown, kind = 'approve_design'): Promise<{ m: Mo
 }
 
 const warnings = () => env.notifications.filter(n => (n as Rec)['kind'] === 'warning').map(n => (n as Rec)['message'])
+const said = () => env.notifications.map(n => [(n as Rec)['kind'], (n as Rec)['message']])
+
+describe('Design decision outcome from Needs you', () => {
+  const NEEDS_YOU = { row: '#/factonio?tab=work', card: '#/factonio?tab=work&item=approve_design-1' }
+  for (const [where, from] of Object.entries(NEEDS_YOU)) {
+    for (const kind of ['approve_design', 'request_design_revision']) {
+      for (const notified of [true, false]) {
+        test(`${where}, ${kind}, notified ${notified}: the served message is announced and the Inspector keeps it`, async () => {
+          const message = notified ? 'Decision recorded. The chat was asked to continue with it.'
+            : 'Decision recorded, but Factonio could not reach the Workstream\u2019s chat: continue in that chat.'
+          const { m, tree } = await decide({ ok: true, decision: { id: 'd_9' }, notified, message }, kind, from)
+          const posts = m.posts().filter(p => p.path === '/trail/decisions')
+          expect([posts.length, (posts[0]?.opts?.body as Rec | undefined)?.['decision']]).toEqual([1, kind])
+          expect(find(tree, byAttr('data-kind', kind))).toBeNull()
+          expect(said()).toEqual([[notified ? 'success' : 'warning', message]])
+          expect(outcome(render(m))).toBe(message)
+        })
+      }
+    }
+  }
+
+  test('an older server from Needs you: neutral feedback, no guessed delivery, the Inspector keeps it', async () => {
+    const { m } = await decide({ ok: true, decision: { id: 'd_8' } }, 'approve_design', NEEDS_YOU.card)
+    const recorded = 'Decision recorded. If the Workstream\u2019s chat does not continue with it, continue there.'
+    expect([said(), outcome(render(m))]).toEqual([[['info', recorded]], recorded])
+  })
+
+  test('an unrelated action keeps the generic success notice and keeps no Design outcome', async () => {
+    const note = { ...APPROVE, kind: 'record_note', label: 'Record note', pins: { ...APPROVE.pins, decision: 'note' } }
+    serve(detailOf([APPROVE]), [itemOf([note])])
+    const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? { ok: true, notified: false, message: 'x' } : {}) })
+    const draw = (): unknown => atLocation(NEEDS_YOU.card, () => { m.render(); return m.render() })
+    fire(find(draw(), byAttr('data-action', 'open-confirm')))
+    ;(get(draw(), n => n.type === 'textarea', 'why').props['onChange'] as (e: unknown) => void)({ target: { value: 'n' } })
+    fire(find(draw(), byAttr('data-action', 'confirm')))
+    await tick()
+    serve(detailOf([], false), [])
+    expect([said(), outcome(render(m))]).toEqual([[['success', 'Record note \u00b7 done']], null])
+  })
+})
 
 describe('Design decision outcome in the Inspector', () => {
   test('accepted: the served message stays as text after the refresh clears actions and item; no warning', async () => {

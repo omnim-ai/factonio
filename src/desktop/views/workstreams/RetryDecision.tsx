@@ -12,6 +12,7 @@
 // evidence. The server revalidates every POST: placement and availability here are never authorization.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { actionExecutorFor, actionId } from '../../api/actions'
+import { messageOf } from '../../api/designOutcome'
 import type { ActionOutcome } from '../../api/actions'
 import { useFocusWhen } from '../../api/host'
 import { contextMapFor, usePendingLocks, useRefusals } from '../../api/locks'
@@ -26,7 +27,7 @@ import { InterventionCard } from '../inbox/InterventionCard'
 import type { DecisionSlot } from '../inbox/InterventionCard'
 import { servedRetryDetail } from '../rail/RetryStage'
 import { closeOnEscape } from '../repos/EditorBars'
-import { Actions, messageOf } from './StagePanels'
+import { Actions } from './StagePanels'
 
 export const DECISION_KIND = 'record_retry_decision'
 const LOCK = 'retry-decision'

@@ -682,6 +682,11 @@ def scrub_public(value: Any) -> Any:
     return value
 
 
+def stored_text(value: Any) -> str:
+    """``value`` as a Decision Trail row stores a text field (trimmed, `scrub_public`-cleaned): compare identities in it."""
+    return str(scrub_public(str(value or "").strip()))
+
+
 # --- host-path vocabulary -------------------------------------------------------------------------
 
 # Absolute / home-relative / Windows paths, backslashes, parent traversal and Hermes home markers (check names).
