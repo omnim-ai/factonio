@@ -42,7 +42,6 @@ from ..verification.decision_host import (
     env_markers,
     http_markers,
     intent_digest,
-    owner_chat_digest,
     request_verdict,
     support_report,
     terms_digest,
@@ -86,27 +85,15 @@ def _importable(name: str) -> bool:
         return False
 
 
-def _owner_chats() -> frozenset[str]:
-    try:
-        return store.owner_chats()
-    except (sqlite3.Error, OSError):
-        raise DecisionRefused(503, "store_unavailable", "The Decision Trail is unavailable; nothing was recorded.") from None
-
-
 def host_facts() -> HostFacts:
     """What this process can observe about the installation (read-only)."""
     host = get_plugin_host()
-    try:
-        owner_chat = bool(_owner_chats())
-    except DecisionRefused:
-        owner_chat = False
     return HostFacts(
         hermes_version=_hermes_version(),
         host_admission=_importable("hermes_cli.dashboard_auth"),
         process_ancestry=sys.platform.startswith("linux"),
         keyed_injection=callable(getattr(host, "inject_message", None)),
         conversation_messages=callable(getattr(host, "post_message", None)),
-        owner_chat=owner_chat,
     )
 
 
@@ -121,6 +108,14 @@ def _process_environs() -> list[Mapping[str, str]]:
     return caller_environs(os.environ, ancestor_environs())
 
 
+def _serving_environs() -> list[Mapping[str, str]]:
+    """The initial environments of the serving process's ancestors only. A Hermes gateway writes agent session keys
+    into its own ``os.environ`` as it runs turns (pinned `agent/agent_init_session.py` sets ``HERMES_SESSION_ID``;
+    its startup sets ``HERMES_EXEC_ASK``), so the host's live environment says nothing about who started it; the
+    terminal an agent started a server from still shows its markers."""
+    return list(ancestor_environs())
+
+
 def cli_caller(*, interactive: bool) -> Caller:
     """The human CLI caller: worker context, agent-terminal markers on this process chain and a real terminal."""
     return Caller(surface="cli", worker=in_worker_context(), automation=env_markers(_process_environs()),
@@ -128,9 +123,10 @@ def cli_caller(*, interactive: bool) -> Caller:
 
 
 def http_caller(surface: str, *, user_agent: Optional[str], fetch_site: Optional[str]) -> Caller:
-    """One Dashboard / Desktop / phone request. The serving process itself must carry no worker or agent markers
-    (a server an agent started is not the owner's), and the request must not come from a known automated client."""
-    markers = http_markers(user_agent, fetch_site) + env_markers(_process_environs())
+    """One Dashboard / Desktop / phone request. The process chain that started the server must carry no worker or
+    agent markers (a server an agent started is not the owner's), and the request must not come from a known
+    automated client."""
+    markers = http_markers(user_agent, fetch_site) + env_markers(_serving_environs())
     return Caller(surface=surface if surface in HTTP_SURFACES else "unknown", worker=in_worker_context(),
                   automation=markers, interactive=True)
 
@@ -163,41 +159,21 @@ def open_probe(caller: Caller, *, driver_session: Optional[str], now: Callable[[
 _CHAT_ID_RE = re.compile(r"\A[^\s\x00]{1,256}\Z")
 
 
-def parse_owner_chat(value: Any) -> tuple[str, str]:
-    """``<platform>:<user id>`` as typed by the owner: ``(platform, user_id)``, else a 422 refusal."""
-    platform, sep, user_id = str(value or "").partition(":")
-    platform = platform.strip().lower()
-    if not sep or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", platform) or not _CHAT_ID_RE.fullmatch(user_id):
-        raise DecisionRefused(422, "invalid_request", "Name the chat as <platform>:<user id>; nothing was recorded.")
-    return platform, user_id
-
-
-def enroll_owner_chat(caller: Caller, chat: str, *, enrolled: bool, confirm: Callable[[str], bool]) -> dict[str, Any]:
-    """Enroll (or revoke) the owner's private chat ``<platform>:<user id>``: an owner caller only, after ``confirm``
-    returns true for the exact chat; the Trail keeps only its digest."""
-    _refuse(caller_verdict(caller, support()), 403)
-    platform, user_id = parse_owner_chat(chat)
-    if not confirm(f"{platform}:{user_id}"):
-        raise DecisionRefused(409, "stale_snapshot", "The typed confirmation does not match; nothing was recorded.")
-    store.set_owner_chat(owner_chat_digest(platform, user_id), enrolled=enrolled)
-    return {"chat": f"{platform}:{user_id}", "enrolled": enrolled}
-
-
 def _text(value: Any) -> str:
     return value if isinstance(value, str) and _CHAT_ID_RE.fullmatch(value) else ""
 
 
-def chat_origin(source: Any) -> Optional[ChatOrigin]:
-    """The documented transport identity of a chat command's ``source`` (`gateway.session.SessionSource`); ``None``
-    when the host passed none (a sensitive command then fails closed)."""
+def chat_origin(platform: Any, session_id: Any, source: Any) -> Optional[ChatOrigin]:
+    """The documented identity of a chat command: its ``platform`` and ``session_id`` keywords and its ``source``
+    (`gateway.session.SessionSource`); ``None`` when the host passed no source (the command then fails closed)."""
     if source is None:
         return None
-    platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
+    source_platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
     shared = getattr(source, "shared_session", False) is not False or getattr(source, "is_bot", False) is not False
-    return ChatOrigin(platform=str(platform or "").strip().lower(),
+    return ChatOrigin(platform=_text(platform).lower(), source_platform=str(source_platform or "").strip().lower(),
                       chat_type=str(getattr(source, "chat_type", "") or "").strip().lower(),
                       user_id=_text(getattr(source, "user_id", None)), chat_id=_text(getattr(source, "chat_id", None)),
-                      shared=shared)
+                      session_id=_text(session_id), shared=shared)
 
 
 def open_chat_probe(session_key: str, now: Callable[[], datetime] = _now) -> dict[str, Any]:
@@ -307,8 +283,9 @@ def result_text(probe_id: str, receipt: Mapping[str, Any]) -> str:
 
 
 def _update_summary(probe_id: str, text: str) -> str:
-    """Edit the probe's live chat summary in place: ``updated``, ``posted_new`` (the host fell back to a new message),
-    ``failed`` or ``not_live`` (no handle in this process, e.g. after a restart). Never posts on its own."""
+    """Edit the probe's live chat summary in place: ``updated``, ``no_viewer`` (a native chat's notice was replaced
+    but no client was attached to receive it), ``posted_new`` (the host fell back to a new message), ``failed`` or
+    ``not_live`` (no handle in this process, e.g. after a restart). Never posts on its own."""
     with _SUMMARIES_LOCK:
         handle, _ = _SUMMARIES.pop(probe_id, (None, None))
     if handle is None:
@@ -319,7 +296,9 @@ def _update_summary(probe_id: str, text: str) -> str:
         return "failed"
     if not isinstance(result, Mapping) or not result.get("ok"):
         return "failed"
-    return "posted_new" if result.get("fallback") else "updated"
+    if result.get("fallback"):
+        return "posted_new"
+    return "no_viewer" if result.get("delivered") is False else "updated"
 
 
 def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> None:
@@ -416,22 +395,19 @@ def summary_text(view: Mapping[str, Any]) -> str:
             f"Review and choose on the signed-in sheet: {where} . Expires {view['expires_at']}.")
 
 
-def _chat_refusal(session_key: str, source: Any) -> Optional[str]:
+def _chat_refusal(session_key: str, origin: Optional[ChatOrigin]) -> Optional[str]:
     """Why a chat command may not open a probe (before anything is written or posted), else ``None``."""
-    try:
-        verdict = chat_verdict(chat_origin(source), _owner_chats())
-    except DecisionRefused as exc:
-        return exc.message
+    verdict = chat_verdict(origin)
     if not verdict.allowed:
         return verdict.reason
     return None if _SESSION_KEY_RE.fullmatch(session_key or "") else "This chat has no session to continue."
 
 
-async def open_from_chat(*, session_key: str, source: Any, post: Callable[[str], Any]) -> str:
-    """`/factonio-probe` in the owner's enrolled private messaging chat (`chat_verdict`): open a probe bound to that
-    chat's session and post its summary there (kept for the in-place update). Any other or unknown chat is refused
-    before anything is written or posted. Returns the command's reply."""
-    refusal = _chat_refusal(session_key, source)
+async def open_from_chat(*, session_key: str, origin: Optional[ChatOrigin], post: Callable[[str], Any]) -> str:
+    """`/factonio-probe` in the owner's private native Hermes chat (`chat_verdict`): open a probe bound to that
+    session's routing key and post its summary there (kept for the in-place update). Any other or unknown chat is
+    refused before anything is written or posted. Returns the command's reply."""
+    refusal = _chat_refusal(session_key, origin)
     if refusal:
         return f"{refusal} Nothing was opened."
     try:

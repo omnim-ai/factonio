@@ -90,14 +90,16 @@ and runs the disposable probe end to end. `hermes factonio decision-host` and `/
 adapters. The reserved `decision_host_probe`, `decision_host_choice` and `decision_host_continuation` rows
 ([trail/decision_host.py](../src/factonio/trail/decision_host.py)) hold at most one choice per probe. A new choice
 sends one fixed notice to the session the owner named, through the host's keyed `inject_message`. The owner can also
-open a probe with `/factonio-probe` in a private messaging chat with a bot. Only the host's documented command
-`source` identifies that chat. It must be a one-to-one messaging chat the host does not mark shared. Its sender id
-must be one the owner enrolled from the human CLI (`decision-host enroll`, a digest in reserved
-`decision_host_owner_chat` rows). A group, channel, thread, shared, bot, unenrolled or unknown origin is refused before
-anything is written or posted. Native Hermes Mobile app sessions are gateway `local` sessions told apart only by a
-self-declared client label, so they are not a chat entry. Factonio then posts one summary there with
-`post_message`, links the signed-in phone review sheet (`?format=sheet`) and edits that summary in place after the
-choice. The edit handle and the keyed injector live only in the gateway process, so the sheet must be served by that
+open a probe with `/factonio-probe` in their own native Hermes chat. That is a gateway-owned `local` session shared
+by Desktop, the Webapp and the Hermes Mobile app, so Mobile resumes it with Desktop offline. Only the host's documented
+command keywords identify it: platform and source `local`, a `dm` that is not shared, an authenticated principal and
+a chat id equal to the calling session. Only operators this gateway authenticated can command such a session. A
+messaging bot chat, group, shared or unknown origin is refused before anything is written or posted. Factonio then
+posts one summary there with `post_message`, a keyed viewer notice in a `local` session. It links the signed-in phone
+review sheet (`?format=sheet`) and edits that summary in place after the choice (`no_viewer` when no client was
+attached). The sheet checks the process chain that started its server, not the gateway's own environment, which gains
+agent session keys as it runs turns. The edit handle and the keyed injector live only in the gateway process, so the
+sheet must be served by that
 gateway (the Webapp on its listener, plugins in-process). A separately started `hermes dashboard` records the choice
 with summary `not_live` and continuation `not_delivered`. After a gateway restart the summary reads `not_live`. Nothing
 is posted again. A continuation outcome

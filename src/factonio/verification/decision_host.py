@@ -59,7 +59,6 @@ class HostFacts:
     process_ancestry: bool  # this OS exposes the initial environments of the caller's process chain
     keyed_injection: bool  # the host exposes keyed `inject_message` to this plugin
     conversation_messages: bool  # the host exposes conversation-bound `post_message` with in-place edits
-    owner_chat: bool = False  # the owner enrolled at least one private messaging chat from the human CLI
     demonstrated: frozenset[tuple[str, str]] = DEMONSTRATED
 
 
@@ -68,7 +67,6 @@ _ANCESTRY = "process ancestry to tell a human shell from an agent terminal"
 _ADMISSION = "the host's authenticated plugin routes"
 _INJECTION = "keyed session injection"
 _MESSAGES = "conversation-bound messages with in-place edits"
-_OWNER_CHAT = "an enrolled private owner chat (`hermes factonio decision-host enroll <platform>:<user id>`)"
 
 
 def _prerequisites(surface: str, capability: str, facts: HostFacts) -> list[str]:
@@ -79,8 +77,8 @@ def _prerequisites(surface: str, capability: str, facts: HostFacts) -> list[str]
     missing += [] if facts.host_admission else [_ADMISSION]
     if capability == "driver" and not facts.keyed_injection:
         missing.append(_INJECTION)
-    if capability == "edit_in_place":
-        missing += ([] if facts.conversation_messages else [_MESSAGES]) + ([] if facts.owner_chat else [_OWNER_CHAT])
+    if capability == "edit_in_place" and not facts.conversation_messages:
+        missing.append(_MESSAGES)
     return missing
 
 
@@ -220,46 +218,40 @@ def typed_prefix_verdict(typed: Optional[str], current: Terms) -> Verdict:
     return ALLOWED
 
 
-# Platforms whose `/factonio-probe` is not a messaging chat with a bot: local client sessions (CLI, TUI, Desktop, the
-# Webapp and the native mobile app all drive gateway `local` sessions, told apart only by a self-declared client
-# label), API and webhook turns.
-NON_CHAT_PLATFORMS: frozenset[str] = frozenset({"", "cli", "tui", "desktop", "acp", "api", "api_server", "local",
-                                                 "webapp", "webhook", "msgraph_webhook"})
-# The host's chat types of a one-to-one conversation with the bot (`SessionSource.chat_type`).
-PRIVATE_CHAT_TYPES: frozenset[str] = frozenset({"dm", "direct", "private"})
+# The routing platform of a gateway-owned local session: the private conversation Hermes Desktop, the Webapp and the
+# native Hermes Mobile app drive (Mobile resumes it with Desktop offline). Only authenticated operators of this gateway
+# can create, attach to or command one (the host's `session:operator` boundary); a messaging bot chat is another
+# conversation. A local session's command reaches a plugin as a `dm` whose chat id is the session id.
+NATIVE_CHAT_PLATFORM = "local"
 
 
 @dataclass(frozen=True)
 class ChatOrigin:
-    """The host's transport identity of one chat command (`SessionSource`): never a grant by itself."""
+    """The host's identity of one chat command (its ``platform`` keyword and `SessionSource`): never a grant."""
 
-    platform: str
+    platform: str  # the calling platform the host passed (`local` for the native chat)
+    source_platform: str
     chat_type: str
     user_id: str
     chat_id: str
-    shared: bool  # the host marks the chat's session shared by every participant, or the sender is a bot
+    session_id: str
+    shared: bool  # the host marks the session shared by every participant, or the sender is a bot
 
 
-def owner_chat_digest(platform: str, user_id: str) -> str:
-    """The stored form of one enrolled owner chat: a digest of the platform and the sender's stable id."""
-    return hashlib.sha256(f"factonio-owner-chat\0{platform}\0{user_id}".encode("utf-8")).hexdigest()
-
-
-def chat_verdict(origin: Optional[ChatOrigin], owner_chats: frozenset[str]) -> Verdict:
-    """Whether a chat command comes from the owner's private conversation with the bot: a known messaging platform,
-    a one-to-one chat the host does not mark shared, and a sender whose stable id the owner enrolled from the human
-    CLI. An unknown origin is refused like a group."""
+def chat_verdict(origin: Optional[ChatOrigin]) -> Verdict:
+    """Whether a chat command comes from the owner's private native Hermes conversation: a gateway-owned local
+    session (both the calling platform and its source), one-to-one and unshared, with an authenticated principal and
+    a chat id that is the calling session. Messaging bot chats and any unknown or inconsistent origin are refused."""
     if origin is None or not origin.user_id or not origin.chat_id:
         return Verdict(False, "chat_unknown", "This chat's sender could not be verified.")
-    if origin.platform in NON_CHAT_PLATFORMS:
-        return Verdict(False, "not_messaging_chat", "Run /factonio-probe in your private messaging chat with Hermes.")
-    if origin.chat_type not in PRIVATE_CHAT_TYPES or origin.shared:
+    if NATIVE_CHAT_PLATFORM != origin.platform or NATIVE_CHAT_PLATFORM != origin.source_platform:
+        return Verdict(False, "not_native_chat", "Run /factonio-probe in your own Hermes chat (Desktop, the Webapp or "
+                                                 "Hermes Mobile); a messaging bot chat is not the native driving chat.")
+    if origin.chat_type != "dm" or origin.shared:
         return Verdict(False, "not_private", "Probes open only in a private one-to-one chat, never a group, channel "
                                              "or shared chat.")
-    if owner_chat_digest(origin.platform, origin.user_id) not in owner_chats:
-        return Verdict(False, "not_owner", "This chat is not an enrolled owner chat: send /whoami for your id, then "
-                                           "run `hermes factonio decision-host enroll <platform>:<user id>` in your "
-                                           "own terminal.")
+    if origin.session_id != origin.chat_id:
+        return Verdict(False, "chat_unknown", "This chat's session could not be verified.")
     return ALLOWED
 
 

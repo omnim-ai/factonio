@@ -31,13 +31,12 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.entrypoints import commands_decision_host as cli  # noqa: E402
 from factonio.runtime import decision_host as dh  # noqa: E402
-from factonio.trail import decision_host as store  # noqa: E402
 from factonio.trail.decisions import RESERVED_SYSTEM_DECISIONS, validate_user_decision  # noqa: E402
 from factonio.verification import decision_host as core  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
 FULL = core.HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True,
-                      conversation_messages=True, owner_chat=True)
+                      conversation_messages=True)
 BROWSER = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 PROBE_DECISIONS = ("decision_host_probe", "decision_host_choice", "decision_host_continuation")
 
@@ -59,6 +58,7 @@ def owner_home(host: Optional[FakeHost] = None, facts: core.HostFacts = FULL) ->
     """An isolated home whose serving process carries no worker or agent markers, on ``facts``."""
     with isolated_hermes_home() as home, \
             mock.patch.object(dh, "_process_environs", return_value=[]), \
+            mock.patch.object(dh, "_serving_environs", return_value=[]), \
             mock.patch.object(dh, "host_facts", return_value=facts), \
             mock.patch.object(dh, "get_plugin_host", return_value=host):
         yield home
@@ -120,12 +120,6 @@ class TestCapabilityReport(unittest.TestCase):
         report = core.support_report(replace(FULL, conversation_messages=False))
         self.assertEqual(report["mobile"]["state"], "unavailable")
         self.assertIn("in-place edits", report["mobile"]["reason"])
-        self.assertEqual((report["cli"]["state"], report["dashboard"]["state"]), ("supported", "unproven"))
-
-    def test_capability_without_an_enrolled_owner_chat_the_phone_path_is_unavailable(self):
-        report = core.support_report(replace(FULL, owner_chat=False))
-        self.assertEqual((report["mobile"]["state"], report["mobile"]["edit_in_place"]), ("unavailable", False))
-        self.assertIn("decision-host enroll", report["mobile"]["reason"])
         self.assertEqual((report["cli"]["state"], report["dashboard"]["state"]), ("supported", "unproven"))
 
     def test_capability_partial_host_without_keyed_injection_has_no_driver_but_keeps_owner_input(self):
@@ -222,6 +216,19 @@ class TestAuthorityCore(unittest.TestCase):
         self.assertEqual(owner.automation, ())
         self.assertEqual(agent.automation, ("HERMES_EXEC_ASK",))
 
+    def test_authority_a_gateway_that_ran_turns_still_serves_the_owner_but_not_an_agent_started_server(self):
+        # pinned Hermes's gateway sets these on itself at startup and when an agent turn starts in it
+        live = {"PATH": "/bin", "AI_AGENT": "hermes-agent", "HERMES_AGENT": "true", "HERMES_EXEC_ASK": "1",
+                "HERMES_SESSION_ID": "local-1"}
+        with mock.patch.dict(dh.os.environ, live, clear=True), \
+                mock.patch("factonio.config.config.is_worker_profile", return_value=False):
+            with mock.patch.object(dh, "ancestor_environs", return_value=[{"SHELL": "/bin/zsh"}]):
+                owner = dh.http_caller("mobile", user_agent=BROWSER, fetch_site="same-origin")
+            with mock.patch.object(dh, "ancestor_environs", return_value=[{"HERMES_SESSION_KEY": "agent:main"}]):
+                agent = dh.http_caller("mobile", user_agent=BROWSER, fetch_site="same-origin")
+        self.assertEqual(owner.automation, ())
+        self.assertEqual(agent.automation, ("HERMES_SESSION_KEY",))
+
     def test_authority_http_and_ui_automation_clients_are_refused(self):
         for ua in ("curl/8.9.1", "python-requests/2.32", "python-httpx/0.28", "Go-http-client/1.1", "testclient",
                    BROWSER.replace("Chrome/", "HeadlessChrome/"), "Mozilla/5.0 Playwright/1.50", None, ""):
@@ -252,7 +259,7 @@ class TestAuthorityCore(unittest.TestCase):
         self.assertFalse(core.typed_prefix_verdict(digest[:7], terms).allowed)
 
     def test_authority_probe_choice_names_are_reserved_from_notes_and_agent_tools(self):
-        for name in (*PROBE_DECISIONS, store.OWNER_CHAT_DECISION):
+        for name in PROBE_DECISIONS:
             self.assertIn(name, RESERVED_SYSTEM_DECISIONS)
             with self.assertRaises(ValueError):
                 validate_user_decision(name.upper())
@@ -264,7 +271,7 @@ class _Http:
     def __init__(self) -> None:
         _, self.client = _client()
 
-    def open(self, session: Optional[str] = "agent:main:telegram:dm:42") -> dict[str, Any]:
+    def open(self, session: Optional[str] = "agent:main:local:dm:local-cli-driver") -> dict[str, Any]:
         """Open a probe as the owner's CLI, then read it as the Dashboard serves it (dashboard-bound intents)."""
         probe_id = dh.open_probe(owner_cli(), driver_session=session)["id"]
         res = self.get(probe_id)
@@ -293,7 +300,7 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual((first.json()["replayed"], again.json()["replayed"]), (False, True))
         self.assertEqual(rows, [("decision_host_probe", "cli"), ("decision_host_choice", "human"),
                                 ("decision_host_continuation", "orchestrator")])
-        self.assertEqual([c[2] for c in host.calls], ["agent:main:telegram:dm:42"])
+        self.assertEqual([c[2] for c in host.calls], ["agent:main:local:dm:local-cli-driver"])
         self.assertIn(first.json()["receipt"]["id"], host.calls[0][0])
         self.assertEqual((view["state"], view["choices"], view["continuation"]), ("decided", [], "accepted"))
 
@@ -318,7 +325,7 @@ class TestAuthorityHttp(unittest.TestCase):
         api = _Http()
         with owner_home() as home:
             probe = api.open()
-            with mock.patch.object(dh, "_process_environs", return_value=[{"AI_AGENT": "hermes-agent"}]):
+            with mock.patch.object(dh, "_serving_environs", return_value=[{"AI_AGENT": "hermes-agent"}]):
                 res = api.post(probe["id"], choice_body(probe))
             self.assertEqual(len(trail_rows(home)), 1)
         self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"))
@@ -396,12 +403,14 @@ class TestAuthorityHttp(unittest.TestCase):
 
 
 class FakeSummary:
-    def __init__(self, ok: bool = True, fallback: bool = False) -> None:
-        self.ok, self.fallback, self.edits = ok, fallback, []
+    def __init__(self, ok: bool = True, fallback: bool = False, delivered: Optional[bool] = None) -> None:
+        self.ok, self.fallback, self.delivered, self.edits = ok, fallback, delivered, []
 
     def edit(self, text: str) -> dict[str, Any]:
         self.edits.append(text)
-        return {"ok": True, "message_id": "m1", "edited": not self.fallback, **({"fallback": True} if self.fallback else {})}
+        seen = {} if self.delivered is None else {"delivered": self.delivered}
+        return {"ok": True, "message_id": "m1", "edited": not self.fallback, **seen,
+                **({"fallback": True} if self.fallback else {})}
 
 
 class FakeChat:
@@ -413,22 +422,25 @@ class FakeChat:
         return self.summary
 
 
-def source(platform: str = "telegram", user_id: Any = "42", chat_type: Any = "dm", **extra: Any) -> Any:
+# A gateway-owned local session as pinned Hermes hands its command to a plugin (observed on a disposable 050b618
+# daemon): platform `local`, a `dm` source whose chat id is the session id, the operator principal as user id.
+SID = "local-" + "a" * 64
+KEY = f"agent:main:local:dm:{SID}"
+
+
+def source(platform: str = "local", user_id: Any = "uid:1000", chat_type: Any = "dm", **extra: Any) -> Any:
     """A host `SessionSource` as a plugin command receives it (transport identity only)."""
-    fields = {"chat_id": "42", "thread_id": None, "shared_session": False, "is_bot": False, **extra}
+    fields = {"chat_id": SID, "thread_id": None, "shared_session": False, "is_bot": False, **extra}
     return types.SimpleNamespace(platform=types.SimpleNamespace(value=platform), user_id=user_id, chat_type=chat_type,
                                  **fields)
-
-
-def enroll(platform: str = "telegram", user_id: str = "42", enrolled: bool = True) -> None:
-    store.set_owner_chat(core.owner_chat_digest(platform, user_id), enrolled=enrolled)
 
 
 DM = object()
 
 
-def chat_open(chat: FakeChat, src: Any = DM, key: str = "agent:main:telegram:dm:42") -> str:
-    return asyncio.run(dh.open_from_chat(session_key=key, source=source() if src is DM else src, post=chat.post))
+def chat_open(chat: FakeChat, src: Any = DM, key: str = KEY, platform: str = "local", session_id: str = SID) -> str:
+    origin = dh.chat_origin(platform, session_id, source() if src is DM else src)
+    return asyncio.run(dh.open_from_chat(session_key=key, origin=origin, post=chat.post))
 
 
 class TestAuthorityChat(unittest.TestCase):
@@ -437,9 +449,8 @@ class TestAuthorityChat(unittest.TestCase):
         return api.post(probe_id, choice_body(probe, key=f"sheet-{probe_id}"), surface="mobile")
 
     def test_authority_chat_probe_posts_one_summary_and_updates_it_in_place_after_the_sheet_choice(self):
-        api, host, chat = _Http(), FakeHost(), FakeChat(FakeSummary())
+        api, host, chat = _Http(), FakeHost(), FakeChat(FakeSummary(delivered=True))
         with owner_home(host) as home:
-            enroll()
             reply = chat_open(chat)
             probe_id = re.search(r"probe (d_[0-9a-f]{12})", reply).group(1)
             res = self._choose_on_sheet(api, probe_id)
@@ -449,22 +460,25 @@ class TestAuthorityChat(unittest.TestCase):
         self.assertIn(f"/api/plugins/factonio/v2/decision-host/probes/{probe_id}?format=sheet", chat.posts[0])
         self.assertEqual(chat.summary.edits, [host.calls[0][0]])
         self.assertIn("via mobile", chat.summary.edits[0])
-        self.assertEqual([c[2] for c in host.calls], ["agent:main:telegram:dm:42"])
+        self.assertEqual([c[2] for c in host.calls], [KEY], "the notice reaches only the chat's own session")
         body = res.json()["request"]
         self.assertEqual((body["summary"], body["continuation"]), ("updated", "accepted"))
         self.assertEqual([r[0] for r in rows], list(PROBE_DECISIONS))
 
     def test_authority_chat_summary_is_never_reposted_after_restart_or_reported_edited_on_fallback(self):
         api, chat, fallback = _Http(), FakeChat(FakeSummary()), FakeChat(FakeSummary(fallback=True))
+        unseen = FakeChat(FakeSummary(delivered=False))
         with owner_home(FakeHost()):
-            enroll()
             lost = re.search(r"d_[0-9a-f]{12}", chat_open(chat)).group(0)
             dh._SUMMARIES.clear()  # a gateway restart drops the host's in-memory message handle
             first = self._choose_on_sheet(api, lost).json()["request"]
             moved = re.search(r"d_[0-9a-f]{12}", chat_open(fallback)).group(0)
             second = self._choose_on_sheet(api, moved).json()["request"]
+            nobody = re.search(r"d_[0-9a-f]{12}", chat_open(unseen)).group(0)
+            third = self._choose_on_sheet(api, nobody).json()["request"]
         self.assertEqual((first["summary"], len(chat.posts), chat.summary.edits), ("not_live", 1, []))
         self.assertEqual(second["summary"], "posted_new")
+        self.assertEqual((third["summary"], len(unseen.posts)), ("no_viewer", 1), "an unseen edit is never reposted")
 
     def test_authority_summary_handles_of_expired_probes_are_dropped(self):
         now = datetime.now(timezone.utc)
@@ -476,58 +490,55 @@ class TestAuthorityChat(unittest.TestCase):
             kept = sorted(dh._SUMMARIES)
         self.assertEqual(kept, ["d_000000000002", "d_000000000003"])
 
-    def test_authority_chat_probe_needs_a_messaging_chat_and_is_refused_in_workers(self):
+    def test_authority_chat_probe_needs_the_native_chat_and_is_refused_in_workers(self):
         chat = FakeChat(FakeSummary())
+        bot_dms = [("telegram", source("telegram", user_id="42", chat_id="42")), ("signal", source("signal")),
+                   ("local", source("telegram")), ("telegram", source()), ("", source()), ("api_server", source())]
         with owner_home() as home:
-            enroll()
-            for platform in ("cli", "desktop", "tui", "local", "api_server", "webhook", ""):
-                enroll(platform)
-            replies = [chat_open(chat, source(p)) for p in ("cli", "desktop", "tui", "local", "api_server", "webhook", "")]
+            replies = [chat_open(chat, src, platform=p) for p, src in bot_dms]
             replies.append(chat_open(chat, key=""))
             with mock.patch("factonio.config.config.is_worker_profile", return_value=True):
                 replies.append(chat_open(chat))
             self.assertEqual(trail_rows(home), [])
         self.assertEqual(chat.posts, [])
         self.assertTrue(all("nothing was opened" in r.lower() for r in replies), replies)
+        self.assertIn("not the native driving chat", replies[0])
 
-    def test_authority_chat_probe_refuses_group_shared_unknown_and_unenrolled_chats_without_effects(self):
+    def test_authority_chat_probe_refuses_group_shared_unknown_and_inconsistent_chats_without_effects(self):
         refused = {
             "no source": None, "group": source(chat_type="group"), "channel": source(chat_type="channel"),
             "thread": source(chat_type="thread"), "blank type": source(chat_type=""), "no type": source(chat_type=None),
             "shared": source(shared_session=True), "bot": source(is_bot=True), "no sender": source(user_id=None),
-            "blank sender": source(user_id=" "), "numeric sender": source(user_id=42), "no chat": source(chat_id=""),
-            "other user": source(user_id="43"), "other platform": source("discord"), "revoked": source(user_id="44"),
+            "blank sender": source(user_id=" "), "numeric sender": source(user_id=1000), "no chat": source(chat_id=""),
+            "other session": source(chat_id="local-" + "b" * 64),
         }
         chat = FakeChat(FakeSummary())
         with owner_home(FakeHost()) as home:
-            enroll()
-            enroll(user_id="44")
-            enroll(user_id="44", enrolled=False)
             replies = {name: chat_open(chat, src) for name, src in refused.items()}
+            replies["no session id"] = chat_open(chat, session_id="")
             self.assertEqual(trail_rows(home), [])
         self.assertEqual(chat.posts, [])
         for name, reply in replies.items():
             self.assertIn("Nothing was opened.", reply, name)
         self.assertIn("private one-to-one chat", replies["group"])
-        self.assertIn("not an enrolled owner chat", replies["other user"])
         self.assertIn("could not be verified", replies["no source"])
+        self.assertIn("session could not be verified", replies["other session"])
 
-    def test_authority_chat_command_handler_reads_only_the_hosts_source(self):
+    def test_authority_chat_command_handler_reads_only_the_hosts_calling_session(self):
         registered: dict[str, Any] = {}
         chat = FakeChat(FakeSummary())
         ctx = types.SimpleNamespace(register_command=lambda name, handler, **kw: registered.update({name: handler}),
                                     apost_message=chat.post)
         cli.register_probe_command(ctx)
         handler = registered["factonio-probe"]
-        key = "agent:main:telegram:dm:42"
+        native = {"session_key": KEY, "session_id": SID, "platform": "local"}
         with owner_home(FakeHost()) as home:
-            enroll()
-            refused = asyncio.run(handler("", session_key=key, source=source(chat_type="group")))
-            missing = asyncio.run(handler("", session_key=key))
+            refused = asyncio.run(handler("", **native, source=source(chat_type="group")))
+            missing = asyncio.run(handler("", **native))
             self.assertEqual(trail_rows(home), [])
-            opened = asyncio.run(handler("", session_key=key, source=source()))
+            opened = asyncio.run(handler("", **native, source=source()))
             rows = trail_rows(home)
-        self.assertIn("source", inspect.signature(handler).parameters)
+        self.assertTrue({"source", "session_id", "platform", "session_key"} <= set(inspect.signature(handler).parameters))
         self.assertNotIn("Opened", refused + missing)
         self.assertIn("Opened probe d_", opened)
         self.assertEqual((rows, len(chat.posts)), ([("decision_host_probe", "human")], 1))
@@ -541,17 +552,17 @@ class TestAuthorityChat(unittest.TestCase):
         chat = FakeChat(FakeSummary())
         cli.register_probe_command(types.SimpleNamespace(
             register_command=lambda name, handler, **kw: registered.update({name: handler}), apost_message=chat.post))
-        dm = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42")
-        group = replace(dm, chat_id="-100", chat_type="group")
+        native = SessionSource(platform=Platform.LOCAL, chat_id=SID, chat_type="dm", user_id="uid:1000")
+        bot_dm = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42")
 
-        def run(src: Any) -> str:
-            return asyncio.run(invoke_plugin_command(registered["factonio-probe"], "", source=src, session_id="s",
-                                                     session_key="agent:main:telegram:dm:42", platform="telegram"))
+        def run(src: Any, platform: str = "local", key: str = KEY) -> str:
+            return asyncio.run(invoke_plugin_command(registered["factonio-probe"], "", source=src, session_id=SID,
+                                                     session_key=key, platform=platform))
         with owner_home(FakeHost()) as home:
-            enroll()
-            refused = [run(group), run(None)]
+            refused = [run(bot_dm, "telegram", "agent:main:telegram:dm:42"), run(replace(native, chat_type="group")),
+                       run(None)]
             self.assertEqual(trail_rows(home), [])
-            opened = run(dm)
+            opened = run(native)
         self.assertTrue(all("Nothing was opened." in r for r in refused), refused)
         self.assertIn("Opened probe d_", opened)
         self.assertEqual(len(chat.posts), 1)
@@ -576,8 +587,8 @@ class TestAuthorityChat(unittest.TestCase):
 
 class TestAuthorityCli(unittest.TestCase):
     def _run(self, action: str, *, probe_id: Optional[str] = None, choice: Optional[str] = None,
-             typed: str = "", tty: bool = True, as_json: bool = False, revoke: bool = False) -> tuple[int, str, str]:
-        args = argparse.Namespace(action=action, probe_id=probe_id, choice=choice, driver_session=None, revoke=revoke)
+             typed: str = "", tty: bool = True, as_json: bool = False) -> tuple[int, str, str]:
+        args = argparse.Namespace(action=action, probe_id=probe_id, choice=choice, driver_session=None)
         out, err, code = io.StringIO(), io.StringIO(), 0
         with mock.patch.object(cli, "_interactive", return_value=tty), \
                 mock.patch("builtins.input", return_value=typed), contextlib.redirect_stdout(out), \
@@ -622,30 +633,6 @@ class TestAuthorityCli(unittest.TestCase):
         self.assertEqual((opened[0], decided[0]), (1, 1))
         self.assertIn("agent terminal", decided[1])
         self.assertNotIn("No such", decided[1])
-
-
-    def test_authority_cli_enrolls_and_revokes_an_owner_chat_only_after_it_is_typed_again(self):
-        with owner_home() as home:
-            wrong = self._run("enroll", probe_id="telegram:42", typed="telegram:43")
-            malformed = self._run("enroll", probe_id="telegram", typed="telegram")
-            self.assertEqual(store.owner_chats(), frozenset())
-            ok = self._run("enroll", probe_id="Telegram:42", typed="telegram:42")
-            enrolled = store.owner_chats()
-            revoked = self._run("enroll", probe_id="telegram:42", typed="telegram:42", revoke=True)
-            db = (home / "plugin-data" / "factonio" / "trail.db").read_bytes()
-        self.assertEqual((wrong[0], malformed[0], ok[0], revoked[0]), (1, 1, 0, 0), (wrong, malformed, ok, revoked))
-        self.assertEqual(enrolled, frozenset({core.owner_chat_digest("telegram", "42")}))
-        self.assertIn("Enrolled telegram:42", ok[1])
-        self.assertIn("Revoked telegram:42", revoked[1])
-        self.assertNotIn(b"telegram:42", db, "only the digest of the chat is stored")
-
-    def test_authority_cli_enroll_in_an_agent_terminal_is_refused_before_anything_is_written(self):
-        with owner_home(), \
-                mock.patch.object(dh, "_process_environs", return_value=[{"HERMES_SESSION_KEY": "agent:main"}]):
-            refused = self._run("enroll", probe_id="telegram:42", typed="telegram:42")
-            chats = store.owner_chats()
-        self.assertEqual((refused[0], chats), (1, frozenset()))
-        self.assertIn("agent terminal", refused[1])
 
 
 if __name__ == "__main__":
