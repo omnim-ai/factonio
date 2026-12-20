@@ -259,7 +259,8 @@ class TestStore(unittest.TestCase):
                                                        "message": "Waiting for browser resource: all 1 slot in use"}])
             self.assertEqual(second.poll(self.CAPS), [])  # unchanged reason: no repeated event
             self.assertEqual(store.waiting_card_ids(), frozenset({"t_wait"}))
-            self.assertEqual(first.env(), {"FACTONIO_RESOURCE_BROWSER": "0", store.HOLD_ENV: first.hold})
+            self.assertEqual(first.env(), {"FACTONIO_RESOURCE_BROWSER": "0", store.HOLD_ENV: first.hold,
+                                           store.FD_ENV: f"{first._fd}:{first.hold}"})
             first.close()
             self.assertIsNone(second.poll(self.CAPS))
             self.assertEqual(store.waiting_card_ids(), frozenset())
@@ -391,23 +392,90 @@ class TestStore(unittest.TestCase):
             finally:
                 later.close()
 
-    def test_a_forged_or_stale_hold_chain_is_dropped(self):
+    @staticmethod
+    def _within(env: dict[str, str]) -> dict[str, int]:
+        with mock.patch.dict(os.environ, env):
+            return store.inherited_holds()
+
+    def test_only_a_named_descriptor_holding_the_jobs_own_lock_carries_a_hold(self):
+        with isolated_hermes_home():
+            held = store.Reservation({"browser": 1}, "a", "svc")
+            fd, hold = held._fd, held.hold
+            assert fd is not None
+            self.assertEqual(self._within(held.env()), {hold: fd})  # the runner's own locked copy
+            self.assertEqual(self._within({**held.env(), store.FD_ENV: f"x:{hold},{fd}:{hold}"}), {hold: fd})
+            for forged in ({store.HOLD_ENV: hold}, {store.FD_ENV: f"{fd}:{hold}"}, {store.HOLD_ENV: "forged"},
+                           {store.HOLD_ENV: hold, store.FD_ENV: f"{fd}:{hold.upper()}"},
+                           {store.HOLD_ENV: hold, store.FD_ENV: f"-{fd}:{hold}"},
+                           {store.HOLD_ENV: hold, store.FD_ENV: f"{fd} :{hold}"}):
+                self.assertEqual(self._within(forged), {}, forged)
+            closed = os.open(os.devnull, os.O_RDONLY)
+            os.close(closed)
+            other = os.open(os.devnull, os.O_RDONLY)
+            copy = os.open(store.plugin_dir() / "resource-holds" / f"{hold}.lock", os.O_RDWR)
+            try:
+                for wrong in (closed, other, copy):  # closed, another file, the lock file without its lock
+                    self.assertEqual(self._within({store.HOLD_ENV: hold, store.FD_ENV: f"{wrong}:{hold}"}), {})
+                held._unlock()  # the job ended: its lock is free, so even a descriptor on its file grants nothing
+                self.assertEqual(self._within({store.HOLD_ENV: hold, store.FD_ENV: f"{copy}:{hold}"}), {})
+                held.close()  # the file is gone too
+                self.assertEqual(self._within({store.HOLD_ENV: hold, store.FD_ENV: f"{copy}:{hold}"}), {})
+            finally:
+                os.close(other)
+                os.close(copy)
+            later = store.Reservation({"browser": 1}, "b", "svc")
+            try:
+                self.assertIsNone(later.poll(self.CAPS))  # the check above took no lock of its own
+            finally:
+                later.close()
+
+    def test_a_nested_chain_keeps_its_order_and_drops_only_the_entries_without_proof(self):
+        with isolated_hermes_home():
+            outer = store.Reservation({"browser": 1}, "outer", "svc")
+            with mock.patch.dict(os.environ, outer.env()):
+                inner = store.Reservation({"port": 1}, "inner", "svc")
+            try:
+                self.assertEqual(inner.chain, (outer.hold,))
+                env = inner.env()
+                self.assertEqual(env[store.HOLD_ENV], f"{outer.hold},{inner.hold}")
+                self.assertEqual(self._within(env), {outer.hold: outer._fd, inner.hold: inner._fd})
+                reversed_fds = {**env, store.FD_ENV: ",".join(reversed(env[store.FD_ENV].split(",")))}
+                self.assertEqual(list(self._within(reversed_fds)), [outer.hold, inner.hold])  # HOLD_ENV order wins
+                stray = os.open(os.devnull, os.O_RDONLY)
+                try:
+                    one_wrong = {**env, store.FD_ENV: f"{stray}:{outer.hold},{inner._fd}:{inner.hold}"}
+                    self.assertEqual(self._within(one_wrong), {inner.hold: inner._fd})
+                finally:
+                    os.close(stray)
+            finally:
+                inner.close()
+                outer.close()
+
+    def test_commands_and_setsid_children_of_the_hold_inherit_it_and_nothing_else_does(self):
         from factonio.foundation.git_cli import run_process_captured
 
-        code = ("import sys; sys.path.insert(0, sys.argv[1]);"
-                "from factonio.harness.runtime_parts.resource_store import inherited_holds; print(','.join(inherited_holds()))")
-        with mock.patch.dict(os.environ, {store.HOLD_ENV: "forged"}):
-            self.assertEqual(store.inherited_holds(), {})
+        # with an extra argument the check runs in a forked child that starts its own session first
+        probe = ("import os, sys; sys.path.insert(0, sys.argv[1])\n"
+                 "if sys.argv[2:]:\n    pid = os.fork()\n    if pid:\n        sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n"
+                 "    os.setsid()\n"
+                 "from factonio.harness.runtime_parts.resource_store import inherited_holds\n"
+                 "print(','.join(inherited_holds()), flush=True)")
+        src = str(PLUGIN_ROOT / "src")
         with isolated_hermes_home():
             held = store.Reservation({"browser": 1}, "a", "svc")
             env = {**os.environ, **held.env()}
-            with held.running():  # a command of the hold inherits its lock
-                out = run_process_captured([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], Path.cwd(), 60, env)
-            self.assertEqual(out["stdout"].strip(), held.hold)
-            # the same value without the inherited lock (forged, or a process outside the job): dropped
-            out = run_process_captured([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], Path.cwd(), 60, env)
+            with held.running():  # a command of the hold inherits its lock, also in a new session
+                for argv in ([sys.executable, "-c", probe, src], [sys.executable, "-c", probe, src, "setsid"]):
+                    self.assertEqual(run_process_captured(argv, Path.cwd(), 60, env)["stdout"].strip(), held.hold)
+            # the same variables without the inherited lock (forged, or a process outside the job): ignored
+            out = run_process_captured([sys.executable, "-c", probe, src], Path.cwd(), 60, env)
             self.assertEqual(out["stdout"].strip(), "")
             held.close()
+
+    def test_the_runner_hands_its_chain_down_to_unclaimed_hooks(self):
+        self.assertEqual(store.hold_env({}), {})
+        self.assertEqual(store.hold_env({"a" * 32: 7, "b" * 32: 9}),
+                         {store.HOLD_ENV: f"{'a' * 32},{'b' * 32}", store.FD_ENV: f"7:{'a' * 32},9:{'b' * 32}"})
 
     def test_wait_admits_at_once_or_reports_each_new_reason_until_the_slot_frees(self):
         events: list[dict[str, Any]] = []

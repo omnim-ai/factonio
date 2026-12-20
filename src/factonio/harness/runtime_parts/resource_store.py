@@ -37,6 +37,8 @@ RESOURCE_ENV_PREFIX = "FACTONIO_RESOURCE_"
 # Comma-separated hold ids of every managed hook a process runs inside, outermost first: how a nested hold finds the
 # holds it runs within. Trusted only for holds whose lock file the process holds open (`inherited_holds`).
 HOLD_ENV = "FACTONIO_HOLD_IDS"
+# Comma-separated ``<descriptor>:<hold>`` pairs: where the managed runner handed each hold's lock down to the command.
+FD_ENV = "FACTONIO_HOLD_FDS"
 POLL_INTERVAL_S = 0.5
 # Polls in a row that must find the same cycle before its victim gives up, so a hold mid-release is never blamed.
 DEADLOCK_CONFIRM_POLLS = 2
@@ -45,7 +47,7 @@ SCHEMA_VERSION = 4
 LOCK_WAIT_MESSAGE = ("Waiting for the host hook lock: an exclusive hook runs or waits; the slots are taken together "
                      "with it")
 CapacityFn = Callable[[], core.Capacities]
-_HOLD_RE = re.compile(r"[0-9a-f]{32}")
+_FD_ENTRY_RE = re.compile(r"([0-9]{1,9}):([0-9a-f]{32})")
 
 SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY AUTOINCREMENT, hold TEXT NOT NULL, "
@@ -84,40 +86,44 @@ def resource_env(labels: Mapping[str, tuple[str, ...]]) -> dict[str, str]:
     return {RESOURCE_ENV_PREFIX + name.upper(): ",".join(held) for name, held in labels.items()}
 
 
-def _open_files() -> dict[tuple[int, int], int]:
-    """``{(device, inode): descriptor}`` of the files this process has open."""
-    for listing in ("/proc/self/fd", "/dev/fd"):
-        try:
-            names = os.listdir(listing)
-        except OSError:
-            continue
-        out: dict[tuple[int, int], int] = {}
-        for name in names:
-            with contextlib.suppress(ValueError, OSError):
-                st = os.fstat(int(name))
-                out.setdefault((st.st_dev, st.st_ino), int(name))
-        return out
-    return {}
+def hold_env(holds: Mapping[str, int]) -> dict[str, str]:
+    """`HOLD_ENV` and `FD_ENV` for a command run within ``holds`` (``{hold: descriptor}``, outermost first, each lock
+    passed down at that descriptor); ``{}`` for none."""
+    if not holds:
+        return {}
+    return {HOLD_ENV: ",".join(holds), FD_ENV: ",".join(f"{fd}:{hold}" for hold, fd in holds.items())}
+
+
+def _holds_lock(fd: int, hold: str) -> bool:
+    """Whether ``fd`` is open on ``hold``'s lock file (same device and inode) and is the job's own locked copy: the
+    lock is held, and taking it again through ``fd`` is a no-op only for the holder (anyone else is refused)."""
+    try:
+        opened, lock = os.fstat(fd), os.lstat(_lock_path(hold))
+    except OSError:
+        return False
+    if (opened.st_dev, opened.st_ino) != (lock.st_dev, lock.st_ino) or _job_ended(hold):
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
 
 
 def inherited_holds() -> dict[str, int]:
-    """``{hold: descriptor}`` of the holds this process runs within (`HOLD_ENV`, outermost first), kept only when it
-    holds every one's lock file open, as each process of a hook's job inherits it. A forged or stale value yields
-    ``{}``, never trusted."""
-    claimed = [h for h in os.environ.get(HOLD_ENV, "").split(",") if h]
-    if not claimed or not all(_HOLD_RE.fullmatch(h) for h in claimed):
-        return {}
-    files = _open_files()
+    """``{hold: descriptor}`` of the holds this process runs within, in `HOLD_ENV` order (outermost first). A hold is
+    kept only when `FD_ENV` names a descriptor for it that `_holds_lock`; every other entry is ignored, so a forged
+    or stale value grants nothing. Reads no process table and no store."""
+    named: dict[str, int] = {}
+    for entry in os.environ.get(FD_ENV, "").split(","):
+        match = _FD_ENTRY_RE.fullmatch(entry)
+        if match is not None:
+            named.setdefault(match[2], int(match[1]))
     out: dict[str, int] = {}
-    for hold in claimed:
-        try:
-            st = os.stat(_lock_path(hold))
-        except OSError:
-            return {}
-        fd = files.get((st.st_dev, st.st_ino))
-        if fd is None:
-            return {}
-        out[hold] = fd
+    for hold in os.environ.get(HOLD_ENV, "").split(","):
+        fd = named.get(hold)
+        if fd is not None and hold not in out and _holds_lock(fd, hold):
+            out[hold] = fd
     return out
 
 
@@ -278,8 +284,9 @@ class Reservation:
             self._fd = None
 
     def env(self) -> dict[str, str]:
-        """The held `resource_env` plus `HOLD_ENV` naming this hold within its chain."""
-        return {**resource_env(self.labels), HOLD_ENV: ",".join((*self.chain, self.hold))}
+        """The held `resource_env` plus the `hold_env` of this hold within its chain."""
+        own = {self.hold: self._fd} if self._fd is not None else {}
+        return {**resource_env(self.labels), **hold_env({**self._within, **own})}
 
     def take_host(self) -> Optional[tuple[int, float]]:
         """The host hook lock `poll` took with the slots (``(descriptor, first try)`` for `host_hook_lock`), now the

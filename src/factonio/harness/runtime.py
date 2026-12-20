@@ -99,7 +99,7 @@ from .runtime_parts.env_sessions import (
     HOST_RUNTIME as HOST_RUNTIME, session_cache_env as session_cache_env,
 )
 from .runtime_parts.resource_store import (
-    HOLD_ENV, POLL_INTERVAL_S, Reservation, ResourceDeadlock, ResourceStoreError, inherited_holds,
+    POLL_INTERVAL_S, Reservation, ResourceDeadlock, ResourceStoreError, hold_env, inherited_holds,
 )
 from .runtime_parts.setup_approval import (
     execution_approval_kwargs, owned_label, owned_worktree, refused_setup, standalone_setup_refusal,
@@ -693,7 +693,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     before any attempt) and is judged on that ``HEAD`` and ``as_of`` (`reports.JourneyRun`). The whole scheduled hook (every
     attempt and its report gate) holds the `host_hook_lock` (exclusive for an ``exclusive`` hook, else shared); its
     facts land in ``host``, its wait never counts toward ``duration_s``, and a hook that cannot take it never runs.
-    ``resource_vars`` (the held `resource_env` and `HOLD_ENV`) reach the command; ``host_taken`` is the host hook
+    ``resource_vars`` (the held `resource_env` and `hold_env`) reach the command; ``host_taken`` is the host hook
     lock a claimed hook already took together with its slots (`HostLockGate`), held as is."""
     public = hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
@@ -825,7 +825,7 @@ def run_harness_hooks(
                 runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
             changed_list = write_changed_files_file(root, manifest, base_ref, session, caches)
             within = inherited_holds()
-            chain = {HOLD_ENV: ",".join(within)} if within else {}
+            chain = hold_env(within)
 
             def run(index: int, claim: Optional[Reservation]) -> Optional[dict[str, Any]]:
                 hook, hook_timeout = planned[index]
