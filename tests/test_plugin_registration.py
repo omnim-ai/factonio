@@ -10,7 +10,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 
 # Allow importing the plugin package by name `factonio` during unit tests.
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -44,10 +44,7 @@ class TestPluginRegistration(unittest.TestCase):
             os.symlink(str(PLUGIN_ROOT), str(plugin_link))
 
             # Write minimal vanilla config enabling factonio
-            (home / "config.yaml").write_text(
-                "plugins:\n  enabled:\n    - factonio\n",
-                encoding="utf-8",
-            )
+            (home / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
 
             manifest = parse_manifest_file(plugin_link / "plugin.yaml", plugin_link, "user", "")
             self.assertIsNotNone(manifest)

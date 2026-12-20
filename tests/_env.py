@@ -17,6 +17,9 @@ from typing import Any, Iterator
 from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+# `config.yaml` enabling the Factonio plugin. A loaded CI runner can overrun Hermes's 10 s default per-plugin load
+# deadline, which skips the plugin (no tools, no hooks); the host's maximum keeps the deadline-bounded load path.
+PLUGIN_CONFIG = "plugins:\n  enabled:\n    - factonio\n  load_timeout_seconds: 600\n"
 
 
 def _is_within(path: Path, root: Path) -> bool:

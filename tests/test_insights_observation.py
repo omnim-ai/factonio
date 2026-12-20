@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 from tests.test_watchdog_metrics_api import _kanban_conn
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -120,7 +120,7 @@ def _worker_profile(root: Path) -> Path:
     profile = root / "profiles" / "factonio"
     (profile / "plugins").mkdir(parents=True)
     os.symlink(str(PLUGIN_ROOT), str(profile / "plugins" / "factonio"))
-    (profile / "config.yaml").write_text("plugins:\n  enabled:\n    - factonio\n", encoding="utf-8")
+    (profile / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
     return profile
 
 

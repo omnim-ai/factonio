@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -862,9 +862,10 @@ class TestInterventionProducer(unittest.TestCase):
             self.addCleanup(clear)
         (self.home / "plugins").mkdir(parents=True, exist_ok=True)
         os.symlink(str(PLUGIN_ROOT), str(self.home / "plugins" / "factonio"))
-        (self.home / "config.yaml").write_text("plugins:\n  enabled:\n    - factonio\n", encoding="utf-8")
+        (self.home / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
         self.mgr = PluginManager()
         self.mgr.discover_and_load(force=True)
+        self.assertEqual(self.mgr.failed_loads(), [])
         _register(self.home)
 
     def _card(self, n: int = 1, skills: Any = None) -> tuple[str, int]:
