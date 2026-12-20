@@ -1508,8 +1508,9 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
         mine = {"id": "t_as", "title": "[assess] Repeated defect: u1", "skills": json.dumps([ra.ASSESS_SKILL]),
                 "status": "todo", "body": body}
         scope = {"repo": REPO, "workstream": WS, "unit": "u1"}
-        self.assertIs(ra.scoped_assessment(mine, **scope), mine)
-        for name, other in {"archived": {**mine, "status": "archived"}, "a Build Card": {
+        for status in ("todo", "done", "archived"):  # archiving answers nothing: the episode stays current
+            self.assertEqual(ra.scoped_assessment({**mine, "status": status}, **scope), {**mine, "status": status})
+        for name, other in {"a Build Card": {
                 **mine, "title": "[build] x", "skills": json.dumps(["factonio:build"])},
                 "another Unit": {**mine, "body": body.replace("`u1`", "`u2`")},
                 "another Repository": {**mine, "body": body.replace(REPO, "other/repo")}}.items():

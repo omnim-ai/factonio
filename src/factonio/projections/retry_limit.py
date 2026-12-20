@@ -23,10 +23,9 @@ from ..verification.panel import (
 from ..verification.retry_assessment import (
     OUTCOMES, PENDING_EPISODE, amendment_done, assessment_awaiting, assessment_handoff_failures,
     assessment_idempotency_key, assessment_metadata, bound_amendments, bound_decision, can_assess, early_stop,
-    ledger_open_code_ids, newest_assessment, newest_run_id, parse_amendment_stamp, parse_retry_decision_stamp,
+    keyed_card, ledger_open_code_ids, newest_assessment, newest_run_id, parse_amendment_stamp, parse_retry_decision_stamp,
     recurrence_links, requires_diagnosis, retry_allowance, retry_choice_failures, scoped_assessment,
 )
-from ..verification.rounds import board_order
 from . import actions
 from .served import served_text
 from .workstream_units import Attempt, card_view, epoch_ms, round_clock, safe_card_id
@@ -112,13 +111,11 @@ def _card(ctx: _Ctx, row: Card) -> dict[str, Any]:
 
 
 def _current_card(ctx: _Ctx, unit: Optional[str], newest_build: Card) -> Optional[Card]:
-    """The non-archived assessment Card of the current limit (its idempotency key on the newest Build; newest in board
-    order) when it is stamped for exactly this Repository, Workstream and Unit (`scoped_assessment`), else ``None``."""
-    key = assessment_idempotency_key(ctx.workstream, unit, str(newest_build["id"]))
-    hits = board_order([t for t in ctx.inp.tasks if ctx.inp.keys.get(str(t.get("id"))) == key
-                        and _status(t) != "archived"])
-    return scoped_assessment(hits[-1] if hits else None, repo=(ctx.inp.repo or {}).get("repo"),
-                             workstream=ctx.workstream, unit=unit)
+    """The assessment Card of the current limit (`keyed_card` of the newest Build's key in the one keyed snapshot,
+    archived too) when it is stamped for exactly this Repository, Workstream and Unit (`scoped_assessment`)."""
+    card = keyed_card(ctx.inp.tasks, ctx.inp.keys, assessment_idempotency_key(ctx.workstream, unit,
+                                                                               str(newest_build["id"])))
+    return scoped_assessment(card, repo=(ctx.inp.repo or {}).get("repo"), workstream=ctx.workstream, unit=unit)
 
 
 def _after_round(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> Optional[int]:

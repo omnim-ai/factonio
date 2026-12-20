@@ -657,12 +657,18 @@ def recurrence_links(tasks: Any, runs_by_task: Any, *, unit: Optional[str], repo
                         newest_round=len(builds), repo=repo)
 
 
+def keyed_card(tasks: Sequence[Mapping[str, Any]], keys: Mapping[str, Any], key: str) -> Optional[Mapping[str, Any]]:
+    """The newest Card of the snapshot ``tasks`` (archived too) whose idempotency key (``keys``: Card id -> key) is
+    ``key``, else ``None``. Unlike Hermes's replay rule, archiving a Card never makes its key absent."""
+    hits = board_order([t for t in tasks if keys.get(str(t.get("id"))) == key])
+    return hits[-1] if hits else None
+
+
 def scoped_assessment(card: Optional[Mapping[str, Any]], *, repo: Optional[str], workstream: str,
                       unit: Optional[str]) -> Optional[Mapping[str, Any]]:
-    """``card`` (the newest Build's keyed assessment Card) when it is a non-archived assessment Card stamped for
-    exactly Repository ``repo``, ``workstream`` and ``unit``, else ``None``."""
-    if card is None or classify_phase_from_card(card) != ASSESS_PHASE \
-            or str(card.get("status") or "").strip().lower() == "archived":
+    """``card`` (the newest Build's `keyed_card` assessment Card, archived too: archiving answers nothing) when it is
+    an assessment Card stamped for exactly Repository ``repo``, ``workstream`` and ``unit``, else ``None``."""
+    if card is None or classify_phase_from_card(card) != ASSESS_PHASE:
         return None
     return card if assessment_stamps(card.get("body")) == (repo, workstream, unit) else None
 

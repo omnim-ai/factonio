@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
+import sqlite3
 import sys
 import unittest
 from typing import Any, Optional
@@ -21,7 +23,8 @@ from tests import test_retry_limit as trl  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
-    ACCEPTANCE, SPEC, _cards, _complete, _db, _full_fix, _rows, _spawn, _worker_tools, amendment_card, at_limit,
+    ACCEPTANCE, DIAGNOSIS, LINKED, SPEC, _cards, _complete, _db, _full_fix, _rows, _spawn, _worker_tools,
+    amendment_card, at_limit, repeat_board, supersede,
 )
 
 
@@ -415,3 +418,113 @@ class TestAdvisoryOnlyRouting(unittest.TestCase):
             verify = {**card("t_c3", "code", 0), "created_at": 4_000_000_000, "parents": (first["task_id"],)}
             _seed([verify], {"t_c3": [run("pass", [], head_sha="3" * 40)]})
             self.assert_refused(tools, "t_c2#1")
+
+
+class _KeyReadFails(sqlite3.Connection):
+    """A connection whose idempotency-key lookups fail, as a locked or corrupt index would: every other read works."""
+
+    def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:  # type: ignore[override]
+        if "idempotency_key = ?" in sql:
+            raise sqlite3.OperationalError("database disk image is malformed")
+        return super().execute(sql, *args)
+
+
+@contextlib.contextmanager
+def key_read_fails() -> Any:
+    real = sqlite3.connect
+    with mock.patch("sqlite3.connect", lambda *a, **kw: real(*a, **{"factory": _KeyReadFails, **kw})):
+        yield
+
+
+def _held(test: unittest.TestCase, out: dict[str, Any], says: str) -> None:
+    test.assertIs(out["ok"], False, out)
+    test.assertIn(says, out["error"])
+    test.assertIn("No Build Card", out["error"])
+
+
+class TestUnknownEpisodeEvidence(unittest.TestCase):
+    """Only the owner's decision answers a pending assessment: an unreadable or inconsistent key read or an archived
+    assessment Card is never a proven absence of the episode, also after its recurrence link is gone."""
+
+    CASES = tuple(itertools.product(("code", "behavior"), ((7, 7), (None, None)), (False, True)))
+
+    def _pending(self, tools: dict[str, Any], lane: str, prs: Any, done: bool) -> tuple[dict[str, Any], str]:
+        repeat_board(LINKED, lane=lane, prs=prs)
+        first = _spawn(tools)["retry_limit"]
+        aid = first["assessment_task_id"]
+        if done:
+            _complete(aid, {**_full_fix(aid), **DIAGNOSIS})
+        supersede(lane, prs, "related_prior", "rerun")  # the link that opened the episode is gone
+        return first, ("owner_decision" if done else "assessment")
+
+    def _nothing_spent(self, cards: int) -> None:
+        self.assertEqual((_rows("spawn_build"), len(_rows("spawn_assessment")), _rows("retry_limit_decision")),
+                         ([], 1, []))
+        self.assertEqual(len(_cards()), cards)
+
+    def test_an_unreadable_key_read_holds_and_the_recovered_read_shows_the_same_waiting_episode(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        for lane, prs, done in self.CASES:
+            with self.subTest(lane=lane, local=prs[0] is None, done=done), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                first, awaiting = self._pending(tools, lane, prs, done)
+                cards = len(_cards())
+                with key_read_fails():
+                    _held(self, _spawn(tools), "cannot be read")
+                self._nothing_spent(cards)
+                self.assertEqual(api.unit()["retry_limit"]["state"], awaiting)
+                self.assertEqual(_spawn(tools)["retry_limit"], {**first, "awaiting": awaiting})
+                self._nothing_spent(cards)
+
+    def test_an_archived_unanswered_assessment_still_holds_without_a_duplicate(self):
+        from tests.test_v2_retry_limit import _Api
+
+        api, tools = _Api(), _tools()
+        for lane, prs, done in self.CASES:
+            with self.subTest(lane=lane, local=prs[0] is None, done=done), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                first, _ = self._pending(tools, lane, prs, done)
+                aid = first["assessment_task_id"]
+                trl._alter(aid, status="archived")
+                cards = len(_cards())
+                for _ in range(2):
+                    out = _spawn(tools)
+                    _held(self, out, f"assessment Card {aid} of the newest Build still stops the next repair")
+                    self.assertEqual(out["retry_limit"]["assessment_task_id"], aid)
+                self._nothing_spent(cards)
+                self.assertEqual(api.unit()["retry_limit"]["state"], "assessment")
+
+    def test_a_key_held_by_a_card_outside_the_snapshot_is_inconsistent_and_holds(self):
+        tools = _tools()
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=3)
+            first, _ = self._pending(tools, "code", (7, 7), False)
+            with contextlib.closing(_db()) as conn, conn:
+                conn.execute("UPDATE tasks SET tenant = 'elsewhere' WHERE id = ?", (first["assessment_task_id"],))
+            _held(self, _spawn(tools), "cannot be read")
+            self.assertEqual((_rows("spawn_build"), len(_rows("spawn_assessment"))), ([], 1))
+
+    def test_after_recovery_only_the_matching_complete_fix_grants_one_stamped_build(self):
+        tools, owner = _tools(), trl.TestOwnerDecision()
+        for lane, prs in itertools.product(("code", "behavior"), ((7, 7), (None, None))):
+            with self.subTest(lane=lane, local=prs[0] is None), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                aid = self._pending(tools, lane, prs, True)[0]["assessment_task_id"]
+                stale = trl._earlier_episode_decision(aid)  # governs, but answers another Card
+                with key_read_fails():
+                    _held(self, _spawn(tools), "cannot be read")
+                held = _spawn(tools)["retry_limit"]
+                self.assertEqual((held["awaiting"], held["decision_id"]), ("owner_decision", stale))
+                code, recorded = owner._decide(aid, "complete_fix", "--confirm")
+                self.assertEqual(code, 0, recorded)
+                with key_read_fails():
+                    _held(self, _spawn(tools), "cannot be read")  # unknown evidence spends no decision either
+                self.assertEqual(_rows("spawn_build"), [])
+                built = _spawn(tools)
+                self.assertIs(built["ok"], True, built)
+                self.assertEqual(ra.parse_retry_decision_stamp(_cards()[built["task_id"]]["body"]),
+                                 json.loads(recorded)["decision_id"])
+                self.assertIs(_spawn(tools)["ok"], False)
+                self.assertEqual((len(_rows("spawn_build")), len(_rows("spawn_assessment"))), (1, 1))

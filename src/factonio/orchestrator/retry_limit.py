@@ -14,8 +14,8 @@ from ..config.config import (
 )
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import (
-    create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, query_workstream_cards,
-    read_task_row, resolve_calling_session_id, resolve_kanban_db_path, state_unknown_boundary,
+    create_workstream_task, find_idempotent_task, open_board, preflight_card_creation,
+    query_workstream_cards, read_task_row, resolve_calling_session_id, resolve_kanban_db_path, state_unknown_boundary,
 )
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
@@ -39,8 +39,8 @@ from ..verification.retry_assessment import (
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    closure_cards, guard_closed_workstream, ledger_snapshot, linked_cards, mechanical_receipts, refuse_advisory_only,
-    repeat_stop, restricted_scenario_names, unit_label, workstream_mode,
+    RetryStoreUnavailable, closure_cards, guard_closed_workstream, keyed_assessment, ledger_snapshot, linked_cards,
+    mechanical_receipts, refuse_advisory_only, repeat_stop, restricted_scenario_names, unit_label, workstream_mode,
 )
 
 OWNER_SURFACES = ("the Desktop Inbox (the dashboard's Retry assessment step), `hermes factonio retry-decision <repo> --workstream W "
@@ -51,10 +51,6 @@ OWNER_SURFACES = ("the Desktop Inbox (the dashboard's Retry assessment step), `h
 class RetryDecisionConflict(ValueError):
     """The owner already decided on this assessment Card (it is decided once), or a newer assessment or run replaced
     the one decided on; nothing was recorded."""
-
-
-class RetryStoreUnavailable(ValueError):
-    """`kanban.db` cannot be read, so the assessment Card cannot be checked; nothing was recorded."""
 
 
 class RetryLimitReached(ValueError):
@@ -99,9 +95,10 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if builds else None
     refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
+    keyed = keyed_assessment(workstream, board, unit, tasks, builds)
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=runs)
-    links, stop = repeat_stop(workstream, board, repo, unit, tasks, runs, builds, decision) if verdict["allowed"] \
+    links, stop = repeat_stop(workstream, board, repo, unit, tasks, runs, builds, decision, keyed) if verdict["allowed"] \
         else ([], None)
     if verdict["allowed"] and stop is None:
         return {"entry": entry, "decision_id": verdict["decision_id"],
@@ -110,7 +107,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"],
                "trigger": REPEATED_DEFECT if stop else RETRY_LIMIT}
     if verdict["limit"] or stop:
-        payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, links,
+        payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, links, keyed,
                                          pending=stop == PENDING_EPISODE))
     reason = _repeat_reason(links, payload, decision) if stop else verdict["reason"]
     if payload["trigger"] == RETRY_LIMIT and links:
@@ -153,8 +150,8 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
 
 def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                      payload: Mapping[str, Any], links: list[dict[str, Any]], *, pending: bool = False
-                      ) -> dict[str, Any]:
+                      payload: Mapping[str, Any], links: list[dict[str, Any]], keyed: Optional[Mapping[str, Any]],
+                      *, pending: bool = False) -> dict[str, Any]:
     """``{awaiting, assessment_task_id, trigger}`` at the limit or a repeat (``links``): ``verify`` with nothing to
     assess yet, else the one Card of the newest Build (one key, so a repeat and the limit never assess it twice). A
     reused Card keeps the trigger it was created for (`assessment_trigger`), whatever the Retry limit is now; a
@@ -165,9 +162,8 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
             newest, runs=runs.get(newest["id"]), unfinished=unfinished_verify_cards(tasks, unit),
             has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit)):
         return {"awaiting": "verify"}
-    key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
-    card_id = find_idempotent_task(resolve_kanban_db_path(board), key)
-    if card_id is None:
+    if keyed is None:
+        key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
         names = restricted_scenario_names(workstream)
         history = build_findings_ledger(linked, runs, receipts, unit=unit, restricted_names=names)
         ledger = render_findings_ledger(history, retry_number=int(payload["retries_used"]),
@@ -178,9 +174,8 @@ def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, 
         card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger + recurrence, key, payload,
                                     links)
         return {"awaiting": assessment_awaiting(None), "assessment_task_id": card_id}
-    card = next((t for t in tasks if str(t.get("id")) == card_id), {})
-    return {"awaiting": assessment_awaiting(card.get("status")), "assessment_task_id": card_id,
-            "trigger": assessment_trigger(card.get("body")) if card else payload["trigger"]}
+    return {"awaiting": assessment_awaiting(keyed.get("status")), "assessment_task_id": str(keyed["id"]),
+            "trigger": assessment_trigger(keyed.get("body"))}
 
 
 def _repairs(builds: list[dict[str, Any]], runs: Mapping[str, Any], links: list[dict[str, Any]]

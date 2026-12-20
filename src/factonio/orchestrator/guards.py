@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.store_kanban import (
-    current_board, find_idempotent_task, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path,
+    current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
@@ -30,7 +30,7 @@ from ..verification.findings_ledger import (
     render_findings_ledger, unfinished_verify_cards,
 )
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, AmendmentStamps, advisory_only_retry, assessment_idempotency_key, early_stop,
+    PROMISE_APPROVAL_DECISION, AmendmentStamps, advisory_only_retry, assessment_idempotency_key, early_stop, keyed_card,
     promise_approved, recurrence_links, scoped_assessment,
 )
 from .common import facade
@@ -267,17 +267,47 @@ def refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[s
 
 def repeat_stop(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                 tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                decision: Optional[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], Optional[str]]:
+                decision: Optional[Mapping[str, Any]], keyed: Optional[Mapping[str, Any]]
+                ) -> tuple[list[dict[str, Any]], Optional[str]]:
     """The Retry-limit guard's repeated-defect read, ``(links, stop)``: the newest round's evidenced repeats
     (`retry_assessment.recurrence_links`; ``[]`` with an unfinished Verify Card, which the complete-round guard
-    refuses) and how they or the newest Build's pending repeated-defect assessment stop this repair (`early_stop`;
-    ``None``: they do not)."""
+    refuses) and how they or the newest Build's pending repeated-defect assessment (``keyed``, its key's Card in the
+    guard's snapshot) stop this repair (`early_stop`; ``None``: they do not)."""
     unfinished = unfinished_verify_cards(tasks, unit)
     links = recurrence_links(linked_cards(board, tasks), runs, unit=unit, repo=repo.get("repo")) \
         if builds and not unfinished else []
-    card_id = find_idempotent_task(resolve_kanban_db_path(board), assessment_idempotency_key(
-        workstream, unit, str(builds[-1]["id"]))) if builds else None
-    current = scoped_assessment(next((t for t in tasks if card_id is not None and str(t.get("id")) == card_id), None),
-                                repo=repo.get("repo"), workstream=workstream, unit=unit)
+    current = scoped_assessment(keyed, repo=repo.get("repo"), workstream=workstream, unit=unit)
     stop = early_stop(links, unfinished=unfinished, decision=decision, current=current)
     return (links if stop else []), stop
+
+
+class RetryStoreUnavailable(ValueError):
+    """`kanban.db` cannot be read (or reads inconsistently), so the assessment Card cannot be checked; nothing was
+    recorded or created."""
+
+
+def keyed_assessment(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
+                     builds: list[dict[str, Any]]) -> Optional[Mapping[str, Any]]:
+    """The newest Build's assessment Card (`keyed_card`, archived too) in the guard's snapshot ``tasks``, its key read
+    strictly; ``None`` only on proven absence. `RetryStoreUnavailable` when the key cannot be read or names a Card
+    outside the snapshot: an unknown episode authorizes no Build and no second assessment."""
+    if not builds:
+        return None
+    key = assessment_idempotency_key(workstream, unit, str(builds[-1]["id"]))
+    try:
+        conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
+        if conn is None:
+            raise sqlite3.OperationalError("kanban.db is missing")
+        with closing(conn):
+            ids = [str(r[0]) for r in conn.execute("SELECT id FROM tasks WHERE idempotency_key = ?", (key,))]
+    except sqlite3.Error as exc:
+        why = f"its key cannot be read ({type(exc).__name__})"
+    else:
+        snapshot = {str(t.get("id")) for t in tasks}
+        if all(i in snapshot for i in ids):
+            return keyed_card(tasks, dict.fromkeys(ids, key), key)
+        why = "its key names a Card the Workstream's snapshot cannot be read with"
+    raise RetryStoreUnavailable(
+        f"{unit_label(unit)}: the newest Build's assessment Card cannot be read: {why}, so whether an assessment "
+        "still awaits the owner is unknown. No Build Card or assessment Card was created; retry once kanban.db reads "
+        "consistently.")
