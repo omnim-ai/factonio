@@ -522,13 +522,14 @@ class TestBatchScheduleSchemaHardening(unittest.TestCase):
                 hs.validate_hooks([self._hook("a", 1), self._hook("b")], subset=subset)
         self.assertEqual(len(hs.validate_hooks([self._hook("a"), self._hook("b")])), 2)
 
-    def test_batch_version_errors_are_exact(self) -> None:
-        hooks = [self._hook("a", 1), self._hook("b")]
-        self.assertEqual(hs.batch_version_errors(5, hooks, "L"), [])  # all or none: `batch_partition_error`
+    def test_v5_key_version_errors_are_exact(self) -> None:
+        hooks = [self._hook("a", 1), {**self._hook("b"), "resources": {"browser": 1}}, "x"]
+        self.assertEqual(hs.v5_key_version_errors(5, hooks, "L"), [])  # all or none: `batch_partition_error`
         for version in (3, 4, None, "5", 5.0, True):
             with self.subTest(version=version):
-                self.assertEqual(hs.batch_version_errors(version, hooks, "L"),
-                                 ["L[0].batch requires a schema_version 5 harness.json"])
+                self.assertEqual(hs.v5_key_version_errors(version, hooks, "L"),
+                                 ["L[0].batch requires a schema_version 5 harness.json",
+                                  "L[1].resources requires a schema_version 5 harness.json"])
         self.assertEqual(hs.hook_report_version_errors({"schema_version": 5}, hooks[:1]), [])
         self.assertTrue(hs.is_v4_plus_version(5) and hs.is_v4_plus_version(4))
         self.assertFalse(any(hs.is_v4_plus_version(v) for v in (3, 6, True, 4.0, "4")))

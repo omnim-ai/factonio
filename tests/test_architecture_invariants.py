@@ -358,10 +358,11 @@ class TestImportGraph(unittest.TestCase):
 
 class TestSingleSources(unittest.TestCase):
     def test_single_kanban_read_only_opener(self):
-        # `trail/store.py` / `summaries/store.py` open their own `trail.db` / `summaries.db` read-only; every
-        # `kanban.db` opener is `store_kanban.py`.
+        # `trail/store.py` / `summaries/store.py` / `resource_store.py` open their own `trail.db` / `summaries.db` /
+        # `resources.db` read-only; every `kanban.db` opener is `store_kanban.py`.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
-        self.assertEqual(holders, ["foundation.store_kanban", "summaries.store", "trail.store"])
+        self.assertEqual(holders, ["foundation.store_kanban", "harness.runtime_parts.resource_store", "summaries.store",
+                                  "trail.store"])
         self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.store_kanban"))
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
@@ -1351,7 +1352,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause",
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies"),
     **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium",
-              "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium"),
+              "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium",
+              "desktop_resources_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
@@ -1368,7 +1370,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "stateful_core_audit", "harness_gap_report", "feature_flags",
               "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening",
               "harness_init_declared_starters", "host_contention", "mv_failure_evidence", "checked_directory",
-              "harness_hook_batches"),
+              "harness_hook_batches", "harness_resource_slots", "harness_resource_integration"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",

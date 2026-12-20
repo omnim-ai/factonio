@@ -407,10 +407,22 @@ export const V2_POLICY = {
     file_sink: 'default', sinks: ['file', 'http'], auth_header_env: ['OTEL_EXPORTER_OTLP_TRACES_HEADERS', 'OTEL_EXPORTER_OTLP_HEADERS'],
     auth_headers_configured: 1, warnings: [],
   },
+  resources: { tab: true, name_hint: 'Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case.', slot_hint: 'Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens.', error: null, items: [{ name: 'browser', slots: ['0'], in_use: 1, queued: 1, busy: ['0'], retiring: [], configured: true }, { name: 'port', slots: ['10001', '10002'], in_use: 1, queued: 0, busy: ['10001'], retiring: [], configured: true }] },
   doctor: {
     ok: false, failing: ['GitLab CLI signed in'], warnings_count: 1,
     checks: [{ name: 'Kanban database', ok: true }, { name: 'GitHub CLI signed in', ok: true }, { name: 'GitLab CLI signed in', ok: false }, { name: 'Decision trail', ok: true }, { name: 'Worker profile', ok: true }],
   },
+};
+
+// The live board behind the Resources tab: slot holders and the FIFO queue (Card titles from the board).
+const RES_NOW = Date.now() / 1000;
+const resUser = (card_id, title, workstream, hook, repo, minutesAgo) => ({ card_id, title, workstream, hook, repo, since: RES_NOW - minutesAgo * 60 });
+export const V2_RESOURCES = {
+  tab: true, error: null, items: [
+    { name: 'browser', slots: [{ label: '0', holder: resUser('t_b1', 'Build: checkout redesign', 'checkout-redesign', 'e2e', 'acme/web', 3) }], retiring: [],
+      queue: [{ ...resUser('t_v7', 'Verify: search v2', 'search-v2', 'e2e', 'acme/web', 1), needed: 1 }], in_use: 1, queued: 1 },
+    { name: 'port', slots: [{ label: '10001', holder: resUser('t_a3', 'Verify: api auth', 'api-auth', 'integration', 'acme/api', 7) }, { label: '10002', holder: null }], retiring: [], queue: [], in_use: 1, queued: 0 },
+  ],
 };
 
 // ===== v2 fixtures: rail, Beacon popover and ::your-turn (Unit 6) =====
@@ -830,14 +842,14 @@ export const V2_SCHEMAS = {
   [`/v2/workstreams/${V2_WS_RATE}`]: 'WorkstreamDetailResponse',
   '/v2/trail': 'LedgerResponse', [`/v2/trail?limit=20&preset=human&workstream=${V2_WS}&unit=pr%3A352`]: 'LedgerResponse', '/v2/insights': 'InsightsResponse',
   '/v2/insights?range=30d&performance=1': 'InsightsPerformanceResponse', '/v2/insights?range=all&performance=1&phase=build&route=anthropic': 'InsightsPerformanceResponse',
-  '/v2/insights?range=24h&performance=1&day=2026-12-01': 'InsightsPerformanceResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse',
+  '/v2/insights?range=24h&performance=1&day=2026-12-01': 'InsightsPerformanceResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse', '/v2/resources': 'ResourcesBoardV2',
   ...V2_RAIL_SCHEMAS, ...V2_DRAFT_SCHEMAS,
 };
 const V2_ROUTES = {
   '/status': () => V2_STATUS, '/v2/meta/taxonomy': () => V2_TAXONOMY, '/v2/refresh': () => V2_REFRESH, '/v2/inbox': () => V2_INBOX,
   '/v2/workstreams': () => V2_WORKSTREAMS, [`/v2/workstreams/${V2_WS}`]: () => V2_WORKSTREAM_DETAIL,
   [`/v2/workstreams/${V2_WS_RATE}`]: () => V2_WORKSTREAM_DETAIL_RATE, '/v2/trail': () => V2_TRAIL,
-  '/v2/insights': v2Insights, '/v2/insights/detail': v2InsightsDetail, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
+  '/v2/insights': v2Insights, '/v2/insights/detail': v2InsightsDetail, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY, '/v2/resources': () => V2_RESOURCES,
 };
 /** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store)
  * unless the scene answers it. */
@@ -915,6 +927,11 @@ export async function bootPlugin(restHandler, stored = {}) {
   const ctx = {
     rest: (path, opts) => {
       restLog.push({ at: Date.now(), method: (opts && opts.method) || 'GET', path, body: opts && opts.body !== undefined ? opts.body : null });
+      // `window.__fcResourcesDown = true` fails the Resources board read (`GET /v2/resources`, 503) until set false:
+      // an outage a Behavior Check can start and end while the tab stays open.
+      if (globalThis.__fcResourcesDown === true && String(path).split('?')[0] === '/v2/resources' && !(opts && opts.method)) {
+        return Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'resources.db is unreadable.' } } });
+      }
       const fault = typeof globalThis.__fcRestFault === 'function' ? globalThis.__fcRestFault(path) : undefined;
       if (fault !== undefined) return fault;
       const v2 = v2Fixture(path);

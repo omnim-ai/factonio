@@ -49,13 +49,35 @@ def profile_free_temp_root() -> Path:
     raise RuntimeError("no temp root without a `profiles` path segment; set TMPDIR to one")
 
 
+def descendant_fence() -> Path | None:
+    """The root a Kanban worker's descendant fence (``HERMES_DELEGATED_CHILD_CONTEXT``) covers, or ``None``. Hermes
+    opens every board below it, and the one ``HERMES_KANBAN_DB`` pins, read-only."""
+    fence = os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT", "")
+    return Path(fence).expanduser().resolve() if fence and fence != "1" else None
+
+
+def unfenced_temp_root() -> Path | None:
+    """``None`` (the default temp directory) unless the `descendant_fence` covers it; then ``~/.cache``,
+    ``/var/tmp`` or ``/tmp`` (none with a ``profiles`` segment), so a disposable `kanban.db` can be created while the
+    worker's own variables and fence stay in force."""
+    fence = descendant_fence()
+    if fence is None or not Path(tempfile.gettempdir()).resolve().is_relative_to(fence):
+        return None
+    for candidate in (Path.home() / ".cache", Path("/var/tmp"), Path("/tmp")):
+        resolved = candidate.resolve()
+        if candidate.is_dir() and "profiles" not in resolved.parts and not resolved.is_relative_to(fence):
+            return candidate
+    return None
+
+
 @contextlib.contextmanager
 def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fresh: bool = False) -> Iterator[Path]:
-    """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given) with isolated Kanban env vars: a home
+    """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given, else `unfenced_temp_root`) with
+    isolated Kanban env vars: a home
     whose empty `trail.db` exists (Trail writers append only to an existing one; only Workstream start creates it),
     with ``stores`` an installed one whose empty `kanban.db` exists too (Factonio creates a Card only on both), or with
     ``fresh`` a fresh install with neither store."""
-    with tempfile.TemporaryDirectory(prefix="factonio-test-home-", dir=root) as tmp:
+    with tempfile.TemporaryDirectory(prefix="factonio-test-home-", dir=root or unfenced_temp_root()) as tmp:
         fake_user_home = Path(tmp)
         home = fake_user_home / ".hermes"
         home.mkdir(parents=True, exist_ok=True)
@@ -79,7 +101,10 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
         saved = {k: os.environ.get(k) for k in keys}
         os.environ["HOME"] = str(fake_user_home)
         os.environ["HERMES_HOME"] = str(home)
-        os.environ["HERMES_KANBAN_DB"] = str(kanban_db)
+        if descendant_fence() is None:
+            os.environ["HERMES_KANBAN_DB"] = str(kanban_db)
+        else:  # Hermes fences the pinned board; unpinned, the default board resolves to this same file
+            os.environ.pop("HERMES_KANBAN_DB", None)
         os.environ["HERMES_KANBAN_BOARD"] = "default"
         os.environ["HERMES_KANBAN_WORKSPACES_ROOT"] = str(ws_root)
         os.environ.pop("HERMES_PROFILE", None)

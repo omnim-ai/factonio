@@ -17,7 +17,9 @@ __all__ = [
     "EventsResponse", "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "SpecialistPolicySummaryV2", "SpecialistModelV2",
     "SpecialistResolvedModelV2", "SpecialistPolicyReviewerV2", "SpecialistPolicyV2", "RepoV2", "RepoDetailV2", "ReposResponse",
     "VerifyPanelMemberV2", "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2",
-    "DoctorSummaryV2", "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
+    "DoctorSummaryV2", "SharedResourceV2", "ResourcesPolicyV2", "ResourceUserV2", "ResourceQueueEntryV2",
+    "ResourceSlotV2", "ResourceBoardItemV2", "ResourcesBoardV2", "ResourceAffectedV2", "ResourcesConfirmV2",
+    "ResourcesWriteResponseV2", "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
     "InsightsPhaseDuration", "InsightsResponse", "InsightsPerformancePoint", "InsightsPerformanceSeries",
     "InsightsPerformance", "InsightsPerformanceResponse", "InsightsDetailGroup", "InsightsDetailContributor",
@@ -349,11 +351,19 @@ class TelemetryPolicyV2(_Wire):
     warnings: list[str]
 
 
+if TYPE_CHECKING:
+    from dashboard.schemas_resources import (ResourceAffectedV2, ResourceBoardItemV2, ResourceQueueEntryV2, ResourcesBoardV2,
+                                             ResourcesConfirmV2, ResourceSlotV2, ResourcesPolicyV2, ResourcesWriteResponseV2,
+                                             ResourceUserV2, SharedResourceV2)
+with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _res: exec(compile(_res.read(), _res.name, "exec"))  # like schemas_history.py
+
+
 class PolicyResponse(_Wire):
-    """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog, trace export, Doctor."""
+    """`GET /v2/policy`: defaults, phase models, Verification Panel, precedence, watchdog, trace export, resources, Doctor."""
 
     defaults: PolicyDefaultsV2; phase_models: dict[str, ModelFieldV2]; verify_panel: VerifyPanelV2
     precedence: list[str]; watchdog: WatchdogPolicyV2; telemetry: TelemetryPolicyV2; doctor: DoctorSummaryV2
+    resources: ResourcesPolicyV2
 
 
 class LedgerItem(_Wire):
@@ -724,6 +734,7 @@ class CheckV2(_Wire):
     url: Optional[str]  # a forge-reported https: link (CI rows only)
     repro_command: Optional[str]
     duration_seconds: Optional[float] = Field(ge=0)
+    status_text: Optional[str] = None  # why a pending harness check has not started (a resource wait)
 
     @field_validator("url")
     @classmethod

@@ -13,9 +13,11 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -28,6 +30,7 @@ from ..foundation.vocabulary import (
     DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS,
     GATE_VERIFY_ON_CI_POLICIES,
+    HOLDOUT_REDACTED,
     LEGACY_DESIGN_PROVIDERS,
     MERGE_METHODS,
     MERGE_POLICIES,
@@ -38,13 +41,25 @@ from ..foundation.vocabulary import (
     RIGOR_LEVELS,
     is_host_path_value,
 )
+from ..foundation.store_kanban import (
+    WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro, resolve_kanban_db_path, task_workstream,
+)
+from ..foundation.validators import (
+    RESOURCE_NAME_HINT,
+    RESOURCE_SLOT_HINT,
+    is_resource_name,
+    is_slot_label,
+    validate_host_resources,
+)
 from ..harness import approval
 from ..harness.approval import APPROVALS_FILE
+from ..harness.runtime_parts import resource_slots, resource_store
 from ..metrics import otlp
 from ..setup.profile_setup import run_doctor
 from . import memo, specialists
 from .actions import approve_harness_action, revoke_harness_action
-from .watermark import StoreUnavailableError
+from .served import TEXT_MAX_CHARS, served_text
+from .watermark import StoreUnavailableError, host_roots
 
 PRECEDENCE: tuple[str, ...] = ("repo", "global", "default")
 SOURCES: tuple[str, ...] = (*PRECEDENCE, "invalid")
@@ -665,11 +680,146 @@ def telemetry_policy(settings: Mapping[str, Any], environ: Mapping[str, str]) ->
     return {**otlp.telemetry_view(resolved), "auth_headers_configured": len(headers)}
 
 
+def _capacities(settings: Mapping[str, Any]) -> tuple[dict[str, tuple[str, ...]], Optional[str]]:
+    """``(capacities, None)`` of ``settings.resources``, or ``({}, the validation error)`` when it is invalid."""
+    try:
+        return validate_host_resources(settings.get("resources")), None
+    except ValueError as exc:
+        return {}, str(exc)
+
+
+_NAME_KEYS = frozenset({"name"})
+_LABEL_KEYS = frozenset({"slots", "busy", "retiring", "label", "labels"})
+
+
+def _served_resources(value: Any, roots: Sequence[str], key: Optional[str] = None) -> Any:
+    """The one public projection of the resource read models and previews: a valid resource name or slot label (under
+    a ``name`` or label key) is an operational identity served exactly; every other string is display text served
+    through `served_text` (host paths, holdouts and controls withheld as `HOLDOUT_REDACTED`, long text clipped), as is
+    an identity that fails today's rules (a removed slot's older label), so nothing private is served."""
+    if isinstance(value, str):
+        exact = is_resource_name if key in _NAME_KEYS else is_slot_label if key in _LABEL_KEYS else None
+        if exact is not None and exact(value):
+            return value
+        return (served_text(value, TEXT_MAX_CHARS, roots) or HOLDOUT_REDACTED) if value else value
+    if isinstance(value, Mapping):
+        return {k: _served_resources(v, roots, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_served_resources(v, roots, key) for v in value]
+    return value
+
+
+def _live_rows() -> list[dict[str, Any]]:
+    try:
+        return resource_store.live_rows()
+    except resource_store.ResourceStoreError as exc:
+        raise StoreUnavailableError(str(exc)) from None
+
+
+def resources_policy(settings: Mapping[str, Any], rows: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    """The `/v2/policy` ``resources`` block from one live `resources.db` snapshot (``rows`` when the caller already
+    read it): each owner-configured or still busy resource with its slot labels, live ``in_use`` / ``queued`` counts
+    and ``busy`` labels (removed ones still finishing included), whether the owner configures it (``configured``:
+    only those form the editable capacity a write replaces; a removed resource still draining is shown, never
+    resubmitted), the Resources tab switch and the name and slot rules in words. An invalid ``settings.resources``
+    or an unreadable store serves no items and an ``error`` (never an idle reading)."""
+    capacities, error = _capacities(settings)
+    if error is None and rows is None:
+        try:
+            rows = _live_rows()
+        except StoreUnavailableError as exc:
+            capacities, error = {}, f"Live slot use is unavailable: {exc}"
+    items = [{"name": name, "slots": view["labels"], "in_use": len(view["held"]), "queued": len(view["queued"]),
+              "busy": [label for label, _ in view["held"]], "retiring": view["retiring"], "configured": name in capacities}
+             for name, view in resource_slots.board(rows or [], capacities).items() if view["labels"] or view["held"]]
+    block = {"tab": settings.get("resources_tab") is True, "name_hint": RESOURCE_NAME_HINT,
+             "slot_hint": RESOURCE_SLOT_HINT, "error": error, "items": items}
+    return _served_resources(block, host_roots(read_registry()))
+
+
+def resources_board(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """`GET /v2/resources`: from one live snapshot, every resource by name with each slot's holder (labels in
+    configured order), its retiring slots, its FIFO queue (oldest first) and the live ``in_use`` / ``queued`` counts
+    (retiring slots included), Card titles read in one batch. Every string is served through `_served_resources`. A
+    holder whose Card the board no longer has keeps its id with an empty title and Workstream.
+    `StoreUnavailableError` when `resources.db` is unreadable; an invalid ``settings.resources`` is a readable
+    ``error``."""
+    capacities, error = _capacities(settings)
+    rows = _live_rows() if error is None else []
+    heads = _card_heads({str(r["card_id"]) for r in rows if r["card_id"]})
+
+    def who(row: Mapping[str, Any], since: Any) -> dict[str, Any]:
+        head = heads.get(str(row["card_id"] or ""), {})
+        return {"card_id": row["card_id"], "title": head.get("title", ""), "workstream": head.get("workstream", ""),
+                "hook": row["hook"], "repo": row["repo"], "since": float(since)}
+
+    items = []
+    for name, view in resource_slots.board(rows, capacities).items():
+        holders = {label: who(row, row["acquired_at"]) for label, row in view["held"]}
+        items.append({"name": name, "slots": [{"label": label, "holder": holders.get(label)} for label in view["labels"]],
+                      "retiring": [{"label": label, "holder": holders[label]} for label in view["retiring"]],
+                      "queue": [{**who(row, row["queued_at"]), "needed": row["needed"]} for row in view["queued"]],
+                      "in_use": len(view["held"]), "queued": len(view["queued"])})
+    board = {"tab": settings.get("resources_tab") is True, "error": error, "items": items}
+    return _served_resources(board, host_roots(read_registry()))
+
+
+def _card_heads(card_ids: set[str]) -> dict[str, dict[str, str]]:
+    """``{card id: {title, workstream}}`` of the ``card_ids`` the board still has, in one chunked read-only query
+    (``{}`` for none or an absent or unreadable board: Card details are display only, never ownership)."""
+    try:
+        conn = open_kanban_ro(resolve_kanban_db_path()) if card_ids else None
+        if conn is None:
+            return {}
+        with closing(conn):
+            rows = chunked_in_query(conn, f"SELECT id, title, {WORKSTREAM_SELECT} FROM tasks WHERE id IN "
+                                    "({placeholders})", sorted(card_ids))
+    except sqlite3.Error:
+        return {}
+    return {str(r["id"]): {"title": str(r["title"] or ""), "workstream": task_workstream(dict(r))} for r in rows}
+
+
+def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
+    """The owner's ``PUT /v2/resources`` (``body`` already strictly typed), under the settings lock: ``config.yaml``
+    and `resources.db` must both be readable before anything is written, whatever the write. ``confirmed: false``
+    previews the busy labels the edit removes (they finish before they go: removing capacity always drains) and
+    writes nothing; ``confirmed: true`` writes ``resources`` / ``tab`` in one atomic write. ``ValueError`` for an
+    invalid value and `StoreUnavailableError` for an unreadable store or a failed settings write, both with
+    ``config.yaml`` unchanged. The served policy is built from the snapshot read before the write."""
+    with config.settings_lock():
+        settings = config.read_plugin_settings_strict()
+        if settings is None:
+            raise StoreUnavailableError("config.yaml is unreadable")
+        write = config.resource_settings_write(body)
+        rows = _live_rows()
+        if body["confirmed"] is not True:
+            old, _ = _capacities(settings)
+            new = validate_host_resources(body["resources"]) if "resources" in body else old
+            confirm = _served_resources(_confirm(rows, old, new), host_roots(read_registry()))
+            return {"ok": False, "resources": resources_policy(settings, rows), "confirm": confirm}
+        try:
+            config.save_settings(write)
+        except OSError:
+            raise StoreUnavailableError("config.yaml could not be written") from None
+        saved = config.read_plugin_settings_strict()
+    if saved is None:
+        raise StoreUnavailableError("config.yaml is unreadable after the write")
+    return {"ok": True, "resources": resources_policy(saved, rows), "confirm": None}
+
+
+def _confirm(rows: list[dict[str, Any]], old: resource_slots.Capacities, new: resource_slots.Capacities
+             ) -> dict[str, Any]:
+    """A preview's ``confirm``: the busy labels the edit removes, which drain (their hooks finish first)."""
+    busy = resource_slots.busy_removed(rows, resource_slots.removed_labels(old, new))
+    return {"affected": [{"name": name, "labels": labels} for name, labels in sorted(busy.items())]}
+
+
 def load_policy(plugin_dir: Path) -> dict[str, Any]:
-    """`GET /v2/policy`: ``{defaults, phase_models, verify_panel, precedence, watchdog, telemetry, doctor}``
-    (``telemetry`` is outside the memo: it also reads the OTLP header env vars)."""
+    """`GET /v2/policy`: ``{defaults, phase_models, verify_panel, precedence, watchdog, telemetry, resources, doctor}``
+    (``telemetry`` and ``resources`` are outside the memo: they read the OTLP header env vars and live slot use)."""
     settings, registry = _read_inputs()
     version = _version(registry)
     policy = memo.get_or_compute(("v2.policy",), version, lambda: _compute_policy(settings))
     live = {"telemetry": telemetry_policy(settings, os.environ), "doctor": doctor_summary(plugin_dir)}
-    return public_tree({**policy, **live}, _all_aliases(registry))
+    # `resources` is already public (`_served_resources`) and its names and labels are exact identities.
+    return {**public_tree({**policy, **live}, _all_aliases(registry)), "resources": resources_policy(settings)}

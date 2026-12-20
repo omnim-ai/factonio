@@ -333,8 +333,8 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         out = render_impl_verification_contract({"present": True, "verify_md": "/r/.factonio/verify.md"}, [], [])
         self.assertIn("```sh\nhermes factonio harness check . --json\nhermes factonio harness audit . --json\n```", out)
         for needle in ("validate-only", "neither needs owner approval",
-                       "Each declared hook's command and the repository's own build, test and lint commands also "
-                       "pass when run directly in the worktree", "Never run `hermes factonio harness approve`: it is owner-only",
+                       "The declared hooks pass through the managed runner, `hermes factonio harness run-hooks . --json`",
+                       "the repository's own build, test and lint commands also pass when run directly in the worktree", "Never run `hermes factonio harness approve`: it is owner-only",
                        "Mechanical Verification runs the approved hooks after push"):
             self.assertIn(needle, out)
         for stale in ("--run-hooks", "--run-doctor", "isolated `HERMES_HOME`"):

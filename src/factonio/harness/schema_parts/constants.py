@@ -279,7 +279,7 @@ V3_ONLY_HOOK_KEYS: tuple[str, ...] = ("report", "exclusive")
 # Every key a hook may declare: any other key is rejected rather than silently dropped, so a gate a newer Factonio
 # adds (like `report`) can never run ungated on a version that does not know it.
 HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "optional", "timeout", "description", *V3_ONLY_HOOK_KEYS,
-                              "batch", *HOOK_META_KEYS)
+                              "batch", "resources", *HOOK_META_KEYS)
 
 
 META_OWNERS: dict[str, tuple[str, ...]] = {

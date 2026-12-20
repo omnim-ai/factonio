@@ -108,7 +108,7 @@ const sessionAnswers = (o: Answers = {}): Answers => ({
 })
 
 let clock: ReturnType<typeof spyOn<DateConstructor, 'now'>> | null = null
-beforeEach(() => { clock = spyOn(Date, 'now').mockReturnValue(NOW) })
+beforeEach(() => { clock = spyOn(Date, 'now').mockReturnValue(NOW); env.navigations.length = 0 })
 afterEach(() => {
   clock?.mockRestore()
   clock = null
@@ -237,6 +237,22 @@ describe('unit Signal Spine', () => {
     tree = m.render()
     expect([stageRow(tree, 'merge_gate').props['aria-expanded'], find(tree, hasCls('fc2-sp-peek')), m.focused()?.startsWith('Merge Gate'), expanded(tree)]).toEqual(['false', null, true, ['pr:1']])
     expect(keydown(stageLi('merge_gate'), 'Escape')).toEqual({ stopped: false, prevented: false })
+  })
+
+  test('a waiting harness check shows the served wait message under its name', () => {
+    const MSG = 'Waiting for browser resource: 1 ahead in the queue'
+    const base = DETAIL(NOW - 30_000)
+    const units = base.units.map(u => (u.key !== 'pr:1' ? u : { ...u, featured_stage: 'mechanical_verification',
+      checks: [check('harness', 'e2e', 'pending', { status_text: MSG }), check('harness', 'lint', 'pass')],
+      stage_flow: u.stage_flow.map(s => (s.stage === 'mechanical_verification' ? { ...s, status: 'running', ended_ms: null }
+        : s.stage === 'build' ? s : { ...s, status: 'pending', started_ms: null, ended_ms: null })) }))
+    const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': { ...base, units } }) })
+    m.render()
+    toggle(m, 'pr:1')
+    const tree = m.render()
+    const waiting = get(tree, n => hasCls('fc2-ck')(n) && n.props['data-name'] === 'e2e', 'e2e check')
+    expect(normText(waiting)).toBe(`e2e ${MSG}`)
+    expect(findAll(tree, byAttr('data-role', 'check-status')).length).toBe(1)
   })
 
   test('the Merge Gate detail says Not started only for a pending stage; a merged unit reads as settled; Checked only with a snapshot', () => {

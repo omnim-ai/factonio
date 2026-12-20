@@ -65,6 +65,64 @@ def _acquire(directory: Path, exclusive: bool) -> int:
         raise HostLockUnavailable(f"{type(exc).__name__}: {exc.strerror or exc}") from exc
 
 
+class HostLockGate:
+    """The host hook lock taken without blocking, for a hook that must hold it together with its resource slots
+    (`resource_store.Reservation`): no slot is ever held while waiting for this lock, nor this lock while waiting
+    for a slot. Like `_acquire`, a waiter keeps the ``hooks.turnstile`` (`try_take` keeps it once taken), so an
+    exclusive waiter still holds off hooks arriving after it; `release_turnstile` gives it up while the hook waits
+    for slots instead."""
+
+    def __init__(self, exclusive: bool, directory: Optional[Path] = None) -> None:
+        self.exclusive = exclusive
+        self.directory = directory or host_lock_dir()
+        self.since: Optional[float] = None  # the first try: the hook's ``lock_wait_s`` counts from here
+        self._turnstile: Optional[int] = None
+
+    def try_take(self) -> Optional[int]:
+        """The descriptor of ``hooks.lock`` held in this gate's mode, else ``None`` (the turnstile stays held once
+        taken). `HostLockUnavailable` on any `OSError` but contention."""
+        lock_fd: Optional[int] = None
+        if self.since is None:
+            self.since = time.monotonic()
+        try:
+            if self._turnstile is None:
+                self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                turnstile = _open_lock_file(self.directory / "hooks.turnstile")
+                if not _try_flock(turnstile, fcntl.LOCK_EX):
+                    os.close(turnstile)
+                    return None
+                self._turnstile = turnstile
+            lock_fd = _open_lock_file(self.directory / "hooks.lock")
+            if not _try_flock(lock_fd, fcntl.LOCK_EX if self.exclusive else fcntl.LOCK_SH):
+                os.close(lock_fd)
+                return None
+        except OSError as exc:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            self.release_turnstile()
+            raise HostLockUnavailable(f"{type(exc).__name__}: {exc.strerror or exc}") from exc
+        self.release_turnstile()
+        return lock_fd
+
+    def release_turnstile(self) -> None:
+        if self._turnstile is not None:
+            os.close(self._turnstile)
+            self._turnstile = None
+
+
+def _try_flock(fd: int, mode: int) -> bool:
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def lock_is_inherited(directory: Optional[Path] = None) -> bool:
+    """Whether this process runs inside a hook that already holds the host hook lock (`HOST_LOCK_ENV`)."""
+    return os.environ.get(HOST_LOCK_ENV) == held_lock_env(directory or host_lock_dir())[HOST_LOCK_ENV]
+
+
 def held_lock_env(directory: Optional[Path] = None) -> dict[str, str]:
     """The variable a hook's command inherits while its run holds the host lock: the lock file's realpath."""
     return {HOST_LOCK_ENV: os.path.realpath((directory or host_lock_dir()) / "hooks.lock")}
@@ -112,21 +170,22 @@ def unscheduled_hook() -> Iterator[dict[str, Any]]:
 
 
 @contextlib.contextmanager
-def host_hook_lock(exclusive: bool) -> Iterator[dict[str, Any]]:
+def host_hook_lock(exclusive: bool, taken: Optional[tuple[int, float]] = None) -> Iterator[dict[str, Any]]:
     """Hold the host hook lock (exclusive or shared) for the body; yields the hook's ``host`` facts: ``lock``
     (``exclusive`` / ``shared`` / ``inherited``), ``lock_wait_s``, ``started_at`` / ``ended_at`` (epoch seconds
     bracketing the hold; ``ended_at`` set on release), ``load_1m`` ``[at start, at end]`` and ``cpus``.
 
     A run nested in a hook that already holds this same lock (`HOST_LOCK_ENV` names its realpath) never waits on it
     again and reports ``inherited``. `HostLockUnavailable` (nothing yielded; its ``host`` holds the facts of the
-    failed attempt) when the lock cannot be opened or locked.
+    failed attempt) when the lock cannot be opened or locked. ``taken`` is ``(descriptor, first try)`` of a lock a
+    `HostLockGate` already holds for this hook: it is used (and closed) as is.
     """
     directory = host_lock_dir()
-    inherited = os.environ.get(HOST_LOCK_ENV) == held_lock_env(directory)[HOST_LOCK_ENV]
+    inherited = taken is None and lock_is_inherited(directory)
     mode = "inherited" if inherited else "exclusive" if exclusive else "shared"
-    waited = time.monotonic()
+    waited = time.monotonic() if taken is None else taken[1]
     try:
-        lock_fd = None if inherited else _acquire(directory, exclusive)
+        lock_fd = taken[0] if taken is not None else None if inherited else _acquire(directory, exclusive)
     except HostLockUnavailable as exc:
         exc.host = _close(_facts(mode, waited))
         raise

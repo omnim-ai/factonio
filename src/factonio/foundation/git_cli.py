@@ -16,7 +16,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Union
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 Runner = Callable[..., Any]
 PathLike = Union[str, Path]
@@ -126,6 +126,22 @@ def capture_full_streams() -> Iterator[list[tuple[str, str]]]:
         _FULL_STREAMS.reset(token)
 
 
+# The private descriptors of `inherit_descriptors`, per thread / task context (never process-wide).
+_INHERITED: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextVar("factonio_inherited_fds", default=())
+
+
+@contextlib.contextmanager
+def inherit_descriptors(fds: Sequence[int]) -> Iterator[None]:
+    """Every `run_process_captured` command started in this context while it is open inherits ``fds`` at the same
+    numbers, open and not close-on-exec (``pass_fds``), so each process it starts that keeps its inherited
+    descriptors has them too, even in a new session or process group."""
+    token = _INHERITED.set(tuple(fds))
+    try:
+        yield
+    finally:
+        _INHERITED.reset(token)
+
+
 def _communicate(proc: subprocess.Popen[Any], timeout: Union[int, float], mod: Any) -> tuple[bytes, bytes, bool]:
     """``(stdout, stderr, timed_out)``; a timeout kills the process group and appends a note to ``stderr``."""
     try:
@@ -167,6 +183,8 @@ def run_process_captured(
         {"start_new_session": True} if os.name == "posix"
         else {"creationflags": getattr(mod, "CREATE_NEW_PROCESS_GROUP", 0)}
     )
+    if _INHERITED.get() and os.name == "posix":
+        isolation["pass_fds"] = _INHERITED.get()
     code: Optional[int] = None
     out, err, timed_out = b"", b"", False
     try:

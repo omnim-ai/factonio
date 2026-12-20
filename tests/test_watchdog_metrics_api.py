@@ -24,7 +24,7 @@ from types import ModuleType
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, unfenced_temp_root
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -73,7 +73,7 @@ def _kanban_template() -> Path:
     if path is None:
         from hermes_cli.kanban_db_connect import connect_closing
 
-        root = Path(tempfile.mkdtemp(prefix="factonio-kanban-template-"))
+        root = Path(tempfile.mkdtemp(prefix="factonio-kanban-template-", dir=unfenced_temp_root()))
         atexit.register(shutil.rmtree, root, True)
         path = root / "kanban.db"
         with isolated_hermes_home(stores=True), connect_closing(db_path=path) as conn:

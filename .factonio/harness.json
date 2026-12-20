@@ -745,6 +745,7 @@
       "GET /v2/repos",
       "GET /v2/repos/{slug}",
       "GET /v2/repos/{slug}/harness",
+      "GET /v2/resources",
       "GET /v2/trail",
       "GET /v2/workstreams",
       "GET /v2/workstreams/{workstream}",
@@ -768,7 +769,8 @@
       "POST /workstreams/{workstream}/archive",
       "POST /workstreams/{workstream}/done",
       "POST /workstreams/{workstream}/pause",
-      "POST /workstreams/{workstream}/resume"
+      "POST /workstreams/{workstream}/resume",
+      "PUT /v2/resources"
     ],
     "cli_commands": [
       "add",

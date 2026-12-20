@@ -132,6 +132,8 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
     "v2_refresh": ("POST", "/v2/refresh"),
+    "v2_resources": ("GET", "/v2/resources"),
+    "v2_resources_write": ("PUT", "/v2/resources"),
     "v2_repos": ("GET", "/v2/repos"),
     "v2_trail": ("GET", "/v2/trail"),
     "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
@@ -520,23 +522,6 @@ def _events_wait(raw: Optional[str]) -> int:
     return int(raw)
 
 
-# One list member: unquoted text and whole quoted strings, so a comma inside a quoted entity tag never splits it.
-_ETAG_MEMBER_RE = re.compile(r'(?:[^,"]|"[^"]*"?)+')
-
-
-def _if_none_match(request: Request) -> tuple[set[str], bool]:
-    """``(entity tags, wildcard)`` of ``If-None-Match``: tags (weak or strong) unquoted; ``wildcard`` iff a member is
-    the bare ``*`` (RFC 9110 13.1.2), never a quoted ``"*"``."""
-    tags, wildcard = set(), False
-    for raw in request.headers.getlist("if-none-match"):
-        for part in _ETAG_MEMBER_RE.findall(raw):
-            tag = part.strip()
-            wildcard |= tag == "*"
-            tag = tag.removeprefix("W/")
-            tags.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
-    return tags, wildcard
-
-
 @router.get("/v2/events")
 def v2_events(request: Request):
     """Change feed ``{cursor, reset, events[]}`` after ``since``; ``wait=0..25`` long-polls (watermark re-read every
@@ -549,7 +534,7 @@ def v2_events(request: Request):
         except ValueError:
             raise _v2_error(422, "invalid_request", "since must be a cursor returned by GET /v2/events.") from None
     deadline = time.monotonic() + _events_wait(query.get("wait"))
-    tags, wildcard = _if_none_match(request)
+    tags, wildcard = _validation.if_none_match(request)
     while True:
         try:
             events, cursor, reset = _projection_events.changes_since(since)
@@ -687,6 +672,22 @@ async def _v2_json_body(request: Request) -> Any:
         return json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
         raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
+
+
+@router.get("/v2/resources")
+def v2_resources(request: Request):
+    """The live slot board behind the Resources tab (`v2_writes.resources_board`); ``503`` unreadable store."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        return _v2_public(_schemas.ResourcesBoardV2, _v2_writes.resources_board())
+
+
+@router.put("/v2/resources")
+def v2_put_resources(request: Request, payload: Any = Depends(_v2_json_body)):
+    """Owner preview or edit of the shared resources (`v2_writes.resources_write`): ``403`` / ``422`` / ``503``."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        return _v2_public(_schemas.ResourcesWriteResponseV2, _v2_writes.resources_write(payload))
 
 
 @router.post("/v2/trail/decisions", status_code=201)

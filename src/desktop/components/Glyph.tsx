@@ -2,8 +2,8 @@ import type { ReactNode } from 'react'
 import { useMemo } from '../api/runtime'
 
 // State glyphs differ by SHAPE so state survives forced colours: ring, spinner, dot, cross, diamond, half, dash,
-// pause.
-export type GlyphKind = 'ring' | 'spin' | 'dot' | 'x' | 'dia' | 'half' | 'dash' | 'pause'
+// pause, plus.
+export type GlyphKind = 'ring' | 'spin' | 'dot' | 'x' | 'dia' | 'half' | 'dash' | 'pause' | 'plus'
 
 const SHAPES: Readonly<Record<Exclude<GlyphKind, 'spin'>, ReactNode>> = {
   ring: <circle className="fc2-g-s" cx={5.5} cy={5.5} r={3.6} />,
@@ -12,6 +12,7 @@ const SHAPES: Readonly<Record<Exclude<GlyphKind, 'spin'>, ReactNode>> = {
   dia: <path d="M5.5.6 10.4 5.5 5.5 10.4.6 5.5Z" />,
   half: [<circle key="c" className="fc2-g-s" cx={5.5} cy={5.5} r={3.6} />, <path key="p" d="M5.5 1.9a3.6 3.6 0 0 1 0 7.2Z" />],
   dash: <path className="fc2-g-s" d="M2.5 5.5h6" />,
+  plus: <path className="fc2-g-s" d="M5.5 2.5v6M2.5 5.5h6" />,
   /** A paused workstream (served `paused`): two bars. */
   pause: <path d="M2.3 1.5h2.3v8H2.3zM6.4 1.5h2.3v8H6.4z" />,
 }

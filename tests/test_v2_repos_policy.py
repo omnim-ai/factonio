@@ -8,9 +8,11 @@ import contextlib
 import itertools
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from unittest import mock
@@ -518,7 +520,7 @@ class TestPolicyRoute(unittest.TestCase):
             self.assertEqual(res.status_code, 200, res.text)
             body = res.json()
             self.assertEqual(set(body), {"defaults", "phase_models", "verify_panel", "precedence", "watchdog",
-                                         "telemetry", "doctor"})
+                                         "telemetry", "resources", "doctor"})
             self.assertEqual(body["precedence"], ["repo", "global", "default"])
             self.assertEqual(body["defaults"]["publish_policy"], {"value": "nope", "inherited": "ask",
                                                                   "effective": "ask", "source": "invalid"})
@@ -769,6 +771,329 @@ class TestTelemetryPolicy(unittest.TestCase):
             sock.assert_not_called()
             self.assertEqual(_snapshot(home), before)
             self.assertFalse((config.repos_store_path().parent / "traces").exists())
+
+
+HINTS = ("Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case.",
+         "Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens.")
+
+
+def break_resource_store(kind: str) -> None:
+    """Make `resources.db` exist yet be unusable: ``corrupt`` bytes, a ``directory``, an ``unreadable`` file or a
+    ``symlink`` (to a readable store)."""
+    from factonio.harness.runtime_parts.resource_store import resources_db_path
+
+    path = resources_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "symlink":
+        sqlite3.connect(path.parent / "real.db").close()
+        path.symlink_to(path.parent / "real.db")
+    else:
+        path.write_bytes(b"broken" * 100 if kind == "corrupt" else b"")
+        if kind == "unreadable":
+            path.chmod(0)
+
+
+STORE_BREAKS = ("corrupt", "directory", "unreadable", "symlink")
+
+
+def resource_store_rows() -> list[dict[str, Any]]:
+    from factonio.harness.runtime_parts.resource_store import live_rows
+
+    return live_rows()
+
+
+class TestSharedResources(unittest.TestCase):
+    """`GET /v2/policy` ``resources`` (owner capacity plus live use from `resources.db`), the `GET /v2/resources` board
+    and `PUT /v2/resources` (server-decided removal previews; removed busy slots always drain)."""
+
+    @staticmethod
+    def _put(client: Any, body: Any) -> Any:
+        return client.put(f"{API}/v2/resources", json=body)
+
+    @staticmethod
+    def _hold(claims: dict[str, int], caps: dict[str, tuple[str, ...]], hook: str = "e2e") -> Any:
+        from factonio.harness.runtime_parts.resource_store import Reservation
+
+        held = Reservation(claims, hook, "web")
+        if held.poll(lambda: caps) is not None:
+            raise AssertionError("slot not granted")
+        return held
+
+    def test_policy_serves_configured_resources_with_live_use(self):
+        with _home() as (home, client, _):
+            policy = client.get(f"{API}/v2/policy").json()["resources"]
+            self.assertEqual(policy, {"tab": False, "name_hint": HINTS[0], "slot_hint": HINTS[1], "items": [], "error": None})
+            _write_settings(home, {"resources": {"browser": 1, "port": ["10001", "10002"]}})
+            client.get(f"{API}/v2/policy")  # warm any lazily created state before the snapshot
+            held = self._hold({"port": 1}, {"port": ("10001", "10002")})
+            rows = resource_store_rows()
+            before = {k: v for k, v in _snapshot(home).items() if "resources.db" not in k}
+            items = client.get(f"{API}/v2/policy").json()["resources"]["items"]
+            self.assertEqual({k: v for k, v in _snapshot(home).items() if "resources.db" not in k}, before)
+            self.assertEqual(resource_store_rows(), rows)  # a read changes no slot row
+            held.close()
+            self.assertEqual(items, [{"name": "browser", "slots": ["0"], "in_use": 0, "queued": 0, "busy": [], "retiring": [],
+                                      "configured": True},
+                                     {"name": "port", "slots": ["10001", "10002"], "in_use": 1, "queued": 0,
+                                      "busy": ["10001"], "retiring": [], "configured": True}])
+            _write_settings(home, {"resources": {"browser": 0}})
+            broken = client.get(f"{API}/v2/policy").json()["resources"]
+            self.assertEqual(broken["items"], [])
+            self.assertIn("settings.resources.browser", broken["error"])
+
+    def test_put_saves_validated_resources_and_keeps_unrelated_settings(self):
+        from factonio.config.config import resolve_host_resources
+
+        with _home() as (home, client, _):
+            _write_settings(home, {"stale_heartbeat_minutes": 30})
+            res = self._put(client, {"resources": {"browser": ["0"], "port": ["10001", "10002"]}, "confirmed": True})
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            self.assertEqual((body["ok"], body["confirm"], "stopping" in body), (True, None, False))
+            self.assertEqual([(i["name"], i["slots"]) for i in body["resources"]["items"]],
+                             [("browser", ["0"]), ("port", ["10001", "10002"])])
+            self.assertEqual(resolve_host_resources(), {"browser": ("0",), "port": ("10001", "10002")})
+            settings = config.load_settings(use_root=True)
+            self.assertEqual((settings["resources"], settings["stale_heartbeat_minutes"]),
+                             ({"browser": 1, "port": ["10001", "10002"]}, 30))
+            self.assertEqual(self._put(client, {"resources": {}, "confirmed": True}).json()["resources"]["items"], [])
+
+    def test_put_refuses_bad_or_worker_requests_without_writing(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1}})
+            before = (home / "config.yaml").read_bytes()
+            for body in ({"resources": {"browser": ["0"]}}, {"resources": {"browser": ["0"]}, "confirmed": "yes"},
+                         {"resources": {"browser": []}, "confirmed": True}, {"resources": {"bad name": ["0"]}, "confirmed": True},
+                         {"resources": {"gpu": 1, "GPU": 1}, "confirmed": True}, {"resources": None, "confirmed": True},
+                         {"resources": {"port": ["a,b"]}, "confirmed": True}, {"resources": {"b": ["0"]}, "confirmed": True,
+                                                                               "extra": 1},
+                         {"confirmed": True}, [1], {"tab": "yes", "confirmed": True}, {"tab": True, "stop": True, "confirmed": True},
+                         {"resources": {"b": ["0"]}, "tab": 1, "confirmed": True}, {"resources": {"b": 1}, "stop": True,
+                                                                                     "confirmed": True}):
+                with self.subTest(body=body):
+                    res = self._put(client, body)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
+            res = client.put(f"{API}/v2/resources?x=1", json={"tab": True, "confirmed": True})
+            self.assertEqual(res.status_code, 422)
+            with mock.patch.object(config, "is_worker_profile", return_value=True):
+                res = self._put(client, {"resources": {"browser": ["0", "1"]}, "confirmed": True})
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"))
+            self.assertEqual((home / "config.yaml").read_bytes(), before)
+
+    def test_put_sets_the_resources_tab_alone_or_with_resources_in_one_write(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1}})
+            res = self._put(client, {"tab": True, "confirmed": True})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(res.json()["resources"]["tab"])
+            self.assertEqual(config.load_settings(use_root=True)["resources"], {"browser": 1})
+            res = self._put(client, {"resources": {"gpu": 2}, "tab": False, "confirmed": True})
+            self.assertEqual((res.json()["resources"]["tab"], [i["name"] for i in res.json()["resources"]["items"]]),
+                             (False, ["gpu"]))
+            self.assertIs(config.load_settings(use_root=True)["resources_tab"], False)
+
+    def test_a_preview_names_only_the_busy_labels_this_edit_removes_and_they_drain(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 2}})
+            caps = {"browser": ("0", "1"), "port": ("4107",)}
+            first, second = self._hold({"browser": 1}, caps, "a"), self._hold({"browser": 1}, caps, "b")
+            draining = self._hold({"port": 1}, caps, "c")  # a port retired before this edit
+            try:
+                before = (home / "config.yaml").read_bytes()
+                rows = resource_store_rows()
+                preview = self._put(client, {"resources": {"browser": 1}, "confirmed": False}).json()
+                self.assertEqual((preview["ok"], preview["confirm"]),
+                                 (False, {"affected": [{"name": "browser", "labels": ["1"]}]}))
+                self.assertEqual((home / "config.yaml").read_bytes(), before)
+                res = self._put(client, {"resources": {"browser": 1}, "stop": True, "confirmed": True})
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+                self.assertEqual((home / "config.yaml").read_bytes(), before)  # Stop now is not part of this API
+                res = self._put(client, {"resources": {"browser": 1}, "confirmed": True})
+                self.assertEqual((res.status_code, sorted(res.json())), (200, ["confirm", "ok", "resources"]), res.text)
+                self.assertEqual(resource_store_rows(), rows)  # every holder keeps running: removal always drains
+                browser = res.json()["resources"]["items"][0]
+                self.assertEqual((browser["slots"], browser["in_use"], browser["busy"], browser["retiring"]),
+                                 (["0"], 2, ["0", "1"], ["1"]))
+                board = client.get(f"{API}/v2/resources").json()["items"]
+                self.assertEqual([(i["name"], [s["label"] for s in i["retiring"]], i["in_use"]) for i in board],
+                                 [("browser", ["1"], 2), ("port", ["4107"], 1)])
+            finally:
+                for held in (first, second, draining):
+                    held.close()
+
+    def test_a_removed_resource_still_draining_is_shown_but_never_configured_capacity(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1, "port": ["4107"]}})
+            draining = self._hold({"port": 1}, {"port": ("4107",)})
+            try:
+                res = self._put(client, {"resources": {"browser": 1}, "confirmed": True})
+                items = {i["name"]: i for i in res.json()["resources"]["items"]}
+                self.assertEqual((items["port"]["configured"], items["port"]["slots"], items["port"]["busy"]),
+                                 (False, [], ["4107"]))
+                self.assertTrue(items["browser"]["configured"])
+                # the editable capacity (configured items only) round-trips; the draining port is never resubmitted
+                capacity = {i["name"]: i["slots"] for i in items.values() if i["configured"]}
+                res = self._put(client, {"resources": {**capacity, "gpu": 1}, "confirmed": True})
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(config.load_settings(use_root=True)["resources"], {"browser": 1, "gpu": 1})
+            finally:
+                draining.close()
+
+    def test_every_write_checks_the_slot_store_first_and_a_refused_write_changes_nothing(self):
+        for kind in STORE_BREAKS:
+            with _home() as (home, client, _):
+                _write_settings(home, {"resources": {"browser": 1}})
+                break_resource_store(kind)
+                before = (home / "config.yaml").read_bytes()
+                self._refuse_every_write(home, client, before, kind)
+
+    def _refuse_every_write(self, home: Path, client: Any, before: bytes, kind: str) -> None:
+        for body in ({"resources": {"browser": 2}}, {"resources": {"browser": 1}}, {"resources": {}}, {"tab": True},
+                     {"resources": {"browser": 2}, "tab": True}):
+            for confirmed in (True, False):
+                with self.subTest(kind=kind, body=body, confirmed=confirmed):
+                    res = self._put(client, {**body, "confirmed": confirmed})
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"),
+                                     res.text)
+                    self.assertNotIn(str(home), res.text)
+                    self.assertEqual((home / "config.yaml").read_bytes(), before)
+
+    def test_a_failed_settings_write_is_a_safe_503_and_changes_nothing(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1}})
+            before = (home / "config.yaml").read_bytes()
+            failures = (mock.patch.object(config, "write_settings", side_effect=OSError(28, "No space left", str(home))),
+                        mock.patch.object(config, "settings_lock", side_effect=PermissionError(13, "denied", str(home))))
+            for failure in failures:
+                for body in ({"resources": {"browser": 2}, "confirmed": True}, {"tab": True, "confirmed": True}):
+                    with self.subTest(failure=failure, body=body), failure:
+                        res = self._put(client, body)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"),
+                                     res.text)
+                    self.assertTrue(res.json()["detail"]["message"].startswith("Nothing was saved"))
+                    self.assertNotIn(str(home), res.text)
+                    self.assertEqual((home / "config.yaml").read_bytes(), before)
+            res = self._put(client, {"resources": {"browser": 2}, "confirmed": True})  # a retry once it works
+            self.assertEqual((res.status_code, config.load_settings(use_root=True)["resources"]), (200, {"browser": 2}))
+
+    def test_display_text_passes_the_public_redaction_and_identities_are_exact(self):
+        from factonio.harness.runtime_parts.resource_store import Reservation
+
+        with _home() as (home, client, _):
+            label = "slot:" + "x" * 59  # 64 characters: the longest label, served unclipped
+            _write_settings(home, {"resources": {"port": [label]}})
+            held = Reservation({"port": 1}, f"{home}/hook", f"{home}/repo")
+            waiter = Reservation({"port": 1}, "e2e\x1b[31m", "web")
+            try:
+                self.assertIsNone(held.poll(lambda: {"port": (label,)}))
+                board_text = client.get(f"{API}/v2/resources").text
+                policy_text = json.dumps(client.get(f"{API}/v2/policy").json()["resources"])
+            finally:
+                held.close()
+                waiter.close()
+            for text in (board_text, policy_text):
+                self.assertNotIn(str(home), text)
+                self.assertNotIn("\\u001b", text)
+            item = json.loads(board_text)["items"][0]
+            self.assertEqual((item["name"], item["slots"][0]["label"]), ("port", label))
+            self.assertEqual((item["slots"][0]["holder"]["hook"], item["slots"][0]["holder"]["repo"]), ("[redacted]",) * 2)
+            self.assertEqual(item["queue"][0]["hook"], "[redacted]")  # a terminal control withholds the line
+            self.assertEqual(json.loads(policy_text)["items"][0]["busy"], [label])
+            _write_settings(home, {"resources": {"port": [f"{home}/slot"]}})  # a path is no label: a setting error
+            for resources in (client.get(f"{API}/v2/policy").json()["resources"], client.get(f"{API}/v2/resources").json()):
+                self.assertEqual(resources["items"], [])
+                self.assertIn("settings.resources.port", resources["error"])
+                self.assertNotIn(str(home), json.dumps(resources))
+
+    def test_board_serves_each_slot_holder_and_the_fifo_queue_with_card_titles(self):
+        from factonio.harness.runtime_parts.resource_store import Reservation
+
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1}, "resources_tab": True})
+            with closing(sqlite3.connect(home / "kanban.db")) as conn:
+                conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, tenant TEXT)")
+                conn.execute("INSERT INTO tasks VALUES ('t_a', 'Build: checkout', 'running', 'ws-checkout')")
+                conn.execute("INSERT INTO tasks VALUES ('t_p', ?, 'running', 'ws-p')", (f"Build {home}/secret",))
+                conn.commit()
+            self.assertEqual(client.get(f"{API}/v2/resources").json(), {"tab": True, "error": None, "items": [
+                {"name": "browser", "slots": [{"label": "0", "holder": None}], "retiring": [], "queue": [], "in_use": 0,
+                 "queued": 0}]})
+            caps = lambda: {"browser": ("0",)}  # noqa: E731
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a"}):
+                holder = Reservation({"browser": 1}, "e2e", "web")
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_gone"}):
+                waiter = Reservation({"browser": 1}, "e2e", "web")
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_p"}):
+                private = Reservation({"browser": 1}, "e2e", "web")
+            try:
+                self.assertIsNone(holder.poll(caps))
+                self.assertIsNotNone(waiter.poll(caps))
+                text = client.get(f"{API}/v2/resources").text
+                board = json.loads(text)["items"][0]
+            finally:
+                for claim in (holder, waiter, private):
+                    claim.close()
+            self.assertNotIn(str(home), text)  # a Card title naming a host path is withheld (served_text)
+            held = board["slots"][0]["holder"]
+            self.assertEqual({k: held[k] for k in ("card_id", "title", "workstream", "hook", "repo")},
+                             {"card_id": "t_a", "title": "Build: checkout", "workstream": "ws-checkout", "hook": "e2e",
+                              "repo": "web"})
+            self.assertEqual([(q["card_id"], q["title"], q["workstream"], q["needed"]) for q in board["queue"]],
+                             [("t_gone", "", "", 1), ("t_p", "[redacted]", "ws-p", 1)])
+
+    def test_an_unusable_store_is_unavailable_not_idle(self):
+        from factonio.harness.runtime_parts.resource_store import ResourceStoreError, Reservation, live_rows, plugin_dir
+
+        for kind in STORE_BREAKS:
+            with self.subTest(kind=kind), _home() as (home, client, _):
+                _write_settings(home, {"resources": {"browser": 1}})
+                break_resource_store(kind)
+                res = client.get(f"{API}/v2/resources")
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                self.assertNotIn(str(home), res.text)
+                policy = client.get(f"{API}/v2/policy").json()["resources"]
+                self.assertEqual(policy["items"], [])
+                self.assertIn("unavailable", policy["error"])
+                with self.assertRaises(ResourceStoreError):
+                    live_rows()
+                with self.assertRaises(ResourceStoreError):
+                    Reservation({"browser": 1}, "e2e", "web")
+                self.assertEqual(list((plugin_dir() / "resource-holds").glob("*.lock")), [])  # a failed claim leaves none
+        with _home() as (home, client, _):  # only an absent store is idle
+            _write_settings(home, {"resources": {"browser": 1}})
+            self.assertEqual(client.get(f"{API}/v2/resources").json()["items"][0]["slots"], [{"label": "0", "holder": None}])
+
+    def test_labels_and_names_are_exact_identities_through_every_read_and_write(self):
+        longest, name = "a" * 64, "Port_" + "p" * 59
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1, name: [longest, "4103", "x.y_z:9-1"]}})
+            original = (home / "config.yaml").read_bytes()
+            for label in ("a/b", "a" * 65):
+                res = self._put(client, {"resources": {name: [label]}, "confirmed": True})
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
+            res = self._put(client, {"resources": {"P" + "p" * 64: 1}, "confirmed": True})  # a 65-character name
+            self.assertEqual(res.status_code, 422, res.text)
+            self.assertEqual((home / "config.yaml").read_bytes(), original)
+            held = self._hold({name: 1}, {name: (longest,)})
+            try:
+                # Desktop's edit of browser alone: every other configured item resubmitted as the policy served it
+                items = client.get(f"{API}/v2/policy").json()["resources"]["items"]
+                others = {i["name"]: i["slots"] for i in items if i["configured"] and i["name"] != "browser"}
+                self.assertEqual(others, {name: [longest, "4103", "x.y_z:9-1"]})
+                board = {i["name"]: i for i in client.get(f"{API}/v2/resources").json()["items"]}
+                self.assertEqual([s["label"] for s in board[name]["slots"]], [longest, "4103", "x.y_z:9-1"])
+                res = self._put(client, {"resources": {**others, "browser": 2}, "confirmed": True})
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(config.load_settings(use_root=True)["resources"],
+                                 {"browser": 2, name: [longest, "4103", "x.y_z:9-1"]})
+                served = {i["name"]: (i["slots"], i["busy"]) for i in res.json()["resources"]["items"]}
+                self.assertEqual(served[name], ([longest, "4103", "x.y_z:9-1"], [longest]))
+                preview = self._put(client, {"resources": {"browser": 2}, "confirmed": False}).json()
+                self.assertEqual(preview["confirm"], {"affected": [{"name": name, "labels": [longest]}]})
+            finally:
+                held.close()
 
 
 if __name__ == "__main__":

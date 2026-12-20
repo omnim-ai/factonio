@@ -106,6 +106,8 @@ from .loosening import (
 )
 from .check import (
     check_harness as check_harness,
+    harness_resources as harness_resources,
+    harness_run_hooks as harness_run_hooks,
     list_journeys as list_journeys,
 )
 from .mechanical_checks import (
@@ -290,6 +292,8 @@ __all__ = [
     "evaluate_report",
     "glob_matches",
     "harness_env",
+    "harness_resources",
+    "harness_run_hooks",
     "harness_setup",
     "list_journeys",
     "migrate_harness",

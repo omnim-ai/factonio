@@ -230,7 +230,7 @@ class TestHookBatchSchema(unittest.TestCase):
             self.assertEqual((repo / ".factonio" / "harness.json").read_bytes(), before)
 
     def test_verify_md_never_renders_or_parses_a_batch(self) -> None:
-        from factonio.harness.markdown import md_batch_errors, parse_md_hooks, render_verify_md
+        from factonio.harness.markdown import md_v5_key_errors, parse_md_hooks, render_verify_md
 
         manifest = _manifest([_plain("lint", 1), _plain("db", 2, optional=True)], repo="r")
         text = render_verify_md(manifest)
@@ -238,18 +238,18 @@ class TestHookBatchSchema(unittest.TestCase):
         self.assertIn("- **lint** (`custom`, required): `run lint`\n", text)
         self.assertNotIn("batch", text)
         hooks = text.split("## Hooks", 1)[1]
-        self.assertEqual(md_batch_errors(hooks), [])
+        self.assertEqual(md_v5_key_errors(hooks), [])
         # a hand-written Markdown schedule is never parsed (so never normalized): it is refused instead
         body = "- **lint** (`custom`, required): `true` [batch: `1`]\n- **suite** (`custom`): `true`\n"
         self.assertEqual([sorted(h) for h in parse_md_hooks(body)], [["command", "kind", "name", "optional"]] * 2)
-        self.assertEqual(md_batch_errors(body),
+        self.assertEqual(md_v5_key_errors(body),
                          ["hook 'lint' declares `batch`; declare batches in .factonio/harness.json hooks"])
         # only a metadata key counts: `batch:` text inside a backticked value or in prose is never a declaration
         values = ('- **a** (`custom`): `true` [report: `{"reason":"Known flaky batch: investigate"}`]\n'
                   "- **b** (`custom`): `true` nightly, batch: not a schedule\n"
                   "- **c** (`custom`): `true` [covers: `batch: x`, `y`; report: `batch: `]\n")
-        self.assertEqual(md_batch_errors(values), [])
-        self.assertEqual(md_batch_errors(values.replace("investigate\"}`]", "investigate\"}`; batch: `1`]")),
+        self.assertEqual(md_v5_key_errors(values), [])
+        self.assertEqual(md_v5_key_errors(values.replace("investigate\"}`]", "investigate\"}`; batch: `1`]")),
                          ["hook 'a' declares `batch`; declare batches in .factonio/harness.json hooks"])
 
     def test_init_writes_v5_for_batched_hooks_keeps_it_on_force_and_refuses_a_broken_schedule(self) -> None:

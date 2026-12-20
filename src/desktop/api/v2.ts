@@ -4,7 +4,7 @@
 import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-sdk'
 import type {
   EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsContributorResponse, InsightsDetailResponse, InsightsPerformanceResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoDetailV2, RepoHarnessV2, ReposResponse,
-  StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkstreamDetailResponse, WorkstreamListResponse,
+  ResourcesBoardV2, ResourcesWriteResponseV2, StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
 
 // --- query keys --------------------------------------------------------------------------------
@@ -182,6 +182,13 @@ export const getRepos = (ctx: Rest) => ctx.rest<ReposResponse>('/v2/repos')
 export const getRepo = (ctx: Rest, slug: string) => ctx.rest<RepoDetailV2>(`/v2/repos/${seg(slug)}`)
 export const getRepoHarness = (ctx: Rest, slug: string) => ctx.rest<RepoHarnessV2>(`/v2/repos/${seg(slug)}/harness`)
 export const getPolicy = (ctx: Rest) => ctx.rest<PolicyResponse>('/v2/policy')
+export const getResources = (ctx: Rest) => ctx.rest<ResourcesBoardV2>('/v2/resources')
+/** The `PUT /v2/resources` body: the owner's whole set of shared resources (name -> slot names) and/or the Resources tab. */
+export interface ResourcesWrite { readonly resources?: Readonly<Record<string, readonly string[]>>; readonly tab?: boolean }
+/** `PUT /v2/resources`: `confirmed: false` previews which busy slots the edit removes (they drain; nothing is
+ * written); `confirmed: true` writes `resources` and `tab` together. */
+export const putResources = (ctx: Rest, write: ResourcesWrite, confirmed: boolean) =>
+  ctx.rest<ResourcesWriteResponseV2>('/v2/resources', { method: 'PUT', body: { ...write, confirmed } })
 export const getInsights = (ctx: Rest, query?: InsightsQuery) => ctx.rest<InsightsResponse | InsightsPerformanceResponse>(withQuery('/v2/insights', QUERY_PARAMS.insights, query))
 /** One bucket's comparison and contributor page (`cursor`), or with `key` that one contributor. */
 export const getInsightsDetail = (ctx: Rest, query: InsightsDetailQuery) =>

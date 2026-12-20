@@ -20,7 +20,7 @@ from ..foundation.registries import (
 from ..foundation.validators import (
     CACHE_DIR_PLACEHOLDER, TOOLKIT_TOOL_RE as TOOLKIT_TOOL_RE, validate_cache_env, validate_dep_cache,
     validate_container_abs_path, validate_full_sha, validate_manifest_cache_env, validate_regenerable_dirs,
-    validate_unit_slug,
+    validate_resource_claims, validate_unit_slug,
 )
 from ..foundation.vocabulary import (
     DEPRECATED_HOOK_KINDS, GAP_IDS, HOLDOUT_REDACTED, HOOK_KINDS as HOOK_KINDS, V4_ONLY_HOOK_KINDS, is_utf8_text,
@@ -50,10 +50,11 @@ from .schema_parts.constants import (
     validate_ref as validate_ref,
 )
 from .schema_parts.batches import (
-    batch_partition_error, validate_batch, BATCH_KEY as BATCH_KEY, batch_groups as batch_groups, blocked_names as blocked_names,
+    batch_partition_error, validate_batch, BATCH_KEY as BATCH_KEY, RESOURCES_KEY as RESOURCES_KEY,
+    V5_ONLY_HOOK_KEYS as V5_ONLY_HOOK_KEYS, batch_groups as batch_groups, blocked_names as blocked_names,
     declared_batch as declared_batch, lost_batch_prerequisites as lost_batch_prerequisites,
-    reject_duplicate_batch as reject_duplicate_batch, stops_after as stops_after,
-    DuplicateBatchError as DuplicateBatchError, hooks_by_name as hooks_by_name,
+    reject_duplicate_hook_keys as reject_duplicate_hook_keys, stops_after as stops_after,
+    DuplicateHookKeyError as DuplicateHookKeyError, hooks_by_name as hooks_by_name,
 )
 from .schema_parts.glob_fields import (
     feature_map_errors, gap_waiver_paths, glob_closure, glob_step, is_str_list, merge_stars, nfa_glob_match,
@@ -127,13 +128,23 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
         hook["description"] = str(raw["description"])
     if hook_flag(raw, idx, "exclusive"):  # an explicit `false` normalizes away: such hooks stay byte-identical
         hook["exclusive"] = True
-    if BATCH_KEY in raw:
-        hook[BATCH_KEY] = validate_batch(raw[BATCH_KEY], f"hooks[{idx}] ({name})")
+    hook.update(_v5_hook_keys(raw, f"hooks[{idx}] ({name})"))
     reject_unknown_hook_keys(raw, f"hooks[{idx}] ({name})")
     hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
     if "report" in raw:
         hook["report"] = validate_hook_report(raw["report"], kind, f"hooks[{idx}] ({name})")
     return hook
+
+
+def _v5_hook_keys(raw: Mapping[str, Any], label: str) -> dict[str, Any]:
+    """The normalized schema-v5 keys a raw hook declares: its ``batch`` and its key-sorted ``resources`` claim
+    (`validate_resource_claims`), independent of each other."""
+    out: dict[str, Any] = {}
+    if RESOURCES_KEY in raw:
+        out[RESOURCES_KEY] = validate_resource_claims(raw[RESOURCES_KEY], f"{label}.{RESOURCES_KEY}")
+    if BATCH_KEY in raw:
+        out[BATCH_KEY] = validate_batch(raw[BATCH_KEY], label)
+    return out
 
 
 def validate_hook_report(value: Any, kind: str, label: str) -> dict[str, Any]:
@@ -160,7 +171,7 @@ def validate_hooks(hooks: Any, *, subset: bool = False) -> list[dict[str, Any]]:
     seen: set[str] = set()
     report_paths: dict[str, str] = {}
     journey_ids: dict[str, str] = {}
-    for idx, raw in enumerate(parse_hooks_input(hooks, reject_duplicate_batch)):
+    for idx, raw in enumerate(parse_hooks_input(hooks, reject_duplicate_hook_keys)):
         hook = _validate_single_hook(raw, idx, seen)
         seen.add(hook["name"])
         claim_report_path(hook, report_paths)
@@ -184,16 +195,18 @@ def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") 
     version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
     return (report_errors + reserved_kind_version_errors(manifest, hooks, label)
             + journey_hook_errors(parse_hooks_list(hooks), is_v4_plus_version(version), label)
-            + batch_version_errors(version, hooks, label))
+            + v5_key_version_errors(version, hooks, label))
 
 
-def batch_version_errors(version: Any, hooks: Any, label: str = "hooks") -> list[str]:
-    """One error per hook of ``hooks`` declaring ``batch`` unless ``version`` is 5. A schema-v5 schedule is all or
-    none: no ``batch`` at all is a flat plan, a partial one fails `batch_partition_error`."""
+def v5_key_version_errors(version: Any, hooks: Any, label: str = "hooks") -> list[str]:
+    """One error per `V5_ONLY_HOOK_KEYS` key (``batch``, ``resources``) a hook of ``hooks`` declares unless
+    ``version`` is 5. A schema-v5 schedule is all or none: no ``batch`` at all is a flat plan, a partial one fails
+    `batch_partition_error`; claims are independent of batching."""
     if type(version) is int and version == V5_SCHEMA_VERSION:
         return []
-    return [f"{label}[{idx}].{BATCH_KEY} requires a schema_version 5 harness.json"
-            for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict) and BATCH_KEY in hook]
+    return [f"{label}[{idx}].{key} requires a schema_version 5 harness.json"
+            for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict)
+            for key in V5_ONLY_HOOK_KEYS if key in hook]
 
 
 def reserved_kind_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:

@@ -1352,6 +1352,88 @@ class TestReportAndFormalPorts(unittest.TestCase):
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "3"), proc.stderr)
 
 
+class TestResourceValidators(unittest.TestCase):
+    def test_host_resources_accept_counts_and_named_slots_without_caps(self):
+        from factonio.foundation.validators import validate_host_resources
+
+        self.assertEqual(validate_host_resources(None), {})
+        self.assertEqual(validate_host_resources({"browser": 1, "port": ["10001", "10002"]}),
+                         {"browser": ("0",), "port": ("10001", "10002")})
+        self.assertEqual(validate_host_resources({"db": 3})["db"], ("0", "1", "2"))
+        self.assertEqual(len(validate_host_resources({"cpu": 512})["cpu"]), 512)
+        self.assertEqual(len(validate_host_resources({f"r{i}": 1 for i in range(100)})), 100)
+        self.assertEqual(validate_host_resources({"GPU": 1, "Port_2": ["a"]}), {"GPU": ("0",), "Port_2": ("a",)})
+
+    def test_host_resources_reject_bad_values(self):
+        from factonio.foundation.validators import validate_host_resources
+
+        for bad in ({"browser": 0}, {"browser": -1}, {"browser": True}, {"browser": "1"}, {"1st": 1}, {"gpu": 1, "GPU": 1},
+                    {"port": []}, {"port": ["a", "a"]}, {"port": ["a,b"]}, {"port": ["a b"]}, {"port": [""]},
+                    {"port": [1]}, {"port": ["a\x00"]}, {"port": ["a\tb"]}, {1: 1}, {"b-c": 1}, {"_x": 1}, [], "x"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_host_resources(bad)
+
+    def test_slot_labels_and_names_are_short_plain_identities(self):
+        from factonio.foundation import validators as v
+
+        longest, name = "a" * 64, "R" + "_" * 63
+        self.assertEqual(v.validate_host_resources({name: [longest, "4103", "x.y_z:9-1"]}),
+                         {name: (longest, "4103", "x.y_z:9-1")})
+        self.assertEqual(v.validate_resource_claims({name: 1}, "h"), {name: 1})
+        for bad in ("a" * 65, "a/b", "/home/u", "~", "a b", "a\x00", "é", "a\n", "holdout", "x.HOLD-OUTS", "[redacted]"):
+            with self.subTest(label=bad), self.assertRaises(ValueError):
+                v.validate_host_resources({"port": [bad]})
+            self.assertFalse(v.is_slot_label(bad))
+        for bad in (name + "x", "hold_out", "Holdouts", "", 1):
+            with self.subTest(name=bad), self.assertRaises(ValueError):
+                v.validate_host_resources({bad: 1})
+            with self.subTest(claim=bad), self.assertRaises(ValueError):
+                v.validate_resource_claims({bad: 1}, "h")
+            self.assertFalse(v.is_resource_name(bad))
+        self.assertTrue(v.is_slot_label("0") and v.is_slot_label(longest) and v.is_resource_name(name))
+
+    def test_resource_errors_name_the_field_and_the_rule(self):
+        from factonio.foundation import validators as v
+
+        cases = ((v.validate_host_resources, ([],), "settings.resources must be a mapping of resource names to slot "
+                  "counts or slot names"),
+                 (v.validate_host_resources, ({"1st": 1},), "settings.resources: resource name must match "
+                  "[A-Za-z][A-Za-z0-9_]{0,63}; got '1st'"),
+                 (v.validate_host_resources, ({"port": ["a,b"]},), "settings.resources.port must be a positive integer "
+                  "or a list of unique slot names matching [A-Za-z0-9._:-]{1,64}"),
+                 (v.validate_host_resources, ({"gpu": 1, "GPU": 1},), "settings.resources: resource names 'gpu' and "
+                  "'GPU' differ only by case"),
+                 (v.validate_resource_claims, ({}, "h"), "h must be a non-empty mapping of resource names to slot counts"),
+                 (v.validate_resource_claims, ({"b": 0}, "h"), "h.b must be a positive integer; got 0"),
+                 (v.validate_resource_claims, ({"b-c": 1}, "h"), "h: resource name must match [A-Za-z][A-Za-z0-9_]{0,63}; "
+                  "got 'b-c'"),
+                 (v.validate_resource_claims, ({"a": 1, "A": 1}, "h"), "h: resource names 'A' and 'a' differ only by case"))
+        for fn, args, message in cases:
+            with self.subTest(args=args), self.assertRaises(ValueError) as ctx:
+                fn(*args)
+            self.assertEqual(str(ctx.exception), message)
+        self.assertTrue(v.RESOURCE_NAME_RE.fullmatch("a_1") and v.RESOURCE_LABEL_RE.fullmatch("9222:x"))
+        self.assertIsNone(v.RESOURCE_NAME_RE.fullmatch("é"))
+
+    def test_compact_host_resources_stores_default_numbering_as_a_count(self):
+        from factonio.foundation.validators import compact_host_resources
+
+        self.assertEqual(compact_host_resources({"browser": ("0",), "db": ("0", "1", "2"), "port": ("10001", "10002"),
+                                                 "odd": ("1", "2"), "swapped": ("1", "0")}),
+                         {"browser": 1, "db": 3, "port": ["10001", "10002"], "odd": ["1", "2"], "swapped": ["1", "0"]})
+        self.assertEqual(compact_host_resources({}), {})
+
+    def test_claims_are_sorted_strict_and_uncapped(self):
+        from factonio.foundation.validators import validate_resource_claims
+
+        self.assertEqual(list(validate_resource_claims({"port": 1, "browser": 2}, "h")), ["browser", "port"])
+        self.assertEqual(validate_resource_claims({"cpu": 512}, "h"), {"cpu": 512})
+        self.assertEqual(validate_resource_claims({"GPU": 1}, "h"), {"GPU": 1})
+        for bad in ({}, {"browser": 0}, {"browser": True}, {"bad-name": 1}, {"gpu": 1, "Gpu": 1}, ["browser"], None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_resource_claims(bad, "h")
+
+
 class TestPlatformSupport(unittest.TestCase):
     def test_posix_support_error_accepts_only_non_win32_posix_hosts(self):
         from factonio.foundation.platform_support import posix_support_error

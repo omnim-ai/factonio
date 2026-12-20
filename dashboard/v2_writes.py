@@ -1,5 +1,6 @@
-"""Strict `POST /v2/trail/decisions` and `POST /retry-decision` body validation (v1 `HTTPException`s; the routes map
-them to the `/v2` envelope) and the owner's Retry-limit decision write (`record_retry_decision`)."""
+"""Strict `POST /v2/trail/decisions`, `POST /retry-decision` and `PUT /v2/resources` body validation (v1
+`HTTPException`s; the routes map them to the `/v2` envelope), the owner's Retry-limit decision write
+(`record_retry_decision`) and the shared resource board and owner edit (`resources_board`, `resources_write`)."""
 
 from __future__ import annotations
 
@@ -7,11 +8,12 @@ import importlib
 import sqlite3
 from typing import Any, Callable, Optional
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from . import bootstrap, validation
 
 _projection_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.ledger")
+_projection_repos = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.repos")
 _trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
 _retry_limit = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry_limit")
 _watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
@@ -203,3 +205,46 @@ def _settle_store_failure(card_id: str, attempt: int, error: Callable[[int, str,
                                      "decided once") from None
     if attempt == ATTEMPTS - 1:
         raise error(503, "store_unavailable", STORE_DOWN) from None
+
+
+RESOURCES_FIELDS = ("resources", "tab", "confirmed")
+RESOURCES_OWNER_ONLY = "Shared resource capacity is owner-only: it cannot be changed from a Factonio worker."
+
+
+def _settings() -> dict[str, Any]:
+    settings = _config.read_plugin_settings_strict()
+    if settings is None:
+        raise HTTPException(503, "config.yaml is unreadable.")
+    return settings
+
+
+def resources_board() -> dict[str, Any]:
+    """`GET /v2/resources` (`repos.resources_board`); ``503`` when `config.yaml` or `resources.db` is unreadable."""
+    try:
+        return _projection_repos.resources_board(_settings())
+    except _watermark.StoreUnavailableError:
+        raise HTTPException(503, "resources.db is unreadable.") from None
+
+
+def resources_write(payload: Any) -> dict[str, Any]:
+    """`PUT /v2/resources` (`repos.save_resources`) of a strictly typed body ``{resources?, tab?, confirmed}`` with
+    ``resources`` or ``tab`` (no nulls, coercions or other keys): ``403`` from a worker, ``422`` on any other body or
+    a refused value, ``503`` on an unreadable store or a failed settings write; refusals write nothing."""
+    if _config.is_worker_profile():
+        raise validation.forbidden(RESOURCES_OWNER_ONLY)
+    body = validation.require_json_object(payload)
+    validation.reject_unknown_keys(body, RESOURCES_FIELDS)
+    if not ({"resources", "tab"} & body.keys()):
+        raise validation.unprocessable("Send resources or tab, plus confirmed.")
+    if not isinstance(body.get("confirmed"), bool):
+        raise validation.unprocessable("confirmed must be a JSON boolean.")
+    if "resources" in body and not isinstance(body["resources"], dict):
+        raise validation.unprocessable("resources must be an object of resource names to slot counts or slot names.")
+    try:
+        return _projection_repos.save_resources(body)
+    except _watermark.StoreUnavailableError as exc:
+        raise HTTPException(503, f"Nothing was saved: {exc}.") from None
+    except OSError:
+        raise HTTPException(503, "Nothing was saved: the settings store is unavailable.") from None
+    except ValueError as exc:
+        raise validation.unprocessable(str(exc)) from None

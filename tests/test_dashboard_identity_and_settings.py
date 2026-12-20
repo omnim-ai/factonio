@@ -1073,7 +1073,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
                     "repo_settings", "retry_decision", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
-                    "v2_refresh", "v2_repos", "v2_trail", "v2_trail_decisions", "v2_workstreams",
+                    "v2_refresh", "v2_repos", "v2_resources", "v2_resources_write", "v2_trail", "v2_trail_decisions", "v2_workstreams",
                     "workstream_archive", "workstream_done", "workstream_pause", "workstream_report", "workstream_resume")
 
     def _client(self):
@@ -1270,11 +1270,14 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         history_path = schemas_path.with_name("schemas_history.py")
         self.assertEqual(fresh._schemas.MechanicalRoundV2.__module__, fresh._schemas.__name__)  # run in its namespace
         self.assertEqual(fresh._schemas.DependencyPlanV2.__module__, fresh._schemas.__name__)
+        self.assertEqual(fresh._schemas.ResourcesBoardV2.__module__, fresh._schemas.__name__)
         self.assertTrue(fresh._schemas.__doc__.startswith("Pydantic wire schemas"))  # the sibling keeps its docstring
         for path, typing_only, allowed in (
-                (schemas_path, ["dashboard.schemas_history", "dashboard.schemas_dependencies"], {"importlib", "pathlib", "sys"}),
+                (schemas_path, ["dashboard.schemas_resources", "dashboard.schemas_history", "dashboard.schemas_dependencies"],
+                 {"importlib", "pathlib", "sys"}),
                 (history_path, ["dashboard.schemas"], set()), (schemas_path.with_name("schemas_dependencies.py"), ["dashboard.schemas"], set()),
-                (schemas_path.with_name("schemas_insights.py"), [], set())):
+                (schemas_path.with_name("schemas_insights.py"), [], set()),
+                (schemas_path.with_name("schemas_resources.py"), ["dashboard.schemas"], set())):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             guarded = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING"]
             self.assertEqual([(n.body[0].module, n.orelse) for n in guarded if isinstance(n.body[0], ast.ImportFrom)

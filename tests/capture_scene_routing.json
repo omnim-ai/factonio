@@ -3602,6 +3602,7 @@
   "/v2/workstreams/omnim-ai-factonio-repository-housekeeping": "value a449cbe93b5d"
  },
  "trace dashboard decision": [
+  "1797681600000 GET /v2/resources null",
   "1797681600000 GET /status null",
   "1797681600000 GET /v2/inbox?scope=global null",
   "1797681600000 GET /v2/meta/taxonomy null",
@@ -3613,6 +3614,7 @@
   "1797681600000 GET /v2/events?since=c1&wait=20 null"
  ],
  "trace dashboard dependencies": [
+  "1797681600000 GET /v2/resources null",
   "1797681600000 GET /status null",
   "1797681600000 GET /v2/inbox?scope=global null",
   "1797681600000 GET /v2/meta/taxonomy null",
@@ -3625,6 +3627,7 @@
   "1797681600000 GET /v2/events?since=c1&wait=20 null"
  ],
  "trace dashboard retry-limit-owner": [
+  "1797681600000 GET /v2/resources null",
   "1797681600000 GET /status null",
   "1797681600000 GET /v2/inbox?scope=global null",
   "1797681600000 GET /v2/meta/taxonomy null",
