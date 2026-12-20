@@ -2,9 +2,9 @@
 
 After `retry_limit.record_dashboard_decision` commits, `wake_driving_session` reads the assessment Card's trusted routing
 facts read-only (its stamped creator ``session_id`` and its notify subscriptions, which `retry_limit._spawn_assessment`
-wrote through `foundation.kanban_subscribe`), lets `retry_assessment.wake_session_key` pick the one keyed session,
+wrote through `foundation.kanban_subscribe`), lets `retry_wake_notice.wake_session_key` pick the one keyed session,
 and asks the plugin host (`summaries.get_plugin_host`: the ``register(ctx)`` context) to queue
-`retry_assessment.wake_notice` there with the public ``PluginContext.inject_message(..., session_key=...)``. Only the
+`retry_wake_notice.wake_notice` there with the public ``PluginContext.inject_message(..., session_key=...)``. Only the
 host's acceptance (``True``) counts as notified; it never proves a Build. A missing host, target or permission
 (``plugins.entries.factonio.allow_gateway_injection``), a refusal or any exception is ``False``: the owner continues
 by hand. It never broadcasts, never starts a conversation and never targets the clicking session.
@@ -20,7 +20,7 @@ from typing import Any, Mapping, Optional
 
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..summaries import get_plugin_host
-from ..verification.retry_assessment import wake_notice, wake_session_key
+from ..verification.retry_wake_notice import wake_notice, wake_session_key
 
 
 def _driver_key(card_id: str) -> Optional[str]:

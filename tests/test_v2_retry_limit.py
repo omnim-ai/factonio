@@ -22,7 +22,9 @@ from factonio.orchestrator import retry_limit  # noqa: E402
 from factonio.projections import retry_limit as rl  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
-from tests.test_retry_limit import REVIEW, _cards, _complete, _db, _full_fix, _rows, at_limit, item  # noqa: E402
+from tests.test_retry_limit import (  # noqa: E402
+    REVIEW, _cards, _complete, _db, _full_fix, _rows, amendment_card, at_limit, item,
+)
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
 RECORDED_NO_WAKE = ("Decision recorded, but Factonio could not wake the Workstream's session: tell the Workstream's "
@@ -387,10 +389,7 @@ class TestDecidedStates(unittest.TestCase):
             limit = api.unit()["retry_limit"]
             self.assertEqual((limit["state"], limit["label"], limit["amendment"]),
                              ("amendment", "You chose: a Specification change", None))
-            amend = card("t_am", "build", 20, status="todo")
-            amend.update(title="[define] [amend] x", skills=json.dumps(["factonio:define"]),
-                         body=f"## Factonio Define Card\n- Amendment for decision: `{decision_id}`\n\n## Brief\nx\n")
-            _seed([amend], {})
+            _seed([amendment_card(decision_id, "spec_conflict")], {})
             _set("t_am", "running", started=1_790_000_100.0)
             unit = api.unit()
             self.assertEqual((unit["badge"], unit["state"], unit["tone"], unit["live_anchors_ms"]),
@@ -485,7 +484,7 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
 
     def test_host_acceptance_alone_counts_as_notified(self):
         from factonio.orchestrator import retry_wake
-        from factonio.verification import retry_assessment as ra
+        from factonio.verification import retry_wake_notice as wn
 
         row = {"decision_id": "d_" + "a" * 12, "choice": "complete_fix", "assessment_card_id": "t_as", "workstream": WS,
                "unit": "u1"}
@@ -502,7 +501,7 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
         with mock.patch.object(retry_wake, "get_plugin_host", return_value=mock.Mock(inject_message=inject)), \
                 mock.patch.object(retry_wake, "_driver_key", return_value="sess"):
             retry_wake.wake_driving_session(row)
-        inject.assert_called_once_with(ra.wake_notice(row), role="user", session_key="sess")
+        inject.assert_called_once_with(wn.wake_notice(row), role="user", session_key="sess")
 
     def test_the_driving_session_key_is_read_from_the_assessment_cards_routing_facts(self):
         from hermes_cli import kanban_db_notify as kbn
