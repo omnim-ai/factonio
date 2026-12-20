@@ -2533,7 +2533,31 @@ class Refusals extends Emitter {
   }
 }
 var refusals = new WeakMap;
-var useRefusals = (ctx, kind) => useSubscribed(storeFor(refusals, ctx, kind, () => new Refusals));
+var refusalsFor = (ctx, kind) => storeFor(refusals, ctx, kind, () => new Refusals);
+var useRefusals = (ctx, kind) => useSubscribed(refusalsFor(ctx, kind));
+
+// src/desktop/api/designOutcome.ts
+var DESIGN_DECISION_ACTIONS = new Set(["approve_design", "request_design_revision"]);
+var DESIGN_RECORDED = "Decision recorded. If the Workstream’s chat does not continue with it, continue there.";
+var RESULT = "design-decision-result";
+var CARD = "design-decision-card";
+var messageOf2 = (result) => {
+  const r = result;
+  return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
+};
+var pin = (action, name) => String(action.pins[name] ?? "");
+function keepDesignOutcome(ctx, action, result) {
+  const ws = pin(action, "workstream");
+  const out = messageOf2(result);
+  refusalsFor(ctx, CARD).set(ws, pin(action, "card_id"));
+  refusalsFor(ctx, RESULT).set(ws, out?.message ?? DESIGN_RECORDED);
+  host.notify(out === null ? { kind: "info", message: DESIGN_RECORDED } : { kind: out.notified ? "success" : "warning", message: out.message });
+}
+function useDesignOutcome(ctx, ws, offered) {
+  const results = useRefusals(ctx, RESULT);
+  const cards = useRefusals(ctx, CARD);
+  return offered.every((a) => pin(a, "card_id") === cards.get(ws)) ? results.get(ws) : null;
+}
 
 // src/desktop/api/actions.ts
 var INSPECTOR_ONLY_ACTIONS = new Set(["record_retry_decision"]);
@@ -2583,6 +2607,12 @@ function refreshStale(client, message) {
     return;
   });
 }
+function announce(ctx, action, result) {
+  if (DESIGN_DECISION_ACTIONS.has(action.kind))
+    keepDesignOutcome(ctx, action, result);
+  else
+    host.notify({ kind: "success", message: `${action.label} · done` });
+}
 
 class ActionExecutor {
   ctx;
@@ -2630,7 +2660,7 @@ class ActionExecutor {
     try {
       const result = await this.ctx.rest(action.endpoint, { method: action.method, body: actionBody(action, values, key) });
       this.attempts.delete(id);
-      host.notify({ kind: "success", message: `${action.label} · done` });
+      announce(this.ctx, action, result);
       client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
         return;
       });
@@ -15742,10 +15772,12 @@ function stageSub(stage) {
   const word = stageStateWord(stage.status);
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word;
 }
-function DesignDecision({ ctx, actions, item }) {
+var designActs = (actions, item) => actions.length > 0 ? actions : item?.actions ?? [];
+function DesignDecision({ ctx, ws, actions, item }) {
   const needs = item?.needs_you === true;
-  const acts = actions.length > 0 ? actions : item?.actions ?? [];
-  if (!needs && acts.length === 0)
+  const acts = designActs(actions, item);
+  const said = useDesignOutcome(ctx, ws, acts);
+  if (!needs && acts.length === 0 && said === null)
     return null;
   return /* @__PURE__ */ jsxs50("div", {
     className: "fc2-stage-group",
@@ -15758,7 +15790,13 @@ function DesignDecision({ ctx, actions, item }) {
         ctx,
         actions: acts,
         emphasis: needs
-      }, "a") : null
+      }, "a") : null,
+      said === null ? null : /* @__PURE__ */ jsx57("p", {
+        className: "fc2-help",
+        role: "status",
+        "data-part": "design-outcome",
+        children: said
+      }, "r")
     ]
   });
 }
@@ -15813,6 +15851,7 @@ function FramingPanel({ ctx, detail, step, item }) {
       }, "a") : null,
       step.phase === "design" ? /* @__PURE__ */ jsx57(DesignDecision, {
         ctx,
+        ws: detail.workstream,
         actions: detail.actions,
         item
       }, "d") : null
@@ -16071,7 +16110,7 @@ var LOCK = "retry-decision";
 var RECORDED = "retry-decision-recorded";
 var UNKNOWN = "retry-decision-unknown";
 var CLOSED = "retry-decision-closed";
-var RESULT = "retry-decision-result";
+var RESULT2 = "retry-decision-result";
 var TRAIL_NOTICE = "Your decision is recorded once on the Decision Trail and cannot be changed.";
 var RECOMMENDED = "Recommended by the Retry assessment.";
 var OTHER_ASSESSMENT = "The Unit and the inbox name different Retry assessments. No choice is offered until both reads agree.";
@@ -16245,10 +16284,6 @@ async function readState(ctx, w) {
     return parseV2Error(err).status === 404 ? "closed" : null;
   }
 }
-var messageOf2 = (result) => {
-  const r = result;
-  return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
-};
 function settle(out, card, { recorded, unknown, closed, refusals, results, setFields }, assessment) {
   if (out.ok) {
     recorded.claim(assessment);
@@ -16283,7 +16318,7 @@ function useSubmit(ctx, snap) {
   const unknown = usePendingLocks(ctx, UNKNOWN);
   const closed = usePendingLocks(ctx, CLOSED);
   const refusals = useRefusals(ctx, LOCK);
-  const results = useRefusals(ctx, RESULT);
+  const results = useRefusals(ctx, RESULT2);
   const [fields, setFields] = useState({});
   const writes = contextMapFor(pendingWrites, ctx);
   const recheck = async () => {
@@ -16447,7 +16482,7 @@ function ChoicesFooter({ s, awaiting, typed }) {
 }
 function useRecordedResult(ctx, unit) {
   const card = (unit === null ? null : servedRetryDetail(unit))?.assessment?.card.id ?? "";
-  const said = useRefusals(ctx, RESULT).get(card);
+  const said = useRefusals(ctx, RESULT2).get(card);
   return card === "" || said === undefined ? null : said;
 }
 function Decide({ ctx, snap, others, result }) {
