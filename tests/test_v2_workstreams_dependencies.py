@@ -774,7 +774,7 @@ def _sibling_stack(conn: Any, title: str, at: float, tenant: str, number: Option
                  number or 0, tenant=tenant)
 
 
-def _reasons(client: Any, now: float = STACK_T0 + 61, cold: bool = True) -> dict[str, dict[str, Any]]:
+def _scope_reasons(client: Any, now: float = STACK_T0 + 61, cold: bool = True) -> dict[str, dict[str, Any]]:
     """Each Workstream's Unit title -> ``(key, queue_reason)``, equal in a joint global list read and in each detail
     read (alone and cold unless ``cold`` is false)."""
     from unittest import mock
@@ -810,7 +810,7 @@ class TestStackParentRetry1(unittest.TestCase):
         _observe()
         for cold in (True, False):
             with self.subTest(cold=cold):
-                found = _reasons(client, cold=cold)
+                found = _scope_reasons(client, cold=cold)
                 parent_key, child = found["ws-st"]["Parent"][0], found["ws-st"]["Child"][1]
                 other = found["ws-other"]["Other"][1]
                 self.assertEqual(child, {"kind": "stack_parent", "sentence": _stack_sentence("#7"), "on": [], "parent": {
@@ -823,7 +823,7 @@ class TestStackParentRetry1(unittest.TestCase):
                 _, client = self._two_workstreams()
                 _observe(head=head, checks=("pass",))
                 for now, want in ((STACK_T0 + 84, "stack_parent"), (STACK_T0 + 90, "verify_not_started")):
-                    found = _reasons(client, now)
+                    found = _scope_reasons(client, now)
                     self.assertEqual([found[w][t][1]["kind"] for w, t in (("ws-st", "Child"), ("ws-other", "Other"))],
                                      [want] * 2, now)
 
