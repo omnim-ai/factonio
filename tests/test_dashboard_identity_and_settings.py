@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -517,9 +517,12 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
                         denied = client.post(f"{base}/approve", json=body)
                         self.assertEqual(denied.status_code, 403)
                         self.assertIn("owner-only", denied.json()["detail"])
-                with mock.patch.object(plugin_api._config, "is_worker_profile", return_value=False):
+                with mock.patch.object(plugin_api._config, "in_worker_context", return_value=False):
                     domain = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": live})
                 self.assertEqual(domain.status_code, 403)  # the domain refusal maps to 403 too
+            for kind in WORKER_ORIGINS:  # refused before the body is read, from origins `is_worker_profile` misses
+                with self.subTest(origin=kind), worker_origin(kind):
+                    self.assertEqual(client.post(f"{base}/approve", json=[1]).status_code, 403)
             self.assertEqual(store.read_bytes(), before)
             missing = "/api/plugins/factonio/repos/nope/harness"
             self.assertEqual(client.get(f"{missing}/approval").status_code, 404)
@@ -653,6 +656,9 @@ class TestCountersignRoute(unittest.TestCase):
             with mock.patch.object(cs, "repo_forge", forge):
                 with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
                     self.assertEqual(post("/countersign", json=["not", "an", "object"]).status_code, 403)
+                for kind in WORKER_ORIGINS:
+                    with self.subTest(origin=kind), worker_origin(kind):
+                        self.assertEqual(post("/countersign", json=["not", "an", "object"]).status_code, 403)
                 for bad in ([1], {**good, "actor": "human"}, {**good, "confirmed": "true"}, {**good, "extra": 1},
                             {k: v for k, v in good.items() if k != "confirmed"}, {**good, "change_id": "21"},
                             {**good, "expected_head_sha": "abc"}, {**good, "verify_card_ids": "t_1"},

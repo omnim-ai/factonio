@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 
 
 class TestHandoffRediscovery(unittest.TestCase):
@@ -20,7 +20,7 @@ class TestHandoffRediscovery(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, ExitStack() as stack:
             (home / "plugins").mkdir(exist_ok=True)
             (home / "plugins" / "factonio").symlink_to(PLUGIN_ROOT, target_is_directory=True)
-            (home / "config.yaml").write_text("plugins:\n  enabled: [factonio]\n", encoding="utf-8")
+            (home / "config.yaml").write_text(BEHAVIOR_PLUGIN_CONFIG, encoding="utf-8")
             with connect_closing() as conn:
                 card = kb.create_task(conn, title="[define] Ask", assignee="factonio", skills=["factonio:define"])
                 claim = kb.claim_task(conn, card)
@@ -29,6 +29,7 @@ class TestHandoffRediscovery(unittest.TestCase):
             stack.callback(live.unload)
             stack.callback(other.unload)
             live.discover_and_load(force=True)
+            self.assertEqual(live.failed_loads(), [])
             windows = {suffix: (threading.Event(), threading.Event()) for suffix in (".src.factonio", ".src.factonio.trail")}
             execute = SourceFileLoader.exec_module
 

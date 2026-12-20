@@ -149,6 +149,7 @@ Apply when the Acceptance Contract or Holdouts involve APIs or client data flows
 ## Prose Holdouts (long form)
 
 - Holdouts are prose `.md` scenarios (Setup, Action, Expected result, Failure signal). Drive each through the documented CLI, HTTP API, or UI exactly as described, from the checkout.
+- Run the Repository's own test commands as written, inside the worker: never clear, strip or rewrite the worker context for a test run (the Owner-only surfaces rule below still applies). A suite that fails only inside the worker is an observed failure to report, never one to work around.
 - Never execute any file from the Card's `holdout/` directory. A stray `.py` / `.js` / `.mjs` / `.cjs` / `.sh` file there is a Define defect: read it as prose if it describes a scenario, never run it, and note it under `disclosed_limits`.
 - Findings summarize only the observable behavioral failure (input, observed vs expected behavior); never paste scenario text, file names, or paths.
 - Probe sensitivity: for `rigor: high` lanes (and any acceptance command with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true` first. A `vacuous` probe (fault still exits `0`) or an `unrunnable` probe (`126`/`127`/timeout) proves nothing: never count it green or pad it with assertions; report it `inconclusive` and flag it for removal.

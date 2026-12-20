@@ -113,14 +113,13 @@ from .workstream_units import (
     stage_flow,
     stage_row,
     unit_activity,
-    unit_plan,
     unit_word,
     vendor_of as vendor_of,
     workstream_title,
 )
 from .workstream_actions import (
     design_actions, land_block_reason as land_block_reason, max_rounds as max_rounds, retry_reason as retry_reason,
-    retry_round as retry_round, retry_view, unit_actions, unit_policy,
+    retry_round as retry_round, retry_view, unit_actions, unit_policy, unit_round_facts,
 )
 from .workstream_query import (
     LIMIT_DEFAULT as LIMIT_DEFAULT, LIMIT_MAX as LIMIT_MAX, LIST_PARAMS as LIST_PARAMS, SCOPES as SCOPES,
@@ -431,13 +430,13 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     summary, units, panels = workstream_projection(facts.workstream, facts.cards,
                                                    {**facts.meta, UNIT_EVIDENCE: facts.evidence}, rows,
                                                    arenas=facts.arenas)
-    rounds = [[list(r.cards) for r in unit_plan(u)] for u in units]  # each unit's rounds: its actions and detail
-    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts)} for u in units]  # holds its land action
+    rounds, retired = unit_round_facts(units, facts)  # one retirement decision: both countersigns, counts, items
+    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, retired)} for u in units]  # holds land
     views = retry_limit.unit_views(facts.retry, facts.workstream, facts.cards, facts.attempts, facts.host_roots)
     retry = [retry_limit.view_of(views, u["cards"], lifecycle_unit(u, facts)["merged"] or change_lifecycle(
         u, facts.meta.get("change_gates")) == "closed") for u in reviewed]
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": [*unit_actions(
-        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r), *(v["actions"] if v else ())]}
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels, r, retired), *(v["actions"] if v else ())]}
         for u, r, v in zip(reviewed, rounds, retry, strict=True)]
     closed = summary["closed"] is True
     plan = plan_review.attention_fact(facts.plan, next((epoch_ms(c.get("created_at")) for c in facts.cards if (
@@ -578,10 +577,10 @@ def _policy(registry: Mapping[str, Any], repo: Any, cache: Optional[dict[str, Po
 
 
 def _card_repos(cards: Sequence[Card]) -> set[str]:
-    """Every repository a card's ``pr`` / ``local_target`` names (the unit repositories `unit_policy` looks up)."""
+    """Every repository a card's ``pr`` / ``local_target`` / ``repo_stamp`` names (`unit_policy`, `retirements`)."""
     out = set()
     for card in cards:
-        for target in (card.get("pr"), card.get("local_target")):
+        for target in (card.get("pr"), card.get("local_target"), {"repo": card.get("repo_stamp")}):
             repo = target.get("repo") if isinstance(target, Mapping) else None
             if isinstance(repo, str) and repo.strip():
                 out.add(repo.strip())
@@ -593,8 +592,8 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
            reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int],
            policies: Optional[dict[str, Policy]] = None, mine: Optional[Sequence[Card]] = None,
            receipts: Sequence[Mapping[str, Any]] = (), seq: Optional[Mapping[str, int]] = None,
-           retry: Optional[retry_limit.RetryInputs] = None) -> Optional[WorkstreamFacts]:
-    """One workstream's `WorkstreamFacts`; each card carries its private board order (``seq``) for same-second ties."""
+           retry: Optional[retry_limit.RetryInputs] = None, builds: Sequence[Card] = ()) -> Optional[WorkstreamFacts]:
+    """One workstream's `WorkstreamFacts`: cards carry their board order (``seq``: same-second ties); ``builds``."""
     seq = seq or {}
     cards = [{**c, "seq": seq[str(c.get("id"))]} if str(c.get("id")) in seq else c
              for c in (result.get("cards") if mine is None else mine) or ()
@@ -608,9 +607,9 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
     arenas = [a for a in result.get("arenas") or () if isinstance(a, Mapping) and a.get("workstream") == ws]
     return WorkstreamFacts(ws, cards, meta, arenas, whys.get(ws), attempts, policy, method, slug,
                            _changes(cards, registry), version,
-                           {repo.lower(): _policy(registry, repo, policies) for repo in _card_repos(cards)}, roots, reasons,
-                           audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)), human,
-                           runs=own, receipts=receipts, retry=retry)
+                           {repo.lower(): _policy(registry, repo, policies) for repo in _card_repos([*cards, *builds])},
+                           roots, reasons, audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)),
+                           human, runs=own, receipts=receipts, retry=retry, builds=builds)
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
@@ -625,9 +624,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
     `specialists.with_reviews` decided over ``index`` (`specialists.rosters`)."""
     gates: dict[str, list[dict[str, Any]]] = {}
-    keys: dict[str, Any] = {}
-    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
-                                  live_checks=live, gate_targets=gates, summary_keys=keys, status_shares=shares)
+    keys, snapshots = dict[str, Any](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
+    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
+                                  gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
     by_ws: dict[Any, list[dict[str, Any]]] = {}
@@ -646,8 +645,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
         if reads is not None:
             reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(mine, ws, keys.get(ws)))
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
-                       None if humans is None else humans[ws], policies, mine,
-                       [*receipts.get(ws, ()), *live.get(ws, ())], seq, retry.get(ws))
+                       None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
+                       seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
             facts, done = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
                                                    repos=sorted(_card_repos(facts.cards)),

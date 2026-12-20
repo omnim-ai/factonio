@@ -662,7 +662,7 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
     _v2_query(request, ())
     with _as_v2_error():
         body = _validation.require_json_object(payload)
-        if body.get("kind") == "override" and _config.is_worker_profile():
+        if body.get("kind") == "override" and _config.in_worker_context():
             raise _v2_error(403, "forbidden", _OVERRIDE_OWNER_ONLY)
         decision, fields, key = _v2_writes.v2_decision_request(request, body)
     registered = _v2_registry()

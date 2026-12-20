@@ -12,6 +12,8 @@ from fastapi import HTTPException, Request, Response
 from . import bootstrap, validation
 
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
+_design = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics.design_decision")
+_design_op = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.design_decision")
 _metrics = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.forge")
@@ -24,6 +26,17 @@ HUMAN_DECISION_FIELDS = (
     "decision", "phase", "why", "confirmed", "workstream", "repo", "card_id", "result", "supersedes_id", "evidence",
     "idempotency_key",
 )
+
+
+def _record_human_decision(decision: str, kwargs: dict[str, Any]) -> tuple[dict[str, Any], bool, Optional[bool]]:
+    """A Design decision on an actual Design Card of its Workstream (`design_choice`) is recorded once and may wake;
+    any other decision is a generic append with ``notified`` ``None``."""
+    choice = _design_op.design_choice(decision, phase=kwargs["phase"], workstream=kwargs["workstream"],
+                                      card_id=kwargs["card_id"], supersedes_id=kwargs["supersedes_id"])
+    if choice is None:
+        row, replayed = _trail.log_decision_idempotent(decision, **kwargs)
+        return row, replayed, None
+    return _design_op.record_owner_design_decision(decision, choice, **kwargs)
 
 
 def log_human_decision(request: Request, response: Response, payload: Any) -> Any:
@@ -42,25 +55,37 @@ def log_human_decision(request: Request, response: Response, payload: Any) -> An
     fields = {name: validation.require_clean_str(body, name) for name in ("repo", "card_id", "result", "supersedes_id")}
     evidence = validation.human_decision_evidence(body)
     idempotency_key = validation.human_decision_idempotency_key(request, body)
+    kwargs = {"workstream": workstream, "repo_slug": fields["repo"], "phase": phase, "card_id": fields["card_id"],
+              "actor": "human", "why": why, "evidence": evidence, "result": fields["result"],
+              "supersedes_id": fields["supersedes_id"], "reject_reserved": True, "idempotency_key": idempotency_key}
     try:
         _trail.validate_user_decision(str(decision))
-        row, replayed = _trail.log_decision_idempotent(
-            decision, workstream=workstream, repo_slug=fields["repo"], phase=phase, card_id=fields["card_id"],
-            actor="human", why=why, evidence=evidence, result=fields["result"], supersedes_id=fields["supersedes_id"],
-            reject_reserved=True, idempotency_key=idempotency_key,
-        )
-    except _trail.IdempotencyConflictError as exc:
+        row, replayed, notified = _record_human_decision(str(decision), kwargs)
+    except (_trail.IdempotencyConflictError, _design.DesignDecisionConflict) as exc:
         raise HTTPException(status_code=409, detail=validation.scrub_public(str(exc))) from exc
+    except _design.DesignCardFactsUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except _trail.DecisionNotFoundError as exc:
         raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.") from exc
     except ValueError as exc:
         raise validation.unprocessable(validation.scrub_public(str(exc))) from exc
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(status_code=503, detail="trail.db unavailable: the decision was not recorded.") from exc
+    out: dict[str, Any] = {"ok": True, "decision": validation.scrub_public(row)}
+    if notified is not None:  # a Design decision: whether this request asked the Workstream's session to continue
+        out |= {"notified": notified, "message": DESIGN_REPLAYED if replayed else DESIGN_WOKEN if notified
+                else DESIGN_NOT_WOKEN}
     if not replayed:
-        return {"ok": True, "decision": validation.scrub_public(row)}
+        return out
     response.status_code = 200
-    return {"ok": True, "decision": validation.scrub_public(row), "replayed": True}
+    return {**out, "replayed": True}
+
+
+DESIGN_WOKEN = "Decision recorded. The Workstream's chat was asked to continue with it."
+DESIGN_NOT_WOKEN = ("Decision recorded, but Factonio could not reach the Workstream's chat: continue in that "
+                    "Workstream's chat so it acts on this decision.")
+DESIGN_REPLAYED = ("This Design decision was already recorded; no new wake was sent. If the Workstream has not "
+                   "continued, continue in its chat.")
 
 
 PUBLISH_FIELDS = (
@@ -305,7 +330,7 @@ def _countersign_call(body: dict[str, Any], entry: dict[str, Any], key: Optional
 
 
 def countersign(request: Request, response: Response, payload: Any) -> Any:
-    if _config.is_worker_profile():
+    if _config.in_worker_context():
         raise validation.forbidden(_repos.COUNTERSIGN_OWNER_ONLY_ERROR)
     body = validation.require_json_object(payload)
     if "actor" in body:

@@ -195,6 +195,7 @@ class WorkstreamFacts:
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
     plan: Optional[Mapping[str, Any]] = None  # `metrics.plan_review.review` of the workstream (``None``: none applies)
+    builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
 
     @cached_property
     def evidence(self) -> UnitEvidence:

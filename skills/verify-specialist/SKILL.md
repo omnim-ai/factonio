@@ -23,8 +23,8 @@ Review one Change diff for exactly one owner-configured concern (the brief) and 
 
 ## Procedure
 
-1. **Exact HEAD check:** confirm the live head matches the Card's expected SHA (`factonio_change_gate(repo, change_id)`; local branch: `git -C <repo_path> rev-parse refs/heads/<branch>`). A mismatch is `kanban_block(kind="needs_input", ...)` quoting both SHAs.
-2. **Brief-scoped review:** judge the diff (Card's diff command) against the brief.
+1. **Exact HEAD check:** confirm the live head matches the Card's expected SHA (`factonio_change_gate(repo, change_id)`; local branch: `git -C <repo_path> rev-parse refs/heads/<branch>`). A mismatch: block `needs_input` quoting both SHAs.
+2. **Brief-scoped review:** judge the Card's diff against the brief, varying the concern's bindings from a valid case; report all independent proven violations, limits in `reason`.
 3. **Download nothing:** no package installs, SDK or baseline downloads, network fetches or new tools. Evidence absent from the checkout and base branch: `inconclusive`, the reason naming it.
 4. **Mechanical Verification receipt:** never re-run the full test suite, linters or Harness hooks; prove a finding with one targeted command, no new inputs or permissions (Factonio Dashboard: request a `tools/verify_fixture.py` session if dependencies are present; `--help` is reference only), else a source trace or `inconclusive`.
 5. **Review every Change,** including docs-only or tiny ones: state why the brief's concern does or does not apply.
