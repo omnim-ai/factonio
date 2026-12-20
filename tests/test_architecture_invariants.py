@@ -1379,6 +1379,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel",
               "workstream_modes", "workstream_done", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge", "intervention_resume_environment",
+              "archived_workstream_creation", "archived_workstream_admission",
               "findings_ledger", "verify_reports", "retry_limit", "non_code_findings", "design_decision_wake",
               "design_decision_continuation", "design_decision_driver"),
     **_domain("plugin", "plugin_registration", "handoff_rediscovery"),

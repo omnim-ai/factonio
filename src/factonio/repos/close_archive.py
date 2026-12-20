@@ -33,6 +33,7 @@ from ..foundation.validators import (
     normalize_repo, validate_default_branch, validate_full_sha, validate_workstream_slug,
 )
 from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, scrub_loosening_hints
+from ..foundation.vocabulary import workstream_archived
 from ..foundation.ports import CloseChangeReq, CloseChangeResult
 from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, is_github, repo_forge, repo_identity
 from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
@@ -95,7 +96,7 @@ def plan_workstream_archive(workstream: str, tasks: Sequence[Mapping[str, Any]])
         "archivable_card_ids": archivable,
         "not_found": total == 0,
         "refused": bool(running),
-        "already_archived": total > 0 and not running and not archivable,
+        "already_archived": workstream_archived(workstream, scoped),
     }
 
 
