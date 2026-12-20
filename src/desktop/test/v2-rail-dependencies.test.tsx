@@ -238,8 +238,9 @@ describe('rail Unit dependencies', () => {
     const stacked = (unitKey: string | null) => ({ kind: 'stack_parent', sentence: STACKED, on: [], parent: { ref: '#568', url: PR, unit_key: unitKey } })
     const units = (r: unknown) => UNITS.map(u => (u['key'] === 'pr:570' ? { ...u, queue_reason: r } : u))
     const controls = (n: HostNode) => findAll(n, h => h.type === 'button').map(h => [h.node.props['data-action'], normText(h.node)])
-    for (const [plan, key, wanted] of [[null, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]], [PLAN, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]],
-      [null, null, [['open-parent-change', '#568']]]] as const) {
+    const cases: [Rec | null, string | null, string[][]][] = [[null, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]],
+      [PLAN, 'pr:568', [['open-parent-change', '#568'], ['go-unit', T2]]], [null, null, [['open-parent-change', '#568']]]]
+    for (const [plan, key, wanted] of cases) {
       const opened: string[] = []
       const m = mountRail(LIST(ws('alpha', units(stacked(key)), { dependency_plan: plan })), { os: { openExternal: async (u: string) => { opened.push(u); return true } } })
       fire(find(card(section(m.render()), 'pr:570'), byAttr('data-action', 'why')))
