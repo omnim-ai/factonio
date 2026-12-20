@@ -81,6 +81,13 @@ def _verdicts(value: Any, card_ids: list[str]) -> dict[str, str]:
     return {card: str(_choice(value[card], COUNTERSIGN_VERDICTS, f"verdicts[{card}]")) for card in card_ids}
 
 
+def _countersign_change_id(change_id: Any, forge: str) -> int | str:
+    """`_typed_change_id`, except that a digit-only string on a numbered forge is neither a Change nor a branch."""
+    if forge != "local" and isinstance(change_id, str) and change_id.isdigit():
+        raise ValueError(f"change_id must be an int Change number or a non-numeric branch on {forge}; got {change_id!r}")
+    return _typed_change_id(change_id, forge)
+
+
 def build_countersign_evidence(
     *,
     repo: Any,
@@ -96,7 +103,9 @@ def build_countersign_evidence(
 ) -> dict[str, Any]:
     """The ``countersign_rejection`` evidence object; ``ValueError`` on any wrong type or grammar (never coerced).
 
-    ``verify_card_ids`` (sorted, unique, at most `MAX_COUNTERSIGN_CARD_IDS`) and ``panel_id`` together name a
+    ``change_id`` is typed as for specialist evidence: an ``int`` names a numbered Change, a ``str`` a branch (an
+    unpublished branch on any forge). ``verify_card_ids`` (sorted, unique, at most `MAX_COUNTERSIGN_CARD_IDS`) and
+    ``panel_id`` together name a
     non-empty failing set; ``verdicts`` maps exactly those cards, and ``panel_consensus`` is set iff ``panel_id`` is.
     """
     forge_name = str(_choice(forge, COUNTERSIGN_FORGES, "forge"))
@@ -111,7 +120,7 @@ def build_countersign_evidence(
         "schema_version": COUNTERSIGN_SCHEMA_VERSION,
         "repo": validate_repo_path(repo),
         "forge": forge_name,
-        "change_id": validate_change_id(change_id, forge=forge_name),
+        "change_id": _countersign_change_id(change_id, forge_name),
         "head_sha": validate_full_sha(head_sha, "head_sha"),
         "base_branch": None if base_branch is None else validate_default_branch(base_branch),
         "verify_card_ids": cards,

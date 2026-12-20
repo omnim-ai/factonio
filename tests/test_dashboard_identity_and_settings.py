@@ -764,6 +764,65 @@ class TestCountersignRoute(unittest.TestCase):
                 self.assertEqual(_review({"pr_number": 21})["state"], "blocked")
                 self.assertEqual(len(rows()), 2)
 
+    def test_built_in_countersign_of_an_unpublished_github_branch(self):
+        import sqlite3
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+        from factonio import trail
+        from factonio.foundation.ports import ForgeError
+        from factonio.foundation.registries import FORGE_REGISTRY
+        from factonio.repos import countersign as cs
+        from tests._repo_fixtures import PublishFixture, _git_env, seed_local_verification
+
+        with isolated_hermes_home(stores=True) as home, mock.patch.dict(os.environ, {}, clear=False), _git_env():
+            os.environ.pop("HERMES_KANBAN_TASK", None)
+            fx = PublishFixture(home, verified_base=None)
+            code, behavior = seed_local_verification("acme/sample", "feat/x", fx.sha, verdict="reject")
+            failing = sorted([code, behavior])
+            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
+            good = {"confirmed": True, "repo": "acme/sample", "change_id": "feat/x", "expected_head_sha": fx.sha,
+                    "verify_card_ids": failing, "why": "owner accepts the rejected round"}
+
+            def rows() -> list[dict]:
+                return [r for r in trail.query_decisions(limit=50) if r["decision"] == "countersign_rejection"]
+
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                self.assertEqual(post("/countersign", json={**good, "change_id": "feat//x"}).status_code, 403)
+            for bad in ({**good, "change_id": "21"}, {**good, "change_id": "feat//x"}, {**good, "change_id": ""}):
+                with self.subTest(bad=bad):
+                    self.assertEqual(post("/countersign", json=bad).status_code, 422)
+            conflict = post("/countersign", json={**good, "verify_card_ids": [code]})
+            self.assertEqual((conflict.status_code, conflict.json()["detail"]["expected"]),
+                             (409, {"verify_card_ids": failing, "panel_id": None}))
+            self.assertEqual(post("/countersign", json={**good, "change_id": "feat/none"}).status_code, 409)
+            with mock.patch.object(cs, "log_decision_once", side_effect=sqlite3.OperationalError("ro")):
+                self.assertEqual(post("/countersign", json=good).status_code, 503)
+            local = type(FORGE_REGISTRY.get("local"))
+            with mock.patch.object(local, "inspect_change", side_effect=ForgeError("unreadable ref")):
+                self.assertEqual(post("/countersign", json=good).status_code, 502)
+            self.assertEqual(rows(), [])
+            created = post("/countersign", json=good, headers={"Idempotency-Key": "b-1"})
+            self.assertEqual(created.status_code, 201, created.text)
+            body = created.json()
+            ev = body["countersign"]["evidence"]
+            self.assertEqual((body["reconciled"], body["countersign"]["actor"], ev["forge"], ev["change_id"],
+                              ev["base_branch"]), (None, "human", "github", "feat/x", "main"))
+            replay = post("/countersign", json=good, headers={"Idempotency-Key": "b-1"})
+            self.assertEqual((replay.status_code, replay.json()["replayed"]), (200, True))
+            again = post("/countersign", json=good)
+            self.assertEqual((again.status_code, again.json()["already_countersigned"]), (200, True))
+            revoke = {"confirmed": True, "repo": "acme/sample", "change_id": "feat/x",
+                      "revoke": body["countersign"]["id"], "why": "no"}
+            gone = post("/countersign", json=revoke)
+            self.assertEqual((gone.status_code, gone.json()["revoked"]["supersedes_id"]),
+                             (201, body["countersign"]["id"]))
+            self.assertEqual(post("/countersign", json={**revoke, "change_id": 21}).status_code, 409)
+            self.assertEqual(len(rows()), 2)
+            self.assertIsNone(fx.origin_ref("feat/x"))
+
     def test_a_digit_only_branch_is_a_specialist_target_only_on_the_local_forge(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient

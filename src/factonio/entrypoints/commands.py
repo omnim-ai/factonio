@@ -411,7 +411,7 @@ def _parser_countersign(sub: Any) -> Any:
     p = sub.add_parser(
         "countersign",
         help="Owner-only: accept a rejected / inconclusive verification round of one Change at its exact HEAD SHA "
-             "(or --revoke a countersign), so land-change can land it.",
+             "(or --revoke a countersign), so land-change can land it (or publish-change publish its branch).",
     )
     return build_countersign_parser(p)
 

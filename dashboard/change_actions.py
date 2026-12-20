@@ -279,8 +279,8 @@ COUNTERSIGN_FIELDS = (
 _SPECIALIST_FIELDS = ("specialist_reviewer_ids", "policy_revision", "base_branch")
 
 
-def _specialist_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
-    """A specialist countersign or revocation target. On the local forge every Change is a branch, so this is
+def _countersign_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
+    """A countersign (built-in or specialist) or revocation target. On the local forge every Change is a branch, so this is
     `_require_change_id` (a digit-only branch included). On a numbered forge a JSON integer is a Change and a string
     a branch, never digits only, so the two never alias; the domain validates both."""
     if _is_local(entry) or not isinstance(body.get("change_id"), str):
@@ -299,7 +299,7 @@ def _specialist_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[
     sha = validation.require_clean_str(body, "expected_head_sha", required=True)
     base = validation.require_clean_str(body, "base_branch") if "base_branch" in body else None
     return _repos.countersign_specialists(
-        str(entry["slug"]), _specialist_change_id(body, entry), expected_head_sha=sha,
+        str(entry["slug"]), _countersign_change_id(body, entry), expected_head_sha=sha,
         specialist_reviewer_ids=body.get("specialist_reviewer_ids"), policy_revision=body.get("policy_revision"),
         base_branch=base, why=why, actor="human", idempotency_key=key,
     )
@@ -310,7 +310,7 @@ def _countersign_call(body: dict[str, Any], entry: dict[str, Any], key: Optional
     fields exclude the built-in ones)."""
     if "revoke" not in body and any(k in body for k in _SPECIALIST_FIELDS):
         return _specialist_call(body, entry, key)
-    change_id = _specialist_change_id(body, entry) if "revoke" in body else _require_change_id(body, entry)
+    change_id = _countersign_change_id(body, entry)
     why = validation.require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
     if "revoke" in body:
         if any(k in body for k in ("verify_card_ids", "panel_id", "expected_head_sha", *_SPECIALIST_FIELDS)):

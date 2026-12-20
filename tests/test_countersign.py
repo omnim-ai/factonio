@@ -53,12 +53,14 @@ class TestCountersignCore(unittest.TestCase):
         self.assertEqual((panel["verify_card_ids"], panel["panel_id"], panel["panel_consensus"]), ([], "vp_abc", "reject"))
         local = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "forge": "local", "change_id": "feat/x"})
         self.assertEqual(local["change_id"], "feat/x")
+        branch = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "change_id": "feat/x"})
+        self.assertEqual((branch["forge"], branch["change_id"]), ("github", "feat/x"))
         self.assertEqual(cs.COUNTERSIGN_ACTORS, ("cli", "human"))
         self.assertIn(cs.COUNTERSIGN_DECISION, trail.RESERVED_SYSTEM_DECISIONS)
         bad = [
             {"repo": "sample"}, {"repo": "/srv/acme/sample"}, {"repo": "acme/holdout"}, {"repo": None},
             {"forge": "bitbucket"}, {"forge": None},
-            {"change_id": 0}, {"change_id": True}, {"change_id": "feat/x"}, {"change_id": 7.0},
+            {"change_id": 0}, {"change_id": True}, {"change_id": "feat//x"}, {"change_id": "7"}, {"change_id": 7.0},
             {"forge": "local", "change_id": "HEAD"}, {"forge": "local", "change_id": 7},
             {"head_sha": "a" * 12}, {"head_sha": f" {_HEAD}"}, {"head_sha": None}, {"head_sha": float("nan")},
             {"base_branch": "-x"}, {"base_branch": " main"}, {"base_branch": ""},

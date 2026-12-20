@@ -83,10 +83,10 @@ from .publish_verify import (
     CardRuns as CardRuns,
     HeadBinding as HeadBinding,
     TaskRuns as TaskRuns,
+    branch_countersign_gate,
     card_header,
     countersign_acceptance as countersign_acceptance,
     exact_head_proof,
-    head_binding,
     infer_merge_trail_context as infer_merge_trail_context,
     journey_receipt_refusal,
     local_verification_refusal as local_verification_refusal,
@@ -644,11 +644,7 @@ def _local_gate(full_repo: str, branch: str, sha: str, base: Optional[str],
     journey = journey_receipt_refusal(full_repo, branch, [sha], base, entry_checkout(get_repo(full_repo)))
     if journey is not None:
         return None, VerifyOutcome(journey)
-    outcome = local_verify_outcome(full_repo, branch, sha, base, workstream)
-    if outcome.refusal is None:
-        return None, outcome
-    bind = head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=base)
-    return countersign_acceptance(outcome, full_repo=full_repo, change_id=branch, live_head=sha, bind=bind), outcome
+    return branch_countersign_gate(full_repo, "local", branch, sha, base, workstream)
 
 
 def _local_refusal(full_repo: str, branch: str, sha: str, base: Optional[str],

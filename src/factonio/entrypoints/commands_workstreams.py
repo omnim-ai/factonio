@@ -539,8 +539,8 @@ def print_land(res: dict[str, Any], repo: str, change_id: Any) -> None:
 
 def build_countersign_parser(p: Any) -> Any:
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
-    p.add_argument("change_id", help="Change id: PR / MR number, or the branch on a local-forge Repository (with "
-                                     "--specialist, also an unpublished branch on any forge).")
+    p.add_argument("change_id", help="Change id: PR / MR number, or a branch (every Change on a local-forge "
+                                     "Repository, an unpublished branch on GitHub / GitLab).")
     p.add_argument("--expected-head-sha", default=None, help="Full commit SHA the rejected round ran on.")
     p.add_argument("--card", dest="cards", action="append", default=[],
                    help="A rejected / inconclusive Code Check or Behavior Check card id (repeat for each).")

@@ -64,3 +64,292 @@ class TestBranchCountersignPublish(unittest.TestCase):
                 self.assertEqual((result["published"], result["change_id"]), (True, gh.number))
                 self.assertEqual(fx.origin_ref(branch), fx.sha)
                 self.assertEqual([call[:2] for call in gh.calls], [["pr", "create"], ["pr", "view"]])
+
+
+_WHY = ("--why", "Owner reviewed the failing check", "--confirm")
+
+
+class _BranchCase(unittest.TestCase):
+    """A registered GitHub `acme/sample` with an unpublished `feat/x`, a fake `gh` and the in-process CLI."""
+
+    def setUp(self) -> None:
+        import contextlib
+
+        from tests.test_trail import _no_worker_env
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = stack.enter_context(isolated_hermes_home(stores=True))
+        stack.enter_context(_git_env())
+        stack.enter_context(_no_worker_env())
+        self.fx = PublishFixture(self.home, verified_base=None)
+        known_workstream("t-pub")
+        self.gh = PublishGh(head=self.fx.sha)
+        stack.enter_context(mock.patch("factonio.repos._run_gh", self.gh))
+        self.cli = _cli()
+        self.repo = "acme/sample"
+
+    def card(self, kind: str, verdict: str, *, sha: str = "", base: str = "main") -> str:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        body = f"- Repository: `{self.repo}`\n- Local branch target: `feat/x` (base=`{base}`, head=`{sha or self.fx.sha}`)\n"
+        with connect_closing() as conn:
+            card = kb.create_task(conn, title=f"[verify:{kind}] {self.repo}@feat/x", body=body, assignee="factonio",
+                                  tenant="t-pub", skills=[f"factonio:verify-{kind}"])
+        _complete(card, verdict)
+        return card
+
+    def run_json(self, *argv: str) -> tuple[int, dict]:
+        rc, out, err = self.cli(*argv, "--json")
+        try:
+            return rc, json.loads(out)
+        except ValueError:
+            return rc, {"_raw": out + err}
+
+    def countersign(self, *args: str, branch: str = "feat/x", sha: str = "") -> tuple[int, dict]:
+        return self.run_json("countersign", self.repo, branch, "--expected-head-sha", sha or self.fx.sha, *args)
+
+    def publish(self, *args: str, sha: str = "") -> tuple[int, dict]:
+        return self.run_json("publish-change", self.repo, "feat/x", "--expected-head-sha", sha or self.fx.sha,
+                             "--title", "Review feature", "--workstream", "t-pub", *args)
+
+    def assert_unpublished(self) -> None:
+        self.assertIsNone(self.fx.origin_ref("feat/x"))
+        self.assertEqual(self.gh.calls, [])
+
+    def rows(self) -> list[dict]:
+        return _trail_rows("countersign_rejection")
+
+
+class TestBranchCountersignGates(_BranchCase):
+    def test_exact_failing_set_repeat_and_revoke(self):
+        code, behavior = self.card("code", "pass"), self.card("behavior", "reject")
+        rc, res = self.countersign("--card", code, *_WHY)
+        self.assertEqual(rc, 1, res)
+        self.assertIn(f"failing set is verify_card_ids ['{behavior}']", res["error"])
+        rc, out, err = self.cli("countersign", self.repo, "feat/x", "--expected-head-sha", self.fx.sha,
+                                "--card", behavior, "--confirm", "--json")
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("--why", out + err)
+        self.assertEqual(self.rows(), [])
+        rc, res = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 0, res)
+        first = res["countersign"]
+        ev = first["evidence"]
+        self.assertEqual((ev["repo"], ev["forge"], ev["change_id"], ev["base_branch"], ev["head_sha"],
+                          ev["verify_card_ids"], ev["verdicts"]),
+                         (self.repo, "github", "feat/x", "main", self.fx.sha, [behavior], {behavior: "reject"}))
+        rc, again = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual((rc, again.get("already_countersigned"), again["countersign"]["id"]), (0, True, first["id"]))
+        self.assert_unpublished()
+        rc, gone = self.run_json("countersign", self.repo, "feat/x", "--revoke", first["id"], *_WHY)
+        self.assertEqual((rc, gone["revoked"]["supersedes_id"]), (0, first["id"]), gone)
+        rc, refused = self.publish()
+        self.assertEqual((rc, refused["check"]), (1, "local_verification"), refused)
+        self.assert_unpublished()
+        rc, res = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 0, res)
+        rc, published = self.publish()
+        self.assertEqual((rc, published["published"], published["countersign_decision_id"]),
+                         (0, True, res["countersign"]["id"]), published)
+        self.assertEqual(self.fx.origin_ref("feat/x"), self.fx.sha)
+        self.assertEqual(published["verification"]["consensus"], refused["verification"]["consensus"])
+
+    def test_drift_base_missing_branch_and_uncovered_failure_refuse_before_push(self):
+        from tests._repo_fixtures import _commit, _git
+
+        behavior = self.card("behavior", "inconclusive")
+        self.card("code", "pass")
+        rc, res = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 0, res)
+        _git(self.fx.local, "checkout", "-q", "feat/x")
+        moved = _commit(self.fx.local, {"y.txt": "y\n"}, "moved")
+        _git(self.fx.local, "checkout", "-q", "main")
+        rc, drift = self.publish()
+        self.assertEqual((rc, drift["check"], drift["head_sha"]), (1, "head_drift", moved), drift)
+        rc, res = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 1, res)
+        self.assertIn(moved, res["error"])
+        _git(self.fx.local, "branch", "-f", "feat/x", self.fx.sha)
+        _git(self.fx.local, "branch", "release", self.fx.base_sha)
+        _git(self.fx.local, "push", "-q", "origin", "release")
+        rc, base = self.publish("--base", "release")
+        self.assertEqual((rc, base["check"]), (1, "local_verification"), base)
+        rc, res = self.countersign("--card", behavior, *_WHY, branch="feat/none")
+        self.assertEqual(rc, 1, res)
+        later = self.card("code", "reject")
+        rc, uncovered = self.publish()
+        self.assertEqual((rc, uncovered["check"]), (1, "local_verification"), uncovered)
+        self.assertIn(later, uncovered["error"])
+        self.assertEqual(len(self.rows()), 1)
+        self.assert_unpublished()
+
+    def test_a_non_default_verified_base_binds_the_decision(self):
+        from tests._repo_fixtures import _git
+
+        _git(self.fx.local, "branch", "release", self.fx.base_sha)
+        _git(self.fx.local, "push", "-q", "origin", "release")
+        self.gh.base = "release"
+        behavior = self.card("behavior", "reject", base="release")
+        self.card("code", "pass", base="release")
+        rc, res = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual((rc, res["countersign"]["evidence"]["base_branch"]), (0, "release"), res)
+        rc, default = self.publish()
+        self.assertEqual((rc, default["check"]), (1, "local_verification"), default)
+        self.assert_unpublished()
+        rc, published = self.publish("--base", "release")
+        self.assertEqual((rc, published.get("published"), published.get("countersign_decision_id")),
+                         (0, True, res["countersign"]["id"]), published)
+
+    def test_mechanical_hold_is_never_covered(self):
+        from tests._mechanical_verify import _ci
+        from tests.test_countersign import TestCountersignLandFlow
+
+        def receipt(failing: bool) -> None:
+            TestCountersignLandFlow._receipt_row(
+                failing=failing, workstream="t-pub", repo_slug="acme-sample", target_mode="local", pr_number=None,
+                branch="feat/x", repo=self.repo, head_sha=self.fx.sha, base_ref="refs/heads/main",
+                ci_gate=_ci(mode="local"))
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        receipt(False)
+        rc, res = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 0, res)
+        receipt(True)
+        rc, held = self.publish()
+        self.assertEqual((rc, held["check"]), (1, "local_verification"), held)
+        self.assertNotIn("countersign_decision_id", held)
+        self.assert_unpublished()
+        receipt(False)
+        rc, published = self.publish()
+        self.assertEqual((rc, published.get("published")), (0, True), published)
+
+    def test_unreadable_or_mismatched_decisions_fail_closed(self):
+        from factonio.repos import publish_verify
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        rc, res = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 0, res)
+        real = publish_verify.find_countersigns
+        rows = real(self.repo, "feat/x")
+        for name, found in (("unreadable", None), ("other forge", [{**rows[0], "evidence": {
+                **rows[0]["evidence"], "forge": "gitlab"}}]), ("other base", [{**rows[0], "evidence": {
+                **rows[0]["evidence"], "base_branch": "release"}}])):
+            with self.subTest(name), mock.patch.object(publish_verify, "find_countersigns", return_value=found):
+                rc, refused = self.publish()
+                self.assertEqual((rc, refused["check"]), (1, "local_verification"), refused)
+        self.assert_unpublished()
+        with mock.patch.object(publish_verify, "find_countersigns", return_value=rows):
+            rc, published = self.publish()
+        self.assertEqual((rc, published.get("published")), (0, True), published)
+
+    def test_acceptance_is_not_publish_consent_or_specialist_approval(self):
+        from factonio import repos
+        from tests._repo_fixtures import _set_repo_field
+        from tests.test_land_gate_wiring import POLICY
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        rc, res = self.countersign("--card", behavior, *_WHY)
+        self.assertEqual(rc, 0, res)
+        kw = {"expected_head_sha": self.fx.sha, "title": "T", "body": "b", "workstream": "t-pub"}
+        ask = repos.publish_pr(self.repo, "feat/x", publish_policy="ask", **kw)
+        self.assertEqual((ask["published"], ask["check"]), (False, "publish_policy"), ask)
+        _set_repo_field("acme-sample", specialist_reviewers=POLICY)
+        rc, blocked = self.publish()
+        self.assertEqual((rc, blocked["check"]), (1, "specialist_review"), blocked)
+        self.assert_unpublished()
+
+    def test_workers_cannot_sign_revoke_or_publish(self):
+        import os
+
+        behavior = self.card("behavior", "reject")
+        self.card("code", "pass")
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+            for rc, res in (self.countersign("--card", behavior, *_WHY),
+                            self.run_json("countersign", self.repo, "feat/x", "--revoke", "d_x", *_WHY),
+                            self.publish()):
+                self.assertEqual(rc, 1, res)
+                self.assertIn("owner", json.dumps(res).lower())
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(_trail_rows("publish_change"), [])
+        self.assert_unpublished()
+
+    def test_help_and_numbered_targets(self):
+        from factonio.repos.countersign import _change_target
+
+        rc, out, _ = self.cli("countersign", "--help")
+        self.assertEqual(rc, 0)
+        self.assertIn("unpublished branch on GitHub / GitLab", " ".join(out.split()))
+        self.assertEqual(_change_target("21", "github"), (21, {"pr_number": 21}))
+        self.assertEqual(_change_target(21, "gitlab"), (21, {"pr_number": 21}))
+        self.assertEqual(_change_target("feat/x", "github"), ("feat/x", {"branch": "feat/x"}))
+        self.assertEqual(_change_target("21", "local"), ("21", {"branch": "21"}))
+        for bad in ("021", "0", "feat//x", "HEAD", " feat/x", True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _change_target(bad, "github")
+
+
+def _rejected_panel(repo: str, sha: str) -> str:
+    """A spawned two-vendor local panel round of ``repo@feat/x`` at ``sha`` whose second Behavior lane rejects."""
+    from factonio.harness import bootstrap_verify_harness
+    from factonio.orchestrator import spawn_verification_pair
+    from tests._env import write_spec
+    from tests._repo_fixtures import TWO_VENDORS
+
+    write_spec("t-pub")
+    bootstrap_verify_harness(repo)
+    panel = spawn_verification_pair(repo, "t-pub", branch="feat/x", head_sha=sha, rigor="high",
+                                    panel_models=TWO_VENDORS)["panel"]
+    for i, lane in enumerate(panel["lanes"]):
+        _complete(lane["verify_code_task_id"], "pass")
+        _complete(lane["verify_behavior_task_id"], "reject" if i else "pass")
+    return str(panel["panel_id"])
+
+
+class TestGitLabBranchCountersign(unittest.TestCase):
+    def test_gitlab_rejected_panel_opens_its_mr_at_the_accepted_head(self):
+        from types import SimpleNamespace
+
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.repos import add_repo, countersign_change, publish_pr
+        from tests._repo_fixtures import _commit, _git
+        from tests.test_local_and_ghes_repos import _local_git
+        from tests.test_trail import _no_worker_env
+
+        with isolated_hermes_home(stores=True) as home, _git_env(), _no_worker_env():
+            remote = home / "remote.git"
+            _git(home, "init", "--bare", "-q", "-b", "main", str(remote))
+            checkout = _local_git(home, "gl", branch="main", origin="https://gitlab.com/grp/sub/app.git")
+            _git(checkout, "remote", "add", "pushme", str(remote))
+            _git(checkout, "push", "-q", "pushme", "main")
+            _git(checkout, "checkout", "-q", "-b", "feat/x")
+            sha = _commit(checkout, {"x.txt": "x\n"}, "feat")
+            _git(checkout, "checkout", "-q", "main")
+            add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False,
+                     default_branch="main")
+            known_workstream("t-pub")
+            panel = _rejected_panel("grp/sub/app", sha)
+            kw = {"expected_head_sha": sha, "title": "T", "body": "B\n", "remote": "pushme", "workstream": "t-pub"}
+            summary = SimpleNamespace(change_id=4, url="https://gitlab.com/grp/sub/app/-/merge_requests/4",
+                                      draft=False, head_sha=sha, base_branch="main")
+            with mock.patch.object(GitLabForgeAdapter, "create_change", return_value=summary) as create:
+                refused = publish_pr("grp-sub-app", "feat/x", **kw)
+                self.assertEqual((refused["check"], refused["pushed"]), ("local_verification", False), refused)
+                create.assert_not_called()
+                row = countersign_change("grp-sub-app", "feat/x", expected_head_sha=sha, panel_id=panel,
+                                         why="owner accepts", actor="cli")["countersign"]
+                ev = row["evidence"]
+                self.assertEqual((ev["forge"], ev["change_id"], ev["panel_id"], ev["panel_consensus"]),
+                                 ("gitlab", "feat/x", panel, "reject"))
+                pub = publish_pr("grp-sub-app", "feat/x", **kw)
+            self.assertEqual((pub["published"], pub["change_id"], pub["countersign_decision_id"]),
+                             (True, 4, row["id"]), pub)
+            self.assertEqual(pub["verification"]["consensus"], "reject", "the panel is never treated as passed")
+            create.assert_called_once()
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/feat/x"), sha)
+            published, = [r for r in _trail_rows("publish_change") if r["result"] == "published"]
+            self.assertEqual(published["evidence"]["countersign_decision_id"], row["id"])

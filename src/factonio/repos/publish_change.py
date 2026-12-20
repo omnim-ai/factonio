@@ -37,7 +37,7 @@ from .git_ops import (
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
 from .pr_gate import comment_id
 from .pause_gate import forge_pause_refusal
-from .publish_verify import local_round_id, local_verification_refusal
+from .publish_verify import branch_countersign_gate, local_round_id, local_verification_refusal
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 from ..verification.land_gate import approval_status, publish_authorization
 
@@ -79,6 +79,8 @@ def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_s
 
     evidence: dict[str, Any] = {k: result.get(k) for k in _PUBLISH_EVIDENCE_KEYS}
     evidence.update(specialist_row_evidence(result.get("specialist_review")))
+    if result.get("countersign_decision_id"):
+        evidence["countersign_decision_id"] = result["countersign_decision_id"]
     # The `gate` artifact keeps every row (refusals included) auditable as a high-stakes decision.
     evidence["gate"] = {
         "check": reason,
@@ -221,15 +223,30 @@ def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Opt
     return None
 
 
+def _countersigned(result: dict[str, Any], forge: str, refusal: str, *, full_repo: str, branch: str, sha: str,
+                   target_base: str, workstream: Optional[str]) -> bool:
+    """Whether an active owner countersign (`branch_countersign_gate`) accepts exactly the local verification
+    ``refusal`` just read (a different second read never lifts it); records its id in ``result``."""
+    accepted, outcome = branch_countersign_gate(full_repo, forge, branch, sha, target_base, workstream)
+    if accepted is None or outcome.refusal != refusal:
+        return False
+    result["countersign_decision_id"] = accepted
+    return True
+
+
 def _publish_authorization_refusal(
-    finish: _Finish, result: dict[str, Any], *, full_repo: str, branch: str, sha: str, target_base: str,
+    finish: _Finish, result: dict[str, Any], *, full_repo: str, forge: str, branch: str, sha: str, target_base: str,
     workstream: Optional[str], consent: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
     """Refuse unless `publish_authorization` allows: the exact ``(repo, branch, head_sha)`` passed local verification
-    against ``target_base`` and the ``consent`` facts (publish policy and approval) authorize the publish."""
+    against ``target_base`` (or an active owner countersign covers its exact failing set: `_countersigned`) and the
+    ``consent`` facts (publish policy and approval) authorize the publish."""
     refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
     result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
                                                           "base_branch")}
+    if refusal is not None and _countersigned(result, forge, refusal, full_repo=full_repo, branch=branch, sha=sha,
+                                              target_base=target_base, workstream=workstream):
+        refusal = None
     review = specialist_review(full_repo, {"branch": branch}, live_head=result.get("head_sha"), target_base=target_base,
                                verify_round_id=local_round_id(status, branch=branch, workstream=workstream))
     if review_applies(review):
@@ -633,8 +650,9 @@ def publish_pr(
     stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha, consent)
     if stop is not None:
         return stop
-    stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
-                                          target_base=target_base, workstream=workstream, consent=consent)
+    stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, forge=repo_forge_id(entry),
+                                          branch=clean_branch, sha=sha, target_base=target_base,
+                                          workstream=workstream, consent=consent)
     if stop is not None:
         return stop
 

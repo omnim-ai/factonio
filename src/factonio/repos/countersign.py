@@ -50,7 +50,13 @@ from ..trail.countersign import (
 )
 from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
-from .publish_merge import VerifyOutcome, local_verify_outcome, record_land, verify_state_outcome
+from .publish_merge import (
+    VerifyOutcome,
+    local_verification_refusal,
+    local_verify_outcome,
+    record_land,
+    verify_state_outcome,
+)
 from .registry import RepoNotFoundError
 from .specialist_gate import SpecialistStoreUnavailableError, countersign_expectation, specialist_review
 
@@ -147,6 +153,17 @@ def _failing_set_mismatch(outcome: VerifyOutcome, cards: list[str], panel_id: Op
     return message
 
 
+def _change_target(change_id: Any, forge: str) -> tuple[Any, dict[str, Any]]:
+    """``(change id, gate target)``: a positive number (``int`` or canonical digits; malformed digits refuse, never a
+    branch) is a numbered Change on a numbered forge; anything else is a branch (an unpublished branch on a numbered
+    forge, every Change on the local forge)."""
+    if forge != "local" and (isinstance(change_id, int) or isinstance(change_id, str) and change_id.isdigit()):
+        number = validate_change_id(change_id, forge=forge)
+        return number, {"pr_number": number}
+    branch = validate_change_id(change_id, forge="local")
+    return branch, {"branch": branch}
+
+
 def _live_change(entry: Mapping[str, Any], cid: Any) -> Any:
     base = entry.get("default_branch") if repo_forge_id(entry) == "local" else None
     try:
@@ -156,14 +173,14 @@ def _live_change(entry: Mapping[str, Any], cid: Any) -> Any:
         raise CountersignForgeError(f"Could not read Change {cid} from its forge: {exc}") from exc
 
 
-def _live_state(state: Any, sha: str, forge: str, expected: dict[str, Any]) -> str:
-    """``open`` / ``merged`` when the live Change sits at exactly ``sha`` (a local branch must still be open)."""
+def _live_state(state: Any, sha: str, branch: bool, expected: dict[str, Any]) -> str:
+    """``open`` / ``merged`` when the live Change sits at exactly ``sha`` (a branch must still be open)."""
     live = str(getattr(state, "state", "") or "").lower()
     head = str(getattr(state, "head_sha", "") or "").lower()
-    allowed = ("open",) if forge == "local" else ("open", "merged")
+    allowed = ("open",) if branch else ("open", "merged")
     if live not in allowed:
         raise CountersignConflictError(f"The Change is {live or 'in an unknown state'}; only an open "
-                                       f"{'branch' if forge == 'local' else 'or merged Change'} can be countersigned",
+                                       f"{'branch' if branch else 'or merged Change'} can be countersigned",
                                        expected)
     if head != sha:
         raise CountersignConflictError(f"The live Change head is {head or 'unknown'}, not the expected head {sha}",
@@ -178,6 +195,29 @@ def _outcome(entry: Mapping[str, Any], forge: str, cid: Any, sha: str, state: An
         return local_verify_outcome(full_repo, str(cid), sha, getattr(state, "base_branch", None), workstream)
     return verify_state_outcome(full_repo, int(cid), head_sha=sha, cwd=entry_checkout(entry),
                                 base_branch=getattr(state, "base_branch", None))
+
+
+def _unpublished_branch(entry: Mapping[str, Any], branch: str, sha: str,
+                        workstream: Optional[str]) -> tuple[Any, VerifyOutcome]:
+    """``(live branch, outcome)`` of an unpublished branch on a numbered forge: the named local ref of the registered
+    checkout against the one verified base of its local round (`CountersignConflictError` when there is none)."""
+    _, status = local_verification_refusal(str(entry["repo"]), branch, sha, None, workstream)
+    base = status.get("base_branch")
+    if not isinstance(base, str) or not base:
+        raise CountersignConflictError(f"Branch {branch!r} has no single verified base at {sha}: "
+                                       f"{status.get('reason')}")
+    state = _live_branch(entry, branch, base)
+    return state, local_verify_outcome(str(entry["repo"]), branch, sha, base, workstream)
+
+
+def _target_state(entry: Mapping[str, Any], forge: str, cid: Any, sha: str,
+                  workstream: Optional[str]) -> tuple[Any, VerifyOutcome]:
+    """``(live Change, outcome)``: a numbered Change or a local-forge branch through its Forge Adapter, an
+    unpublished branch on a numbered forge through the registered checkout (`_unpublished_branch`)."""
+    if forge != "local" and isinstance(cid, str):
+        return _unpublished_branch(entry, cid, sha, workstream)
+    state = _live_change(entry, cid)
+    return state, _outcome(entry, forge, cid, sha, state, workstream)
 
 
 def _workstream(requested: Optional[str], outcome: VerifyOutcome) -> str:
@@ -286,7 +326,7 @@ def countersign_change(
     _require_owner()
     entry = _registered(repo)
     forge = repo_forge_id(entry)
-    cid = validate_change_id(change_id, forge=forge)
+    cid, _target = _change_target(change_id, forge)
     sha = validate_full_sha(expected_head_sha, "expected_head_sha").lower()
     cards = _requested_cards(verify_card_ids)
     panel = None if panel_id is None else validate_countersign_id(panel_id, "panel_id")
@@ -299,10 +339,9 @@ def countersign_change(
     full_repo = validate_repo_path(entry["repo"])
 
     _require_trail_storage()
-    state = _live_change(entry, cid)
-    outcome = _outcome(entry, forge, cid, sha, state, requested_ws)
+    state, outcome = _target_state(entry, forge, cid, sha, requested_ws)
     _failing_set_conflict(outcome, cards, panel, sha)
-    live = _live_state(state, sha, forge, _expected(outcome))
+    live = _live_state(state, sha, isinstance(cid, str), _expected(outcome))
     ws = _workstream(requested_ws, outcome)
     evidence = build_countersign_evidence(
         repo=full_repo, forge=forge, change_id=cid, head_sha=sha, base_branch=_base_branch(state),
@@ -336,7 +375,7 @@ def revoke_countersign(repo: Any, change_id: Any, decision_id: Any, *, why: Any,
     if _is_specialist_countersign(decision_id):
         return _revoke_specialist(entry, change_id, str(decision_id), why=why, actor=actor,
                                   idempotency_key=idempotency_key)
-    cid = validate_change_id(change_id, forge=repo_forge_id(entry))
+    cid, _target = _change_target(change_id, repo_forge_id(entry))
     target_id = validate_countersign_id(decision_id, "revoke")
     why_text = validate_countersign_why(why)
     who = _require_actor(actor)
@@ -361,16 +400,6 @@ def revoke_countersign(repo: Any, change_id: Any, decision_id: Any, *, why: Any,
 
 
 # --- Specialist countersign (`countersign_specialist`) ---------------------------------------------------------------
-
-
-def _specialist_target(change_id: Any, forge: str) -> tuple[Any, dict[str, Any]]:
-    """``(change id, gate target)``: a positive number (``int`` or canonical digits) is a numbered Change on a
-    numbered forge; anything else is a branch (always on the local forge, where every Change is a branch)."""
-    if forge != "local" and (isinstance(change_id, int) or isinstance(change_id, str) and change_id.isdigit()):
-        number = validate_change_id(change_id, forge=forge)
-        return number, {"pr_number": number}
-    branch = validate_change_id(change_id, forge="local")
-    return branch, {"branch": branch}
 
 
 def _specialist_ids(value: Any) -> list[str]:
@@ -452,7 +481,7 @@ def countersign_specialists(
     """
     _require_owner()
     entry = _registered(repo)
-    cid, target = _specialist_target(change_id, repo_forge_id(entry))
+    cid, target = _change_target(change_id, repo_forge_id(entry))
     sha = validate_full_sha(expected_head_sha, "expected_head_sha").lower()
     ids = _specialist_ids(specialist_reviewer_ids)
     revision = _revision(policy_revision)
@@ -500,7 +529,7 @@ def _revoke_specialist(entry: Mapping[str, Any], change_id: Any, target_id: str,
                        idempotency_key: Any) -> dict[str, Any]:
     """Supersede one active, unused ``countersign_specialist`` of (repo, Change or branch) with a ``revoked`` row;
     the active / unused checks share the append's write transaction."""
-    cid, _target = _specialist_target(change_id, repo_forge_id(entry))
+    cid, _target = _change_target(change_id, repo_forge_id(entry))
     why_text = validate_countersign_why(why)
     who = _require_actor(actor)
     key = None if idempotency_key is None else validate_idempotency_key(idempotency_key)

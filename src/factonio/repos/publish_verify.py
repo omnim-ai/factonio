@@ -515,10 +515,12 @@ def _mechanical_verify_hold(
 
 def countersign_acceptance(
     outcome: VerifyOutcome, *, full_repo: str, change_id: Any, live_head: Optional[str], bind: HeadBinding,
+    pinned: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     """The id of the newest unsuperseded owner ``countersign_rejection`` covering ``outcome``'s failing set, pinned
-    to the round's head and to ``live_head`` (or, through ``bind``, to a head proven rebase-equivalent to it);
-    ``None`` when there is none, the outcome is not countersignable or `trail.db` is unreadable (fail closed)."""
+    to the round's head and to ``live_head`` (or, through ``bind``, to a head proven rebase-equivalent to it) and
+    whose evidence equals ``pinned`` on each of its keys; ``None`` when there is none, the outcome is not
+    countersignable or `trail.db` is unreadable (fail closed)."""
     if not outcome.countersignable or not is_full_sha(live_head):
         return None
     try:
@@ -528,6 +530,8 @@ def countersign_acceptance(
     for row in rows:
         head = row["evidence"].get("head_sha")
         if outcome.round_head_sha is not None and _recorded_head(head) != outcome.round_head_sha:
+            continue
+        if any(row["evidence"].get(k) != v for k, v in (pinned or {}).items()):
             continue
         if countersign_covers(row, repo=full_repo, change_id=change_id, head_sha=head,
                               failing_card_ids=outcome.failing_card_ids, panel_id=outcome.panel_id) \
@@ -603,6 +607,21 @@ def verify_gate(
         return None, outcome
     return countersign_acceptance(outcome, full_repo=full_repo, change_id=change_id, live_head=live_head,
                                   bind=bind), outcome
+
+def branch_countersign_gate(
+    full_repo: str, forge: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
+) -> tuple[Optional[str], VerifyOutcome]:
+    """``(countersign id, outcome)`` of an unpublished or local-forge branch's local verification at exactly ``sha``
+    against ``target_base``: the outcome's refusal stands unless an active owner countersign of that registered
+    ``forge``, branch, base and head covers exactly its rejected / inconclusive failing set (no patch continuity; a
+    Mechanical Verification hold, an incomplete round or an unreadable store never is)."""
+    outcome = local_verify_outcome(full_repo, branch, sha, target_base, workstream)
+    if outcome.refusal is None:
+        return None, outcome
+    bind = head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=target_base)
+    return countersign_acceptance(outcome, full_repo=full_repo, change_id=branch, live_head=sha, bind=bind,
+                                  pinned={"forge": forge, "base_branch": target_base}), outcome
+
 
 def local_verification_refusal(
     full_repo: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
