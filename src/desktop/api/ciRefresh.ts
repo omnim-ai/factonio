@@ -14,6 +14,11 @@ import { hasCapability, requestWorkstreamRefresh, v2Key, workstreamRefreshAt } f
 /** While evidence stays due, the Workstream is re-read (GET only) at most this often. */
 export const CI_RECHECK_MS = 15_000
 
+/** The longest delay a timer takes (2^31 - 1 ms); a farther served deadline wakes at this bound and re-plans, never
+ * at once (a larger delay would fire immediately). */
+const MAX_DELAY_MS = 2 ** 31 - 1
+const delayTo = (at: number, now: number): number => Math.min(MAX_DELAY_MS, Math.max(0, at - now))
+
 /** The Workstream's scoped request: one outstanding (`requesting`), and the observations (`CiEvidence.id`) a rejected
  * or lost request was about and no valid newer observation has superseded yet. */
 export interface CiRequest { readonly requesting: boolean; readonly failed: ReadonlySet<string> }
@@ -177,7 +182,7 @@ export class CiSchedule {
     if (this.timer !== null && this.wakeAt === at) return
     this.cancel()
     this.wakeAt = at
-    this.timer = setTimeout(() => this.wake(), at - now)
+    this.timer = setTimeout(() => this.wake(), delayTo(at, now))
   }
 
   private wake(): void {
@@ -285,7 +290,7 @@ export function useCiClock(ctx: PluginContext, status: Status, workstream: strin
   }, [schedule, shown, demand, status, ctx, client])
   useEffect(() => {
     if (at === null) return undefined
-    const timer = setTimeout(() => setExpiredAt(Date.now()), Math.max(0, at - Date.now()))
+    const timer = setTimeout(() => setExpiredAt(Date.now()), delayTo(at, Date.now()))
     return () => clearTimeout(timer)
   }, [at])
   return expiredAt > clock.nowMs ? { ...clock, nowMs: expiredAt } : clock

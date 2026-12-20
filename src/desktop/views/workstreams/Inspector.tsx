@@ -13,7 +13,7 @@ import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from
 import type { ReportResponse } from '../../api/v2'
 import { Badge, pausedGlyph } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
-import { CiHerald, ciDerived, ciView, compactWord, spineOf, useManualRefresh } from '../../components/CiEvidence'
+import { CiHerald, ciDerived, ciView, compactWord, spineOf, useManualRefresh, useServedGates } from '../../components/CiEvidence'
 import type { CiView } from '../../components/CiEvidence'
 import { ScreenState } from '../../components/ScreenState'
 import { FramingGlyph, Spine, framingStepView, legacyFramingStatus } from '../../components/Spine'
@@ -357,6 +357,7 @@ function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, i
 
 function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { clock: CiClock }) {
   const unit = detail.units.find(u => u.key === route.unit) ?? null
+  useServedGates(ctx, detail.workstream, detail.units)
   const ci = ciView(unit, clock, useManualRefresh(ctx, detail.workstream, unit))
   const taxonomy = useTaxonomy(ctx)
   // Counts `Go to Specialist reviews` presses: each one scrolls to and focuses the section.

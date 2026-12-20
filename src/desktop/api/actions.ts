@@ -4,7 +4,7 @@
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
 import type { ActionV2 } from '../types/api.generated'
 import { PendingLocks } from './locks'
-import { host } from './runtime'
+import { host, useEffect, useState } from './runtime'
 import { V2_KEY, parseV2Error } from './v2'
 import type { V2ClientError } from './v2'
 
@@ -152,4 +152,12 @@ export function actionExecutorFor(ctx: Pick<PluginContext, 'rest'>): ActionExecu
     executors.set(ctx, ex)
   }
   return ex
+}
+
+/** This context's executor; the caller re-renders whenever any of its actions starts or settles. */
+export function useActionExecutor(ctx: Pick<PluginContext, 'rest'>): ActionExecutor {
+  const executor = actionExecutorFor(ctx)
+  const [, setVersion] = useState(0)
+  useEffect(() => executor.subscribe(() => setVersion(v => v + 1)), [executor])
+  return executor
 }

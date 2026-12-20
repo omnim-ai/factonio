@@ -10,7 +10,7 @@ import type { Phase, Rec } from './ciFixture'
 import { HEAD, REFRESH_GATE, RUNNING, S, STATUS, Server, T0, WS, ciClockPerTest, flush, hostCache, inspector, mountInspector, mountRail, passing, rail, scoped, settle, text, unitOf, until } from './ciFixture'
 
 const { CiSchedule, evidenceOf } = await import('../api/ciRefresh')
-const { ciView, compactWord, refreshesGate, utcStamp } = await import('../components/CiEvidence')
+const { ciView, compactWord, gateOwners, refreshesGate, utcStamp } = await import('../components/CiEvidence')
 
 ciClockPerTest()
 
@@ -258,9 +258,24 @@ describe('CI freshness identity schedule', () => {
 
   test('a manual Refresh gate belongs only to the Change and Workstream it names', () => {
     const at = (change_id: number | string, workstream: unknown = WS) => [{ ...REFRESH_GATE, endpoint: `/changes/acme-runner/${change_id}/refresh-gate`, pins: { ...REFRESH_GATE.pins, workstream } }] as never
-    expect([refreshesGate(at(7), WS, { change_id: 7 }), refreshesGate(at(8), WS, { change_id: 7 }), refreshesGate(at(17), WS, { change_id: 7 }),
-      refreshesGate(at(7, 'ws-other'), WS, { change_id: 7 }), refreshesGate(at(7, null), WS, { change_id: 7 }), refreshesGate(at(7), WS, null),
-      refreshesGate([{ ...REFRESH_GATE, kind: 'recheck_panel' }] as never, WS, { change_id: 7 })]).toEqual([true, false, false, false, false, false, false])
+    const owners = gateOwners([{ key: 'pr:7', actions: at(7) }])  // #7's served detail
+    expect([refreshesGate(at(7), owners, WS, 'pr:7'), refreshesGate(at(8), owners, WS, 'pr:7'), refreshesGate(at(17), owners, WS, 'pr:7'),
+      refreshesGate(at(7, 'ws-other'), owners, WS, 'pr:7'), refreshesGate(at(7, null), owners, WS, 'pr:7'), refreshesGate(at(7), owners, WS, 'pr:8'),
+      refreshesGate([{ ...REFRESH_GATE, kind: 'recheck_panel' }] as never, owners, WS, 'pr:7')]).toEqual([true, false, false, false, false, false, false])
+  })
+
+  test('a deadline past the timer range waits (no immediate re-wake loop) and posts nothing', () => {
+    let posts = 0
+    const ctx = { rest: () => { posts++; return Promise.resolve({}) }, onDispose: () => undefined } as unknown as PluginContext
+    const client = { invalidateQueries: () => Promise.resolve() } as unknown as QueryClient
+    let calls = 0
+    const schedule = new CiSchedule(WS)
+    schedule.subscribe({ evidence: [{ id: 'far', at: T0 + 3e9 }], demand: true, listener: () => { calls++ } })
+    schedule.update({ ctx, client, status: STATUS })
+    const before = calls
+    for (let i = 0; i < 50; i++) jest.advanceTimersByTime(10)
+    expect([calls - before, posts]).toEqual([0, 0])
+    schedule.dispose()
   })
 
   test('an unknown freshness descriptor yields no evidence (nothing to schedule or qualify); supported ones do', () => {

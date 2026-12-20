@@ -3,12 +3,12 @@
 // Words only: the server decides every state and deadline; past its served deadline a `fresh` observation reads as
 // expired, and anything but fresh evidence is historical (static, qualified `Last:`, never a live or verdict glyph).
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { actionExecutorFor } from '../api/actions'
+import { actionId, useActionExecutor } from '../api/actions'
 import { evidenceOf, servedFreshness, useCiClock, useCiHerald } from '../api/ciRefresh'
 import type { CiClock } from '../api/ciRefresh'
 import { useStatusQuery } from '../api/live'
 import { useEffect, useState } from '../api/runtime'
-import type { ActionV2, CiFreshnessV2, ChangeV2, MergeGateV2, UnitSummaryV2 } from '../types/api.generated'
+import type { ActionV2, CiFreshnessV2, ChangeV2, MergeGateV2, UnitDetailV2, UnitSummaryV2 } from '../types/api.generated'
 
 export type CiShown = CiFreshnessV2['state'] | 'failed' | 'unconfirmed'
 
@@ -93,20 +93,73 @@ export function compactWord(unit: FreshUnit, view: CiView | null, served: string
   return overlay === null ? word : `${word} \u00b7 ${overlay}`
 }
 
-/** Whether `actions` hold a manual `Refresh gate` of `change` in `workstream` (by its pinned Workstream and the
- * Change its served endpoint names). */
-export function refreshesGate(actions: readonly ActionV2[], workstream: string, change: Pick<ChangeV2, 'change_id'> | null | undefined): boolean {
-  if (change == null) return false
-  const tail = `/${encodeURIComponent(String(change.change_id))}/refresh-gate`
-  return actions.some(a => a.kind === 'refresh_gate' && a.pins['workstream'] === workstream && a.endpoint.endsWith(tail))
+/** Each served manual `Refresh gate` of a Workstream detail by `actionId` (its repository's endpoint, Change and
+ * pinned revision) onto the one Unit serving it; null when several do (ambiguous: none is named). */
+export function gateOwners(units: readonly Pick<UnitDetailV2, 'key' | 'actions'>[]): ReadonlyMap<string, string | null> {
+  const owners = new Map<string, string | null>()
+  // An older or partial payload may omit units or actions: those serve no refresh.
+  for (const unit of Array.isArray(units) ? units : []) {
+    for (const a of Array.isArray(unit.actions) ? unit.actions : []) {
+      if (a?.kind !== 'refresh_gate') continue
+      const id = actionId(a)
+      owners.set(id, owners.has(id) && owners.get(id) !== unit.key ? null : unit.key)
+    }
+  }
+  return owners
 }
 
-/** Whether `unit`'s Change has a manual `Refresh gate` outstanding in this plugin context (from any pane). */
-export function useManualRefresh(ctx: PluginContext, workstream: string, unit: Pick<UnitSummaryV2, 'change'> | null): boolean {
-  const executor = actionExecutorFor(ctx)
+/** Whether `outstanding` holds a manual `Refresh gate` of `unitKey` in `workstream`: one pinned to that Workstream
+ * that its last served detail (`owners`) names as exactly that Unit's own action. A Change number, a repository
+ * guess or an action no longer served (another revision) never matches. */
+export function refreshesGate(outstanding: readonly ActionV2[], owners: ReadonlyMap<string, string | null> | undefined, workstream: string, unitKey: string): boolean {
+  return outstanding.some(a => a.kind === 'refresh_gate' && a.pins['workstream'] === workstream && owners?.get(actionId(a)) === unitKey)
+}
+
+/** Per plugin context: each Workstream's `gateOwners` from the detail a pane last read, so a Unit summary (served
+ * without actions) finds its own Change's refresh in any pane. */
+class GateOwners {
+  private readonly byWs = new Map<string, { sig: string; owners: ReadonlyMap<string, string | null> }>()
+  private readonly listeners = new Set<() => void>()
+
+  serve(workstream: string, units: readonly Pick<UnitDetailV2, 'key' | 'actions'>[]): void {
+    const owners = gateOwners(units)
+    const sig = JSON.stringify([...owners])
+    if (this.byWs.get(workstream)?.sig === sig) return
+    this.byWs.set(workstream, { sig, owners })
+    for (const l of [...this.listeners]) l()
+  }
+
+  of(workstream: string): ReadonlyMap<string, string | null> | undefined { return this.byWs.get(workstream)?.owners }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+}
+
+const gateOwnersByCtx = new WeakMap<object, GateOwners>()
+const gateOwnersFor = (ctx: PluginContext): GateOwners => {
+  let found = gateOwnersByCtx.get(ctx)
+  if (found === undefined) {
+    found = new GateOwners()
+    gateOwnersByCtx.set(ctx, found)
+  }
+  return found
+}
+
+/** Record the Workstream detail this pane read (`units` undefined: none read). */
+export function useServedGates(ctx: PluginContext, workstream: string, units: readonly Pick<UnitDetailV2, 'key' | 'actions'>[] | undefined): void {
+  const owners = gateOwnersFor(ctx)
+  useEffect(() => { if (units !== undefined) owners.serve(workstream, units) }, [owners, workstream, units])
+}
+
+/** Whether `unit`'s own manual `Refresh gate` is outstanding in this plugin context (from any pane). */
+export function useManualRefresh(ctx: PluginContext, workstream: string, unit: Pick<UnitSummaryV2, 'key'> | null): boolean {
+  const executor = useActionExecutor(ctx)
+  const owners = gateOwnersFor(ctx)
   const [, setVersion] = useState(0)
-  useEffect(() => executor.subscribe(() => setVersion(v => v + 1)), [executor])
-  return unit !== null && refreshesGate(executor.outstanding(), workstream, unit.change)
+  useEffect(() => owners.subscribe(() => setVersion(v => v + 1)), [owners])
+  return unit !== null && refreshesGate(executor.outstanding(), owners.of(workstream), workstream, unit.key)
 }
 
 /** The head a gate fact names: the Unit's head for current evidence, else (historical) the snapshot's own observed

@@ -2655,6 +2655,12 @@ function actionExecutorFor(ctx) {
   }
   return ex;
 }
+function useActionExecutor(ctx) {
+  const executor = actionExecutorFor(ctx);
+  const [, setVersion] = useState(0);
+  useEffect(() => executor.subscribe(() => setVersion((v) => v + 1)), [executor]);
+  return executor;
+}
 
 // src/desktop/components/ActionControl.tsx
 import { jsx as jsx6, jsxs as jsxs4 } from "react/jsx-runtime";
@@ -2675,9 +2681,7 @@ function useActionRun(ctx, action, onDone) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [fields, setFields] = useState({});
-  const executor = actionExecutorFor(ctx);
-  const [, setVersion] = useState(0);
-  useEffect(() => executor.subscribe(() => setVersion((v) => v + 1)), [executor]);
+  const executor = useActionExecutor(ctx);
   const run = async (values) => {
     setBusy(true);
     setError(null);
@@ -12289,6 +12293,8 @@ function InboxCount({ ctx }) {
 
 // src/desktop/api/ciRefresh.ts
 var CI_RECHECK_MS = 15000;
+var MAX_DELAY_MS = 2 ** 31 - 1;
+var delayTo = (at, now) => Math.min(MAX_DELAY_MS, Math.max(0, at - now));
 var CI_IDLE = { requesting: false, failed: new Set };
 var STATES = { fresh: true, expired: true, unavailable: true, outdated: true, missing: true };
 var finiteMs = (v) => typeof v === "number" && Number.isFinite(v);
@@ -12423,7 +12429,7 @@ class CiSchedule {
       return;
     this.cancel();
     this.wakeAt = at;
-    this.timer = setTimeout(() => this.wake(), at - now);
+    this.timer = setTimeout(() => this.wake(), delayTo(at, now));
   }
   wake() {
     this.timer = null;
@@ -12532,7 +12538,7 @@ function useCiClock(ctx, status, workstream, units, demand) {
   useEffect(() => {
     if (at === null)
       return;
-    const timer = setTimeout(() => setExpiredAt(Date.now()), Math.max(0, at - Date.now()));
+    const timer = setTimeout(() => setExpiredAt(Date.now()), delayTo(at, Date.now()));
     return () => clearTimeout(timer);
   }, [at]);
   return expiredAt > clock.nowMs ? { ...clock, nowMs: expiredAt } : clock;
@@ -12598,17 +12604,66 @@ function compactWord(unit, view, served) {
   const overlay = view.manual ? REFRESHING_GATE : view.requesting ? REQUESTING : null;
   return overlay === null ? word : `${word} · ${overlay}`;
 }
-function refreshesGate(actions, workstream, change) {
-  if (change == null)
-    return false;
-  const tail = `/${encodeURIComponent(String(change.change_id))}/refresh-gate`;
-  return actions.some((a) => a.kind === "refresh_gate" && a.pins["workstream"] === workstream && a.endpoint.endsWith(tail));
+function gateOwners(units) {
+  const owners = new Map;
+  for (const unit of Array.isArray(units) ? units : []) {
+    for (const a of Array.isArray(unit.actions) ? unit.actions : []) {
+      if (a?.kind !== "refresh_gate")
+        continue;
+      const id = actionId(a);
+      owners.set(id, owners.has(id) && owners.get(id) !== unit.key ? null : unit.key);
+    }
+  }
+  return owners;
+}
+function refreshesGate(outstanding, owners, workstream, unitKey) {
+  return outstanding.some((a) => a.kind === "refresh_gate" && a.pins["workstream"] === workstream && owners?.get(actionId(a)) === unitKey);
+}
+
+class GateOwners {
+  byWs = new Map;
+  listeners = new Set;
+  serve(workstream, units) {
+    const owners = gateOwners(units);
+    const sig = JSON.stringify([...owners]);
+    if (this.byWs.get(workstream)?.sig === sig)
+      return;
+    this.byWs.set(workstream, { sig, owners });
+    for (const l of [...this.listeners])
+      l();
+  }
+  of(workstream) {
+    return this.byWs.get(workstream)?.owners;
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}
+var gateOwnersByCtx = new WeakMap;
+var gateOwnersFor = (ctx) => {
+  let found = gateOwnersByCtx.get(ctx);
+  if (found === undefined) {
+    found = new GateOwners;
+    gateOwnersByCtx.set(ctx, found);
+  }
+  return found;
+};
+function useServedGates(ctx, workstream, units) {
+  const owners = gateOwnersFor(ctx);
+  useEffect(() => {
+    if (units !== undefined)
+      owners.serve(workstream, units);
+  }, [owners, workstream, units]);
 }
 function useManualRefresh(ctx, workstream, unit) {
-  const executor = actionExecutorFor(ctx);
+  const executor = useActionExecutor(ctx);
+  const owners = gateOwnersFor(ctx);
   const [, setVersion] = useState(0);
-  useEffect(() => executor.subscribe(() => setVersion((v) => v + 1)), [executor]);
-  return unit !== null && refreshesGate(executor.outstanding(), workstream, unit.change);
+  useEffect(() => owners.subscribe(() => setVersion((v) => v + 1)), [owners]);
+  return unit !== null && refreshesGate(executor.outstanding(), owners.of(workstream), workstream, unit.key);
 }
 var gateHead = (gate, view) => view?.historical === true ? gate.observed_head_sha ?? null : gate.head_sha;
 var lastOf = (view, value) => view?.historical === true ? `Last: ${value}` : value;
@@ -17479,6 +17534,7 @@ function designOf(detail, unit, items, item) {
 }
 function InspectorContent({ ctx, detail, route, go, clock }) {
   const unit = detail.units.find((u) => u.key === route.unit) ?? null;
+  useServedGates(ctx, detail.workstream, detail.units);
   const ci = ciView(unit, clock, useManualRefresh(ctx, detail.workstream, unit));
   const taxonomy = useTaxonomy(ctx);
   const [jump, setJump] = useState(0);
@@ -18962,6 +19018,7 @@ function Body2(p) {
   const visible = doneShown ? p.ws.units : p.ws.units.filter((u) => !isDone(u));
   const anyOpen = framing !== null || visible.some((u) => unitOpen(p.open, p.ws.workstream, u));
   const { query, paused } = useWorkstreamDetail2(p.ctx, p.ws.workstream, anyOpen);
+  useServedGates(p.ctx, p.ws.workstream, query.data?.units);
   const deps = useDeps(p.ws, (key) => {
     if (!doneShown)
       openDoneAt(p, key);
