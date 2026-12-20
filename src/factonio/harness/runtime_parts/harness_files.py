@@ -301,28 +301,48 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
 
 
 def harness_plan_errors(info: Mapping[str, Any]) -> tuple[list[str], list[str]]:
-    """The one complete-plan preflight of a `discover_harness_dir` result ``info`` that Check (so Mechanical Checks),
-    Mechanical Verification, audit, init and the hook runner share before anything runs or is written:
-    ``(harness.json errors, verify.md hook errors)``. It judges the ORIGINAL declaration, never discovery's tolerant
-    projection: a corrupt harness.json, `validate_manifest` (a JSON-string ``hooks`` list decoded duplicate-aware,
-    the whole batch schedule included) and `verify_md_hook_errors` (verify.md-sourced hooks and any verify.md
-    ``batch`` key)."""
+    """The complete-plan preflight of a `discover_harness_dir` result ``info`` that Check (so Mechanical Checks),
+    Mechanical Verification, audit and init share before anything runs or is written: ``(harness.json errors,
+    verify.md hook errors)``. It judges the ORIGINAL declaration, never discovery's tolerant projection: a corrupt
+    harness.json, `validate_manifest` (a JSON-string ``hooks`` list decoded duplicate-aware, the whole batch schedule
+    included) and `verify_md_hook_errors`; when those pass, the hook runner's own `hook_plan_errors` must pass too, so
+    no entry point is more permissive than the runner."""
     manifest = info.get("manifest")
     if info.get("manifest_error"):
         manifest_errors = [str(info["manifest_error"])]
     else:
         manifest_errors = validate_manifest(manifest) if isinstance(manifest, dict) else []
-    return manifest_errors, verify_md_hook_errors(dict(info))
+    md_errors = verify_md_hook_errors(dict(info))
+    return manifest_errors, md_errors if manifest_errors or md_errors else hook_plan_errors(info)
+
+
+def hook_plan_errors(info: Mapping[str, Any]) -> list[str]:
+    """Errors of the complete ORIGINAL hook plan of a `discover_harness_dir` result ``info``: every verify.md
+    ``batch`` key, then the effective declaration (harness.json's raw ``hooks``, a JSON-string list decoded
+    duplicate-aware, else the verify.md hooks) under the manifest's schema version: version-gated keys
+    (`hook_report_version_errors`), then `validate_hooks` (the whole dense batch schedule). The hook runner refuses
+    on it before any selection and `harness_plan_errors` includes it; the manifest's other fields are not judged
+    here (explicit hooks may run against a harness whose remaining fields are invalid)."""
+    errors = [f"{VERIFY_MD_NAME} {e}" for e in info.get("md_batch_errors") or []]
+    manifest = info.get("manifest")
+    declared = manifest.get("hooks") if isinstance(manifest, dict) and manifest.get("hooks") is not None \
+        else info.get("hooks")
+    if declared is None or (isinstance(declared, list) and not declared):
+        return errors
+    errors += hook_report_version_errors(manifest, declared)
+    try:
+        validate_hooks(declared)
+    except ValueError as exc:
+        errors.append(str(exc))
+    return errors
 
 
 def refuse_invalid_plan(info: Mapping[str, Any]) -> None:
-    """``ValueError`` naming a deprecated harness (``schema_error``) or listing every `harness_plan_errors` of ``info``:
-    nothing may run from an invalid plan, whatever subset a caller selects."""
-    if info.get("schema_error"):
-        raise ValueError(info["schema_error"])
-    errors = [e for group in harness_plan_errors(info) for e in group]
+    """``ValueError`` listing every `hook_plan_errors` of ``info``: no hook runs from an invalid plan, whatever subset
+    a caller selects."""
+    errors = hook_plan_errors(info)
     if errors:
-        raise ValueError("Refusing to run hooks from an invalid harness plan: " + "; ".join(errors))
+        raise ValueError("; ".join(errors))
 
 
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
@@ -339,6 +359,8 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
     explicit = hooks is not None
     info = discover_harness_dir(root)
+    if hooks is None and info["schema_error"]:
+        raise ValueError(info["schema_error"])
     refuse_invalid_plan(info)
     if hooks is None:
         hooks, manifest = info["hooks"], info["manifest"]
