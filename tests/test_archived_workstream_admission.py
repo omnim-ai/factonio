@@ -19,8 +19,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.foundation.vocabulary import workstream_archived  # noqa: E402
 from tests import test_findings_ledger as ledger  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
-from tests.test_retry_limit import (_amend, _cards, _db, _define_card, _open_non_code, _rows, _spawn,  # noqa: E402
-                                   at_limit)
+from tests.test_retry_limit import _cards, _db, _rows, _spawn, at_limit  # noqa: E402
+from tests.test_retry_limit_routing import _amend, _define_card, _open_non_code  # noqa: E402
 from tests.test_workstream_pause import PANEL, WS, _board, _create, _open_holds, _status  # noqa: E402
 from tests.test_workstream_pause import _rows as _pause_rows  # noqa: E402
 from tests.test_workstream_pause_gate import _started  # noqa: E402

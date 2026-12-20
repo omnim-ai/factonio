@@ -1012,6 +1012,9 @@ class TestMutationCheckFixRound1(unittest.TestCase):
                 self.assertEqual(_tool("--root", str(repo), "--files", bad)[0], 2, bad)
 
 
+_RETRY_FIRST = "tests.test_mutation_hardening_retry"  # zero-I/O cases first: a failfast mutant dies in milliseconds
+
+
 class TestMutationManifestWiring(unittest.TestCase):
     def test_required_mutation_core_hook_and_manifest(self):
         from factonio.harness import validate_hooks, validate_sensitivity_probes
@@ -1039,10 +1042,12 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_deferred_criteria"] if p.endswith("verification/deferred_criteria.py") else
                           ["tests.test_build_progress.TestBuildProgressCore"] if p.endswith("metrics/build_progress.py") else
                           ["tests.test_findings_ledger"] if p.endswith("/findings_ledger.py") else
-                          ["tests.test_retry_limit", "tests.test_findings_ledger"] if p.endswith("/rounds.py") else
+                          [_RETRY_FIRST, "tests.test_retry_limit", "tests.test_findings_ledger"]
+                          if p.endswith("/rounds.py") else
                           ["tests.review_correction_cases", "tests.test_findings_ledger"]
                           if p.endswith("/review_correction.py") else
-                          ["tests.test_retry_limit"] if p.endswith(("/retry_assessment.py", "/retry_wake_notice.py")) else [
+                          [_RETRY_FIRST, "tests.test_retry_limit"] if p.endswith("/retry_assessment.py") else
+                          ["tests.test_retry_limit"] if p.endswith("/retry_wake_notice.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening", *(["tests.test_findings_ledger"]
                                                                        if p.endswith("/panel.py") else [])]
