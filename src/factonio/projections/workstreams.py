@@ -753,8 +753,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        seq, retry.get(ws), builds[ws])
         if facts is not None:
             facts, done = specialists.with_reviews(facts, registry, trail_conn=tconn, kanban_conn=kconn,
-                                                   repos=sorted(_card_repos(facts.cards)),
-                                                   index=index)
+                                                   repos=sorted(_card_repos(facts.cards)), index=index)
             if reviewed is not None:
                 reviewed[ws] = done
             out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stack_targets=stack.get(ws, {}), stack_gates=stack_gates.get(ws, [])))
