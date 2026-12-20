@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional, Protocol
 
-from verify_fixture_seed import Card, Plan, Repo, Round, TrailEntry, Workstream, target_ref
+from verify_fixture_seed import Card, Plan, Repo, Round, TrailEntry, Workstream, pr_builds, target_ref
 
 from factonio import trail
 from factonio.config.config import repos_store_file
@@ -116,7 +116,7 @@ def prove_seeded(owned: Owned, plan: Plan) -> None:
     written = destinations()
     if not plan.repos:
         written.pop("Repository registry")
-    if not any(_pr_builds(ws) for ws in plan.workstreams):
+    if not any(pr_builds(ws) for ws in plan.workstreams):
         written.pop("Merge Gate snapshots")
     for label, path in written.items():
         _contained(owned, label, Path(path), fresh=False)
@@ -315,12 +315,6 @@ def record_trail(plan: Plan) -> None:
 
 # --- Merge Gate evidence -----------------------------------------------------------------------------------------
 
-def _pr_builds(ws: Workstream) -> dict[int, Card]:
-    """The newest Build of each numbered Change of ``ws``."""
-    return {c.target.pr_number: c for c in ws.cards
-            if c.phase == "build" and c.target is not None and c.target.pr_number is not None}
-
-
 def open_gate(full: str, build: Card) -> dict[str, Any]:
     """An offline, open Merge Gate result at the Build's head and base (no checks reported, nothing ready)."""
     assert build.target is not None
@@ -334,7 +328,7 @@ def capture_gates(plan: Plan) -> None:
     from factonio.trail import capture_gate_snapshot
 
     for ws in plan.workstreams:
-        for number, build in _pr_builds(ws).items():
+        for number, build in pr_builds(ws).items():
             assert ws.repo is not None  # a target needs the Workstream's repo
             url = f"https://github.com/{ws.repo.full}/pull/{number}"
             if capture_gate_snapshot(open_gate(ws.repo.full, build), repo_slug=ws.repo.slug, forge="github",

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -517,7 +518,9 @@ class TestSession(_SessionChecks, unittest.TestCase):
                        "paused\": false", "start_workstream", "$B/v2/inbox?scope=global", "$B/v2/inbox/<item id>",
                        "Ctrl-C", "removed", "unsafe", "--seed -", "65536 bytes", "128 Cards in all",
                        "never with --workstream", "exits 2", "seeding is not owner authority", "exits 1, owner-only",
-                       "--serve-only --react real", "sidebar.html?pane=480", "every write answers 404"):
+                       "--serve-only --react real", "sidebar.html?pane=480", "each action and write included) answers 404",
+                       "any other HTTP method answers 501 Unsupported method", "detail answers 404",
+                       "agree on its\n           head_sha and base_branch"):
             self.assertIn(needle, res.stdout)
         for name, (heading, _, reads) in vfx.EXAMPLES.items():
             self.assertIn(f"  {heading}:\n    S='{vfx.example_seed(name)}'\n", res.stdout)
@@ -631,6 +634,14 @@ def _repo_ws(cards: list[Any], reviewers: Optional[list[Any]] = None, **extra: A
     return {"repos": [repo], "workstreams": [_ws(cards=cards, repo="acme/sample", **extra)]}
 
 
+def _shared_change(*builds: dict[str, Any]) -> dict[str, Any]:
+    """One Repository whose Workstreams ``a``, ``b``, ... each seed a done Build of PR 9 with these target fields."""
+    cards = [[_card(f"t_{n:x}0000001", status="done", target={"pr_number": 9, "base_branch": "main", "head_sha": HEAD,
+                                                                 **fields})] for n, fields in enumerate(builds, 1)]
+    return {"repos": [{"repo": "acme/sample"}],
+            "workstreams": [_ws(chr(97 + n), c, repo="acme/sample") for n, c in enumerate(cards)]}
+
+
 def _bad_seeds() -> dict[str, tuple[Any, str]]:
     """label -> (seed: bytes or a JSON value, the diagnostic it must give); `SECRET` must never be echoed."""
     sha = {"pr_number": 9, "base_branch": "main", "head_sha": HEAD}
@@ -730,6 +741,9 @@ def _bad_seeds() -> dict[str, tuple[Any, str]]:
                                             for n in range(7)]}, "more than 128 Cards"),
         "too much Trail": ({"workstreams": [_ws(trail=[{"decision": "note", "phase": "build", "why": "x"}] * 33)]},
                            "0 to 32 items"),
+        "one Change, two heads": (_shared_change({}, {"head_sha": "b" * 40}),
+                                  r"workstreams\[1\]\.cards names a pr_number .* another head_sha or base_branch"),
+        "one Change, two bases": (_shared_change({}, {"base_branch": "dev"}), "another head_sha or base_branch"),
         "valid, then dangling": ({"workstreams": [_ws("a", [_card()]), _ws("b", [_card("t_00000002",
                                                                                        parents=["t_0000000f"])])]},
                                  r"workstreams\[1\]\.cards\[0\]\.parents"),
@@ -780,6 +794,22 @@ class TestSeedContract(unittest.TestCase):
                  for i, status in enumerate(vfs.STATUSES)]
         [ws] = _plan({"workstreams": [_ws(cards=cards)]}).workstreams
         self.assertEqual([c.status for c in ws.cards], list(vfs.STATUSES))
+
+    def test_a_change_shared_across_workstreams_keeps_one_head_while_a_retry_build_moves_its_own(self):
+        a, b = _plan(_shared_change({}, {})).workstreams
+        self.assertEqual((vfs.pr_builds(a)[9].target, vfs.pr_builds(b)[9].id), (vfs.pr_builds(b)[9].target, "t_20000001"))
+        retry = _shared_change({}, {})
+        retry["workstreams"][0]["cards"].append(_card("t_10000002", status="done", target={
+            "pr_number": 9, "base_branch": "main", "head_sha": "c" * 40}))
+        with self.assertRaisesRegex(vfs.SeedError, "another head_sha"):  # b disagrees with a's newest Build
+            _plan(retry)
+        retry["workstreams"] = retry["workstreams"][:1]  # within one Workstream the newest Build is the head
+        self.assertEqual(vfs.pr_builds(_plan(retry).workstreams[0])[9].target.head_sha, "c" * 40)
+        other = _shared_change({}, {})
+        other["repos"].append({"repo": "acme/other"})
+        other["workstreams"][1]["repo"] = "acme/other"
+        _plan({**other, "workstreams": [other["workstreams"][0], {**other["workstreams"][1], "cards": [
+            _card("t_20000001", status="done", target={"pr_number": 9, "base_branch": "dev", "head_sha": "d" * 40})]}]})
 
     def test_invalid_seeds_are_refused_naming_the_field_never_the_value(self):
         for label, (seed, needle) in _bad_seeds().items():
@@ -913,6 +943,35 @@ class TestSeededSessions(unittest.TestCase):
         with _tree() as t:
             _seeded_main(self, t, json.dumps({"workstreams": [_ws("all", cards)]}), during)
 
+    def test_workstreams_without_a_live_card_reach_readiness_as_the_product_projects_them(self):
+        archived_build = _card("t_30000001", status="archived", target={"pr_number": 9, "base_branch": "main",
+                                                                        "head_sha": HEAD})
+        empty, old = _ws("empty"), _ws("old", [_card("t_10000001", phase="define", status="archived")])
+        live, gone = _ws("live", [_card("t_20000001", phase="define")]), _ws("gone", [archived_build], repo="acme/sample")
+        seeds = {"empty": [empty], "archived": [old], "live and empty": [live, empty],
+                 "live and archived": [live, old, gone]}
+        for label, workstreams in seeds.items():
+            seed = {"repos": [{"repo": "acme/sample"}], "workstreams": workstreams}
+            with self.subTest(label), _tree() as t:
+                ready = _seeded_main(self, t, json.dumps(seed), lambda r, w=workstreams: self._live_only(r, w))
+                self.assertEqual(ready["cards"], {w["name"]: [c["id"] for c in w["cards"]] for w in workstreams})
+
+    def _live_only(self, ready: dict[str, Any], workstreams: list[dict[str, Any]]) -> None:
+        """Only Workstreams with a live Card are listed and have a detail; every declared Workstream keeps its Trail
+        and its stored Cards (archived ones on the board, out of live lists); no placeholder Card exists."""
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        live = sorted(w["name"] for w in workstreams if any(c["status"] != "archived" for c in w["cards"]))
+        self.assertEqual(sorted(w["workstream"] for w in _call(ready, "/v2/workstreams")[1]["workstreams"]), live)
+        with connect_closing() as conn:
+            stored = sorted(tuple(r) for r in conn.execute("SELECT id, status, tenant FROM tasks"))
+        self.assertEqual(stored, sorted((c["id"], c["status"], w["name"]) for w in workstreams for c in w["cards"]))
+        for w in workstreams:
+            served = [c["id"] for c in _call(ready, f"/cards?workstream={w['name']}")[1]["cards"]]
+            self.assertEqual(served, [c["id"] for c in w["cards"] if c["status"] != "archived"])
+            self.assertEqual([d["decision"] for d in _trail(ready, w["name"])], ["start_workstream"])
+            self.assertEqual(_call(ready, f"/v2/workstreams/{w['name']}")[0], 200 if w["name"] in live else 404)
+
     def test_seeding_keeps_worker_authority_over_every_policy_card_and_trail_writer(self):
         with _tree() as t:
             ready = _seeded_main(self, t, vfx.example_seed("fresh-policy"), lambda r: self._writers_refuse(r, t))
@@ -973,6 +1032,8 @@ class TestSeededSetupFailsClosed(unittest.TestCase):
         with _tree() as t:
             for label, args, needle in (
                 ("invalid", ["--seed", json.dumps({"workstreams": [_ws(SECRET.lower())], "x": SECRET})], "an unknown field"),
+                ("one Change, two heads", ["--seed", json.dumps(_bad_seeds()["one Change, two heads"][0])],
+                 "another head_sha"),
                 ("dangling", ["--seed", json.dumps(_bad_seeds()["valid, then dangling"][0])], "earlier Cards"),
                 ("with --workstream", ["--seed", vfx.example_seed("design"), "--workstream", "a"], "never with"),
                 ("repeated", ["--seed", vfx.example_seed("design")] * 2, "given once"),
@@ -1162,6 +1223,24 @@ class TestSeededCapture(unittest.TestCase):
         snap = self.seeded.take_snapshot(json.dumps(seed))
         self.assertEqual(snap["inbox"]["items"], [])
         self.assertEqual(snap["details"]["/v2/workstreams/palette"]["actions"], [])
+
+
+    def test_a_workstream_without_a_live_card_is_not_snapshotted_and_the_listener_refuses_writes(self):
+        seed = {"workstreams": [_ws("live", [_card("t_20000001", phase="define")]),
+                                _ws("old", [_card("t_10000001", phase="define", status="archived")]), _ws("empty")]}
+        snap = self.seeded.take_snapshot(json.dumps(seed))
+        self.assertEqual(([w["workstream"] for w in snap["workstreams"]["workstreams"]], sorted(snap["details"])),
+                         (["live"], ["/v2/workstreams/live"]))
+        handler = self.media.seeded_handler(self.media.HarnessHandler, self.seeded.seeded_routes(snap))
+        httpd, base = self.media._start_capture_server(handler)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        for method, path in (("POST", "/trail/decisions"), ("PUT", "/__harness/sidebar.html"), ("DELETE", "/status")):
+            conn = http.client.HTTPConnection(base.removeprefix("http://"), timeout=30)
+            self.addCleanup(conn.close)
+            conn.request(method, path, body=b"{}")
+            res = conn.getresponse()
+            self.assertEqual((res.status, res.reason), (501, f"Unsupported method ('{method}')"), method)
 
 
 class TestSeedArchitecture(unittest.TestCase):

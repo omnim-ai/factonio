@@ -88,8 +88,11 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
   Verify round and its Trail entries; each numbered Change gets an open Merge Gate snapshot at its Build's head and
   base. Nothing else appears: no default Workstream, no extra Build, no forge refresh and no worker dispatch, even on
   repeated reads. The ready line's "cards" maps each Workstream to its Card ids in creation order; readiness first
-  reads back every live Card, parent, Unit, target, verdict and Trail decision through the listener. Repeating a
-  seed starts an independent session; nothing is ever reseeded.
+  checks the board stores exactly the seeded Cards (archived ones included), then reads back every live Card,
+  parent, Unit, target, verdict and Trail decision through the listener. As on a real board, /v2/workstreams lists
+  only Workstreams with a live (non-archived) Card: one with no Cards or only archived ones keeps its Trail and
+  stored Cards, is absent from that list and its detail answers 404. Repeating a seed starts an independent
+  session; nothing is ever reseeded.
   format (JSON objects; a missing, unknown or duplicate key, a non-finite number or a boolean for a number is
   refused):
     {"repos": [{"repo": "owner/name", "specialist_reviewers": [{"id", "name", "role": "required|advisory",
@@ -101,7 +104,8 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
            inconclusive, a done check only), "target" (a build Card that is running, blocked, review, done or
            archived) and "verify" (a done build Card with a target). Archived Cards stay out of live lists.
     TARGET {"pr_number": N} (an open Change) or {"branch": "name"} (unpublished), plus "base_branch" and the full
-           "head_sha", on the Workstream's repo
+           "head_sha", on the Workstream's repo; Workstreams of one repo naming the same pr_number agree on its
+           head_sha and base_branch (each Workstream's newest Build of it counts)
     VERIFY {"code": LANE, "behavior": LANE} (standard) or {"panel": [{"vendor": "openai", "code": LANE,
            "behavior": LANE}, {"vendor": "anthropic", ...}]} (2 to 4 distinct vendors, rigor high), plus optional
            "specialists": [{"reviewer": "<policy id>", "id", "status", "verdict"}] naming each reviewer of the
@@ -123,7 +127,9 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
   capture: `python3 -B tools/capture_readme_media.py --serve-only --react real --port "$P" --seed "$S"` takes one
   read-only snapshot of a short-lived seeded session's public reads, stops it, then serves the real React sidebar
   of that snapshot at http://127.0.0.1:$P/__harness/sidebar.html?pane=480 (its Needs you items open). It never
-  serves demo data, the session credential or a path, and forwards no action: every write answers 404.
+  serves demo data, the session credential or a path, and forwards no action: inside the page every plugin request
+  except its snapshot reads (each action and write included) answers 404, and the capture listener itself serves
+  only GET (any other HTTP method answers 501 Unsupported method).
 
 """ + render_examples() + """
 refusals: an invalid or duplicate --workstream, an invalid or repeated --seed (or one with --workstream), or a parent
@@ -611,19 +617,30 @@ def fetch(base: str, path: str, header: Optional[str] = None, body: Optional[byt
 
 def check_ready(base: str, header: str, cards: Mapping[str, str]) -> None:
     """Readiness is real: the guard refuses a missing header, and every populated read works over the listener."""
-    if fetch(base, "/status")[0] != 401:
-        raise SetupError("the session accepted a request without its header")
-    code, body = fetch(base, "/status", header)
-    if code != 200 or not (isinstance(body, dict) and body.get("ok") is True):
-        raise SetupError(f"GET /status returned {code}")
-    code, body = fetch(base, "/v2/workstreams", header)
-    listed = {w.get("workstream") for w in body.get("workstreams", [])} if code == 200 else None
-    if listed != set(cards):
-        raise SetupError("GET /v2/workstreams does not list exactly the seeded Workstreams")
+    _check_guard(base, header)
+    _check_listed(base, header, set(cards))
     for ws, card in cards.items():
         problems = _read_problems(base, header, ws, card)
         if problems:
             raise SetupError(f"Workstream {ws!r} is not observable: {'; '.join(problems)}")
+
+
+def _check_guard(base: str, header: str, repos: Optional[int] = None) -> None:
+    """The session refuses a request without its header and answers `/status` (``repos``: its Repository count)."""
+    if fetch(base, "/status")[0] != 401:
+        raise SetupError("the session accepted a request without its header")
+    code, body = fetch(base, "/status", header)
+    if code != 200 or not (isinstance(body, dict) and body.get("ok") is True
+                           and (repos is None or body.get("repos_count") == repos)):
+        counted = "" if repos is None else f" and the {repos} seeded Repositories"
+        raise SetupError(f"GET /status returned {code} without ok{counted}")
+
+
+def _check_listed(base: str, header: str, names: set[str]) -> None:
+    code, body = fetch(base, "/v2/workstreams", header)
+    listed = {w.get("workstream") for w in body.get("workstreams", [])} if code == 200 else None
+    if listed != names:
+        raise SetupError("GET /v2/workstreams does not list exactly the seeded Workstreams with a live Card")
 
 
 def _read_problems(base: str, header: str, ws: str, card: str) -> list[str]:
@@ -658,28 +675,38 @@ def _planned_facts(card: Any) -> tuple[Any, ...]:
 
 def check_seeded(base: str, header: str, plan: Any) -> None:
     """Readiness of a seeded session: the guard refuses a missing header, `/status` counts the seeded Repositories,
-    and every Workstream's Cards, Trail and detail read back as planned through the listener."""
+    the board stores exactly the planned Cards (archived ones included), the Workstream list names exactly the
+    seeded Workstreams the product's own live-Workstream rule finds (a Workstream with no live Card is not listed),
+    and every Workstream's live Cards, Trail and (when listed) detail read back as planned through the listener."""
     _check_guard(base, header, len(plan.repos))
-    code, body = fetch(base, "/v2/workstreams", header)
-    listed = {w.get("workstream") for w in body.get("workstreams", [])} if code == 200 else None
-    if listed != {ws.name for ws in plan.workstreams}:
-        raise SetupError("GET /v2/workstreams does not list exactly the seeded Workstreams")
+    live = _stored_live_workstreams(plan)
+    _check_listed(base, header, live)
     for ws in plan.workstreams:
-        problems = _seeded_problems(base, header, ws)
+        problems = _seeded_problems(base, header, ws, ws.name in live)
         if problems:
             raise SetupError(f"Workstream {ws.name!r} does not read back as seeded: {'; '.join(problems)}")
     _check_inbox(base, header)
 
 
-def _check_guard(base: str, header: str, repos: int) -> None:
-    if fetch(base, "/status")[0] != 401:
-        raise SetupError("the session accepted a request without its header")
-    code, body = fetch(base, "/status", header)
-    if code != 200 or not (isinstance(body, dict) and body.get("ok") is True and body.get("repos_count") == repos):
-        raise SetupError(f"GET /status returned {code} without ok and the {repos} seeded Repositories")
+def _stored_live_workstreams(plan: Any) -> set[str]:
+    """The seeded Workstreams `metrics.scope_workstream_ids` (the Workstream list's own scope rule) finds on this
+    run's board, read only; `SetupError` unless the board stores exactly the planned Cards with their statuses and
+    that rule names no Workstream beyond the seed."""
+    from factonio import metrics
+    from factonio.foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, open_board_ro
+
+    with open_board_ro() as conn:
+        rows = conn.execute(f"SELECT id, status, {KANBAN_WORKSTREAM_COLUMN} FROM tasks").fetchall()
+        live = set(metrics.scope_workstream_ids(conn, None))
+    planned = {(c.id, c.status, ws.name) for ws in plan.workstreams for c in ws.cards}
+    if {tuple(r) for r in rows} != planned:
+        raise SetupError("the board does not store exactly the seeded Cards and statuses")
+    if not live <= {ws.name for ws in plan.workstreams}:
+        raise SetupError("the board has a live Workstream the seed does not declare")
+    return live
 
 
-def _seeded_problems(base: str, header: str, ws: Any) -> list[str]:
+def _seeded_problems(base: str, header: str, ws: Any, listed: bool) -> list[str]:
     problems = []
     code, body = fetch(base, f"/cards?workstream={ws.name}", header)
     want = sorted(_planned_facts(c) for c in ws.cards if c.status != "archived")
@@ -693,8 +720,10 @@ def _seeded_problems(base: str, header: str, ws: Any) -> list[str]:
     if code != 200 or [d.get("decision") for d in reversed(body.get("decisions", []))] != planned:
         problems.append(f"GET /trail returned {code} without exactly its seeded decisions in order")
     code, body = fetch(base, f"/v2/workstreams/{ws.name}", header)
-    if code != 200 or body.get("paused") is not False:
+    if listed and (code != 200 or body.get("paused") is not False):
         problems.append(f"GET /v2/workstreams/{ws.name} returned {code} without paused: false")
+    elif not listed and code != 404:  # the detail serves only a live Workstream
+        problems.append(f"GET /v2/workstreams/{ws.name} returned {code} for a Workstream with no live Card")
     return problems
 
 

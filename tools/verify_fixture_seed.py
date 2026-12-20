@@ -500,6 +500,25 @@ def parse_workstream(item: Any, where: str, repos: Mapping[str, Repo], seen: set
     return Workstream(name, repo, tuple(scope.cards), tuple(scope.rounds), trail)
 
 
+def pr_builds(ws: Workstream) -> dict[int, Card]:
+    """The newest Build of each numbered Change of ``ws`` (the one its Merge Gate snapshot records)."""
+    return {c.target.pr_number: c for c in ws.cards
+            if c.phase == "build" and c.target is not None and c.target.pr_number is not None}
+
+
+def _one_head_per_change(workstreams: Sequence[Workstream]) -> None:
+    """A Change has one head and base: Workstreams of one Repository naming the same Change number agree on both
+    (its Merge Gate snapshot is keyed by Repository and Change); a later retry Build within a Workstream may move."""
+    seen: dict[tuple[str, int], tuple[str, str]] = {}
+    for n, ws in enumerate(workstreams):
+        for number, build in pr_builds(ws).items():
+            assert ws.repo is not None and build.target is not None  # a numbered target needs the Workstream repo
+            evidence = (build.target.head_sha, build.target.base_branch)
+            if seen.setdefault((ws.repo.slug, number), evidence) != evidence:
+                raise SeedError(f"workstreams[{n}].cards names a pr_number an earlier Workstream of its Repository "
+                                "seeds with another head_sha or base_branch")
+
+
 def parse_seed(raw: bytes, identity: Callable[[str], tuple[str, str]]) -> Plan:
     """The validated `Plan` of a seed (``identity``: GitHub ``owner/name`` -> canonical ``(full, slug)``, raising
     ``ValueError`` otherwise); `SeedError` on the first violation, before anything is created."""
@@ -514,4 +533,5 @@ def parse_seed(raw: bytes, identity: Callable[[str], tuple[str, str]]) -> Plan:
             raise SeedError(f"workstreams[{n}].name duplicates an earlier Workstream")
         names.add(ws.name.lower())
         workstreams.append(ws)
+    _one_head_per_change(workstreams)
     return Plan(tuple(repos.values()), tuple(workstreams))
