@@ -5,6 +5,10 @@ forge). From a checkout root, with the CI-pinned Hermes checkout at ``$HERMES``:
 
     t=$(mktemp -d) && env -i HOME="$t" TMPDIR="$t" PATH="$PATH" PYTHONDONTWRITEBYTECODE=1 \\
         PYTHONPATH="src:.:$HERMES" python3 -m unittest -v tests.test_v2_ci_freshness.TestTwoChangeWarmReads
+
+`TestTwoChangeSyntheticReads` is its equivalent for a read-only (Kanban-fenced) worker: no board is initialized and
+nothing is persisted; the Cards and normalized gate snapshots are synthetic inputs of the real projection, served by
+the real routes. Same command with ``TestTwoChangeSyntheticReads``.
 """
 
 from __future__ import annotations
@@ -231,6 +235,9 @@ class TestTwoChangeWarmReads(unittest.TestCase):
     """Two completed remote Changes (#7, #8) of one Workstream through warm list and detail reads and the scoped
     refresh: each Change's freshness is its own (sibling isolation), and only valid scoped bodies are accepted."""
 
+    _seeded = staticmethod(seeded)
+    _capture = staticmethod(capture)
+
     @staticmethod
     def _by_key(reads: _Reads, now: datetime) -> dict[str, Any]:
         with mock.patch("factonio.projections.ci_freshness.now_ms", return_value=ms(now)):
@@ -244,9 +251,9 @@ class TestTwoChangeWarmReads(unittest.TestCase):
         return units
 
     def test_warm_reads_keep_each_changes_observation_and_deadline_apart(self) -> None:
-        with seeded(changes=(7, 8)):
-            capture(T0, RUNNING, change_id=7)
-            capture(T0, PASSING, change_id=8)
+        with self._seeded(changes=(7, 8)):
+            self._capture(T0, RUNNING, change_id=7)
+            self._capture(T0, PASSING, change_id=8)
             reads = _Reads()
             first = self._by_key(reads, T0 + timedelta(seconds=1))
             self.assertEqual(sorted(first), ["7", "8"])
@@ -256,12 +263,12 @@ class TestTwoChangeWarmReads(unittest.TestCase):
                 now = self._by_key(reads, T0 + timedelta(seconds=25))
                 self.assertEqual((now["7"]["state"], now["8"]), ("expired", sibling))
             failed = T0 + timedelta(seconds=30)
-            capture(failed, ok=False, change_id=7)  # #7's forge read fails: only #7 changes, keeping its last success
+            self._capture(failed, ok=False, change_id=7)  # #7's forge read fails: only #7 changes, keeping its last success
             now = self._by_key(reads, failed + timedelta(seconds=1))
             self.assertEqual((now["7"], now["8"]), (served("unavailable", T0, failed + timedelta(seconds=25)),
                                                           sibling))
             recovered = T0 + timedelta(seconds=60)
-            capture(recovered, PASSING, change_id=7)
+            self._capture(recovered, PASSING, change_id=7)
             now = self._by_key(reads, recovered + timedelta(seconds=1))
             self.assertEqual((now["7"], now["8"]),
                              (served("fresh", recovered, recovered + timedelta(seconds=180)), sibling))
@@ -270,9 +277,9 @@ class TestTwoChangeWarmReads(unittest.TestCase):
     def test_scoped_refresh_answers_202_and_keeps_its_404_422_and_503(self) -> None:
         from factonio.projections.watermark import StoreUnavailableError
 
-        with seeded(changes=(7, 8)):
-            capture(T0, PASSING, change_id=7)
-            capture(T0, PASSING, change_id=8)
+        with self._seeded(changes=(7, 8)):
+            self._capture(T0, PASSING, change_id=7)
+            self._capture(T0, PASSING, change_id=8)
             reads = _Reads()
             before = self._by_key(reads, T0 + timedelta(seconds=1))
             post = reads.client.post
@@ -293,6 +300,117 @@ class TestTwoChangeWarmReads(unittest.TestCase):
             self.assertEqual(kick.call_count, 2)
             # Neither an acknowledgement nor an error is an observation: both Changes read as before.
             self.assertEqual(self._by_key(reads, T0 + timedelta(seconds=1)), before)
+
+
+class _SyntheticStore:
+    """Workstream ``ws-ci`` with two completed remote Changes (#7, #8) of registered ``acme/sample`` from synthetic
+    persistence inputs only: Cards and normalized gate snapshots built in memory (`build_gate_snapshot`, never a
+    file), projected by the real `project_view` and served as the store read (`load_scope`) of the real `/v2` routes.
+    No `kanban.db`, `trail.db` or snapshot file is opened or created. An unchanged store serves the same memoized view
+    (a warm read); `capture` replaces a Change's snapshot, as a refresh would."""
+
+    REGISTRY = {"acme-sample": {"repo": "acme/sample", "forge": "github", "local_path": "/nonexistent/sample"}}
+
+    def __init__(self, build_at: datetime = T0 - timedelta(minutes=1)) -> None:
+        self.cards = [card for number in (7, 8) for card in self._unit(number, build_at.timestamp())]
+        self.snapshots: dict[int, dict[str, Any]] = {}
+        self.version = 0
+        self.views: list[Any] = []
+        self.reproject()
+
+    @staticmethod
+    def _unit(number: int, at: float) -> list[dict[str, Any]]:
+        pr = {"repo": "acme/sample", "number": number, "head_sha": HEAD}
+
+        def card(cid: str, phase: str, offset: int, **kw: Any) -> dict[str, Any]:
+            return {"id": cid, "title": f"[{phase}] Sample #{number}", "phase": phase, "status": "done",
+                    "workstream": "ws-ci", "parents": [], "pr": pr, "local_target": None, "verdict": None,
+                    "panel_id": None, "panel_vendor": None, "vendor": None, "model": None, "block_kind": None,
+                    "unit": None, "created_at": at + offset, "started_at": at + offset,
+                    "completed_at": at + offset + 5, **kw}
+
+        build = f"t_b{number}"
+        return [card(build, "build", 0), card(f"t_c{number}", "verify-code", 10, parents=[build], verdict="pass"),
+                card(f"t_v{number}", "verify-behavior", 11, parents=[build], verdict="pass")]
+
+    def capture(self, at: datetime, checks: Optional[list[dict[str, Any]]] = None, *, ok: bool = True,
+                change_id: int = 7) -> None:
+        from factonio.trail.gate_snapshots import build_gate_snapshot, public_gate_snapshot
+
+        url = URL.replace("/7", f"/{change_id}")
+        gate = {"ok": True, "repo": "acme/sample", "url": url, "state": "OPEN", "head_sha": HEAD,
+                "head_rollup_state": "PENDING" if checks is RUNNING else "SUCCESS", "check_details": checks or []} \
+            if ok else {"ok": False, "repo": "acme/sample", "error": "HTTP 502 bad gateway"}
+        snap = public_gate_snapshot(build_gate_snapshot(
+            gate, repo_slug="acme-sample", forge="github", change_id=change_id, url=url, entry_has_required_checks=None,
+            source="change_gate", checked_at=at.isoformat(), previous=self.snapshots.get(change_id)))
+        assert snap is not None
+        self.snapshots[change_id] = snap
+        self.reproject()
+
+    def reproject(self) -> None:
+        from factonio.metrics.card_repos import change_gate_targets, open_gate_targets
+        from factonio.projections import workstreams
+
+        self.version += 1
+        meta = {"merged_prs": [], "change_gates": list(self.snapshots.values()), "governing_trail": [],
+                "max_retries": 3, "repo": "acme/sample"}
+        facts = workstreams.WorkstreamFacts(
+            "ws-ci", self.cards, meta, merge_method="squash", registered_repo="acme-sample", version=f"k{self.version}",
+            gate_targets=open_gate_targets(meta, change_gate_targets(self.cards, self.REGISTRY)))
+        self.views = [workstreams.project_view(facts)]
+
+    def load_scope(self, session_id: Optional[str] = None, only: Optional[str] = None, focus_session: Optional[str] = None,
+                   unreadable_trail_absent: bool = False) -> Any:
+        from factonio.projections.workstreams import ScopeRead
+
+        del session_id, focus_session, unreadable_trail_absent
+        views = [v for v in self.views if only in (None, v[0]["workstream"])]
+        return ScopeRead(views, 0, [], [], None, tuple((v[0]["workstream"], f"k{self.version}") for v in views))
+
+    @contextmanager
+    def serving(self) -> Iterator["_Reads"]:
+        """The real routes over this store in a fresh, store-less home; a GET that reaches the forge or the refresher
+        fails the test."""
+        boom = mock.Mock(side_effect=AssertionError("a read reached the forge"))
+        with isolated_hermes_home(fresh=True) as home, ExitStack() as stack:
+            for target in ("factonio.projections.workstreams.load_scope", "factonio.projections.workstreams.load_views"):
+                stack.enter_context(mock.patch(target, self.load_scope if target.endswith("scope")
+                                               else lambda session_id=None, only=None: self.load_scope(session_id, only).views))
+            stack.enter_context(mock.patch("factonio.config.config.list_repos", return_value=self.REGISTRY))
+            stack.enter_context(mock.patch("factonio.repos.inspect_pr_gate", boom))
+            yield _Reads()
+            self.untouched = not any((home / name).exists() for name in ("kanban.db", "trail.db", "gate_snapshots"))
+        boom.assert_not_called()
+
+
+class TestTwoChangeSyntheticReads(TestTwoChangeWarmReads):
+    """`TestTwoChangeWarmReads`'s two completed Changes, warm list / detail reads and scoped refresh responses over
+    `_SyntheticStore`: no board initialization, so a Kanban-fenced (read-only) worker can run it."""
+
+    store: _SyntheticStore
+
+    @contextmanager
+    def _seeded(self, build_at: datetime = T0 - timedelta(minutes=1), changes: tuple[int, ...] = (7,)) -> Iterator[None]:
+        self.assertEqual(changes, (7, 8))
+        self.store = _SyntheticStore(build_at)
+        with self.store.serving():
+            yield
+        self.assertTrue(self.store.untouched, "a synthetic read persisted a store")
+
+    def _capture(self, at: datetime, checks: Optional[list[dict[str, Any]]] = None, *, ok: bool = True,
+                 change_id: int = 7, **_: Any) -> None:
+        self.store.capture(at, checks, ok=ok, change_id=change_id)
+
+    def test_the_synthetic_store_is_projected_not_persisted(self) -> None:
+        with self._seeded(changes=(7, 8)):
+            self._capture(T0, RUNNING, change_id=7)
+            reads = _Reads()
+            unit, = (u for u in reads.client.get(f"{API}/v2/workstreams/ws-ci").json()["units"]
+                     if u["change"]["change_id"] == 8)
+            self.assertEqual(unit["ci_freshness"], served("missing", None, T0 - timedelta(minutes=1)))  # no snapshot of #8
+            self.assertEqual([a["endpoint"] for a in unit["actions"] if a["kind"] == "refresh_gate"],
+                             ["/changes/acme-sample/8/refresh-gate"])
 
 
 class TestScopedRefreshPersists(unittest.TestCase):
