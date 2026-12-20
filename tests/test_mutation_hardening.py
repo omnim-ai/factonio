@@ -1077,8 +1077,7 @@ class TestPanelAggregationHardening(unittest.TestCase):
 def _make_board(path: Path, tasks: list[dict[str, Any]], runs: list[tuple[str, dict[str, Any], str]],
                 *, run_extras: bool = True) -> None:
     conn = sqlite3.connect(path)
-    conn.execute("CREATE TABLE tasks (id TEXT, title TEXT, assignee TEXT, status TEXT, tenant TEXT, skills TEXT, "
-                 "created_at REAL, result TEXT, body TEXT)")
+    conn.execute("CREATE TABLE tasks (id TEXT, title TEXT, assignee TEXT, status TEXT, tenant TEXT, skills TEXT, created_at REAL, result TEXT, body TEXT)")
     extra = ", summary TEXT, error TEXT" if run_extras else ""
     conn.execute(f"CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, started_at REAL, ended_at REAL, "
                  f"outcome TEXT, metadata TEXT{extra})")
@@ -1995,6 +1994,7 @@ class TestEnvRunnerFoundationHardening(unittest.TestCase):
             with mock.patch("factonio.foundation.registries.ENV_RUNNER_REGISTRY", registry), self.assertRaises(error):
                 validate_runtime_config({"runner": "liar"})
 
+from tests.test_mutation_hardening_rounds import TestAdjudicatedRoundsHardening as TestAdjudicatedRoundsHardening
 
 if __name__ == "__main__":
     unittest.main()
