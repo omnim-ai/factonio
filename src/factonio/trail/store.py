@@ -59,9 +59,14 @@ INIT_LOCK = threading.Lock()
 _T = TypeVar("_T")
 
 
+# The package object that owns this load, captured once: a same-home plugin reload evicts and
+# re-imports the namespace, so a by-name lookup would reach a missing or half-built package.
+_PACKAGE = sys.modules[__package__]
+
+
 def facade() -> ModuleType:
     """The `trail` package module, where every patchable seam is looked up at call time."""
-    return sys.modules[__name__.rpartition(".")[0]]
+    return _PACKAGE
 
 
 @dataclass(frozen=True)
