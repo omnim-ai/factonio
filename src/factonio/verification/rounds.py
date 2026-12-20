@@ -3,7 +3,10 @@
 The one implementation of round grouping (desktop `computeUnitRounds`); `metrics` and the findings ledger both read it,
 and the ledger reads which recorded run of a Card a later Card saw: `stamped_run_seen` from the source run and head the
 later Card's header recorded when its prior findings were read (`prior_sources_stamp`), else (a Card created before
-that stamp) `run_seen` from the board's run ids and timestamps.
+that stamp) `run_seen` from the board's run ids and timestamps. A round counts as completed only on its Card's newest
+completed run (`settled_run`), and `pin_of` reduces the target claims of a Build or a Verify report (`header_claims`
+and the run claims `retry_assessment` reads) to the one Change and revision they agree on, failing closed on any
+conflict.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
+from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import normalize_card_phase
 
 Card = Mapping[str, Any]
@@ -148,3 +152,101 @@ def stamped_run_seen(selected: Mapping[str, Any], others: Sequence[Mapping[str, 
         if run_id is not None and str(run.get("id")) == run_id and head_of(run) == head:
             return relation, None if relation == "bound" else run
     return "unknown", None
+
+
+# --- Round targets: the completed run of a round and the one Change and revision it pinned ---------------------
+
+
+def is_done(card: Mapping[str, Any]) -> bool:
+    """Is the Card ``done`` (``cancelled``, ``archived`` or unfinished is not)?"""
+    return str(card.get("status") or "").strip().lower() == "done"
+
+
+def completed_round(build: Mapping[str, Any], runs: Any) -> bool:
+    """Did the Build Card complete its round: ``done``, or ``archived`` after its newest run ``completed`` (archiving
+    keeps that history)? A ``cancelled``, unfinished, or mid-run archived Build did not."""
+    status = str(build.get("status") or "").strip().lower()
+    listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    return status == "done" or status == "archived" and bool(listed) and listed[-1].get("outcome") == "completed"
+
+
+def settled_run(card: Mapping[str, Any], runs: Any) -> Optional[Mapping[str, Any]]:
+    """The run that completed ``card``'s round, the one positive rule for a Build and a Verify Card alike: its newest
+    run, when that run ``completed`` and the Card is ``done`` or ``archived``. ``None`` for a cancelled, unfinished or
+    mid-run archived Card, and for one whose newest run was cancelled, reclaimed or is a rerun: an older run never
+    stands in for it."""
+    status = str(card.get("status") or "").strip().lower()
+    listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    return listed[-1] if status in ("done", "archived") and listed and listed[-1].get("outcome") == "completed" \
+        else None
+
+
+Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch), full head SHA)
+_PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$")
+_LOCAL_STAMP_RE = re.compile(r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`([^`\n]+)`\)$")
+_HEAD_STAMP_RE = re.compile(r"^- Expected HEAD SHA: `([^`\n]+)`$")
+_REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`")
+_STAMP_LABELS = ("- Pull Request:", "- Local branch target:", "- Expected HEAD SHA:", "- Repository:")
+
+
+def full_sha(value: Any) -> Optional[str]:
+    """``value`` lower-cased when it is a full SHA, else ``None``."""
+    return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value) else None
+
+
+def pr_claim(pr: Optional[Mapping[str, Any]]) -> Optional[tuple[Any, ...]]:
+    return ("pr", str(pr["repo"]).casefold(), pr["number"]) if pr else None
+
+
+def repo_claim(value: Any) -> Optional[tuple[Any, ...]]:
+    return ("repo", value.casefold()) if isinstance(value, str) and value and value == value.strip() else None
+
+
+def branch_claim(value: Any) -> Optional[tuple[Any, ...]]:
+    ok = isinstance(value, str) and value and not any(c.isspace() or c == "`" for c in value)
+    return ("branch", value) if ok else None
+
+
+def header_claims(header: str) -> Optional[set[tuple[Any, ...]]]:
+    """Every target claim of a Card's trusted ``header`` (`card_header_block`): each ``- Pull Request:``, ``- Local
+    branch target:``, ``- Expected HEAD SHA:`` and ``- Repository:`` stamp, as ``pr`` / ``local`` / ``branch`` /
+    ``head`` / ``repo`` claims; ``None`` when any of them is malformed."""
+    out: set[Optional[tuple[Any, ...]]] = set()
+    for line in (raw.strip() for raw in header.splitlines()):
+        if not line.startswith(_STAMP_LABELS):
+            continue
+        pr, local = _PR_STAMP_RE.fullmatch(line), _LOCAL_STAMP_RE.fullmatch(line)
+        head, repo = _HEAD_STAMP_RE.fullmatch(line), _REPO_STAMP_RE.match(line)
+        if pr:
+            out |= {("pr", pr[1].casefold(), int(pr[2])), repo_claim(pr[1])}
+        elif local:
+            out |= {("local",), branch_claim(local[1]), ("head", full_sha(local[3])) if full_sha(local[3]) else None}
+        elif head:
+            out.add(("head", full_sha(head[1])) if full_sha(head[1]) else None)
+        else:
+            out.add(repo_claim(repo[1]) if repo else None)
+    return None if None in out else {k for k in out if k is not None}
+
+
+def pin_of(claims: Optional[set[tuple[Any, ...]]], repo: Optional[str]) -> Optional[Pin]:
+    """The one Change and revision ``claims`` name together, in Repository ``repo``: exactly one PR (and no local
+    target) or exactly one local branch, exactly one head, every repository claim ``repo``; else ``None``."""
+    expected = repo_claim(repo)
+    if claims is None or expected is None:
+        return None
+    kinds: dict[str, set[tuple[Any, ...]]] = {}
+    for claim in claims:
+        kinds.setdefault(claim[0], set()).add(claim)
+    prs, branches, heads = kinds.get("pr", set()), kinds.get("branch", set()), kinds.get("head", set())
+    repos = {c[1] for c in kinds.get("repo", set()) | prs}
+    if repos - {expected[1]} or len(heads) != 1 or len(branches) > 1:
+        return None
+    head = next(iter(heads))[1]
+    if prs:
+        return (next(iter(prs)), head) if len(prs) == 1 and "local" not in kinds else None
+    return ((("local", next(iter(branches))[1])), head) if branches else None
+
+
+def same_change(a: Pin, b: Pin) -> bool:
+    """Do two Build rounds' pins name one Change: the same PR, or local continuation (two local branches)?"""
+    return a[0] == b[0] if a[0][0] == "pr" else b[0][0] == "local"

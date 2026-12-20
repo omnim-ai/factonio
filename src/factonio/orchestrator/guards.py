@@ -1,4 +1,5 @@
-"""Read-only Workstream closure projection and Unit Retry budget guards (kanban.db + trail.db)."""
+"""Read-only Workstream closure projection and Unit Retry budget guards (kanban.db + trail.db), including the
+advisory-only and repeated-defect reads of the Retry-limit guard."""
 
 from __future__ import annotations
 
@@ -10,7 +11,9 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import (
+    current_board, find_idempotent_task, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path,
+)
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -23,9 +26,13 @@ from ..verification.panel import (
     parse_workstream_mode,
 )
 from ..verification.findings_ledger import (
-    build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, unfinished_verify_cards,
+    build_findings_ledger, has_build_card, newest_round_passed, open_advisories_only, open_non_code_only,
+    render_findings_ledger, unfinished_verify_cards,
 )
-from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, AmendmentStamps, promise_approved
+from ..verification.retry_assessment import (
+    PROMISE_APPROVAL_DECISION, AmendmentStamps, advisory_only_retry, assessment_idempotency_key, early_stop,
+    promise_approved, recurrence_links, scoped_assessment,
+)
 from .common import facade
 
 
@@ -239,3 +246,36 @@ def promise_approval_recorded(card_id: str, workstream: str, unit: Optional[str]
     except (sqlite3.Error, OSError, ValueError):
         return False
     return promise_approved(rows, card_id=card_id, workstream=workstream, unit=unit, digest=stamps.digest)
+
+
+def refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
+                         runs: Mapping[str, Any], builds: list[dict[str, Any]],
+                         decision: Optional[Mapping[str, Any]]) -> None:
+    """``ValueError`` when open advisories would be a requested Retry's only reason (`advisory_only_retry`)."""
+    linked = linked_cards(board, tasks)
+    ids = advisory_only_retry(
+        open_advisories_only(build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)), builds,
+        round_passed=newest_round_passed(linked, runs, unit=unit), unfinished=unfinished_verify_cards(tasks, unit),
+        decision=decision)
+    if ids:
+        raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
+                         "advisory is optional and never spends a Retry or starts an assessment. No Build Card was "
+                         "created.")
+
+
+def repeat_stop(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+                tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
+                decision: Optional[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """The Retry-limit guard's repeated-defect read, ``(links, stop)``: the newest round's evidenced repeats
+    (`retry_assessment.recurrence_links`; ``[]`` with an unfinished Verify Card, which the complete-round guard
+    refuses) and how they or the newest Build's pending repeated-defect assessment stop this repair (`early_stop`;
+    ``None``: they do not)."""
+    unfinished = unfinished_verify_cards(tasks, unit)
+    links = recurrence_links(linked_cards(board, tasks), runs, unit=unit, repo=repo.get("repo")) \
+        if builds and not unfinished else []
+    card_id = find_idempotent_task(resolve_kanban_db_path(board), assessment_idempotency_key(
+        workstream, unit, str(builds[-1]["id"]))) if builds else None
+    current = scoped_assessment(next((t for t in tasks if card_id is not None and str(t.get("id")) == card_id), None),
+                                repo=repo.get("repo"), workstream=workstream, unit=unit)
+    stop = early_stop(links, unfinished=unfinished, decision=decision, current=current)
+    return (links if stop else []), stop

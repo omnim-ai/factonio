@@ -16,7 +16,7 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice that Card's outcome backs; checked before it is recorded and
   again whenever the Build guard reads it (`bound_decision`), so a mismatched Trail row authorizes nothing.
-- **Repeated defect** (`repeat_links`, `early_assessment_due`): a Build the allowance permits still stops for the one
+- **Repeated defect** (`repeat_links`, `early_stop`): a Build the allowance permits still stops for the one
   assessment of the newest Build when its round's governing Verdict of a built-in lane rejects (a panel is one round)
   and either re-reports ``open`` with evidence a stamped ``code/blocking`` prior finding, or records a new open
   blocking ``code`` finding whose ``related_prior`` names one from the Card's `review_correction.LINKABLE_LABEL`
@@ -29,8 +29,9 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   ledger only supplies the findings: a cancelled, reclaimed or rerun report never revives an older rejection.
   A foreign, stale or conflicting target, equal wording, a shared rule, file or cause, a superseded or unfinished
   Verdict, another lane, Unit or run, an advisory, a non-code finding or an unstamped link never count. Only the
-  owner's decision on that assessment answers the episode; such an assessment (`TRIGGER_STAMP`) also owes a
-  diagnosis (`recurrence_handoff_failures`).
+  owner's decision on that assessment answers the episode: once created it holds every repair of that newest Build
+  whatever newer reports show. Such an assessment (`TRIGGER_STAMP`) also owes a diagnosis
+  (`recurrence_handoff_failures`).
 - **Amendments** (`amendment_refusal`): an ``approach`` / ``spec_conflict`` Define amendment needs the Unit's
   governing ``different_approach`` / ``spec_conflict`` decision, a ``scenario_fix`` an open non-code ledger finding.
   ``approach`` and ``scenario_fix`` Cards carry the `promise_digest` of the Specification's promise (Goals and
@@ -55,12 +56,15 @@ from .findings_ledger import (
     card_lane, inert_literal, parse_prior_findings_stamp, review_reports, unit_builds, unit_cards,
 )
 from .panel import (
-    FULL_SHA_RE, check_unit_retry_budget, classify_phase_from_card, extract_pr_ref, parse_json_dict,
-    parse_panel_tag, parse_unit_slug, summarize_unit_retries,
+    check_unit_retry_budget, classify_phase_from_card, extract_pr_ref, parse_json_dict, parse_panel_tag,
+    parse_unit_slug, summarize_unit_retries,
 )
 from .review_correction import CORRECTION_FIELDS, build_corrections, parse_linkable
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
-from .rounds import board_order, unit_rounds
+from .rounds import (
+    Pin, board_order, branch_claim, completed_round, full_sha, header_claims, is_done, pin_of, pr_claim, repo_claim,
+    same_change, settled_run, unit_rounds,
+)
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
@@ -305,19 +309,6 @@ def retry_allowance(builds: Sequence[Mapping[str, Any]], max_retries: Optional[i
     return _decision_allowance(builds, runs, max_retries, decision, amendment_done)
 
 
-def is_done(card: Mapping[str, Any]) -> bool:
-    """Is the Card ``done`` (``cancelled``, ``archived`` or unfinished is not)?"""
-    return str(card.get("status") or "").strip().lower() == "done"
-
-
-def completed_round(build: Mapping[str, Any], runs: Any) -> bool:
-    """Did the Build Card complete its round: ``done``, or ``archived`` after its newest run ``completed`` (archiving
-    keeps that history)? A ``cancelled``, unfinished, or mid-run archived Build did not."""
-    status = str(build.get("status") or "").strip().lower()
-    listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
-    return status == "done" or status == "archived" and bool(listed) and listed[-1].get("outcome") == "completed"
-
-
 def can_assess(newest_build: Optional[Mapping[str, Any]], *, runs: Any, has_evidence: bool,
                unfinished: Sequence[str]) -> bool:
     """Is there something to assess: the newest Build a `completed_round` (its ``runs``) with a completed Verdict or
@@ -470,42 +461,6 @@ def _items(value: Any) -> list[Any]:
 # --- Repeat detection --------------------------------------------------------------------------------------------
 
 
-def settled_run(card: Mapping[str, Any], runs: Any) -> Optional[Mapping[str, Any]]:
-    """The run that completed ``card``'s round, the one positive rule for a Build and a Verify Card alike: its newest
-    run, when that run ``completed`` and the Card is ``done`` or ``archived``. ``None`` for a cancelled, unfinished or
-    mid-run archived Card, and for one whose newest run was cancelled, reclaimed or is a rerun: an older run never
-    stands in for it."""
-    status = str(card.get("status") or "").strip().lower()
-    listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
-    return listed[-1] if status in ("done", "archived") and listed and listed[-1].get("outcome") == "completed" \
-        else None
-
-
-Pin = tuple[tuple[Any, ...], str]  # ((``pr``, repo, number) | (``local``, branch), full head SHA)
-_PR_STAMP_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$")
-_LOCAL_STAMP_RE = re.compile(r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`([^`\n]+)`\)$")
-_HEAD_STAMP_RE = re.compile(r"^- Expected HEAD SHA: `([^`\n]+)`$")
-_REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`")
-_STAMP_LABELS = ("- Pull Request:", "- Local branch target:", "- Expected HEAD SHA:", "- Repository:")
-
-
-def _sha(value: Any) -> Optional[str]:
-    return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value.lower()) else None
-
-
-def _pr_key(pr: Optional[Mapping[str, Any]]) -> Optional[tuple[Any, ...]]:
-    return ("pr", str(pr["repo"]).casefold(), pr["number"]) if pr else None
-
-
-def _repo(value: Any) -> Optional[tuple[Any, ...]]:
-    return ("repo", value.casefold()) if isinstance(value, str) and value and value == value.strip() else None
-
-
-def _branch(value: Any) -> Optional[tuple[Any, ...]]:
-    ok = isinstance(value, str) and value and not any(c.isspace() or c == "`" for c in value)
-    return ("branch", value) if ok else None
-
-
 def _declared(meta: Mapping[str, Any]) -> Optional[set[tuple[Any, ...]]]:
     """Every Change identity a run's ``meta`` supplies, each supported reference read on its own: ``published_pr``
     and ``pr_url`` (one PR / MR URL each), ``repo`` with ``pr_number``, and a bare ``repo`` (``(\"repo\", name)``).
@@ -514,33 +469,12 @@ def _declared(meta: Mapping[str, Any]) -> Optional[set[tuple[Any, ...]]]:
     for field in ("published_pr", "pr_url"):
         value = meta.get(field)
         if value is not None:
-            out.add(_pr_key(extract_pr_ref({}, [{"metadata": {field: value}}])) if isinstance(value, str) else None)
-    repo, number, name = meta.get("repo"), meta.get("pr_number"), _repo(meta.get("repo"))
+            out.add(pr_claim(extract_pr_ref({}, [{"metadata": {field: value}}])) if isinstance(value, str) else None)
+    repo, number, name = meta.get("repo"), meta.get("pr_number"), repo_claim(meta.get("repo"))
     if repo is not None:
         out.add(name)
     if number is not None:
         out.add(("pr", name[1], number) if name and type(number) is int and number > 0 else None)
-    return None if None in out else {k for k in out if k is not None}
-
-
-def _header_claims(body: Any) -> Optional[set[tuple[Any, ...]]]:
-    """Every target claim of a Card's trusted header: each ``- Pull Request:``, ``- Local branch target:``,
-    ``- Expected HEAD SHA:`` and ``- Repository:`` stamp, as ``pr`` / ``local`` / ``branch`` / ``head`` / ``repo``
-    claims; ``None`` when any of them is malformed."""
-    out: set[Optional[tuple[Any, ...]]] = set()
-    for line in (raw.strip() for raw in card_header_block(body).splitlines()):
-        if not line.startswith(_STAMP_LABELS):
-            continue
-        pr, local = _PR_STAMP_RE.fullmatch(line), _LOCAL_STAMP_RE.fullmatch(line)
-        head, repo = _HEAD_STAMP_RE.fullmatch(line), _REPO_STAMP_RE.match(line)
-        if pr:
-            out |= {("pr", pr[1].casefold(), int(pr[2])), _repo(pr[1])}
-        elif local:
-            out |= {("local",), _branch(local[1]), ("head", _sha(local[3])) if _sha(local[3]) else None}
-        elif head:
-            out.add(("head", _sha(head[1])) if _sha(head[1]) else None)
-        else:
-            out.add(_repo(repo[1]) if repo else None)
     return None if None in out else {k for k in out if k is not None}
 
 
@@ -551,28 +485,9 @@ def _run_claims(meta: Mapping[str, Any], *, head: bool) -> Optional[set[tuple[An
     supplied = {k: meta[k] for k in ("branch", "head_sha") if k in meta and (head or k == "branch")}
     for field, value in supplied.items():  # a supplied ``null`` head is malformed; a ``null`` branch says nothing
         if out is not None and (value is not None or field == "head_sha"):
-            claim = _branch(value) if field == "branch" else ("head", _sha(value)) if _sha(value) else None
+            claim = branch_claim(value) if field == "branch" else ("head", full_sha(value)) if full_sha(value) else None
             out = None if claim is None else out | {claim}
     return out
-
-
-def _pin(claims: Optional[set[tuple[Any, ...]]], repo: Optional[str]) -> Optional[Pin]:
-    """The one Change and revision ``claims`` name together, in Repository ``repo``: exactly one PR (and no local
-    target) or exactly one local branch, exactly one head, every repository claim ``repo``; else ``None``."""
-    expected = _repo(repo)
-    if claims is None or expected is None:
-        return None
-    kinds: dict[str, set[tuple[Any, ...]]] = {}
-    for claim in claims:
-        kinds.setdefault(claim[0], set()).add(claim)
-    prs, branches, heads = kinds.get("pr", set()), kinds.get("branch", set()), kinds.get("head", set())
-    repos = {c[1] for c in kinds.get("repo", set()) | prs}
-    if repos - {expected[1]} or len(heads) != 1 or len(branches) > 1:
-        return None
-    head = next(iter(heads))[1]
-    if prs:
-        return (next(iter(prs)), head) if len(prs) == 1 and "local" not in kinds else None
-    return ((("local", next(iter(branches))[1])), head) if branches else None
 
 
 def build_pin(build: Mapping[str, Any], runs: Any, *, repo: Optional[str]) -> Optional[Pin]:
@@ -582,13 +497,13 @@ def build_pin(build: Mapping[str, Any], runs: Any, *, repo: Optional[str]) -> Op
     missing, malformed, foreign or conflicting."""
     listed = [r for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
     final = settled_run(build, listed)
-    claims = _header_claims(build.get("body")) if final is not None else None
+    claims = header_claims(card_header_block(build.get("body"))) if final is not None else None
     for r in listed if claims is not None else []:
         found = _run_claims(parse_json_dict(r.get("metadata")), head=r is final)
         claims = None if found is None or claims is None else claims | found
     if final is None or "head_sha" not in parse_json_dict(final.get("metadata")):
         return None
-    return _pin(claims, repo)
+    return pin_of(claims, repo)
 
 
 def verify_pin(body: Any, meta: Mapping[str, Any], *, repo: Optional[str]) -> Optional[Pin]:
@@ -596,16 +511,11 @@ def verify_pin(body: Any, meta: Mapping[str, Any], *, repo: Optional[str]) -> Op
     stamps (``- Local branch target:``, or ``- Pull Request:`` with ``- Expected HEAD SHA:``; one is required) and
     every target claim its selected run's ``meta`` supplies. ``None`` when none is stamped, or any claim is malformed,
     foreign or conflicting (fail closed)."""
-    header = _header_claims(body)
+    header = header_claims(card_header_block(body))
     if header is None or not any(c[0] in ("pr", "local") for c in header):
         return None
     found = _run_claims(meta, head=True)
-    return _pin(None if found is None else header | found, repo)
-
-
-def _same_change(a: Pin, b: Pin) -> bool:
-    """Do two Build rounds' pins name one Change: the same PR, or local continuation (two local branches)?"""
-    return a[0] == b[0] if a[0][0] == "pr" else b[0][0] == "local"
+    return pin_of(None if found is None else header | found, repo)
 
 
 def _ref(e: Mapping[str, Any]) -> dict[str, Any]:
@@ -673,7 +583,7 @@ class _Round:
                      if (g["card_id"], g["run_id"]) == source and (pin := self.bound(g, e["round"]))), None)
         now = self.bound(member, self.newest)
         ok = then is not None and now is not None and e["head_sha"] == then[1] and then[1] != now[1] \
-            and _same_change(then, now)
+            and same_change(then, now)
         return e if ok else None
 
     def stamp(self, parse: Any, card_id: str) -> Any:
@@ -747,13 +657,30 @@ def recurrence_links(tasks: Any, runs_by_task: Any, *, unit: Optional[str], repo
                         newest_round=len(builds), repo=repo)
 
 
-def early_assessment_due(links: Sequence[Any], *, unfinished: Sequence[str], decision: Optional[Mapping[str, Any]],
-                         current_assessment_id: Optional[str]) -> bool:
-    """Does a repeat stop the next repair: links, no unfinished Verify Card, and no governing decision answering the
-    assessment Card of the newest Build (``current_assessment_id``)?"""
-    answered = decision is not None and current_assessment_id is not None \
-        and decision["assessment_card_id"] == current_assessment_id
-    return bool(links) and not unfinished and not answered
+def scoped_assessment(card: Optional[Mapping[str, Any]], *, repo: Optional[str], workstream: str,
+                      unit: Optional[str]) -> Optional[Mapping[str, Any]]:
+    """``card`` (the newest Build's keyed assessment Card) when it is a non-archived assessment Card stamped for
+    exactly Repository ``repo``, ``workstream`` and ``unit``, else ``None``."""
+    if card is None or classify_phase_from_card(card) != ASSESS_PHASE \
+            or str(card.get("status") or "").strip().lower() == "archived":
+        return None
+    return card if assessment_stamps(card.get("body")) == (repo, workstream, unit) else None
+
+
+OPEN_EPISODE, PENDING_EPISODE = "open", "pending"
+
+
+def early_stop(links: Sequence[Any], *, unfinished: Sequence[str], decision: Optional[Mapping[str, Any]],
+               current: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """How a repeated defect stops a repair the allowance permits, else ``None``: `PENDING_EPISODE` while
+    ``current`` (the newest Build's `scoped_assessment`) is a repeated-defect assessment, whatever newer reports
+    (``links``) show; `OPEN_EPISODE` for fresh ``links`` with no ``unfinished`` Verify Card. Only the governing
+    ``decision`` recorded on ``current`` answers its episode: neither a superseding report nor silence does."""
+    if current is not None and decision is not None and decision["assessment_card_id"] == str(current.get("id")):
+        return None
+    if current is not None and requires_diagnosis(current.get("body")):
+        return PENDING_EPISODE
+    return OPEN_EPISODE if links and not unfinished else None
 
 
 # --- Assessment of a repeat --------------------------------------------------------------------------------------

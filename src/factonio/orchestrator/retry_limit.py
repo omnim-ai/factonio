@@ -22,27 +22,25 @@ from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..harness import resolve_holdout_scope
 from ..trail import log_decision_once, query_decisions_in_append_order, record_transition, retry_decided_id
 from ..verification.findings_ledger import (
-    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
-    open_advisories_only, render_findings_ledger,
+    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, render_findings_ledger,
     unfinished_verify_cards, unit_builds,
 )
 from ..verification.panel import (
     card_targets, check_unit_retry_budget, classify_phase_from_card, summarize_unit_retries,
 )
 from ..verification.retry_assessment import (
-    AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PROMISE_APPROVAL_DECISION, PROMISE_APPROVAL_SURFACE,
-    REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, advisory_only_retry, amendment_binding_failures,
+    AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PENDING_EPISODE, PROMISE_APPROVAL_DECISION,
+    PROMISE_APPROVAL_SURFACE, REPEATED_DEFECT, RETRY_LIMIT, RETRY_LIMIT_DECISION, amendment_binding_failures,
     amendment_done, amendment_idempotency_key, amendment_refusal, amendment_stamp_lines, amendment_stamps,
     assessment_awaiting, assessment_idempotency_key, assessment_metadata, assessment_trigger, bound_decision,
-    can_assess, change_diff_command, decision_binding_failures, early_assessment_due, ledger_open_code_ids,
-    newest_assessment, newest_run_id, promise_approval_failures, promise_digest, recurrence_links,
-    render_amendment_card, render_assessment_card, render_fix_inventory, render_recurrence, retry_allowance,
-    retry_choice_failures,
+    can_assess, change_diff_command, decision_binding_failures, ledger_open_code_ids, newest_assessment,
+    newest_run_id, promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card,
+    render_fix_inventory, render_recurrence, retry_allowance, retry_choice_failures,
 )
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    closure_cards, guard_closed_workstream, ledger_snapshot, linked_cards, mechanical_receipts,
-    restricted_scenario_names, unit_label, workstream_mode,
+    closure_cards, guard_closed_workstream, ledger_snapshot, linked_cards, mechanical_receipts, refuse_advisory_only,
+    repeat_stop, restricted_scenario_names, unit_label, workstream_mode,
 )
 
 OWNER_SURFACES = ("the Desktop Inbox (the dashboard's Retry assessment step), `hermes factonio retry-decision <repo> --workstream W "
@@ -88,8 +86,9 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
 
     A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no
     Card, assessment or Retry. A Build the allowance permits is still refused, with ``trigger: repeated_defect``, when
-    the newest round repeats an earlier rejected blocking defect (`retry_assessment.early_assessment_due`): the same one
-    assessment Card answers it, and only the owner's decision on that Card lets the next Build start. Returns
+    the newest round repeats an earlier rejected blocking defect (`retry_assessment.early_stop`): the same one
+    assessment Card answers it, and only the owner's decision on that Card lets the next Build start; until then that
+    Card holds every repair of the newest Build, whatever newer reports show. Returns
     ``{entry, decision_id, fix_inventory}``: the Unit's retry entry, the governing decision the Build is stamped with
     (``None`` under the plain budget) and the ``## Fix Inventory`` a ``complete_fix`` Build carries. Must run under
     `kanban_spawn_lock`.
@@ -99,40 +98,28 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     builds = unit_builds(tasks, unit)
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if builds else None
-    _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
+    refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=runs)
-    links = _repeat(workstream, board, repo, unit, tasks, runs, builds, decision) if verdict["allowed"] else []
-    if verdict["allowed"] and not links:
+    links, stop = repeat_stop(workstream, board, repo, unit, tasks, runs, builds, decision) if verdict["allowed"] \
+        else ([], None)
+    if verdict["allowed"] and stop is None:
         return {"entry": entry, "decision_id": verdict["decision_id"],
                 "fix_inventory": _fix_inventory(decision, runs) if decision else ""}
     payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"],
-               "trigger": REPEATED_DEFECT if links else RETRY_LIMIT}
-    if verdict["limit"] or links:
-        payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, links))
-    reason = _repeat_reason(links, payload, decision) if links else verdict["reason"]
+               "trigger": REPEATED_DEFECT if stop else RETRY_LIMIT}
+    if verdict["limit"] or stop:
+        payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, links,
+                                         pending=stop == PENDING_EPISODE))
+    reason = _repeat_reason(links, payload, decision) if stop else verdict["reason"]
     if payload["trigger"] == RETRY_LIMIT and links:
         reason = (f"{reason}; the newest Build's Retry-limit assessment Card {payload['assessment_task_id']}, created "
                   "before, answers it (one assessment per Build)")
-    elif payload["trigger"] == REPEATED_DEFECT and not links:
+    elif payload["trigger"] == REPEATED_DEFECT and not stop:
         reason = (f"{reason}; the newest Build's repeated-defect assessment Card {payload['assessment_task_id']}, "
                   "created before, answers it with its diagnosis (one assessment per Build)")
     raise RetryLimitReached(_refusal_message(unit, reason, payload), payload)
-
-
-def _repeat(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-            tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
-            decision: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The newest round's evidenced repeats (`retry_assessment.recurrence_links`) when they stop this repair
-    (`early_assessment_due`), else ``[]``; with an unfinished Verify Card the complete-round guard refuses instead."""
-    unfinished = unfinished_verify_cards(tasks, unit)
-    links = recurrence_links(linked_cards(board, tasks), runs, unit=unit, repo=repo.get("repo")) \
-        if builds and not unfinished else []
-    current = find_idempotent_task(resolve_kanban_db_path(board), assessment_idempotency_key(
-        workstream, unit, str(builds[-1]["id"]))) if links else None
-    due = early_assessment_due(links, unfinished=unfinished, decision=decision, current_assessment_id=current)
-    return links if due else []
 
 
 def _repeat_reason(links: list[dict[str, Any]], payload: Mapping[str, Any],
@@ -142,22 +129,12 @@ def _repeat_reason(links: list[dict[str, Any]], payload: Mapping[str, Any],
     used, limit = int(payload["retries_used"]), payload["max_retries"]
     left = f"the owner's {decision['choice']} decision {decision['id']} still allows a Build" if decision else \
         f"{max(limit - used, 0)} of {limit} Retries remain" if type(limit) is int else "Retry budget remains"
+    if not links:
+        return (f"the repeated-defect assessment Card {payload['assessment_task_id']} of the newest Build still stops "
+                f"the next repair, although {left}: only the owner's decision on it answers it, never a newer Verify "
+                "report or silence")
     return (f"a repeated blocking defect stops the next repair for one read-only assessment first, although {left}: "
             f"{pairs}")
-
-
-def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
-                          runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                          decision: Optional[Mapping[str, Any]]) -> None:
-    linked = linked_cards(board, tasks)
-    ids = advisory_only_retry(
-        open_advisories_only(build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)), builds,
-        round_passed=newest_round_passed(linked, runs, unit=unit), unfinished=unfinished_verify_cards(tasks, unit),
-        decision=decision)
-    if ids:
-        raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
-                         "advisory is optional and never spends a Retry or starts an assessment. No Build Card was "
-                         "created.")
 
 
 def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any]) -> str:
@@ -176,14 +153,17 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
 
 def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                      payload: Mapping[str, Any], links: list[dict[str, Any]]) -> dict[str, Any]:
+                      payload: Mapping[str, Any], links: list[dict[str, Any]], *, pending: bool = False
+                      ) -> dict[str, Any]:
     """``{awaiting, assessment_task_id, trigger}`` at the limit or a repeat (``links``): ``verify`` with nothing to
     assess yet, else the one Card of the newest Build (one key, so a repeat and the limit never assess it twice). A
-    reused Card keeps the trigger it was created for (`assessment_trigger`), whatever the Retry limit is now."""
+    reused Card keeps the trigger it was created for (`assessment_trigger`), whatever the Retry limit is now; a
+    ``pending`` one (`early_stop`) is served as it stands, even while a newer Verify Card is unfinished."""
     linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
     newest = builds[-1] if builds else None
-    if newest is None or not can_assess(newest, runs=runs.get(newest["id"]), unfinished=unfinished_verify_cards(
-            tasks, unit), has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit)):
+    if newest is None or not pending and not can_assess(
+            newest, runs=runs.get(newest["id"]), unfinished=unfinished_verify_cards(tasks, unit),
+            has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit)):
         return {"awaiting": "verify"}
     key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
     card_id = find_idempotent_task(resolve_kanban_db_path(board), key)

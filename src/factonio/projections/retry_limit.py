@@ -15,16 +15,16 @@ from __future__ import annotations
 
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
+from ..foundation.vocabulary import HOLDOUT_REDACTED
 from ..verification.findings_ledger import newest_round_has_evidence, unfinished_verify_cards, unit_builds
 from ..verification.panel import (
     check_unit_retry_budget, classify_phase_from_card, parse_unit_slug, summarize_unit_retries,
 )
 from ..verification.retry_assessment import (
-    OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
-    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, early_assessment_due,
+    OUTCOMES, PENDING_EPISODE, amendment_done, assessment_awaiting, assessment_handoff_failures,
+    assessment_idempotency_key, assessment_metadata, bound_amendments, bound_decision, can_assess, early_stop,
     ledger_open_code_ids, newest_assessment, newest_run_id, parse_amendment_stamp, parse_retry_decision_stamp,
-    recurrence_links, requires_diagnosis, retry_allowance, retry_choice_failures,
+    recurrence_links, requires_diagnosis, retry_allowance, retry_choice_failures, scoped_assessment,
 )
 from ..verification.rounds import board_order
 from . import actions
@@ -113,16 +113,12 @@ def _card(ctx: _Ctx, row: Card) -> dict[str, Any]:
 
 def _current_card(ctx: _Ctx, unit: Optional[str], newest_build: Card) -> Optional[Card]:
     """The non-archived assessment Card of the current limit (its idempotency key on the newest Build; newest in board
-    order) when it is an assessment Card stamped for exactly this Repository, Workstream and Unit, else ``None``."""
+    order) when it is stamped for exactly this Repository, Workstream and Unit (`scoped_assessment`), else ``None``."""
     key = assessment_idempotency_key(ctx.workstream, unit, str(newest_build["id"]))
     hits = board_order([t for t in ctx.inp.tasks if ctx.inp.keys.get(str(t.get("id"))) == key
                         and _status(t) != "archived"])
-    card = hits[-1] if hits else None
-    repo = (ctx.inp.repo or {}).get("repo")
-    if card is None or classify_phase_from_card(card) != ASSESS_PHASE \
-            or assessment_stamps(card.get("body")) != (repo, ctx.workstream, unit):
-        return None
-    return card
+    return scoped_assessment(hits[-1] if hits else None, repo=(ctx.inp.repo or {}).get("repo"),
+                             workstream=ctx.workstream, unit=unit)
 
 
 def _after_round(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> Optional[int]:
@@ -265,15 +261,14 @@ def _amendment(ctx: _Ctx, decision: Optional[Mapping[str, Any]], unit: Optional[
     return stamped[-1] if stamped else None
 
 
-def _repeat_due(ctx: _Ctx, unit: Optional[str], builds: Sequence[Card], decision: Optional[Mapping[str, Any]]) -> bool:
-    """Does the Build guard refuse an allowed Build of ``unit`` for a repeated defect (`early_assessment_due`)?"""
-    if len(builds) < 2:
-        return False
-    card = _current_card(ctx, unit, builds[-1])
-    links = recurrence_links(ctx.inp.tasks, ctx.inp.runs, unit=unit, repo=(ctx.inp.repo or {}).get("repo"))
-    return early_assessment_due(links,
-                                unfinished=unfinished_verify_cards(ctx.inp.tasks, unit), decision=decision,
-                                current_assessment_id=str(card["id"]) if card is not None else None)
+def _repeat_stop(ctx: _Ctx, unit: Optional[str], builds: Sequence[Card], decision: Optional[Mapping[str, Any]],
+                 card: Optional[Card]) -> Optional[str]:
+    """How the Build guard stops an allowed Build of ``unit`` for a repeated defect (`early_stop`, the newest Build's
+    assessment ``card``), else ``None``."""
+    unfinished = unfinished_verify_cards(ctx.inp.tasks, unit)
+    links = recurrence_links(ctx.inp.tasks, ctx.inp.runs, unit=unit, repo=(ctx.inp.repo or {}).get("repo")) \
+        if len(builds) >= 2 and not unfinished else []
+    return early_stop(links, unfinished=unfinished, decision=decision, current=card)
 
 
 def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], builds: Sequence[Card]
@@ -287,18 +282,21 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
     if verdict["awaiting"] in ("none", "amendment"):
         return ("stopped" if verdict["awaiting"] == "none" else "amendment"), decision, None
     newest = builds[-1]
-    if verdict["allowed"] and not _repeat_due(ctx, unit, builds, decision):
+    card = _current_card(ctx, unit, newest)
+    stop = _repeat_stop(ctx, unit, builds, decision, card) if verdict["allowed"] else None
+    if verdict["allowed"] and stop is None:
         return ("build_allowed" if decision is not None else None), decision, None
-    assessable = can_assess(newest, runs=inp.runs.get(newest["id"]),
-                            unfinished=unfinished_verify_cards(inp.tasks, unit), has_evidence=newest_round_has_evidence(inp.tasks, inp.runs, inp.receipts or (), unit=unit))
+    assessable = stop == PENDING_EPISODE or can_assess(
+        newest, runs=inp.runs.get(newest["id"]), unfinished=unfinished_verify_cards(inp.tasks, unit),
+        has_evidence=newest_round_has_evidence(inp.tasks, inp.runs, inp.receipts or (), unit=unit))
     if not assessable:
         spent_fix = decision is not None and decision["choice"] == "complete_fix" \
             and parse_retry_decision_stamp(newest.get("body")) == decision["id"]
         return ("build_allowed", decision, None) if spent_fix else ("verify", None, None)
-    card = _current_card(ctx, unit, newest)
     if card is None:
         return "not_started", None, None
-    return ("owner_decision" if assessment_awaiting(card.get("status")) == "owner_decision" else "assessment"), None, card
+    return (("owner_decision" if assessment_awaiting(card.get("status")) == "owner_decision" else "assessment"),
+            None, card)
 
 
 def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
