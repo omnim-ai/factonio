@@ -21,6 +21,8 @@ from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task  # re-export for callers
 from .kanban_subscribe import resolve_calling_session_id as resolve_calling_session_id  # re-export for callers
+from .sqlite_tx import immediate_transaction as immediate_transaction  # re-export for callers
+from .sqlite_tx import read_snapshot as read_snapshot  # re-export for callers
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import (
     PAUSE_HOLD_KEY_PREFIX,
@@ -186,23 +188,6 @@ def chunked_in_query(
         sql = sql_template.format(placeholders=",".join("?" for _ in chunk))
         rows.extend(conn.execute(sql, [*prefix_params, *chunk, *suffix_params]).fetchall())
     return rows
-
-
-@contextmanager
-def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
-    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.
-
-    Always rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op.
-    """
-    if conn is None or conn.in_transaction:
-        yield
-        return
-    conn.execute("BEGIN")
-    try:
-        yield
-    finally:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
 
 
 def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False) -> set[str]:

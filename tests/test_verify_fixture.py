@@ -127,11 +127,17 @@ class TestAdmissionPolicy(unittest.TestCase):
         p = vf.API_PREFIX
         for method, path in (("GET", "/status"), ("GET", "/cards"), ("GET", "/trail"), ("GET", "/v2/workstreams"),
                              ("GET", "/v2/workstreams/w"), ("POST", "/workstreams/w/pause"),
-                             ("POST", "/workstreams/w/resume")):
+                             ("POST", "/workstreams/w/resume"), ("GET", "/v2/resources"), ("PUT", "/v2/resources"),
+                             ("POST", "/countersign"), ("POST", "/repos/w/harness/approve"),
+                             ("POST", "/v2/trail/decisions")):
             self.assertTrue(vf.route_allowed(method, p + path), path)
         for method, path in (("POST", p + "/status"), ("GET", p + "/doctor"), ("POST", p + "/workstreams/w/done"),
                              ("POST", p + "/trail/decisions"), ("GET", p + "/v2/workstreams/w/x"), ("GET", "/docs"),
-                             ("GET", p + "/workstreams/w/pause"), ("GET", p)):
+                             ("GET", p + "/workstreams/w/pause"), ("GET", p), ("POST", p + "/v2/resources"),
+                             ("PUT", p + "/v2/resources/x"), ("GET", p + "/countersign"),
+                             ("POST", p + "/land-change"),
+                             ("POST", p + "/repos/w/harness/audit"), ("POST", p + "/repos/a/b/harness/approve"),
+                             ("GET", p + "/v2/trail/decisions"), ("POST", p + "/publish-change")):
             self.assertFalse(vf.route_allowed(method, path), path)
 
     def test_default_parent_is_the_user_cache_else_the_user_home(self):
@@ -262,9 +268,16 @@ def _header(ready: dict[str, Any]) -> str:
     return Path(ready["header_file"]).read_text(encoding="ascii").strip()
 
 
-def _call(ready: dict[str, Any], path: str, header: Optional[str] = "own", body: Any = None) -> tuple[int, Any]:
+def _call(ready: dict[str, Any], path: str, header: Optional[str] = "own", body: Any = None,
+          method: Optional[str] = None) -> tuple[int, Any]:
     chosen = _header(ready) if header == "own" else header
-    return vf.fetch(ready["base_url"], path, chosen, None if body is None else json.dumps(body).encode())
+    return vf.fetch(ready["base_url"], path, chosen, None if body is None else json.dumps(body).encode(), method)
+
+
+def _guarded_bytes(ready: dict[str, Any]) -> list[Optional[bytes]]:
+    home = Path(ready["home"])
+    paths = (home / "config.yaml", home / "plugin-data" / "factonio" / "trail.db")
+    return [path.read_bytes() if path.exists() else None for path in paths]
 
 
 def _snapshot(ready: dict[str, Any], ws: str) -> tuple[Any, ...]:
@@ -349,6 +362,7 @@ def _main_in_process(env: dict[str, str], args: list[str], during: Any = None) -
 class _SessionChecks:
     assertEqual: Any
     assertIn: Any
+    assertIsNotNone: Any
 
     def _assert_populated(self, ready: dict[str, Any], names: list[str]) -> None:
         self.assertEqual(sorted(ready["cards"]), sorted(names))
@@ -362,12 +376,31 @@ class _SessionChecks:
                              ([(ready["cards"][ws], "ready")], ["start_workstream"], False))
 
     def _assert_owner_only(self, ready: dict[str, Any], ws: str) -> None:
-        before = _snapshot(ready, ws)
+        """Every served owner-only write is the Dashboard's own 403 under the session's worker authority; the board,
+        the Decision Trail, `config.yaml` and `trail.db` stay unchanged and the read-only resources board stays 200."""
+        before, stored = _snapshot(ready, ws), _guarded_bytes(ready)
+        self.assertIsNotNone(stored[1])
+        status, board = _call(ready, "/v2/resources")
+        self.assertEqual((status, sorted(board)), (200, ["error", "items", "tab"]), board)
         for action in ("pause", "resume"):
             status, body = _call(ready, f"/workstreams/{ws}/{action}", body={"confirmed": True})
             self.assertEqual(status, 403, body)
             self.assertIn("owner-only", body["detail"])
+        for method, path, body in (
+            ("PUT", "/v2/resources", {"resources": {"browser": 1}, "confirmed": True}),
+            ("PUT", "/v2/resources", {"tab": True, "confirmed": False}),
+            ("POST", "/countersign", {"repo": ws, "confirmed": True}),
+            ("POST", f"/repos/{ws}/harness/approve", {"revoke": True, "confirmed": True}),
+            ("POST", "/v2/trail/decisions", {"kind": "override", "workstream": ws, "why": "fixture"}),
+        ):
+            with self.subTest(method=method, path=path):
+                status, reply = _call(ready, path, body=body, method=method)
+                self.assertEqual(status, 403, reply)
+                detail = reply["detail"]
+                self.assertIn("owner-only", detail if isinstance(detail, str) else detail["message"])
         self.assertEqual(_snapshot(ready, ws), before)
+        self.assertEqual(_guarded_bytes(ready), stored)
+        self.assertEqual(_call(ready, "/v2/resources"), (200, board))
 
 
 class TestInProcess(_SessionChecks, unittest.TestCase):
@@ -455,13 +488,48 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
             "/cards?workstream=w": (200, {"cards": [{"id": "t_1", "status": "ready"}]}),
             "/trail?workstream=w": (200, {"decisions": [{"decision": "start_workstream"}]}),
             "/v2/workstreams/w": (200, {"paused": False}),
+            **{path: (403, {"detail": "x is owner-only"}) for _, path, _ in vf.owner_only_writes("w")},
+            "/v2/resources": (200, {"tab": False, "error": None, "items": []}),
+            "PUT /v2/resources": (403, {"detail": {"code": "forbidden", "message": "x is owner-only"}}),
+            "/v2/trail/decisions": (403, {"detail": {"code": "forbidden", "message": "Overrides are owner-only"}}),
         }
+        self.assertEqual({(m, p) for m, p, _ in vf.owner_only_writes("w")}, {
+            ("POST", "/workstreams/w/pause"), ("POST", "/workstreams/w/resume"), ("PUT", "/v2/resources"),
+            ("POST", "/countersign"), ("POST", "/repos/w/harness/approve"), ("POST", "/v2/trail/decisions")})
+        self.assertTrue(all(vf.route_allowed(m, vf.API_PREFIX + p) for m, p, _ in vf.owner_only_writes("w")))
 
-        def fake(replies: dict[str, Any]) -> Any:
-            return lambda base, path, header=None, body=None: (401, None) if header is None else replies[path]
+        def fake(replies: dict[str, Any], write: Any = None) -> Any:
+            def reply(base: str, path: str, header: Any = None, body: Any = None, method: Any = None) -> Any:
+                if header is None:
+                    return 401, None
+                if method == "PUT" and path == "/v2/resources":
+                    return replies["PUT /v2/resources"]
+                if body is not None and write is not None:
+                    write()
+                return replies[path]
+            return reply
 
         with mock.patch.object(vf, "fetch", fake(good)):
             vf.check_ready("b", "h", cards)
+        with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as tmp:
+            guarded = Path(tmp) / "trail.db"
+            for write, needle in ((lambda: guarded.write_bytes(b"row"), "trail.db changed"),
+                                  (lambda: guarded.unlink(missing_ok=True), "trail.db changed")):
+                guarded.write_bytes(b"seed")
+                with self.subTest(needle=needle), mock.patch.object(vf, "fetch", fake(good, write)):
+                    with self.assertRaisesRegex(vf.SetupError, needle):
+                        vf.check_ready("b", "h", cards, (guarded,))
+        for path, reply, needle in (
+            ("PUT /v2/resources", (200, {"ok": True}), "PUT /v2/resources returned 200, not"),
+            ("/countersign", (404, {"detail": "Not Found"}), "POST /countersign returned 404"),
+            ("/repos/w/harness/approve", (403, {"detail": "nope"}), "harness/approve returned 403, not"),
+            ("/v2/trail/decisions", (201, {"ok": True}), "POST /v2/trail/decisions returned 201"),
+            ("/workstreams/w/pause", (200, {"ok": True}), "pause returned 200"),
+            ("/v2/resources", (404, {"detail": "Not Found"}), "GET /v2/resources returned 404"),
+        ):
+            with self.subTest(path=path), mock.patch.object(vf, "fetch", fake({**good, path: reply})):
+                with self.assertRaisesRegex(vf.SetupError, needle):
+                    vf.check_ready("b", "h", cards)
         for path, reply, needle in (
             ("/status", (200, {"ok": "yes"}), "GET /status returned 200"),
             ("/v2/workstreams", (500, None), "exactly the seeded"),
@@ -484,6 +552,8 @@ class TestSession(_SessionChecks, unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         for needle in ("--workstream verify-demo --workstream verify-second", "base_url", "header_file", "cards",
                        "curl -q --noproxy '*' -si -H \"@$H\" \"$B/status\"", "401", "403, owner-only", "--parent",
+                       "-X PUT", "$B/v2/resources", "$B/countersign", "harness/approve", "$B/v2/trail/decisions",
+                       "config.yaml", "trail.db",
                        "paused\": false", "start_workstream", "Ctrl-C", "removed", "unsafe"):
             self.assertIn(needle, res.stdout)
 

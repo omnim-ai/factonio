@@ -29,7 +29,7 @@ except ImportError:  # non-POSIX: the in-process lock alone serializes init
     fcntl = None  # type: ignore[assignment]
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.store_kanban import sqlite_idle
+from ..foundation.store_kanban import immediate_transaction, sqlite_idle
 from . import core
 
 logger = logging.getLogger(__name__)
@@ -352,14 +352,8 @@ def _writing(db_path: Optional[Path], busy_ms: int = BUSY_TIMEOUT_MS) -> Iterato
     """
     target = resolve_db_path(db_path)
     try:
-        with closing(open_summaries_rw(target, busy_ms=busy_ms)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            conn.execute("COMMIT")
+        with closing(open_summaries_rw(target, busy_ms=busy_ms)) as conn, immediate_transaction(conn):
+            yield conn
     except sqlite3.Error:
         _INITIALIZED.discard(str(target.resolve()))
         raise

@@ -30,6 +30,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 from ...config.config import PLUGIN_ID, get_root_hermes_home_path, resolve_host_resources
 from ...foundation.git_cli import inherit_descriptors
+from ...foundation.sqlite_tx import immediate_transaction
 from . import resource_slots as core
 from .host_lock import HostLockGate
 
@@ -128,17 +129,6 @@ def inherited_holds() -> dict[str, int]:
     return out
 
 
-@contextlib.contextmanager
-def _immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield conn
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-    conn.execute("COMMIT")
-
-
 def _store_exists(path: Path) -> bool:
     """``False`` only when no ``path`` exists (no holders yet); ``True`` for a regular file. Anything else at ``path``
     (a directory, symlink, socket) or a failed lookup is `ResourceStoreError`: an unusable store, never an empty one."""
@@ -165,7 +155,7 @@ def _connect() -> sqlite3.Connection:
         conn = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
         conn.row_factory = sqlite3.Row
         if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-            with _immediate(conn):
+            with immediate_transaction(conn):
                 if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                     conn.execute("DROP TABLE IF EXISTS slots")
                     conn.execute("DROP TABLE IF EXISTS requests")
@@ -184,7 +174,7 @@ def _write() -> Iterator[sqlite3.Connection]:
     """One reaped ``BEGIN IMMEDIATE`` transaction; any SQLite failure is a `ResourceStoreError`."""
     with closing(_connect()) as conn:
         try:
-            with _immediate(conn):
+            with immediate_transaction(conn):
                 _reap(conn)
                 yield conn
         except sqlite3.Error as exc:

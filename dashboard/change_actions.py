@@ -305,7 +305,7 @@ def _countersign_call(body: dict[str, Any], entry: dict[str, Any], key: Optional
 
 
 def countersign(request: Request, response: Response, payload: Any) -> Any:
-    if _config.is_worker_profile():
+    if _config.in_worker_context():
         raise validation.forbidden(_repos.COUNTERSIGN_OWNER_ONLY_ERROR)
     body = validation.require_json_object(payload)
     if "actor" in body:

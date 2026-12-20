@@ -18,7 +18,7 @@ from contextlib import closing
 from typing import Any, Iterable, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -562,6 +562,14 @@ class TestDecisionsApi(unittest.TestCase):
             _assert_v2_error(self, _post(client, {"kind": "override"}), 403, "forbidden")
             self.assertEqual(_post(client, NOTE).status_code, 201)
             self.assertEqual(_count(), 1)
+
+    def test_overrides_are_refused_from_every_worker_origin(self):
+        with isolated_hermes_home():
+            client = _client()
+            for kind in WORKER_ORIGINS:
+                with self.subTest(origin=kind), worker_origin(kind):
+                    _assert_v2_error(self, _post(client, {"kind": "override"}), 403, "forbidden")
+            self.assertEqual(_count(), 0)
 
     def test_items_carry_the_stored_phase_and_taxonomy_lists_exactly_the_accepted_phases(self):
         with isolated_hermes_home():

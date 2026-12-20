@@ -230,7 +230,7 @@ def resources_write(payload: Any) -> dict[str, Any]:
     """`PUT /v2/resources` (`repos.save_resources`) of a strictly typed body ``{resources?, tab?, confirmed}`` with
     ``resources`` or ``tab`` (no nulls, coercions or other keys): ``403`` from a worker, ``422`` on any other body or
     a refused value, ``503`` on an unreadable store or a failed settings write; refusals write nothing."""
-    if _config.is_worker_profile():
+    if _config.in_worker_context():
         raise validation.forbidden(RESOURCES_OWNER_ONLY)
     body = validation.require_json_object(payload)
     validation.reject_unknown_keys(body, RESOURCES_FIELDS)
