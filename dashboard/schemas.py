@@ -498,7 +498,7 @@ if TYPE_CHECKING:
                                            PlanDecisionResponseV2, PlanReviewDetailV2, PlanReviewSummaryV2, PlanRevisionPendingDetailV2, PlanRevisionPendingV2, RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
-    from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueReasonV2, _check_dependencies
+    from dashboard.schemas_dependencies import CiFreshnessV2, DependencyNodeV2, DependencyPlanV2, QueueReasonV2, _check_dependencies
 with open(__file__.removesuffix("schemas.py") + "schemas_dependencies.py", encoding="utf-8") as _deps: exec(compile(_deps.read(), _deps.name, "exec"))  # the same way
 
 
@@ -579,15 +579,6 @@ def _check_unit_line(status_line: str, active_seconds: Optional[int], live_ancho
     _non_negative(active_seconds, "active_seconds")
     if live_anchors_ms != sorted(live_anchors_ms) or (active_seconds is None and live_anchors_ms):
         raise ValueError("live_anchors_ms must ascend, and be empty while active_seconds is null (no clock)")
-
-
-class CiFreshnessV2(_Wire):
-    """When a refreshable remote Unit's CI was last observed and next eligible (UTC epoch ms), at the read: ``fresh``,
-    ``expired`` (age only), ``unavailable`` (a failed forge read), ``outdated`` (another HEAD or before the Build) or
-    ``missing``. ``last_ok_ms``: the last successful observation, never a failed attempt. Display only."""
-
-    state: Literal["fresh", "expired", "unavailable", "outdated", "missing"]
-    last_ok_ms: Optional[int] = Field(ge=0); refresh_at_ms: int = Field(ge=0)
 
 
 class _UnitFieldsV2(_Wire):

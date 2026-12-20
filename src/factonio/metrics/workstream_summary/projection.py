@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ...foundation.validators import WORKSTREAM_RE
-from ...foundation.vocabulary import canonical_or_legacy, contains_holdout_reference
+from ...foundation.vocabulary import canonical_or_legacy, clip_line, contains_holdout_reference
 from .core import (
     Card,
     FRAMING_PHASES,
@@ -24,7 +24,6 @@ from .core import (
     barrier_str,
     can_publish,
     chrono_key,
-    clip_line,
     compute_panels,
     is_repo_path,
     is_str_in,

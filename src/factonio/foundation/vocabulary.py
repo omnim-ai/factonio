@@ -567,6 +567,21 @@ def contains_holdout_reference(text: Any) -> bool:
     return has_holdout_reference(s)
 
 
+_ASCII_CONTROLS_TO_SPACE = {cp: " " for cp in (*range(0x20), 0x7F)}
+
+
+def clip_line(value: Any, limit: int) -> Optional[str]:
+    """One collapsed line of raw text: whitespace folded, barrier-checked, ellipsized past ``limit`` code points."""
+    if not isinstance(value, str) or contains_holdout_reference(value):
+        return None
+    if value.isascii():  # every ASCII whitespace or control character is a C0 control, DEL or the space itself
+        folded = value if value.isprintable() else value.translate(_ASCII_CONTROLS_TO_SPACE)
+    else:
+        folded = "".join(" " if ch.isspace() or unicodedata.category(ch)[0] == "C" else ch for ch in value)
+    s = (re.sub(" +", " ", folded) if "  " in folded else folded).strip()
+    return f"{s[:limit - 1].rstrip()}…" if len(s) > limit else s or None
+
+
 def canonical_or_legacy(mapping: Mapping[Any, Any], key: str, legacy_key: str, default: Any = None) -> Any:
     """``mapping[key]`` when ``key`` is present (even if malformed or ``None``), else ``mapping[legacy_key]`` for a
     historical pre-rename row, else ``default``. Presence, never truthiness, picks the key, so an explicit malformed

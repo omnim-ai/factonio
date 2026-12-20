@@ -35,6 +35,15 @@ class TestVocabulary(unittest.TestCase):
         )
         self.assertEqual(len(set(TRAIL_PHASES)), 13)
 
+    def test_clip_line_folds_barrier_checks_and_ellipsizes(self):
+        from factonio.foundation.vocabulary import clip_line
+
+        self.assertEqual((clip_line(3, 9), clip_line("see holdout/x.md", 80), clip_line(" \t ", 9)), (None, None, None))
+        self.assertEqual((clip_line("abc", 9), clip_line(" a  b\x00\nc ", 9), clip_line("é\u2003b\u200bc\u00a0d", 9)),
+                         ("abc", "a b c", "é b c d"))
+        self.assertEqual((clip_line("abcde", 5), clip_line("abc defgh", 5), clip_line("abcdefgh", 5)),
+                         ("abcde", "abc…", "abcd…"))
+
     def test_legacy_modules_re_export_the_same_objects(self):
         from factonio.arena import arena
         from factonio.config import config

@@ -712,7 +712,8 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                          ["new", "old", "none"], "a newer card never moves an existing Workstream up")
 
     def test_session_ordering_and_counts(self):
-        from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts
+        from factonio.foundation.vocabulary import clip_line
+        from factonio.metrics.workstream_summary import order_workstreams, served_line, session_counts
 
         rows = [{"workstream": t, "state": s, "created_at": at, "unresolved_attention": a, "card_count": n}
                 for t, s, at, a, n in (("b", "completed", 9.0, 0, 2), ("c", "active", 1.0, 0, 3),
