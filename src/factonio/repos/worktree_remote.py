@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from ..config.config import get_repo
+from ..foundation.validators import full_sha_or_none
 from .forge import FORGE_ERRORS, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
-from .worktree_size import full_sha
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -145,7 +145,7 @@ def finished_change_heads(full_repo: Optional[str], branches: Optional[Iterable[
     live = {pr.get("headRefName") for pr in prs if str(pr.get("state") or "").upper() not in ("MERGED", "CLOSED")}
     heads: dict[str, set[str]] = {}
     for pr in prs:
-        branch, oid = pr.get("headRefName"), full_sha(pr.get("headRefOid"))
+        branch, oid = pr.get("headRefName"), full_sha_or_none(pr.get("headRefOid"))
         finished = str(pr.get("state") or "").upper() in ("MERGED", "CLOSED") and pr.get("isCrossRepository") is False
         if finished and isinstance(branch, str) and branch and branch not in live and oid:
             heads.setdefault(branch, set()).add(oid.lower())

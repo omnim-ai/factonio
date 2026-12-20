@@ -19,14 +19,14 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from ..config.config import get_repo, list_repos
 from ..foundation.git_cli import clean_git_env, git_err, parse_status_z, run_git, run_git_ro
 from ..foundation.ports import CloseChangeReq
-from ..foundation.validators import validate_change_id, validate_full_sha
+from ..foundation.validators import full_sha_or_none, validate_change_id, validate_full_sha
 from ..foundation.vocabulary import WORKTREE_BUCKETS
 from ..harness.audit import audit_regenerable_dirs
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_identity
 from .registry import RepoNotFoundError
 from .worktree_size import (
     SIZE_MAX_ENTRIES as SIZE_MAX_ENTRIES, SIZE_MAX_SECONDS as SIZE_MAX_SECONDS, SIZE_NOTE as SIZE_NOTE, SizeReport,
-    dir_size_bytes as _dir_size_bytes, full_sha as _full_sha, human_size, logical_size as logical_size,
+    dir_size_bytes as _dir_size_bytes, human_size, logical_size as logical_size,
     match_regenerable_ignored as _match_regenerable_ignored,
 )
 from .worktree_fs import (
@@ -90,7 +90,7 @@ _MAX_LISTED_PATHS = 50
 def _size_fields(wt_path: Optional[Path], main_path: Path, head_sha: Optional[str]) -> dict[str, Any]:
     """The audit's logical size columns of ``wt_path`` (``None``: a missing worktree, zero bytes), classified with the
     ``regenerable_dirs`` of its committed manifest at ``head_sha``."""
-    report, sha = SizeReport(0, 0, True), _full_sha(head_sha)
+    report, sha = SizeReport(0, 0, True), full_sha_or_none(head_sha)
     if wt_path is not None:
         report = _dir_size_bytes(wt_path, _manifest_regenerable_dirs(main_path, sha) if sha else [])
     total = report.local + report.regenerable

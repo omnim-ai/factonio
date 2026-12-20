@@ -19,6 +19,7 @@ from ...foundation.ports import (
     ChangeCheck,
     ChangeCreatedError,
     ChangeId,
+    ChangeMerge,
     ChangeState,
     ChangeSummary,
     CloseChangeReq,
@@ -42,6 +43,7 @@ from ...foundation.validators import (
     require_clean_str,
     validate_branch_field,
     validate_change_id,
+    full_sha_or_none,
     validate_full_sha,
 )
 from ...foundation.vocabulary import duration_or_none
@@ -165,6 +167,22 @@ def _listed_mr(mr: Mapping[str, Any]) -> ChangeSummary:
                    is_cross_repository=_mr_cross_project(mr))
 
 
+def merge_from_mr(mr: Mapping[str, Any]) -> ChangeMerge:
+    """A `ChangeMerge` from one merge request: the commit the merge put on the target branch is its
+    ``merge_commit_sha``, else its ``squash_commit_sha`` (never the source ``sha``: a fast-forward attests none)."""
+    state = _MR_STATES.get(text_field(mr, "state"))
+    if state is None:
+        raise ForgeError(f"glab api returned an unknown merge request state {mr.get('state')!r}")
+    merged = state == "merged"
+    landed = full_sha_or_none(mr.get("merge_commit_sha")) or full_sha_or_none(mr.get("squash_commit_sha"))
+    summary = _mr_summary(mr)
+    return ChangeMerge(
+        change_id=summary.change_id, state=state, head_branch=summary.head_branch, base_branch=summary.base_branch,
+        head_sha=full_sha_or_none(mr.get("sha")) or "", merged_at=(text_field(mr, "merged_at") or None) if merged
+        else None, merge_sha=landed if merged else None, is_cross_repository=_mr_cross_project(mr), url=summary.url,
+    )
+
+
 def _mr_cross_project(mr: Mapping[str, Any]) -> bool:
     """Fail closed: cross-project (a fork) unless source and target project ids are the same positive integer."""
     ids = [mr.get(key) for key in ("source_project_id", "target_project_id")]
@@ -286,6 +304,13 @@ class GitLabForgeAdapter:
             is_cross_repository=_mr_cross_project(mr),
         )
 
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+        iid = self._iid(change_id)
+        found = merge_from_mr(self._mr(repo, iid))
+        if found.change_id != iid:
+            raise ForgeError(f"glab api returned !{found.change_id}, not !{iid}")
+        return found
+
     def _had_previous_passing_ci(self, repo: RepoIdentity, iid: int, head_sha: str) -> bool:
         """The advisory flake signal; an unreadable pipelines list degrades to ``False`` instead of failing."""
         try:
@@ -390,7 +415,8 @@ class GitLabForgeAdapter:
             return land_refusal(req, iid, f"!{iid} was merged at {after.get('sha')}, not the requested {sha}", url)
         landed = text_field(after, "merge_commit_sha") or text_field(after, "squash_commit_sha") or sha
         return LandResult(ok=True, change_id=iid, method=req.method, merged=True, landed_sha=landed.lower(), url=url,
-                          error=None if failure is None else f"merged, but {failure}")
+                          error=None if failure is None else f"merged, but {failure}",
+                          merged_at=text_field(after, "merged_at") or None)
 
     def close_change(self, req: CloseChangeReq) -> CloseChangeResult:
         try:
