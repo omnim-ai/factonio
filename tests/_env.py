@@ -17,9 +17,12 @@ from typing import Any, Iterator
 from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-# `config.yaml` enabling the Factonio plugin. A loaded CI runner can overrun Hermes's 10 s default per-plugin load
-# deadline, which skips the plugin (no tools, no hooks); the host's maximum keeps the deadline-bounded load path.
-PLUGIN_CONFIG = "plugins:\n  enabled:\n    - factonio\n  load_timeout_seconds: 600\n"
+# `config.yaml` enabling the Factonio plugin under the host's default per-plugin load deadline (10 s), so the
+# clean-load test still fails on a slow plugin load.
+PLUGIN_CONFIG = "plugins:\n  enabled:\n    - factonio\n"
+# Behavior-test fixtures only (owner decision d_11e29d4bb344): a loaded CI runner can overrun the 10 s deadline,
+# which skips the plugin (no tools, no hooks); the host's maximum keeps the deadline-bounded load path.
+BEHAVIOR_PLUGIN_CONFIG = PLUGIN_CONFIG + "  load_timeout_seconds: 600\n"
 
 
 def _is_within(path: Path, root: Path) -> bool:
