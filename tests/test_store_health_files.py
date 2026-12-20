@@ -4,6 +4,7 @@ sidecar fail closed without opening, repairing or re-permissioning anything; abs
 from __future__ import annotations
 
 import contextlib
+import errno
 import itertools
 import os
 import shutil
@@ -50,6 +51,25 @@ def _replaced(p: Path) -> Iterator[None]:
             yield
     finally:
         shutil.move(saved, p)
+
+
+@contextlib.contextmanager
+def _reinspection_fails(sidecar: Path, failure: int) -> Iterator[None]:
+    """``sidecar`` exists but fails its access check, and every later ``lstat`` of it fails with ``failure``."""
+    real_lstat, real_access, seen = os.lstat, os.access, [0]
+
+    def inspect(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if Path(p) == sidecar:
+            seen[0] += 1
+            if seen[0] > 1:
+                raise (FileNotFoundError if failure == errno.ENOENT else OSError)(failure, os.strerror(failure))
+        return real_lstat(p, *args, **kwargs)
+
+    def access(p: Any, mode: int, *args: Any, **kwargs: Any) -> bool:
+        return False if Path(p) == sidecar else real_access(p, mode, *args, **kwargs)
+
+    with mock.patch("os.lstat", side_effect=inspect), mock.patch("os.access", side_effect=access):
+        yield
 
 
 def _fifo(p: Path) -> None:
@@ -169,6 +189,24 @@ class TestStoreHealthFiles(unittest.TestCase):
                         problem = check()
                     self.assertIn(f"{sidecar.name} {why}", str(problem))
                     self.assertEqual(self._snapshot(path), before)
+
+    def test_a_sidecar_whose_reinspection_fails_is_refused_and_only_a_confirmed_removal_counts_as_absent(self) -> None:
+        with self._stores() as stores:
+            for (name, (path, check)), end, failure in itertools.product(
+                    stores.items(), ("-wal", "-shm", "-journal"), (errno.EACCES, errno.EIO, errno.ENOENT)):
+                sidecar = Path(f"{path}{end}")
+                with self.subTest(store=name, sidecar=end, failure=errno.errorcode[failure]), _removed(sidecar):
+                    sidecar.write_bytes(b"")
+                    before = self._snapshot(path)
+                    with _no_raw_open(), _reinspection_fails(sidecar, failure):
+                        problem = check()
+                    if failure != errno.ENOENT:
+                        self.assertIn(f"unreadable ({os.strerror(failure)})", str(problem))
+                        self.assertEqual(self._snapshot(path), before)
+                        continue
+                    self.assertIsNone(problem)  # SQLite then owns the sidecars: it may remove or recreate them
+                    for extra in set(self._snapshot(path)) - set(before):
+                        (path.parent / extra).unlink()
 
     def test_unreadable_unwritable_store_or_directory_is_refused_and_keeps_its_permissions(self) -> None:
         if os.geteuid() == 0:
