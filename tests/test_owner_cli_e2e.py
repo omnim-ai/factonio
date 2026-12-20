@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _make_repo
+from tests._harness_fixtures import _commit_all, _git, _make_repo
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -321,7 +321,7 @@ class TestOwnerContextCli(unittest.TestCase):
 
             code, res = h.run("harness", "approve", h.slug)
             self.assertEqual((code, res["ok"], res["approved"]), (0, True, True), res)
-            self.assertEqual(h.approvals()[res["approval_key"]]["digest"], res["approved_digest"])
+            self.assertEqual([g["digest"] for g in h.approvals()[res["approval_key"]]["grants"]], [res["approved_digest"]])
 
             code, setup = h.run("harness", "setup", str(h.repo))
             self.assertEqual((code, setup["ok"], setup["setup"]["status"]), (0, True, "pass"), setup)
@@ -369,6 +369,31 @@ class TestOwnerContextCli(unittest.TestCase):
             self.assertEqual(snapshots, [])
             self.assertEqual(sealed["status"] == "miss_sealed", any(kind == "deps" for kind, _ in removed))
 
+
+    def test_multi_digest_owner_cli_main_and_pr_grants_coexist_across_processes(self) -> None:
+        with _hermes() as h:
+            main = _git(h.repo, "rev-parse", "HEAD")
+            path = h.repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["hooks"].append({"name": "pr", "kind": "static_check", "command": "true "})
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            pr = _commit_all(h.repo, "PR changes a hook")
+            _git(h.repo, "checkout", "-q", "--detach", main)
+            code, first = h.run("harness", "approve", h.slug)
+            self.assertEqual((code, first["approval_change"], first["previous_digest"]), (0, "added", None), first)
+            code, second = h.run("harness", "approve", h.slug, "--ref", pr)
+            both = sorted([first["digest"], second["digest"]])
+            self.assertEqual((code, second["approval_change"], second["commit"], second["approved_digests"]),
+                             (0, "added", pr, both), second)
+            self.assertEqual(_git(h.repo, "rev-parse", "HEAD"), main)
+            code, check = h.run("harness", "check", h.slug, "--run-hooks")
+            self.assertEqual((code, check["hook_results"]["ran"]), (0, 1), check)  # main still runs
+            code, revoked = h.run("harness", "approve", h.slug, "--revoke")
+            self.assertEqual((code, revoked["approval_change"], revoked["revoked_digests"]), (0, "revoked", both))
+            code, check = h.run("harness", "check", h.slug, "--run-hooks")
+            self.assertEqual((code, check["hook_results"]), (1, None), check)
+            code, again = h.run("harness", "approve", h.slug, "--revoke")
+            self.assertEqual((code, again["approval_change"], again["revoked_digests"]), (0, "unchanged", []))
 
     def test_pause_holds_and_resume_releases_once_across_processes(self) -> None:
         with _hermes() as h:

@@ -4,8 +4,9 @@
 Run from the checkout under review. Each run creates a private Hermes home under an existing safe parent, initializes
 its `kanban.db` and `trail.db`, records a `start_workstream` decision and one ready Build Card per Workstream through
 Factonio's own Card creation gate, and serves this checkout's Dashboard API router on IPv4 loopback behind a fresh
-per-run bearer header. The worker identity, ancestry checks and delegation fence stay in force: reads succeed and
-owner-only actions (pause, resume) return the Dashboard's own 403. Nothing is copied from, or written to, a real Hermes
+per-run bearer header. The worker identity, ancestry checks and delegation fence stay in force: reads (status, Cards,
+trail, Workstreams, the Inbox and its items) succeed, Inbox actions are not served (404), and owner-only actions
+(pause, resume) return the Dashboard's own 403. Nothing is copied from, or written to, a real Hermes
 home; Ctrl-C or SIGTERM stops the listener and removes this run's files.
 """
 
@@ -49,6 +50,7 @@ ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"/cards")),
     ("GET", re.compile(r"/trail")),
     ("GET", re.compile(r"/v2/workstreams(?:/[^/]+)?")),
+    ("GET", re.compile(r"/v2/inbox(?:/[^/]+)?")),
     ("POST", re.compile(r"/workstreams/[^/]+/(?:pause|resume)")),
 )
 
@@ -65,6 +67,8 @@ example (two terminals; `--json` needs curl >= 7.82):
   curl -q --noproxy '*' -si -H "@$H" "$B/trail?workstream=$W"     # 200, its start_workstream in "decisions"
   curl -q --noproxy '*' -si -H "@$H" "$B/v2/workstreams/$W"       # 200, "paused": false
   curl -q --noproxy '*' -si -H "@$H" "$B/v2/workstreams"          # 200, lists every seeded Workstream
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/inbox?scope=global"   # 200, "items" (empty until a Card needs you), "summary"
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/inbox/<item id>"      # 200 for an open item's "id" (404 once closed)
   curl -q --noproxy '*' -si -H "@$H" --json '{"confirmed":true}' "$B/workstreams/$W/pause"   # 403, owner-only
   (the same POST to .../resume is 403 too; repeat the reads: nothing changed)
   Ctrl-C (or kill -TERM <pid>) stops the session: the listener closes and the home and header file are removed.

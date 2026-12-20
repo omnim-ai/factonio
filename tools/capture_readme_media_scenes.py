@@ -52,7 +52,7 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, insightsScene, interventionScene, laneScene, qaOverflow, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, ciFreshnessScene, insightsScene, interventionScene, laneScene, qaOverflow, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
@@ -68,8 +68,10 @@ DASHBOARD_HTML = f"""<!doctype html>
     // (`insightsScene`). Requests: `window.__harnessRequests`.
     // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|decide|older|all` opens the Retry assessment Unit in the
     // Inspector (`retryLimitScene`); the owner scene's `POST /retry-decision` succeeds once, then serves the decision.
-    const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard');
+    const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard') ?? ciFreshnessScene(qs.get('scene'), 'dashboard');
     const deps = workDepsScene(qs.get('scene'));
+    // `?scene=ci-freshness`: Unit #7's CI freshly pending; a due scoped `POST /v2/refresh` yields unavailable, the next
+    // passing CI (`ciFreshnessScene`), in the Inspector at its Merge Gate.
     const lanes = cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
@@ -205,7 +207,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, cardsScene, dependenciesScene, dependenciesQa, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -236,7 +238,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     const verify = verifyScene(qs.get('scene'));
     const cards = interventionScene(qs.get('scene'), 'sidebar', qs.get('check') ?? undefined);
     const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
-    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene'));
+    // `?scene=ci-freshness` expands Unit #7 with freshly pending CI that only due scoped refreshes advance (`ciFreshnessScene`).
+    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene'));
     const deps = dependenciesScene(qs.get('scene'));
     const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{

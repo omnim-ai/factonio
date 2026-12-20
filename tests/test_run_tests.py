@@ -187,6 +187,12 @@ def _cases(name: str, n: int) -> str:
     )
 
 
+def _stale_duration_entries(table: dict[str, float], targets: list[str], modules: list[str]) -> list[str]:
+    """Duration entries naming no planned target; only an absent ``_PENDING_MODULES`` module's entries are excused."""
+    absent = rt._PENDING_MODULES - set(modules)
+    return sorted(t for t in set(table) - set(targets) if ".".join(t.split(".")[:2]) not in absent)
+
+
 class TestClassLevelExpansion(unittest.TestCase):
     def _repo(self, tmp: str) -> Path:
         root = Path(tmp) / "checkout-not-named-factonio"
@@ -275,6 +281,42 @@ class TestClassLevelExpansion(unittest.TestCase):
             suite.assert_called_once()
             self.assertEqual(sorted(suite.call_args.args[1]), sorted(mods))
 
+    def test_listed_classes_split_per_method_exactly_and_otherwise_stay_whole(self):
+        classes = frozenset({"tests.test_multi.Big", "tests.test_solo.Solo", "tests.test_multi.Gone"})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_EXPAND_MODULES", self._EXPANDABLE), \
+                mock.patch.object(rt, "_EXPAND_CLASSES", classes):
+            root = self._repo(tmp)
+            # A runTest-only class loads 1 test but names no test_* method, so its split is not provably exact.
+            _write_module(root / "tests", "test_solo", "import unittest\n" + _cases("Pair", 2)
+                          + "class Solo(unittest.TestCase):\n    def runTest(self):\n        pass\n")
+            mods = ["tests.test_multi", "tests.test_solo"]
+            for strict in (False, True):
+                targets, counts = rt.expand_targets(root, mods, strict=strict,
+                                                    split=self._EXPANDABLE | {"tests.test_solo"})
+                self.assertEqual(targets, ["tests.test_multi.Big.test_0", "tests.test_multi.Big.test_1",
+                                           "tests.test_multi.Big.test_2", "tests.test_multi.Other",
+                                           "tests.test_multi.Small", "tests.test_solo.Pair", "tests.test_solo.Solo"])
+                self.assertEqual(sum(counts.values()), 9)
+            code, split, _ = rt.run_suite(root, targets, workers=3)
+            _, whole, _ = rt.run_suite(root, mods, workers=2)
+            self.assertEqual(code, 0)
+            self.assertEqual(sum(r.tests_ran for r in split), sum(r.tests_ran for r in whole))
+
+    def test_stale_duration_entries_flag_renamed_classes_and_methods_unless_the_module_is_pending_and_absent(self):
+        targets = ["tests.test_multi.Big.test_0", "tests.test_multi.Small", "tests.test_plain"]
+        table = dict.fromkeys(targets + ["tests.test_multi.Big", "tests.test_multi.Big.test_renamed",
+                                         "tests.test_multi.Removed", "tests.test_new.A.test_x", "tests.test_new.B"], 1.0)
+        stale = ["tests.test_multi.Big", "tests.test_multi.Big.test_renamed", "tests.test_multi.Removed"]
+        modules = ["tests.test_multi", "tests.test_plain"]
+        with mock.patch.object(rt, "_PENDING_MODULES", frozenset({"tests.test_multi", "tests.test_new"})):
+            self.assertEqual(_stale_duration_entries(table, targets, modules), stale)
+            # Once the pending module exists, its entries must name real targets too.
+            self.assertEqual(_stale_duration_entries(table, targets, [*modules, "tests.test_new"]),
+                             [*stale, "tests.test_new.A.test_x", "tests.test_new.B"])
+        with mock.patch.object(rt, "_PENDING_MODULES", frozenset()):
+            self.assertEqual(_stale_duration_entries(table, targets, modules),
+                             [*stale, "tests.test_new.A.test_x", "tests.test_new.B"])
+
     def test_parse_expansion_rejects_malformed_payloads(self):
         mod = "tests.test_m"
         good = {mod: [["tests.test_m.A", 2]]}
@@ -289,12 +331,21 @@ class TestClassLevelExpansion(unittest.TestCase):
     def test_real_oversized_modules_expand_and_the_duration_table_names_real_targets(self):
         modules = rt.discover_modules(ROOT)
         targets, counts = rt.expand_targets(ROOT, modules)
-        self.assertTrue(rt._EXPAND_MODULES <= set(modules))
+        # Only a named pending module may be absent, and then only its own duration entries are excused.
+        self.assertTrue(rt._PENDING_MODULES <= rt._EXPAND_MODULES)
+        absent = rt._PENDING_MODULES - set(modules)
+        self.assertTrue(rt._EXPAND_MODULES - absent <= set(modules))
         self.assertFalse(rt._EXPAND_MODULES & set(targets), "an oversized module silently fell back")
-        self.assertEqual(set(counts), {t for t in targets if t.rsplit(".", 1)[0] in rt._EXPAND_MODULES})
+        self.assertEqual(set(counts), {t for t in targets if ".".join(t.split(".")[:2]) in rt._EXPAND_MODULES})
         self.assertEqual(len(targets), len(set(targets)))
-        table = rt.load_durations()
-        self.assertEqual(sorted(set(table) - set(targets)), [], "stale test_durations.json entries")
+        # Every listed class of a split module is split per method: none stays whole, none is renamed away.
+        for cls in rt._EXPAND_CLASSES:
+            if ".".join(cls.split(".")[:2]) in set(rt._EXPAND_MODULES) - absent:
+                self.assertNotIn(cls, targets, "a method-split class silently fell back")
+                self.assertTrue([t for t in targets if t.startswith(cls + ".")], f"{cls} names no class")
+        full_table = rt.load_durations()
+        self.assertEqual(_stale_duration_entries(full_table, targets, modules), [], "stale test_durations.json entries")
+        table = {t: s for t, s in full_table.items() if ".".join(t.split(".")[:2]) not in absent}
         # Every split dogfood class is measured, and no target needs more than half the 900 s CI shard job timeout.
         dogfood = [t for t in targets if t.startswith("tests.test_journey_dogfood.")]
         self.assertGreater(len(dogfood), 1)

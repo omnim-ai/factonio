@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from capture_readme_media_cards import CARDS_SCENE_JS
+from capture_readme_media_ci_freshness import CI_FRESHNESS_SCENE_JS
 from capture_readme_media_dependencies import DEPENDENCIES_SCENE_JS
 from capture_readme_media_insights import INSIGHTS_SCENES_JS
 from capture_readme_media_interventions import INTERVENTION_SCENES_JS
@@ -361,10 +362,12 @@ const inh = (field) => ({ ...field, value: null, inherited: field.effective });
 const own = (value, field) => ({ value, inherited: field.effective, effective: value, source: 'repo' });
 const bad = (value, field) => ({ value, inherited: field.effective, effective: field.effective, source: 'invalid' });
 const V2_REPO_INHERIT = Object.fromEntries(Object.entries(V2_POLICY_DEFAULTS).map(([k, f]) => [k, inh(f)]));
-const V2_DIGEST = 'a3f9c2d17e5b40c8916f2a7d3e0b5c4f';
+const V2_DIGEST = 'a3f9c2d17e5b40c8916f2a7d3e0b5c4f8e1d2c3b4a5968778695a4b3c2d1e0f9';
+const V2_APPROVED = 'feedbeef00c0ffee5d1c3b2a49f8e7d6c5b4a3928170f6e5d4c3b2a1908f7e6d';
+const V2_APPROVED_PR = '7c2e9b41d0a8f6e3c5b7d9a1e2f4c6b8d0a2e4f6c8b1d3f5a7c9e0b2d4f6a8c1';
 const harnessAction = (slug, o) => v2Action({ endpoint: `/repos/${slug}/harness/approve`, ...o });
 const V2_HARNESS_OK = {
-  present: true, approved: true, reason: null, live_digest: 'feedbeef00c0ffee', approved_digest: 'feedbeef00c0ffee', approved_at: '2026-12-02T10:00:00Z',
+  present: true, approved: true, reason: null, live_digest: V2_APPROVED, approved_digest: V2_APPROVED, approved_digests: [V2_APPROVED], approved_at: '2026-12-02T10:00:00Z',
   approved_by: 'tozes', commands: ['bun test', 'bunx tsc --noEmit', 'bunx oxlint .'], added_commands: [], removed_commands: [], actions: [],
 };
 export const V2_REPOS = {
@@ -374,12 +377,12 @@ export const V2_REPOS = {
     ...V2_REPO_INHERIT, merge_policy: own('auto', V2_POLICY_DEFAULTS.merge_policy), models: {},
     harness: {
       present: true, approved: false, reason: 'the live .factonio/ commands differ from the approved digest', live_digest: V2_DIGEST,
-      approved_digest: 'feedbeef00c0ffee', approved_at: '2026-12-07T09:30:00Z', approved_by: 'tozes',
+      approved_digest: V2_APPROVED, approved_digests: [V2_APPROVED_PR, V2_APPROVED], approved_at: '2026-12-07T09:30:00Z', approved_by: 'tozes',
       commands: ['python3 tools/run_tests.py', 'uvx ruff check .', 'bun run desktop:test', 'bun run desktop:mutation'],
       added_commands: ['bun run desktop:mutation'], removed_commands: ['node --check desktop/plugin.js'],
       actions: [
         harnessAction(V2_REPO, { kind: 'approve_harness', label: 'Approve harness', consequence_label: `Approves the reviewed .factonio/ command digest ${V2_DIGEST.slice(0, 12)} of ${V2_REPO} for Mechanical Verification.`, pins: { expected_digest: V2_DIGEST }, confirmation: 'hold_or_sha' }),
-        harnessAction(V2_REPO, { kind: 'revoke_harness', label: 'Revoke harness approval', consequence_label: `Revokes the harness approval of ${V2_REPO}; Mechanical Verification stops until it is re-approved.`, pins: { revoke: true } }),
+        harnessAction(V2_REPO, { kind: 'revoke_harness', label: 'Revoke harness approval', consequence_label: `Revokes every harness approval of ${V2_REPO} (all approved digests, not only the live one); Mechanical Verification stops until a digest is approved again.`, pins: { revoke: true } }),
       ],
     },
   }, {
@@ -794,8 +797,12 @@ const KIND_REASON = { land_change: 'Merge Gate ready: land #352', approve_design
 const fixtureLandable = (u) => u.landable ?? u.merge_gate?.ready_to_land ?? u.need?.kind === 'land_change';
 const fixtureMergeState = (u, merged, change) => merged ? 'merged' : !change ? 'not_started' : u.spine[2] !== 'pass' ? 'held'
   : u.spine[3] === 'running' ? 'checking' : fixtureLandable(u) ? 'ready' : 'held';
+/** A current server's `ci_freshness` of a fixture unit: an open numbered remote Change observed fresh for the whole
+ * capture (a day), else none (local, merged or closed work has no automatic target). */
+const fixtureFreshness = (u) => (u.change && ['github', 'gitlab'].includes(u.change.forge) && typeof u.change.change_id === 'number'
+  && u.change.state === 'open' && u.state !== 'merged' ? { state: 'fresh', last_ok_ms: u.merge_gate?.snapshot_ms ?? V2_NOW, refresh_at_ms: V2_NOW + 86400000 } : null);
 const servedUnit = (fixture) => {
-  if ('merge_state' in fixture) return fixture;
+  if ('merge_state' in fixture) return 'ci_freshness' in fixture || fixture.older_backend ? fixture : { ...fixture, ci_freshness: fixtureFreshness(fixture) };
   const { landable: _landable, older_backend: older, ...u } = fixture;
   if (older) return u;
   const merged = u.state === 'merged' || u.change?.state === 'merged';
@@ -809,6 +816,7 @@ const servedUnit = (fixture) => {
   const activity = merged ? 'merged' : u.need || ['human', 'needs_input'].includes(u.state) ? 'needs_you'
     : STATE_ACTIVITY[u.state] ?? (change?.state === 'closed' ? 'closed' : 'waiting');
   return { ...u, spine: [...u.spine.slice(0, 3), last], badge, tone: merged ? 'ok' : u.tone === 'ok' ? 'info' : u.tone, change, merge_state, activity,
+    ci_freshness: 'ci_freshness' in u ? u.ci_freshness : fixtureFreshness({ ...u, change }),
     ...(u.stage_flow ? { stage_flow: u.stage_flow.map((s, i) => (i === 3 ? { ...s, status: last, ...(last === 'pending' ? { ended_ms: null } : {}) } : s)) } : {}),
     ...(u.merge_gate ? { merge_gate: { ...u.merge_gate, state: merged ? 'pass' : u.merge_gate.state === 'pass' ? 'pending' : u.merge_gate.state } } : {}) };
 };
@@ -940,4 +948,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS

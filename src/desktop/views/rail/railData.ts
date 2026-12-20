@@ -56,11 +56,21 @@ const spineStatus = (u: Pick<UnitSummaryV2, 'spine'>, stage: string): string | u
   return Array.isArray(u.spine) && i >= 0 && i < u.spine.length ? servedCode(u.spine[i]) : undefined
 }
 
-/** `[override key status, default open]` of a stage detail: its served list `spine` status (the same status the list
- * reconciles against), else the detail's own. */
-export const stageOpenRule = (u: Pick<UnitSummaryV2, 'spine'>, stage: string, detailStatus: unknown) => {
+type StageUnit = Pick<UnitSummaryV2, 'spine' | 'change'>
+
+/** A stage override's key: its served status, but the Merge Gate's served Change revision (`head:<sha>`) when there
+ * is one, so a choice holds through routine CI rechecks of that revision (running, pending, fail, pass) and a new
+ * revision restores the default. */
+const stageKey = (u: StageUnit, stage: string, status: string): string => {
+  const head = stage === 'merge_gate' ? u.change?.head_sha : null
+  return typeof head === 'string' && head !== '' ? `head:${head}` : status
+}
+
+/** `[override key, default open]` of a stage detail: the default from its served list `spine` status (the same status
+ * the list reconciles against), else the detail's own; the key per `stageKey`. */
+export const stageOpenRule = (u: StageUnit, stage: string, detailStatus: unknown) => {
   const status = spineStatus(u, stage) ?? servedCode(detailStatus)
-  return [status, OPEN_STAGE_STATUSES.has(status)] as const
+  return [stageKey(u, stage, status), OPEN_STAGE_STATUSES.has(status)] as const
 }
 
 /**
@@ -76,7 +86,7 @@ export function reconcileDisclosure(open: Pick<Disclosure, 'observe'>, data: Wor
       open.observe(id, unitOpenRule(u)[0])
       for (const code of SPINE_STAGES) {
         const status = spineStatus(u, code)
-        if (status !== undefined) open.observe(stageId(id, code), status)
+        if (status !== undefined) open.observe(stageId(id, code), stageKey(u, code, status))
       }
     }
   }
