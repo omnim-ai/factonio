@@ -7,6 +7,7 @@ workstream snapshots and the coverage cards. The memo is a plain dict owned by o
 
 from __future__ import annotations
 
+import re
 from functools import partial
 from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 
@@ -17,6 +18,9 @@ from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_S
 from .workstream_summary.core import barrier_str
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
+# `orchestrator.build.stack_sections`'s ``- Stack parent Change: `owner/repo#N` `` (the same `#` on every forge).
+_STACK_PARENT_PREFIX = "- Stack parent Change:"
+_STACK_PARENT_RE = re.compile(r"- Stack parent Change: `([^`\s#]+)#([1-9][0-9]{0,9})`[ \t]*")
 # ``(kind, card or run id)`` -> parse result of one read.
 CardMemo = dict[tuple[str, Any], Any]
 
@@ -39,10 +43,15 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
     return header if body.startswith(header) else None
 
 
-def header_stamps(header: str) -> dict[str, Optional[str]]:
-    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``) and its one ``- Repository:`` stamp
-    (``repo_stamp``; none or several: ``None``)."""
-    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE)}
+def header_stamps(header: str) -> dict[str, Any]:
+    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``), its one ``- Repository:`` stamp
+    (``repo_stamp``; none or several: ``None``) and its one valid ``- Stack parent Change:`` stamp (``stack_parent``
+    ``{repo, number}``; none, several, malformed or barrier-tainted: ``None``)."""
+    lines = [line for line in header.split("\n") if line.startswith(_STACK_PARENT_PREFIX)]
+    stack = _STACK_PARENT_RE.fullmatch(lines[0]) if len(lines) == 1 else None
+    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE),
+            "stack_parent": {"repo": stack.group(1), "number": int(stack.group(2))}
+            if stack is not None and barrier_str(stack.group(1)) else None}
 
 
 def _stamped_once(header: str, *patterns: Pattern[str]) -> Optional[str]:

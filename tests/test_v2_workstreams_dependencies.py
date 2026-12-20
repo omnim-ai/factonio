@@ -426,7 +426,7 @@ class TestRoutes(unittest.TestCase):
             self.assertEqual(plan["outside_unit_keys"], [])
             reasons = {u["key"]: u["queue_reason"] for u in detail["units"]}
             self.assertEqual(reasons[plan["nodes"][1]["unit_key"]],
-                             {"kind": "upstream_unit", "sentence": ONE, "on": [plan["nodes"][0]["unit_key"]]})
+                             {"kind": "upstream_unit", "sentence": ONE, "on": [plan["nodes"][0]["unit_key"]], "parent": None})
             self.assertEqual(reasons[plan["nodes"][2]["unit_key"]]["kind"], "verify_not_started")
             other_summary, other = _both(client, "ws-other")
             _agree(self, other_summary, other)
@@ -527,7 +527,7 @@ class TestRoutes(unittest.TestCase):
                 summary, detail = _both(_client()[1], "ws-q")
                 _agree(self, summary, detail)
                 self.assertEqual({u["key"]: u["queue_reason"] for u in detail["units"]},
-                                 {"pr:acme/api#1": {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#2"]},
+                                 {"pr:acme/api#1": {"kind": "upstream_unit", "sentence": ONE, "on": ["pr:acme/api#2"], "parent": None},
                                   "pr:acme/api#2": None})
 
     def test_unsafe_inputs_are_absent(self):

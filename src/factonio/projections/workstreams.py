@@ -47,8 +47,7 @@ from ..metrics.workstream_summary import (
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..trail import receipt_history_from_trail
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, store, taxonomy
-from . import unit_history
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, stack_reads, store, taxonomy, unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .workstream_reads import load_retry_inputs, load_runs as _runs, start_whys as _start_whys
@@ -481,7 +480,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
-    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items, "ci_freshness": ci_freshness.index(unit_rows, facts)}
+    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items, "ci_freshness": ci_freshness.index(unit_rows, facts),
+                    "stack_parent": dependencies.stack_candidates(detail["units"], unit_rows, rounds, facts.stack_targets, facts.stack_gates)}
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
@@ -742,11 +742,11 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     humans = ledger.human_counts_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
         ws, {}).get("repo"), policies) for ws in names})
-    out = {}
+    out, (stack, stack_gates, stack_reads_of) = {}, stack_reads.gather(by_ws, result, gates, registry)
     for ws in names:
         mine = by_ws.get(ws, [])
-        if reads is not None:
-            reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(mine, ws, keys.get(ws)))
+        if reads is not None:  # parent-only targets: read, never refreshed (`open_gate_targets`)
+            reads[ws] = (tuple([*gates.get(ws, ()), *stack_reads_of.get(ws, ())]), metrics.summary_read_set(mine, ws, keys.get(ws)))
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
@@ -756,7 +756,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                                                    index=index)
             if reviewed is not None:
                 reviewed[ws] = done
-            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0]))
+            out[ws] = project_view(replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stack_targets=stack.get(ws, {}), stack_gates=stack_gates.get(ws, [])))
     return out
 
 

@@ -195,6 +195,8 @@ class WorkstreamFacts:
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
+    stack_targets: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `stack_reads.gather`: display only
+    stack_gates: Sequence[Mapping[str, Any]] = ()  # their stored gate observations (`stack_reads.gather`)
 
     @cached_property
     def evidence(self) -> UnitEvidence:

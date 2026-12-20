@@ -363,6 +363,37 @@ def open_gate_targets(entry: Mapping[str, Any], targets: Iterable[Mapping[str, A
     return [{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged} for t in targets]
 
 
+def stack_parent_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build Card id -> the `change_gate_targets` target (plus its registry ``entry`` key) of its header's stack parent
+    Change (`card_memo.header_stamps` ``stack_parent``): only when the stamp and the Build's own ``- Repository:``
+    stamp name the same one registered GitHub / GitLab repository (none or several: ambiguous) and the parent is not
+    the Build's own Change. Pure: the stamp is the only proof; branch names, mentions and plan edges never are."""
+    owners: dict[str, list[str]] = {}
+    for key, info in repos.items():
+        if isinstance(info, Mapping) and isinstance(info.get("repo"), str) and not is_local_only_entry(info):
+            owners.setdefault(info["repo"].strip().lower(), []).append(str(key))
+    out: dict[str, dict[str, Any]] = {}
+    for card in cards:
+        stamp, own = card.get("stack_parent"), card.get("repo_stamp")
+        if card.get("phase") != "build" or not isinstance(stamp, Mapping) or not isinstance(own, str):
+            continue
+        keys, number = owners.get(str(stamp.get("repo")).strip().lower(), []), positive_int(stamp.get("number"))
+        info = repos[keys[0]] if len(keys) == 1 and owners.get(own.strip().lower()) == keys else None
+        try:
+            forge = resolve_repo_forge_id(info) if number is not None and info is not None else None
+        except ValueError:
+            forge = None
+        if forge not in _GATE_FORGES or info is None:
+            continue
+        slug, full, pr = str(info.get("slug") or keys[0]), info["repo"].strip(), card.get("pr")
+        if isinstance(pr, Mapping) and positive_int(pr.get("number")) == number \
+                and str(pr.get("repo") or "").strip().lower() in (full.lower(), slug.lower()):
+            continue  # a self-link proves nothing
+        out[str(card.get("id"))] = {"forge": forge, "repo": full, "repo_slug": slug, "change_id": number,
+                                    "head_sha": None, "entry": keys[0]}
+    return out
+
+
 def registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
     """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``(None, None)`` when the
     registry is unreadable (an absent ``repos.json`` reads as ``{}``)."""

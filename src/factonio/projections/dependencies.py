@@ -14,15 +14,18 @@ from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import UNIT_SLUG_RE
-from ..foundation.vocabulary import contains_holdout_reference
+from ..foundation.vocabulary import contains_holdout_reference, format_change_ref
 from ..metrics.workstream_summary import norm_phase
+from ..trail.gate_snapshots import gate_snapshot_ttl_s
 from ..verification.rounds import card_age_key
+from .workstream_units import epoch_ms
 
 Card = Mapping[str, Any]
 
 UPSTREAM_ONE = "Waiting for this Unit to finish its Build:"
 UPSTREAM_MANY = "Waiting for these Units to finish their Build:"
 VERIFY_NOT_STARTED = "Its Build passed. Verify hasn't started yet."
+STACK_PARENT = "Its Build passed. It's stacked on {ref}, which hasn't landed yet."
 UNKNOWN = "We don't know why this Unit is queued."
 MAX_NODES = 200  # a larger Task DAG serves no plan (never a clipped prefix)
 
@@ -276,3 +279,78 @@ def attach(detail: Mapping[str, Any], spec_text: Any, units: Sequence[Sequence[C
     reasons = queue_reasons(keys, [u["badge"] for u in served], units, rounds)
     return {**detail, "units": [{**u, "queue_reason": r} for u, r in zip(served, reasons, strict=True)],
             "dependency_plan": dependency_plan(spec_text, keys, titles, units)}
+
+
+def _parent_unit(index: int, target: Mapping[str, Any], unit_rows: Sequence[Mapping[str, Any]]) -> Optional[list[int]]:
+    """The other Units whose own remote Change is ``target`` (canonical Repository and number, never a title or a
+    number alone); ``None`` when one of them has landed (a known landing beats any open observation)."""
+    names = {str(target["repo"]).lower(), str(target["repo_slug"]).lower()}
+    hits = [j for j, u in enumerate(unit_rows) if j != index and u.get("kind") == "pr"
+            and u.get("number") == target["change_id"] and str(u.get("repo") or "").strip().lower() in names]
+    return None if any(unit_rows[j].get("merged") for j in hits) else hits
+
+
+def _observation(target: Mapping[str, Any], gates: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    """The one successful stored gate observation of exactly ``target`` showing it ``open`` or ``closed`` (closed
+    without merge is unmerged); none, several, a failed read or another state (``merged``, unknown): ``None``."""
+    same = [g for g in gates if g.get("forge") == target["forge"] and g.get("change_id") == target["change_id"]
+            and str(g.get("repo_slug") or "").lower() == str(target["repo_slug"]).lower()
+            and str(g.get("repo") or "").strip().lower() == str(target["repo"]).lower()]
+    snap = same[0] if len(same) == 1 else None
+    return snap if snap is not None and snap.get("ok") is True and snap.get("state") in ("open", "closed") else None
+
+
+def stack_candidates(served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Mapping[str, Any]],
+                     rounds: Sequence[Sequence[Sequence[Card]]], targets: Mapping[str, Mapping[str, Any]],
+                     gates: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Clock-free ``{reason, checked_ms, due_ms, change}`` by served key of each Queued Unit whose served reason is
+    ``verify_not_started`` and whose newest round's Build (also its latest Build: a tie gives nothing) carries a
+    stack parent target (`card_repos.stack_parent_targets`) with one `_observation`: ``reason`` is the
+    ``stack_parent`` reason (``parent.unit_key`` the one other served Unit owning that Change, else ``None``; several:
+    nothing), ``due_ms`` the gate observation's refresh deadline (`gate_snapshot_ttl_s`), ``change`` the lowercase
+    ``(repo, number)`` a landing vetoes. `stack_at` adds the clock and the landing veto at read time."""
+    found = (_candidate(i, served, unit_rows, rounds[i], targets, gates) for i in range(len(served)))
+    return {served[i]["key"]: c for i, c in enumerate(found) if c is not None}
+
+
+def _candidate(i: int, served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Mapping[str, Any]],
+               rounds: Sequence[Sequence[Card]], targets: Mapping[str, Mapping[str, Any]],
+               gates: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    reason, newest = served[i].get("queue_reason"), rounds[-1] if rounds else ()
+    if not reason or reason["kind"] != "verify_not_started" or not newest:
+        return None
+    build = newest[0]
+    target = targets.get(str(build.get("id"))) \
+        if _latest([c for c in unit_rows[i]["cards"] if norm_phase(c) == "build"]) is build else None
+    snap = _observation(target, gates) if target is not None else None
+    if target is None or snap is None:
+        return None
+    parents, checked = _parent_unit(i, target, unit_rows), epoch_ms(snap.get("checked_at"))
+    ref, url = format_change_ref(target["forge"], target["change_id"]), target.get("url")
+    if parents is None or len(parents) > 1 or checked is None or ref is None or not isinstance(url, str):
+        return None
+    parent = {"ref": ref, "url": url, "unit_key": served[parents[0]]["key"] if parents else None}
+    return {"reason": {"kind": "stack_parent", "sentence": STACK_PARENT.format(ref=ref), "on": [], "parent": parent},
+            "checked_ms": checked, "due_ms": checked + 1000 * gate_snapshot_ttl_s(snap, target["head_sha"]),
+            "change": [str(target["repo"]).lower(), target["change_id"]]}
+
+
+def stack_at(candidates: Any, now_ms: int, landed: Optional[frozenset[tuple[str, int]]]) -> dict[str, dict[str, Any]]:
+    """The ``stack_parent`` reason of each `stack_candidates` entry still proven at ``now_ms``: its observation is
+    neither future-dated nor due (`trail.is_gate_snapshot_due`'s deadline) and ``landed`` (the governing landings
+    read for this request; ``None``: unreadable) does not settle its Change. A view that predates the candidates
+    serves none."""
+    if landed is None or not isinstance(candidates, Mapping):
+        return {}
+    return {key: c["reason"] for key, c in candidates.items()
+            if c["checked_ms"] <= now_ms < c["due_ms"] and tuple(c["change"]) not in landed}
+
+
+def apply_stack(payload: Mapping[str, Any], reasons: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """A list summary or a detail with each `stack_at` reason replacing its Unit's ordinary ``verify_not_started``
+    reason; never mutates the shared memoized ``payload``."""
+    if not reasons:
+        return dict(payload)
+    return {**payload, "units": [{**u, "queue_reason": reasons[u["key"]]}
+                                 if u["key"] in reasons and (u.get("queue_reason") or {}).get("kind")
+                                 == "verify_not_started" else u for u in payload["units"]]}
