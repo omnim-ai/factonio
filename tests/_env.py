@@ -5,8 +5,10 @@ Never touches the operator's real ~/.hermes or kanban.db.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -15,6 +17,41 @@ from typing import Any, Iterator
 from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def isolate_test_process() -> Path:
+    """Start this test process from CI's environment, whoever launched it (CI, an owner shell or a Kanban worker):
+    drop every inherited ``HERMES_*`` variable (the delegated-child fence, worker task/profile pins, the real
+    ``HERMES_HOME``) and point ``HOME`` / ``HERMES_HOME`` at a disposable directory removed at exit. A ``TMPDIR``
+    inside the real Hermes root (a worker's scratch dir) moves out too, so no test can reach the real ``~/.hermes``.
+    Only this process's ``os.environ`` changes, never the caller's; tests of worker or owner-only behaviour set the
+    markers they assert on themselves. Returns the disposable directory."""
+    real_homes = {Path.home() / ".hermes"}
+    if os.environ.get("HERMES_HOME"):
+        active = Path(os.environ["HERMES_HOME"])
+        real_homes.add(active.parent.parent if active.parent.name == "profiles" else active)
+    roots = [p.resolve() for p in real_homes]
+    temp = Path(tempfile.gettempdir()).resolve()
+    if any(_is_within(temp, root) for root in roots):
+        cache = (Path.home() / ".cache").resolve()
+        temp = cache if cache.is_dir() and not any(_is_within(cache, root) for root in roots) else Path("/tmp")
+    proc = Path(tempfile.mkdtemp(prefix="suite-proc-", dir=temp))
+    owner = os.getpid()
+    atexit.register(lambda: os.getpid() == owner and shutil.rmtree(proc, ignore_errors=True))
+    for key in [k for k in os.environ if k.startswith("HERMES_")]:
+        del os.environ[key]
+    (proc / "home" / ".hermes").mkdir(parents=True)
+    os.environ["HOME"] = str(proc / "home")
+    os.environ["HERMES_HOME"] = str(proc / "home" / ".hermes")
+    if temp != Path(tempfile.gettempdir()).resolve():
+        (proc / "tmp").mkdir()
+        os.environ["TMPDIR"] = str(proc / "tmp")
+        tempfile.tempdir = None
+    return proc
 
 
 def _join_gate_refresher() -> None:
