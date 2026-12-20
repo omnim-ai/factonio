@@ -1,5 +1,8 @@
 {
  "seconds": {
+  "tests.test_absorbed_publication.TestPublicationClaims": 56.6,
+  "tests.test_absorbed_publication.TestPublicationMatrix": 33.4,
+  "tests.test_absorbed_publication.TestPublicationProof": 47.7,
   "tests.test_absorbed_stack.TestAbsorbedStack": 7.8,
   "tests.test_absorbed_stack.TestAttribution.test_a_direct_landing_is_never_duplicated_or_overwritten": 9.1,
   "tests.test_absorbed_stack.TestAttribution.test_a_parent_whose_head_is_not_in_the_registered_repository_delivers_no_child": 39.8,
