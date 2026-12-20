@@ -361,7 +361,8 @@ class TestCoverage(_Case):
         from factonio.foundation.ports import ChangeMerge
         from factonio.repos.absorption import ParentLanding, absorption_refusal
 
-        parent = ParentLanding(5, "feat/parent", SHA_A, "main", "main", PARENT_AT, SHA_A, REPO, REPO, False)
+        parent = ParentLanding(5, "feat/parent", SHA_A, "main", "main", PARENT_AT, SHA_A, REPO, REPO, False, "main",
+                               SHA_C)
         child = ChangeMerge(7, "merged", "feat/child", "feat/parent", SHA_C, "2026-12-17T10:00:00Z", SHA_B, False)
         self.assertIsNone(absorption_refusal(parent, child, True))
         parents = {"unverified": dict(verified_head_sha=None), "other head verified": dict(verified_head_sha=SHA_C),
@@ -372,7 +373,11 @@ class TestCoverage(_Case):
                    "naive time": dict(merged_at="2026-12-17T11:00:00"), "no time": dict(merged_at=None),
                    "padded time": dict(merged_at=f" {PARENT_AT}"), "fork head": dict(is_cross_repository=True),
                    "unknown fork": dict(is_cross_repository=None), "fork-named head": dict(head_repository="fork/sample"),
-                   "unknown head repository": dict(head_repository=None), "unregistered": dict(repo=None)}
+                   "unknown head repository": dict(head_repository=None), "unregistered": dict(repo=None),
+                   "no post-merge destination": dict(merged_base_branch=None),
+                   "retargeted after the gate": dict(merged_base_branch="release"),
+                   "gate saw another base": dict(base_branch="release"),
+                   "no trunk commit": dict(merge_commit_sha=None), "short trunk commit": dict(merge_commit_sha="c" * 12)}
         children = {"same change": dict(change_id=5), "zero": dict(change_id=0), "open": dict(state="open"),
                     "closed": dict(state="closed"), "fork": dict(is_cross_repository=True),
                     "unknown fork": dict(is_cross_repository=None), "other base": dict(base_branch="feat/other"),
@@ -442,9 +447,11 @@ class TestCoverage(_Case):
                 self.assert_unsettled(stack, res)
 
     def test_a_parent_without_its_own_verify_pass_delivers_no_child(self) -> None:
+        """The untracked parent (no Verify round) lands alone: exit 0, merged, one parent row."""
         with _world() as home:
-            stack, _rc, res = self.run_stack(home, verify=False)
-            self.assert_unsettled(stack, res, landed=bool(res.get("merged")))
+            stack, rc, res = self.run_stack(home, verify=False)
+            self.assertEqual((rc, res.get("verified_head_sha")), (0, None), res)
+            self.assert_unsettled(stack, res)
 
     def test_only_verify_pinned_to_the_landed_head_proves_it(self) -> None:
         """Legacy Verdicts or a round that record no head land the parent as before, alone; legacy Verdicts that
@@ -459,14 +466,29 @@ class TestCoverage(_Case):
                     self.assert_unsettled(stack, res)
 
     def test_queued_or_refused_parents_settle_nothing(self) -> None:
+        """Queued: the pinned merge is submitted and its live readback still reads OPEN (exit 0, ``queued``). A stale
+        expected head is refused before any merge (exit 1). Neither records a merged parent or child."""
         for name in ("queued", "stale head"):
             with self.subTest(name), _world() as home:
                 stack = _Stack(self, home)
                 stack.squash = name != "queued"  # `gh pr merge` exits 0 but the readback still reads OPEN
                 _seed(stack.head, [(CHILD[0], CHILD[1], stack.fx.child_sha, CHILD[2])])
-                _rc, res = stack.land(stack.fx.parent_tip if name == "stale head" else None)
-                self.assertFalse(res.get("merged"), res)
+                rc, res = stack.land(stack.fx.parent_tip if name == "stale head" else None)
+                calls = [c[:3] for c in stack.gh.calls]
+                merges = [c for c in stack.gh.calls if c[:2] == ["pr", "merge"]]
+                if name == "queued":
+                    self.assertEqual((rc, res.get("merged"), res.get("queued"), res.get("state")),
+                                     (0, False, True, "OPEN"), res)
+                    (merge,) = merges
+                    self.assertEqual(merge[merge.index("--match-head-commit") + 1], stack.head)
+                    self.assertEqual(calls[calls.index(["pr", "merge", "5"]) + 1], ["pr", "view", "5"])
+                else:
+                    self.assertEqual((rc, res.get("merged"), res.get("queued"), merges), (1, False, False, []), res)
+                    self.assertIn("HEAD mismatch", res["error"])
+                self.assertEqual([r["result"] for r in _trail_rows("land_change")],
+                                 ["queued" if name == "queued" else "refused"])
                 self.assertEqual((_merged_rows(5), _merged_rows(7)), ([], []))
+                self.assertNotIn("absorbed_changes", res)
 
 
 def _no_settle() -> Any:
@@ -756,6 +778,45 @@ def _mr(iid: int, source: str, target: str, sha: str, state: str = "merged", **e
             "merged_at": None, "merge_commit_sha": None, "squash_commit_sha": None, **extra}
 
 
+def land_gitlab(test: Any, home: Path, child: dict[str, Any], *, parent: Optional[dict[str, Any]] = None,
+                parent_cross: Optional[bool] = False, seeded: Optional[Callable[[dict[str, str]], Any]] = None,
+                follow_up: bool = True, **seed: Any) -> tuple[_Stack, dict[str, Any]]:
+    """Land MR !5 through the registered CLI on a GitLab registration whose MR !7 merged into its branch. The real
+    adapter lands it: its merge PUT squashes the parent and its readback of !5 is the merged MR (``parent``
+    overrides its fields; by default it targets ``main`` and names the squash commit)."""
+    from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+    from factonio.foundation.ports import ChangeState
+
+    stack = _Stack(test, home, register=_register_gitlab, follow_up=follow_up)
+    test.ids = _seed(stack.head, [(CHILD[0], CHILD[1], stack.fx.child_sha, CHILD[2])],
+                     url=lambda repo, n: f"https://gitlab.com/{repo}/-/merge_requests/{n}", **seed)
+    if seeded is not None:
+        seeded(test.ids)
+    mrs = {5: _mr(5, "feat/parent", "main", stack.head, "opened"),
+           7: _mr(7, "feat/child", "feat/parent", stack.fx.child_sha, merged_at="2026-12-17T10:00:00Z",
+                  **{"merge_commit_sha": stack.merge, **child})}
+    if mrs[7]["squash_commit_sha"] == "?":  # a squash merge request names only its squash commit
+        mrs[7]["squash_commit_sha"] = stack.merge
+    live = ChangeState(forge="gitlab", change_id=5, state="open", head_sha=stack.head, head_branch="feat/parent",
+                       base_branch="main", mergeable=True, approved=True, is_cross_repository=parent_cross,
+                       url=f"https://gitlab.com/{REPO}/-/merge_requests/5")
+
+    def api(adapter: Any, repo: Any, path: str, *fields: str, method: str = "GET", **kw: Any) -> Any:
+        test.assertEqual((path, method), ("/merge_requests/5/merge", "PUT"))
+        stack.fx.squash_merge_parent()
+        merged = {"merged_at": PARENT_AT, "squash_commit_sha": _git(stack.fx.seed, "rev-parse", "main~1"), **(parent or {})}
+        mrs[5] = _mr(5, "feat/parent", "main", stack.head, **merged)
+        return _proc("{}")
+
+    with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
+            mock.patch.object(GitLabForgeAdapter, "_api", api), \
+            mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid: mrs[iid]):
+        rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
+                              "--workstream", WS, "--json")
+    test.assertEqual(rc, 0, (out, err))
+    return stack, json.loads(out)
+
+
 class TestMixedStack(_Case):
     """Remote adapter parity, open and closed siblings, partial results, progress and manual Done eligibility."""
 
@@ -800,40 +861,11 @@ class TestMixedStack(_Case):
                                                                         landed]), \
                 mock.patch.object(GitLabForgeAdapter, "_api", return_value=_proc("{}")):
             result = GitLabForgeAdapter().land_change(LandReq(repo, 5, SHA_A, "squash"))
-        self.assertEqual((result.merged, result.merged_at, result.landed_sha), (True, PARENT_AT, SHA_C))
+        self.assertEqual((result.merged, result.merged_at, result.landed_sha, result.merged_base_branch,
+                          result.merge_commit_sha), (True, PARENT_AT, SHA_C, "main", SHA_C))
 
-    def land_gitlab(self, home: Path, child: dict[str, Any], *, parent_cross: Optional[bool] = False,
-                    seeded: Optional[Callable[[dict[str, str]], Any]] = None,
-                    **seed: Any) -> tuple[_Stack, dict[str, Any]]:
-        """Land MR !5 through the registered CLI on a GitLab registration whose MR !7 merged into its branch."""
-        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.foundation.ports import ChangeState, LandResult
-
-        stack = _Stack(self, home, register=_register_gitlab)
-        self.ids = _seed(stack.head, [(CHILD[0], CHILD[1], stack.fx.child_sha, CHILD[2])],
-                         url=lambda repo, n: f"https://gitlab.com/{repo}/-/merge_requests/{n}", **seed)
-        if seeded is not None:
-            seeded(self.ids)
-        mrs = {7: _mr(7, "feat/child", "feat/parent", stack.fx.child_sha, merged_at="2026-12-17T10:00:00Z",
-                      **{"merge_commit_sha": stack.merge, **child})}
-        if mrs[7]["squash_commit_sha"] == "?":  # a squash merge request names only its squash commit
-            mrs[7]["squash_commit_sha"] = stack.merge
-        live = ChangeState(forge="gitlab", change_id=5, state="open", head_sha=stack.head, head_branch="feat/parent",
-                           base_branch="main", mergeable=True, approved=True, is_cross_repository=parent_cross,
-                           url=f"https://gitlab.com/{REPO}/-/merge_requests/5")
-
-        def land(adapter: Any, req: Any) -> LandResult:
-            stack.fx.squash_merge_parent()
-            return LandResult(ok=True, change_id=5, method="squash", merged=True, merged_at=PARENT_AT,
-                              landed_sha=_git(stack.fx.seed, "rev-parse", "main~1"))
-
-        with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
-                mock.patch.object(GitLabForgeAdapter, "land_change", land), \
-                mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid: mrs[iid]):
-            rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
-                                  "--workstream", WS, "--json")
-        self.assertEqual(rc, 0, (out, err))
-        return stack, json.loads(out)
+    def land_gitlab(self, home: Path, child: dict[str, Any], **kwargs: Any) -> tuple[_Stack, dict[str, Any]]:
+        return land_gitlab(self, home, child, **kwargs)
 
     def test_a_gitlab_parent_landing_settles_its_absorbed_merge_request(self) -> None:
         for name, child, settled in (("merge commit", {}, True),
