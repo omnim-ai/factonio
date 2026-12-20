@@ -469,8 +469,8 @@ def _entry_problem(path: Path) -> tuple[Optional[str], int]:
         return f"unreadable ({path.name} is a symlink, not a regular file)", 0
     if not stat.S_ISREG(st.st_mode):
         return f"unreadable ({path.name} is not a regular file)", 0
-    if not os.access(path, _RW):
-        return f"unreadable (read-only: {path.name} is not readable and writable)", 0
+    if not os.access(path, _RW):  # or SQLite removed it meanwhile
+        return f"unreadable (read-only: {path.name} is not readable and writable)" if os.path.lexists(path) else "missing", 0
     return None, st.st_size
 
 
