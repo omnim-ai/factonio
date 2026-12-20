@@ -1695,6 +1695,10 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
             self.assertEqual(rc.parse_mandatory_findings(body), list(ROUTE_IDS))
             self.assertEqual(ledger_open_code_ids(body), list(ROUTE_IDS))
             self.assertIn(rc.correction_section(list(ROUTE_IDS)), body)
+            report = _section(body, rc.CORRECTION_HEADING) or ""  # the handoff as the Retry Build worker reads it
+            for needle in ("evidence of a broken rule, not the patch", "shared or independent", "valid exceptions",
+                           "a valid near-neighbor", "earlier fixes still hold", "an executed check or observed"):
+                self.assertIn(needle, report)
             ev = _evidence(body)
             self.assertEqual([ev[i]["fields"].get("shared cause with") for i in ROUTE_IDS],
                              ["`t_c1#2`", "`t_c1#1`", None])

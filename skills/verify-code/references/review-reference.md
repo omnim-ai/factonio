@@ -56,7 +56,7 @@ A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) car
 
 - **Exact HEAD check:** note any mismatch between the live `head_sha` from `factonio_change_gate(repo, change_id)` and the Card's expected SHA.
 - **Specification fidelity:** check every requirement and non-goal in `spec.md` against the diff. Flag missing requirements or unrequested scope creep.
-- **Correctness and edge cases:** trace boundary values, error paths, concurrency/race conditions, resource cleanup, and backwards compatibility.
+- **Correctness and edge cases:** apply first-pass discovery (below) to each promise the Change makes; boundary values, error paths, races, resource cleanup and backwards compatibility are bindings and transitions like any other.
 - **Security and hygiene:** check for secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, or bypassed validation.
 - **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths. Also note test bloat (non-blocking):
   - a gratuitous per-PR test file when an owning domain suite already covers the subsystem (unless `spec.md` names a new file for a new subsystem or a `repro/` destination);
@@ -199,12 +199,40 @@ A criterion under `### Merge Gate criteria` (`forge_checks`, `forge_review`) nee
 - Speculative findings ("might", "could potentially") and style nits you cannot tie to a concrete failure, Specification requirement, or Repository convention are not blocking and should not pad the report.
 - Every hypothesis you investigated and cleared goes in `metadata.dropped` as `{"hypothesis": "...", "cleared_because": "..."}`, citing the command, trace, or Specification line that cleared it, so the Orchestrator and later panel lanes can see what was checked rather than only what was found.
 
+## First-pass discovery (long form)
+
+The aim is one report that names every independent defect a careful first pass can prove, so a Retry does not discover them one at a time. Depth follows risk: a one-line isolated change may need the valid case and one probe; a shared policy, persisted state or a gate needs its bindings, evidence states and consumers. There is no matrix, quota or ceremony for simple passes.
+
+- **Start from a valid case.** Run one decision or reuse the Change should allow (a matching earlier verdict is reused, a valid request succeeds), so a clean result shows the path really runs and each probe has a baseline.
+- **Vary independent contract bindings.** Name what the promise binds together (identity: Repository and Change number; revision: head and base; authority: owner or worker actor; scope: Unit, Workstream) and change one while keeping the rest: the same number in another Repository, the same head on a changed base, the same request from another actor. A binding the code never compares is a candidate finding.
+- **Combine where risks interact.** Changing one thing at a time isolates a cause, but some failures appear only in combination: a rerun over a record missing a field, a legacy record under a changed base, concurrent writers on an empty store. Add the combinations the Change makes plausible, on a first pass and on a Retry; this is not an exhaustive cross-product.
+- **Absent, contradictory and unreadable evidence differ.** Missing evidence, two records that disagree and a record that exists but cannot be read or parsed each get their own outcome, judged against the contract rather than a blanket refusal: evidence the contract makes optional may be absent and the decision still succeed, while required evidence that is missing, contradictory or unreadable must not fall into the success path (an unreadable receipt read as "no blocking findings").
+- **Trace consequential transitions and sibling consumers.** Follow the changed state into what it gates (reuse, Retry, merge, archive) and to every other consumer of the same rule or data (CLI, API, Dashboard, another phase).
+- **Shared checks cover equivalents; look for exceptions.** When callers route through one shared check, one probe of that check plus a citation of each call covers them. Then look for the exception: a caller that bypasses the check, re-derives the rule or passes a different binding.
+- **A blocker settles the verdict, not the search.** Keep going until the risk-relevant bindings, states and consumers are checked; earlier findings, from this pass or a previous round, are evidence to retest, not the boundary of the search.
+
 ## Complete report and rechecks (long form)
 
-- **Depth follows risk.** Ask what could break each promise the Change makes: interacting states (empty, concurrent, legacy, rerun), sibling paths that implement the same rule and analogous consumers of the changed data. A one-line isolated change may need one probe; a shared policy needs its callers and combinations. A blocker settles the verdict, not the scope of discovery: keep checking the broken rule elsewhere before you hand off.
-- **Shared cause, separate sites.** Violations with one mechanism share the same `cause` text; each keeps its own `location`, proof, `attribution`, `severity` and `regression` (what a test or probe shows once it is fixed). Distinct mechanisms get distinct causes, even under one rule label. The Retry ledger shows each finding beside the others of its report with the same cause.
-- **Coverage on pass and reject.** Each `coverage.checked` entry names a guarantee, how you checked it and the result (for example `"empty body -> 400: ran tests/test_api.py -k empty -> 3 passed"`). `unchecked` names material omissions and why. There is no quota: a narrow, well-supported pass with nothing unchecked is valid, and an unchecked area is never a finding.
-- **Rechecks judge the class.** On a Retry, judge whether the whole affected class now meets `spec.md`, and whether earlier fixes still hold. An equivalent fix that differs from the suggested one passes; a copied patch that leaves a sibling broken fails. `## Prior Review History` (fixed findings, earlier coverage limits and, for Code Check, the Build's `corrections` claims) is evidence to retest, never a verdict: an earlier pass, another reviewer's conclusion or a Build's claim certifies nothing. Missing evidence is a gap to establish, not by itself a blocking finding.
+- **Independent causes together.** Report every independent proven cause in the same report, each with its own witness (the input that fails) and location. Violations with one mechanism share the same `cause` text; each keeps its own `location`, proof, `attribution`, `severity` and `regression` (what a test or probe shows once it is fixed). Distinct mechanisms get distinct causes, even under one rule label. The Retry ledger shows each finding beside the others of its report with the same cause.
+- **Coverage on pass and reject.** Each `coverage.checked` entry names a guarantee, how you checked it and the result (for example `"empty body -> 400: ran tests/test_api.py -k empty -> 3 passed"`). `unchecked` names material omissions and why. There is no quota: a narrow, well-supported pass with nothing unchecked is valid. Limits are not findings: an unchecked area, an unreachable surface or a Merge Gate criterion never becomes one.
+- **Rechecks judge the class.** On a Retry, apply the same discovery, risk-relevant combinations included: judge whether the whole affected class now meets `spec.md`, and whether earlier fixes still hold. An equivalent fix that differs from the suggested one passes; a copied patch that leaves a sibling broken fails. `## Prior Review History` (fixed findings, earlier coverage limits and, for Code Check, the Build's `corrections` claims) is evidence to retest, never a verdict: an earlier pass, another reviewer's conclusion or a Build's claim certifies nothing. Missing evidence is a gap to establish, not by itself a blocking finding.
+
+### Reviewer exercise
+
+A compact case for calibrating a first pass offline. The Change lets the owner reuse an earlier clean verdict for the same Change and revision: `load_prior` parses each stored record and `same_target` compares its target with the current one. The `verify` command and the merge gate both decide through `same_target`.
+
+| ID | Probe (from the valid case) | Observed | Expected |
+| --- | --- | --- | --- |
+| `valid` | same Repository, number, head and base | reused | reused |
+| `other-repo` | same number, other Repository | reused | fresh review |
+| `changed-base` | same head, changed base | fresh review | fresh review |
+| `worker` | same target, worker actor | refused | refused |
+| `no-note` | stored record without its optional note | reused | reused |
+| `absent` | no stored record | fresh review | fresh review |
+| `contradictory` | two stored records that disagree | fresh review | fresh review |
+| `unreadable` | stored record truncated | reused | fresh review |
+
+A complete report is a `reject` with exactly two findings, as (witness, cause, location): (`other-repo`, `repo-unbound`, `same_target`), because `same_target` never compares the Repository; and (`unreadable`, `unreadable-as-clean`, `load_prior`), because `load_prior` turns an unreadable record into an empty one whose missing target defaults to the current one and whose missing findings read as clean. Each cause is the one whose fix makes its witness pass. Wording and order are free. The `verify` command and the merge gate are covered by the one `same_target` probe plus their call sites, not reported twice. The other rows are clean controls in `coverage.checked`; `no-note` shows that absent optional evidence legitimately succeeds. Reports that miss this: stopping after the first finding; one cause for both witnesses, or swapped causes or locations; the same finding twice; separate causes for the two callers of `same_target`; a finding for a clean control or for an unchecked live forge.
 
 ## Full metadata example
 

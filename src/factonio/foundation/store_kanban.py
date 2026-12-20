@@ -441,37 +441,36 @@ def store_health(path: Path, *, tables: Sequence[str], columns: Mapping[str, Seq
 
 
 def _file_problem(path: Path) -> Optional[str]:
-    """`store_health`'s file checks: a regular, non-empty file whose file, directory and sidecars are readable and
-    writable."""
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return "missing"
-    except OSError as exc:
-        return f"unreadable ({exc.strerror or exc})"
-    if not stat.S_ISREG(st.st_mode):
-        return "unreadable (not a regular file)"
-    if st.st_size == 0:
+    """`store_health`'s file checks, by ``lstat`` / ``access`` only (closing any descriptor of these files would drop
+    this process's SQLite record locks): a non-empty store, its directory and every existing sidecar usable."""
+    problem, size = _entry_problem(path)
+    if problem is not None:
+        return problem
+    if size == 0:
         return "uninitialized (an empty file with no schema)"
-    for item, mode in ((path.parent, _RW | os.X_OK), (path, _RW)):
-        if not os.access(item, mode):
-            return f"unreadable (read-only: {item.name} is not readable and writable)"
+    if not os.access(path.parent, _RW | os.X_OK):
+        return f"unreadable (read-only: {path.parent.name} is not readable and writable)"
     for sidecar in (path.with_name(path.name + end) for end in ("-wal", "-shm", "-journal")):
-        if _unwritable(sidecar):
-            return f"unreadable (read-only: {sidecar.name} is not readable and writable)"
+        problem, _ = _entry_problem(sidecar)
+        if problem is not None and problem != "missing":  # SQLite removes and recreates its sidecars
+            return problem
     return None
 
 
-def _unwritable(sidecar: Path) -> bool:
-    """Whether an existing SQLite sidecar refuses a read-write open (``O_RDWR``, never created): one that SQLite
-    removes or recreates meanwhile is no problem."""
+def _entry_problem(path: Path) -> tuple[Optional[str], int]:
+    """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size."""
     try:
-        os.close(os.open(sidecar, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)))
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return f"unreadable ({path.name} is {'a symlink, ' * stat.S_ISLNK(st.st_mode)}not a regular file)", 0
+        if not os.access(path, _RW):
+            os.lstat(path)  # SQLite may have removed it meanwhile: only that ENOENT is absence
+            return f"unreadable (read-only: {path.name} is not readable and writable)", 0
     except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return False
+        return "missing", 0
+    except OSError as exc:
+        return f"unreadable ({exc.strerror or exc})", 0
+    return None, st.st_size
 
 
 def board_health(path: Path) -> None:

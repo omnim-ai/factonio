@@ -477,5 +477,210 @@ class TestReviewCorrectionGuidance(unittest.TestCase):
                 self.assertEqual(score_rubric_compliance(cand, phase="verify-code", expect=expect)["verdict"], verdict)
 
 
+# The verify-code reference's reviewer exercise as an executable model: verdict reuse with two independent faults.
+_TARGET = {"repo": "acme/app", "number": 7, "head": "h1", "base": "b1"}
+_CLEAN = json.dumps({"target": _TARGET, "blocking": [], "note": "ok"})
+_CAUSES = {"repo-unbound": "same_target", "unreadable-as-clean": "load_prior"}  # cause ID -> location ID
+
+
+def _reuse(records: list[str], target: dict[str, Any], actor: str = "owner", fixed: frozenset[str] = frozenset()) -> str:
+    if actor != "owner":
+        return "refused"
+    if not records:
+        return "fresh review"
+    priors = []
+    for raw in records:  # load_prior
+        try:
+            priors.append(json.loads(raw))
+        except ValueError:
+            if "unreadable-as-clean" in fixed:
+                return "fresh review"
+            priors.append({})
+    if len({json.dumps(p, sort_keys=True) for p in priors}) > 1:
+        return "fresh review"
+    bound = priors[0].get("target", target)  # same_target
+    keys = ("repo", "number", "head", "base") if "repo-unbound" in fixed else ("number", "head", "base")
+    same = all(bound.get(k) == target[k] for k in keys)
+    return "reused" if same and not priors[0].get("blocking") else "fresh review"
+
+
+_PROBES: dict[str, tuple[str, list[str], dict[str, Any], str, str]] = {
+    "valid": ("same Repository, number, head and base", [_CLEAN], _TARGET, "owner", "reused"),
+    "other-repo": ("same number, other Repository", [_CLEAN], {**_TARGET, "repo": "other/app"}, "owner", "fresh review"),
+    "changed-base": ("same head, changed base", [_CLEAN], {**_TARGET, "base": "b2"}, "owner", "fresh review"),
+    "worker": ("same target, worker actor", [_CLEAN], _TARGET, "worker", "refused"),
+    "no-note": ("stored record without its optional note", [json.dumps({"target": _TARGET, "blocking": []})], _TARGET,
+                "owner", "reused"),
+    "absent": ("no stored record", [], _TARGET, "owner", "fresh review"),
+    "contradictory": ("two stored records that disagree",
+                      [_CLEAN, json.dumps({"target": _TARGET, "blocking": ["x"], "note": "ok"})], _TARGET, "owner",
+                      "fresh review"),
+    "unreadable": ("stored record truncated", [_CLEAN[:12]], _TARGET, "owner", "fresh review"),
+}
+
+
+def _failing(fixed: frozenset[str] = frozenset()) -> set[str]:
+    return {pid for pid, (_, recs, tgt, actor, want) in _PROBES.items() if _reuse(recs, tgt, actor, fixed) != want}
+
+
+def _complete_first_pass(report: dict[str, Any]) -> bool:
+    """Every independent cause exactly once, at its location, with a witness that fails until that cause is fixed.
+
+    Associations are judged by the model (fixing the named cause must clear the witness), not by matching prose."""
+    found = [(f["witness"], f["cause"], f["location"]) for f in report["findings"]]
+    return (report["verdict"] == "reject" and len(set(found)) == len(found)
+            and sorted(cause for _, cause, _ in found) == sorted(_CAUSES)
+            and all(_CAUSES.get(cause) == loc and wit in _failing() - _failing(frozenset({cause}))
+                    for wit, cause, loc in found))
+
+
+class TestFirstPassDiscoveryExercise(unittest.TestCase):
+    """Reviewer guidance names a risk-scaled first pass; its exercise has two independent faults, equivalent callers
+    and clean controls, and only a report associating each cause with its own witness and location once passes it."""
+
+    def test_reviewer_skills_state_the_first_pass_technique(self):
+        code = (PLUGIN_ROOT / "skills/verify-code/SKILL.md").read_text(encoding="utf-8")
+        for needle in ("from a valid decision or reuse case", "same number, other Repository; same head, changed base",
+                       "risky combinations (rerun plus missing field)",
+                       "absent, contradictory and unreadable evidence against the contract",
+                       "(absent optional evidence may succeed)", "sibling consumers",
+                       "A shared check's probe covers its equivalents; seek exceptions.", "No matrix or quota.",
+                       "Report every independent proven cause with its witness and location",
+                       "rediscover as on a first pass (earlier findings are not scope)",
+                       "Any new client-side mirror of backend domain logic",
+                       "pinned to the exact target `head_sha` (item 1)",
+                       "(never the Build worker's)"):
+            self.assertIn(needle, code)
+        ref = (PLUGIN_ROOT / "skills/verify-code/references/review-reference.md").read_text(encoding="utf-8")
+        for needle in ("**Combine where risks interact.**", "on a first pass and on a Retry",
+                       "not an exhaustive cross-product", "judged against the contract rather than a blanket refusal",
+                       "risk-relevant combinations included"):
+            self.assertIn(needle, ref)
+        self.assertNotIn("Each later probe changes one thing", ref)
+        self.assertIn("alone or combined; on failure, check the rule's other paths",
+                      (PLUGIN_ROOT / "skills/verify-behavior/SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("report all independent proven violations, limits in `reason`",
+                      (PLUGIN_ROOT / "skills/verify-specialist/SKILL.md").read_text(encoding="utf-8"))
+
+    def test_exercise_faults_are_independent_and_controls_clean(self):
+        self.assertEqual(_failing(), {"other-repo", "unreadable"})
+        self.assertEqual(_failing(frozenset({"repo-unbound"})), {"unreadable"})
+        self.assertEqual(_failing(frozenset({"unreadable-as-clean"})), {"other-repo"})
+        self.assertEqual(_failing(frozenset(_CAUSES)), set())
+
+    def test_reference_exercise_table_and_answer_key_match_the_model(self):
+        ref = (PLUGIN_ROOT / "skills/verify-code/references/review-reference.md").read_text(encoding="utf-8")
+        exercise = ref.split("### Reviewer exercise", 1)[1].split("\n## ", 1)[0]
+        rows = {c[0].strip("`"): (c[1], c[2], c[3]) for line in exercise.splitlines() if line.startswith("| `")
+                for c in [[x.strip() for x in line.strip("|").split("|")]]}
+        self.assertEqual(rows, {pid: (label, _reuse(recs, tgt, actor), want)
+                                for pid, (label, recs, tgt, actor, want) in _PROBES.items()})
+        for cause, loc in _CAUSES.items():
+            (wit,) = _failing() - _failing(frozenset({cause}))
+            self.assertIn(f"(`{wit}`, `{cause}`, `{loc}`)", exercise)
+
+    def test_only_a_complete_first_pass_report_passes_the_exercise(self):
+        repo = {"witness": "other-repo", "cause": "repo-unbound", "location": "same_target"}
+        unread = {"witness": "unreadable", "cause": "unreadable-as-clean", "location": "load_prior"}
+        for label, findings, verdict in (
+            ("both causes once", [repo, unread], True),
+            ("other order, own wording", [{**unread, "issue": "truncated record reused"},
+                                          {**repo, "issue": "repo not compared"}], True),
+            ("stops after the first", [repo], False),
+            ("one shared cause", [repo, {**unread, "cause": "repo-unbound"}], False),
+            ("unknown causes and locations", [{**repo, "cause": "wrong0", "location": "irrelevant0"},
+                                              {**unread, "cause": "wrong1", "location": "irrelevant1"}], False),
+            ("swapped causes", [{**repo, "cause": "unreadable-as-clean", "location": "load_prior"},
+                                {**unread, "cause": "repo-unbound", "location": "same_target"}], False),
+            ("swapped locations", [{**repo, "location": "load_prior"}, {**unread, "location": "same_target"}], False),
+            ("duplicate finding", [repo, repo, unread], False),
+            ("equivalent callers split", [repo, {**repo, "location": "merge_gate"}, unread], False),
+            ("clean control as finding", [repo, unread, {**repo, "witness": "changed-base"}], False),
+            ("limit as finding", [repo, unread, {"witness": "live forge", "cause": "limit", "location": "coverage"}],
+             False),
+        ):
+            with self.subTest(label):
+                self.assertIs(_complete_first_pass({"verdict": "reject", "findings": findings}), verdict)
+        self.assertFalse(_complete_first_pass({"verdict": "pass", "findings": []}))
+        self.assertFalse(_complete_first_pass({"verdict": "pass", "findings": [repo, unread]}))
+
+
+# The build reference's correction exercise as an executable model: a finding at one route of a shared parser.
+_MAX_BODY = 8
+
+
+def _item_api(repair: str) -> dict[str, Any]:
+    """Route -> handler under ``repair`` (``base`` is the reported bug); each repair is a different implementation."""
+    schema = {"body": {"required": repair == "required-schema", "max": _MAX_BODY}}
+
+    def parse_item(body: str) -> int:
+        if repair != "rewrite-parse" and len(body) > schema["body"]["max"]:  # the earlier fix: oversized -> 413
+            return 413
+        if schema["body"]["required"] and not body.split():
+            return 400
+        return 400 if repair in ("parse-item", "rewrite-parse") and not body.strip() else 0
+
+    def guard(route: str, body: str) -> int:  # a check ahead of the handlers
+        blank = not body.strip()
+        return 400 if blank and (repair == "middleware" or (repair == "route-guard" and route == "create")) else 0
+
+    return {"POST /items": lambda b: guard("create", b) or parse_item(b) or 201,
+            "PUT /items/1": lambda b: guard("update", b) or parse_item(b) or 200,
+            "POST /ping": lambda b: guard("ping", b) or 200}
+
+
+_CORRECTION_PROBES = {  # id -> (route, body, expected status)
+    "original": ("POST /items", "", 400), "sibling": ("PUT /items/1", "  ", 400),
+    "near-neighbor": ("POST /items", "pen", 201), "exception": ("POST /ping", "", 200),
+    "earlier-fix": ("POST /items", "x" * (_MAX_BODY + 1), 413)}
+_REPAIRS = ("route-guard", "middleware", "rewrite-parse", "parse-item", "required-schema")
+
+
+def _failed_probes(repair: str) -> list[str]:
+    api = _item_api(repair)
+    return [pid for pid, (route, body, want) in _CORRECTION_PROBES.items() if api[route](body) != want]
+
+
+class TestBuildCorrectionExercise(unittest.TestCase):
+    """Build guidance treats findings as evidence of a rule; its exercise rejects symptom-only, overbroad and
+    regressing repairs and accepts two different valid ones, judged by observable probes, not by matching the patch."""
+
+    def test_exercise_reproduces_the_finding_and_discriminates_repairs(self):
+        self.assertEqual(_failed_probes("base"), ["original", "sibling"])  # the sibling fails unreported too
+        verdicts = {r: _failed_probes(r) for r in _REPAIRS}
+        self.assertEqual(verdicts, {"route-guard": ["sibling"], "middleware": ["exception"],
+                                    "rewrite-parse": ["earlier-fix"], "parse-item": [], "required-schema": []})
+
+    def test_reference_exercise_tables_match_the_model(self):
+        ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")
+        exercise = ref.split("### Worked example and correction exercise", 1)[1].split("\n## ", 1)[0]
+        rows = [[c.strip() for c in line.strip("|").split("|")] for line in exercise.splitlines()
+                if line.startswith("| `")]
+        probes = {r[0].strip("`"): int(r[2]) for r in rows if r[2].isdigit()}
+        self.assertEqual(probes, {pid: want for pid, (_, _, want) in _CORRECTION_PROBES.items()})
+        repairs = {r[0].split("`")[1]: (r[1], r[2].split(":")[0]) for r in rows if not r[2].isdigit()}
+        self.assertEqual(repairs, {r: (", ".join(f"`{p}`" for p in _failed_probes(r)) or "none",
+                                       "rejected" if _failed_probes(r) else "accepted") for r in _REPAIRS})
+
+    def test_build_guidance_and_generated_card_state_the_correction_outcome(self):
+        from factonio.verification.review_correction import correction_section
+
+        skill = (PLUGIN_ROOT / "skills/build/SKILL.md").read_text(encoding="utf-8")
+        retry = skill.split("### 3c. Retry Outcome (Findings Ledger)", 1)[1].split("\n### ", 1)[0]
+        for needle in ("is evidence, not a patch", "cause", "sparing valid exceptions"):
+            self.assertIn(needle, retry)
+        ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")
+        for needle in ("**Recover the rule.**", "**Separate causes.**", "**Reach the class, keep the exceptions.**",
+                       "overbroad, not thorough", "**Smallest cohesive change.**", "**Verify in proportion to risk.**",
+                       "reviewed content, executed checks and observed behavior"):
+            self.assertIn(needle, ref)
+        card = correction_section(["t_c1#1"])
+        for needle in ("evidence of a broken rule, not the patch", "shared or independent", "smallest cohesive change",
+                       "transitions and interacting states", "valid exceptions", "a valid near-neighbor",
+                       "earlier fixes still hold", "reviewed content, an executed check or observed behavior",
+                       "not against a suggested fix"):
+            self.assertIn(needle, card)
+
+
 if __name__ == "__main__":
     unittest.main()
