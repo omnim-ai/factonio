@@ -27,7 +27,7 @@ def _gate(number: int, head: str = SHA, repo: str = "acme/api") -> dict[str, Any
 def _rejected(unit: str = "u1", number: int = 7, at: float = T0, prefix: str = "t", repo: str = "acme/api",
               head: str = SHA) -> list[dict[str, Any]]:
     pr = {"repo": repo, "number": number, "head_sha": head}
-    return [fx._card(f"{prefix}_b", "build", "done", at, pr=pr, unit=unit),
+    return [fx._card(f"{prefix}_b", "build", "done", at, pr=pr, unit=unit, repo_stamp=repo),
             fx._card(f"{prefix}_vc", "verify-code", "done", at + 10, pr=pr, parents=[f"{prefix}_b"], verdict="reject",
                      unit=unit),
             fx._card(f"{prefix}_vb", "verify-behavior", "done", at + 11, pr=pr, parents=[f"{prefix}_b"],
@@ -44,9 +44,11 @@ POLICIES = {"acme/api": ("ask", "squash", "acme-api"), "acme/other": ("ask", "sq
 
 def _view(cards: list[dict[str, Any]], gates: list[dict[str, Any]] | None = None, meta: dict[str, Any] | None = None,
           **kw: Any) -> ws.WorkstreamView:
-    """`project_view` with every card repository registered (`_facts` resolves ``repo_policies`` per card)."""
+    """`project_view` with every card repository registered (`_facts` resolves ``repo_policies`` per card) and every
+    Build Card among ``cards`` (whatever its status) as the Workstream's ``builds`` (`card_memo.build_stamps`)."""
     meta = {"change_gates": gates if gates is not None else [_gate(7)], **(meta or {})}
-    return ws.project_view(fx._facts(cards, meta=meta, **{"repo_policies": POLICIES, **kw}))
+    builds = [c for c in cards if c["phase"] == "build"]
+    return ws.project_view(fx._facts(cards, meta=meta, **{"repo_policies": POLICIES, "builds": builds, **kw}))
 
 
 def _rejections(view: ws.WorkstreamView, kind: str = "review_rejection") -> dict[Any, dict[str, Any]]:
@@ -142,10 +144,9 @@ class TestReviewRejectionRetirement(unittest.TestCase):
                         self.assertEqual(_rejections(done), {})
 
     def test_missing_unregistered_or_conflicting_repository_identity_never_retires(self):
+        foreign_child = {**_retry(cid="t_r2", at=T0 + 101), "parents": ["t_r"], "repo_stamp": "acme/other"}
         cases = {"unstamped": [_retry(repo_stamp=None)], "unregistered": [_retry(repo_stamp="acme/ghost")],
-                 "conflicting group": [_retry(), {**_retry(cid="t_r2", at=T0 + 101), "parents": ["t_r"],
-                                                  "repo_stamp": "acme/other"}],
-                 "conflicting rejection": [_retry()]}
+                 "foreign child alone": [foreign_child], "conflicting rejection": [_retry()]}
         for name, extra in cases.items():
             with self.subTest(name):
                 cards = _rejected()
@@ -153,6 +154,8 @@ class TestReviewRejectionRetirement(unittest.TestCase):
                     cards = [*cards[:2], {**cards[2], "repo_stamp": "acme/other"}]
                 [item] = _rejections(_view([*cards, *extra])).values()
                 self.assertEqual((item["lane"], _sign(item)["enabled"]), ("needs_you", True))
+        item = _rejections(_view([*_rejected(), _retry(), foreign_child]))[KEY7]  # a sibling vetoes nothing
+        self.assertEqual((item["lane"], _sign(item)["enabled"]), ("handled", False))
 
     def test_board_insertion_order_breaks_a_same_second_tie(self):
         cards = [{**c, "seq": i} for i, c in enumerate(_rejected())]
@@ -347,6 +350,30 @@ class TestRetirementFollowsTheUnitsOwnBuilds(unittest.TestCase):
                 with self.subTest(kind, other=name):
                     lanes = self._view(kind, [*cards, other], (7, 9))
                     self.assertEqual(lanes[KEY7][:3], ("needs_you", True, True))
+
+
+class TestBuildStamps(unittest.TestCase):
+    """`card_memo.build_stamps`: a Build (archived too) is identified only by its trusted header's exactly-once
+    ``- Unit:`` and ``- Repository:`` stamps; a missing, repeated or conflicting one identifies nothing."""
+
+    def test_only_exactly_once_stamps_identify_a_build(self):
+        from factonio.metrics.card_memo import build_stamps
+
+        head, repo, unit = "## Factonio Build Card\n- Workstream: `ws-a`\n", "- Repository: `acme/api`\n", "- Unit: `u1`\n"
+        cases = {"both": (head + repo + unit, ("u1", "acme/api")), "no unit": (head + repo, (None, "acme/api")),
+                 "repeated unit": (head + repo + unit + unit, (None, "acme/api")),
+                 "conflicting unit": (head + repo + unit + "- Unit: `u2`\n", (None, "acme/api")),
+                 "repeated repository": (head + repo + repo + unit, ("u1", None)),
+                 "conflicting repository": (head + repo + "- Repository: `acme/other`\n" + unit, ("u1", None)),
+                 "unit below the header": (head + repo + "## Unit\n" + unit, (None, "acme/api"))}
+        rows = [{"id": f"t_{i}", "title": "[build] x", "skills": '["factonio:build"]', "status": "archived",
+                 "created_at": 5, "body": body} for i, (body, _) in enumerate(cases.values())]
+        rows.append({"id": "t_v", "title": "[verify-code] x", "skills": '["factonio:verify-code"]', "status": "done",
+                     "created_at": 5, "body": head + repo + unit})  # not a Build
+        out = build_stamps(rows, {"t_0": 3})
+        self.assertEqual([(b["unit"], b["repo_stamp"]) for b in out], [want for _, want in cases.values()])
+        self.assertEqual({k: out[0][k] for k in ("id", "created_at", "seq", "status")},
+                         {"id": "t_0", "created_at": 5, "seq": 3, "status": "archived"})
 
 
 class TestRetirementWorkIsLinear(unittest.TestCase):

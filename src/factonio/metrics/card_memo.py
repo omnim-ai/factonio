@@ -8,11 +8,12 @@ workstream snapshots and the coverage cards. The memo is a plain dict owned by o
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
-from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode
-from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block
+from ..verification.panel import (card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode,
+                                  unit_slug_anywhere)
+from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase
 from .workstream_summary.core import barrier_str
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
@@ -41,8 +42,30 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
 def header_stamps(header: str) -> dict[str, Optional[str]]:
     """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``) and its one ``- Repository:`` stamp
     (``repo_stamp``; none or several: ``None``)."""
-    repos = REPO_LINE_RE.findall(header)
-    return {"unit": parse_unit_slug(header), "repo_stamp": barrier_str(repos[0].strip()) if len(repos) == 1 else None}
+    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE)}
+
+
+def _stamped_once(header: str, *patterns: Pattern[str]) -> Optional[str]:
+    """The value of the header's one line matching any of ``patterns``; none or several: ``None``."""
+    found = [m for regex in patterns for m in regex.findall(header)]
+    return barrier_str(found[0].strip()) if len(found) == 1 else None
+
+
+def build_stamps(rows: Iterable[Mapping[str, Any]], seq: Mapping[str, int]) -> list[dict[str, Any]]:
+    """Each Build Card of ``rows`` (a Workstream's archival-inclusive snapshot) as the narrow facts retirement reads:
+    ``id``, ``created_at``, its board order ``seq``, ``status`` and the trusted header's ``unit`` and ``repo_stamp``,
+    each ``None`` unless the header stamps it exactly once and validly (a missing, repeated or conflicting stamp
+    identifies nothing). A row's memoized ``header`` (`with_units`) is read instead of cutting its body again."""
+    out = []
+    for row in rows:
+        if classify_phase(dict(row)) != "build":
+            continue
+        header, cid = row.get("header"), str(row.get("id"))
+        header = header if isinstance(header, str) else card_header_block(row.get("body"))
+        unit = unit_slug_anywhere(header) if _stamped_once(header, UNIT_STAMP_RE, UNIT_BARE_RE) is not None else None
+        out.append({"id": cid, "created_at": row.get("created_at"), "seq": seq.get(cid), "status": row.get("status"),
+                    "unit": unit, "repo_stamp": _stamped_once(header, REPO_LINE_RE)})
+    return out
 
 
 def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]) -> Targets:
@@ -67,14 +90,14 @@ def workstream_mode_once(task: dict[str, Any], runs: list[dict[str, Any]], memo:
 def with_units(rows: list[dict[str, Any]], memo: Optional[CardMemo]) -> list[dict[str, Any]]:
     """``rows`` with each memoized header's `parse_unit_slug` as a copied row's ``unit``: exactly the slug the Unit
     readers (`summarize_unit_retries`, `evaluate_workstream_closure`) parse from its body (`validate_unit_slug` is
-    idempotent), without cutting the body again. Rows that already carry ``unit``, or whose header is not memoized
-    (``\\r`` bodies), are kept as they are."""
+    idempotent), without cutting the body again; that ``header`` rides along (`build_stamps`). Rows that already carry
+    ``unit``, or whose header is not memoized (``\\r`` bodies), are kept as they are."""
     if memo is None:
         return rows
     out = []
     for row in rows:
         header = None if "unit" in row else header_once(row, memo)
-        out.append(row if header is None else {**row, "unit": parse_unit_slug(header)})
+        out.append(row if header is None else {**row, "unit": parse_unit_slug(header), "header": header})
     return out
 
 

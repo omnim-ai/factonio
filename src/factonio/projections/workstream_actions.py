@@ -125,9 +125,10 @@ _UNRESOLVED: Policy = ("ask", None, None)
 @dataclass(frozen=True)
 class Retirements:
     """One Workstream's retirement index (`retirements`), shared by both rejection kinds. ``units``: delivery group key
-    -> its logical Unit (`_logical_unit`); ``builds``: logical Unit -> every Build of it in any group, oldest first, as
-    ``(chrono_key, its 1-based round among them while queued or running, else None)``; ``order``: card id ->
-    `chrono_key`; ``panels``: panel id -> its earliest lane's `chrono_key`."""
+    -> its rejections' ``(Unit stamp, registered slug)`` (`_rejection_identity`); ``builds``: that identity -> every
+    Build stamped with it (`_build_identity`), archived ones included, oldest first, as ``(chrono_key, its 1-based
+    round among them while queued or running, else None)``; ``order``: card id -> `chrono_key`; ``panels``: panel id
+    -> its earliest lane's `chrono_key`."""
 
     units: Mapping[str, tuple[str, str]]
     builds: Mapping[tuple[str, str], _Builds]
@@ -144,15 +145,15 @@ class Retirements:
         return min(starts, default=None)
 
     def retirement(self, key: str, start: Optional[Chrono], max_retries: Any) -> tuple[bool, Optional[str]]:
-        """``(retired, reason)`` of the rejection round governing delivery group ``key``: retired by any Build of the
-        same logical Unit created after the round's first card (``start``, `round_start`), whatever group its target,
-        branch or completion metadata puts it in; with the `retry_reason` of the newest such Build while one is queued
-        or running, else ``None`` (superseded: nothing to decide). An unknown Unit or an unattributed round (``None``)
-        is never retired."""
+        """``(retired, reason)`` of the rejection round governing delivery group ``key``: retired exactly when a Build
+        stamped with the same Unit and Repository was created after the round's first card (``start``,
+        `round_start`), whatever its status; with the `retry_reason` of the newest such Build while one is queued or
+        running, else ``None`` (superseded: nothing to decide). An unidentified rejection or an unattributed round
+        (``None``) is never retired."""
         ident = self.units.get(key)
         if ident is None or start is None:
             return False, None
-        later = [i for at, i in self.builds.get(ident, ()) if at > start]  # this Unit's Builds only
+        later = [i for at, i in self.builds.get(ident, ()) if at > start]
         pending = [i for i in later if i is not None]
         return bool(later), retry_reason(max(pending), max_retries) if pending else None
 
@@ -160,37 +161,37 @@ class Retirements:
 NO_RETIREMENTS = Retirements(MappingProxyType({}), MappingProxyType({}), MappingProxyType({}), MappingProxyType({}))
 
 
-def _group_repo(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[str]:
-    """The one registered Repository slug (`WorkstreamFacts.repo_policies`) a delivery group's Change and its cards'
-    own ``- Repository:`` stamps name; none, several or an unregistered one: ``None``."""
+def _registered(repo: Any, facts: WorkstreamFacts) -> Optional[str]:
+    """The registered slug a Repository spelling resolves to (`WorkstreamFacts.repo_policies`), else ``None``."""
+    return facts.repo_policies.get(repo.strip().lower(), _UNRESOLVED)[2] if isinstance(repo, str) else None
+
+
+def _rejection_identity(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[tuple[str, str]]:
+    """``(Unit stamp, registered slug)`` of a delivery group's rejections: its cards' one ``- Unit:`` stamp and the one
+    registered Repository its Change and its cards' own ``- Repository:`` stamps name; none, several or an
+    unregistered one: ``None`` (never retired)."""
     change = unit_change(str(unit["key"]), unit["cards"])
     named = {c.get("repo_stamp") for c in unit["cards"]} | ({change[0]} if change is not None else set())
-    repos = {facts.repo_policies.get(r.strip().lower(), _UNRESOLVED)[2] if isinstance(r, str) else None
-             for r in named - {None}}
-    return str(repos.pop()) if len(repos) == 1 and None not in repos else None
-
-
-def _logical_unit(unit: Mapping[str, Any], repo: str) -> Optional[tuple[str, str]]:
-    """``(Unit stamp, registered slug)`` of a delivery group: its cards' one trusted ``- Unit:`` stamp and its
-    `_group_repo` ``repo``; none or several stamps: ``None`` (only the group's own rounds can retire its rejections)."""
+    repos = {_registered(r, facts) for r in named - {None}}
     slugs = {s for c in unit["cards"] if (s := unit_slug(c))}
-    return (slugs.pop(), repo) if len(slugs) == 1 else None
+    return (slugs.pop(), str(repos.pop())) if len(slugs) == 1 and len(repos) == 1 and None not in repos else None
+
+
+def _build_identity(build: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[tuple[str, str]]:
+    """``(Unit stamp, registered slug)`` of a Build's own header stamps (`card_memo.build_stamps`), else ``None``."""
+    slug, repo = unit_slug(build), _registered(build.get("repo_stamp"), facts)
+    return (slug, repo) if slug and repo else None
 
 
 def retirements(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> Retirements:
-    """The Workstream's `Retirements` index, built once per projection in O(cards log cards). A Build counts for its
-    own ``- Unit:`` stamp within its group's `_group_repo`, so how targets, shared branches or completion metadata
-    group it never changes what it retires; evidence never moves between groups."""
-    units_of: dict[str, tuple[str, str]] = {}
+    """The Workstream's `Retirements` index, built once per projection in O(cards log cards): each rejection's identity
+    from its own delivery group and each Build (``facts.builds``, archived ones included) by its own stamps alone, so
+    no status, target, branch, group, parent, completion metadata or sibling Card changes what a Build retires."""
+    units_of = {str(u["key"]): ident for u in units if (ident := _rejection_identity(u, facts)) is not None}
     builds: dict[tuple[str, str], list[tuple[Chrono, bool]]] = {}
-    for unit in units:
-        if (repo := _group_repo(unit, facts)) is None:
-            continue
-        if (ident := _logical_unit(unit, repo)) is not None:
-            units_of[str(unit["key"])] = ident
-        for card in unit["cards"]:
-            if norm_phase(card) == "build" and (slug := unit_slug(card)):
-                builds.setdefault((slug, repo), []).append((chrono_key(card), card.get("status") in _PENDING_STATUSES))
+    for build in facts.builds:
+        if (ident := _build_identity(build, facts)) is not None:
+            builds.setdefault(ident, []).append((chrono_key(build), build.get("status") in _PENDING_STATUSES))
     order: dict[str, Chrono] = {}
     panels: dict[str, Chrono] = {}
     for card in facts.cards:
