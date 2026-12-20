@@ -49,8 +49,10 @@
     {"path": "src/factonio/verification/deferred_criteria.py", "tests": ["tests.test_deferred_criteria"]},
     {"path": "src/factonio/metrics/build_progress.py", "tests": ["tests.test_build_progress.TestBuildProgressCore"]},
     {"path": "src/factonio/verification/findings_ledger.py", "tests": ["tests.test_findings_ledger"]},
-    {"path": "src/factonio/verification/rounds.py", "tests": ["tests.test_retry_limit", "tests.test_findings_ledger"]},
-    {"path": "src/factonio/verification/retry_assessment.py", "tests": ["tests.test_retry_limit"]},
+    {"path": "src/factonio/verification/rounds.py", "tests": ["tests.test_mutation_hardening_retry", "tests.test_retry_limit",
+                                                         "tests.test_findings_ledger"]},
+    {"path": "src/factonio/verification/retry_assessment.py", "tests": ["tests.test_mutation_hardening_retry",
+                                                                     "tests.test_retry_limit"]},
     {"path": "src/factonio/verification/review_correction.py", "tests": ["tests.review_correction_cases", "tests.test_findings_ledger"]},
     {"path": "src/factonio/verification/retry_wake_notice.py", "tests": ["tests.test_retry_limit"]}
   ]
