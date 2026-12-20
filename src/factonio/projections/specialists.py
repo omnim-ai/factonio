@@ -36,8 +36,7 @@ from ..repos.specialist_gate import (
 )
 from . import actions
 from .served import served_text
-from .workstream_actions import (NO_RETIREMENTS, Retirements, WorkstreamFacts, retirement, retry_reason, retry_round,
-                                 round_start, unit_policy)
+from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
 
 TEXT_MAX = 2000
@@ -200,7 +199,7 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
                 ) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one Unit row of `workstreams.project_view` (``None`` when nothing applies),
     its countersign pinned to the registered slug of the Change's Repository, disabled while a Build retry runs
-    (also a newer one in another group of the same Unit: ``retired``, `workstream_actions.retirement`) and withdrawn
+    (also a newer one of the same Unit in any group: ``retired``, `workstream_actions.Retirements`) and withdrawn
     once a Build newer than its roster round superseded it."""
     decided = facts.specialist_reviews.get(str(unit["key"]))
     if decided is None:
@@ -208,8 +207,8 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
     retry, key = retry_round(unit["cards"]), str(unit["key"])
     slug = unit_policy({"repo": decided["repo"]}, facts)[2] if str(decided["repo"]).strip() else None
     done, reason = (True, retry_reason(retry, facts.meta.get("max_retries"))) if retry is not None else \
-        retirement(retired, key, round_start(facts.cards, _roster_cards(decided.get("review"))),
-                   facts.meta.get("max_retries"))
+        retired.retirement(key, retired.round_start(_roster_cards(decided.get("review"))),
+                           facts.meta.get("max_retries"))
     view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=reason)
     if view is not None and reason is None and done:
         view["actions"] = [a for a in view["actions"] if a["kind"] != "countersign_specialists"]

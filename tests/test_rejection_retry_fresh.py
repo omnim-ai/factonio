@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import unittest
 from contextlib import ExitStack, closing
 from typing import Any, Optional
@@ -74,28 +75,30 @@ class _PanelBoard(unittest.TestCase):
                         at + 5 if meta else None, "completed" if meta else None, json.dumps(meta) if meta else None))
         self.db.commit()
 
-    def panel(self, panel_id: str, at: int, ids: dict[str, tuple[str, str]]) -> None:
+    def panel(self, panel_id: str, at: int, ids: dict[str, tuple[str, str]], unit: str = UNIT, number: int = 634
+              ) -> None:
         from factonio.trail import log_decision
 
+        target = {**TARGET, "pr_number": number}
         lanes = []
         for vendor, verdict in (("openai", "reject"), ("anthropic", "pass")):
             code, behavior = ids[vendor]
             lanes.append({"vendor": vendor, "verify_code_task_id": code, "verify_behavior_task_id": behavior})
             for lane, cid in (("code", code), ("behavior", behavior)):
                 body = (f"## Factonio {lane.title()} Check Card\n- Repository: `{REPO}`\n"
-                        f"- Pull Request: `{REPO}#634`\n- Expected HEAD SHA: `{HEAD}`\n- Workstream: `{WS}`\n"
-                        f"- Unit: `{UNIT}`\n- Verification panel: `{panel_id}` (rigor=`high`, "
+                        f"- Pull Request: `{REPO}#{number}`\n- Expected HEAD SHA: `{HEAD}`\n- Workstream: `{WS}`\n"
+                        f"- Unit: `{unit}`\n- Verification panel: `{panel_id}` (rigor=`high`, "
                         f"vendor=`{vendor}`, model=`demo/model`)\n")
-                self.card(cid, body, f"verify-{lane}", at, {**TARGET, "verdict": verdict})
+                self.card(cid, body, f"verify-{lane}", at, {**target, "verdict": verdict})
         log_decision("spawn_verify", workstream=WS, repo_slug=SLUG, result="spawned",
-                     evidence={**TARGET, "unit": UNIT, "target_mode": "pr", "rigor": "high",
+                     evidence={**target, "unit": unit, "target_mode": "pr", "rigor": "high",
                                "panel_id": panel_id, "panel_lanes": lanes, "vendors": ["openai", "anthropic"]})
 
-    def gate(self) -> None:
+    def gate(self, number: int = 634) -> None:
         from factonio.trail import capture_gate_snapshot
 
         capture_gate_snapshot({"ok": True, "repo": REPO, "head_sha": HEAD, "state": "OPEN", "base_branch": "main"},
-                              repo_slug=SLUG, forge="github", change_id=634)
+                              repo_slug=SLUG, forge="github", change_id=number)
 
     def status(self, cid: str, status: str) -> None:
         self.db.execute("UPDATE tasks SET status=? WHERE id=?", (status, cid))
@@ -147,6 +150,83 @@ class TestFreshReviewRejection(_PanelBoard):
         assert item is not None
         self.assertEqual((item["lane"], item["sign"]["enabled"], item["sign"]["pins"], count),
                          ("handled", False, pins, 0))
+
+
+def _stamp(unit: str, branch: Optional[str] = None) -> str:
+    """`BUILD` stamped for ``unit``, optionally retrying onto the unpublished local ``branch`` at `HEAD`."""
+    local = f"- Local branch target: `{branch}` (base=`main`, head=`{HEAD}`)\n" if branch else ""
+    return BUILD.replace(f"- Unit: `{UNIT}`", f"- Unit: `{unit}`") + local
+
+
+class TestRetirementFollowsTheUnitsBuilds(_PanelBoard):
+    """A Build retires its own Unit's rejection however its target groups it: completion metadata naming the original
+    Change (t_77acb4bf#1) or an unpublished branch shared with another Unit (t_5910ec8e#1)."""
+
+    def complete(self, cid: str, meta: dict[str, Any]) -> None:
+        self.db.execute("INSERT INTO task_runs (task_id,profile,status,started_at,ended_at,outcome,metadata) "
+                        "VALUES (?,'factonio','completed',1797713700,1797713705,'completed',?)", (cid, json.dumps(meta)))
+        self.status(cid, "done")
+
+    def lanes(self) -> tuple[dict[str, tuple[str, bool, bool]], int]:
+        """``({unit key: (lane, needs_you, Countersign enabled)} of every review rejection, Needs you count)``; Inbox,
+        item detail, Workstream list and detail and `GET /status` agree after a fresh read."""
+        from factonio.projections import memo
+
+        memo.clear()
+        items = [i for i in self.client.get(f"{API}/v2/inbox").json()["items"] if i["workstream"] == WS]
+        count = sum(1 for i in items if i["needs_you"])
+        detail = self.client.get(f"{API}/v2/workstreams/{WS}").json()["needs_you_count"]
+        listed = [w["needs_you_count"] for w in self.client.get(f"{API}/v2/workstreams").json()["workstreams"]
+                  if w["workstream"] == WS]
+        status = self.client.get(f"{API}/status").json()["attention"]["need_you_count"]
+        self.assertEqual((detail, listed, status), (count, [count], count))
+        out = {}
+        for item in (i for i in items if i["kind"] == "review_rejection"):
+            served = self.client.get(f"{API}/v2/inbox/{item['id']}").json()["item"]
+            [sign] = [a["enabled"] for a in served["actions"] if a["kind"] == "countersign"]
+            out[item["unit_key"]] = (served["lane"], served["needs_you"], sign)
+        return out, count
+
+    def test_a_finished_retry_stays_retired_after_its_completion_names_the_original_change(self):
+        self.card("t_654ee448", BUILD, "build", 1797710271, TARGET)
+        self.panel("vp_cef2ca580a", 1797713173, FIRST)
+        self.gate()
+        key = f"pr:{REPO}#634"
+        self.assertEqual(self.lanes(), ({key: ("needs_you", True, True)}, 1))
+        self.card("t_30dd11d0", BUILD, "build", 1797713610, None)
+        self.assertEqual(self.lanes(), ({key: ("handled", False, False)}, 0))
+        self.status("t_30dd11d0", "done")
+        self.assertEqual(self.lanes(), ({}, 0))
+        self.complete("t_30dd11d0", TARGET)  # the finished retry now resolves to the original Change
+        self.assertEqual(self.lanes(), ({}, 0))
+        units = [u["key"] for u in self.client.get(f"{API}/v2/workstreams/{WS}").json()["units"]]
+        self.assertEqual(units, [key])  # it joined that Change's delivery group
+
+    def _walk(self, branches: tuple[str, str]) -> None:
+        units = {634: UNIT, 635: "u-second", 636: "u-control"}
+        for n, (number, unit) in enumerate(units.items()):
+            self.card(f"t_b{number}", _stamp(unit), "build", 1797710000 + n, {**TARGET, "pr_number": number})
+            ids = {v: (f"t_{v[:2]}c{number}", f"t_{v[:2]}b{number}") for v in ("openai", "anthropic")}
+            self.panel(f"vp_{number}", 1797711000 + n, ids, unit, number)
+            self.gate(number)
+        keys = {number: f"pr:{REPO}#{number}" for number in units}
+        actionable = ("needs_you", True, True)
+        self.assertEqual(self.lanes(), ({k: actionable for k in keys.values()}, 3))
+        self.card("t_r635", _stamp("u-second", branches[1]), "build", 1797712000, None)
+        self.assertEqual(self.lanes(), ({keys[634]: actionable, keys[635]: ("handled", False, False),
+                                         keys[636]: actionable}, 2))  # another Unit's Build never retires #634
+        self.card("t_r634", _stamp(UNIT, branches[0]), "build", 1797712001, None)
+        self.assertEqual(self.lanes(), ({keys[634]: ("handled", False, False), keys[635]: ("handled", False, False),
+                                         keys[636]: actionable}, 1))
+        for cid in ("t_r634", "t_r635"):
+            self.status(cid, "done")
+        self.assertEqual(self.lanes(), ({keys[636]: actionable}, 1))
+
+    def test_units_retrying_onto_one_shared_branch_each_retire_only_their_own_rejection(self):
+        self._walk(("retry-from-main", "retry-from-main"))
+
+    def test_units_retrying_onto_distinct_branches_each_retire_only_their_own_rejection(self):
+        self._walk(("retry-a", "retry-b"))
 
 
 class TestSameSecondReviewRejection(_PanelBoard):
@@ -251,13 +331,38 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
                          (lg.SHA, ["sdk"]))
         self.assertEqual([a["enabled"] for a in review["actions"] if a["kind"] == "countersign_specialists"], [True])
 
+    def test_a_finished_retry_stays_retired_after_its_completion_names_the_original_change(self):
+        from tests import test_land_gate_wiring as lg
+
+        lg._finish(lg._round(v2s.POLICY)["sdk"], "reject", "sdk")
+        item, count, first = self.read()
+        assert item is not None
+        self.assertEqual((item["lane"], item["sign"]["enabled"], count), ("needs_you", True, 1))
+        retry = self.retry()
+        self.status(retry, "running")
+        item, count, _ = self.read()
+        assert item is not None
+        self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"], count), ("handled", False, False, 0))
+        self.status(retry, "done")
+        self.assertEqual(self.read()[:2], (None, 0))
+        with closing(sqlite3.connect(self.db)) as conn:  # its completion metadata names the original Change
+            conn.execute("INSERT INTO task_runs (task_id,profile,status,started_at,ended_at,outcome,metadata) "
+                         "VALUES (?,'factonio','completed',?,?,'completed',?)", (retry, int(time.time()),
+                         int(time.time()), json.dumps({"repo": lg.REPO, "pr_number": 21, "head_sha": lg.SHA})))
+            conn.commit()
+        v2s._snapshot()
+        item, count, review = self.read()
+        self.assertEqual((item, count, review["round"]["id"]), (None, 0, first["round"]["id"]))
+        self.assertNotIn("countersign_specialists", [a["kind"] for a in review["actions"]])
+        units = [u["key"] for u in self._client().get(f"{API}/v2/workstreams/{v2s.WS}").json()["units"]]
+        self.assertNotIn(f"card:{retry}", units)  # it joined Change #21's delivery group
+
 
 class TestSameSecondSpecialistRejection(_SpecialistBoard):
     """The retry and the roster's specialist Cards are created in one whole second (the Kanban clock is held there);
     only board insertion order separates them."""
 
     def _board(self, retry_first: bool) -> str:
-        import time
         from unittest import mock
 
         from tests import test_land_gate_wiring as lg

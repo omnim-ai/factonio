@@ -6,6 +6,7 @@ Build stops, the old one asks for nothing. Pure `workstreams.project_view` + `in
 
 from __future__ import annotations
 
+import itertools
 import unittest
 from datetime import datetime, timezone
 from typing import Any
@@ -270,6 +271,116 @@ class TestSameSecondBoardOrder(unittest.TestCase):
                     item = _rejections(view, kind)[KEY7]
                     self.assertEqual((item["lane"], item["needs_you"], _sign(item, sign_kind)["enabled"]),
                                      ("needs_you", True, True))
+
+
+SHARED = {"repo": "acme/api", "branch": "retry-from-main", "base_branch": "main", "head_sha": SHA, "source": "card"}
+
+
+def _reviews(*numbers: int) -> dict[str, Any]:
+    """`_review_facts` of a required ``sec`` rejection on each Change ``numbers`` (roster Card ``t_sp<number>``)."""
+    out = {}
+    for n in numbers:
+        decided = _review_facts(card_id=f"t_sp{n}")[KEY7]
+        review = {**decided["review"], "round": {**decided["review"]["round"], "id": f"d_r{n}", "pr_number": n}}
+        out[f"pr:acme/api#{n}"] = {**decided, "target": {"pr_number": n}, "change_id": n, "review": review}
+    return out
+
+
+def _unit_cards(unit: str, number: int, kind: str) -> list[dict[str, Any]]:
+    """Unit ``unit``'s rejected round on Change ``number``: a ``review_rejection`` panel, or a passing panel plus the
+    roster Card of its ``specialist_rejection`` (`_reviews`)."""
+    cards = _rejected(unit=unit, number=number, prefix=f"t_{number}")
+    if kind == "review_rejection":
+        return cards
+    pr = {"repo": "acme/api", "number": number, "head_sha": SHA}
+    return [*({**c, "verdict": "pass"} for c in cards), {**_roster(cid=f"t_sp{number}"), "pr": pr}]
+
+
+KINDS = {"review_rejection": "countersign", "specialist_rejection": "countersign_specialists"}
+
+
+class TestRetirementFollowsTheUnitsOwnBuilds(unittest.TestCase):
+    """Retirement is decided by the Unit's own Builds, not by how a target, a shared branch or completion metadata
+    groups them (t_77acb4bf#1, t_5910ec8e#1)."""
+
+    def _view(self, kind: str, cards: list[dict[str, Any]], numbers: tuple[int, ...]) -> dict[Any, tuple[Any, ...]]:
+        kw = {"specialist_reviews": _reviews(*numbers)} if kind == "specialist_rejection" else {}
+        view = _view(cards, [_gate(n) for n in numbers], **kw)
+        return {k: (i["lane"], i["needs_you"], _sign(i, KINDS[kind])["enabled"], view[0]["needs_you_count"])
+                for k, i in _rejections(view, kind).items()}
+
+    def test_a_finished_retry_whose_completion_names_the_original_change_stays_retired(self):
+        pr7 = {"repo": "acme/api", "number": 7, "head_sha": SHA}
+        for kind in KINDS:
+            with self.subTest(kind):
+                cards = _unit_cards("u1", 7, kind)
+                self.assertEqual(self._view(kind, cards, (7,)), {KEY7: ("needs_you", True, True, 1)})
+                self.assertEqual(self._view(kind, [*cards, _retry()], (7,)), {KEY7: ("handled", False, False, 0)})
+                self.assertEqual(self._view(kind, [*cards, _retry("done")], (7,)), {})
+                joined = _retry("done", pr=pr7)  # its completion metadata names the original Change
+                self.assertEqual(self._view(kind, [*cards, joined], (7,)), {})
+                self.assertEqual(self._view(kind, [*cards, {**joined, "status": "blocked"}], (7,)), {})
+
+    def test_units_retrying_onto_one_shared_branch_each_retire_only_their_own_rejection(self):
+        for kind in KINDS:
+            cards = [*_unit_cards("u1", 7, kind), *_unit_cards("u2", 9, kind), *_unit_cards("u3", 11, kind)]
+            branches = {"shared branch": ("retry-from-main", "retry-from-main"), "distinct branches": ("r1", "r2")}
+            for name, (b1, b2) in branches.items():
+                with self.subTest(kind, branches=name):
+                    retries = [_retry(at=T0 + 100, local_target={**SHARED, "branch": b1}),
+                               _retry(at=T0 + 101, unit="u2", cid="t_r2", local_target={**SHARED, "branch": b2})]
+                    lanes = self._view(kind, [*cards, *retries], (7, 9, 11))
+                    self.assertEqual(lanes, {KEY7: ("handled", False, False, 1),
+                                             "pr:acme/api#9": ("handled", False, False, 1),
+                                             "pr:acme/api#11": ("needs_you", True, True, 1)})
+                    stopped = [{**r, "status": "done"} for r in retries]
+                    self.assertEqual(self._view(kind, [*cards, *stopped], (7, 9, 11)),
+                                     {"pr:acme/api#11": ("needs_you", True, True, 1)})
+
+    def test_another_units_build_never_retires_even_on_the_same_branch(self):
+        for kind in KINDS:
+            cards = [*_unit_cards("u1", 7, kind), *_unit_cards("u2", 9, kind)]
+            others = {f"{where} {status}": _retry(status, unit="u2", cid="t_r2", local_target=target)
+                      for where, target in (("shared branch", SHARED), ("untargeted", None))
+                      for status in ("running", "done")}
+            for name, other in others.items():
+                with self.subTest(kind, other=name):
+                    lanes = self._view(kind, [*cards, other], (7, 9))
+                    self.assertEqual(lanes[KEY7][:3], ("needs_you", True, True))
+
+
+class TestRetirementWorkIsLinear(unittest.TestCase):
+    """The retirement index is built once per Workstream scope and each rejection looks up only its own round
+    (t_77acb4bf#2): doubling independent Units at most doubles the Workstream card visits made by the projection's
+    action modules."""
+
+    WATCHED = frozenset({"factonio.projections.workstream_actions", "factonio.projections.specialists"})
+
+    def _visits(self, n: int) -> int:
+        import sys
+
+        watched, visits = self.WATCHED, [0]
+
+        class Counted(list[dict[str, Any]]):  # facts.cards, counting the iterations the watched modules make
+            def __iter__(self) -> Any:
+                mine = sys._getframe(1).f_globals.get("__name__") in watched
+                for card in super().__iter__():
+                    visits[0] += mine
+                    yield card
+
+        numbers = tuple(range(1, 2 * n, 2))
+        cards = [c for i, k in enumerate(numbers) for c in
+                 _unit_cards(f"u{k}", k, ("review_rejection", "specialist_rejection")[i % 2])]
+        view = ws.project_view(fx._facts(Counted(cards), meta={"change_gates": [_gate(k) for k in numbers]},
+                                         repo_policies=POLICIES, specialist_reviews=_reviews(*numbers[1::2])))
+        self.assertEqual(view[0]["needs_you_count"], n)  # every independent rejection stays actionable
+        return visits[0]
+
+    def test_doubling_independent_units_at_most_doubles_card_visits(self):
+        counts = [self._visits(n) for n in (10, 20, 40)]
+        self.assertGreater(counts[0], 0)  # the counter observes the watched modules
+        for small, large in itertools.pairwise(counts):
+            self.assertLessEqual(large, 2 * small, counts)
 
 
 if __name__ == "__main__":

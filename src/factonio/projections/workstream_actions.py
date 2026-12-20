@@ -4,6 +4,7 @@ eligibility and the reasons a unit cannot land. Zero I/O.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Collection, Mapping, Optional, Sequence
 
@@ -117,72 +118,94 @@ def retry_view(cards: Sequence[Card], max_retries: Any, rounds: Optional[Sequenc
 
 
 Chrono = tuple[float, float, str]  # `chrono_key`
-Retired = tuple[tuple[Chrono, Optional[int]], ...]
-# Unit key -> every Build of the same logical Unit (`_logical_unit`) in another delivery group: ``(its chrono_key, its
-# 1-based round among that Unit's Builds while queued or running, else None)``.
-Retirements = Mapping[str, Retired]
-NO_RETIREMENTS: Retirements = MappingProxyType({})
+_Builds = tuple[tuple[Chrono, Optional[int]], ...]
 _UNRESOLVED: Policy = ("ask", None, None)
 
 
-def _logical_unit(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[tuple[str, str]]:
-    """``(Unit stamp, registered slug)`` of one delivery group: its cards' one trusted ``- Unit:`` stamp and the one
-    registered Repository (`WorkstreamFacts.repo_policies`) its Change and its cards' own ``- Repository:`` stamps
-    name. No, several or an unregistered Repository: ``None`` (the group relates to no other)."""
-    slugs = {s for c in unit["cards"] if (s := unit_slug(c))}
+@dataclass(frozen=True)
+class Retirements:
+    """One Workstream's retirement index (`retirements`), shared by both rejection kinds. ``units``: delivery group key
+    -> its logical Unit (`_logical_unit`); ``builds``: logical Unit -> every Build of it in any group, oldest first, as
+    ``(chrono_key, its 1-based round among them while queued or running, else None)``; ``order``: card id ->
+    `chrono_key`; ``panels``: panel id -> its earliest lane's `chrono_key`."""
+
+    units: Mapping[str, tuple[str, str]]
+    builds: Mapping[tuple[str, str], _Builds]
+    order: Mapping[str, Chrono]
+    panels: Mapping[str, Chrono]
+
+    def round_start(self, ids: Collection[Any], panel_id: Any = None) -> Optional[Chrono]:
+        """Board creation order (`chrono_key`: ``created_at``, then the board's ``seq`` for a same-second tie) of a
+        rejection round's earliest card: one of its own Cards (``ids``) or a lane of its panel (``panel_id``); ``None``
+        when none is on the board. Looks up only that round's ids."""
+        starts = [at for i in ids if (at := self.order.get(str(i))) is not None]
+        if isinstance(panel_id, str) and (at := self.panels.get(panel_id)) is not None:
+            starts.append(at)
+        return min(starts, default=None)
+
+    def retirement(self, key: str, start: Optional[Chrono], max_retries: Any) -> tuple[bool, Optional[str]]:
+        """``(retired, reason)`` of the rejection round governing delivery group ``key``: retired by any Build of the
+        same logical Unit created after the round's first card (``start``, `round_start`), whatever group its target,
+        branch or completion metadata puts it in; with the `retry_reason` of the newest such Build while one is queued
+        or running, else ``None`` (superseded: nothing to decide). An unknown Unit or an unattributed round (``None``)
+        is never retired."""
+        ident = self.units.get(key)
+        if ident is None or start is None:
+            return False, None
+        later = [i for at, i in self.builds.get(ident, ()) if at > start]  # this Unit's Builds only
+        pending = [i for i in later if i is not None]
+        return bool(later), retry_reason(max(pending), max_retries) if pending else None
+
+
+NO_RETIREMENTS = Retirements(MappingProxyType({}), MappingProxyType({}), MappingProxyType({}), MappingProxyType({}))
+
+
+def _group_repo(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[str]:
+    """The one registered Repository slug (`WorkstreamFacts.repo_policies`) a delivery group's Change and its cards'
+    own ``- Repository:`` stamps name; none, several or an unregistered one: ``None``."""
     change = unit_change(str(unit["key"]), unit["cards"])
     named = {c.get("repo_stamp") for c in unit["cards"]} | ({change[0]} if change is not None else set())
     repos = {facts.repo_policies.get(r.strip().lower(), _UNRESOLVED)[2] if isinstance(r, str) else None
              for r in named - {None}}
-    if len(slugs) != 1 or len(repos) != 1 or None in repos:
-        return None
-    return slugs.pop(), str(repos.pop())
+    return str(repos.pop()) if len(repos) == 1 and None not in repos else None
 
 
-def retirements(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> dict[str, Retired]:
-    """Each delivery group's `Retirements` entry: the Builds of its logical Unit in other groups, in board creation
-    order (`chrono_key`). Groups split by target (an untargeted retry, a new Change) are related for attention only;
-    their evidence never merges. Whether such a Build retires a rejection depends on that rejection's own round
-    (`retirement`), never on the age of the group's Build."""
-    idents = [_logical_unit(u, facts) for u in units]
-    builds: dict[tuple[str, str], list[Card]] = {}
-    for unit, ident in zip(units, idents, strict=True):
-        if ident is not None:
-            builds.setdefault(ident, []).extend(c for c in unit["cards"] if norm_phase(c) == "build")
-    out: dict[str, Retired] = {}
-    for unit, ident in zip(units, idents, strict=True):
-        own = {id(c) for c in unit["cards"]}
-        others = () if ident is None else tuple(
-            (chrono_key(b), i if b.get("status") in _PENDING_STATUSES else None)
-            for i, b in enumerate(sorted(builds[ident], key=chrono_key), 1) if id(b) not in own)
-        if others:
-            out[str(unit["key"])] = others
-    return out
+def _logical_unit(unit: Mapping[str, Any], repo: str) -> Optional[tuple[str, str]]:
+    """``(Unit stamp, registered slug)`` of a delivery group: its cards' one trusted ``- Unit:`` stamp and its
+    `_group_repo` ``repo``; none or several stamps: ``None`` (only the group's own rounds can retire its rejections)."""
+    slugs = {s for c in unit["cards"] if (s := unit_slug(c))}
+    return (slugs.pop(), repo) if len(slugs) == 1 else None
 
 
-def retirement(retired: Retirements, key: str, start: Optional[Chrono], max_retries: Any
-               ) -> tuple[bool, Optional[str]]:
-    """``(retired, reason)`` of the rejection round that governs unit ``key``: retired only by a Build of
-    ``retired[key]`` created after that round's first board card (``start``, `round_start`; ``None``: the round is
-    unattributed and never retired), with the `retry_reason` of the newest such Build while one is queued or running,
-    else ``None`` (superseded: nothing to decide)."""
-    later = [index for at, index in retired.get(key, ()) if start is not None and at > start]
-    pending = [i for i in later if i is not None]
-    return bool(later), retry_reason(max(pending), max_retries) if pending else None
+def retirements(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> Retirements:
+    """The Workstream's `Retirements` index, built once per projection in O(cards log cards). A Build counts for its
+    own ``- Unit:`` stamp within its group's `_group_repo`, so how targets, shared branches or completion metadata
+    group it never changes what it retires; evidence never moves between groups."""
+    units_of: dict[str, tuple[str, str]] = {}
+    builds: dict[tuple[str, str], list[tuple[Chrono, bool]]] = {}
+    for unit in units:
+        if (repo := _group_repo(unit, facts)) is None:
+            continue
+        if (ident := _logical_unit(unit, repo)) is not None:
+            units_of[str(unit["key"])] = ident
+        for card in unit["cards"]:
+            if norm_phase(card) == "build" and (slug := unit_slug(card)):
+                builds.setdefault((slug, repo), []).append((chrono_key(card), card.get("status") in _PENDING_STATUSES))
+    order: dict[str, Chrono] = {}
+    panels: dict[str, Chrono] = {}
+    for card in facts.cards:
+        at = order[str(card.get("id"))] = chrono_key(card)
+        if isinstance(panel := card.get("panel_id"), str) and (panel not in panels or at < panels[panel]):
+            panels[panel] = at
+    indexed = {ident: tuple((at, i if live else None) for i, (at, live) in enumerate(sorted(rows), 1))
+               for ident, rows in builds.items()}
+    return Retirements(units_of, indexed, order, panels)
 
 
 def unit_round_facts(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts
-                     ) -> tuple[list[list[list[Card]]], dict[str, Retired]]:
-    """``(rounds, retired)``: each unit's rounds (`unit_plan`: its actions and detail) and their `retirements`."""
+                     ) -> tuple[list[list[list[Card]]], Retirements]:
+    """``(rounds, retired)``: each unit's rounds (`unit_plan`: its actions and detail) and the `retirements` index."""
     return [[list(r.cards) for r in unit_plan(u)] for u in units], retirements(units, facts)
-
-
-def round_start(cards: Sequence[Card], ids: Collection[str], panel_id: Any = None) -> Optional[Chrono]:
-    """Board creation order (`chrono_key`: ``created_at``, then the board's ``seq`` for a same-second tie) of a
-    rejection round's earliest card: one of its own Cards (``ids``) or a lane of its panel (``panel_id``); ``None``
-    when none is on the board. The one precedence source of `retirement` for both rejection kinds."""
-    return min((chrono_key(c) for c in cards
-                if str(c.get("id")) in ids or panel_id is not None and c.get("panel_id") == panel_id), default=None)
 
 
 def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
@@ -209,8 +232,8 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         return []
     reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
     if retry is None:
-        start = round_start(facts.cards, {str(i) for i in target["verify_card_ids"]}, target["panel_id"])
-        done, reason = retirement(retired, str(unit["key"]), start, facts.meta.get("max_retries"))
+        start = retired.round_start(target["verify_card_ids"], target["panel_id"])
+        done, reason = retired.retirement(str(unit["key"]), start, facts.meta.get("max_retries"))
         if done and reason is None:
             return []
     return [actions.countersign_action(
