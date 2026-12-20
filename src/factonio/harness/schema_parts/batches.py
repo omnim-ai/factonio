@@ -1,5 +1,5 @@
-"""Stdlib-only schema-v5 ordered hook batches: the one schedule policy that validation, owner approval, gate
-loosening and execution share.
+"""Stdlib-only schema-v5 hook keys: ordered hook batches (the one schedule policy that validation, owner approval, gate
+loosening and execution share) and the duplicate-aware read of both v5 keys, ``batch`` and ``resources``.
 
 A hook's ``batch`` is a positive JSON integer; equal numbers form one group and groups run in ascending order, each
 finishing before the next is admitted. A completed required failure in a group stops every later group. Without
@@ -16,6 +16,11 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 # The schema-v5 hook key (listed in `constants.HOOK_KEYS`): bound to the approval digest and compared by gate
 # loosening, unlike the scheduling hint `exclusive`.
 BATCH_KEY = "batch"
+# The schema-v5 hook key claiming shared host slots (`foundation.validators.validate_resource_claims`): independent
+# of batching, outside the approval digest; lowering a committed claim is gate loosening.
+RESOURCES_KEY = "resources"
+# Hook keys only a schema-v5 harness.json may declare; a verify.md hook line may declare neither.
+V5_ONLY_HOOK_KEYS: tuple[str, ...] = (BATCH_KEY, RESOURCES_KEY)
 
 
 def validate_batch(value: Any, label: str) -> int:
@@ -28,15 +33,33 @@ def validate_batch(value: Any, label: str) -> int:
     return value
 
 
-class DuplicateBatchError(ValueError):
-    """A JSON object repeats ``batch``: a conflicting declaration that no reader may resolve last-wins."""
+class DuplicateHookKeyError(ValueError):
+    """A JSON object repeats ``batch`` or ``resources``, or a ``resources`` claim repeats a resource name: a
+    conflicting declaration that no reader may resolve last-wins."""
 
 
-def reject_duplicate_batch(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """JSON ``object_pairs_hook``: an object repeating ``batch`` (conflicting or equal) raises `DuplicateBatchError`."""
-    if sum(1 for key, _ in pairs if key == BATCH_KEY) > 1:
-        raise DuplicateBatchError(f"a hook declares `{BATCH_KEY}` more than once")
-    return dict(pairs)
+class _RepeatedKeys(dict[str, Any]):
+    """A decoded JSON object that repeated a key (last value kept), so the enclosing hook can refuse it as a claim."""
+
+    def __init__(self, pairs: list[tuple[str, Any]], repeated: list[str]) -> None:
+        super().__init__(pairs)
+        self.repeated = repeated
+
+
+def reject_duplicate_hook_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """JSON ``object_pairs_hook``: an object repeating `V5_ONLY_HOOK_KEYS` (conflicting or equal values), or whose
+    ``resources`` object repeats a name, raises `DuplicateHookKeyError`. Any other object with a repeated key decodes
+    last-wins as before."""
+    keys = [key for key, _ in pairs]
+    for key in V5_ONLY_HOOK_KEYS:
+        if keys.count(key) > 1:
+            raise DuplicateHookKeyError(f"a hook declares `{key}` more than once")
+    claims = dict(pairs).get(RESOURCES_KEY)
+    if isinstance(claims, _RepeatedKeys):
+        raise DuplicateHookKeyError(f"a hook's `{RESOURCES_KEY}` repeats resource name(s) "
+                                    + ", ".join(repr(k[:64]) for k in claims.repeated))
+    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    return _RepeatedKeys(pairs, repeated) if repeated else dict(pairs)
 
 
 def batch_partition_error(hooks: Sequence[Mapping[str, Any]], *, dense: bool = True) -> Optional[str]:

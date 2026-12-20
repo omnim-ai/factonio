@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from ..foundation.vocabulary import HOOK_KINDS
 from .schema import (
-    BATCH_KEY,
+    V5_ONLY_HOOK_KEYS,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
     HARNESS_SCHEMA_VERSION,
@@ -66,9 +66,9 @@ def parse_report_md(text: str) -> Any:
 
 
 # Built from every key `hook_metadata_md` renders, so a rendered key is never silently dropped on parse, plus
-# `batch`, tokenized only so `md_batch_errors` can refuse it (a schedule lives only in harness.json hooks).
+# `batch` and `resources`, tokenized only so `md_v5_key_errors` can refuse them (both live only in harness.json hooks).
 HOOK_META_RE = re.compile(
-    r"\b(" + "|".join((*HOOK_META_KEYS, "report", BATCH_KEY)) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"\b(" + "|".join((*HOOK_META_KEYS, "report", *V5_ONLY_HOOK_KEYS)) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
@@ -91,7 +91,7 @@ def md_number(text: str) -> Any:
 def parse_hook_metadata_md(rest: str) -> dict[str, Any]:
     meta: dict[str, Any] = {}
     for key, raw in HOOK_META_RE.findall(rest):
-        if key == BATCH_KEY:  # never parsed: `md_batch_errors` refuses it
+        if key in V5_ONLY_HOOK_KEYS:  # never parsed: `md_v5_key_errors` refuses it
             continue
         values = re.findall(r"`([^`\n]*)`", raw)
         first = values[0] if values else None
@@ -233,16 +233,18 @@ def parse_md_hooks(body: str) -> list[dict[str, Any]]:
     return hooks
 
 
-def md_batch_errors(body: str) -> list[str]:
-    """One error per hook line of the `verify.md` Hooks section ``body`` carrying a ``batch`` metadata key (the
-    `parse_hook_metadata_md` tokenizer, so text inside a backticked value such as a report reason is never a key):
-    a schema-v5 schedule lives only in harness.json hooks, so a Markdown one is refused, never parsed, normalized or
-    silently dropped."""
+def md_v5_key_errors(body: str) -> list[str]:
+    """One error per `V5_ONLY_HOOK_KEYS` metadata key (``batch``, ``resources``) a hook line of the `verify.md` Hooks
+    section ``body`` carries (the `parse_hook_metadata_md` tokenizer, so text inside a backticked value such as a
+    report reason, or prose, is never a key): a schedule or resource claim lives only in harness.json hooks, so a
+    Markdown one is refused, never parsed, normalized or silently dropped."""
+    what = {"batch": "batches", "resources": "resource claims"}
     errors: list[str] = []
     for m in HOOK_LINE_RE.finditer(body):
-        if any(key == BATCH_KEY for key, _ in HOOK_META_RE.findall(body[m.end():].split("\n", 1)[0])):
-            errors.append(f"hook {m.group('name').strip()!r} declares `batch`; declare batches in "
-                          f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME} hooks")
+        keys = dict.fromkeys(key for key, _ in HOOK_META_RE.findall(body[m.end():].split("\n", 1)[0])
+                             if key in V5_ONLY_HOOK_KEYS)
+        errors.extend(f"hook {m.group('name').strip()!r} declares `{key}`; declare {what[key]} in "
+                      f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME} hooks" for key in keys)
     return errors
 
 

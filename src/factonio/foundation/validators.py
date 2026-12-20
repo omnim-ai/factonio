@@ -63,7 +63,7 @@ TOOLKIT_TOOL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", re.ASCII)
 # differ only by case; a slot label goes into that var's comma-separated value, so it may hold neither a comma nor
 # whitespace.
 RESOURCE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*", re.ASCII)
-RESOURCE_LABEL_RE = re.compile(r"[^,\s]+")
+RESOURCE_LABEL_RE = re.compile(r"[^,\s\x00]+")
 # The same two rules in words, for the Desktop form to show next to its fields.
 RESOURCE_NAME_HINT = "Letters, digits and _, starting with a letter. Names may not differ only by case."
 RESOURCE_SLOT_HINT = "Slot names are unique and contain no spaces or commas."

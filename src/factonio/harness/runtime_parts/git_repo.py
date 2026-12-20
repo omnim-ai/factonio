@@ -158,10 +158,10 @@ def dead_globs(manifest: Optional[dict[str, Any]], files: list[str]) -> list[dic
 
 def verify_md_hook_errors(info: dict[str, Any]) -> list[str]:
     """Schema errors of hooks sourced from verify.md (no harness.json, or one without `hooks`), which
-    `validate_manifest` never sees, plus every verify.md hook line declaring ``batch`` (`md_batch_errors`) whichever
-    file the hooks come from: a batch schedule lives only in harness.json hooks."""
+    `validate_manifest` never sees, plus every verify.md hook line declaring ``batch`` or ``resources`` (`md_v5_key_errors`)
+    whichever file the hooks come from: both live only in harness.json hooks."""
     manifest = info.get("manifest")
-    batches = [f"{VERIFY_MD_NAME} {e}" for e in info.get("md_batch_errors") or []]
+    batches = [f"{VERIFY_MD_NAME} {e}" for e in info.get("md_v5_key_errors") or []]
     if not info.get("present") or not info.get("hooks") or (manifest is not None and manifest.get("hooks") is not None):
         return batches
     errors = [*batches, *(f"{VERIFY_MD_NAME} {e}" for e in hook_report_version_errors(manifest, info["hooks"]))]

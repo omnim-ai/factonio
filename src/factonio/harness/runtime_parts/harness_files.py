@@ -10,11 +10,11 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from ..markdown import effective_hooks_and_phases, md_batch_errors, split_sections
+from ..markdown import effective_hooks_and_phases, md_v5_key_errors, split_sections
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, hook_report_version_errors, is_str_list,
-    DuplicateBatchError, reject_duplicate_batch, schema_deprecation_error, validate_hooks, validate_manifest,
+    DuplicateHookKeyError, reject_duplicate_hook_keys, schema_deprecation_error, validate_hooks, validate_manifest,
     validate_sensitivity_probes, sanitize_mutation_paths, setup_command_errors, version_key_errors,
 )
 from .fs_primitives import ABSENT_ERRNOS, path_is_file, read_confined_file
@@ -42,12 +42,13 @@ def harness_paths(repo_path: Path) -> tuple[Path, Path, Path]:
 
 def load_json(path: Path, *, strict_batch: bool = False) -> dict[str, Any]:
     """The JSON object at ``path`` (``{}`` when absent, unreadable, malformed or not an object). ``strict_batch`` (a
-    harness.json) raises `DuplicateBatchError` on a repeated hook ``batch`` instead of reading it last-wins."""
+    harness.json) raises `DuplicateHookKeyError` on a repeated hook ``batch`` / ``resources`` or claimed resource name
+    instead of reading it last-wins."""
     if not path_is_file(path):
         return {}
     try:
-        data = json.loads(read_text(path), object_pairs_hook=reject_duplicate_batch if strict_batch else None)
-    except DuplicateBatchError:
+        data = json.loads(read_text(path), object_pairs_hook=reject_duplicate_hook_keys if strict_batch else None)
+    except DuplicateHookKeyError:
         raise
     except (ValueError, OSError, RecursionError):
         return {}
@@ -152,7 +153,7 @@ def read_harness_file(root: Path, name: str) -> Optional[str]:
 
 def _load_manifest(text: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     try:
-        loaded = json.loads(text, object_pairs_hook=reject_duplicate_batch)
+        loaded = json.loads(text, object_pairs_hook=reject_duplicate_hook_keys)
     except (ValueError, RecursionError) as exc:
         return None, f"harness.json is not valid JSON: {exc}"
     if isinstance(loaded, dict):
@@ -225,7 +226,7 @@ def discover_harness_dir(repo_path: str | Path,
         "hooks": hooks,
         # verify.md hook lines declaring `batch` (schedules live only in harness.json); `verify_md_hook_errors` and
         # `harness_plan_errors` refuse them whichever file the hooks come from
-        "md_batch_errors": md_batch_errors(sections_map.get("Hooks", "")),
+        "md_v5_key_errors": md_v5_key_errors(sections_map.get("Hooks", "")),
         "sensitivity_probes": discovered_probes(manifest),
     }
 
@@ -323,7 +324,7 @@ def hook_plan_errors(info: Mapping[str, Any]) -> list[str]:
     (`hook_report_version_errors`), then `validate_hooks` (the whole dense batch schedule). The hook runner refuses
     on it before any selection and `harness_plan_errors` includes it; the manifest's other fields are not judged
     here (explicit hooks may run against a harness whose remaining fields are invalid)."""
-    errors = [f"{VERIFY_MD_NAME} {e}" for e in info.get("md_batch_errors") or []]
+    errors = [f"{VERIFY_MD_NAME} {e}" for e in info.get("md_v5_key_errors") or []]  # batch and resources
     manifest = info.get("manifest")
     declared = manifest.get("hooks") if isinstance(manifest, dict) and manifest.get("hooks") is not None \
         else info.get("hooks")
@@ -346,9 +347,12 @@ def refuse_invalid_plan(info: Mapping[str, Any]) -> None:
 
 
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
-                    kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
-    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds`` after the whole
-    plan validated (each keeps its ``batch``, so `batch_groups` omits emptied batches). A hook declaring ``report``,
+                    kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None,
+                    names: Optional[Sequence[str]] = None) -> list[dict[str, Any]]:
+    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds`` and to the
+    declared ``names`` after the whole plan validated (each keeps its ``batch`` and ``resources`` claim and its
+    manifest order, so `batch_groups` omits emptied batches); an unknown kind or name fails closed before anything
+    runs. A hook declaring ``report``,
     ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else ``manifest``: explicit
     ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json, and ``batch`` unless it is
     schema v5 (`hook_report_version_errors`). Explicit ``hooks`` may be a subset of the approved schedule (owner
@@ -368,4 +372,9 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     if version_errors:
         raise ValueError(version_errors[0])
     hook_list = validate_hooks(hooks, subset=explicit)
-    return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]
+    if names is not None and (isinstance(names, str) or not names or not all(isinstance(n, str) for n in names)):
+        raise ValueError("Hook names must be a non-empty list of declared hook names")
+    unknown = sorted(set(names or ()) - {h["name"] for h in hook_list})
+    if unknown:
+        raise ValueError(f"Unknown hook name(s): {', '.join(map(repr, unknown))}")
+    return [h for h in hook_list if (kinds is None or h["kind"] in kinds) and (names is None or h["name"] in names)]

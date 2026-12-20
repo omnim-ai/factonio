@@ -1369,9 +1369,32 @@ class TestResourceValidators(unittest.TestCase):
 
         for bad in ({"browser": 0}, {"browser": -1}, {"browser": True}, {"browser": "1"}, {"1st": 1}, {"gpu": 1, "GPU": 1},
                     {"port": []}, {"port": ["a", "a"]}, {"port": ["a,b"]}, {"port": ["a b"]}, {"port": [""]},
-                    {"port": [1]}, [], "x"):
+                    {"port": [1]}, {"port": ["a\x00"]}, {"port": ["a\tb"]}, {1: 1}, {"b-c": 1}, {"_x": 1}, [], "x"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_host_resources(bad)
+
+    def test_resource_errors_name_the_field_and_the_rule(self):
+        from factonio.foundation import validators as v
+
+        cases = ((v.validate_host_resources, ([],), "settings.resources must be a mapping of resource names to slot "
+                  "counts or slot names"),
+                 (v.validate_host_resources, ({"1st": 1},), "settings.resources: resource name must match "
+                  "[A-Za-z][A-Za-z0-9_]*; got '1st'"),
+                 (v.validate_host_resources, ({"port": ["a,b"]},), "settings.resources.port must be a positive integer "
+                  "or a list of unique slot names without commas or whitespace; got ['a,b']"),
+                 (v.validate_host_resources, ({"gpu": 1, "GPU": 1},), "settings.resources: resource names 'gpu' and "
+                  "'GPU' differ only by case"),
+                 (v.validate_resource_claims, ({}, "h"), "h must be a non-empty mapping of resource names to slot counts"),
+                 (v.validate_resource_claims, ({"b": 0}, "h"), "h.b must be a positive integer; got 0"),
+                 (v.validate_resource_claims, ({"b-c": 1}, "h"), "h: resource name must match [A-Za-z][A-Za-z0-9_]*; got "
+                  "'b-c'"),
+                 (v.validate_resource_claims, ({"a": 1, "A": 1}, "h"), "h: resource names 'A' and 'a' differ only by case"))
+        for fn, args, message in cases:
+            with self.subTest(args=args), self.assertRaises(ValueError) as ctx:
+                fn(*args)
+            self.assertEqual(str(ctx.exception), message)
+        self.assertTrue(v.RESOURCE_NAME_RE.fullmatch("a_1") and v.RESOURCE_LABEL_RE.fullmatch("9222:x"))
+        self.assertIsNone(v.RESOURCE_NAME_RE.fullmatch("é"))
 
     def test_compact_host_resources_stores_default_numbering_as_a_count(self):
         from factonio.foundation.validators import compact_host_resources

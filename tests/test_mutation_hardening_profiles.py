@@ -1069,7 +1069,7 @@ class TestHarnessSchemaReportHardening(unittest.TestCase):
                 self.assertEqual(str(ctx.exception), "hooks[1].exclusive must be a boolean")
 
     def test_exclusive_is_a_schema_v3_only_hook_key(self) -> None:
-        self.assertEqual(hs.V3_ONLY_HOOK_KEYS, ("report", "exclusive", "resources"))
+        self.assertEqual((hs.V3_ONLY_HOOK_KEYS, hs.V5_ONLY_HOOK_KEYS), (("report", "exclusive"), ("batch", "resources")))
         hooks = [self._hook(exclusive=False), self._hook("r", report={}, exclusive=True), {"exclusive": None}]
         want = [f"L[{idx}].{key} requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})"
                 for idx, key in ((0, "exclusive"), (1, "report"), (1, "exclusive"), (2, "exclusive"))]
