@@ -14,6 +14,7 @@ fixed notice to the session key the owner named when opening it, through the hos
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import sqlite3
@@ -50,9 +51,9 @@ PROBE_QUESTION = "Confirm this harmless decision-host probe?"
 PROBE_EFFECT = ("Records your choice on the Decision Trail and sends one fixed notice to the session named when the "
                 "probe was opened. Nothing else changes.")
 _SESSION_KEY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,255}\Z")
-# The live chat summary handle of each probe opened from a chat, in this gateway process only (the host's
+# The live chat summary handle and expiry of each probe opened from a chat, in this gateway process only (the host's
 # `post_message` handle cannot be rebuilt after a restart; the outcome then reads ``not_live``).
-_SUMMARIES: dict[str, Any] = {}
+_SUMMARIES: dict[str, tuple[Any, datetime]] = {}
 _SUMMARIES_LOCK = threading.Lock()
 
 
@@ -152,10 +153,14 @@ def open_chat_probe(session_key: str, now: Callable[[], datetime] = _now) -> dic
     return _open(session_key, "human", "mobile", now)
 
 
-def register_summary(probe_id: str, handle: Any) -> None:
-    """Keep the live chat summary handle of ``probe_id`` for the in-place update after the choice."""
+def register_summary(probe_id: str, handle: Any, expires_at: datetime, now: Callable[[], datetime] = _now) -> None:
+    """Keep the live chat summary handle of ``probe_id`` until its probe expires, for the in-place update after the
+    choice; handles of expired probes (which can no longer take a choice) are dropped here."""
+    current = now()
     with _SUMMARIES_LOCK:
-        _SUMMARIES[probe_id] = handle
+        for stale in [k for k, (_, until) in _SUMMARIES.items() if until <= current]:
+            del _SUMMARIES[stale]
+        _SUMMARIES[probe_id] = (handle, expires_at)
 
 
 @dataclass(frozen=True)
@@ -194,19 +199,26 @@ def _load(probe_id: str) -> _Probe:
     return _Probe(record)
 
 
+def _outcome(probe: _Probe) -> Optional[Mapping[str, Any]]:
+    """The recorded continuation outcome: the newest attempt's, else a recovered ``unknown`` one, else ``None``."""
+    rows = [c["evidence"] for c in probe.record["continuations"]]
+    known = [e for e in rows if e.get("accepted") is not None]
+    return (known or rows or [None])[-1]
+
+
 def _continuation(probe: _Probe) -> str:
     if probe.evidence.get("driver_session") is None:
         return "not_requested"
-    outcomes = [c["evidence"].get("accepted") for c in probe.record["continuations"]]
-    if not outcomes:
+    outcome = _outcome(probe)
+    if outcome is None:
         return "pending" if probe.record["choice"] is not None else "not_started"
-    return "accepted" if outcomes[-1] is True else "not_delivered"
+    return {True: "accepted", None: "unknown"}.get(outcome.get("accepted"), "not_delivered")
 
 
 def _summary(probe: _Probe) -> Optional[str]:
     """The recorded outcome of the chat summary's update, ``None`` before one."""
-    outcomes = [c["evidence"].get("summary") for c in probe.record["continuations"]]
-    return str(outcomes[-1]) if outcomes and outcomes[-1] else None
+    outcome = _outcome(probe)
+    return str(outcome["summary"]) if outcome and outcome.get("summary") else None
 
 
 def _view(probe: _Probe, surface: str, now: datetime) -> dict[str, Any]:
@@ -243,7 +255,7 @@ def _update_summary(probe_id: str, text: str) -> str:
     """Edit the probe's live chat summary in place: ``updated``, ``posted_new`` (the host fell back to a new message),
     ``failed`` or ``not_live`` (no handle in this process, e.g. after a restart). Never posts on its own."""
     with _SUMMARIES_LOCK:
-        handle = _SUMMARIES.pop(probe_id, None)
+        handle, _ = _SUMMARIES.pop(probe_id, (None, None))
     if handle is None:
         return "not_live"
     try:
@@ -268,7 +280,20 @@ def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> None:
         accepted = callable(inject) and inject(text, role="user", session_key=key) is True
     except Exception:  # a host failure is reported as not delivered, never retried blindly
         accepted = False
-    store.record_continuation(probe.id, str(receipt["id"]), accepted=accepted, summary=summary)
+    try:
+        store.record_continuation(probe.id, str(receipt["id"]), accepted=accepted, summary=summary)
+    except (sqlite3.Error, OSError):  # the choice stands; a replay records the lost outcome as unknown
+        pass
+
+
+def _recover_continuation(probe: _Probe) -> None:
+    """On a replayed choice whose continuation outcome was never recorded: record it as ``unknown`` (the notice may
+    or may not have been sent), never sending the notice again."""
+    choice = probe.record["choice"]
+    if probe.evidence.get("driver_session") is None or choice is None or probe.record["continuations"]:
+        return
+    with contextlib.suppress(sqlite3.Error, OSError):
+        store.record_continuation(probe.id, str(choice["id"]), accepted=None, summary="unknown")
 
 
 def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[], datetime]) -> tuple[Any, bool]:
@@ -304,8 +329,10 @@ def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempote
     terms = probe.terms(choice, caller.surface)
     _refuse(confirm(terms), 409)
     row, replayed = _record(probe, terms, intent_digest(terms), idempotency_key, now)
-    if not replayed:
-        _wake(_load(probe_id), row)
+    if replayed:
+        _recover_continuation(_load(probe_id))
+    else:
+        _wake(probe, row)
     view = _view(_load(probe_id), caller.surface, now())
     return {"request": view, "receipt": view["receipt"], "replayed": replayed}
 
@@ -349,6 +376,6 @@ async def open_from_chat(*, session_key: str, platform: str, post: Callable[[str
     except Exception as exc:  # e.g. `plugins.isolation: host`, where the host refuses conversation messages
         return f"Opened probe {view['id']}, but its summary could not be posted ({type(exc).__name__})."
     if getattr(handle, "ok", False):
-        register_summary(str(view["id"]), handle)
+        register_summary(str(view["id"]), handle, datetime.fromisoformat(str(view["expires_at"])))
         return f"Opened probe {view['id']}."
     return f"Opened probe {view['id']}, but its summary could not be posted ({getattr(handle, 'error', None)})."

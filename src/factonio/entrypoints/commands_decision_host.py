@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional, TextIO
 
 from ..runtime import decision_host as dh
 from ..verification.decision_host import caller_verdict, typed_prefix_verdict
@@ -40,23 +40,31 @@ def _owner_caller(as_json: bool) -> Any:
     return caller
 
 
-def _print_probe(view: dict[str, Any]) -> None:
-    print(f"Probe {view['id']} ({view['state']}): {view['question']}")
-    print(f"  Effect: {view['effect']}")
-    print(f"  Terms: {view['terms_digest']}  expires {view['expires_at']}  continuation: {view['continuation']}")
+def _print_probe(view: dict[str, Any], out: Optional[TextIO] = None) -> None:
+    out = out or sys.stdout
+    print(f"Probe {view['id']} ({view['state']}): {view['question']}", file=out)
+    print(f"  Effect: {view['effect']}", file=out)
+    print(f"  Terms: {view['terms_digest']}  expires {view['expires_at']}  continuation: {view['continuation']}",
+          file=out)
     if view["receipt"]:
-        print(f"  Receipt {view['receipt']['id']}: {view['receipt']['choice']} via {view['receipt']['surface']}")
+        print(f"  Receipt {view['receipt']['id']}: {view['receipt']['choice']} via {view['receipt']['surface']}",
+              file=out)
 
 
 def _decide(args: Any, as_json: bool) -> dict[str, Any]:
     caller = _owner_caller(as_json)
     if args.probe_id is None or args.choice is None:
         emit_error_and_exit("decide needs a probe id and --choice; nothing was recorded.", as_json)
+    out = sys.stderr if as_json else sys.stdout  # under --json, stdout carries only the result object
     view = dh.probe_view(args.probe_id, "cli")
-    _print_probe(view)
+    _print_probe(view, out)
     intent = next((c["intent"] for c in view["choices"] if c["id"] == args.choice), "")
     prefix = intent[: view["intent_prefix_chars"]]
-    typed = input(f"Type {prefix} to record '{args.choice}' on these terms (anything else cancels): ") if prefix else ""
+    typed = ""
+    if prefix:
+        print(f"Type {prefix} to record '{args.choice}' on these terms (anything else cancels): ", end="", file=out,
+              flush=True)
+        typed = input()
     result: dict[str, Any] = dh.decide(args.probe_id, caller, choice=args.choice, version=view["version"],
                                        idempotency_key=f"cli-{uuid.uuid4().hex}",
                                        confirm=lambda terms: typed_prefix_verdict(typed, terms))

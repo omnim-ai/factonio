@@ -10,6 +10,7 @@ import base64
 import contextlib
 import hashlib
 import io
+import json
 import re
 import sqlite3
 import sys
@@ -363,6 +364,26 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual((res.status_code, res.json()["request"]["continuation"], len(host.calls)),
                          (201, "not_delivered", 1))
 
+    def test_authority_lost_continuation_outcome_reads_unknown_on_replay_without_a_second_notice(self):
+        api, host = _Http(), FakeHost()
+        with owner_home(host):
+            probe = api.open()
+            with mock.patch.object(dh.store, "record_continuation", side_effect=sqlite3.OperationalError("locked")):
+                first = api.post(probe["id"], choice_body(probe))
+            again = api.post(probe["id"], choice_body(probe))
+            later = api.post(probe["id"], choice_body(probe))
+        self.assertEqual((first.status_code, first.json()["request"]["continuation"]), (201, "pending"))
+        self.assertEqual((again.status_code, again.json()["request"]["continuation"]), (200, "unknown"))
+        self.assertEqual(later.json()["request"]["summary"], "unknown")
+        self.assertEqual(len(host.calls), 1, "the notice is never sent twice")
+
+    def test_authority_probe_read_refuses_a_surface_no_choice_could_confirm(self):
+        api = _Http()
+        with owner_home():
+            probe = api.open()
+            codes = [api.get(probe["id"], surface).status_code for surface in ("watch", "cli", "", "mobile")]
+        self.assertEqual(codes, [422, 422, 422, 200])
+
 
 class FakeSummary:
     def __init__(self, ok: bool = True, fallback: bool = False) -> None:
@@ -419,6 +440,16 @@ class TestAuthorityChat(unittest.TestCase):
         self.assertEqual((first["summary"], len(chat.posts), chat.summary.edits), ("not_live", 1, []))
         self.assertEqual(second["summary"], "posted_new")
 
+    def test_authority_summary_handles_of_expired_probes_are_dropped(self):
+        now = datetime.now(timezone.utc)
+        with mock.patch.dict(dh._SUMMARIES, clear=True):
+            dh.register_summary("d_000000000001", FakeSummary(), now + timedelta(minutes=1), now=lambda: now)
+            dh.register_summary("d_000000000002", FakeSummary(), now + timedelta(minutes=30), now=lambda: now)
+            dh.register_summary("d_000000000003", FakeSummary(), now + timedelta(minutes=30),
+                                now=lambda: now + timedelta(minutes=2))
+            kept = sorted(dh._SUMMARIES)
+        self.assertEqual(kept, ["d_000000000002", "d_000000000003"])
+
     def test_authority_chat_probe_needs_a_messaging_chat_and_is_refused_in_workers(self):
         chat = FakeChat(FakeSummary())
         with owner_home() as home:
@@ -450,17 +481,26 @@ class TestAuthorityChat(unittest.TestCase):
 
 class TestAuthorityCli(unittest.TestCase):
     def _run(self, action: str, *, probe_id: Optional[str] = None, choice: Optional[str] = None,
-             typed: str = "", tty: bool = True) -> tuple[int, str]:
+             typed: str = "", tty: bool = True, as_json: bool = False) -> tuple[int, str, str]:
         args = argparse.Namespace(action=action, probe_id=probe_id, choice=choice, driver_session=None)
-        out, code = io.StringIO(), 0
+        out, err, code = io.StringIO(), io.StringIO(), 0
         with mock.patch.object(cli, "_interactive", return_value=tty), \
                 mock.patch("builtins.input", return_value=typed), contextlib.redirect_stdout(out), \
-                contextlib.redirect_stderr(out):
+                contextlib.redirect_stderr(err):
             try:
-                cli.handle_decision_host(args, False, PLUGIN_ROOT)
+                cli.handle_decision_host(args, as_json, PLUGIN_ROOT)
             except SystemExit as exc:
                 code = int(exc.code or 0)
-        return code, out.getvalue()
+        return code, out.getvalue() + err.getvalue(), out.getvalue()
+
+    def test_authority_cli_decide_json_keeps_the_preview_and_prompt_off_stdout(self):
+        with owner_home():
+            probe = dh.open_probe(owner_cli(), driver_session=None)
+            prefix = intent_of(dh.probe_view(probe["id"], "cli"))[:core.INTENT_PREFIX_CHARS]
+            code, both, stdout = self._run("decide", probe_id=probe["id"], choice="confirm", typed=prefix, as_json=True)
+        self.assertEqual(code, 0, both)
+        self.assertIn(f"Type {prefix}", both)
+        self.assertEqual(json.loads(stdout)["receipt"]["choice"], "confirm")
 
     def test_authority_cli_decide_needs_a_terminal_and_the_typed_prefix_of_these_terms(self):
         with owner_home() as home:
@@ -474,7 +514,7 @@ class TestAuthorityCli(unittest.TestCase):
         self.assertEqual(no_tty[0], 1)
         self.assertIn("interactive", no_tty[1])
         self.assertEqual(wrong[0], 1)
-        self.assertEqual(ok, (0, ok[1]))
+        self.assertEqual(ok[0], 0)
         self.assertIn("Recorded.", ok[1])
         self.assertEqual(rows[-1], ("decision_host_choice", "cli"))
 

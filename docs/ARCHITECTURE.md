@@ -92,8 +92,11 @@ adapters. The reserved `decision_host_probe`, `decision_host_choice` and `decisi
 sends one fixed notice to the session the owner named, through the host's keyed `inject_message`. The owner can also
 open a probe with `/factonio-probe` in a private messaging chat. Factonio then posts one summary there with
 `post_message`, links the signed-in phone review sheet (`?format=sheet`) and edits that summary in place after the
-choice. The edit handle lives only in the gateway process, so after a restart the outcome reads `not_live` and nothing
-is posted again. Host acceptance is
+choice. The edit handle and the keyed injector live only in the gateway process, so the sheet must be served by that
+gateway (the Webapp on its listener, plugins in-process). A separately started `hermes dashboard` records the choice
+with summary `not_live` and continuation `not_delivered`; after a gateway restart the summary reads `not_live`. Nothing
+is posted again. A continuation outcome
+lost to a store failure reads `unknown` on replay, without a second notice. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ### Storage write ownership

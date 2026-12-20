@@ -38,23 +38,30 @@ SHEET_SCRIPT = r"""(() => {
     }
   }
   async function load() {
-    if (!api) { say("This is not a probe link."); return; }
+    if (!api) { say("This is not a probe link."); return null; }
     const res = await fetch(api + "?surface=mobile", { credentials: "same-origin" });
     const body = await res.json().catch(() => null);
-    if (!res.ok || !body) { say(problem(res, body)); return; }
+    if (!res.ok || !body) { say(problem(res, body)); return null; }
     render(body.request);
+    return body.request;
   }
   async function choose(p, c) {
     for (const b of $("choices").querySelectorAll("button")) b.disabled = true;
     say("Recording…");
-    const res = await fetch(api + "/choices?surface=mobile", {
-      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ version: p.version, choice: c.id, inputs: {}, idempotency_key: crypto.randomUUID(),
-                             intent: c.intent }),
-    });
-    const body = await res.json().catch(() => null);
-    if (!res.ok || !body) { say(`Not recorded: ${problem(res, body)}`); return; }
-    render(body.request);
+    let res = null, body = null;
+    try {
+      res = await fetch(api + "/choices?surface=mobile", {
+        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version: p.version, choice: c.id, inputs: {}, idempotency_key: crypto.randomUUID(),
+                               intent: c.intent }),
+      });
+      body = await res.json().catch(() => null);
+    } catch (e) { res = null; }
+    if (res && res.ok && body) { render(body.request); return; }
+    const why = res ? problem(res, body) : "the request did not complete.";
+    // The choice may have been recorded before the answer was lost: show the probe as it is now.
+    const now = await load().catch(() => null);
+    if (!now || !now.receipt) say(`Not recorded: ${why} ${now ? "Review the probe and choose again." : "Reload to retry."}`);
   }
   load().catch(() => say("Could not load this probe."));
 })();"""
