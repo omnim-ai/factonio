@@ -1,6 +1,6 @@
 """The pure decision core of shared host resource slots (no I/O): given the owner's capacities and the live rows of
 `resource_store` (requests in FIFO ``id`` order, one row per held label), decide a hold's admission and labels or why
-it waits, whether waits form a cycle of nested holds, which holds an owner edit displaces, and the served board.
+it waits, whether waits form a cycle of nested holds, which busy labels an owner edit removes, and the served board.
 
 A hold is one hook run's whole claim (one request row per resource). It starts only with every claimed slot at once,
 so no hold ever keeps a partial allocation. Per resource the queue is FIFO among feasible holds: a hold waits while an
@@ -189,15 +189,15 @@ def removed_labels(old: Capacities, new: Capacities) -> dict[str, frozenset[str]
     return {name: labels for name, labels in out.items() if labels}
 
 
-def displaced(rows: Sequence[Row], removed: Mapping[str, frozenset[str]]) -> dict[str, dict[str, list[str]]]:
-    """``{hold: {resource: labels}}`` of the holds holding a label ``removed`` takes away: an owner stop affects only
-    these, never holds still draining from an earlier removal."""
-    out: dict[str, dict[str, list[str]]] = {}
+def busy_removed(rows: Sequence[Row], removed: Mapping[str, frozenset[str]]) -> dict[str, list[str]]:
+    """``{resource: sorted labels}`` of the held labels ``removed`` takes away: they drain (their hooks finish
+    first), never labels still draining from an earlier removal."""
+    out: dict[str, set[str]] = {}
     for r in rows:
         label, resource = r.get("label"), str(r["resource"])
         if r["acquired_at"] is not None and label is not None and label in removed.get(resource, ()):
-            out.setdefault(str(r["hold"]), {}).setdefault(resource, []).append(str(label))
-    return out
+            out.setdefault(resource, set()).add(str(label))
+    return {name: sorted(labels) for name, labels in out.items()}
 
 
 def board(rows: Sequence[Row], capacities: Capacities) -> dict[str, dict[str, Any]]:

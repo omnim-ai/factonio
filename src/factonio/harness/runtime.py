@@ -33,7 +33,7 @@ except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
 
 from ..foundation.git_cli import (
     SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST, minimal_subprocess_env as minimal_subprocess_env,
-    run_git as run_git, run_git_ro, run_process_captured,
+    inherit_descriptors, run_git as run_git, run_git_ro, run_process_captured,
 )
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY
@@ -99,7 +99,7 @@ from .runtime_parts.env_sessions import (
     HOST_RUNTIME as HOST_RUNTIME, session_cache_env as session_cache_env,
 )
 from .runtime_parts.resource_store import (
-    HOLD_ENV, POLL_INTERVAL_S, Reservation, ResourceDeadlock, ResourceStoreError, hold_chain,
+    HOLD_ENV, POLL_INTERVAL_S, Reservation, ResourceDeadlock, ResourceStoreError, inherited_holds,
 )
 from .runtime_parts.setup_approval import (
     execution_approval_kwargs, owned_label, owned_worktree, refused_setup, standalone_setup_refusal,
@@ -824,18 +824,18 @@ def run_harness_hooks(
                     shared_root, cache_warnings), \
                 runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
             changed_list = write_changed_files_file(root, manifest, base_ref, session, caches)
-            chain = _inherited_hold_env()
-            stoppable = not is_container_session(session)
+            within = inherited_holds()
+            chain = {HOLD_ENV: ",".join(within)} if within else {}
 
             def run(index: int, claim: Optional[Reservation]) -> Optional[dict[str, Any]]:
                 hook, hook_timeout = planned[index]
                 if aborted.is_set():  # the session failed: no queued hook starts on it
                     return None
                 try:
-                    with claim.running() if claim is not None else contextlib.nullcontext():
+                    with claim.running() if claim is not None else inherit_descriptors(tuple(within.values())):
                         return _execute_hook(hook, root, hook_timeout, base_ref,
                                              (os.path.join(caches, str(index)), shared_root),
-                                             _requeue_progress(progress_cb, claim), cache_env, session, opt_outs,
+                                             progress_cb, cache_env, session, opt_outs,
                                              slotted_cache_env, as_of, changed_list, scheduled=scheduled,
                                              resource_vars=claim.env() if claim else chain,
                                              host_taken=claim.take_host() if claim else None)
@@ -845,7 +845,7 @@ def run_harness_hooks(
 
             def run_wave(wave: tuple[int, ...]) -> None:
                 workers = max(1, min(len(wave), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
-                _run_claimed_wave(wave, planned, workers, run, (root.name, stoppable, scheduled),
+                _run_claimed_wave(wave, planned, workers, run, (root.name, scheduled),
                                  lambda event: emit_progress(progress_cb, event), completed)
 
             not_run = _run_batches(run_wave, hook_list, parallel, completed)
@@ -872,28 +872,6 @@ def _run_batches(run_wave: Callable[[tuple[int, ...]], None], hook_list: list[di
     return []
 
 
-def _inherited_hold_env() -> dict[str, str]:
-    """`HOLD_ENV` for an unclaimed hook: the holds this process provably runs within (`hold_chain`), so a nested
-    managed run can still detect a cycle; ``{}`` when none (a forged or stale value is dropped)."""
-    return {HOLD_ENV: ",".join(hold_chain())} if os.environ.get(HOLD_ENV) else {}
-
-
-def _requeue_progress(progress_cb: Optional[ProgressCallback], claim: Optional[Reservation]
-                      ) -> Optional[ProgressCallback]:
-    """``progress_cb`` for a claimed hook's run: its ``hook_finished`` becomes ``hook_requeued`` when the owner
-    stopped it (``claim.stopped``), so a stopped run is never reported as a completed failure; its replacement run
-    reports its own ``hook_started`` / ``hook_finished``."""
-    if progress_cb is None or claim is None:
-        return progress_cb
-    callback = progress_cb
-
-    def emit(event: dict[str, Any]) -> None:
-        if event.get("event") == "hook_finished" and claim.stopped is not None:
-            event = {k: v for k, v in event.items() if k not in ("ok", "duration_s")} | {"event": "hook_requeued"}
-        callback(event)
-    return emit
-
-
 def _refused(planned: tuple[dict[str, Any], int], exc: Exception,
              emit: Callable[[dict[str, Any]], None]) -> Optional[dict[str, Any]]:
     """The failed, never-run result of a hook whose wait closed a proven cycle (`ResourceDeadlock`, also in
@@ -911,22 +889,21 @@ def _refused(planned: tuple[dict[str, Any], int], exc: Exception,
 
 def _run_claimed_wave(wave: Sequence[int], planned: Sequence[tuple[dict[str, Any], int]], workers: int,
                      run: Callable[[int, Optional[Reservation]], Optional[dict[str, Any]]],
-                     where: tuple[str, bool, bool], emit: Callable[[dict[str, Any]], None],
+                     where: tuple[str, bool], emit: Callable[[dict[str, Any]], None],
                      completed: dict[int, dict[str, Any]]) -> None:
     """One `hook_schedule` wave through `admit_wave` with a `resources.db` `Reservation` for each hook of ``planned``
-    claiming ``resources`` (``where``: the repo label, whether its runtime can be stopped, whether it is scheduled
-    on the host hook lock): ``hook_waiting`` events (``emit``) while it waits and a refused hook's never-run failure
+    claiming ``resources`` (``where``: the repo label and whether it is scheduled on the host hook lock): ``hook_waiting`` events (``emit``) while it waits and a refused hook's never-run failure
     (`_refused`), each result recorded in ``completed`` as it finishes. A scheduled claimed hook that does not
     inherit the host hook lock takes its slots and that lock together (`HostLockGate`), so a slot holder never
     waits for the lock. `ResourceStoreError` when the store is unusable."""
-    repo, stoppable, scheduled = where
+    repo, scheduled = where
 
     def reserve(index: int) -> Optional[Reservation]:
         hook = planned[index][0]
         if not hook.get("resources"):
             return None
         gate = HostLockGate(hook.get("exclusive") is True) if scheduled and not lock_is_inherited() else None
-        return Reservation(hook["resources"], hook["name"], repo, stoppable=stoppable, gate=gate)
+        return Reservation(hook["resources"], hook["name"], repo, gate=gate)
 
     admit_wave(wave, workers, run, reserve,
                lambda i, info: emit({"event": "hook_waiting", **hook_public(*planned[i]), **info}),

@@ -134,32 +134,33 @@ function ConfirmRemove({ name, saving, onKeep, onRemove }: { name: string; savin
   </div>
 }
 
-/** The server's answer to a save that removes slots in use: the busy labels and the owner's choices for their hooks
- * (finish first; stop now only when the server offers it, else its reason). */
-export function BusyChoice({ confirm, saving, onChoose, onBack }: { confirm: ResourcesConfirmV2; saving: boolean; onChoose: (stop: boolean) => void; onBack: () => void }) {
+/** The server's answer to a save that removes slots in use: those busy slots (as the server lists them) finish their
+ * hooks before they go. */
+export function DrainConfirm({ confirm, saving, onSave, onBack }: { confirm: ResourcesConfirmV2; saving: boolean; onSave: () => void; onBack: () => void }) {
   const labels = confirm.affected.flatMap(a => a.labels.map(l => `${a.name} ${l}`))
-  const n = labels.length
-  const them = n === 1 ? 'it' : 'them'
   return <div className="fc2-res-busy" role="group" aria-label="Slots in use" data-removed-busy={labels.join(',')}>
-    <p key="l" className="fc2-label">{`${n === 1 ? 'A hook is' : `${n} hooks are`} using ${n === 1 ? 'a slot' : 'slots'} this change removes (${labels.join(', ')})`}</p>
+    <p key="l" className="fc2-label">{`Slots in use: ${labels.join(', ')}. Busy slots finish their hooks before they are removed, and count toward the limit until then.`}</p>
     <div key="b" className="fc2-res-actions fc2-res-formbar">
       <button key="k" type="button" className="fc2-btn fc2-btn--sm" data-action="busy-back" disabled={saving} onClick={onBack}>{'Back'}</button>
-      <button key="f" type="button" className="fc2-btn fc2-btn--sm" data-action="busy-finish" disabled={saving} onClick={() => onChoose(false)}>{`Let ${them} finish`}</button>
-      {confirm.choices.includes('stop') ? <button key="s" type="button" className="fc2-btn fc2-btn--sm fc2-res-remove" data-action="busy-stop" disabled={saving} onClick={() => onChoose(true)}>{`Stop and requeue ${them}`}</button> : null}
+      <button key="f" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="busy-finish" disabled={saving} onClick={onSave}>{'Save; they finish first'}</button>
     </div>
-    {confirm.stop_refusal === null ? null : <p key="r" className="fc2-help">{confirm.stop_refusal}</p>}
   </div>
 }
 
-function FormBar({ d, saving, onCancel, onRemove }: { d: ResourceDraft; saving: boolean; onCancel: () => void; onRemove: () => void }) {
+const SaveButton = ({ d, saving, disabled }: { d: ResourceDraft; saving: boolean; disabled: boolean }) =>
+  <button type="submit" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="save-resources" disabled={disabled} aria-busy={saving ? 'true' : 'false'}>{saving ? 'Saving…' : d.original === null ? 'Create' : 'Save'}</button>
+
+/** Remove…, why saving is off (`blocked`, else what the draft misses), Cancel and Save or Create. */
+function FormBar({ d, saving, blocked, onCancel, onRemove }: { d: ResourceDraft; saving: boolean; blocked: string | null; onCancel: () => void; onRemove: () => void }) {
   const [confirming, setConfirming] = useState(false)
-  const missing = missingPart(d)
-  if (confirming) return <ConfirmRemove name={d.original ?? ''} saving={saving} onKeep={() => setConfirming(false)} onRemove={onRemove} />
+  const missing = blocked ?? missingPart(d)
+  const locked = saving || blocked !== null
+  if (confirming) return <ConfirmRemove name={d.original ?? ''} saving={locked} onKeep={() => setConfirming(false)} onRemove={onRemove} />
   return <div className="fc2-res-actions fc2-res-formbar">
-    {d.original === null ? null : <button key="rm" type="button" className="fc2-btn fc2-btn--sm fc2-res-remove" data-action="remove-resource" disabled={saving} onClick={() => setConfirming(true)}>{'Remove…'}</button>}
+    {d.original === null ? null : <button key="rm" type="button" className="fc2-btn fc2-btn--sm fc2-res-remove" data-action="remove-resource" disabled={locked} onClick={() => setConfirming(true)}>{'Remove…'}</button>}
     <span key="h" className="fc2-help fc2-res-grow" aria-live="polite">{missing ?? ''}</span>
     <button key="c" type="button" className="fc2-btn fc2-btn--sm" data-action="cancel-resources" disabled={saving} onClick={onCancel}>{'Cancel'}</button>
-    <button key="s" type="submit" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="save-resources" disabled={saving || missing !== null} aria-busy={saving ? 'true' : 'false'}>{saving ? 'Saving…' : d.original === null ? 'Create' : 'Save'}</button>
+    <SaveButton key="s" d={d} saving={saving} disabled={saving || missing !== null} />
   </div>
 }
 
@@ -184,10 +185,11 @@ function NameField({ d, hint, error, onChange }: { d: ResourceDraft; hint: strin
 }
 
 /** The create/edit form: name, how many slots and how they are named, disabled while a save is in flight. The
- * server validates the name on save and decides which slots in use it removes (`busy`, its choices). */
-export function ResourceForm({ d, usage, hints, onChange, error, saving, busy, onSubmit, onCancel, onRemove }: {
+ * server validates the name on save and decides which slots in use it removes (`busy`, its drain confirmation).
+ * `note` says the draft's resource left the latest list; `blocked` says why saving is off (an unreadable list). */
+export function ResourceForm({ d, usage, hints, onChange, error, saving, busy, note, blocked, onSubmit, onCancel, onRemove }: {
   d: ResourceDraft; usage: SharedResourceV2 | undefined; hints: Pick<ResourcesPolicyV2, 'name_hint' | 'slot_hint'>; onChange: Edit
-  error: { field: ErrorField; message: string } | null; saving: boolean; busy: ReactNode
+  error: { field: ErrorField; message: string } | null; saving: boolean; busy: ReactNode; note: string | null; blocked: string | null
   onSubmit: (e: FormEvent<HTMLFormElement>) => void; onCancel: () => void; onRemove: () => void
 }) {
   const onKeyDown = (e: KeyboardEvent<HTMLFormElement>) => { if (e.key === 'Escape' && !saving) { e.preventDefault(); onCancel() } }
@@ -198,7 +200,8 @@ export function ResourceForm({ d, usage, hints, onChange, error, saving, busy, o
       <Slots key="s" d={d} onChange={onChange} hint={hints.slot_hint} />
     </fieldset>
     <EnvLine key="env" d={d} />
+    {note === null ? null : <p key="stale" className="fc2-note" data-tone="warn" data-draft-stale="true"><Glyph kind="dia" />{` ${note}`}</p>}
     {error?.field === 'form' ? <p key="e" className="fc2-err" role="alert">{error.message}</p> : null}
-    {busy ?? <FormBar key="bar" d={d} saving={saving} onCancel={onCancel} onRemove={onRemove} />}
+    {busy ?? <FormBar key="bar" d={d} saving={saving} blocked={blocked} onCancel={onCancel} onRemove={onRemove} />}
   </form>
 }

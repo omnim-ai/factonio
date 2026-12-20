@@ -16,7 +16,7 @@ import shlex
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
@@ -30,6 +30,7 @@ from ..foundation.vocabulary import (
     DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS,
     GATE_VERIFY_ON_CI_POLICIES,
+    HOLDOUT_REDACTED,
     LEGACY_DESIGN_PROVIDERS,
     MERGE_METHODS,
     MERGE_POLICIES,
@@ -51,7 +52,7 @@ from ..metrics import otlp
 from ..setup.profile_setup import run_doctor
 from . import memo, specialists
 from .actions import approve_harness_action, revoke_harness_action
-from .served import TITLE_MAX_CHARS, served_text
+from .served import TEXT_MAX_CHARS, served_text
 from .watermark import StoreUnavailableError, host_roots
 
 PRECEDENCE: tuple[str, ...] = ("repo", "global", "default")
@@ -681,46 +682,60 @@ def _capacities(settings: Mapping[str, Any]) -> tuple[dict[str, tuple[str, ...]]
         return {}, str(exc)
 
 
-def resources_policy(settings: Mapping[str, Any]) -> dict[str, Any]:
-    """The `/v2/policy` ``resources`` block from one live `resources.db` snapshot: each owner-configured or still
-    busy resource with its slot labels, live ``in_use`` / ``queued`` counts and ``busy`` labels (removed ones still
-    finishing included), whether the owner configures it (``configured``: only those form the editable capacity a
-    write replaces; a removed resource still draining is shown, never resubmitted), the Resources tab switch, the name and slot rules in words, and whether this host can stop
-    a hook on a removed slot. An invalid ``settings.resources`` or an unreadable store serves no items and an
-    ``error`` (never an idle reading)."""
+def _served_resources(value: Any, roots: Sequence[str]) -> Any:
+    """``value`` with every string at any depth served through `served_text` (host paths, holdouts and controls
+    withheld as `HOLDOUT_REDACTED`, long text clipped): the one public projection of both resource read models."""
+    if isinstance(value, str):
+        return (served_text(value, TEXT_MAX_CHARS, roots) or HOLDOUT_REDACTED) if value else value
+    if isinstance(value, Mapping):
+        return {k: _served_resources(v, roots) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_served_resources(v, roots) for v in value]
+    return value
+
+
+def _live_rows() -> list[dict[str, Any]]:
+    try:
+        return resource_store.live_rows()
+    except resource_store.ResourceStoreError as exc:
+        raise StoreUnavailableError(str(exc)) from None
+
+
+def resources_policy(settings: Mapping[str, Any], rows: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    """The `/v2/policy` ``resources`` block from one live `resources.db` snapshot (``rows`` when the caller already
+    read it): each owner-configured or still busy resource with its slot labels, live ``in_use`` / ``queued`` counts
+    and ``busy`` labels (removed ones still finishing included), whether the owner configures it (``configured``:
+    only those form the editable capacity a write replaces; a removed resource still draining is shown, never
+    resubmitted), the Resources tab switch and the name and slot rules in words. An invalid ``settings.resources``
+    or an unreadable store serves no items and an ``error`` (never an idle reading)."""
     capacities, error = _capacities(settings)
-    rows: list[dict[str, Any]] = []
-    if error is None:
+    if error is None and rows is None:
         try:
-            rows = resource_store.live_rows()
-        except resource_store.ResourceStoreError as exc:
+            rows = _live_rows()
+        except StoreUnavailableError as exc:
             capacities, error = {}, f"Live slot use is unavailable: {exc}"
     items = [{"name": name, "slots": view["labels"], "in_use": len(view["held"]), "queued": len(view["queued"]),
               "busy": [label for label, _ in view["held"]], "retiring": view["retiring"], "configured": name in capacities}
-             for name, view in resource_slots.board(rows, capacities).items() if view["labels"] or view["held"]]
-    return {"tab": settings.get("resources_tab") is True, "name_hint": RESOURCE_NAME_HINT,
-            "slot_hint": RESOURCE_SLOT_HINT, "error": error, "items": items,
-            "stop_supported": resource_store.stop_supported()}
+             for name, view in resource_slots.board(rows or [], capacities).items() if view["labels"] or view["held"]]
+    block = {"tab": settings.get("resources_tab") is True, "name_hint": RESOURCE_NAME_HINT,
+             "slot_hint": RESOURCE_SLOT_HINT, "error": error, "items": items}
+    return _served_resources(block, host_roots(read_registry()))
 
 
 def resources_board(settings: Mapping[str, Any]) -> dict[str, Any]:
     """`GET /v2/resources`: from one live snapshot, every resource by name with each slot's holder (labels in
-    configured order), its retiring slots and its FIFO queue (oldest first), Card titles read in one batch and
-    served through `served_text` (a title naming a host path or holdout is withheld as empty). A holder whose Card
-    the board no longer has keeps its id with an empty title and Workstream. `StoreUnavailableError` when
-    `resources.db` is unreadable; an invalid ``settings.resources`` is a readable ``error``."""
+    configured order), its retiring slots, its FIFO queue (oldest first) and the live ``in_use`` / ``queued`` counts
+    (retiring slots included), Card titles read in one batch. Every string is served through `_served_resources`. A
+    holder whose Card the board no longer has keeps its id with an empty title and Workstream.
+    `StoreUnavailableError` when `resources.db` is unreadable; an invalid ``settings.resources`` is a readable
+    ``error``."""
     capacities, error = _capacities(settings)
-    try:
-        rows = resource_store.live_rows() if error is None else []
-    except resource_store.ResourceStoreError as exc:
-        raise StoreUnavailableError(str(exc)) from None
+    rows = _live_rows() if error is None else []
     heads = _card_heads({str(r["card_id"]) for r in rows if r["card_id"]})
-    roots = host_roots(read_registry()) if heads else ()
 
     def who(row: Mapping[str, Any], since: Any) -> dict[str, Any]:
         head = heads.get(str(row["card_id"] or ""), {})
-        title = served_text(head.get("title"), TITLE_MAX_CHARS, roots) or ""
-        return {"card_id": row["card_id"], "title": title, "workstream": head.get("workstream", ""),
+        return {"card_id": row["card_id"], "title": head.get("title", ""), "workstream": head.get("workstream", ""),
                 "hook": row["hook"], "repo": row["repo"], "since": float(since)}
 
     items = []
@@ -728,11 +743,10 @@ def resources_board(settings: Mapping[str, Any]) -> dict[str, Any]:
         holders = {label: who(row, row["acquired_at"]) for label, row in view["held"]}
         items.append({"name": name, "slots": [{"label": label, "holder": holders.get(label)} for label in view["labels"]],
                       "retiring": [{"label": label, "holder": holders[label]} for label in view["retiring"]],
-                      "queue": [{**who(row, row["queued_at"]), "needed": row["needed"]} for row in view["queued"]]})
-    return {"tab": settings.get("resources_tab") is True, "error": error, "items": items}
-
-
-STOP_REASON = "the host owner removed the shared resource slot it held"
+                      "queue": [{**who(row, row["queued_at"]), "needed": row["needed"]} for row in view["queued"]],
+                      "in_use": len(view["held"]), "queued": len(view["queued"])})
+    board = {"tab": settings.get("resources_tab") is True, "error": error, "items": items}
+    return _served_resources(board, host_roots(read_registry()))
 
 
 def _card_heads(card_ids: set[str]) -> dict[str, dict[str, str]]:
@@ -751,55 +765,37 @@ def _card_heads(card_ids: set[str]) -> dict[str, dict[str, str]]:
 
 
 def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
-    """The owner's ``PUT /v2/resources`` (``body`` already strictly typed): under the settings lock, decide which busy
-    labels this edit removes (`resource_slots.displaced`, never every retired label). ``confirmed: false`` previews
-    that with the owner's choices and writes nothing; ``confirmed: true`` with ``stop: true`` first records the
-    displaced hooks' stops inert (`resource_store.mark_stop`), then writes ``resources`` / ``tab`` in one write, then
-    activates exactly those stops (`confirm_stop`); a store failure before the write leaves settings unchanged, and a
-    failure after it leaves the recorded stops for a retry of the same edit to activate. ``ValueError`` (nothing
-    written) for an invalid value or a stop this host cannot do safely; `StoreUnavailableError` for an unreadable or
-    failing store. A retried identical save removes nothing new, so it stops nothing again."""
+    """The owner's ``PUT /v2/resources`` (``body`` already strictly typed), under the settings lock: ``config.yaml``
+    and `resources.db` must both be readable before anything is written, whatever the write. ``confirmed: false``
+    previews the busy labels the edit removes (they finish before they go: removing capacity always drains) and
+    writes nothing; ``confirmed: true`` writes ``resources`` / ``tab`` in one atomic write. ``ValueError`` for an
+    invalid value and `StoreUnavailableError` for an unreadable store or a failed settings write, both with
+    ``config.yaml`` unchanged. The served policy is built from the snapshot read before the write."""
     with config.settings_lock():
         settings = config.read_plugin_settings_strict()
         if settings is None:
             raise StoreUnavailableError("config.yaml is unreadable")
         write = config.resource_settings_write(body)
-        old, _ = _capacities(settings)
-        new = validate_host_resources(body["resources"]) if "resources" in body else old
-        removed = resource_slots.removed_labels(old, new)
+        rows = _live_rows()
+        if body["confirmed"] is not True:
+            old, _ = _capacities(settings)
+            new = validate_host_resources(body["resources"]) if "resources" in body else old
+            return {"ok": False, "resources": resources_policy(settings, rows), "confirm": _confirm(rows, old, new)}
         try:
-            rows = resource_store.live_rows() if removed else []
-            refusal = resource_store.stop_refusal(rows, old, new)
-            if body["confirmed"] is not True:
-                return {"ok": False, "resources": resources_policy(settings), "stopping": 0,
-                        "confirm": _confirm(rows, removed, refusal)}
-            if body.get("stop") is True and refusal is not None:
-                raise ValueError(refusal)
-            key = resource_store.mark_stop(old, new) if body.get("stop") is True else None
-            try:
-                config.save_settings(write)
-            except BaseException:
-                if key is not None:
-                    resource_store.cancel_stop(key)
-                raise
-            stopping = resource_store.confirm_stop(key, STOP_REASON) if key is not None else 0
-        except resource_store.ResourceStoreError as exc:
-            raise StoreUnavailableError(str(exc)) from None
+            config.save_settings(write)
+        except OSError:
+            raise StoreUnavailableError("config.yaml could not be written") from None
         saved = config.read_plugin_settings_strict()
     if saved is None:
         raise StoreUnavailableError("config.yaml is unreadable after the write")
-    return {"ok": True, "resources": resources_policy(saved), "stopping": stopping, "confirm": None}
+    return {"ok": True, "resources": resources_policy(saved, rows), "confirm": None}
 
 
-def _confirm(rows: list[dict[str, Any]], removed: Mapping[str, frozenset[str]], refusal: Optional[str]
+def _confirm(rows: list[dict[str, Any]], old: resource_slots.Capacities, new: resource_slots.Capacities
              ) -> dict[str, Any]:
-    """A preview's ``confirm``: the busy labels the edit removes and the owner's choices for them."""
-    affected: dict[str, list[str]] = {}
-    for held in resource_slots.displaced(rows, removed).values():
-        for name, labels in held.items():
-            affected.setdefault(name, []).extend(labels)
-    return {"affected": [{"name": n, "labels": sorted(set(ls))} for n, ls in sorted(affected.items())],
-            "choices": ["finish"] if refusal else ["finish", "stop"], "stop_refusal": refusal}
+    """A preview's ``confirm``: the busy labels the edit removes, which drain (their hooks finish first)."""
+    busy = resource_slots.busy_removed(rows, resource_slots.removed_labels(old, new))
+    return {"affected": [{"name": name, "labels": labels} for name, labels in sorted(busy.items())]}
 
 
 def load_policy(plugin_dir: Path) -> dict[str, Any]:

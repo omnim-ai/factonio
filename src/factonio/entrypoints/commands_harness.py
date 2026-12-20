@@ -348,7 +348,6 @@ def _print_harness_run_hooks(res: dict[str, Any]) -> None:
     for r in res.get("results") or []:
         held = ", ".join(f"{k}={','.join(v)}" for k, v in (r.get("resources") or {}).items())
         extra = f"; held {held} after {r.get('resource_wait_s')}s wait" if held else ""
-        extra += f"; requeued {len(r['requeued'])}x" if r.get("requeued") else ""
         print(f"  [{'OK  ' if r['ok'] else 'FAIL'}] {r['name']} (exit {r['exit_code']}; {r['duration_s']}s{extra})")
     for name in res.get("not_run") or []:
         print(f"  [NOT RUN] {name}")

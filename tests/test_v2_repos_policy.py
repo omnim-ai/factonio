@@ -784,7 +784,7 @@ def resource_store_rows() -> list[dict[str, Any]]:
 
 class TestSharedResources(unittest.TestCase):
     """`GET /v2/policy` ``resources`` (owner capacity plus live use from `resources.db`), the `GET /v2/resources` board
-    and `PUT /v2/resources` (server-decided removal previews and stops)."""
+    and `PUT /v2/resources` (server-decided removal previews; removed busy slots always drain)."""
 
     @staticmethod
     def _put(client: Any, body: Any) -> Any:
@@ -794,7 +794,7 @@ class TestSharedResources(unittest.TestCase):
     def _hold(claims: dict[str, int], caps: dict[str, tuple[str, ...]], hook: str = "e2e") -> Any:
         from factonio.harness.runtime_parts.resource_store import Reservation
 
-        held = Reservation(claims, hook, "web", stoppable=True)
+        held = Reservation(claims, hook, "web")
         if held.poll(lambda: caps) is not None:
             raise AssertionError("slot not granted")
         return held
@@ -802,8 +802,6 @@ class TestSharedResources(unittest.TestCase):
     def test_policy_serves_configured_resources_with_live_use(self):
         with _home() as (home, client, _):
             policy = client.get(f"{API}/v2/policy").json()["resources"]
-            stop = policy.pop("stop_supported")
-            self.assertIsInstance(stop, bool)
             self.assertEqual(policy, {"tab": False, "name_hint": HINTS[0], "slot_hint": HINTS[1], "items": [], "error": None})
             _write_settings(home, {"resources": {"browser": 1, "port": ["10001", "10002"]}})
             client.get(f"{API}/v2/policy")  # warm any lazily created state before the snapshot
@@ -831,7 +829,7 @@ class TestSharedResources(unittest.TestCase):
             res = self._put(client, {"resources": {"browser": ["0"], "port": ["10001", "10002"]}, "confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
             body = res.json()
-            self.assertEqual((body["ok"], body["stopping"], body["confirm"]), (True, 0, None))
+            self.assertEqual((body["ok"], body["confirm"], "stopping" in body), (True, None, False))
             self.assertEqual([(i["name"], i["slots"]) for i in body["resources"]["items"]],
                              [("browser", ["0"]), ("port", ["10001", "10002"])])
             self.assertEqual(resolve_host_resources(), {"browser": ("0",), "port": ("10001", "10002")})
@@ -850,7 +848,7 @@ class TestSharedResources(unittest.TestCase):
                          {"resources": {"port": ["a,b"]}, "confirmed": True}, {"resources": {"b": ["0"]}, "confirmed": True,
                                                                                "extra": 1},
                          {"confirmed": True}, [1], {"tab": "yes", "confirmed": True}, {"tab": True, "stop": True, "confirmed": True},
-                         {"resources": {"b": ["0"]}, "tab": 1, "confirmed": True}, {"resources": {"b": 1}, "stop": "yes",
+                         {"resources": {"b": ["0"]}, "tab": 1, "confirmed": True}, {"resources": {"b": 1}, "stop": True,
                                                                                      "confirmed": True}):
                 with self.subTest(body=body):
                     res = self._put(client, body)
@@ -874,9 +872,7 @@ class TestSharedResources(unittest.TestCase):
                              (False, ["gpu"]))
             self.assertIs(config.load_settings(use_root=True)["resources_tab"], False)
 
-    def test_a_preview_names_only_the_busy_labels_this_edit_removes_and_a_stop_only_their_hooks(self):
-        from factonio.harness.runtime_parts import resource_store
-
+    def test_a_preview_names_only_the_busy_labels_this_edit_removes_and_they_drain(self):
         with _home() as (home, client, _):
             _write_settings(home, {"resources": {"browser": 2}})
             caps = {"browser": ("0", "1"), "port": ("4107",)}
@@ -884,26 +880,23 @@ class TestSharedResources(unittest.TestCase):
             draining = self._hold({"port": 1}, caps, "c")  # a port retired before this edit
             try:
                 before = (home / "config.yaml").read_bytes()
+                rows = resource_store_rows()
                 preview = self._put(client, {"resources": {"browser": 1}, "confirmed": False}).json()
-                self.assertEqual((preview["ok"], preview["stopping"], preview["confirm"]["affected"]),
-                                 (False, 0, [{"name": "browser", "labels": ["1"]}]))
-                self.assertEqual(preview["confirm"]["choices"][0], "finish")
+                self.assertEqual((preview["ok"], preview["confirm"]),
+                                 (False, {"affected": [{"name": "browser", "labels": ["1"]}]}))
                 self.assertEqual((home / "config.yaml").read_bytes(), before)
-                if not resource_store.stop_supported():
-                    res = self._put(client, {"resources": {"browser": 1}, "stop": True, "confirmed": True})
-                    self.assertEqual((res.status_code, (home / "config.yaml").read_bytes()), (422, before))
-                    return
-                self.assertEqual(preview["confirm"], {**preview["confirm"], "choices": ["finish", "stop"],
-                                                      "stop_refusal": None})
                 res = self._put(client, {"resources": {"browser": 1}, "stop": True, "confirmed": True})
-                self.assertEqual(res.json()["stopping"], 1)
-                again = self._put(client, {"resources": {"browser": 1}, "stop": True, "confirmed": True})
-                self.assertEqual(again.json()["stopping"], 0)  # a retried save removes nothing new
-                stops = {r["hook"]: r["stop"] for r in resource_store.live_rows()}
-                self.assertEqual(stops, {"a": None, "b": proj.STOP_REASON, "c": None})
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+                self.assertEqual((home / "config.yaml").read_bytes(), before)  # Stop now is not part of this API
+                res = self._put(client, {"resources": {"browser": 1}, "confirmed": True})
+                self.assertEqual((res.status_code, sorted(res.json())), (200, ["confirm", "ok", "resources"]), res.text)
+                self.assertEqual(resource_store_rows(), rows)  # every holder keeps running: removal always drains
+                browser = res.json()["resources"]["items"][0]
+                self.assertEqual((browser["slots"], browser["in_use"], browser["busy"], browser["retiring"]),
+                                 (["0"], 2, ["0", "1"], ["1"]))
                 board = client.get(f"{API}/v2/resources").json()["items"]
-                self.assertEqual([(i["name"], [s["label"] for s in i["retiring"]]) for i in board],
-                                 [("browser", ["1"]), ("port", ["4107"])])
+                self.assertEqual([(i["name"], [s["label"] for s in i["retiring"]], i["in_use"]) for i in board],
+                                 [("browser", ["1"], 2), ("port", ["4107"], 1)])
             finally:
                 for held in (first, second, draining):
                     held.close()
@@ -926,70 +919,65 @@ class TestSharedResources(unittest.TestCase):
             finally:
                 draining.close()
 
-    def test_a_stop_store_failure_changes_nothing_and_a_retry_still_stops_the_displaced_hook(self):
-        from factonio.harness.runtime_parts import resource_store
+    def test_every_write_checks_the_slot_store_first_and_a_refused_write_changes_nothing(self):
+        from factonio.harness.runtime_parts.resource_store import resources_db_path
 
-        if not resource_store.stop_supported():
-            self.skipTest("this host cannot stop a hook")
         with _home() as (home, client, _):
             _write_settings(home, {"resources": {"browser": 1}})
-            held = self._hold({"browser": 1}, {"browser": ("0",)}, "pw")
+            resources_db_path().parent.mkdir(parents=True, exist_ok=True)
+            resources_db_path().write_bytes(b"broken" * 100)
             before = (home / "config.yaml").read_bytes()
-            writer = sqlite3.connect(resource_store.resources_db_path(), timeout=5)
-            try:
-                writer.execute("BEGIN IMMEDIATE")  # a concurrent writer holds resources.db
-                with mock.patch.object(resource_store, "BUSY_TIMEOUT_MS", 50):
-                    res = self._put(client, {"resources": {}, "stop": True, "confirmed": True})
-                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"), res.text)
-                self.assertNotIn(str(home), res.text)
-                self.assertEqual((home / "config.yaml").read_bytes(), before)  # the refused write had no effect
-                writer.rollback()
-                self.assertEqual([r["stop"] for r in resource_store.live_rows()], [None])
-                res = self._put(client, {"resources": {}, "stop": True, "confirmed": True})
-                self.assertEqual((res.status_code, res.json()["stopping"]), (200, 1), res.text)
-                self.assertEqual([r["stop"] for r in resource_store.live_rows()], [proj.STOP_REASON])
-                self.assertEqual(self._put(client, {"resources": {}, "stop": True, "confirmed": True}).json()["stopping"], 0)
-            finally:
-                writer.close()
-                held.close()
+            for body in ({"resources": {"browser": 2}}, {"resources": {"browser": 1}}, {"resources": {}}, {"tab": True},
+                         {"resources": {"browser": 2}, "tab": True}):
+                for confirmed in (True, False):
+                    with self.subTest(body=body, confirmed=confirmed):
+                        res = self._put(client, {**body, "confirmed": confirmed})
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"),
+                                         res.text)
+                        self.assertNotIn(str(home), res.text)
+                        self.assertEqual((home / "config.yaml").read_bytes(), before)
 
-    def test_a_stop_recorded_before_a_failed_settings_write_is_activated_by_the_retry_alone(self):
-        from factonio.harness.runtime_parts import resource_store
-
-        if not resource_store.stop_supported():
-            self.skipTest("this host cannot stop a hook")
+    def test_a_failed_settings_write_is_a_safe_503_and_changes_nothing(self):
         with _home() as (home, client, _):
             _write_settings(home, {"resources": {"browser": 1}})
-            held = self._hold({"browser": 1}, {"browser": ("0",)}, "pw")
-            try:
-                with mock.patch.object(config, "save_settings", side_effect=OSError("disk full")), \
-                        mock.patch.object(resource_store, "cancel_stop"):  # the clean-up fails too
-                    with self.assertRaises(OSError):
-                        proj.save_resources({"resources": {}, "stop": True, "confirmed": True})
-                self.assertTrue(resource_store.live_rows()[0]["stop"].startswith(resource_store.PENDING_STOP))
-                self.assertIsNone(held.stopped)  # an inert stop never acts on its own
-                self.assertEqual(proj.save_resources({"resources": {}, "stop": True, "confirmed": True})["stopping"], 1)
-                self.assertEqual([r["stop"] for r in resource_store.live_rows()], [proj.STOP_REASON])
-            finally:
-                held.close()
+            before = (home / "config.yaml").read_bytes()
+            failures = (mock.patch.object(config, "write_settings", side_effect=OSError(28, "No space left", str(home))),
+                        mock.patch.object(config, "settings_lock", side_effect=PermissionError(13, "denied", str(home))))
+            for failure in failures:
+                for body in ({"resources": {"browser": 2}, "confirmed": True}, {"tab": True, "confirmed": True}):
+                    with self.subTest(failure=failure, body=body), failure:
+                        res = self._put(client, body)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"),
+                                     res.text)
+                    self.assertTrue(res.json()["detail"]["message"].startswith("Nothing was saved"))
+                    self.assertNotIn(str(home), res.text)
+                    self.assertEqual((home / "config.yaml").read_bytes(), before)
+            res = self._put(client, {"resources": {"browser": 2}, "confirmed": True})  # a retry once it works
+            self.assertEqual((res.status_code, config.load_settings(use_root=True)["resources"]), (200, {"browser": 2}))
 
-    def test_a_container_runtime_hold_refuses_a_stop_before_any_write(self):
+    def test_every_served_resource_string_passes_the_public_redaction(self):
         from factonio.harness.runtime_parts.resource_store import Reservation
 
         with _home() as (home, client, _):
-            _write_settings(home, {"resources": {"browser": 1}})
-            held = Reservation({"browser": 1}, "e2e", "web", stoppable=False)
-            self.assertIsNone(held.poll(lambda: {"browser": ("0",)}))
+            label = f"{home}/slot"
+            _write_settings(home, {"resources": {"port": [label]}})
+            held = Reservation({"port": 1}, f"{home}/hook", f"{home}/repo")
+            waiter = Reservation({"port": 1}, "e2e\x1b[31m", "web")
             try:
-                before = (home / "config.yaml").read_bytes()
-                preview = self._put(client, {"resources": {}, "confirmed": False}).json()["confirm"]
-                self.assertEqual(preview["choices"], ["finish"])
-                self.assertIsNotNone(preview["stop_refusal"])
-                res = self._put(client, {"resources": {}, "stop": True, "confirmed": True})
-                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
-                self.assertEqual((home / "config.yaml").read_bytes(), before)
+                self.assertIsNone(held.poll(lambda: {"port": (label,)}))
+                board_text = client.get(f"{API}/v2/resources").text
+                policy_text = json.dumps(client.get(f"{API}/v2/policy").json()["resources"])
             finally:
                 held.close()
+                waiter.close()
+            for text in (board_text, policy_text):
+                self.assertNotIn(str(home), text)
+                self.assertNotIn("\\u001b", text)
+            item = json.loads(board_text)["items"][0]
+            self.assertEqual((item["slots"][0]["label"], item["slots"][0]["holder"]["hook"],
+                              item["slots"][0]["holder"]["repo"]), ("[redacted]",) * 3)
+            self.assertEqual(item["queue"][0]["hook"], "[redacted]")  # a terminal control withholds the line
+            self.assertEqual(json.loads(policy_text)["items"][0]["busy"], ["[redacted]"])
 
     def test_board_serves_each_slot_holder_and_the_fifo_queue_with_card_titles(self):
         from factonio.harness.runtime_parts.resource_store import Reservation
@@ -1002,14 +990,15 @@ class TestSharedResources(unittest.TestCase):
                 conn.execute("INSERT INTO tasks VALUES ('t_p', ?, 'running', 'ws-p')", (f"Build {home}/secret",))
                 conn.commit()
             self.assertEqual(client.get(f"{API}/v2/resources").json(), {"tab": True, "error": None, "items": [
-                {"name": "browser", "slots": [{"label": "0", "holder": None}], "retiring": [], "queue": []}]})
+                {"name": "browser", "slots": [{"label": "0", "holder": None}], "retiring": [], "queue": [], "in_use": 0,
+                 "queued": 0}]})
             caps = lambda: {"browser": ("0",)}  # noqa: E731
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a"}):
-                holder = Reservation({"browser": 1}, "e2e", "web", stoppable=True)
+                holder = Reservation({"browser": 1}, "e2e", "web")
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_gone"}):
-                waiter = Reservation({"browser": 1}, "e2e", "web", stoppable=True)
+                waiter = Reservation({"browser": 1}, "e2e", "web")
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_p"}):
-                private = Reservation({"browser": 1}, "e2e", "web", stoppable=True)
+                private = Reservation({"browser": 1}, "e2e", "web")
             try:
                 self.assertIsNone(holder.poll(caps))
                 self.assertIsNotNone(waiter.poll(caps))
@@ -1024,7 +1013,7 @@ class TestSharedResources(unittest.TestCase):
                              {"card_id": "t_a", "title": "Build: checkout", "workstream": "ws-checkout", "hook": "e2e",
                               "repo": "web"})
             self.assertEqual([(q["card_id"], q["title"], q["workstream"], q["needed"]) for q in board["queue"]],
-                             [("t_gone", "", "", 1), ("t_p", "", "ws-p", 1)])
+                             [("t_gone", "", "", 1), ("t_p", "[redacted]", "ws-p", 1)])
 
     def test_an_unreadable_store_is_unavailable_not_idle(self):
         from factonio.harness.runtime_parts.resource_store import resources_db_path

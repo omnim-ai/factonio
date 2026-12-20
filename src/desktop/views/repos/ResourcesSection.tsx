@@ -9,12 +9,13 @@ import { Glyph } from '../../components/Glyph'
 import type { ResourcesConfirmV2, ResourcesPolicyV2, ResourcesWriteResponseV2, SharedResourceV2 } from '../../types/api.generated'
 import { Section } from './policyFields'
 import type { ErrorField, ResourceDraft } from './ResourceForm'
-import { BusyChoice, ResourceForm, SlotChips, draftOf, draftSlots, isNumbered, newDraft } from './ResourceForm'
+import { DrainConfirm, ResourceForm, SlotChips, draftOf, draftSlots, isNumbered, newDraft } from './ResourceForm'
 
 const LOCK = 'host'
 const RESOURCES_HREF = pageHref({ tab: 'resources' })
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+const UNREADABLE = 'Saving is off until the resource list loads: a save replaces the whole list.'
 
 /** A configured resource (editable, never while a save is in flight), or a removed one still in use (shown only). */
 function ResourceRow({ r, saving, onEdit }: { r: SharedResourceV2; saving: boolean; onEdit: () => void }) {
@@ -43,14 +44,14 @@ function TabSwitch({ on, saving, onToggle }: { on: boolean; saving: boolean; onT
 const othersOf = (resources: ResourcesPolicyV2, d: ResourceDraft): Record<string, readonly string[]> =>
   Object.fromEntries(resources.items.filter(r => r.configured && r.name !== d.original).map(r => [r.name, r.slots]))
 
-/** A save the server found removing slots in use: the write it previews, the owner's choices for those hooks and the
- * draft generation it belongs to. */
+/** A save the server found removing slots in use: the write it previews, the drain confirmation and the draft
+ * generation it belongs to. */
 interface Busy { readonly body: ResourcesWrite; readonly done: string; readonly confirm: ResourcesConfirmV2; readonly gen: number }
 
 /**
  * One owner write at a time; a success refreshes the policy and the Resources board. A resource edit is previewed
- * first (`confirmed: false`): when the server reports busy slots it removes, `busy` holds its choices until the owner
- * picks one (`choose`); otherwise it is written at once. Every write belongs to the draft generation it started in
+ * first (`confirmed: false`): when the server reports busy slots it removes, `busy` holds its drain confirmation
+ * until the owner confirms (`confirmDrain`); otherwise it is written at once. Every write belongs to the draft generation it started in
  * (`bump` starts a new one): a response for an older generation never installs choices, commits a superseded
  * preview, shows its error or closes the newer draft. `saving` covers the whole preview-then-commit flow.
  */
@@ -79,7 +80,7 @@ function useResourcesWrite(ctx: PluginContext) {
     const res = await send(body, true, gen)
     if (res === null) return false
     for (const key of ['policy', 'resources']) client.invalidateQueries({ queryKey: v2Key(key) }).catch(() => undefined)
-    host.notify({ kind: 'success', message: res.stopping > 0 ? `${done}; stopping ${plural(res.stopping, 'hook', 'hooks')}` : done })
+    host.notify({ kind: 'success', message: done })
     if (!current(gen)) return false  // written, but a newer draft is open: it stays
     setBusy(null)
     return true
@@ -96,50 +97,76 @@ function useResourcesWrite(ctx: PluginContext) {
     try { return await run } finally { setFlight(false) }
   }
   const write = (body: ResourcesWrite, done: string) => flow(preview(body, done, generationRef.current))
-  const choose = (stop: boolean) => busy === null || !current(busy.gen) ? Promise.resolve(false)
-    : flow(commit({ ...busy.body, ...(stop ? { stop: true } : {}) }, busy.done, busy.gen))
-  return { write, choose, busy, bump, error, setError, saving: flight || locks.has(LOCK) }
+  const confirmDrain = () => busy === null || !current(busy.gen) ? Promise.resolve(false) : flow(commit(busy.body, busy.done, busy.gen))
+  return { write, confirmDrain, busy, bump, error, setError, saving: flight || locks.has(LOCK) }
 }
 
-const busyChoice = (busy: Busy | null, saving: boolean, onChoose: (stop: boolean) => void, onBack: () => void): ReactNode =>
-  busy === null ? null : <BusyChoice key="busy" confirm={busy.confirm} saving={saving} onChoose={onChoose} onBack={onBack} />
+const drainConfirm = (busy: Busy | null, saving: boolean, onSave: () => void, onBack: () => void): ReactNode =>
+  busy === null ? null : <DrainConfirm key="busy" confirm={busy.confirm} saving={saving} onSave={onSave} onBack={onBack} />
+
+/** Why the open draft's resource is not in the latest list (removed elsewhere, or the list is unreadable), else null. */
+function staleNote(resources: ResourcesPolicyV2, d: ResourceDraft): string | null {
+  if (resources.error !== null) return `The resource list couldn't be read; your draft is kept.`
+  if (d.original === null || resources.items.some(r => r.name === d.original)) return null
+  return `${d.original} is no longer configured; saving adds it back.`
+}
 
 /**
  * "Shared resources": the owner's host-wide slots (`settings.resources`) with live use, a form that creates or edits
  * one resource (the server validates and stores the whole set), and the owner's Resources tab switch. Absent on an
  * older backend that omits ``resources``.
  */
+/** Where the open draft renders: in its resource's row while the latest list has it, else on its own (a new
+ * resource, or one a refresh dropped or an unreadable list hides); Add stays reachable unless a draft sits in a row. */
+function placement(resources: ResourcesPolicyV2, draft: ResourceDraft | null): { alone: boolean; add: boolean } {
+  if (draft === null) return { alone: false, add: true }
+  const inRow = draft.original !== null && resources.items.some(r => r.name === draft.original)
+  return { alone: !inRow, add: !inRow && draft.original !== null }
+}
+
+function SectionNotes({ resources, empty }: { resources: ResourcesPolicyV2; empty: boolean }) {
+  return <>
+    {resources.error === null ? null : <p key="w" className="fc2-note" data-tone="warn"><Glyph kind="dia" />{` ${resources.error}`}</p>}
+    {empty ? <p key="none" className="fc2-help">{'No shared resources are configured.'}</p> : null}
+  </>
+}
+
+const AddButton = ({ saving, onAdd }: { saving: boolean; onAdd: () => void }) =>
+  <button type="button" className="fc2-btn fc2-btn--sm fc2-res-add" data-action="add-resource" disabled={saving} onClick={onAdd}><Glyph kind="plus" />{' Add resource'}</button>
+
 export function ResourcesSection({ ctx, resources }: { ctx: PluginContext; resources: ResourcesPolicyV2 | undefined }) {
   const [draft, setDraft] = useState<ResourceDraft | null>(null)
-  const { write, choose, busy, bump, error, setError, saving } = useResourcesWrite(ctx)
+  const { write, confirmDrain, busy, bump, error, setError, saving } = useResourcesWrite(ctx)
   if (resources === undefined) return null
   const open = (d: ResourceDraft | null) => { bump(); setDraft(d) }
-  /** Close the draft once its write succeeded (`write` / `choose` answer false when a newer draft replaced it). */
+  /** Close the draft once its write succeeded (`write` / `confirmDrain` answer false when a newer draft replaced it). */
   const finish = (pending: Promise<boolean>) => { void pending.then(ok => { if (ok) open(null) }) }
+  // A save replaces the whole list, so it waits while the list is unreadable rather than drop what it can't see.
+  const blocked = resources.error === null ? null : UNREADABLE
   const save = (e: FormEvent<HTMLFormElement>, d: ResourceDraft) => {
     e.preventDefault()
-    if (saving) return
+    if (saving || blocked !== null) return
     const name = d.name.trim()
     const others = othersOf(resources, d)
     if (Object.hasOwn(others, name)) setError({ field: 'name', message: `Another resource is named ${name}.` })
     else finish(write({ resources: { ...others, [name]: draftSlots(d) } }, `Saved ${name}`))
   }
-  function usage(d: ResourceDraft) { return resources?.items.find(r => r.name === d.original) }
-  const choice = busyChoice(busy, saving, stop => finish(choose(stop)), bump)
-  const form = (d: ResourceDraft): ReactNode => <ResourceForm key="form" d={d} usage={usage(d)} hints={resources} onChange={next => { bump(); setDraft(next) }} error={error} saving={saving}
-    busy={choice} onSubmit={e => save(e, d)} onCancel={() => open(null)} onRemove={() => finish(write({ resources: othersOf(resources, d) }, `Removed ${d.original ?? ''}`))} />
+  const remove = (d: ResourceDraft) => { if (blocked === null) finish(write({ resources: othersOf(resources, d) }, `Removed ${d.original ?? ''}`)) }
+  const choice = drainConfirm(busy, saving, () => finish(confirmDrain()), bump)
+  const form = (d: ResourceDraft): ReactNode => <ResourceForm key="form" d={d} usage={resources.items.find(r => r.name === d.original)} hints={resources} onChange={next => { bump(); setDraft(next) }} error={error} saving={saving}
+    busy={choice} note={staleNote(resources, d)} blocked={blocked} onSubmit={e => save(e, d)} onCancel={() => open(null)} onRemove={() => remove(d)} />
+  const where = placement(resources, draft)
   const toggle = () => { void write({ tab: !resources.tab }, resources.tab ? 'Resources tab hidden' : 'Resources tab shown') }
   return <Section id="fc2-pr-h" title="Shared resources" aside={<TabSwitch on={resources.tab} saving={saving} onToggle={toggle} />}>
     <p key="n" className="fc2-help">{'Hooks that claim a resource take turns for its slots across every Workstream on this host. Only the host owner can change them.'}</p>
-    {resources.error === null ? null : <p key="w" className="fc2-note" data-tone="warn"><Glyph kind="dia" />{` ${resources.error}`}</p>}
-    {resources.items.length === 0 && draft === null ? <p key="none" className="fc2-help">{'No shared resources are configured.'}</p> : null}
+    <SectionNotes key="notes" resources={resources} empty={resources.items.length === 0 && draft === null} />
     <div key="body" className="fc2-res-body">
     <ul key="rows" className="fc2-res-rows">{resources.items.map(r => (draft?.original === r.name
       ? <li key={r.name} className="fc2-res-row fc2-res-row--edit">{form(draft)}</li>
       : <ResourceRow key={r.name} r={r} saving={saving} onEdit={() => open(draftOf(r.name, r.slots))} />))}</ul>
-    {draft !== null && draft.original === null ? form(draft) : null}
+    {draft !== null && where.alone ? form(draft) : null}
     </div>
     {draft === null && error !== null ? <p key="e" className="fc2-err" role="alert">{error.message}</p> : null}
-    {draft === null ? <button key="add" type="button" className="fc2-btn fc2-btn--sm fc2-res-add" data-action="add-resource" disabled={saving} onClick={() => open(newDraft())}><Glyph kind="plus" />{' Add resource'}</button> : null}
+    {where.add ? <AddButton key="add" saving={saving} onAdd={() => open(newDraft())} /> : null}
   </Section>
 }

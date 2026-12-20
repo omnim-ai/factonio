@@ -19,7 +19,6 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
-from .sqlite_store import sqlite_idle
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task  # re-export for callers
 from .kanban_subscribe import resolve_calling_session_id as resolve_calling_session_id  # re-export for callers
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
@@ -38,6 +37,14 @@ PathLike = Union[str, Path]
 KANBAN_WORKSTREAM_COLUMN = "tenant"
 WORKSTREAM_SELECT = f"{KANBAN_WORKSTREAM_COLUMN} AS workstream"
 DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIABLE_NUMBER
+
+
+def sqlite_idle(path: Path) -> bool:
+    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
+    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
+    closed when the file changes under the read."""
+    real = path.resolve()
+    return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
 
 
 class StoreChangedError(sqlite3.OperationalError):

@@ -2,7 +2,7 @@
 start, end and slot labels, so every assertion is on observed job behavior. Focused filters (each nonempty):
 ``python3 -m unittest discover -s tests -p 'test_harness_resource*.py' -k ResourceBatch`` (ordered batches),
 ``-k ResourceContention`` (cross-process FIFO, pool saturation, direct control) and ``-k ResourceRecovery``
-(owner stop scope, worker loss, nested deadlocks, standalone refusal)."""
+(capacity drain, worker loss, nested deadlocks, standalone refusal)."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ class TestResourceBatchOrdering(unittest.TestCase):
             write_resources(home, "        resources:\n          browser: 1\n")
             jobs = Jobs(home)
             repo = v5_repo(home, [jobs.hook("pw2", 2), jobs.hook("pw1", 1), jobs.hook("lint", 1, browser=False)])
-            build = store.Reservation({"browser": 1}, "build", "branch-a", stoppable=True)
+            build = store.Reservation({"browser": 1}, "build", "branch-a")
             self.assertIsNone(build.poll(CAPS))
             events: list[dict[str, Any]] = []
             thread, out = in_thread(lambda: hr.run_harness_hooks(repo, parallel_hooks=True, progress_cb=events.append))
@@ -144,7 +144,7 @@ class TestResourceBatchOrdering(unittest.TestCase):
             jobs = Jobs(home)
             repo = v5_repo(home, [jobs.hook("lint", 1, browser=False, code=1), jobs.hook("pw", 1),
                                   jobs.hook("opt", 1, browser=False, code=1, optional=True), jobs.hook("later", 2)])
-            other = store.Reservation({"browser": 1}, "other", "branch-b", stoppable=True)
+            other = store.Reservation({"browser": 1}, "other", "branch-b")
             self.assertIsNone(other.poll(CAPS))
             thread, out = in_thread(lambda: hr.run_harness_hooks(repo, parallel_hooks=True))
             jobs.wait_started("lint")
@@ -180,7 +180,7 @@ class TestResourceContention(unittest.TestCase):
             write_resources(home, "        resources:\n          browser: 1\n")
             jobs = Jobs(home)
             repo = v5_repo(home, [jobs.hook("pw1"), jobs.hook("pw2"), jobs.hook("pw3"), jobs.hook("lint", browser=False)])
-            build = store.Reservation({"browser": 1}, "build", "branch-a", stoppable=True)
+            build = store.Reservation({"browser": 1}, "build", "branch-a")
             self.assertIsNone(build.poll(CAPS))
             with mock.patch.object(hr, "MAX_PARALLEL_HOOKS", 2), mock.patch.object(hr.os, "cpu_count", return_value=8):
                 thread, out = in_thread(lambda: hr.run_harness_hooks(repo, parallel_hooks=True))
@@ -221,7 +221,7 @@ class TestResourceContention(unittest.TestCase):
             repo = v5_repo(home, [jobs.hook("verify")])
             code = ("import sys; sys.path.insert(0, sys.argv[1]);"
                     "from factonio.harness.runtime_parts.resource_store import Reservation;"
-                    "r = Reservation({'browser': 1}, 'build', 'branch-a', stoppable=True);"
+                    "r = Reservation({'browser': 1}, 'build', 'branch-a');"
                     "r.wait(lambda e: None, lambda: {'browser': ('0',)});"
                     "print('held', flush=True); sys.stdin.read(); r.close()")
             build = subprocess.Popen([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], stdin=subprocess.PIPE,
@@ -257,55 +257,45 @@ class TestResourceRecovery(unittest.TestCase):
     def setUp(self) -> None:
         fast(self)
 
-    def test_an_owner_stop_ends_only_the_displaced_job_tree_and_requeues_it_at_its_place(self):
+    def test_removing_busy_slots_drains_them_and_they_count_toward_the_limit_until_released(self):
         from factonio.projections.repos import save_resources
 
         with isolated_hermes_home() as home:
             write_resources(home, "        resources:\n          browser: ['0', '1']\n")
             jobs = Jobs(home)
             repo = v5_repo(home, [jobs.hook("pw", gated=True)])
-            keep = store.Reservation({"browser": 1}, "keep", "other", stoppable=True)
+            keep = store.Reservation({"browser": 1}, "keep", "other")
             self.assertIsNone(keep.poll(lambda: {"browser": ("0", "1")}))
-            drain = store.Reservation({"port": 1}, "drain", "other", stoppable=True)  # a port the owner retired earlier
+            drain = store.Reservation({"port": 1}, "drain", "other")  # a port the owner retired earlier
             self.assertIsNone(drain.poll(lambda: {"port": ("4107",)}))
-            events: list[dict[str, Any]] = []
-            thread, out = in_thread(lambda: hr.run_harness_hooks(repo, progress_cb=events.append))
+            thread, out = in_thread(lambda: hr.run_harness_hooks(repo))
             jobs.wait_started("pw")
-            first = jobs.start("pw")
-            self.assertEqual(first[1], "1")
-            edit = {"resources": {"browser": ["0"]}, "stop": True}
+            self.assertEqual(jobs.start("pw")[1], "1")
+            edit = {"resources": {"browser": ["0"]}}
             preview = save_resources({**edit, "confirmed": False})
-            self.assertEqual((preview["ok"], preview["confirm"]["affected"]), (False, [{"name": "browser", "labels": ["1"]}]))
+            self.assertEqual((preview["ok"], preview["confirm"]), (False, {"affected": [{"name": "browser", "labels": ["1"]}]}))
             self.assertIn("'1'", (home / "config.yaml").read_text())  # a preview writes nothing
-            if not store.stop_supported():
-                with self.assertRaises(ValueError):
-                    save_resources({**edit, "confirmed": True})
-                jobs.go("pw")
+            saved = save_resources({**edit, "confirmed": True})
+            browser = next(i for i in saved["resources"]["items"] if i["name"] == "browser")
+            self.assertEqual((saved["ok"], browser["slots"], browser["in_use"], browser["retiring"]), (True, ["0"], 2, ["1"]))
+            keep.close()  # label 0 is free, but the draining label 1 still fills the new limit of one
+            later = store.Reservation({"browser": 1}, "later", "x")
+            try:
+                self.assertEqual(later.poll(lambda: {"browser": ("0",)})[0]["message"],
+                                 "Waiting for browser resource: 1 removed slot is still in use; it frees up as those "
+                                 "hooks end")
+                self.assertIsNone(jobs.end("pw"))
+                jobs.go("pw")  # the drained job runs to completion, never stopped
                 thread.join(60)
-                return
-            self.assertEqual(save_resources({**edit, "confirmed": True})["stopping"], 1)
-            self.assertEqual(save_resources({**edit, "confirmed": True})["stopping"], 0)  # a retry stops nothing again
-            until(lambda: jobs.start("pw") != first and jobs.start("pw") is not None or
-                  any(r["hook"] == "pw" and r["acquired_at"] is None for r in store.live_rows()))
-            self.assertIsNone(jobs.end("pw"))  # the stopped job never finished
-            self.assertTrue(any(r["hook"] == "pw" and r["acquired_at"] is None for r in store.live_rows()))
-            self.assertIsNone(keep.stopped)
-            self.assertIsNone(drain.stopped)  # the earlier-retired port is not part of this edit
-            keep.close()
-            jobs.wait_started("pw")
-            until(lambda: jobs.start("pw") != first)
-            self.assertEqual(jobs.start("pw")[1], "0")
-            jobs.go("pw")
-            thread.join(60)
-            drain.close()
-            pw = out[0]["results"][0]
-            self.assertEqual((pw["ok"], pw["requeued"], pw["resources"]),
-                             (True, ["the host owner removed the shared resource slot it held"], {"browser": ["0"]}), pw)
-            # the stopped run is reported as requeued, never as a completed failure; the replacement reports its own
-            self.assertEqual([(e["event"], e.get("ok")) for e in events if e["event"].startswith("hook_") and
-                              e["event"] != "hook_waiting"],
-                             [("hook_started", None), ("hook_requeued", None), ("hook_started", None),
-                              ("hook_finished", True)])
+                pw = out[0]["results"][0]
+                self.assertEqual((pw["ok"], pw["resources"]), (True, {"browser": ["1"]}), pw)
+                self.assertIsNotNone(jobs.end("pw"))
+                self.assertIsNone(later.poll(lambda: {"browser": ("0",)}))
+                self.assertEqual(later.labels, {"browser": ("0",)})
+                self.assertEqual(sorted(r["hook"] for r in store.live_rows()), ["drain", "later"])  # removed: gone
+            finally:
+                later.close()
+                drain.close()
 
     def test_a_nested_run_that_needs_its_outer_hooks_slot_fails_instead_of_hanging(self):
         with isolated_hermes_home() as home:
@@ -371,20 +361,22 @@ class TestResourceRecovery(unittest.TestCase):
             self.assertEqual(b_res["host"]["lock"], "shared")
 
     def test_a_lost_runner_with_a_live_child_never_overlaps_and_recovers_after_it_exits(self):
+        # the runner's hook command starts a child in a new session that outlives the command and the runner
+        launch = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import os, time; os.setsid(); "
+                  "time.sleep(3)'], close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
         with isolated_hermes_home():
-            code = ("import os, subprocess, sys; sys.path.insert(0, sys.argv[1]);"
+            code = ("import os, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
+                    "from factonio.foundation.git_cli import run_process_captured;"
                     "from factonio.harness.runtime_parts.resource_store import Reservation;"
-                    "r = Reservation({'browser': 1}, 'h', 'r', stoppable=True); r.poll(lambda: {'browser': ('0',)});"
-                    "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'], env={**os.environ, **r.env()},"
-                    " start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL);"
-                    " print(c.pid, flush=True); os._exit(0)")
-            out = subprocess.run([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], capture_output=True, text=True,
-                                 timeout=60)
+                    "r = Reservation({'browser': 1}, 'h', 'r'); r.poll(lambda: {'browser': ('0',)})\n"
+                    "with r.running(): out = run_process_captured([sys.executable, '-c', sys.argv[2]], Path.cwd(), 30, {})\n"
+                    "print(out['stdout'].strip(), flush=True); os._exit(0)")
+            out = subprocess.run([sys.executable, "-c", code, str(PLUGIN_ROOT / "src"), launch], capture_output=True,
+                                 text=True, timeout=60)
             child = int(out.stdout.strip())
-            later = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
+            later = store.Reservation({"browser": 1}, "b", "svc")
             try:
-                if store.stop_supported():
-                    self.assertIsNotNone(later.poll(CAPS))  # the child still uses label 0
+                self.assertIsNotNone(later.poll(CAPS))  # the child still uses label 0
                 until(lambda: later.poll(CAPS) is None, timeout=30)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child, 0)
@@ -441,7 +433,7 @@ class TestResourceCliOutput(unittest.TestCase):
         stack.enter_context(mock.patch("factonio.harness.check.owned_label", return_value="svc"))
         return stack
 
-    def test_run_hooks_lists_held_slots_failures_requeues_not_run_hooks_and_refusals(self):
+    def test_run_hooks_lists_held_slots_failures_not_run_hooks_and_refusals(self):
         from factonio.harness import harness_run_hooks
 
         with isolated_hermes_home() as home:
@@ -454,11 +446,10 @@ class TestResourceCliOutput(unittest.TestCase):
                 self.assertEqual(lines[0], "FAIL: svc hooks")
                 self.assertRegex(lines[1], r"^  \[FAIL\] pw \(exit 3; [\d.]+s; held browser=0 after [\d.]+s wait\)$")
                 self.assertEqual(lines[2:], ["  [NOT RUN] later"])
-                pw = {**res["results"][0], "ok": True, "requeued": ["stopped by the owner"] * 2}
+                pw = {**res["results"][0], "ok": True}
                 again = printed("run-hooks", {**res, "ok": True, "results": [pw], "not_run": [], "warnings": ["slow cache"]})
                 self.assertEqual(again[0], "OK: svc hooks")
-                self.assertRegex(again[1], r"^  \[OK  \] pw \(exit 3; [\d.]+s; held browser=0 after [\d.]+s wait; "
-                                           r"requeued 2x\)$")
+                self.assertRegex(again[1], r"^  \[OK  \] pw \(exit 3; [\d.]+s; held browser=0 after [\d.]+s wait\)$")
                 self.assertEqual(again[2:], ["  Warning: slow cache"])
                 path = repo / ".factonio" / "harness.json"
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -484,13 +475,13 @@ class TestResourceCliOutput(unittest.TestCase):
                                  ["browser: 0 of 2 slots in use, 0 queued", "claim: pw browser=1"])
                 caps = lambda: {"browser": ("0", "1")}  # noqa: E731
                 with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a"}):
-                    a = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
-                b = store.Reservation({"browser": 1}, "b", "other", stoppable=True)
+                    a = store.Reservation({"browser": 1}, "a", "svc")
+                b = store.Reservation({"browser": 1}, "b", "other")
                 self.assertIsNone(a.poll(caps))
                 self.assertIsNone(b.poll(caps))
                 with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_c"}):
-                    c = store.Reservation({"browser": 1}, "c", "svc", stoppable=True)
-                d = store.Reservation({"browser": 1}, "d", "svc", stoppable=True)
+                    c = store.Reservation({"browser": 1}, "c", "svc")
+                d = store.Reservation({"browser": 1}, "d", "svc")
                 write_resources(home, "        resources:\n          browser: 1\n")  # label 1 now retires
                 try:
                     self.assertEqual(printed("resources", harness_resources(repo)), [

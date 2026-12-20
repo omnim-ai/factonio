@@ -184,9 +184,9 @@ export const getRepoHarness = (ctx: Rest, slug: string) => ctx.rest<RepoHarnessV
 export const getPolicy = (ctx: Rest) => ctx.rest<PolicyResponse>('/v2/policy')
 export const getResources = (ctx: Rest) => ctx.rest<ResourcesBoardV2>('/v2/resources')
 /** The `PUT /v2/resources` body: the owner's whole set of shared resources (name -> slot names) and/or the Resources tab. */
-export interface ResourcesWrite { readonly resources?: Readonly<Record<string, readonly string[]>>; readonly tab?: boolean; readonly stop?: boolean }
-/** `PUT /v2/resources`: `confirmed: false` previews which busy slots the edit removes and the owner's choices (writing
- * nothing); `confirmed: true` writes `resources` and `tab` together, then `stop` stops only the hooks the server found. */
+export interface ResourcesWrite { readonly resources?: Readonly<Record<string, readonly string[]>>; readonly tab?: boolean }
+/** `PUT /v2/resources`: `confirmed: false` previews which busy slots the edit removes (they drain; nothing is
+ * written); `confirmed: true` writes `resources` and `tab` together. */
 export const putResources = (ctx: Rest, write: ResourcesWrite, confirmed: boolean) =>
   ctx.rest<ResourcesWriteResponseV2>('/v2/resources', { method: 'PUT', body: { ...write, confirmed } })
 export const getInsights = (ctx: Rest, query?: InsightsQuery) => ctx.rest<InsightsResponse | InsightsPerformanceResponse>(withQuery('/v2/insights', QUERY_PARAMS.insights, query))

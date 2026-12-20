@@ -1,6 +1,6 @@
 """Shared host resource slots (#475): the owner's `settings.resources`, the schema-v5 ``resources`` hook claim, the
-pure decision core (`resource_slots`: admission, FIFO, waits, cycles, displaced holds, board) and the `resources.db`
-shell (`resource_store`: job-lifetime ownership, recovery, forged chains). Real-process scenarios live in
+pure decision core (`resource_slots`: admission, FIFO, waits, cycles, draining labels, board) and the `resources.db`
+shell (`resource_store`: inherited-lock job lifetime, recovery, forged chains). Real-process scenarios live in
 `test_harness_resource_integration.py`."""
 
 from __future__ import annotations
@@ -8,8 +8,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -23,6 +25,21 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.harness.runtime_parts import resource_slots as core  # noqa: E402
 from factonio.harness.runtime_parts import resource_store as store  # noqa: E402
+
+
+# A command that starts a clean-environment child which calls setsid (its own session and process group), keeping
+# its inherited descriptors, prints the child's pid and exits.
+DETACH = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import os, time; os.setsid(); "
+          "time.sleep(120)'], env={}, close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+          "print(p.pid)")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def write_resources(home: Path, body: str) -> None:
@@ -112,6 +129,15 @@ class TestHookSchema(unittest.TestCase):
             same = selected_hooks(repo, [base | {"resources": {"browser": 2}}], None, manifest)
             self.assertEqual(same[0]["resources"], {"browser": 2})
             self.assertEqual([h["name"] for h in selected_hooks(repo, None, None, None, ["claimed"])], ["claimed"])
+            # a renamed copy (batched or not, with or without the claim) is not a declared hook at all
+            unbatched = v5_repo(home / "unbatched", [declared])
+            plain = json.loads((unbatched / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            for root, extra, mf in ((repo, {"batch": 1}, manifest), (unbatched, {}, plain)):
+                for claim in ({}, {"resources": {"browser": 2}}):
+                    alias = {k: v for k, v in declared.items() if k != "resources"} | {"name": "alias"} | extra | claim
+                    with self.subTest(root=root.name, claim=claim), \
+                            self.assertRaisesRegex(ValueError, "'alias' are not declared"):
+                        selected_hooks(root, [alias], None, mf)
 
     def test_adding_a_claim_keeps_the_approval_digest(self):
         from factonio.harness import approval as ha
@@ -201,13 +227,13 @@ class TestDeadlocks(unittest.TestCase):
 
 
 class TestOwnerEdits(unittest.TestCase):
-    def test_only_holds_on_labels_this_edit_removes_are_displaced(self):
+    def test_only_busy_labels_this_edit_removes_drain(self):
         old = {"browser": ("0", "1"), "port": ("4103",)}
         rows = [row(1, "keep", "browser", label="0"), row(2, "drop", "browser", label="1"),
                 row(3, "draining", "port", label="4107"), row(4, "queued", "browser", waiting=True)]
         removed = core.removed_labels(old, {"browser": ("0",), "port": ("4103",)})
         self.assertEqual(removed, {"browser": frozenset({"1"})})
-        self.assertEqual(core.displaced(rows, removed), {"drop": {"browser": ["1"]}})
+        self.assertEqual(core.busy_removed(rows, removed), {"browser": ["1"]})
         self.assertEqual(core.removed_labels(old, old), {})
 
     def test_board_keeps_configured_order_retiring_and_removed_resources_in_use(self):
@@ -225,9 +251,9 @@ class TestStore(unittest.TestCase):
 
     def test_fifo_handoff_store_privacy_and_waiting_cards(self):
         with isolated_hermes_home() as home:
-            first = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
+            first = store.Reservation({"browser": 1}, "a", "svc")
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_wait"}):
-                second = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
+                second = store.Reservation({"browser": 1}, "b", "svc")
             self.assertIsNone(first.poll(self.CAPS))
             self.assertEqual(second.poll(self.CAPS), [{"resource": "browser", "needed": 1,
                                                        "message": "Waiting for browser resource: all 1 slot in use"}])
@@ -241,111 +267,155 @@ class TestStore(unittest.TestCase):
             self.assertEqual(store.live_rows(), [])
             self.assertEqual(os.stat(home / "plugin-data" / "factonio" / "resources.db").st_mode & 0o777, 0o600)
 
-    def test_a_surviving_child_keeps_the_label_until_it_exits(self):
-        with isolated_hermes_home():
-            held = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
-            self.assertIsNone(held.poll(self.CAPS))
-            child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE,
-                                     env={**os.environ, **held.env()})
-            held.close()  # the runner is gone; its child still carries the hold
-            later = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
-            try:
-                self.assertEqual(later.poll(self.CAPS)[0]["message"], "Waiting for browser resource: all 1 slot in use")
-                assert child.stdin is not None
-                child.stdin.close()
-                child.wait(30)
-                self.assertIsNone(later.poll(self.CAPS))
-            finally:
-                later.close()
+    def _later_waits(self, later: store.Reservation) -> None:
+        self.assertEqual(later.poll(self.CAPS), [{"resource": "browser", "needed": 1,
+                                                  "message": "Waiting for browser resource: all 1 slot in use"}])
 
-    def test_a_clean_environment_child_of_a_managed_command_keeps_the_label_and_a_stop_ends_it(self):
+    def _admitted_once_gone(self, later: store.Reservation) -> None:
+        deadline = time.monotonic() + 30
+        while later.poll(self.CAPS) is not None:
+            self.assertLess(time.monotonic(), deadline, "the label never came back")
+            time.sleep(0.05)
+
+    def test_a_child_that_calls_setsid_keeps_the_label_until_it_exits(self):
         from factonio.foundation.git_cli import run_process_captured
 
-        # the command starts a child with an empty environment (no hold marker) and exits at once
-        launcher = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
-                    " env={}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
         with isolated_hermes_home():
-            held = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
+            held = store.Reservation({"browser": 1}, "a", "svc")
             self.assertIsNone(held.poll(self.CAPS))
-            with held.running():
-                out = run_process_captured([sys.executable, "-c", launcher], Path.cwd(), 30, {**os.environ, **held.env()})
+            with held.running():  # the command starts a clean-environment child in its own session and exits
+                out = run_process_captured([sys.executable, "-c", DETACH], Path.cwd(), 30, {})
             child = int(out["stdout"].strip())
-            held.close()  # the runner and the marked command are gone; the clean child is not
-            later = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
             try:
-                self.assertEqual(later.poll(self.CAPS)[0]["message"], "Waiting for browser resource: all 1 slot in use")
-                self.assertTrue(Path(f"/proc/{child}").exists() or os.kill(child, 0) is None)
-                store.end_job_tree(held.hold)  # an owner stop reaches the clean child through its process group
-                deadline = time.monotonic() + 30
-                while later.poll(self.CAPS) is not None:
-                    self.assertLess(time.monotonic(), deadline, "the label never came back")
-                    time.sleep(0.05)
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(child, 0)
+                held.close()  # the runner and its command are gone; the detached child is not
+                later = store.Reservation({"browser": 1}, "b", "svc")
+                try:
+                    self._later_waits(later)
+                    self.assertTrue(_alive(child))  # releasing never signals the job
+                    os.kill(child, signal.SIGKILL)  # the test ends the child; the label comes back by itself
+                    self._admitted_once_gone(later)
+                finally:
+                    later.close()
             finally:
-                later.close()
                 with contextlib.suppress(ProcessLookupError):
-                    os.kill(child, 9)
+                    os.kill(child, signal.SIGKILL)
 
-    def test_an_unreadable_group_record_keeps_the_label(self):
+    def _runner(self, launch: str) -> tuple[subprocess.Popen[str], list[str]]:
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path;"
+                "from factonio.foundation.git_cli import run_process_captured;"
+                "from factonio.harness.runtime_parts.resource_store import Reservation;"
+                "r = Reservation({'browser': 1}, 'h', 'r'); r.poll(lambda: {'browser': ('0',)});\n"
+                "if sys.argv[2]:\n"
+                "    with r.running(): print(run_process_captured([sys.executable, '-c', sys.argv[2]], Path.cwd(), 30,"
+                " {})['stdout'].strip(), flush=True)\n"
+                "print('held', flush=True); sys.stdin.read()")
+        proc = subprocess.Popen([sys.executable, "-c", code, str(PLUGIN_ROOT / "src"), launch], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        assert proc.stdout is not None
+        lines = [proc.stdout.readline().strip() for _ in range(2 if launch else 1)]
+        self.assertEqual(lines[-1], "held")
+        self.assertEqual([r["hook"] for r in store.live_rows()], ["h"])
+        return proc, lines[:-1]
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen[str]) -> None:
+        proc.kill()
+        proc.wait(30)
+        for pipe in (proc.stdout, proc.stdin):
+            if pipe is not None:
+                pipe.close()
+
+    def test_a_dead_runner_with_a_live_child_keeps_the_label_until_the_child_exits(self):
         with isolated_hermes_home():
-            held = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
-            self.assertIsNone(held.poll(self.CAPS))
-            store._groups_path(held.hold).write_text("not a group\n", encoding="ascii")
-            held.close()
-            later = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
+            proc, (pid,) = self._runner(DETACH)
+            child = int(pid)
             try:
-                self.assertIsNotNone(later.poll(self.CAPS))  # no positive evidence of release
-                store._groups_path(held.hold).write_text("", encoding="ascii")
-                self.assertIsNone(later.poll(self.CAPS))
+                self._kill(proc)
+                later = store.Reservation({"browser": 1}, "b", "svc")
+                try:
+                    self._later_waits(later)
+                    self.assertEqual([r["hook"] for r in store.live_rows()], ["h", "b"])
+                    os.kill(child, signal.SIGKILL)
+                    self._admitted_once_gone(later)
+                finally:
+                    later.close()
             finally:
-                later.close()
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child, signal.SIGKILL)
 
-    def test_a_killed_runner_frees_its_slot_and_an_unreadable_store_is_an_error(self):
+    def test_a_dead_runner_without_children_frees_its_slot_and_an_unreadable_store_is_an_error(self):
         with isolated_hermes_home():
-            code = ("import sys; sys.path.insert(0, sys.argv[1]);"
-                    "from factonio.harness.runtime_parts.resource_store import Reservation;"
-                    "r = Reservation({'browser': 1}, 'h', 'r', stoppable=True); r.poll(lambda: {'browser': ('0',)});"
-                    "print('held', flush=True); sys.stdin.read()")
-            proc = subprocess.Popen([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, text=True)
-            assert proc.stdout is not None and proc.stdin is not None
-            self.assertEqual(proc.stdout.readline().strip(), "held")
-            self.assertEqual([r["hook"] for r in store.live_rows()], ["h"])
-            proc.kill()
-            proc.wait(30)
-            proc.stdout.close()
-            proc.stdin.close()
+            proc, _ = self._runner("")
+            self._kill(proc)
             self.assertEqual(store.live_rows(), [])
             store.resources_db_path().write_bytes(b"not a database" * 100)
             with self.assertRaises(store.ResourceStoreError):
                 store.live_rows()
             with self.assertRaises(store.ResourceStoreError):
-                store.Reservation({"browser": 1}, "x", "svc", stoppable=True)
+                store.Reservation({"browser": 1}, "x", "svc")
+
+    def test_pids_process_groups_and_markers_are_irrelevant_only_the_lock_decides(self):
+        with isolated_hermes_home():
+            held = store.Reservation({"browser": 1}, "a", "svc")
+            self.assertIsNone(held.poll(self.CAPS))
+            # an unrelated live process in its own session and group that even carries the hold id: not the job
+            other = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE,
+                                     env={**os.environ, **held.env()}, start_new_session=True)
+            try:
+                held.close()
+                later = store.Reservation({"browser": 1}, "b", "svc")
+                try:
+                    self.assertIsNone(later.poll(self.CAPS))
+                    self.assertIsNone(other.poll())  # never signalled
+                    holds = store.plugin_dir() / "resource-holds"
+                    self.assertEqual(sorted(p.name for p in holds.iterdir()), [f"{later.hold}.lock"])  # no pid record
+                finally:
+                    later.close()
+            finally:
+                assert other.stdin is not None
+                other.stdin.close()
+                other.wait(30)
+
+    def test_a_lock_that_cannot_be_checked_keeps_the_label(self):
+        with isolated_hermes_home():
+            held = store.Reservation({"browser": 1}, "a", "svc")
+            self.assertIsNone(held.poll(self.CAPS))
+            lock = store.plugin_dir() / "resource-holds" / f"{held.hold}.lock"
+            os.chmod(lock, 0)  # nothing can take the lock, so nothing proves the job ended
+            held.close()
+            later = store.Reservation({"browser": 1}, "b", "svc")
+            try:
+                self._later_waits(later)
+                os.chmod(lock, 0o600)
+                self.assertIsNone(later.poll(self.CAPS))
+            finally:
+                later.close()
 
     def test_a_forged_or_stale_hold_chain_is_dropped(self):
+        from factonio.foundation.git_cli import run_process_captured
+
+        code = ("import sys; sys.path.insert(0, sys.argv[1]);"
+                "from factonio.harness.runtime_parts.resource_store import inherited_holds; print(','.join(inherited_holds()))")
         with mock.patch.dict(os.environ, {store.HOLD_ENV: "forged"}):
-            self.assertEqual(store.hold_chain(), ())
+            self.assertEqual(store.inherited_holds(), {})
         with isolated_hermes_home():
-            held = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
-            code = ("import sys; sys.path.insert(0, sys.argv[1]);"
-                    "from factonio.harness.runtime_parts.resource_store import hold_chain; print(','.join(hold_chain()))")
+            held = store.Reservation({"browser": 1}, "a", "svc")
             env = {**os.environ, **held.env()}
-            out = subprocess.run([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], env=env, capture_output=True,
-                                 text=True, timeout=60)
-            self.assertEqual(out.stdout.strip(), held.hold if store.stop_supported() else "")
+            with held.running():  # a command of the hold inherits its lock
+                out = run_process_captured([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], Path.cwd(), 60, env)
+            self.assertEqual(out["stdout"].strip(), held.hold)
+            # the same value without the inherited lock (forged, or a process outside the job): dropped
+            out = run_process_captured([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], Path.cwd(), 60, env)
+            self.assertEqual(out["stdout"].strip(), "")
             held.close()
-            out = subprocess.run([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], env=env, capture_output=True,
-                                 text=True, timeout=60)
-            self.assertEqual(out.stdout.strip(), "")  # the runner released: the inherited value is stale
 
     def test_wait_admits_at_once_or_reports_each_new_reason_until_the_slot_frees(self):
         events: list[dict[str, Any]] = []
         with isolated_hermes_home(), mock.patch.object(store, "POLL_INTERVAL_S", 0):
-            first = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
+            first = store.Reservation({"browser": 1}, "a", "svc")
             first.wait(events.append, self.CAPS)
             self.assertEqual((first.labels, events), ({"browser": ("0",)}, []))
-            second = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
+            second = store.Reservation({"browser": 1}, "b", "svc")
             polls: list[int] = []
 
             def caps() -> dict[str, tuple[str, ...]]:
@@ -364,10 +434,10 @@ class TestStore(unittest.TestCase):
     def test_wait_gives_up_on_a_confirmed_cycle_and_on_a_lost_queue_place(self):
         events: list[dict[str, Any]] = []
         with isolated_hermes_home(), mock.patch.object(store, "POLL_INTERVAL_S", 0):
-            outer = store.Reservation({"browser": 1}, "outer", "svc", stoppable=True)
+            outer = store.Reservation({"browser": 1}, "outer", "svc")
             outer.wait(events.append, self.CAPS)
-            with mock.patch.object(store, "hold_chain", return_value=(outer.hold,)):
-                inner = store.Reservation({"browser": 1}, "inner", "svc", stoppable=True)
+            with mock.patch.object(store, "inherited_holds", return_value={outer.hold: -1}):
+                inner = store.Reservation({"browser": 1}, "inner", "svc")
             with self.assertRaises(store.ResourceDeadlock) as raised:
                 inner.wait(events.append, self.CAPS)
             self.assertEqual(str(raised.exception),
@@ -376,7 +446,7 @@ class TestStore(unittest.TestCase):
             self.assertEqual(len(events), 1)  # the first poll only waits; the second confirms the same cycle
             inner.close()
             outer.close()
-            lost = store.Reservation({"browser": 1}, "lost", "svc", stoppable=True)
+            lost = store.Reservation({"browser": 1}, "lost", "svc")
             with store._write() as conn:
                 conn.execute("DELETE FROM requests WHERE hold = ?", (lost.hold,))
             with self.assertRaisesRegex(store.ResourceStoreError, "lost this hook's queue place"):
@@ -387,6 +457,45 @@ class TestStore(unittest.TestCase):
     def test_resource_env_names_only_held_allocations(self):
         self.assertEqual(store.resource_env({"port": ("10001", "10002"), "browser": ("0",)}),
                          {"FACTONIO_RESOURCE_PORT": "10001,10002", "FACTONIO_RESOURCE_BROWSER": "0"})
+
+
+class TestWaveCleanup(unittest.TestCase):
+    def test_parallel_failures_even_during_pool_shutdown_release_every_reservation(self):
+        from factonio.foundation.ports import EnvRunnerError
+        from factonio.harness.runtime_parts import hook_runs
+
+        def caps() -> dict[str, tuple[str, ...]]:
+            return {"browser": ("0", "1")}
+
+        class Claim(store.Reservation):
+            def poll(self, capacities_fn: store.CapacityFn = caps) -> Any:
+                return super().poll(capacities_fn)
+
+        claims: list[Claim] = []
+        both_started = threading.Event()
+
+        def reserve(index: int) -> Claim:
+            claims.append(Claim({"browser": 1}, str(index), "repo"))
+            return claims[-1]
+
+        def run(index: int, claim: Any) -> None:
+            if index == 0:
+                self.assertTrue(both_started.wait(3))
+                raise EnvRunnerError("first session command failed")
+            both_started.set()
+            time.sleep(0.2)  # still running when the first error shuts the pool down; then it fails too
+            raise EnvRunnerError("second session command failed")
+
+        with isolated_hermes_home():
+            with self.assertRaisesRegex(EnvRunnerError, "first session command failed"):
+                hook_runs.admit_wave([0, 1], 2, run, reserve, lambda *_: None, lambda *_: None, 0.01, {})
+            self.assertEqual([c._fd for c in claims], [None, None])  # every hold lock closed
+            self.assertEqual(store.live_rows(), [])  # no held label or queue place left
+            later = Claim({"browser": 2}, "later", "repo")
+            try:
+                self.assertIsNone(later.poll())
+            finally:
+                later.close()
 
 
 class TestCli(unittest.TestCase):

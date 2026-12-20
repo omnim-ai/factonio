@@ -6,7 +6,7 @@
 # (its ``__module__``, ``__all__`` and OpenAPI). No module docstring: it would replace that module's ``__doc__``. The
 # TYPE_CHECKING import is for mypy only.
 
-from typing import TYPE_CHECKING, Literal, Optional
+from typing import TYPE_CHECKING, Optional
 
 from pydantic import Field, model_validator
 
@@ -28,15 +28,14 @@ class SharedResourceV2(_Wire):
 
 
 class ResourcesPolicyV2(_Wire):
-    """`settings.resources` (no items and the validation ``error`` when it is invalid), ``settings.resources_tab``,
-    the name and slot rules in words for the editor, and whether this host can stop a hook on a removed slot."""
+    """`settings.resources` (no items and the validation ``error`` when it is invalid), ``settings.resources_tab``
+    and the name and slot rules in words for the editor."""
 
     tab: bool
     name_hint: str
     slot_hint: str
     items: list[SharedResourceV2]
     error: Optional[str]
-    stop_supported: bool
 
 
 class ResourceUserV2(_Wire):
@@ -60,6 +59,8 @@ class ResourceBoardItemV2(_Wire):
     slots: list[ResourceSlotV2]
     retiring: list[ResourceSlotV2] = Field(description="Removed slots still held until their hooks end.")
     queue: list[ResourceQueueEntryV2]
+    in_use: int = Field(ge=0, description="Slots held right now, removed slots still finishing included.")
+    queued: int = Field(ge=0, description="Hooks waiting for this resource.")
 
 
 class ResourcesBoardV2(_Wire):
@@ -78,32 +79,21 @@ class ResourceAffectedV2(_Wire):
 
 
 class ResourcesConfirmV2(_Wire):
-    """What a previewed edit would do to running hooks: the busy labels it removes and the owner's choices for them
-    (``finish`` lets them drain; ``stop`` only when the host can stop them, else ``stop_refusal`` says why not)."""
+    """What a previewed edit does to running hooks: the busy labels it removes, which drain (their hooks finish
+    first, and the labels count toward the new limit until released)."""
 
     affected: list[ResourceAffectedV2]
-    choices: list[Literal["finish", "stop"]]
-    stop_refusal: Optional[str]
-
-    @model_validator(mode="after")
-    def _choices(self) -> "ResourcesConfirmV2":
-        if self.choices[:1] != ["finish"] or len(set(self.choices)) != len(self.choices) or (
-                "stop" in self.choices and self.stop_refusal is not None):
-            raise ValueError("choices start with finish; stop is never offered beside a stop refusal")
-        return self
 
 
 class ResourcesWriteResponseV2(_Wire):
-    """`PUT /v2/resources`: ``ok`` once written (``stopping`` hooks asked to stop); a ``confirmed: false`` preview
-    writes nothing and serves ``confirm``."""
+    """`PUT /v2/resources`: ``ok`` once written; a ``confirmed: false`` preview writes nothing and serves ``confirm``."""
 
     ok: bool
     resources: ResourcesPolicyV2
-    stopping: int = Field(ge=0, description="Hooks asked to stop because they held a slot this write removed.")
     confirm: Optional[ResourcesConfirmV2]
 
     @model_validator(mode="after")
     def _preview(self) -> "ResourcesWriteResponseV2":
-        if self.ok == (self.confirm is not None) or (not self.ok and self.stopping):
-            raise ValueError("a write serves no confirm; a preview serves one and stops nothing")
+        if self.ok == (self.confirm is not None):
+            raise ValueError("a write serves no confirm; a preview serves one")
         return self

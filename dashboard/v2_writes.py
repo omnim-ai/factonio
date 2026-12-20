@@ -207,7 +207,7 @@ def _settle_store_failure(card_id: str, attempt: int, error: Callable[[int, str,
         raise error(503, "store_unavailable", STORE_DOWN) from None
 
 
-RESOURCES_FIELDS = ("resources", "tab", "stop", "confirmed")
+RESOURCES_FIELDS = ("resources", "tab", "confirmed")
 RESOURCES_OWNER_ONLY = "Shared resource capacity is owner-only: it cannot be changed from a Factonio worker."
 
 
@@ -227,22 +227,24 @@ def resources_board() -> dict[str, Any]:
 
 
 def resources_write(payload: Any) -> dict[str, Any]:
-    """`PUT /v2/resources` (`repos.save_resources`) of a strictly typed body ``{resources?, tab?, stop?, confirmed}``
-    with ``resources`` or ``tab`` (``stop`` only beside ``resources``; no nulls or coercions): ``403`` from a worker,
-    ``422`` on any other body or a refused value or stop, ``503`` on an unreadable store; refusals write nothing."""
+    """`PUT /v2/resources` (`repos.save_resources`) of a strictly typed body ``{resources?, tab?, confirmed}`` with
+    ``resources`` or ``tab`` (no nulls, coercions or other keys): ``403`` from a worker, ``422`` on any other body or
+    a refused value, ``503`` on an unreadable store or a failed settings write; refusals write nothing."""
     if _config.is_worker_profile():
         raise validation.forbidden(RESOURCES_OWNER_ONLY)
     body = validation.require_json_object(payload)
     validation.reject_unknown_keys(body, RESOURCES_FIELDS)
-    if not ({"resources", "tab"} & body.keys()) or ("stop" in body and "resources" not in body):
-        raise validation.unprocessable("Send resources or tab (stop only with resources), plus confirmed.")
-    if not isinstance(body.get("confirmed"), bool) or not isinstance(body.get("stop", False), bool):
-        raise validation.unprocessable("confirmed (and stop when given) must be JSON booleans.")
+    if not ({"resources", "tab"} & body.keys()):
+        raise validation.unprocessable("Send resources or tab, plus confirmed.")
+    if not isinstance(body.get("confirmed"), bool):
+        raise validation.unprocessable("confirmed must be a JSON boolean.")
     if "resources" in body and not isinstance(body["resources"], dict):
         raise validation.unprocessable("resources must be an object of resource names to slot counts or slot names.")
     try:
         return _projection_repos.save_resources(body)
     except _watermark.StoreUnavailableError as exc:
-        raise HTTPException(503, f"The shared resource store is unavailable: {exc}") from None
+        raise HTTPException(503, f"Nothing was saved: {exc}.") from None
+    except OSError:
+        raise HTTPException(503, "Nothing was saved: the settings store is unavailable.") from None
     except ValueError as exc:
         raise validation.unprocessable(str(exc)) from None

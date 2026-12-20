@@ -357,8 +357,9 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json, and ``batch`` unless it is
     schema v5 (`hook_report_version_errors`). Explicit ``hooks`` may be a subset of the approved schedule (owner
     approval binds each one's batch membership), selected only once the discovered complete plan passed
-    `refuse_invalid_plan`, and each must claim exactly the ``resources`` its discovered declaration claims
-    (claims stay outside the approval digest, so a weaker copy is refused here, before anything queues or runs)."""
+    `refuse_invalid_plan`, and each must claim exactly the ``resources`` its declaration (same name) claims; once the
+    declaration claims any resource, every explicit hook must be declared (claims stay outside the approval digest,
+    so a renamed or weaker copy is refused here, before anything queues or runs)."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
@@ -384,8 +385,13 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
 
 
 def _refuse_changed_claims(hook_list: list[dict[str, Any]], info: Mapping[str, Any]) -> None:
-    """``ValueError`` when an explicit hook's ``resources`` differ from its discovered declaration's (same name)."""
+    """``ValueError`` when an explicit hook's ``resources`` differ from its declaration's (same name) or, once any
+    declared hook claims resources, when an explicit hook is not declared at all (a renamed copy could drop a claim).
+    A harness without claims keeps accepting approved ad hoc hooks: there is no claim to weaken."""
     declared = {h["name"]: h.get("resources") for h in validate_hooks(info.get("hooks") or [])}
+    undeclared = sorted(h["name"] for h in hook_list if h["name"] not in declared)
+    if undeclared and any(declared.values()):
+        raise ValueError(f"Hook(s) {', '.join(map(repr, undeclared))} are not declared in the repository's harness")
     changed = sorted(h["name"] for h in hook_list if h["name"] in declared and h.get("resources") != declared[h["name"]])
     if changed:
         raise ValueError(f"Hook(s) {', '.join(map(repr, changed))} must claim exactly the resources "

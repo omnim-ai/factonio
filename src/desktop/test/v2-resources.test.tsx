@@ -1,5 +1,5 @@
 // Shared resources on /v2: the owner's Settings section (GET /v2/policy `resources`, PUT /v2/resources with the
-// server's removal preview and choices; no client inference of busy or retiring slots) and the Resources tab
+// server's removal preview, which drains; no client inference of busy or retiring slots) and the Resources tab
 // (GET /v2/resources). No JSX: this module loads before the harness mocks it.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
@@ -36,7 +36,7 @@ const restLog = (m: Mounted) => m.rests.map(r => ({ path: r.path, method: r.opts
 
 const NAME_HINT = 'Letters, digits and _, starting with a letter. Names may not differ only by case.'
 const SLOT_HINT = 'Slot names are unique and contain no spaces or commas.'
-const RESOURCES: PolicyResponse['resources'] = { tab: false, name_hint: NAME_HINT, slot_hint: SLOT_HINT, error: null, stop_supported: true, items: [
+const RESOURCES: PolicyResponse['resources'] = { tab: false, name_hint: NAME_HINT, slot_hint: SLOT_HINT, error: null, items: [
   { name: 'browser', slots: ['0'], in_use: 1, queued: 2, busy: ['0'], retiring: [], configured: true },
   { name: 'port', slots: ['10001', '10002'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true },
   { name: 'display', slots: [':1', ':2'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true },
@@ -81,11 +81,11 @@ async function saveResources(m: { render: () => unknown }): Promise<unknown> {
   ;(resForm(m.render()).props['onSubmit'] as (e: unknown) => void)(makeEvent())
   return settle(m)
 }
-const saved = { ok: true, resources: RESOURCES, stopping: 0, confirm: null }
-const NO_BUSY: ResourcesConfirmV2 = { affected: [], choices: ['finish'], stop_refusal: null }
+const saved = { ok: true, resources: RESOURCES, confirm: null }
+const NO_BUSY: ResourcesConfirmV2 = { affected: [] }
 /** The server: a `confirmed: false` preview answers `confirm` (no busy slots by default), a write answers `written`. */
 const server = (confirm: ResourcesConfirmV2 = NO_BUSY, written: unknown = saved): RestHandler => (_path, opts) =>
-  (opts?.body as { confirmed?: boolean } | undefined)?.confirmed === false ? { ok: false, resources: RESOURCES, stopping: 0, confirm } : written
+  (opts?.body as { confirmed?: boolean } | undefined)?.confirmed === false ? { ok: false, resources: RESOURCES, confirm } : written
 /** Only the writes (`confirmed: true`) of a REST log, previews dropped. */
 const writes = (m: Mounted) => restLog(m).filter(r => (r.body as { confirmed?: boolean } | null)?.confirmed !== false)
 
@@ -201,38 +201,63 @@ describe('Shared resources (owner capacity)', () => {
     expect([resInput(tree, 'name').props['value'], env.notifications]).toEqual(['IP Port', []])
   })
 
-  test('a save the server finds removing slots in use offers its choices, and only the server decides which', async () => {
+  test('a save the server finds removing slots in use confirms they drain, and only the server decides which', async () => {
     const busy = { ...RESOURCES, items: [{ name: 'port', slots: ['10001', '10002', '10003'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: [], configured: true }] }
-    const confirm: ResourcesConfirmV2 = { affected: [{ name: 'port', labels: ['10003'] }], choices: ['finish', 'stop'], stop_refusal: null }
-    const m = openResources(server(confirm, { ok: true, resources: busy, stopping: 1, confirm: null }), busy)
+    const confirm: ResourcesConfirmV2 = { affected: [{ name: 'port', labels: ['10003'] }] }
+    const m = openResources(server(confirm, { ok: true, resources: busy, confirm: null }), busy)
     edit(m, 'port')
     let tree = press(m, 'fewer-slots')
     expect(find(resForm(tree), byAttr('data-removed-busy', 'port 10003'))).toBeNull()  // nothing inferred client-side
     tree = await saveResources(m)
     expect(restLog(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'] }, confirmed: false }])
-    expect(normText(get(resForm(tree), byAttr('data-removed-busy', 'port 10003')))).toBe('A hook is using a slot this change removes (port 10003) Back Let it finish Stop and requeue it')
-    tree = press(m, 'busy-stop')
+    expect(normText(get(resForm(tree), byAttr('data-removed-busy', 'port 10003')))).toBe('Slots in use: port 10003. Busy slots finish their hooks before they are removed, and count toward the limit until then. Back Save; they finish first')
+    expect(find(resForm(tree), byAttr('data-action', 'busy-stop'))).toBeNull()  // no Stop now: removal always drains
+    tree = press(m, 'busy-finish')
     await settle(m)
-    expect(writes(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'] }, stop: true, confirmed: true }])
-    expect(env.notifications).toEqual([{ kind: 'success', message: 'Saved port; stopping 1 hook' }])
+    expect(writes(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'] }, confirmed: true }])
+    expect(env.notifications).toEqual([{ kind: 'success', message: 'Saved port' }])
     tree = openResources(undefined, { ...busy, items: [{ name: 'port', slots: ['10001'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: ['10003'], configured: true }] }).tree()
     expect(normText(get(resSection(tree), byAttr('data-resource', 'port')))).toContain('2 of 1 in use · 1 removed slot finishing')
   })
 
-  test('a stop the server refuses is never offered, and its reason shows', async () => {
-    const confirm: ResourcesConfirmV2 = { affected: [{ name: 'browser', labels: ['0'] }], choices: ['finish'], stop_refusal: 'A hook on a removed slot runs in a container runtime, so it can only finish.' }
+  test('removing a busy resource lists its slots that drain; Back keeps the form', async () => {
+    const confirm: ResourcesConfirmV2 = { affected: [{ name: 'browser', labels: ['0'] }] }
     const m = openResources(server(confirm))
     edit(m, 'browser')
     press(m, 'remove-resource')
     press(m, 'confirm-remove')
-    const tree = await settle(m)
-    const box = get(resForm(tree), byAttr('data-removed-busy', 'browser 0'))
-    expect([find(box, byAttr('data-action', 'busy-stop')), normText(box)]).toEqual([null, 'A hook is using a slot this change removes (browser 0) Back Let it finish A hook on a removed slot runs in a container runtime, so it can only finish.'])
+    let tree = await settle(m)
+    expect(normText(get(resForm(tree), byAttr('data-removed-busy', 'browser 0')))).toBe('Slots in use: browser 0. Busy slots finish their hooks before they are removed, and count toward the limit until then. Back Save; they finish first')
+    tree = press(m, 'busy-back')
+    expect([find(resForm(tree), byAttr('data-removed-busy', 'browser 0')), writes(m)]).toEqual([null, []])
+    press(m, 'remove-resource')
+    press(m, 'confirm-remove')
+    await settle(m)
     press(m, 'busy-finish')
     await settle(m)
     expect(writes(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'], display: [':1', ':2'] }, confirmed: true }])
     edit(m, 'port')
     expect(normText(get(resForm(press(m, 'remove-resource')), byAttr('aria-label', 'Confirm removal')))).toBe('Remove port? Hooks that claim it will wait until it is added back. Keep Remove')
+  })
+
+  test('an open draft survives a refresh that drops its resource or serves only an error, and Add stays reachable', async () => {
+    const m = openResources(server())
+    const refresh = (resources: PolicyResponse['resources']) => { answer({ policy: ok({ ...POLICY, resources }) }); m.render(); return m.render() }
+    const stale = (t: unknown) => normText(get(resForm(t), byAttr('data-draft-stale', 'true')))
+    let tree = edit(m, 'port')
+    type(tree, 'name', 'ports')
+    tree = refresh({ ...RESOURCES, items: RESOURCES.items.filter(r => r.name !== 'port') })
+    expect([resInput(tree, 'name').props['value'], stale(tree), saveBtn(tree).props['disabled']]).toEqual(['ports', 'port is no longer configured; saving adds it back.', false])
+    expect(find(tree, byAttr('data-action', 'add-resource'))).not.toBeNull()
+    tree = refresh({ ...RESOURCES, items: [], error: 'Live slot use is unavailable: resources.db is unreadable: DatabaseError' })
+    expect([resInput(tree, 'name').props['value'], stale(tree)]).toEqual(['ports', "The resource list couldn't be read; your draft is kept."])
+    expect([saveBtn(tree).props['disabled'], barHint(tree)]).toEqual([true, 'Saving is off until the resource list loads: a save replaces the whole list.'])
+    expect(find(tree, byAttr('data-action', 'add-resource'))).not.toBeNull()
+    type(tree, 'name', 'ports2')  // still editable
+    await saveResources(m)
+    expect(m.rests).toEqual([])  // never a stale replacement of the whole list
+    tree = refresh(RESOURCES)
+    expect([resInput(tree, 'name').props['value'], saveBtn(tree).props['disabled'], find(resForm(tree), byAttr('data-draft-stale', 'true'))]).toEqual(['ports2', false, null])
   })
 
   test('a long numbered run collapses to its first slots and the last, in the rows and the form; named slots never do', () => {
@@ -281,7 +306,7 @@ describe('Shared resources (owner capacity)', () => {
     press(m, 'cancel-resources')  // Cancel stays available: it drops the draft this save belonged to
     tree = edit(m, 'port')
     type(tree, 'name', 'ports')
-    release({ ok: false, resources: RESOURCES, stopping: 0, confirm: { affected: [{ name: 'browser', labels: ['0'] }], choices: ['finish'], stop_refusal: null } })
+    release({ ok: false, resources: RESOURCES, confirm: { affected: [{ name: 'browser', labels: ['0'] }] } })
     tree = await settle(m)
     expect([resInput(tree, 'name').props['value'], find(resForm(tree), byAttr('data-removed-busy', 'browser 0'))]).toEqual(['ports', null])
     expect(writes(m)).toEqual([])  // the superseded preview is never committed
@@ -319,8 +344,9 @@ describe('Resources tab (GET /v2/resources)', () => {
   const now = Date.now() / 1000
   const user = (card_id: string | null, title: string, workstream: string, minutes: number) => ({ card_id, title, workstream, hook: 'e2e', repo: 'acme/web', since: now - minutes * 60 })
   const BOARD = { tab: true, error: null, items: [
-    { name: 'browser', slots: [{ label: '0', holder: user('t_1', 'Build: checkout', 'checkout', 3) }], queue: [{ ...user('t_2', '', '', 1), needed: 1 }, { ...user(null, '', '', 0), needed: 2 }], retiring: [{ label: '1', holder: user('t_3', 'Verify: search', 'search', 9) }] },
-    { name: 'port', slots: [{ label: '10001', holder: null }], retiring: [], queue: [] },
+    { name: 'browser', slots: [{ label: '0', holder: user('t_1', 'Build: checkout', 'checkout', 3) }], queue: [{ ...user('t_2', '', '', 1), needed: 1 }, { ...user(null, '', '', 0), needed: 2 }], retiring: [{ label: '1', holder: user('t_3', 'Verify: search', 'search', 9) }], in_use: 2, queued: 2 },
+    { name: 'port', slots: [{ label: '10001', holder: null }], retiring: [], queue: [], in_use: 0, queued: 0 },
+    { name: 'gpu', slots: [], retiring: [{ label: '0', holder: user('t_4', 'Verify: gpu', 'gpu', 2) }, { label: '1', holder: user('t_4', 'Verify: gpu', 'gpu', 2) }], queue: [], in_use: 2, queued: 0 },
   ] }
   function openTab(board: unknown) {
     answer({ resources: ok(board) })
@@ -340,7 +366,7 @@ describe('Resources tab (GET /v2/resources)', () => {
     const m = openTab(BOARD)
     let tree = m.tree()
     expect(tabs(tree)).toEqual(['work', 'ledger', 'insights', 'resources', 'settings'])
-    expect(findAll(tree, n => n.props['role'] === 'option').map(h => normText(h.node))).toEqual(['browser 1/1 in use · 2 waiting', 'port 0/1 in use'])
+    expect(findAll(tree, n => n.props['role'] === 'option').map(h => normText(h.node))).toEqual(['browser 2/1 in use · 2 waiting', 'port 0/1 in use', 'gpu Removed · 2 in use'])  // the server's counts
     const detail = get(tree, byAttr('data-resource-detail', 'browser'))
     expect(normText(get(detail, hasCls('fc2-res-slot')))).toBe('0 Build: checkout acme/web · hook e2e · 3m ago')
     expect(get(detail, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&ws=checkout')
