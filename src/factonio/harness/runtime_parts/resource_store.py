@@ -21,6 +21,7 @@ import fcntl
 import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
 from contextlib import closing
@@ -138,6 +139,20 @@ def _immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     conn.execute("COMMIT")
 
 
+def _store_exists(path: Path) -> bool:
+    """``False`` only when no ``path`` exists (no holders yet); ``True`` for a regular file. Anything else at ``path``
+    (a directory, symlink, socket) or a failed lookup is `ResourceStoreError`: an unusable store, never an empty one."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ResourceStoreError(f"{DB_NAME} is unavailable: {type(exc).__name__}") from exc
+    if not stat.S_ISREG(mode):
+        raise ResourceStoreError(f"{DB_NAME} is unavailable: not a regular file")
+    return True
+
+
 def _connect() -> sqlite3.Connection:
     """Writable connection to the private (``0600``) store, its tables set up (an earlier pre-release layout
     replaced) in one ``BEGIN IMMEDIATE`` transaction, so racing first writers simply wait for each other."""
@@ -145,7 +160,7 @@ def _connect() -> sqlite3.Connection:
     conn: Optional[sqlite3.Connection] = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not path.exists():
+        if not _store_exists(path):
             os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
         conn = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
         conn.row_factory = sqlite3.Row
@@ -210,10 +225,10 @@ def _rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def live_rows() -> list[dict[str, Any]]:
-    """Read-only snapshot of every live hold's rows (`mode=ro`, nothing written); ``[]`` for an absent store and
-    `ResourceStoreError` for an unreadable one (never an idle reading of a broken store)."""
+    """Read-only snapshot of every live hold's rows (`mode=ro`, nothing written); ``[]`` only for an absent store and
+    `ResourceStoreError` for an unusable or unreadable one (never an idle reading of a broken store)."""
     path = resources_db_path()
-    if not path.is_file():
+    if not _store_exists(path):
         return []
     try:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True,
@@ -264,7 +279,7 @@ class Reservation:
             self._fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            self._unlock()
+            self._discard()
             raise ResourceStoreError(f"cannot create the hold lock: {type(exc).__name__}") from exc
         card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip() or None
         try:
@@ -275,13 +290,21 @@ class Reservation:
                     [(self.hold, name, count, card, hook, repo, time.time(), ",".join(self.chain))
                      for name, count in sorted(claims.items())])
         except BaseException:
-            self._unlock()
+            self._discard()
             raise
 
     def _unlock(self) -> None:
         if self._fd is not None:
             os.close(self._fd)
             self._fd = None
+
+    def _discard(self) -> None:
+        """A failed queueing: no row names this hold, so the lock file it created goes with the descriptor."""
+        created = self._fd is not None
+        self._unlock()
+        if created:
+            with contextlib.suppress(OSError):
+                _lock_path(self.hold).unlink()
 
     def env(self) -> dict[str, str]:
         """The held `resource_env` plus the `hold_env` of this hold within its chain."""

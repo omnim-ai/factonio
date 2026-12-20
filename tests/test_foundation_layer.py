@@ -1373,21 +1373,40 @@ class TestResourceValidators(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_host_resources(bad)
 
+    def test_slot_labels_and_names_are_short_plain_identities(self):
+        from factonio.foundation import validators as v
+
+        longest, name = "a" * 64, "R" + "_" * 63
+        self.assertEqual(v.validate_host_resources({name: [longest, "4103", "x.y_z:9-1"]}),
+                         {name: (longest, "4103", "x.y_z:9-1")})
+        self.assertEqual(v.validate_resource_claims({name: 1}, "h"), {name: 1})
+        for bad in ("a" * 65, "a/b", "/home/u", "~", "a b", "a\x00", "é", "a\n", "holdout", "x.HOLD-OUTS", "[redacted]"):
+            with self.subTest(label=bad), self.assertRaises(ValueError):
+                v.validate_host_resources({"port": [bad]})
+            self.assertFalse(v.is_slot_label(bad))
+        for bad in (name + "x", "hold_out", "Holdouts", "", 1):
+            with self.subTest(name=bad), self.assertRaises(ValueError):
+                v.validate_host_resources({bad: 1})
+            with self.subTest(claim=bad), self.assertRaises(ValueError):
+                v.validate_resource_claims({bad: 1}, "h")
+            self.assertFalse(v.is_resource_name(bad))
+        self.assertTrue(v.is_slot_label("0") and v.is_slot_label(longest) and v.is_resource_name(name))
+
     def test_resource_errors_name_the_field_and_the_rule(self):
         from factonio.foundation import validators as v
 
         cases = ((v.validate_host_resources, ([],), "settings.resources must be a mapping of resource names to slot "
                   "counts or slot names"),
                  (v.validate_host_resources, ({"1st": 1},), "settings.resources: resource name must match "
-                  "[A-Za-z][A-Za-z0-9_]*; got '1st'"),
+                  "[A-Za-z][A-Za-z0-9_]{0,63}; got '1st'"),
                  (v.validate_host_resources, ({"port": ["a,b"]},), "settings.resources.port must be a positive integer "
-                  "or a list of unique slot names without commas or whitespace; got ['a,b']"),
+                  "or a list of unique slot names matching [A-Za-z0-9._:-]{1,64}"),
                  (v.validate_host_resources, ({"gpu": 1, "GPU": 1},), "settings.resources: resource names 'gpu' and "
                   "'GPU' differ only by case"),
                  (v.validate_resource_claims, ({}, "h"), "h must be a non-empty mapping of resource names to slot counts"),
                  (v.validate_resource_claims, ({"b": 0}, "h"), "h.b must be a positive integer; got 0"),
-                 (v.validate_resource_claims, ({"b-c": 1}, "h"), "h: resource name must match [A-Za-z][A-Za-z0-9_]*; got "
-                  "'b-c'"),
+                 (v.validate_resource_claims, ({"b-c": 1}, "h"), "h: resource name must match [A-Za-z][A-Za-z0-9_]{0,63}; "
+                  "got 'b-c'"),
                  (v.validate_resource_claims, ({"a": 1, "A": 1}, "h"), "h: resource names 'A' and 'a' differ only by case"))
         for fn, args, message in cases:
             with self.subTest(args=args), self.assertRaises(ValueError) as ctx:

@@ -195,6 +195,26 @@ class TestResourceContention(unittest.TestCase):
                 self.assertLessEqual(end, start)  # one slot: never overlapping
             self.assertEqual(jobs.start("pw1")[0], spans[0][0])  # FIFO in declaration order
 
+    def test_an_explicit_reversed_subset_queues_and_runs_in_manifest_order(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            first, middle, last = jobs.hook("first"), jobs.hook("middle"), jobs.hook("last")
+            repo = v5_repo(home, [first, middle, last])
+            build = store.Reservation({"browser": 1}, "build", "branch-a")
+            self.assertIsNone(build.poll(CAPS))
+            thread, out = in_thread(lambda: hr.run_harness_hooks(repo, hooks=[last, first], parallel_hooks=True))
+            waiting = lambda: [r["hook"] for r in store.live_rows() if r["acquired_at"] is None]  # noqa: E731
+            until(lambda: len(waiting()) == 2)
+            self.assertEqual(waiting(), ["first", "last"])  # FIFO places taken in manifest order, across the gap
+            build.close()
+            thread.join(60)
+            res = out[0]
+            self.assertTrue(res["ok"], res)
+            self.assertEqual([r["name"] for r in res["results"]], ["first", "last"])
+            self.assertLessEqual(jobs.end("first"), jobs.start("last")[0])
+            self.assertIsNone(jobs.start("middle"))
+
     def test_two_slots_run_two_distinct_labels_and_the_third_waits(self):
         with isolated_hermes_home() as home:
             write_resources(home, "        resources:\n          browser: ['9222', '9223']\n")

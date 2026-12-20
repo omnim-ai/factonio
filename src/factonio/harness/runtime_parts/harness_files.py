@@ -375,7 +375,7 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
         raise ValueError(version_errors[0])
     hook_list = validate_hooks(hooks, subset=explicit)
     if explicit:
-        _refuse_changed_claims(hook_list, info)
+        hook_list = _in_manifest_order(hook_list, info)
     if names is not None and (isinstance(names, str) or not names or not all(isinstance(n, str) for n in names)):
         raise ValueError("Hook names must be a non-empty list of declared hook names")
     unknown = sorted(set(names or ()) - {h["name"] for h in hook_list})
@@ -384,10 +384,12 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     return [h for h in hook_list if (kinds is None or h["kind"] in kinds) and (names is None or h["name"] in names)]
 
 
-def _refuse_changed_claims(hook_list: list[dict[str, Any]], info: Mapping[str, Any]) -> None:
-    """``ValueError`` when an explicit hook's ``resources`` differ from its declaration's (same name) or, once any
-    declared hook claims resources, when an explicit hook is not declared at all (a renamed copy could drop a claim).
-    A harness without claims keeps accepting approved ad hoc hooks: there is no claim to weaken."""
+def _in_manifest_order(hook_list: list[dict[str, Any]], info: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Explicit hooks checked against the declaration, in its (manifest) order when every one is declared, as name and
+    kind selection keeps them, so a reordered subset never changes batch or slot admission order. ``ValueError`` when
+    an explicit hook's ``resources`` differ from its declaration's (same name) or, once any declared hook claims
+    resources, when an explicit hook is not declared at all (a renamed copy could drop a claim). A harness without
+    claims keeps accepting approved ad hoc hooks, in the caller's order: there is no claim to weaken."""
     declared = {h["name"]: h.get("resources") for h in validate_hooks(info.get("hooks") or [])}
     undeclared = sorted(h["name"] for h in hook_list if h["name"] not in declared)
     if undeclared and any(declared.values()):
@@ -396,3 +398,7 @@ def _refuse_changed_claims(hook_list: list[dict[str, Any]], info: Mapping[str, A
     if changed:
         raise ValueError(f"Hook(s) {', '.join(map(repr, changed))} must claim exactly the resources "
                          f"{HARNESS_JSON_NAME} declares for them")
+    if undeclared:
+        return hook_list
+    order = {name: i for i, name in enumerate(declared)}
+    return sorted(hook_list, key=lambda h: order[h["name"]])

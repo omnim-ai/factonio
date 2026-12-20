@@ -44,7 +44,13 @@ from ..foundation.vocabulary import (
 from ..foundation.store_kanban import (
     WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro, resolve_kanban_db_path, task_workstream,
 )
-from ..foundation.validators import RESOURCE_NAME_HINT, RESOURCE_SLOT_HINT, validate_host_resources
+from ..foundation.validators import (
+    RESOURCE_NAME_HINT,
+    RESOURCE_SLOT_HINT,
+    is_resource_name,
+    is_slot_label,
+    validate_host_resources,
+)
 from ..harness import approval
 from ..harness.approval import APPROVALS_FILE
 from ..harness.runtime_parts import resource_slots, resource_store
@@ -682,15 +688,24 @@ def _capacities(settings: Mapping[str, Any]) -> tuple[dict[str, tuple[str, ...]]
         return {}, str(exc)
 
 
-def _served_resources(value: Any, roots: Sequence[str]) -> Any:
-    """``value`` with every string at any depth served through `served_text` (host paths, holdouts and controls
-    withheld as `HOLDOUT_REDACTED`, long text clipped): the one public projection of both resource read models."""
+_NAME_KEYS = frozenset({"name"})
+_LABEL_KEYS = frozenset({"slots", "busy", "retiring", "label", "labels"})
+
+
+def _served_resources(value: Any, roots: Sequence[str], key: Optional[str] = None) -> Any:
+    """The one public projection of the resource read models and previews: a valid resource name or slot label (under
+    a ``name`` or label key) is an operational identity served exactly; every other string is display text served
+    through `served_text` (host paths, holdouts and controls withheld as `HOLDOUT_REDACTED`, long text clipped), as is
+    an identity that fails today's rules (a removed slot's older label), so nothing private is served."""
     if isinstance(value, str):
+        exact = is_resource_name if key in _NAME_KEYS else is_slot_label if key in _LABEL_KEYS else None
+        if exact is not None and exact(value):
+            return value
         return (served_text(value, TEXT_MAX_CHARS, roots) or HOLDOUT_REDACTED) if value else value
     if isinstance(value, Mapping):
-        return {k: _served_resources(v, roots) for k, v in value.items()}
+        return {k: _served_resources(v, roots, k) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_served_resources(v, roots) for v in value]
+        return [_served_resources(v, roots, key) for v in value]
     return value
 
 
@@ -780,7 +795,8 @@ def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
         if body["confirmed"] is not True:
             old, _ = _capacities(settings)
             new = validate_host_resources(body["resources"]) if "resources" in body else old
-            return {"ok": False, "resources": resources_policy(settings, rows), "confirm": _confirm(rows, old, new)}
+            confirm = _served_resources(_confirm(rows, old, new), host_roots(read_registry()))
+            return {"ok": False, "resources": resources_policy(settings, rows), "confirm": confirm}
         try:
             config.save_settings(write)
         except OSError:
@@ -804,6 +820,6 @@ def load_policy(plugin_dir: Path) -> dict[str, Any]:
     settings, registry = _read_inputs()
     version = _version(registry)
     policy = memo.get_or_compute(("v2.policy",), version, lambda: _compute_policy(settings))
-    live = {"telemetry": telemetry_policy(settings, os.environ), "resources": resources_policy(settings),
-            "doctor": doctor_summary(plugin_dir)}
-    return public_tree({**policy, **live}, _all_aliases(registry))
+    live = {"telemetry": telemetry_policy(settings, os.environ), "doctor": doctor_summary(plugin_dir)}
+    # `resources` is already public (`_served_resources`) and its names and labels are exact identities.
+    return {**public_tree({**policy, **live}, _all_aliases(registry)), "resources": resources_policy(settings)}

@@ -60,13 +60,14 @@ UNIT_SLUG_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\Z")
 # A toolkit tool id (`fullmatch`): a Stack Pack `toolkit` entry's `tool` and a harness.json `toolkit` list item.
 TOOLKIT_TOOL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", re.ASCII)
 # A host resource name becomes part of the env var `FACTONIO_RESOURCE_<NAME>` (uppercased), so two names may not
-# differ only by case; a slot label goes into that var's comma-separated value, so it may hold neither a comma nor
-# whitespace.
-RESOURCE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*", re.ASCII)
-RESOURCE_LABEL_RE = re.compile(r"[^,\s\x00]+")
+# differ only by case; a slot label goes into that var's comma-separated value. Both are operational identities served
+# and written back exactly, so neither can hold a host path, control text or a holdout reference (`is_resource_name`,
+# `is_slot_label`): nothing a public projection would redact or clip.
+RESOURCE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}", re.ASCII)
+RESOURCE_LABEL_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}", re.ASCII)
 # The same two rules in words, for the Desktop form to show next to its fields.
-RESOURCE_NAME_HINT = "Letters, digits and _, starting with a letter. Names may not differ only by case."
-RESOURCE_SLOT_HINT = "Slot names are unique and contain no spaces or commas."
+RESOURCE_NAME_HINT = "Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case."
+RESOURCE_SLOT_HINT = "Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens."
 
 _GITHUB_URL_RE = re.compile(
     r"\A(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?\Z"
@@ -775,8 +776,20 @@ def validate_dep_cache(value: Any) -> Optional[dict[str, Any]]:
     return out
 
 
+def is_resource_name(name: Any) -> bool:
+    """Whether ``name`` is a valid resource name: an identity served and written back exactly."""
+    return isinstance(name, str) and RESOURCE_NAME_RE.fullmatch(name) is not None \
+        and not contains_holdout_reference(name)
+
+
+def is_slot_label(label: Any) -> bool:
+    """Whether ``label`` is a valid slot label: an identity served and written back exactly."""
+    return isinstance(label, str) and RESOURCE_LABEL_RE.fullmatch(label) is not None \
+        and not contains_holdout_reference(label)
+
+
 def _resource_name(name: Any, label: str) -> str:
-    if not isinstance(name, str) or not RESOURCE_NAME_RE.fullmatch(name):
+    if not is_resource_name(name):
         raise ValueError(f"{label}: resource name must match {RESOURCE_NAME_RE.pattern}; got {_safe_repr(name)}")
     return name
 
@@ -792,7 +805,7 @@ def _unique_env_names(names: Iterable[str], label: str) -> None:
 
 def validate_host_resources(raw: Any) -> dict[str, tuple[str, ...]]:
     """The owner's ``settings.resources`` as ``{name: slot labels}``: an int ``n >= 1`` is labels ``"0".."n-1"``, a
-    list is unique `RESOURCE_LABEL_RE` labels. ``None`` (absent) is ``{}``; anything else raises."""
+    list is unique `is_slot_label` labels. ``None`` (absent) is ``{}``; anything else raises."""
     if raw is None:
         return {}
     if not isinstance(raw, Mapping):
@@ -803,11 +816,11 @@ def validate_host_resources(raw: Any) -> dict[str, tuple[str, ...]]:
         if type(spec) is int and spec >= 1:
             out[name] = tuple(str(i) for i in range(spec))
         elif (isinstance(spec, list) and spec and len(set(map(str, spec))) == len(spec)
-              and all(isinstance(s, str) and RESOURCE_LABEL_RE.fullmatch(s) for s in spec)):
+              and all(map(is_slot_label, spec))):
             out[name] = tuple(spec)
         else:
             raise ValueError(f"settings.resources.{name} must be a positive integer or a list of unique slot names "
-                             f"without commas or whitespace; got {_safe_repr(spec)}")
+                             f"matching {RESOURCE_LABEL_RE.pattern}")  # never echoed: it may hold a host path
     _unique_env_names(out, "settings.resources")
     return out
 

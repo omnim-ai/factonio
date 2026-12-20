@@ -773,7 +773,29 @@ class TestTelemetryPolicy(unittest.TestCase):
             self.assertFalse((config.repos_store_path().parent / "traces").exists())
 
 
-HINTS = ("Letters, digits and _, starting with a letter. Names may not differ only by case.", "Slot names are unique and contain no spaces or commas.")
+HINTS = ("Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case.",
+         "Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens.")
+
+
+def break_resource_store(kind: str) -> None:
+    """Make `resources.db` exist yet be unusable: ``corrupt`` bytes, a ``directory``, an ``unreadable`` file or a
+    ``symlink`` (to a readable store)."""
+    from factonio.harness.runtime_parts.resource_store import resources_db_path
+
+    path = resources_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "symlink":
+        sqlite3.connect(path.parent / "real.db").close()
+        path.symlink_to(path.parent / "real.db")
+    else:
+        path.write_bytes(b"broken" * 100 if kind == "corrupt" else b"")
+        if kind == "unreadable":
+            path.chmod(0)
+
+
+STORE_BREAKS = ("corrupt", "directory", "unreadable", "symlink")
 
 
 def resource_store_rows() -> list[dict[str, Any]]:
@@ -920,22 +942,23 @@ class TestSharedResources(unittest.TestCase):
                 draining.close()
 
     def test_every_write_checks_the_slot_store_first_and_a_refused_write_changes_nothing(self):
-        from factonio.harness.runtime_parts.resource_store import resources_db_path
+        for kind in STORE_BREAKS:
+            with _home() as (home, client, _):
+                _write_settings(home, {"resources": {"browser": 1}})
+                break_resource_store(kind)
+                before = (home / "config.yaml").read_bytes()
+                self._refuse_every_write(home, client, before, kind)
 
-        with _home() as (home, client, _):
-            _write_settings(home, {"resources": {"browser": 1}})
-            resources_db_path().parent.mkdir(parents=True, exist_ok=True)
-            resources_db_path().write_bytes(b"broken" * 100)
-            before = (home / "config.yaml").read_bytes()
-            for body in ({"resources": {"browser": 2}}, {"resources": {"browser": 1}}, {"resources": {}}, {"tab": True},
-                         {"resources": {"browser": 2}, "tab": True}):
-                for confirmed in (True, False):
-                    with self.subTest(body=body, confirmed=confirmed):
-                        res = self._put(client, {**body, "confirmed": confirmed})
-                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"),
-                                         res.text)
-                        self.assertNotIn(str(home), res.text)
-                        self.assertEqual((home / "config.yaml").read_bytes(), before)
+    def _refuse_every_write(self, home: Path, client: Any, before: bytes, kind: str) -> None:
+        for body in ({"resources": {"browser": 2}}, {"resources": {"browser": 1}}, {"resources": {}}, {"tab": True},
+                     {"resources": {"browser": 2}, "tab": True}):
+            for confirmed in (True, False):
+                with self.subTest(kind=kind, body=body, confirmed=confirmed):
+                    res = self._put(client, {**body, "confirmed": confirmed})
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"),
+                                     res.text)
+                    self.assertNotIn(str(home), res.text)
+                    self.assertEqual((home / "config.yaml").read_bytes(), before)
 
     def test_a_failed_settings_write_is_a_safe_503_and_changes_nothing(self):
         with _home() as (home, client, _):
@@ -955,11 +978,11 @@ class TestSharedResources(unittest.TestCase):
             res = self._put(client, {"resources": {"browser": 2}, "confirmed": True})  # a retry once it works
             self.assertEqual((res.status_code, config.load_settings(use_root=True)["resources"]), (200, {"browser": 2}))
 
-    def test_every_served_resource_string_passes_the_public_redaction(self):
+    def test_display_text_passes_the_public_redaction_and_identities_are_exact(self):
         from factonio.harness.runtime_parts.resource_store import Reservation
 
         with _home() as (home, client, _):
-            label = f"{home}/slot"
+            label = "slot:" + "x" * 59  # 64 characters: the longest label, served unclipped
             _write_settings(home, {"resources": {"port": [label]}})
             held = Reservation({"port": 1}, f"{home}/hook", f"{home}/repo")
             waiter = Reservation({"port": 1}, "e2e\x1b[31m", "web")
@@ -974,10 +997,15 @@ class TestSharedResources(unittest.TestCase):
                 self.assertNotIn(str(home), text)
                 self.assertNotIn("\\u001b", text)
             item = json.loads(board_text)["items"][0]
-            self.assertEqual((item["slots"][0]["label"], item["slots"][0]["holder"]["hook"],
-                              item["slots"][0]["holder"]["repo"]), ("[redacted]",) * 3)
+            self.assertEqual((item["name"], item["slots"][0]["label"]), ("port", label))
+            self.assertEqual((item["slots"][0]["holder"]["hook"], item["slots"][0]["holder"]["repo"]), ("[redacted]",) * 2)
             self.assertEqual(item["queue"][0]["hook"], "[redacted]")  # a terminal control withholds the line
-            self.assertEqual(json.loads(policy_text)["items"][0]["busy"], ["[redacted]"])
+            self.assertEqual(json.loads(policy_text)["items"][0]["busy"], [label])
+            _write_settings(home, {"resources": {"port": [f"{home}/slot"]}})  # a path is no label: a setting error
+            for resources in (client.get(f"{API}/v2/policy").json()["resources"], client.get(f"{API}/v2/resources").json()):
+                self.assertEqual(resources["items"], [])
+                self.assertIn("settings.resources.port", resources["error"])
+                self.assertNotIn(str(home), json.dumps(resources))
 
     def test_board_serves_each_slot_holder_and_the_fifo_queue_with_card_titles(self):
         from factonio.harness.runtime_parts.resource_store import Reservation
@@ -1015,19 +1043,56 @@ class TestSharedResources(unittest.TestCase):
             self.assertEqual([(q["card_id"], q["title"], q["workstream"], q["needed"]) for q in board["queue"]],
                              [("t_gone", "", "", 1), ("t_p", "[redacted]", "ws-p", 1)])
 
-    def test_an_unreadable_store_is_unavailable_not_idle(self):
-        from factonio.harness.runtime_parts.resource_store import resources_db_path
+    def test_an_unusable_store_is_unavailable_not_idle(self):
+        from factonio.harness.runtime_parts.resource_store import ResourceStoreError, Reservation, live_rows
 
-        with _home() as (home, client, _):
+        for kind in STORE_BREAKS:
+            with self.subTest(kind=kind), _home() as (home, client, _):
+                _write_settings(home, {"resources": {"browser": 1}})
+                break_resource_store(kind)
+                res = client.get(f"{API}/v2/resources")
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                self.assertNotIn(str(home), res.text)
+                policy = client.get(f"{API}/v2/policy").json()["resources"]
+                self.assertEqual(policy["items"], [])
+                self.assertIn("unavailable", policy["error"])
+                with self.assertRaises(ResourceStoreError):
+                    live_rows()
+                with self.assertRaises(ResourceStoreError):
+                    Reservation({"browser": 1}, "e2e", "web")
+        with _home() as (home, client, _):  # only an absent store is idle
             _write_settings(home, {"resources": {"browser": 1}})
-            resources_db_path().parent.mkdir(parents=True, exist_ok=True)
-            resources_db_path().write_bytes(b"broken" * 100)
-            res = client.get(f"{API}/v2/resources")
-            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
-            self.assertNotIn(str(home), res.text)
-            policy = client.get(f"{API}/v2/policy").json()["resources"]
-            self.assertEqual(policy["items"], [])
-            self.assertIn("unavailable", policy["error"])
+            self.assertEqual(client.get(f"{API}/v2/resources").json()["items"][0]["slots"], [{"label": "0", "holder": None}])
+
+    def test_labels_and_names_are_exact_identities_through_every_read_and_write(self):
+        longest, name = "a" * 64, "Port_" + "p" * 59
+        with _home() as (home, client, _):
+            _write_settings(home, {"resources": {"browser": 1, name: [longest, "4103", "x.y_z:9-1"]}})
+            original = (home / "config.yaml").read_bytes()
+            for label in ("a/b", "a" * 65):
+                res = self._put(client, {"resources": {name: [label]}, "confirmed": True})
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
+            res = self._put(client, {"resources": {"P" + "p" * 64: 1}, "confirmed": True})  # a 65-character name
+            self.assertEqual(res.status_code, 422, res.text)
+            self.assertEqual((home / "config.yaml").read_bytes(), original)
+            held = self._hold({name: 1}, {name: (longest,)})
+            try:
+                # Desktop's edit of browser alone: every other configured item resubmitted as the policy served it
+                items = client.get(f"{API}/v2/policy").json()["resources"]["items"]
+                others = {i["name"]: i["slots"] for i in items if i["configured"] and i["name"] != "browser"}
+                self.assertEqual(others, {name: [longest, "4103", "x.y_z:9-1"]})
+                board = {i["name"]: i for i in client.get(f"{API}/v2/resources").json()["items"]}
+                self.assertEqual([s["label"] for s in board[name]["slots"]], [longest, "4103", "x.y_z:9-1"])
+                res = self._put(client, {"resources": {**others, "browser": 2}, "confirmed": True})
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(config.load_settings(use_root=True)["resources"],
+                                 {"browser": 2, name: [longest, "4103", "x.y_z:9-1"]})
+                served = {i["name"]: (i["slots"], i["busy"]) for i in res.json()["resources"]["items"]}
+                self.assertEqual(served[name], ([longest, "4103", "x.y_z:9-1"], [longest]))
+                preview = self._put(client, {"resources": {"browser": 2}, "confirmed": False}).json()
+                self.assertEqual(preview["confirm"], {"affected": [{"name": name, "labels": [longest]}]})
+            finally:
+                held.close()
 
 
 if __name__ == "__main__":

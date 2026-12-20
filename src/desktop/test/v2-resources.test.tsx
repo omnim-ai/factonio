@@ -34,8 +34,8 @@ const restLog = (m: Mounted) => m.rests.map(r => ({ path: r.path, method: r.opts
 
 // --- shared resources (GET /v2/policy resources, PUT /v2/resources, the Resources tab) ------------------------
 
-const NAME_HINT = 'Letters, digits and _, starting with a letter. Names may not differ only by case.'
-const SLOT_HINT = 'Slot names are unique and contain no spaces or commas.'
+const NAME_HINT = 'Up to 64 letters, digits and _, starting with a letter. Names may not differ only by case.'
+const SLOT_HINT = 'Slot names are unique: up to 64 letters, digits, dots, underscores, colons or hyphens.'
 const RESOURCES: PolicyResponse['resources'] = { tab: false, name_hint: NAME_HINT, slot_hint: SLOT_HINT, error: null, items: [
   { name: 'browser', slots: ['0'], in_use: 1, queued: 2, busy: ['0'], retiring: [], configured: true },
   { name: 'port', slots: ['10001', '10002'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true },
@@ -290,6 +290,16 @@ describe('Shared resources (owner capacity)', () => {
       { resources: { browser: ['0', '1'] }, confirmed: true },
       { resources: { browser: ['0'], gpu: ['0'] }, confirmed: true },
     ])
+  })
+
+  test('editing one resource resubmits every other resource and slot label exactly as served', async () => {
+    const longest = 'a'.repeat(64)
+    const exact = { ...RESOURCES, items: [RESOURCES.items[0]!, { name: 'Port_9', slots: [longest, 'x.y_z:9-1', '0'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true }] }
+    const m = openResources(server(NO_BUSY, { ...saved, resources: exact }), exact)
+    edit(m, 'browser')
+    press(m, 'more-slots')
+    await saveResources(m)
+    expect(writes(m).map(r => r.body)).toEqual([{ resources: { Port_9: [longest, 'x.y_z:9-1', '0'], browser: ['0', '1'] }, confirmed: true }])
   })
 
   test('a late save never replaces or closes a newer draft, and edits wait while a save is in flight', async () => {

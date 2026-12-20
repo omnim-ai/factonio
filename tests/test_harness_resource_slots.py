@@ -129,6 +129,9 @@ class TestHookSchema(unittest.TestCase):
             same = selected_hooks(repo, [base | {"resources": {"browser": 2}}], None, manifest)
             self.assertEqual(same[0]["resources"], {"browser": 2})
             self.assertEqual([h["name"] for h in selected_hooks(repo, None, None, None, ["claimed"])], ["claimed"])
+            lint = {"name": "lint", "kind": "custom", "command": ["true"], "batch": 2}
+            self.assertEqual([h["name"] for h in selected_hooks(repo, [lint, base | {"resources": {"browser": 2}}], None,
+                                                                 manifest)], ["claimed", "lint"])  # manifest order
             # a renamed copy (batched or not, with or without the claim) is not a declared hook at all
             unbatched = v5_repo(home / "unbatched", [declared])
             plain = json.loads((unbatched / ".factonio" / "harness.json").read_text(encoding="utf-8"))
