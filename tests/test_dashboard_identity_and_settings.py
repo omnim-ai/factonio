@@ -14,7 +14,7 @@ import threading
 import types
 import unittest
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
@@ -622,6 +622,21 @@ class TestLandChangeRoute(unittest.TestCase):
 class TestCountersignRoute(unittest.TestCase):
     """Owner `POST /countersign` (actor human): 403 first, strict 422s, 404 / 409 / 502 / 503, 201 / 200."""
 
+    def assert_created_and_replayed(self, post: Any, payload: dict, key: str) -> dict:
+        """POST ``payload`` with Idempotency-Key ``key``: 201, then the same request replays with 200; the body."""
+        created = post("/countersign", json=payload, headers={"Idempotency-Key": key})
+        self.assertEqual(created.status_code, 201, created.text)
+        replay = post("/countersign", json=payload, headers={"Idempotency-Key": key})
+        self.assertEqual((replay.status_code, replay.json()["replayed"]), (200, True))
+        return created.json()
+
+    def assert_revoked(self, post: Any, change_id: Any, decision_id: str) -> dict:
+        """A confirmed revocation of ``decision_id`` on ``change_id`` answers 201 superseding it; the request."""
+        revoke = {"confirmed": True, "repo": "acme/sample", "change_id": change_id, "revoke": decision_id, "why": "no"}
+        gone = post("/countersign", json=revoke)
+        self.assertEqual((gone.status_code, gone.json()["revoked"]["supersedes_id"]), (201, decision_id))
+        return revoke
+
     def test_status_codes_and_owner_only_write(self):
         import sqlite3
 
@@ -683,21 +698,14 @@ class TestCountersignRoute(unittest.TestCase):
                 with mock.patch.object(cs, "log_decision_once", side_effect=sqlite3.OperationalError("ro")):
                     self.assertEqual(post("/countersign", json=good).status_code, 503)
                 self.assertEqual(rows(), [])
-                created = post("/countersign", json=good, headers={"Idempotency-Key": "k-1"})
-                self.assertEqual(created.status_code, 201, created.text)
-                body = created.json()
+                body = self.assert_created_and_replayed(post, good, "k-1")
                 self.assertEqual((body["ok"], body["countersign"]["actor"], body["reconciled"]), (True, "human", None))
-                replay = post("/countersign", json=good, headers={"Idempotency-Key": "k-1"})
-                self.assertEqual((replay.status_code, replay.json()["replayed"]), (200, True))
                 other = post("/countersign", json={**good, "why": "changed"}, headers={"Idempotency-Key": "k-1"})
                 self.assertEqual(other.status_code, 409)
                 again = post("/countersign", json={**good, "idempotency_key": "k-2"})
                 self.assertEqual((again.status_code, again.json()["already_countersigned"]), (200, True))
                 self.assertEqual(len(rows()), 1)
-                decision_id = body["countersign"]["id"]
-                revoke = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "revoke": decision_id, "why": "no"}
-                gone = post("/countersign", json=revoke)
-                self.assertEqual((gone.status_code, gone.json()["revoked"]["supersedes_id"]), (201, decision_id))
+                revoke = self.assert_revoked(post, 21, body["countersign"]["id"])
                 self.assertEqual(post("/countersign", json=revoke).status_code, 409)
                 registry = home / "plugin-data" / "factonio" / "repos.json"
                 registry.write_text("{corrupt", encoding="utf-8")
@@ -804,21 +812,13 @@ class TestCountersignRoute(unittest.TestCase):
             with mock.patch.object(local, "inspect_change", side_effect=ForgeError("unreadable ref")):
                 self.assertEqual(post("/countersign", json=good).status_code, 502)
             self.assertEqual(rows(), [])
-            created = post("/countersign", json=good, headers={"Idempotency-Key": "b-1"})
-            self.assertEqual(created.status_code, 201, created.text)
-            body = created.json()
+            body = self.assert_created_and_replayed(post, good, "b-1")
             ev = body["countersign"]["evidence"]
             self.assertEqual((body["reconciled"], body["countersign"]["actor"], ev["forge"], ev["change_id"],
                               ev["base_branch"]), (None, "human", "github", "feat/x", "main"))
-            replay = post("/countersign", json=good, headers={"Idempotency-Key": "b-1"})
-            self.assertEqual((replay.status_code, replay.json()["replayed"]), (200, True))
             again = post("/countersign", json=good)
             self.assertEqual((again.status_code, again.json()["already_countersigned"]), (200, True))
-            revoke = {"confirmed": True, "repo": "acme/sample", "change_id": "feat/x",
-                      "revoke": body["countersign"]["id"], "why": "no"}
-            gone = post("/countersign", json=revoke)
-            self.assertEqual((gone.status_code, gone.json()["revoked"]["supersedes_id"]),
-                             (201, body["countersign"]["id"]))
+            revoke = self.assert_revoked(post, "feat/x", body["countersign"]["id"])
             self.assertEqual(post("/countersign", json={**revoke, "change_id": 21}).status_code, 409)
             self.assertEqual(len(rows()), 2)
             self.assertIsNone(fx.origin_ref("feat/x"))
