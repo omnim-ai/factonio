@@ -4,6 +4,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { actionId } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
+import { useDesignOutcome } from '../../api/designOutcome'
 import { RETRY_STAGE } from '../../api/routes'
 import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
@@ -42,15 +43,21 @@ export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_m
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
 
+const designActs = (actions: readonly ActionV2[], item: InboxItemV2 | undefined): readonly ActionV2[] =>
+  actions.length > 0 ? actions : item?.actions ?? []
+
 /** The design decision: the workstream's served actions (else its item's); while its item needs you, its sentence and
- * the filled first action. */
-function DesignDecision({ ctx, actions, item }: { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined }) {
+ * the filled first action; the kept outcome of a decision recorded from any surface (`useDesignOutcome`), as text,
+ * stays after the actions and item clear. */
+function DesignDecision({ ctx, ws, actions, item }: { ctx: PluginContext; ws: string; actions: readonly ActionV2[]; item: InboxItemV2 | undefined }) {
   const needs = item?.needs_you === true
-  const acts = actions.length > 0 ? actions : item?.actions ?? []
-  if (!needs && acts.length === 0) return null
+  const acts = designActs(actions, item)
+  const said = useDesignOutcome(ctx, ws, acts)
+  if (!needs && acts.length === 0 && said === null) return null
   return <div className="fc2-stage-group" data-lane={needs ? 'needs_you' : undefined}>
     {needs ? <p key="s">{item.sentence}</p> : null}
     {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} emphasis={needs} /> : null}
+    {said === null ? null : <p key="r" className="fc2-help" role="status" data-part="design-outcome">{said}</p>}
   </div>
 }
 
@@ -73,7 +80,7 @@ function FramingPanel({ ctx, detail, step, item }: FramingPanelProps) {
         <span key="n" className="fc2-help">{plural(a.candidate_count, 'candidate', 'candidates')}</span>
       </li>)}
     </ul></Group> : null}
-    {step.phase === 'design' ? <DesignDecision key="d" ctx={ctx} actions={detail.actions} item={item} /> : null}
+    {step.phase === 'design' ? <DesignDecision key="d" ctx={ctx} ws={detail.workstream} actions={detail.actions} item={item} /> : null}
   </>
 }
 

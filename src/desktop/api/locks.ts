@@ -91,5 +91,8 @@ class Refusals extends Emitter {
 
 const refusals = new WeakMap<object, Map<string, Refusals>>()
 
-/** This context's refusals of mutation `kind`, re-rendering the caller whenever one is set or dismissed. */
-export const useRefusals = (ctx: object, kind: string): Refusals => useSubscribed(storeFor(refusals, ctx, kind, () => new Refusals()))
+/** This context's refusals (or kept messages) of mutation `kind`, created on first use. */
+export const refusalsFor = (ctx: object, kind: string): Refusals => storeFor(refusals, ctx, kind, () => new Refusals())
+
+/** `refusalsFor`, re-rendering the caller whenever one is set or dismissed. */
+export const useRefusals = (ctx: object, kind: string): Refusals => useSubscribed(refusalsFor(ctx, kind))

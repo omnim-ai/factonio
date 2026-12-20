@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ...foundation.validators import WORKSTREAM_RE
-from ...foundation.vocabulary import canonical_or_legacy, contains_holdout_reference
+from ...foundation.vocabulary import DESIGN_DECISION_CHOICES, canonical_or_legacy, contains_holdout_reference
 from .core import (
     Card,
     FRAMING_PHASES,
@@ -56,8 +56,16 @@ def _shared_step(scope: Scope, cards: Sequence[Card]) -> Optional[str]:
     return "done" if last.get("status") == "done" else "queued"
 
 
-_APPROVE_DESIGN = frozenset({"approve_design", "design_approved"})
-_DESIGN_DECISIONS = _APPROVE_DESIGN | {"request_design_revision", "design_revision_requested"}
+_DESIGN_DECISIONS = frozenset(DESIGN_DECISION_CHOICES)
+
+
+def _settles(d: Any, card: Card) -> bool:
+    """Whether Trail row ``d`` is an effective Design decision on ``card``: phase ``design`` (or none, legacy) on the
+    Card, or phase ``design`` unpinned; another phase's row naming the Card is not one."""
+    if not isinstance(d, Mapping) or d.get("is_superseded") or low_text(d.get("decision")) not in _DESIGN_DECISIONS:
+        return False
+    phase = low_text(d.get("phase"))
+    return phase in ("design", "") if d.get("card_id") == card.get("id") else not d.get("card_id") and phase == "design"
 
 
 def design_awaiting(card: Card, cards: Sequence[Card], trail_rows: Optional[Sequence[Mapping[str, Any]]]) -> bool:
@@ -66,11 +74,7 @@ def design_awaiting(card: Card, cards: Sequence[Card], trail_rows: Optional[Sequ
         return False
     if card.get("status") not in ("done", "review"):
         return False
-    if any(
-        isinstance(d, Mapping) and not d.get("is_superseded") and low_text(d.get("decision")) in _DESIGN_DECISIONS
-        and (d.get("card_id") == card.get("id") or (not d.get("card_id") and low_text(d.get("phase")) == "design"))
-        for d in trail_rows
-    ):
+    if any(_settles(d, card) for d in trail_rows):
         return False
     created = num_or_zero(card.get("created_at"))
     return not any(norm_phase(c) == "build" and num_or_zero(c.get("created_at")) >= created and c.get("id") != card.get("id")

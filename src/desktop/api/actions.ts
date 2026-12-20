@@ -3,6 +3,7 @@
 // action; the idempotency key is reused while a retried body is unchanged and rotated on any edit.
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
 import type { ActionV2 } from '../types/api.generated'
+import { DESIGN_DECISION_ACTIONS, keepDesignOutcome } from './designOutcome'
 import { PendingLocks } from './locks'
 import { host, useEffect, useState } from './runtime'
 import { V2_KEY, parseV2Error } from './v2'
@@ -82,6 +83,13 @@ export function refreshStale(client: Pick<QueryClient, 'invalidateQueries'> | nu
   client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
 }
 
+/** A success's notice: a Design decision keeps and announces its served outcome (`keepDesignOutcome`), any other
+ * action a generic one. */
+function announce(ctx: object, action: ActionV2, result: unknown): void {
+  if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(ctx, action, result)
+  else host.notify({ kind: 'success', message: `${action.label} · done` })
+}
+
 export class ActionExecutor {
   private readonly inflight = new PendingLocks()
   /** The in-flight actions by `actionId`, for surfaces that show what is outstanding beside the control. */
@@ -128,7 +136,7 @@ export class ActionExecutor {
     try {
       const result = await this.ctx.rest<unknown>(action.endpoint, { method: action.method, body: actionBody(action, values, key) })
       this.attempts.delete(id)
-      host.notify({ kind: 'success', message: `${action.label} · done` })
+      announce(this.ctx, action, result)
       client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
       return { ok: true, result }
     } catch (err) {
