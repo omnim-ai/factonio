@@ -108,6 +108,7 @@
         "src/factonio/verification/__init__.py",
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**",
+        "src/factonio/verification/decision_host.py",
         "src/factonio/verification/deferred_criteria.py",
         "src/factonio/verification/findings_ledger.py",
         "src/factonio/verification/pause.py",
@@ -328,7 +329,8 @@
       "surface": "HTTP API",
       "paths": [
         "dashboard/**",
-        "src/factonio/projections/**"
+        "src/factonio/projections/**",
+        "src/factonio/runtime/decision_host.py"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v"
@@ -736,6 +738,7 @@
       "GET /trail",
       "GET /trail/audit",
       "GET /trail/{decision_id}",
+      "GET /v2/decision-host/probes/{probe_id}",
       "GET /v2/events",
       "GET /v2/inbox",
       "GET /v2/inbox/{item_id}",
@@ -762,6 +765,7 @@
       "POST /repos/{slug}/harness/audit",
       "POST /retry-decision",
       "POST /trail/decisions",
+      "POST /v2/decision-host/probes/{probe_id}/choices",
       "POST /v2/inbox/{item_id}/recheck",
       "POST /v2/refresh",
       "POST /v2/trail/decisions",
@@ -779,6 +783,7 @@
       "change-gate",
       "close-change",
       "countersign",
+      "decision-host",
       "doctor",
       "done",
       "eval",
