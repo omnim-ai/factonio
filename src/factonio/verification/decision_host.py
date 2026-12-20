@@ -49,6 +49,8 @@ AUTOMATION_USER_AGENTS: tuple[str, ...] = (
 # children. In the caller's own environment they say nothing about who launched it; an agent terminal still shows
 # them, and its session keys, on the initial environment of the shell or tool process that ran ``hermes``.
 LAUNCHER_ADVERTISEMENT: Mapping[str, str] = {"AI_AGENT": "hermes-agent", "HERMES_AGENT": "true"}
+# Whole User-Agent values of stock clients too short to match a fragment safely (Node's built-in fetch sends `node`).
+AUTOMATION_USER_AGENT_VALUES: frozenset[str] = frozenset({"node", "bun", "deno"})
 OTHER_PAGE_FETCH_SITES: frozenset[str] = frozenset({"cross-site", "same-site"})
 INTENT_PREFIX_CHARS = 8
 
@@ -59,7 +61,7 @@ class HostFacts:
 
     hermes_version: Optional[str]
     host_admission: bool  # the host gates plugin routes behind its own sign-in (dashboard auth seam present)
-    process_ancestry: bool  # this OS exposes the initial environments of the caller's process chain
+    process_ancestry: bool  # this process could read its ancestors' initial environments (Linux `/proc`)
     keyed_injection: bool  # the host exposes keyed `inject_message` to this plugin
     demonstrated: frozenset[tuple[str, str]] = DEMONSTRATED
 
@@ -157,6 +159,8 @@ def http_markers(user_agent: Optional[str], fetch_site: Optional[str]) -> tuple[
     says another page made (``Sec-Fetch-Site``)."""
     agent = (user_agent or "").strip().lower()
     markers = [f"user-agent:{frag.rstrip('/')}" for frag in AUTOMATION_USER_AGENTS if frag in agent]
+    if agent in AUTOMATION_USER_AGENT_VALUES:
+        markers.append(f"user-agent:{agent}")
     if not agent:
         markers.append("user-agent:absent")
     if (fetch_site or "").strip().lower() in OTHER_PAGE_FETCH_SITES:

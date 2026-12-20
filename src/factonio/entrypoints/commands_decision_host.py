@@ -65,9 +65,13 @@ def _decide(args: Any, as_json: bool) -> dict[str, Any]:
         print(f"Type {prefix} to record '{args.choice}' on these terms (anything else cancels): ", end="", file=out,
               flush=True)
         typed = input()
-    result: dict[str, Any] = dh.decide(args.probe_id, caller, choice=args.choice, version=view["version"],
-                                       idempotency_key=f"cli-{uuid.uuid4().hex}",
-                                       confirm=lambda terms: typed_prefix_verdict(typed, terms))
+    try:
+        result: dict[str, Any] = dh.decide(args.probe_id, caller, choice=args.choice, version=view["version"],
+                                           idempotency_key=f"cli-{uuid.uuid4().hex}",
+                                           confirm=lambda terms: typed_prefix_verdict(typed, terms))
+    except KeyboardInterrupt:  # past the prompt the choice may already be committed
+        emit_error_and_exit(f"Interrupted after submitting; the choice may have been recorded. Check it with "
+                            f"`hermes factonio decision-host show {args.probe_id}`.", as_json)
     return result
 
 

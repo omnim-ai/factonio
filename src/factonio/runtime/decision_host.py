@@ -27,6 +27,7 @@ from typing import Any, Callable, Mapping, Optional
 from ..config.config import ancestor_environs, in_worker_context
 from ..summaries import get_plugin_host
 from ..trail import decision_host as store
+from ..trail import scrub_public
 from ..verification.decision_host import (
     HTTP_SURFACES,
     INTENT_PREFIX_CHARS,
@@ -77,12 +78,13 @@ def _importable(name: str) -> bool:
 
 
 def host_facts() -> HostFacts:
-    """What this process can observe about the installation (read-only)."""
+    """What this process can observe about the installation (read-only). Ancestry counts only when the walk actually
+    read an ancestor's environment: an empty walk would make every caller look unmarked."""
     host = get_plugin_host()
     return HostFacts(
         hermes_version=_hermes_version(),
         host_admission=_importable("hermes_cli.dashboard_auth"),
-        process_ancestry=sys.platform.startswith("linux"),
+        process_ancestry=sys.platform.startswith("linux") and bool(ancestor_environs()),
         keyed_injection=callable(getattr(host, "inject_message", None)),
     )
 
@@ -106,9 +108,16 @@ def _serving_environs() -> list[Mapping[str, str]]:
     return list(ancestor_environs())
 
 
+def _chain_markers(environs: list[Mapping[str, str]], ancestors: list[Mapping[str, str]]) -> tuple[str, ...]:
+    """`env_markers` of ``environs``, plus ``ancestry:unreadable`` when no ancestor environment could be read (an
+    unread chain is unknown provenance, never an unmarked launch)."""
+    return env_markers(environs) + (() if ancestors else ("ancestry:unreadable",))
+
+
 def cli_caller(*, interactive: bool) -> Caller:
     """The human CLI caller: worker context, agent-terminal markers on this process chain and a real terminal."""
-    return Caller(surface="cli", worker=in_worker_context(), automation=env_markers(_process_environs()),
+    environs = _process_environs()
+    return Caller(surface="cli", worker=in_worker_context(), automation=_chain_markers(environs, environs[1:]),
                   interactive=interactive)
 
 
@@ -116,7 +125,8 @@ def http_caller(surface: str, *, user_agent: Optional[str], fetch_site: Optional
     """One Dashboard / Desktop request. The process chain that started the server must carry no worker or
     agent markers (a server an agent started is not the owner's), and the request must not come from a known
     automated client."""
-    markers = http_markers(user_agent, fetch_site) + env_markers(_serving_environs())
+    serving = _serving_environs()
+    markers = http_markers(user_agent, fetch_site) + _chain_markers(serving, serving)
     return Caller(surface=surface if surface in HTTP_SURFACES else "unknown", worker=in_worker_context(),
                   automation=markers, interactive=True)
 
@@ -130,14 +140,26 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+_UNAVAILABLE = "The Decision Trail is unavailable; nothing was recorded."
+
+
+def _valid_session(driver_session: Optional[str]) -> bool:
+    """A well-formed key the Trail stores verbatim (a key its public scrub would rewrite could never be notified)."""
+    return driver_session is None or (bool(_SESSION_KEY_RE.fullmatch(driver_session))
+                                      and scrub_public(driver_session) == driver_session)
+
+
 def _open(driver_session: Optional[str], actor: str, surface: str, now: Callable[[], datetime]) -> dict[str, Any]:
-    if driver_session is not None and not _SESSION_KEY_RE.fullmatch(driver_session):
+    if not _valid_session(driver_session):
         raise DecisionRefused(422, "invalid_request", "The session key is malformed; nothing was recorded.")
     expires = (now() + PROBE_TTL).isoformat()
-    row = store.open_probe({"generation": 1, "question": PROBE_QUESTION, "choices": list(PROBE_CHOICES),
-                            "effect": PROBE_EFFECT, "expires_at": expires, "driver_session": driver_session},
-                           actor=actor)
-    return _read(str(row["id"]), surface, now)
+    try:
+        row = store.open_probe({"generation": 1, "question": PROBE_QUESTION, "choices": list(PROBE_CHOICES),
+                                "effect": PROBE_EFFECT, "expires_at": expires, "driver_session": driver_session},
+                               actor=actor)
+    except (sqlite3.Error, OSError):
+        raise DecisionRefused(503, "store_unavailable", _UNAVAILABLE) from None
+    return _view(_load(str(row["id"]), _UNREAD_OPEN), surface, now())
 
 
 def open_probe(caller: Caller, *, driver_session: Optional[str], now: Callable[[], datetime] = _now) -> dict[str, Any]:
@@ -172,11 +194,16 @@ class _Probe:
         return "expired" if now >= datetime.fromisoformat(str(self.evidence["expires_at"])) else "open"
 
 
-def _load(probe_id: str) -> _Probe:
+_UNREAD_OPEN = "The probe was opened but could not be read back; check it with decision-host show."
+_UNREAD_CHOICE = "The choice was recorded but could not be read back; check the probe again."
+
+
+def _load(probe_id: str, unavailable: str = _UNAVAILABLE) -> _Probe:
+    """The probe's record; ``unavailable`` is the 503 message (after a write it must not deny that write)."""
     try:
         record = store.read_probe(probe_id)
     except (sqlite3.Error, OSError):
-        raise DecisionRefused(503, "store_unavailable", "The Decision Trail is unavailable; nothing was recorded.") from None
+        raise DecisionRefused(503, "store_unavailable", unavailable) from None
     if record is None:
         raise DecisionRefused(404, "not_found", "No such decision-host probe.")
     return _Probe(record)
@@ -265,7 +292,7 @@ def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[]
     except ValueError as exc:  # a malformed idempotency key, refused before any write
         raise DecisionRefused(422, "invalid_request", str(exc)) from None
     except (sqlite3.Error, OSError):
-        raise DecisionRefused(503, "store_unavailable", "The Decision Trail is unavailable; nothing was recorded.") from None
+        raise DecisionRefused(503, "store_unavailable", _UNAVAILABLE) from None
 
 
 def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempotency_key: Any,
@@ -288,8 +315,8 @@ def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempote
     _refuse(confirm(terms), 409)
     row, replayed = _record(probe, terms, intent_digest(terms), idempotency_key, now)
     if replayed:
-        _recover_continuation(_load(probe_id))
+        _recover_continuation(_load(probe_id, _UNREAD_CHOICE))
     else:
         _wake(probe, row)
-    view = _view(_load(probe_id), caller.surface, now())
+    view = _view(_load(probe_id, _UNREAD_CHOICE), caller.surface, now())
     return {"request": view, "receipt": view["receipt"], "replayed": replayed}

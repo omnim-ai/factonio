@@ -34,6 +34,7 @@ from tests.test_v2_workstreams import API, _client  # noqa: E402
 FULL = core.HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True)
 BROWSER = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 PROBE_DECISIONS = ("decision_host_probe", "decision_host_choice", "decision_host_continuation")
+OWNER_SHELL = {"SHELL": "/bin/zsh"}  # a readable, unmarked ancestor: the owner's own terminal
 
 
 class FakeHost:
@@ -52,8 +53,8 @@ class FakeHost:
 def owner_home(host: Optional[FakeHost] = None, facts: core.HostFacts = FULL) -> Iterator[Path]:
     """An isolated home whose serving process carries no worker or agent markers, on ``facts``."""
     with isolated_hermes_home() as home, \
-            mock.patch.object(dh, "_process_environs", return_value=[]), \
-            mock.patch.object(dh, "_serving_environs", return_value=[]), \
+            mock.patch.object(dh, "_process_environs", return_value=[{}, OWNER_SHELL]), \
+            mock.patch.object(dh, "_serving_environs", return_value=[OWNER_SHELL]), \
             mock.patch.object(dh, "host_facts", return_value=facts), \
             mock.patch.object(dh, "get_plugin_host", return_value=host):
         yield home
@@ -215,6 +216,20 @@ class TestAuthorityCore(unittest.TestCase):
         self.assertEqual(owner.automation, ())
         self.assertEqual(agent.automation, ("HERMES_EXEC_ASK",))
 
+    def test_authority_an_unreadable_process_chain_is_unknown_provenance_not_an_unmarked_launch(self):
+        with mock.patch.object(dh, "ancestor_environs", return_value=[]), \
+                mock.patch.object(dh.sys, "platform", "linux"), \
+                mock.patch("factonio.config.config.is_worker_profile", return_value=False):
+            facts = dh.host_facts()
+            cli_caller = dh.cli_caller(interactive=True)
+            web_caller = dh.http_caller("dashboard", user_agent=BROWSER, fetch_site="same-origin")
+        self.assertFalse(facts.process_ancestry)
+        self.assertIn("ancestry:unreadable", cli_caller.automation)
+        self.assertIn("ancestry:unreadable", web_caller.automation)
+        report = core.support_report(replace(FULL, process_ancestry=facts.process_ancestry))
+        self.assertEqual(core.caller_verdict(replace(owner_cli(), automation=()), report).code,
+                         "owner_input_unavailable")
+
     def test_authority_a_gateway_that_ran_turns_still_serves_the_owner_but_not_an_agent_started_server(self):
         # pinned Hermes's gateway sets these on itself at startup and when an agent turn starts in it
         live = {"PATH": "/bin", "AI_AGENT": "hermes-agent", "HERMES_AGENT": "true", "HERMES_EXEC_ASK": "1",
@@ -232,6 +247,8 @@ class TestAuthorityCore(unittest.TestCase):
         for ua in ("curl/8.9.1", "python-requests/2.32", "python-httpx/0.28", "Go-http-client/1.1", "testclient",
                    BROWSER.replace("Chrome/", "HeadlessChrome/"), "Mozilla/5.0 Playwright/1.50", None, ""):
             self.assertTrue(core.http_markers(ua, "same-origin"), ua)
+        for ua in ("node", "Node", "bun", "deno"):  # stock runtime fetch clients
+            self.assertEqual(core.http_markers(ua, None), (f"user-agent:{ua.lower()}",), ua)
         self.assertEqual(core.http_markers(BROWSER, "cross-site"), ("fetch-site:other-page",))
         self.assertEqual(core.http_markers(BROWSER, "same-origin"), ())
         self.assertEqual(core.http_markers(BROWSER, None), ())
@@ -396,6 +413,48 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual(later.json()["request"]["continuation"], "unknown")
         self.assertEqual(len(host.calls), 1, "the notice is never sent twice")
 
+    def test_authority_store_failures_never_deny_a_committed_write(self):
+        api, locked = _Http(), sqlite3.OperationalError("locked")
+        with owner_home(FakeHost()) as home:
+            with mock.patch.object(dh.store, "open_probe", side_effect=locked), self.assertRaises(dh.DecisionRefused) as no_open:
+                dh.open_probe(owner_cli(), driver_session=None)
+            self.assertEqual(trail_rows(home), [])
+            with mock.patch.object(dh.store, "read_probe", side_effect=locked), self.assertRaises(dh.DecisionRefused) as unread:
+                dh.open_probe(owner_cli(), driver_session=None)
+            probe = api.open(session=None)
+            real = dh.store.read_probe
+            reads = iter([real, mock.Mock(side_effect=locked)])
+            with mock.patch.object(dh.store, "read_probe", side_effect=lambda *a, **k: next(reads)(*a, **k)):
+                lost = api.post(probe["id"], choice_body(probe))
+            again = api.post(probe["id"], choice_body(probe))
+        self.assertEqual((no_open.exception.status, no_open.exception.message.endswith("nothing was recorded.")), (503, True))
+        self.assertEqual(unread.exception.status, 503)
+        self.assertIn("opened but could not be read back", unread.exception.message)
+        self.assertEqual((lost.status_code, lost.json()["detail"]["code"]), (503, "store_unavailable"))
+        self.assertIn("recorded but could not be read back", lost.json()["detail"]["message"])
+        self.assertEqual((again.status_code, again.json()["replayed"]), (200, True), "the committed choice stands")
+
+    def test_authority_a_session_key_the_trail_would_rewrite_is_refused_before_any_write(self):
+        host = FakeHost()
+        with owner_home(host) as home:
+            with self.assertRaises(dh.DecisionRefused) as refused:
+                dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:holdout-x")
+            self.assertEqual(trail_rows(home), [])
+            kept = dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:local-1")
+            stored = dh.store.read_probe(kept["id"])["probe"]["evidence"]["driver_session"]
+        self.assertEqual((refused.exception.status, refused.exception.code), (422, "invalid_request"))
+        self.assertEqual(stored, "agent:main:local:dm:local-1", "the notice targets exactly the named key")
+
+    def test_authority_probe_routes_reject_unknown_query_keys(self):
+        api = _Http()
+        with owner_home() as home:
+            probe = api.open()
+            read = api.client.get(f"{API}/v2/decision-host/probes/{probe['id']}?surface=dashboard&unexpected=1")
+            post = api.client.post(f"{API}/v2/decision-host/probes/{probe['id']}/choices?surface=dashboard&format=sheet",
+                                   json=choice_body(probe), headers=headers())
+            self.assertEqual(len(trail_rows(home)), 1)
+        self.assertEqual((read.status_code, post.status_code), (422, 422))
+
     def test_authority_probe_read_refuses_a_surface_no_choice_could_confirm(self):
         api = _Http()
         with owner_home():
@@ -447,11 +506,11 @@ class TestAuthorityContinuation(unittest.TestCase):
 
 class TestAuthorityCli(unittest.TestCase):
     def _run(self, action: str, *, probe_id: Optional[str] = None, choice: Optional[str] = None,
-             typed: str = "", tty: bool = True, as_json: bool = False) -> tuple[int, str, str]:
+             typed: Any = "", tty: bool = True, as_json: bool = False) -> tuple[int, str, str]:
         args = argparse.Namespace(action=action, probe_id=probe_id, choice=choice, driver_session=None)
         out, err, code = io.StringIO(), io.StringIO(), 0
         with mock.patch.object(cli, "_interactive", return_value=tty), \
-                mock.patch("builtins.input", return_value=typed), contextlib.redirect_stdout(out), \
+                mock.patch("builtins.input", side_effect=[typed]), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
             try:
                 cli.handle_decision_host(args, as_json, PLUGIN_ROOT)
@@ -483,6 +542,29 @@ class TestAuthorityCli(unittest.TestCase):
         self.assertEqual(ok[0], 0)
         self.assertIn("Recorded.", ok[1])
         self.assertEqual(rows[-1], ("decision_host_choice", "cli"))
+
+    def test_authority_cli_interrupt_after_submitting_never_claims_nothing_was_recorded(self):
+        with owner_home():
+            probe = dh.open_probe(owner_cli(), driver_session=None)
+            code, both, _ = self._run("decide", probe_id=probe["id"], choice="decline", typed=KeyboardInterrupt())
+            again = dh.probe_view(probe["id"], "cli")
+        self.assertEqual((code, again["state"]), (1, "open"))
+        self.assertIn("Cancelled; nothing was recorded.", both, "an interrupt at the prompt submits nothing")
+        with owner_home(FakeHost()):
+            probe = dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:local-1")
+            prefix = intent_of(dh.probe_view(probe["id"], "cli"))[:core.INTENT_PREFIX_CHARS]
+            with mock.patch.object(dh, "_wake", side_effect=KeyboardInterrupt):
+                code, both, _ = self._run("decide", probe_id=probe["id"], choice="confirm", typed=prefix)
+            after = dh.probe_view(probe["id"], "cli")
+        self.assertEqual((code, after["state"]), (1, "decided"))
+        self.assertIn("may have been recorded", both)
+        self.assertNotIn("nothing was recorded", both)
+
+    def test_authority_cli_open_reports_an_unavailable_store_as_json(self):
+        with owner_home(), mock.patch.object(dh.store, "open_probe", side_effect=sqlite3.OperationalError("x")):
+            code, _, stdout = self._run("open", as_json=True)
+        self.assertEqual((code, json.loads(stdout)["ok"]), (1, False))
+        self.assertIn("unavailable", json.loads(stdout)["error"])
 
     def test_authority_cli_in_an_agent_terminal_is_refused_before_anything_is_read(self):
         with owner_home() as home, \
