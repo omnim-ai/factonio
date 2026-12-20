@@ -10,7 +10,7 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from ..markdown import effective_hooks_and_phases, split_sections
+from ..markdown import effective_hooks_and_phases, md_hook_duplicate_errors, split_sections
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, hook_report_version_errors, is_str_list,
@@ -222,6 +222,8 @@ def discover_harness_dir(repo_path: str | Path,
         "unreadable": files["unreadable"],
         "phases": phases,
         "hooks": hooks,
+        # verify.md hook lines repeating `batch` (parsed last-wins above); `verify_md_hook_errors` reports them
+        "md_duplicate_batches": md_hook_duplicate_errors(sections_map.get("Hooks", "")),
         "sensitivity_probes": discovered_probes(manifest),
     }
 

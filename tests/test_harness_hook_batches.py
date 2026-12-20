@@ -600,6 +600,76 @@ class TestHookBatchFlatV5(unittest.TestCase):
         self.assertEqual(shapes[4], shapes[5])
 
 
+class TestHookBatchMarkdownFallback(unittest.TestCase):
+    """A schema-v5 harness.json without ``hooks`` takes its schedule from verify.md: that effective plan validates
+    completely before setup, Doctor or any hook, on Check, Mechanical Checks and pinned Mechanical Verification."""
+
+    PLANS = {"repeated": ("[batch: `2`; batch: `1`]", "[batch: `2`]"), "gap": ("[batch: `1`]", "[batch: `3`]"),
+             "partial": ("[batch: `1`]", ""), "bad-type": ("[batch: `1`]", "[batch: `oops`]"),
+             "valid": ("[batch: `1`]", "[batch: `2`]"), "schema-v4": ("[batch: `1`]", "[batch: `2`]")}
+
+    def _repo(self, home: Path, plan: str) -> Path:
+        repo = _harnessed_repo(home)
+        hp, mp = repo / ".factonio" / "harness.json", repo / ".factonio" / "verify.md"
+        data = json.loads(hp.read_text(encoding="utf-8"))
+        data.pop("hooks")
+        touch = f"from pathlib import Path; Path({str(home / 'setup-ran')!r}).touch()"
+        data.update(schema_version=4 if plan == "schema-v4" else 5, setup_steps=[{"cwd": ".", "argv": [sys.executable, "-c", touch]}])
+        data["phases"]["doctor"] = [f"touch {home / 'doctor-ran'}"]
+        hp.write_text(json.dumps(data), encoding="utf-8")
+        lint, suite = self.PLANS[plan]
+        mp.write_text(mp.read_text(encoding="utf-8").split("## Hooks", 1)[0] + "## Hooks\n\n"
+                      f"- **lint** (`custom`, required): `touch {home / 'lint-ran'}` {lint}\n"
+                      f"- **suite** (`custom`, required): `touch {home / 'suite-ran'}` {suite}\n", encoding="utf-8")
+        _commit_all(repo, f"verify.md {plan} schedule")
+        approve_test_repo(repo)  # the real owner approval of this exact digest, never a stubbed match
+        return repo
+
+    @staticmethod
+    def _surfaces() -> dict[str, Any]:
+        from factonio.harness import check_harness, run_mechanical_checks, run_mechanical_verify_local
+
+        def mv(repo: Path) -> dict[str, Any]:
+            head = str(hr.head_commit(repo))
+            return run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
+
+        return {"check": lambda repo: check_harness(str(repo), run_doctor=True, run_hooks=True),
+                "mechanical-checks": lambda repo: run_mechanical_checks(str(repo)), "mechanical-verification": mv}
+
+    def test_an_invalid_verify_md_schedule_runs_nothing_on_every_surface(self) -> None:
+        markers = ("setup-ran", "doctor-ran", "lint-ran", "suite-ran")
+        for surface, run in self._surfaces().items():
+            for plan in ("repeated", "gap", "partial", "bad-type", "schema-v4"):
+                with self.subTest(surface=surface, plan=plan), isolated_hermes_home() as home:
+                    res = run(self._repo(home, plan))
+                    self.assertEqual([m for m in markers if (home / m).exists()], [], res)
+                    self.assertIs(res.get("ok", (res.get("mechanical_checks") or {}).get("ok")), False, res)
+                    self.assertFalse(res.get("hook_results"), res)
+                    errors = " ".join(map(str, res.get("manifest_errors") or res.get("errors")
+                                          or res.get("public_errors") or []))
+                    self.assertIn("verify.md", errors, res)
+                    if plan == "repeated":
+                        self.assertIn("declares `batch` more than once", errors, res)
+
+    def test_a_valid_verify_md_schedule_still_runs_setup_doctor_and_every_hook(self) -> None:
+        for surface, run in self._surfaces().items():
+            with self.subTest(surface=surface), isolated_hermes_home() as home:
+                res = run(self._repo(home, "valid"))
+                self.assertEqual([m for m in ("setup-ran", "doctor-ran", "lint-ran", "suite-ran")
+                                  if not (home / m).exists()], [], res)
+
+    def test_a_single_verify_md_batch_parses_and_a_repeated_one_is_reported(self) -> None:
+        from factonio.harness.markdown import md_hook_duplicate_errors, parse_md_hooks
+
+        body = "- **lint** (`custom`, required): `true` [batch: `1`]\n- **suite** (`custom`): `true` [batch: `2`]\n"
+        self.assertEqual([(h["name"], h["batch"]) for h in parse_md_hooks(body)], [("lint", 1), ("suite", 2)])
+        self.assertEqual(md_hook_duplicate_errors(body), [])
+        for repeat in ("[batch: `2`; batch: `1`]", "[batch: `1`; batch: `1`]"):
+            with self.subTest(repeat=repeat):
+                self.assertEqual(md_hook_duplicate_errors(f"- **lint** (`custom`, required): `true` {repeat}\n"),
+                                 ["hook 'lint' declares `batch` more than once"])
+
+
 class TestHookBatchApproval(unittest.TestCase):
     """The owner digest binds the ordered schedule; copies and held approvals cannot move a hook between batches."""
 

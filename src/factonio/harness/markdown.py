@@ -236,6 +236,19 @@ def parse_md_hooks(body: str) -> list[dict[str, Any]]:
     return hooks
 
 
+def md_hook_duplicate_errors(body: str) -> list[str]:
+    """One error per `verify.md` hook line of the Hooks section ``body`` repeating ``batch`` (conflicting or equal),
+    which `parse_hook_metadata_md` would otherwise read last-wins, like the JSON readers' `reject_duplicate_batch`."""
+    errors: list[str] = []
+    for m in HOOK_LINE_RE.finditer(body):
+        end = body.find("\n", m.end())
+        rest = body[m.end():end] if end != -1 else body[m.end():]
+        keys = [key for key, _ in HOOK_META_RE.findall(rest)]
+        if keys.count(BATCH_KEY) > 1:
+            errors.append(f"hook {m.group('name').strip()!r} declares `{BATCH_KEY}` more than once")
+    return errors
+
+
 def effective_hooks_and_phases(
     manifest: Optional[dict[str, Any]], md_sections: Optional[dict[str, str]]
 ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:

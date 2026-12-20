@@ -89,7 +89,7 @@ def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnin
     return doctor
 
 
-def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str], errors: list[str],
+def check_run_hooks(root: Path, info: dict[str, Any], errors: list[str],
                      warnings: list[str], base_ref: Optional[str] = None,
                      progress_cb: Optional[ProgressCallback] = None,
                      parallel_hooks: bool = False,
@@ -104,8 +104,7 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
     except ValueError as exc:
-        if not md_hook_errors:
-            errors.append(str(exc))
+        errors.append(str(exc))
     return hooks_res
 
 
@@ -250,7 +249,7 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
             if run_doctor:
                 out["doctor"] = check_run_doctor(root, info, errors, warnings, opts["approval"], session)
             if run_hooks:
-                out["hooks"] = check_run_hooks(root, info, opts["md_hook_errors"], errors, warnings, opts["base_ref"],
+                out["hooks"] = check_run_hooks(root, info, errors, warnings, opts["base_ref"],
                                                opts["progress_cb"], opts["parallel_hooks"], opts["approval"], session,
                                                cache_root)
             if run_probes:
@@ -260,11 +259,14 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
     return out
 
 
-def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optional[str]:
-    """Why no repository command may run (checked before owner approval), or None: a malformed or corrupt
-    harness.json, or a gate loosened vs the base (a loosened gate executes zero commands)."""
+def execution_blocker(manifest_errors: list[str], gate: dict[str, Any], md_hook_errors: list[str]) -> Optional[str]:
+    """Why no repository command (setup, Doctor, hook or probe) may run (checked before owner approval), or None: a
+    malformed or corrupt harness.json, invalid verify.md-sourced hooks (the complete effective plan, batch schedule
+    included), or a gate loosened vs the base (a loosened gate executes zero commands)."""
     if manifest_errors:
         return "harness.json is malformed"
+    if md_hook_errors:
+        return f"{VERIFY_MD_NAME} hooks are invalid"
     return "the harness gate is loosened vs the base" if gate["loosened"] else None
 
 
@@ -302,7 +304,7 @@ def check_harness(
     warnings.extend(formal["warnings"])
 
     schema_invalid = bool(manifest_errors)
-    skipped = execution_blocker(manifest_errors, gate)
+    skipped = execution_blocker(manifest_errors, gate, md_hook_errors)
     if skipped and (run_doctor or run_hooks or run_read_only_probes):
         warnings.append(f"Skipped Doctor commands, hooks and read-only probes: {skipped}")
         run_doctor = run_hooks = run_read_only_probes = False
@@ -322,7 +324,7 @@ def check_harness(
     executes = run_doctor or run_hooks or run_read_only_probes
     pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
     ran = check_execute(root, info, (run_doctor, run_hooks, run_read_only_probes), steps,
-                        {"approval": approval, "md_hook_errors": md_hook_errors, "base_ref": base_ref,
+                        {"approval": approval, "base_ref": base_ref,
                          "progress_cb": progress_cb, "parallel_hooks": parallel_hooks, "cache_root": cache_root},
                         errors, warnings, runner_session)
     if executes:

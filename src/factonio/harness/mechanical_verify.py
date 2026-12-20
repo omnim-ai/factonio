@@ -45,6 +45,7 @@ from .runtime import (
     runtime_runner,
     snapshot_cache_env,
     strict_git_probe,
+    verify_md_hook_errors,
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
@@ -835,10 +836,11 @@ def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Op
 
 
 def _valid_manifest(info: dict[str, Any]) -> bool:
-    """Whether ``info`` carries a present, readable, schema-valid manifest (host-side, before any runner opens)."""
+    """Whether ``info`` carries a present, readable, schema-valid manifest whose effective hooks (verify.md-sourced
+    ones included) validate too (host-side, before any runner opens or setup runs)."""
     manifest = info.get("manifest")
     return bool(info.get("present") and not info.get("manifest_error") and isinstance(manifest, dict)
-                and not validate_manifest(manifest))
+                and not validate_manifest(manifest) and not verify_md_hook_errors(info))
 
 
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
