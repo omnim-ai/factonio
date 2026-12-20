@@ -343,11 +343,15 @@ def _print_harness_setup(res: dict[str, Any]) -> None:
 
 
 def _print_harness_run_hooks(res: dict[str, Any]) -> None:
-    print(f"{'OK' if res['ok'] else 'FAIL'}: {res['repo']} hooks")
+    verdict = "REFUSED" if res.get("refused") else "OK" if res["ok"] else "FAIL"
+    print(f"{verdict}: {res['repo']} hooks" + (f": {res['error']}" if res.get("error") else ""))
     for r in res.get("results") or []:
         held = ", ".join(f"{k}={','.join(v)}" for k, v in (r.get("resources") or {}).items())
         extra = f"; held {held} after {r.get('resource_wait_s')}s wait" if held else ""
+        extra += f"; requeued {len(r['requeued'])}x" if r.get("requeued") else ""
         print(f"  [{'OK  ' if r['ok'] else 'FAIL'}] {r['name']} (exit {r['exit_code']}; {r['duration_s']}s{extra})")
+    for name in res.get("not_run") or []:
+        print(f"  [NOT RUN] {name}")
     for warn in res.get("warnings") or []:
         print(f"  Warning: {warn}")
 
@@ -494,7 +498,8 @@ def build_harness_parser(p: Any) -> Any:
         default=None,
         help="audit: git ref to compare against (default: harness base_commit); "
         "check / run-mechanical-checks: git ref whose committed harness gates must not be loosened (default: HEAD); "
-        "run-hooks: base ref handed to hooks as FACTONIO_BASE_REF; "
+        "run-hooks: git ref whose committed gates (resource claims included) must not be loosened (default: HEAD), "
+        "also handed to hooks as FACTONIO_BASE_REF; "
         "prove-red: required base ref at which --cmd must fail.",
     )
     p.add_argument(

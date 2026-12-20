@@ -1,13 +1,16 @@
-"""Hook-run bookkeeping of the harness runtime: the hook environment, parallel scheduling, flake attempts,
-progress serialization and result summaries.
+"""Hook-run bookkeeping of the harness runtime: the hook environment, parallel scheduling, wave admission of
+resource-claiming hooks, flake attempts, progress serialization and result summaries.
 """
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import threading
-from typing import Any, Callable, Mapping, Optional, Sequence
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from typing import Any, Callable, Generic, Mapping, Optional, Protocol, Sequence, TypeVar
 
 from ...foundation.git_cli import minimal_subprocess_env
 from ...foundation.ports import HEAD_SHA_ENV, JOURNEY_CONTRACTS_ENV, QUARANTINED_TESTS_ENV, ReportConfig
@@ -100,6 +103,151 @@ def hook_schedule(hooks: Sequence[Mapping[str, Any]], parallel: bool,
     solo: list[tuple[int, ...]] = [(index,) for index in order if hooks[index].get("exclusive") is True]
     pooled = tuple(index for index in order if hooks[index].get("exclusive") is not True)
     return [*solo, pooled] if pooled else solo
+
+
+class Claim(Protocol):
+    """The `resource_store.Reservation` surface wave admission uses."""
+
+    labels: dict[str, tuple[str, ...]]
+    stopped: Optional[str]
+
+    def poll(self) -> Optional[list[dict[str, Any]]]: ...
+    def requeue(self) -> None: ...
+    def close(self) -> None: ...
+
+
+C = TypeVar("C", bound=Claim)
+
+
+def admit_wave(wave: Sequence[int], workers: int, run: Callable[[int, Optional[C]], Optional[dict[str, Any]]],
+               reserve: Callable[[int], Optional[C]],
+               on_wait: Callable[[int, dict[str, Any]], None],
+               refused: Callable[[int, Exception], Optional[dict[str, Any]]], poll_s: float,
+               done: dict[int, dict[str, Any]]) -> None:
+    """Run one `hook_schedule` wave, admitting each hook only when it can start: every claimed hook of the wave
+    queues first (``reserve``, declaration order); a free execution worker then takes, in declaration order, an
+    unclaimed hook or a claimed one whose `Claim.poll` grants all its slots, so waiting never occupies a worker
+    and unclaimed or other-resource hooks run past a full pool of waiters. A lone hook runs inline. A hook the
+    owner stopped (``Claim.stopped`` after ``run``) is requeued at its FIFO place and run again from the start. A
+    ``poll`` exception (a proven deadlock) completes that hook with ``refused(index, exc)`` (``None`` re-raises).
+    Each claim is closed as its hook completes, and every other when the wave raises or is interrupted. Records each completed hook's result in
+    ``done`` as it completes, so a raising wave keeps its finished peers (``run`` returning ``None`` records nothing), with ``resources``, cumulative ``resource_wait_s`` and any ``requeued``
+    reasons for a claimed hook."""
+    state: _Wave[C] = _Wave(wave, workers, run, on_wait, refused, poll_s, done)
+    state.run_all(reserve)
+
+
+class _Wave(Generic[C]):
+    """`admit_wave`'s state: the claims, the hooks still pending (declaration order) and those running."""
+
+    def __init__(self, wave: Sequence[int], workers: int, run: Callable[[int, Optional[C]], Optional[dict[str, Any]]],
+                 on_wait: Callable[[int, dict[str, Any]], None],
+                 refused: Callable[[int, Exception], Optional[dict[str, Any]]], poll_s: float,
+                 done: dict[int, dict[str, Any]]) -> None:
+        self.workers, self.run, self.on_wait, self.refused, self.poll_s = workers, run, on_wait, refused, poll_s
+        self.pending = list(wave)
+        self.claims: dict[int, C] = {}
+        self.queued_at = {i: time.monotonic() for i in wave}
+        self.waited: dict[int, float] = {}
+        self.requeued: dict[int, list[str]] = {}
+        self.done = done
+        self.running: dict[Future[Optional[dict[str, Any]]], int] = {}
+        self.pool = ThreadPoolExecutor(max_workers=workers) if len(wave) > 1 else None
+
+    def run_all(self, reserve: Callable[[int], Optional[C]]) -> None:
+        try:
+            for index in self.pending:
+                claim = reserve(index)
+                if claim is not None:
+                    self.claims[index] = claim
+            while self.pending or self.running:
+                self._admit()
+                if self.running:
+                    blocked = self.pending and len(self.running) < self.workers
+                    finished, _ = wait(self.running, timeout=self.poll_s if blocked else None,
+                                       return_when=FIRST_COMPLETED)
+                    self._collect(finished)
+                elif self.pending:
+                    time.sleep(self.poll_s)
+        finally:
+            if self.pool is not None:
+                self.pool.shutdown(wait=True)
+                self._collect(list(self.running), requeue=False)  # peers that finished while a sibling raised
+            for claim in self.claims.values():
+                claim.close()
+
+    def _collect(self, finished: Any, *, requeue: bool = True) -> None:
+        """Record every finished future (requeueing owner-stopped hooks only while the wave still runs); re-raise the
+        first hook error once all of them are recorded."""
+        error: Optional[BaseException] = None
+        for future in finished:
+            index = self.running.pop(future)
+            exc = future.exception()
+            if exc is not None:
+                error = error or exc
+            elif requeue or (self.claims.get(index) is None or self.claims[index].stopped is None):
+                self._finish(index, future.result())
+        if error is not None:
+            raise error
+
+    def _admit(self) -> None:
+        for index in list(self.pending):
+            if len(self.running) >= self.workers:
+                return
+            claim = self.claims.get(index)
+            if claim is not None and not self._granted(index, claim):
+                continue
+            self.pending.remove(index)
+            self.running[self._start(index, claim)] = index
+
+    def _granted(self, index: int, claim: C) -> bool:
+        try:
+            events = claim.poll()
+        except Exception as exc:
+            entry = self.refused(index, exc)
+            if entry is None:
+                raise
+            self.pending.remove(index)
+            self.claims.pop(index).close()
+            self.done[index] = entry
+            return False
+        if events is not None:
+            for event in events:
+                self.on_wait(index, event)
+            return False
+        self.waited[index] = self.waited.get(index, 0.0) + time.monotonic() - self.queued_at[index]
+        return True
+
+    def _start(self, index: int, claim: Optional[C]) -> Future[Optional[dict[str, Any]]]:
+        """``run(index, claim)`` on a pool worker in its own copy of this context (a `failure_log` collector sees
+        it), or inline without a pool."""
+        if self.pool is not None:
+            return self.pool.submit(contextvars.copy_context().run, self.run, index, claim)
+        future: Future[Optional[dict[str, Any]]] = Future()
+        try:
+            future.set_result(self.run(index, claim))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+    def _finish(self, index: int, entry: Optional[dict[str, Any]]) -> None:
+        """Record a finished hook and release its claim at once (its slots serve the rest of the wave), or put a
+        hook the owner stopped back at its FIFO place."""
+        claim = self.claims.get(index)
+        if entry is None:
+            return
+        if claim is not None and claim.stopped is not None:
+            self.requeued.setdefault(index, []).append(claim.stopped)
+            claim.requeue()
+            self.queued_at[index] = time.monotonic()
+            self.pending.insert(sum(1 for i in self.pending if i < index), index)
+            return
+        if claim is not None:
+            self.claims.pop(index).close()
+            entry = {**entry, "resources": {k: list(v) for k, v in claim.labels.items()},
+                     "resource_wait_s": round(self.waited.get(index, 0.0), 3),
+                     **({"requeued": self.requeued[index]} if index in self.requeued else {})}
+        self.done[index] = entry
 
 
 def _report_failure_reason(report: Mapping[str, Any]) -> str:

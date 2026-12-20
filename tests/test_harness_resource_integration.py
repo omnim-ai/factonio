@@ -1,0 +1,376 @@
+"""Real-process shared resource slot scenarios (#475) in disposable Hermes homes: commands that record their own
+start, end and slot labels, so every assertion is on observed job behavior. Focused filters (each nonempty):
+``python3 -m unittest discover -s tests -p 'test_harness_resource*.py' -k ResourceBatch`` (ordered batches),
+``-k ResourceContention`` (cross-process FIFO, pool saturation, direct control) and ``-k ResourceRecovery``
+(owner stop scope, worker loss, nested deadlocks, standalone refusal)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Callable, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _commit_all, _harnessed_repo, approval_stub
+from tests.test_harness_resource_slots import write_resources
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.harness import runtime as hr  # noqa: E402
+from factonio.harness.runtime_parts import resource_store as store  # noqa: E402
+
+# Writes `<me>.start` (start time and FACTONIO_RESOURCE_BROWSER), optionally waits for `<me>.go`, sleeps, writes
+# `<me>.end`; exits argv[3].
+JOB = """import os, pathlib, sys, time
+logs, me, code = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+(logs / (me + ".start")).write_text(json_line := repr((time.time(), os.environ.get("FACTONIO_RESOURCE_BROWSER"))))
+gate = logs / (me + ".go")
+deadline = time.time() + 30
+while sys.argv[4] == "gated" and not gate.exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(float(sys.argv[5]))
+(logs / (me + ".end")).write_text(repr(time.time()))
+sys.exit(code)
+"""
+CAPS = staticmethod(lambda: {"browser": ("0",)})
+
+
+class Jobs:
+    def __init__(self, home: Path) -> None:
+        self.dir = home / "jobs"
+        self.dir.mkdir()
+        self.script = home / "job.py"
+        self.script.write_text(JOB, encoding="utf-8")
+
+    def hook(self, name: str, batch: Optional[int] = None, *, browser: bool = True, code: int = 0, gated: bool = False,
+             sleep: float = 0.05, **kw: Any) -> dict[str, Any]:
+        command = [sys.executable, str(self.script), str(self.dir), name, str(code), "gated" if gated else "-", str(sleep)]
+        return {"name": name, "kind": "custom", "command": command, **({"batch": batch} if batch else {}),
+                **({"resources": {"browser": 1}} if browser else {}), **kw}
+
+    def go(self, name: str) -> None:
+        (self.dir / f"{name}.go").write_text("")
+
+    def start(self, name: str) -> Optional[tuple[float, Optional[str]]]:
+        path = self.dir / f"{name}.start"
+        return eval(path.read_text()) if path.exists() else None  # noqa: S307 - our own repr
+
+    def end(self, name: str) -> Optional[float]:
+        path = self.dir / f"{name}.end"
+        return float(path.read_text()) if path.exists() else None
+
+    def wait_started(self, name: str, timeout: float = 30) -> None:
+        deadline = time.monotonic() + timeout
+        while self.start(name) is None:
+            if time.monotonic() > deadline:
+                raise AssertionError(f"{name} never started")
+            time.sleep(0.02)
+
+
+def v5_repo(home: Path, hooks: list[dict[str, Any]]) -> Path:
+    repo = _harnessed_repo(home)
+    path = repo / ".factonio" / "harness.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "schema_version": 5, "hooks": hooks},
+                               indent=2) + "\n", encoding="utf-8")
+    _commit_all(repo, "v5 claims")
+    return repo
+
+
+def until(predicate: Callable[[], Any], timeout: float = 30) -> Any:
+    deadline = time.monotonic() + timeout
+    while not (value := predicate()):
+        if time.monotonic() > deadline:
+            raise AssertionError("condition never held")
+        time.sleep(0.02)
+    return value
+
+
+def fast(case: unittest.TestCase) -> None:
+    for patcher in (mock.patch.object(store, "POLL_INTERVAL_S", 0.02), mock.patch.object(hr, "POLL_INTERVAL_S", 0.02),
+                    approval_stub()):
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
+
+def in_thread(fn: Callable[[], Any]) -> tuple[threading.Thread, list[Any]]:
+    out: list[Any] = []
+    thread = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+    thread.start()
+    return thread, out
+
+
+class TestResourceBatchOrdering(unittest.TestCase):
+    def setUp(self) -> None:
+        fast(self)
+
+    def test_only_the_current_batch_waits_and_releases_before_the_next_acquires(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("pw2", 2), jobs.hook("pw1", 1), jobs.hook("lint", 1, browser=False)])
+            build = store.Reservation({"browser": 1}, "build", "branch-a", stoppable=True)
+            self.assertIsNone(build.poll(CAPS))
+            events: list[dict[str, Any]] = []
+            thread, out = in_thread(lambda: hr.run_harness_hooks(repo, parallel_hooks=True, progress_cb=events.append))
+            jobs.wait_started("lint")
+            until(lambda: any(e.get("event") == "hook_waiting" and e["name"] == "pw1" for e in events))
+            self.assertEqual([r["hook"] for r in store.live_rows() if r["acquired_at"] is None], ["pw1"])  # not pw2
+            self.assertIsNone(jobs.start("pw1"))
+            build.close()
+            thread.join(60)
+            res = out[0]
+            self.assertTrue(res["ok"], res)
+            self.assertLessEqual(jobs.end("pw1"), jobs.start("pw2")[0])
+            self.assertEqual((jobs.start("pw1")[1], jobs.start("pw2")[1]), ("0", "0"))
+            pw1 = next(r for r in res["results"] if r["name"] == "pw1")
+            self.assertEqual(pw1["resources"], {"browser": ["0"]})
+            self.assertGreater(pw1["resource_wait_s"], 0)
+            self.assertLess(pw1["duration_s"], pw1["resource_wait_s"] + 5)
+            self.assertEqual(store.live_rows(), [])
+
+    def test_a_required_failure_lets_the_waiting_peer_finish_and_never_queues_later_batches(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("lint", 1, browser=False, code=1), jobs.hook("pw", 1),
+                                  jobs.hook("opt", 1, browser=False, code=1, optional=True), jobs.hook("later", 2)])
+            other = store.Reservation({"browser": 1}, "other", "branch-b", stoppable=True)
+            self.assertIsNone(other.poll(CAPS))
+            thread, out = in_thread(lambda: hr.run_harness_hooks(repo, parallel_hooks=True))
+            jobs.wait_started("lint")
+            until(lambda: any(r["hook"] == "pw" for r in store.live_rows()))
+            other.close()
+            thread.join(60)
+            res = out[0]
+            self.assertEqual((res["ok"], res["failed_required"], res["not_run"]), (False, ["lint"], ["later"]), res)
+            self.assertEqual(sorted(r["name"] for r in res["results"]), ["lint", "opt", "pw"])
+            self.assertIsNotNone(jobs.end("pw"))
+            self.assertIsNone(jobs.start("later"))
+            self.assertEqual(store.live_rows(), [])  # no phantom waiter for another Workstream
+
+    def test_mechanical_checks_keep_blocked_claimed_hooks_out_of_results(self):
+        from factonio.harness import run_mechanical_checks
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("lint", 1, browser=False, code=1), jobs.hook("pw", 2)])
+            res = run_mechanical_checks(str(repo))
+            self.assertEqual((res["ok"], res["not_run_hooks"]), (False, ["pw"]))
+            self.assertEqual([h["name"] for h in res["required_hooks"]], ["lint", "pw"])
+            self.assertEqual([h["name"] for h in res["hook_results"]], ["lint"])
+
+
+class TestResourceContention(unittest.TestCase):
+    def setUp(self) -> None:
+        fast(self)
+
+    def test_waiters_never_fill_the_pool_so_unclaimed_lint_runs_past_them(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("pw1"), jobs.hook("pw2"), jobs.hook("pw3"), jobs.hook("lint", browser=False)])
+            build = store.Reservation({"browser": 1}, "build", "branch-a", stoppable=True)
+            self.assertIsNone(build.poll(CAPS))
+            with mock.patch.object(hr, "MAX_PARALLEL_HOOKS", 2), mock.patch.object(hr.os, "cpu_count", return_value=8):
+                thread, out = in_thread(lambda: hr.run_harness_hooks(repo, parallel_hooks=True))
+                jobs.wait_started("lint")  # three waiters, a two-worker pool: lint still started
+                self.assertEqual([jobs.start(n) for n in ("pw1", "pw2", "pw3")], [None, None, None])
+                build.close()
+                thread.join(60)
+            res = out[0]
+            self.assertTrue(res["ok"], res)
+            spans = sorted((jobs.start(n)[0], jobs.end(n)) for n in ("pw1", "pw2", "pw3"))
+            for (_, end), (start, _) in zip(spans, spans[1:], strict=False):
+                self.assertLessEqual(end, start)  # one slot: never overlapping
+            self.assertEqual(jobs.start("pw1")[0], spans[0][0])  # FIFO in declaration order
+
+    def test_two_slots_run_two_distinct_labels_and_the_third_waits(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: ['9222', '9223']\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook(n, gated=True) for n in ("a", "b", "c")])
+            with mock.patch.object(hr.os, "cpu_count", return_value=8):
+                thread, out = in_thread(lambda: hr.run_harness_hooks(repo, parallel_hooks=True))
+                jobs.wait_started("a")
+                jobs.wait_started("b")
+                self.assertEqual({jobs.start("a")[1], jobs.start("b")[1]}, {"9222", "9223"})
+                self.assertIsNone(jobs.start("c"))
+                jobs.go("a")
+                jobs.wait_started("c")
+                self.assertEqual(jobs.start("c")[1], jobs.start("a")[1])
+                jobs.go("b")
+                jobs.go("c")
+                thread.join(60)
+            self.assertTrue(out[0]["ok"], out[0])
+
+    def test_build_and_verification_in_other_processes_share_one_queue_and_direct_commands_bypass_it(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("verify")])
+            code = ("import sys; sys.path.insert(0, sys.argv[1]);"
+                    "from factonio.harness.runtime_parts.resource_store import Reservation;"
+                    "r = Reservation({'browser': 1}, 'build', 'branch-a', stoppable=True);"
+                    "r.wait(lambda e: None, lambda: {'browser': ('0',)});"
+                    "print('held', flush=True); sys.stdin.read(); r.close()")
+            build = subprocess.Popen([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, text=True)
+            assert build.stdout is not None and build.stdin is not None
+            self.assertEqual(build.stdout.readline().strip(), "held")
+            thread, out = in_thread(lambda: hr.run_harness_hooks(repo))
+            until(lambda: any(r["hook"] == "verify" and r["acquired_at"] is None for r in store.live_rows()))
+            direct = subprocess.run(jobs.hook("direct")["command"], timeout=60)  # the documented direct command
+            self.assertEqual((direct.returncode, jobs.start("direct")[1]), (0, None))
+            self.assertIsNone(jobs.start("verify"))
+            build.stdin.close()
+            build.wait(30)
+            build.stdout.close()
+            thread.join(60)
+            self.assertTrue(out[0]["ok"], out[0])
+
+    def test_an_unclaimed_run_never_needs_a_working_store(self):
+        with isolated_hermes_home() as home:
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("lint", browser=False)])
+            store.resources_db_path().parent.mkdir(parents=True, exist_ok=True)
+            store.resources_db_path().write_bytes(b"broken" * 100)
+            self.assertTrue(hr.run_harness_hooks(repo)["ok"])
+            claimed = v5_repo(home / "claimed", [jobs.hook("pw")])
+            res = hr.run_harness_hooks(claimed)
+            self.assertEqual((res["ok"], res["results"]), (False, []))
+            self.assertIn("shared resource slots unavailable", res["error"])
+            self.assertIsNone(jobs.start("pw"))
+
+
+class TestResourceRecovery(unittest.TestCase):
+    def setUp(self) -> None:
+        fast(self)
+
+    def test_an_owner_stop_ends_only_the_displaced_job_tree_and_requeues_it_at_its_place(self):
+        from factonio.projections.repos import save_resources
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: ['0', '1']\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("pw", gated=True)])
+            keep = store.Reservation({"browser": 1}, "keep", "other", stoppable=True)
+            self.assertIsNone(keep.poll(lambda: {"browser": ("0", "1")}))
+            drain = store.Reservation({"port": 1}, "drain", "other", stoppable=True)  # a port the owner retired earlier
+            self.assertIsNone(drain.poll(lambda: {"port": ("4107",)}))
+            thread, out = in_thread(lambda: hr.run_harness_hooks(repo))
+            jobs.wait_started("pw")
+            first = jobs.start("pw")
+            self.assertEqual(first[1], "1")
+            edit = {"resources": {"browser": ["0"]}, "stop": True}
+            preview = save_resources({**edit, "confirmed": False})
+            self.assertEqual((preview["ok"], preview["confirm"]["affected"]), (False, [{"name": "browser", "labels": ["1"]}]))
+            self.assertIn("'1'", (home / "config.yaml").read_text())  # a preview writes nothing
+            if not store.stop_supported():
+                with self.assertRaises(ValueError):
+                    save_resources({**edit, "confirmed": True})
+                jobs.go("pw")
+                thread.join(60)
+                return
+            self.assertEqual(save_resources({**edit, "confirmed": True})["stopping"], 1)
+            self.assertEqual(save_resources({**edit, "confirmed": True})["stopping"], 0)  # a retry stops nothing again
+            until(lambda: jobs.start("pw") != first and jobs.start("pw") is not None or
+                  any(r["hook"] == "pw" and r["acquired_at"] is None for r in store.live_rows()))
+            self.assertIsNone(jobs.end("pw"))  # the stopped job never finished
+            self.assertTrue(any(r["hook"] == "pw" and r["acquired_at"] is None for r in store.live_rows()))
+            self.assertIsNone(keep.stopped)
+            self.assertIsNone(drain.stopped)  # the earlier-retired port is not part of this edit
+            keep.close()
+            jobs.wait_started("pw")
+            until(lambda: jobs.start("pw") != first)
+            self.assertEqual(jobs.start("pw")[1], "0")
+            jobs.go("pw")
+            thread.join(60)
+            drain.close()
+            pw = out[0]["results"][0]
+            self.assertEqual((pw["ok"], pw["requeued"], pw["resources"]),
+                             (True, ["the host owner removed the shared resource slot it held"], {"browser": ["0"]}), pw)
+
+    def test_a_nested_run_that_needs_its_outer_hooks_slot_fails_instead_of_hanging(self):
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            inner = v5_repo(home, [jobs.hook("nested")])
+            nested = ("import sys, json; sys.path.insert(0, sys.argv[1]);"
+                      "from factonio.harness.runtime_parts import resource_store as s; s.POLL_INTERVAL_S = 0.02;"
+                      "from tests._harness_fixtures import approval_stub\n"
+                      "with approval_stub():\n"
+                      "    from factonio.harness.runtime import run_harness_hooks; import factonio.harness.runtime as r\n"
+                      "    r.POLL_INTERVAL_S = 0.02\n"
+                      "    res = run_harness_hooks(sys.argv[2])\n"
+                      "print(json.dumps(res['results'][0].get('deadlock')))")
+            outer = {"name": "outer", "kind": "custom", "resources": {"browser": 1},
+                     "command": [sys.executable, "-c", nested, str(PLUGIN_ROOT / "src"), str(inner)]}
+            outer_repo = v5_repo(home / "outer", [outer])
+            env = {"PYTHONPATH": os.pathsep.join([str(PLUGIN_ROOT / "src"), str(PLUGIN_ROOT)])}
+            with mock.patch.dict(os.environ, env):
+                res = hr.run_harness_hooks(outer_repo)
+            out = res["results"][0]
+            self.assertTrue(out["ok"], out)
+            self.assertIn("Shared resources would deadlock: outer", out["stdout"])
+            self.assertIsNone(jobs.start("nested"))
+
+    def test_a_lost_runner_with_a_live_child_never_overlaps_and_recovers_after_it_exits(self):
+        with isolated_hermes_home():
+            code = ("import os, subprocess, sys; sys.path.insert(0, sys.argv[1]);"
+                    "from factonio.harness.runtime_parts.resource_store import Reservation;"
+                    "r = Reservation({'browser': 1}, 'h', 'r', stoppable=True); r.poll(lambda: {'browser': ('0',)});"
+                    "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'], env={**os.environ, **r.env()},"
+                    " start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL);"
+                    " print(c.pid, flush=True); os._exit(0)")
+            out = subprocess.run([sys.executable, "-c", code, str(PLUGIN_ROOT / "src")], capture_output=True, text=True,
+                                 timeout=60)
+            child = int(out.stdout.strip())
+            later = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
+            try:
+                if store.stop_supported():
+                    self.assertIsNotNone(later.poll(CAPS))  # the child still uses label 0
+                until(lambda: later.poll(CAPS) is None, timeout=30)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child, 0)
+            finally:
+                later.close()
+
+    def test_standalone_run_hooks_refuses_loosened_claims_and_invalid_plans_before_any_command(self):
+        from factonio.harness import harness_run_hooks
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [{**jobs.hook("pw"), "resources": {"browser": 2}}])
+            path = repo / ".factonio" / "harness.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            owned = {"root": repo, "approval_key": "k", "label": "svc"}
+            with mock.patch("factonio.harness.check.owned_worktree", return_value=owned), \
+                    mock.patch("factonio.harness.check.owned_label", return_value="svc"):
+                path.write_text(json.dumps({**data, "hooks": [jobs.hook("pw")]}), encoding="utf-8")
+                res = harness_run_hooks(repo)
+                self.assertEqual((res["ok"], res["refused"]), (False, True), res)
+                self.assertEqual(res["gate_loosening"][0].split(" (vs")[0],
+                                 "Gate loosening: hook 'pw' lowers `resources.browser` from 2 to 1")
+                path.write_text(json.dumps({**data, "schema_version": 4}), encoding="utf-8")
+                res = harness_run_hooks(repo)
+                self.assertEqual((res["ok"], res["refused"]), (False, True), res)
+                self.assertIn("requires a schema_version 5 harness.json", res["error"])
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    harness_run_hooks(repo, names=["nope"])
+            self.assertIsNone(jobs.start("pw"))
+            self.assertEqual(store.live_rows(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

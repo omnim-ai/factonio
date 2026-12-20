@@ -186,8 +186,7 @@ class TestWatchdogLiveness(unittest.TestCase):
         self.assertIsNone(_is_pid_alive(0))
 
     def test_a_card_queued_for_a_resource_slot_is_not_stale(self):
-        import threading
-        from factonio.harness.runtime_parts import resource_slots
+        from factonio.harness.runtime_parts.resource_store import Reservation
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -196,27 +195,20 @@ class TestWatchdogLiveness(unittest.TestCase):
                 _add_task(db, tid, now=now, skill="factonio:verify-diff", started_ago=22 * 60, heartbeat_ago=22 * 60,
                           pid=os.getpid(), events=(("edited", 21 * 60),))
             caps = lambda: {"browser": ("0",)}
-            queued, release = threading.Event(), threading.Event()
-
-            def wait_for_slot() -> None:
-                with resource_slots.hold_resources({"browser": 1}, {"hook": "h", "repo": "r"}, lambda i: queued.set(),
-                                                   capacities_fn=caps):
-                    release.wait(30)
-
-            with mock.patch.object(resource_slots, "POLL_INTERVAL_S", 0.01):
-                with resource_slots.hold_resources({"browser": 1}, {"hook": "h", "repo": "r"}, capacities_fn=caps):
-                    with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_wait"}):
-                        waiter = threading.Thread(target=wait_for_slot, daemon=True)
-                        waiter.start()
-                        self.assertTrue(queued.wait(30))
-                    found = _scan(db, now, pid_alive_fn=lambda pid: True)
-                    self.assertNotIn("t_wait", found)
-                    self.assertEqual(found["t_stuck"]["kind"], "stale_running")
-                    # Hard stops still fire for a queued Card.
-                    self.assertEqual(_scan(db, now, pid_alive_fn=lambda pid: False)["t_wait"]["kind"], "dead_worker")
-                release.set()
-                waiter.join(30)
+            holder = Reservation({"browser": 1}, "h", "r", stoppable=True)
+            self.assertIsNone(holder.poll(caps))
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_wait"}):
+                waiter = Reservation({"browser": 1}, "h", "r", stoppable=True)
+            self.assertEqual(waiter.poll(caps)[0]["message"], "Waiting for browser resource: all 1 slot in use")
+            found = _scan(db, now, pid_alive_fn=lambda pid: True)
+            self.assertNotIn("t_wait", found)
+            self.assertEqual(found["t_stuck"]["kind"], "stale_running")
+            # Hard stops still fire for a queued Card.
+            self.assertEqual(_scan(db, now, pid_alive_fn=lambda pid: False)["t_wait"]["kind"], "dead_worker")
+            holder.close()
+            self.assertIsNone(waiter.poll(caps))
             self.assertEqual(_scan(db, now, pid_alive_fn=lambda pid: True)["t_wait"]["kind"], "stale_running")
+            waiter.close()
 
     def test_dead_worker_is_immediate_and_deterministic(self):
         with isolated_hermes_home() as home:

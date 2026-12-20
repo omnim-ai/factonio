@@ -31,7 +31,7 @@ from ..foundation.store_kanban import (
     select_list,
     table_columns,
 )
-from ..harness.runtime_parts.resource_slots import waiting_card_ids
+from ..harness.runtime_parts.resource_store import ResourceStoreError, waiting_card_ids
 from ..summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
 from ..verification.panel import classify_phase, parse_unit_slug, summarize_unit_retries
 from ..foundation.vocabulary import scrub_public
@@ -773,7 +773,7 @@ def _resource_waits() -> frozenset[str]:
     """Card ids queued for a shared resource slot; an unreadable `resources.db` suppresses nothing."""
     try:
         return waiting_card_ids()
-    except (OSError, sqlite3.Error):
+    except (OSError, ResourceStoreError):
         return frozenset()
 
 

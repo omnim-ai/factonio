@@ -215,6 +215,19 @@ class TestLiveSnapshotCore(unittest.TestCase):
         snap = apply_progress_event(snap, {"event": "hook_started", "name": "e2e"}, t2)
         self.assertEqual((snap["hooks"][0]["status"], snap["hooks"][0]["waiting_message"]), ("running", None))
 
+    def test_a_waiting_harness_check_serves_its_wait_message_on_the_workstream(self):
+        from tests import test_v2_workstreams as tw
+
+        msg = "Waiting for browser resource: needs 2 slots but this host has 1; raise settings.resources.browser"
+        receipt = tw._receipt("acme-api", "e2e", "pending")
+        receipt["hooks"] = [{"name": "e2e", "status": "pending", "waiting_message": msg},
+                            {"name": "lint", "status": "pass", "waiting_message": "rm -rf /"}]
+        cards = tw.TestRepoScopedUnits()._two_repo_cards()
+        units = tw._by_key(tw.ws.project_workstream(tw._facts(cards, meta={"mechanical_verifications": [receipt]})))
+        rows = {c["name"]: c for c in units["pr:acme/api#7"]["checks"]}
+        self.assertEqual((rows["e2e"]["state"], rows["e2e"]["status_text"]), ("pending", msg))
+        self.assertIsNone(rows["lint"]["status_text"])
+
     def test_failed_formal_hook_fails_the_check_group_and_no_formal_hooks_skip_it(self):
         from factonio.trail.live_progress import apply_progress_event
 

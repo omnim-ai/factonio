@@ -13,7 +13,6 @@ It keeps the setup, hook and session orchestration that reads the names callers 
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import fcntl
 import json as json
 import logging
@@ -22,7 +21,6 @@ import subprocess
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, Optional, Sequence
@@ -39,7 +37,8 @@ from ..foundation.git_cli import (
 )
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY
-from ..config.config import get_root_hermes_home_path, resolve_host_resources
+from ..config.config import get_root_hermes_home_path
+from ..config.config.resources import resolve_host_resources
 from .approval import HarnessApprovalError, enforce_harness_approval, resolve_approval_key
 from .failure_log import hook_attempt, hook_capture, record_hook_run
 from .reports import (
@@ -78,7 +77,8 @@ from .runtime_parts.git_repo import (
     verify_md_hook_errors as verify_md_hook_errors,
 )
 from .runtime_parts.hook_runs import (
-    CHANGED_FILES_FILE_NAME, MAX_PARALLEL_HOOKS, PARALLEL_HOOKS_ENV, ProgressCallback, hook_cache_env, hook_env,
+    CHANGED_FILES_FILE_NAME, MAX_PARALLEL_HOOKS, PARALLEL_HOOKS_ENV, ProgressCallback, admit_wave, hook_cache_env,
+    hook_env,
     hook_public, journey_env, hook_schedule, resolve_parallel_hooks, run_flake_attempts, serialized_progress,
     summarize_hook_results, CHANGED_FILES_FILE_ENV as CHANGED_FILES_FILE_ENV, HOOK_CACHE_ENV as HOOK_CACHE_ENV,
     HOOK_ENV_VARS as HOOK_ENV_VARS, attempt_outcome as attempt_outcome,
@@ -99,7 +99,10 @@ from .runtime_parts.env_sessions import (
     runtime_runner, session_command, setup_step, CONTAINER_MKDIR_TIMEOUT_S as CONTAINER_MKDIR_TIMEOUT_S,
     HOST_RUNTIME as HOST_RUNTIME, session_cache_env as session_cache_env,
 )
-from .runtime_parts.resource_slots import ResourceDeadlock, hold_resources, resource_env, resource_status
+from .runtime_parts.resource_slots import board as resource_board
+from .runtime_parts.resource_store import (
+    HOLD_ENV, POLL_INTERVAL_S, Reservation, ResourceDeadlock, ResourceStoreError, hold_chain, live_rows,
+)
 from .runtime_parts.setup_approval import (
     execution_approval_kwargs, owned_label, owned_worktree, refused_setup, standalone_setup_refusal,
     STANDALONE_SETUP_ERROR as STANDALONE_SETUP_ERROR,
@@ -641,25 +644,29 @@ def harness_setup(path: str | Path, timeout: Optional[int | float] = None) -> di
             "stdout": tail(res.get("stdout")), "stderr": tail(res.get("stderr"))}
 
 
-def harness_run_hooks(path: str | Path, names: Optional[Sequence[str]] = None, *, base_ref: Optional[str] = None,
-                      timeout: int = DEFAULT_HOOK_TIMEOUT, parallel_hooks: bool = False) -> dict[str, Any]:
-    """Run the `_owned_worktree`'s approved hooks (all, or only ``names``) through `run_harness_hooks`, so Build shares
-    the resource slots, approval and caches of Mechanical Verification."""
-    owned = owned_worktree(path)
-    res = run_harness_hooks(owned["root"], names=names, base_ref=base_ref, timeout=timeout,
-                            parallel_hooks=parallel_hooks, approval_key=owned["approval_key"])
-    return {"repo": owned_label(owned), **res}
-
-
 def harness_resources(path: str | Path) -> dict[str, Any]:
-    """This host's resource capacity, holders and queue, and the slots the `_owned_worktree`'s hooks claim."""
+    """`harness resources`: this host's capacity, each slot's holder and each FIFO queue (`resource_slots.board` of one
+    live snapshot) and the claims of the owned checkout's hooks (`owned_worktree`). Read-only; an invalid
+    ``settings.resources`` or an unreadable slot store is an ``error`` (``ok`` false), never an idle reading."""
     owned = owned_worktree(path)
     claims = {h["name"]: h["resources"] for h in discover_harness(owned["root"])["hooks"] if h.get("resources")}
+    out: dict[str, Any] = {"repo": owned_label(owned), "claims": claims, "resources": {}}
     try:
         capacities = resolve_host_resources()
-    except ValueError as exc:
-        return {"ok": False, "repo": owned_label(owned), "error": str(exc), "claims": claims, "resources": {}}
-    return {"ok": True, "repo": owned_label(owned), "claims": claims, "resources": resource_status(capacities)}
+        rows = live_rows()
+    except (ValueError, ResourceStoreError) as exc:
+        return {**out, "ok": False, "error": str(exc)}
+
+    def who(row: Mapping[str, Any], label: Optional[str] = None) -> dict[str, Any]:
+        return {**({"label": label} if label is not None else {"needed": row["needed"]}), "hook": row["hook"],
+                "repo": row["repo"], "card_id": row["card_id"],
+                "since": row["acquired_at"] if label is not None else row["queued_at"]}
+
+    out["resources"] = {name: {"capacity": len(view["labels"]), "labels": view["labels"], "retiring": view["retiring"],
+                               "held": [who(row, label) for label, row in view["held"]],
+                               "queued": [who(row) for row in view["queued"]]}
+                        for name, view in resource_board(rows, capacities).items()}
+    return {**out, "ok": True}
 
 
 def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
@@ -700,49 +707,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
                   opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
                   as_of: Optional[date] = None, changed_files_file: Optional[str] = None, *,
-                  scheduled: bool = True) -> dict[str, Any]:
-    """`_run_hook_body`, first holding the hook's ``resources`` host slots (`resource_slots.hold_resources`): queued
-    with one ``hook_waiting`` progress event per new reason, the command run with ``FACTONIO_RESOURCE_<NAME>``, the
-    slots released when it ends. The wait is not part of ``duration_s``; the result carries it as ``resource_wait_s``
-    next to the held ``resources`` labels. A wait that would deadlock fails the hook without running it. A hook the
-    owner stops to free a removed slot goes back in the queue at its old place and runs again from the start once it
-    holds its slots; ``requeued`` lists each stop's reason and ``resource_wait_s`` counts every wait."""
-    body = (hook, root, hook_timeout, base_ref, cache_dirs, progress_cb, cache_env, session, opt_outs, slotted, as_of,
-            changed_files_file)
-    claims = hook.get("resources")
-    if not claims:
-        return _run_hook_body(*body, scheduled=scheduled)
-    public = hook_public(hook, hook_timeout)
-    queued = time.monotonic()
-    requeued: list[str] = []
-    try:
-        with hold_resources(claims, {"hook": hook["name"], "repo": root.name},
-                            lambda info: emit_progress(progress_cb, {"event": "hook_waiting", **public, **info})) as held:
-            wait_s = time.monotonic() - queued
-            entry = _run_hook_body(*body, scheduled=scheduled, resource_vars=resource_env(held))
-            while held.stopped is not None:
-                requeued.append(held.stopped)
-                again = time.monotonic()
-                held.requeue()
-                wait_s += time.monotonic() - again
-                entry = _run_hook_body(*body, scheduled=scheduled, resource_vars=resource_env(held))
-    except ResourceDeadlock as exc:
-        emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": False, "duration_s": 0.0})
-        return {**public, "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
-                "stderr": str(exc), "duration_s": 0.0, "resources": {}, "deadlock": str(exc),
-                "resource_wait_s": round(time.monotonic() - queued, 3)}
-    if requeued:
-        entry = {**entry, "requeued": requeued}
-    return {**entry, "resources": {name: list(labels) for name, labels in held.items()},
-            "resource_wait_s": round(wait_s, 3)}
-
-
-def _run_hook_body(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
-                   cache_dirs: tuple[str, Optional[str]], progress_cb: Optional[ProgressCallback],
-                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
-                   opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
-                   as_of: Optional[date] = None, changed_files_file: Optional[str] = None, *,
-                   scheduled: bool = True, resource_vars: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+                  scheduled: bool = True, resource_vars: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
     """One hook's result (``changed_files_file``: `write_changed_files_file`). A hook declaring ``report`` is gated on the host around its command: an entry already at
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
     the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise). A
@@ -753,7 +718,8 @@ def _run_hook_body(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref
     A report declaring ``journeys`` gets `journey_env` (contracts and the checkout ``HEAD`` resolved once, read-only,
     before any attempt) and is judged on that ``HEAD`` and ``as_of`` (`reports.JourneyRun`). The whole scheduled hook (every
     attempt and its report gate) holds the `host_hook_lock` (exclusive for an ``exclusive`` hook, else shared); its
-    facts land in ``host``, its wait never counts toward ``duration_s``, and a hook that cannot take it never runs."""
+    facts land in ``host``, its wait never counts toward ``duration_s``, and a hook that cannot take it never runs.
+    ``resource_vars`` (the held `resource_env` and `HOLD_ENV`) reach the command."""
     public = hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
     config = report_config(hook)
@@ -857,9 +823,11 @@ def run_harness_hooks(
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
     best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
     ``hook_finished`` per hook; events carry only the public ``name`` / ``kind`` / ``optional`` / ``timeout_s``
-    (+ ``ok`` / ``duration_s``), never commands or output. A hook declaring ``resources`` first holds that many
-    owner-configured host slots (`resource_slots`, FIFO per resource); while it can't, it stays pending and emits
-    ``hook_waiting`` with a ``message`` saying why."""
+    (+ ``ok`` / ``duration_s``), never commands or output. A hook declaring ``resources`` runs only once it holds that
+    many owner-configured host slots (`hook_runs.admit_wave`: queued when its wave starts, FIFO per resource, never
+    occupying an execution worker or the host lock while it waits), emitting ``hook_waiting`` with a ``message`` saying
+    why until then. A proven nested deadlock fails it without running; an unusable slot store ends the run with an
+    ``error`` and starts no queued hook."""
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
     as_of = datetime.now(timezone.utc).date()  # the one host UTC day every quarantine of this run is judged on
@@ -868,7 +836,7 @@ def run_harness_hooks(
         effective = effective_stack_metadata(manifest)
         cache_env = effective["cache_env"]
         slotted_cache_env = effective["slotted_cache_env"] if slotted_cache_env is None else slotted_cache_env
-    hook_list = _named_hooks(selected_hooks(root, hooks, kinds, manifest), names)
+    hook_list = selected_hooks(root, hooks, kinds, manifest, names)
     opt_outs = effective_cache_env_opt_outs(manifest) if cache_env_opt_outs is None else cache_env_opt_outs
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
                                        **execution_approval_kwargs(manifest, []))
@@ -880,7 +848,7 @@ def run_harness_hooks(
     parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1
     if parallel and progress_cb is not None:
         progress_cb = serialized_progress(progress_cb)
-    aborted, lock = threading.Event(), threading.Lock()
+    aborted = threading.Event()
     completed: dict[int, dict[str, Any]] = {}  # manifest index -> result of each hook that finished
     not_run: list[str] = []
     cache_warnings: list[str] = []
@@ -890,54 +858,74 @@ def run_harness_hooks(
                     shared_root, cache_warnings), \
                 runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
             changed_list = write_changed_files_file(root, manifest, base_ref, session, caches)
+            chain = {HOLD_ENV: ",".join(hold_chain())} if os.environ.get(HOLD_ENV) else {}
 
-            def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> None:
-                index, (hook, hook_timeout) = indexed
+            def run(index: int, claim: Optional[Reservation]) -> Optional[dict[str, Any]]:
+                hook, hook_timeout = planned[index]
                 if aborted.is_set():  # the session failed: no queued hook starts on it
-                    return
+                    return None
                 try:
-                    entry = _execute_hook(hook, root, hook_timeout, base_ref,
-                                          (os.path.join(caches, str(index)), shared_root), progress_cb,
-                                          cache_env, session, opt_outs, slotted_cache_env, as_of, changed_list,
-                                          scheduled=scheduled)
+                    with claim.running() if claim is not None else contextlib.nullcontext():
+                        return _execute_hook(hook, root, hook_timeout, base_ref,
+                                             (os.path.join(caches, str(index)), shared_root), progress_cb,
+                                             cache_env, session, opt_outs, slotted_cache_env, as_of, changed_list,
+                                             scheduled=scheduled, resource_vars=claim.env() if claim else chain)
                 except EnvRunnerError:
                     aborted.set()
                     raise
-                with lock:
-                    completed[index] = entry
 
-            not_run = _run_batches(run, hook_list, planned, parallel, completed)
+            def reserve(index: int) -> Optional[Reservation]:
+                claims = planned[index][0].get("resources")
+                return Reservation(claims, planned[index][0]["name"], root.name,
+                                   stoppable=not is_container_session(session)) if claims else None
+
+            not_run = _run_batches(lambda wave: _run_wave(wave, run, reserve, planned, progress_cb, completed),
+                                   hook_list, parallel, completed)
     except EnvRunnerError as exc:
         done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
         return {**done, "ok": False, "error": owned_session_failure(exc, runner_session)}
+    except ResourceStoreError as exc:
+        done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
+        return {**done, "ok": False, "error": f"shared resource slots unavailable: {exc}"}
     return summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings, not_run)
 
 
-def _run_batches(run: Callable[[tuple[int, tuple[dict[str, Any], int]]], None], hook_list: list[dict[str, Any]],
-                 planned: list[tuple[dict[str, Any], int]], parallel: bool,
+def _deadlocked(planned: tuple[dict[str, Any], int], exc: Exception,
+                progress_cb: Optional[ProgressCallback]) -> Optional[dict[str, Any]]:
+    """The failed, never-run result of a hook whose wait closed a proven cycle (`ResourceDeadlock`); ``None`` for
+    any other error, which the run re-raises."""
+    if not isinstance(exc, ResourceDeadlock):
+        return None
+    public = hook_public(*planned)
+    emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": False, "duration_s": 0.0})
+    return {**public, "command": planned[0]["command"], "exit_code": None, "ok": False, "timed_out": False,
+            "stdout": "", "stderr": str(exc), "duration_s": 0.0, "resources": {}, "deadlock": str(exc)}
+
+
+def _run_batches(run_wave: Callable[[tuple[int, ...]], None], hook_list: list[dict[str, Any]], parallel: bool,
                  completed: Mapping[int, Mapping[str, Any]]) -> list[str]:
-    """Run each `batch_groups` group's `hook_schedule` waves, joining it before the next; the names of the hooks a
-    completed required failure (`stops_after`) kept from starting, in manifest order (``[]`` when none)."""
+    """Run each `batch_groups` group's `hook_schedule` waves (``run_wave``: `hook_runs.admit_wave`), joining it before
+    the next, so only the current batch's eligible wave ever queues for or holds a resource slot; the names of the
+    hooks a completed required failure (`stops_after`) kept from starting, in manifest order (``[]`` when none)."""
     groups = batch_groups(hook_list)
     for number, group in enumerate(groups):
         for wave in hook_schedule(hook_list, parallel, group):
-            _run_wave(run, wave, planned)
+            run_wave(wave)
         if stops_after(completed[i] for i in group if i in completed):
             return blocked_names(hook_list, groups[number + 1:])
     return []
 
 
-def _run_wave(run: Callable[[tuple[int, tuple[dict[str, Any], int]]], None], wave: tuple[int, ...],
-              planned: list[tuple[dict[str, Any], int]]) -> None:
-    """Run one `hook_schedule` wave: a lone hook inline, else every hook concurrently in a bounded pool, joined."""
-    if len(wave) == 1:
-        run((wave[0], planned[wave[0]]))
-        return
+def _run_wave(wave: tuple[int, ...], run: Callable[[int, Optional[Reservation]], Optional[dict[str, Any]]],
+              reserve: Callable[[int], Optional[Reservation]], planned: list[tuple[dict[str, Any], int]],
+              progress_cb: Optional[ProgressCallback], completed: dict[int, dict[str, Any]]) -> None:
+    """Run one `hook_schedule` wave through `hook_runs.admit_wave` (a lone hook inline, else a bounded pool of at
+    most `MAX_PARALLEL_HOOKS` workers that only admitted hooks occupy): each hook's ``hook_waiting`` events, and a
+    deadlocked hook's never-run failure, each recorded in ``completed`` as it finishes."""
     workers = max(1, min(len(wave), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
-    # each hook thread runs in its own copy of this context, so a `failure_log` collector sees it
-    contexts = [contextvars.copy_context() for _ in wave]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(lambda ctx, index: ctx.run(run, (index, planned[index])), contexts, wave))
+    admit_wave(wave, workers, run, reserve,
+               lambda i, info: emit_progress(progress_cb, {"event": "hook_waiting", **hook_public(*planned[i]), **info}),
+               lambda i, exc: _deadlocked(planned[i], exc, progress_cb), POLL_INTERVAL_S, completed)
 
 
 def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT, *,

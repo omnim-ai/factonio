@@ -38,6 +38,8 @@ from .runtime import (
     is_git_repo_path,
     is_real_file_under,
     is_v3_plus_manifest,
+    owned_label,
+    owned_worktree,
     resolve_repo,
     run_harness_hooks,
     run_setup_steps,
@@ -48,6 +50,7 @@ from .runtime import (
     snapshot_cache_env,
 )
 from .schema import (
+    DEFAULT_HOOK_TIMEOUT,
     DEFAULT_SETUP_TIMEOUT,
     EXTRA_SECTIONS,
     FORMAL_STATUS_RANK,
@@ -503,3 +506,27 @@ def recheck_formal_invariants(root: Path, info: dict[str, Any],
     errors.extend(e for e in post["errors"] if e not in errors)
     warnings.extend(w for w in post["warnings"] if w not in warnings)
     return merge_formal(formal, post)
+
+
+def harness_run_hooks(path: str | Path, names: Optional[list[str]] = None, *, base_ref: Optional[str] = None,
+                      timeout: int = DEFAULT_HOOK_TIMEOUT, parallel_hooks: bool = False) -> dict[str, Any]:
+    """Build's standalone managed run (`harness run-hooks`) of a registered checkout or one of its linked Worktrees
+    under its Repository approval (`owned_worktree`, never a path key): the owned checkout's approved hooks (all, or
+    only the declared ``names``) through `run_harness_hooks`, sharing Mechanical Verification's resource slots,
+    caches and batch order. Refused (``ok`` false, ``refused``, nothing run or queued) on an invalid complete plan or
+    when the live harness loosens a gate committed at ``base_ref`` (default ``HEAD``), e.g. a lowered or removed
+    resource claim; approval never overrides that. ``base_ref`` also reaches the hooks as `FACTONIO_BASE_REF`."""
+    owned = owned_worktree(path)
+    root = owned["root"]
+    base = {"repo": owned_label(owned), "ran": 0, "passed": 0, "failed_required": [], "warnings": [], "results": []}
+    plan_errors = [e for group in harness_plan_errors(discover_harness(root)) for e in group]
+    if plan_errors:
+        return {**base, "ok": False, "refused": True,
+                "error": f"invalid hook plan, nothing was run: {'; '.join(plan_errors)}"}
+    gate = detect_harness_gate_loosening(root, base_ref)
+    if gate["loosened"]:
+        return {**base, "ok": False, "refused": True, "gate_loosening": gate["findings"],
+                "error": f"gate loosening vs {base_ref or 'HEAD'}, nothing was run: {'; '.join(gate['findings'])}"}
+    res = run_harness_hooks(root, names=names, base_ref=base_ref, timeout=timeout, parallel_hooks=parallel_hooks,
+                            approval_key=owned["approval_key"])
+    return {**base, **res}
