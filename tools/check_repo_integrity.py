@@ -530,16 +530,14 @@ def _api_types_staleness() -> str | None:
     """Why the generated API types are stale, or ``None`` when both header digests match the live bytes."""
     try:
         data = (REPO_ROOT / GENERATED_API_TYPES).read_bytes()
-        # Same inputs and order as `generate_api_types.inputs_sha256`: every schemas module by name, then the generator.
-        paths = [*sorted((REPO_ROOT / API_TYPES_SCHEMAS).glob("*.py")), REPO_ROOT / API_TYPES_GENERATOR]
-        inputs = [p.read_bytes() for p in paths]
+        inputs = [(REPO_ROOT / rel).read_bytes() for rel in API_TYPES_INPUTS]
     except OSError as exc:
         return f"cannot read {getattr(exc, 'filename', None) or exc}"
     digests = API_TYPES_DIGEST_RE.match(data, len(API_TYPES_HEADER)) if data.startswith(API_TYPES_HEADER) else None
     if digests is None:
         return "missing or malformed generated header"
     if digests.group(1).decode() != hashlib.sha256(b"\0".join(inputs)).hexdigest():
-        return f"inputs-sha256 does not match {API_TYPES_SCHEMAS}/*.py + {API_TYPES_GENERATOR}"
+        return "inputs-sha256 does not match " + " + ".join(API_TYPES_INPUTS)
     if digests.group(2).decode() != hashlib.sha256(data[digests.end():]).hexdigest():
         return "body-sha256 does not match the file body (hand-edited?)"
     return None

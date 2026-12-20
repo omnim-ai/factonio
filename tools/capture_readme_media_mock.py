@@ -16,7 +16,7 @@ from capture_readme_media_work_deps import WORK_DEPS_SCENE_JS
 
 SHARED_MOCK_DATA_JS = r"""
 // ---------------------------------------------------------------------------
-// /v2 fixtures (shapes of dashboard/schemas/, checked by tests/test_desktop_plugin.py). One section per
+// /v2 fixtures (shapes of dashboard/schemas.py, checked by tests/test_desktop_plugin.py). One section per
 // surface: each Unit edits only its own section. `bootPlugin` answers `/status` and `/v2/*` from here.
 // ---------------------------------------------------------------------------
 const V2_NOW = Date.now();
@@ -835,7 +835,7 @@ export const servedPayload = (p) => {
 };
 
 // ===== v2 router =====
-// Fixture path -> dashboard/schemas/ model (tests/test_desktop_plugin.py validates every fixture).
+// Fixture path -> dashboard/schemas.py model (tests/test_desktop_plugin.py validates every fixture).
 export const V2_SCHEMAS = {
   '/status': 'StatusResponse', '/v2/meta/taxonomy': 'TaxonomyResponse', '/v2/events': 'EventsResponse', '/v2/refresh': 'V2RefreshResponse',
   '/v2/inbox': 'InboxResponse', '/v2/workstreams': 'WorkstreamListResponse', [`/v2/workstreams/${V2_WS}`]: 'WorkstreamDetailResponse',

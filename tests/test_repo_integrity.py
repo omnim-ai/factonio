@@ -637,8 +637,8 @@ class TestGeneratedApiTypes(_TmpRepo):
         mutations = {
             "cannot read": lambda: self.out.unlink(),
             "body-sha256": lambda: self.out.write_bytes(original.replace(b"ok: boolean", b"ok: string")),
-            "inputs-sha256": lambda: (self.root / SCHEMAS_INIT).write_text(
-                (PLUGIN_ROOT / SCHEMAS_INIT).read_text(encoding="utf-8") + "# changed\n", encoding="utf-8"),
+            "inputs-sha256": lambda: (self.root / apitypes.SCHEMAS_REL).write_text(
+                (PLUGIN_ROOT / apitypes.SCHEMAS_REL).read_text(encoding="utf-8") + "# changed\n", encoding="utf-8"),
             "malformed generated header": lambda: self.out.write_bytes(original.replace(b"inputs-sha256: ", b"inputs-sha256:")),
         }
         for reason, mutate in mutations.items():

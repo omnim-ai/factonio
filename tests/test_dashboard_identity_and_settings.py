@@ -1255,8 +1255,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
         from dashboard import plugin_api
 
-        package = (PLUGIN_ROOT / "dashboard" / "schemas").resolve()
-        schemas_path = package / "__init__.py"
+        schemas_path = (PLUGIN_ROOT / "dashboard" / "schemas.py").resolve()
         first = _load_plugin_api("factonio_test_schemas_api_a")
         second = _load_plugin_api("factonio_test_schemas_api_b")
         self.assertIs(first._schemas, second._schemas)

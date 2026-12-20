@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate `src/desktop/types/api.generated.ts` from the Pydantic models of the `dashboard/schemas/` package.
+"""Generate `src/desktop/types/api.generated.ts` from the Pydantic models in `dashboard/schemas.py`.
 
     python3 tools/generate_api_types.py          # (re)write the file
     python3 tools/generate_api_types.py --check  # exit 1 on drift, writing nothing
@@ -118,7 +118,7 @@ def generate(root: Path) -> str:
     schemas_path = root / SCHEMAS_REL
     spec = importlib.util.spec_from_file_location("factonio_generate_api_types_schemas", schemas_path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {package}")
+        raise ImportError(f"cannot load {schemas_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     models, api_version = exported_models(module)
