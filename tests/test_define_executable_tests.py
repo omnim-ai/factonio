@@ -676,29 +676,49 @@ class TestSkillContracts(unittest.TestCase):
                        "- Non-compliant: run `cargo test --workspace` on base and on the PR"):
             self.assertIn(needle, scoped)
 
-    def test_owner_only_surfaces_are_scoped_to_their_worker_refusal(self):
-        define = self._section(self._read("skills/define/SKILL.md"), "### 3. Author Hidden Holdout Checks")
-        rule = define.split("**Worker-reachable surfaces only:**", 1)[1].split("\n", 1)[0]
-        for needle in ("`harness approve`", "`cache prune`", "`countersign`", "worker-context refusal guard",
-                       "worker-reachable/read-only surfaces", "Mechanical Verification / CI owner-context CLI tests",
-                       "Code Check"):
+    def test_checks_stay_worker_reachable_and_owner_authority_defects_go_to_define(self):
+        define = self._section(self._read("skills/define/SKILL.md"), "## Core Principles")
+        rule = define.split("**Worker-reachable checks:**", 1)[1].split("\n", 1)[0]
+        for needle in ("every scenario and acceptance check, setup included", "needs no owner success", "`countersign`",
+                       "landing", "owner Dashboard writes", "worker refusal without mutation",
+                       "read-only state", "public worker-runnable entrypoint", "never a private helper or guard bypass",
+                       "CI owner-context tests and Code Check", "or a disclosed limit"):
             self.assertIn(needle, rule)
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
-        rule = ref.split("- Worker-reachable surfaces only:", 1)[1].split("\n- ", 1)[0]
-        for needle in ("required execution precondition", "can only end `inconclusive`", "zero mutations",
-                       "fails instead of skipping in CI", "- Compliant: run `HERMES_KANBAN_TASK=t_probe",
-                       "- Non-compliant:"):
+        rule = ref.split("- Worker-reachable checks:", 1)[1].split("\n- ", 1)[0]
+        for needle in ("Every hidden scenario and `acceptance.md` check, setup included", "never require owner success",
+                       "precondition, input or action", "can neither run nor bypass it", "zero mutations",
+                       "read-only state", "Never substitute a private helper, a test-only hook or a guard bypass",
+                       "fails instead of skipping in CI", "or state the limit explicitly",
+                       "- Compliant: run `HERMES_KANBAN_TASK=t_probe", "- Non-compliant:"):
             self.assertIn(needle, rule)
+        amend = ref.split("## Amendment Cards (long form)", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("A `scenario_fix` amendment rewrites a check that needed owner authority", amend)
+        self.assertIn("for the same promise, never weakening it", amend)
         verdict = self._section(self._read("skills/verify-behavior/SKILL.md"), "### 3. Record Verdict")
         rule = verdict.split("**Owner-only surfaces:**", 1)[1].split("\n", 1)[0]
-        for needle in ("never bypass an owner-only guard", "worker-context refusal",
-                       "passes, not `verified-unreachable`", "stays `verified-unreachable` (`inconclusive`)"):
+        for needle in ("never bypass an owner-only guard", "worker-context refusal", "A refusal the contract asks for passes",
+                       "A check needing owner success, even in setup, is defective, not `verified-unreachable`",
+                       "run the rest", "a blocking `scenario` finding",
+                       "`owner-authority: <surface> — <command> -> <refusal>` in `disclosed_limits`", "Verdict `inconclusive` (outranked by `reject`)"):
             self.assertIn(needle, rule)
+        self.assertNotIn("stays `verified-unreachable`", verdict)
         ref = self._read("skills/verify-behavior/references/harness-and-verdict-reference.md")
         rule = ref.split("- Owner-only surfaces:", 1)[1].split("\n", 1)[0]
-        for needle in ("Never bypass such a guard", "zero mutations", "is a passing check, not `verified-unreachable`",
-                       "the Verdict is `inconclusive` (outranked by `reject`); never fabricate its result"):
+        for needle in ("Never bypass such a guard", "call a private helper in its place", "zero mutations",
+                       "is a passing check, not `verified-unreachable`",
+                       "is a defective check, not an environment gap and not `verified-unreachable`",
+                       "even only to prepare its input", "keep running every reachable check",
+                       "`kind: \"scenario\"`, `severity: \"blocking\"`", "never scenario text or names",
+                       "`owner-authority: <surface> — <command> -> <owner-only refusal>` under `disclosed_limits`",
+                       "A bare limit or a `verification` finding loses the reason to amend",
+                       "or `reject` when a blocking `code` finding is also confirmed", "never counted as passed",
+                       "Define amendment (`scenario_fix`) and re-verifies", "never ask for a Build Retry or a countersign"):
             self.assertIn(needle, rule)
+        self.assertNotIn("explicitly requires running the owner-only command itself", ref)
+        kinds = ref.split("## Finding kinds", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("including one that needs owner authority (`owner-authority`)", kinds)
+        self.assertIn("(a missing service included)", kinds)
 
     def test_behavior_reference_pre_existing_scenario_mismatch_rule(self):
         ref = self._read("skills/verify-behavior/references/harness-and-verdict-reference.md")

@@ -21,7 +21,7 @@ license: MIT
 
 ## Exploratory Checks Only When Mechanical Verification Receipt Present
 
-When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha` you checked out, its baseline is proven. **DO NOT re-run the baseline**: the declared Doctor, `.factonio/` hook, read-only probe and formal-spec commands, run as declared. Execute ONLY the non-deterministic **Exploratory Checks** (still build and launch): **every prose scenario**, even tests or Repository commands with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or isolated inputs (a scenario is never `inconclusive` merely because it runs a test command), interactive flows and UI/visual fidelity against approved previews. Under earned `fast_path` (`blackbox_mode: mechanical_only`), Behavior Check is skipped entirely. Another SHA's receipt, or none, proves nothing: run the full procedure. Report `mechanical_verify_receipt` (`d_<id>`/`null`).
+When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha` you checked out, its baseline is proven. **DO NOT re-run the baseline**: the declared Doctor, `.factonio/` hook, read-only probe and formal-spec commands, run as declared. Execute ONLY the non-deterministic **Exploratory Checks** (still build and launch): **every prose scenario**, even tests or Repository commands with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or isolated inputs (a scenario is never `inconclusive` merely because it runs a test command), interactive flows and UI/visual fidelity against approved previews. Under earned `fast_path` (`blackbox_mode: mechanical_only`), Behavior Check is skipped entirely. Another SHA's receipt, or none, proves nothing: run the full procedure.
 
 ## Procedure
 
@@ -37,7 +37,7 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 3. **Pin an isolated Hermes home only when verifying Hermes Agent or a Hermes plugin**. On other Repositories skip it and use the target Repository's own temp directory, test DB, or env vars.
    Factonio Dashboard: skip this pin; run `python3 -B tools/verify_fixture.py` with the inherited env (`--help`). Else:
    ```bash
-   export HERMES_HOME="$(mktemp -d)"   # own line: later exports read it
+   export HERMES_HOME="$(mktemp -d)"   # own line
    export HERMES_KANBAN_DB="$HERMES_HOME/kanban.db"
    export HERMES_KANBAN_WORKSPACES_ROOT="$HERMES_HOME/kanban/workspaces"
    mkdir -p "$HERMES_HOME/plugins" && ln -s "$PWD" "$HERMES_HOME/plugins/factonio"   # only when probing Factonio itself
@@ -76,9 +76,9 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 
 - **Merge Gate criteria** (`forge_checks`, `forge_review`): the land gate enforces them; never run or judge one: record it in `deferred_criteria` (`pass` if all else passes). Undeclared and needing publication, or a named check: `inconclusive`, `inconclusive_cause: "deferred_criteria"` (reference).
 - A skipped **required** scenario is never `pass`. After the first confirmed failure, check the broken rule across the Change's other inputs, paths and surfaces; report every confirmed violation, what you checked and did not (`coverage`, never findings).
-- `inconclusive` must never silently pass: always mention it and any non-empty `disclosed_limits` in `summary`; list **every** skipped or unrunnable surface under `disclosed_limits`.
+- `inconclusive` must never silently pass: mention it and any `disclosed_limits` in `summary`; list **every** skipped or unrunnable surface there.
 - **`verified-unreachable` reporting rule:** a required surface proven unreachable goes in `disclosed_limits` as `verified-unreachable: <scenario or surface> — <command> -> <observed output>` and makes the Verdict `verdict: "inconclusive"`, never `pass`. It is outranked by `reject`. "I did not try" is not `verified-unreachable`. Also a `verification` finding.
-- **Owner-only surfaces:** never bypass an owner-only guard (`harness approve`, `cache prune`, `countersign`); verify its worker-context refusal and every worker-reachable/read-only surface. A refusal the contract asks for passes, not `verified-unreachable`; a scenario requiring the owner-only run stays `verified-unreachable` (`inconclusive`).
+- **Owner-only surfaces:** never bypass an owner-only guard (`harness approve`, `cache prune`, `countersign`); verify its worker-context refusal and every worker-reachable/read-only surface. A refusal the contract asks for passes. A check needing owner success, even in setup, is defective, not `verified-unreachable`: run the rest; report a blocking `scenario` finding and `owner-authority: <surface> — <command> -> <refusal>` in `disclosed_limits`; Verdict `inconclusive` (outranked by `reject`).
 - **`pre-existing-scenario-mismatch` reporting rule:** only an incidental, out-of-scope precondition or CLI-format assumption failing identically on head and base (reference): `disclosed_limits` gets `pre-existing-scenario-mismatch: <scenario/surface> — <command> -> base: <observed>; head: <observed>`; Verdict `inconclusive`, never `pass`; outranked by `reject`. Target bug/feature/edge-case failures stay `reject` even if base fails identically. Also a `scenario` finding.
 
 ## Output Format
@@ -88,4 +88,4 @@ Complete with `kanban_complete`, a concise `summary` and `metadata` with `phase:
 ## Error Handling
 
 - **Build or startup fails:** `reject` with the failing command and stderr.
-- **Missing credentials or unreachable deployment:** list each scenario under `disclosed_limits`, return `inconclusive` (outranked by `reject`); block (`needs_input`) only if nothing could run.
+- **Missing credentials or unreachable deployment:** `verified-unreachable` (above); block (`needs_input`) only if nothing could run.

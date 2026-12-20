@@ -52,7 +52,7 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
    - **Formal upkeep:** on `stale_formal_specs`, run `factonio:verify-formal` upkeep before trusting it.
    - **Earned fast path:** derived from the passing receipt (or explicit `fast_path`) by `evaluate_verification_fast_path`; Mechanical Checks always run, only a clean pass skips Behavior Check.
 3. **High-Rigor Verification Panel:** `rigor: "high"` **fails closed** without >= 2 vendor families in `verify_panel`; only `factonio_evaluate_panel` `consensus: pass` counts (quote `disagreement_summary`).
-4. On `reject`, spawn a Retry (it carries the generated findings ledger); non-code findings get a scenario fix (Define amendment) or a verification fix, never a Build Retry.
+4. On `reject`, spawn a Retry. Non-code findings (any Verdict) get a scenario fix (Define amendment) or a verification fix, then re-Verify; never a Build Retry or countersign.
 5. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge; fix `disclosed_limits` or ask.
 6. **Fresh worker by default:** each Retry is a new Card.
 7. **Retry limit:** at `max_retries` one `[assess]` Card decides an outcome; ask the owner once (Desktop Inbox, CLI or tool). On the recorded decision or its wake, resume only its action; never on silence.
