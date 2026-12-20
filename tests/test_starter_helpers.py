@@ -128,6 +128,9 @@ class _RepoCase(unittest.TestCase):
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         _git(self.repo, "init", "-q")
+        # Inherited auto maintenance would touch `.git` during commits and break the read-only audits.
+        _git(self.repo, "config", "maintenance.auto", "false")
+        _git(self.repo, "config", "gc.auto", "0")
         _write(self.repo, "src/a.py", SOURCE)
         _write(self.repo, "README.md", "x\n")
         _commit_all(self.repo, "base")

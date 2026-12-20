@@ -254,7 +254,7 @@ def merge_pr(
             workstream=workstream, card_id=card_id, actor=actor,
             countersign_decision_id=res.get("countersign_decision_id"),
         )
-        settle_absorbed_children(get_repo(repo_spec), repo_spec, pr_number, res, row, actor=actor)
+        settle_absorbed_children(lambda: get_repo(repo_spec), repo_spec, pr_number, res, row, actor=actor)
     return res
 
 
@@ -331,8 +331,9 @@ def _merge_confirmed(
     workstream: Optional[str],
 ) -> dict[str, Any]:
     repo_entry = get_repo(repo_spec) or get_repo(str(gate["repo"]))
+    merged_base = live.get("baseRefName")
     branch = (
-        live.get("baseRefName")
+        merged_base
         or gate.get("base_branch")
         or (repo_entry or {}).get("default_branch")
         or "main"
@@ -353,10 +354,14 @@ def _merge_confirmed(
         "merged": True,
         "queued": False,
         **base_result,
-        "base_branch": str(branch),
+        # The gated destination (as on every forge); the local sync follows the forge's true base.
+        "base_branch": gate.get("base_branch") or str(branch),
         "state": live.get("state"),
         "merged_at": live.get("mergedAt"),
         "landed_sha": _merge_commit_sha(live.get("mergeCommit")),
+        # The forge's own post-merge facts, never a fallback: they alone can credit an absorbed child.
+        "merged_base_branch": merged_base if isinstance(merged_base, str) and merged_base else None,
+        "merge_commit_sha": _merge_commit_sha(live.get("mergeCommit")),
         "local_synced": local_synced,
         "local_sync_note": local_sync_note,
         "metrics_snapshot_id": (snapshot or {}).get("id"),
@@ -727,7 +732,8 @@ def _land_with_adapter(
         _refusal(res, f"land failed: {exc}", refused=False)
         return False
     res.update(ok=landed.ok, merged=landed.merged, queued=landed.state == "QUEUED", refused=landed.refused,
-               landed_sha=landed.landed_sha, url=landed.url or res["url"], error=landed.error, merged_at=landed.merged_at)
+               landed_sha=landed.landed_sha, url=landed.url or res["url"], error=landed.error, merged_at=landed.merged_at,
+               merged_base_branch=landed.merged_base_branch, merge_commit_sha=landed.merge_commit_sha)
     return True
 
 

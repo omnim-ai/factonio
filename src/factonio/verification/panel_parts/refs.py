@@ -27,17 +27,24 @@ _URL_HINTS: tuple[tuple[str, str], ...] = (("https://github.com/", "/pull/"), ("
 _REF_HINT_RE = re.compile(r"/[A-Za-z0-9_.-]+[#!][1-9]")
 
 
-def parse_json_dict(raw: Any) -> dict[str, Any]:
+def parse_json_object_or_none(raw: Any) -> Optional[dict[str, Any]]:
+    """``raw`` itself when it is a dict, the object a JSON string decodes to, else ``None`` (any other type, malformed
+    JSON or a non-object value)."""
     if isinstance(raw, dict):
         return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return parsed
-        except ValueError:
-            pass
-    return {}
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def parse_json_dict(raw: Any) -> dict[str, Any]:
+    """`parse_json_object_or_none`, reading ``None`` as ``{}``."""
+    parsed = parse_json_object_or_none(raw)
+    return {} if parsed is None else parsed
 
 
 def _change_target(repo: str, number: int, url: Optional[str]) -> dict[str, Any]:

@@ -160,6 +160,10 @@ class LandReq:
 
 @dataclass(frozen=True)
 class LandResult:
+    """``landed_sha`` may fall back to the landed source head; ``merged_base_branch`` (the destination the forge
+    reports after the merge) and ``merge_commit_sha`` (the full merge or squash commit it attests) never fall back:
+    ``None`` when the forge does not attest them."""
+
     ok: bool
     change_id: ChangeId
     method: str
@@ -168,6 +172,8 @@ class LandResult:
     url: Optional[str] = None
     error: Optional[str] = None
     merged_at: Optional[str] = None
+    merged_base_branch: Optional[str] = None
+    merge_commit_sha: Optional[str] = None
     refused: bool = field(init=False)
     state: str = field(init=False)
 

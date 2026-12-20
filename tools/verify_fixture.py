@@ -8,7 +8,9 @@ per-run bearer header. `--scene plan-review` adds a disposable registered Reposi
 two Workstreams whose Define completed a public `spec.md`: one awaiting the owner's plan review, one whose review asked
 for changes. The worker identity, ancestry checks and delegation fence stay in force: reads (status, Cards,
 trail, Workstreams, the Inbox and its items) succeed, Inbox actions are not served (404), and owner-only actions
-(pause, resume) return the Dashboard's own 403. Nothing is copied from, or written to, a real Hermes
+(pause, resume) return the Dashboard's own 403. With `--seed` the run starts instead from one validated declarative
+seed (Repositories and specialist policies, Workstreams, Cards, Verify rounds and Trail), written once into this run's
+own fresh stores before serving, never with owner authority. Nothing is copied from, or written to, a real Hermes
 home; Ctrl-C or SIGTERM stops the listener and removes this run's files.
 """
 
@@ -34,7 +36,12 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:  # the seed modules sit next to this script; tests load it by path
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from verify_fixture_examples import render_examples  # noqa: E402  (stdlib only, after the path above)
 API_PREFIX = "/api/plugins/factonio"
 DEFAULT_WORKSTREAM = "verify-demo"
 MAX_WORKSTREAMS = 8
@@ -92,9 +99,63 @@ plan-review scene (adds "plan_reviews" to the ready record: each Workstream's De
     (its approve / request_changes / hold actions are disabled for the worker; POST /plan-decision is not served)
   verify-plan-revision: the owner's recorded request_changes and its ready Define revision; no Inbox item.
 
-refusals: an invalid or duplicate --workstream, or a parent that is missing, untrusted, or at or inside a real Hermes
-home (its root above a named profile, an alias, a symlink or a pinned store included) exits 2 before anything is
-created; protected paths report `unsafe`. A failed setup exits 1 after removing what it created. Display the header
+seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once and never with --workstream):
+  The seed is the only input: it is validated whole, then applied once, offline, inside this run's new home before
+  the session serves. Each declared Repository is registered without a clone or forge call, with its specialist
+  reviewer policy; each Workstream gets one start_workstream, its Cards (stamped targets, parents, Units and
+  verdicts, created in declaration order with each Build's lanes right after it), one spawn_verify receipt per
+  Verify round and its Trail entries; each numbered Change gets an open Merge Gate snapshot at its Build's head and
+  base. Nothing else appears: no default Workstream, no extra Build, no forge refresh and no worker dispatch, even on
+  repeated reads. The ready line's "cards" maps each Workstream to its Card ids in creation order; readiness first
+  checks the board stores exactly the seeded Cards (archived ones included), then reads back every live Card,
+  parent, Unit, target, verdict and Trail decision through the listener. As on a real board, /v2/workstreams lists
+  only Workstreams with a live (non-archived) Card: one with no Cards or only archived ones keeps its Trail and
+  stored Cards, is absent from that list and its detail answers 404. Repeating a seed starts an independent
+  session; nothing is ever reseeded.
+  format (JSON objects; a missing, unknown or duplicate key, a non-finite number or a boolean for a number is
+  refused):
+    {"repos": [{"repo": "owner/name", "specialist_reviewers": [{"id", "name", "role": "required|advisory",
+     "brief"}]}], "workstreams": [{"name", "repo": "owner/name" (optional), "cards": [CARD], "trail": [ENTRY]
+     (optional)}]}
+    CARD   {"id": "t_<8-16 hex>", "phase": define|design|build|verify-code|verify-behavior|verify-formal|
+           verify-specialist, "status": triage|todo|ready|running|blocked|scheduled|review|done|archived} plus
+           optional "title", "unit", "parents" (earlier Card ids of this Workstream), "verdict" (pass|reject|
+           inconclusive, a done check only), "target" (a build Card that is running, blocked, review, done or
+           archived) and "verify" (a done build Card with a target). Archived Cards stay out of live lists.
+    TARGET {"pr_number": N} (an open Change) or {"branch": "name"} (unpublished), plus "base_branch" and the full
+           "head_sha", on the Workstream's repo; Workstreams of one repo naming the same pr_number agree on its
+           head_sha and base_branch (each Workstream's newest Build of it counts)
+    VERIFY {"code": LANE, "behavior": LANE} (standard) or {"panel": [{"vendor": "openai", "code": LANE,
+           "behavior": LANE}, {"vendor": "anthropic", ...}]} (2 to 4 distinct vendors, rigor high), plus optional
+           "specialists": [{"reviewer": "<policy id>", "id", "status", "verdict"}] naming each reviewer of the
+           repo's policy once. One spawn_verify receipt names every lane.
+    LANE   {"id", "status", "verdict"}: a new Card id (never also listed in "cards") that inherits the Build's Unit,
+           target and parent; a done lane needs pass, reject or inconclusive, any other status no verdict.
+    ENTRY  {"decision": note|approve_design|request_design_revision, "phase": define|design|build|verify, "why"}
+           plus optional "card_id" (a Card of this Workstream; a design Card for a Design decision), "result" and
+           "evidence" (an object). start_workstream and spawn_verify are generated, never entered.
+  limits: 65536 bytes of JSON, 8 Workstreams, 8 Repositories, 8 reviewers per Repository, 128 Cards in all (lanes
+  included), 32 Trail entries per Workstream, 8 parents per Card, 2 to 4 panel members, title 200, why 1000 and
+  result 80 characters, evidence 4096 bytes nested at most 4 deep; no control characters or Information Barrier
+  references in any text. No paths, home selectors or executable input are accepted. An invalid seed exits 2 with a
+  diagnostic naming the field and the rule (never its value), before anything is created.
+  authority: seeding is not owner authority. The session keeps the worker identity, ancestry and delegation fence;
+  every product policy, Card and Trail writer still refuses protected worker-origin writes (in a worker,
+  `hermes factonio specialists set <repo> <id> ... --confirm` exits 1, owner-only, even for a Repository's first
+  policy), and policy edits, countersigns and Design decisions are not served here (404, nothing changes).
+  capture: `python3 -B tools/capture_readme_media.py --serve-only --react real --port "$P" --seed "$S"` takes one
+  read-only snapshot of a short-lived seeded session's public reads, stops it, then serves the real React sidebar
+  of that snapshot at http://127.0.0.1:$P/__harness/sidebar.html?pane=480 (its Needs you items open). It never
+  serves demo data, the session credential or a path, and forwards no action: inside the page every plugin request
+  except its snapshot reads (each action and write included) answers 404, and the capture listener itself serves
+  only GET (any other HTTP method answers 501 Unsupported method).
+
+""" + render_examples() + """
+refusals: an invalid or duplicate --workstream, an invalid or repeated --seed (or one with --workstream or
+--scene), or a parent
+that is missing, untrusted, or at or inside a real Hermes home (its root above a named profile, an alias, a symlink or a
+pinned store included) exits 2 before anything is created; protected paths report `unsafe`. A failed setup (a seeded
+store not provably this run's own fresh store included) exits 1 after removing what it created. Display the header
 file's contents nowhere: it is this run's only credential.
 """
 
@@ -260,6 +321,37 @@ def admit_workstreams(names: Sequence[str], validate: Callable[[str], str]) -> l
             raise Refused(f"duplicate --workstream {name!r}")
         out.append(valid)
     return out
+
+
+def admit_seed(values: Sequence[str], workstreams: Sequence[str]) -> Any:
+    """The validated plan of the one ``--seed`` (``-``: stdin), or ``None`` without one; `Refused` (exit 2, before
+    anything is created) for a repeated seed, a seed with ``--workstream`` or an invalid seed, never echoing it."""
+    if not values:
+        return None
+    from verify_fixture_seed import MAX_SEED_BYTES, SeedError, parse_seed
+
+    if len(values) > 1 or workstreams:
+        raise Refused("--seed is given once and never with --workstream")
+    raw = sys.stdin.buffer.read(MAX_SEED_BYTES + 1) if values[0] == "-" else \
+        values[0].encode("utf-8", "surrogateescape")
+    try:
+        return parse_seed(raw, github_identity)
+    except SeedError as exc:
+        raise Refused(f"invalid --seed: {exc}") from None
+
+
+def github_identity(spec: str) -> tuple[str, str]:
+    """The canonical ``(owner/name, slug)`` of a github.com ``owner/name`` (`add_repo`'s own identity resolution);
+    ``ValueError`` for anything else (a URL, another host or a local-only name)."""
+    from factonio.foundation.validators import OWNER_REPO_RE
+    from factonio.repos.registry import resolve_add_identity
+
+    if not OWNER_REPO_RE.fullmatch(spec):
+        raise ValueError("not a GitHub owner/name")
+    full, slug, host, local_only, _ = resolve_add_identity(spec, forge="github")
+    if host is not None or local_only:
+        raise ValueError("not a github.com Repository")
+    return full, slug
 
 
 def _protected_hit(parent: Place, chain: Sequence[Identity], protected: Place) -> Optional[str]:
@@ -497,6 +589,37 @@ def seed(names: Sequence[str]) -> dict[str, str]:
     return cards
 
 
+def seed_plan(plan: Any, run: Path, owned: OwnedDir, fence: Fence) -> dict[str, list[str]]:
+    """Materialize the validated seed ``plan`` once, inside this run's own home, then prove again that every store
+    resolves there, that the session still has worker authority and that the original boards stay fenced (the seeded
+    writes never needed, and never got, owner authority). ``{workstream: Card ids in creation order}``."""
+    from verify_fixture_store import materialize
+
+    materialize(plan, owned)
+    verify_isolation(run, fence)
+    if not owned.intact():
+        raise SetupError("the run directory was replaced while seeding")
+    return {ws.name: [card.id for card in ws.cards] for ws in plan.workstreams}
+
+
+def _no_kick(*args: Any, **kwargs: Any) -> None:
+    return None
+
+
+def confine_background_io() -> Callable[[], None]:
+    """Reads may kick a forge Merge Gate refresh or the summary drainer on a daemon thread; this session is offline,
+    so in this process both kicks start nothing. Returns the undo (in-process callers restore the product's own)."""
+    from factonio import repos, summaries
+
+    saved = repos.kick_gate_refresh_if_due, summaries.kick_drainer_if_pending
+    repos.kick_gate_refresh_if_due = summaries.kick_drainer_if_pending = _no_kick
+
+    def undo() -> None:
+        repos.kick_gate_refresh_if_due, summaries.kick_drainer_if_pending = saved
+
+    return undo
+
+
 def write_header(run: Path, token: str) -> Path:
     path = run / "session.header"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -577,16 +700,8 @@ def fetch(base: str, path: str, header: Optional[str] = None, body: Optional[byt
 def check_ready(base: str, header: str, cards: Mapping[str, str],
                 plans: Optional[Mapping[str, Mapping[str, str]]] = None) -> None:
     """Readiness is real: the guard refuses a missing header, and every populated read works over the listener."""
-    plans = plans or {}
-    if fetch(base, "/status")[0] != 401:
-        raise SetupError("the session accepted a request without its header")
-    code, body = fetch(base, "/status", header)
-    if code != 200 or not (isinstance(body, dict) and body.get("ok") is True):
-        raise SetupError(f"GET /status returned {code}")
-    code, body = fetch(base, "/v2/workstreams", header)
-    listed = {w.get("workstream") for w in body.get("workstreams", [])} if code == 200 else None
-    if listed != set(cards) | set(plans):
-        raise SetupError("GET /v2/workstreams does not list exactly the seeded Workstreams")
+    _check_guard(base, header)
+    _check_listed(base, header, set(cards) | set(plans or ()))
     for ws, card in cards.items():
         problems = _read_problems(base, header, ws, card)
         if problems:
@@ -616,6 +731,24 @@ def _plan_problems(base: str, header: str, plans: Mapping[str, Mapping[str, str]
     return problems
 
 
+def _check_guard(base: str, header: str, repos: Optional[int] = None) -> None:
+    """The session refuses a request without its header and answers `/status` (``repos``: its Repository count)."""
+    if fetch(base, "/status")[0] != 401:
+        raise SetupError("the session accepted a request without its header")
+    code, body = fetch(base, "/status", header)
+    if code != 200 or not (isinstance(body, dict) and body.get("ok") is True
+                           and (repos is None or body.get("repos_count") == repos)):
+        counted = "" if repos is None else f" and the {repos} seeded Repositories"
+        raise SetupError(f"GET /status returned {code} without ok{counted}")
+
+
+def _check_listed(base: str, header: str, names: set[str]) -> None:
+    code, body = fetch(base, "/v2/workstreams", header)
+    listed = {w.get("workstream") for w in body.get("workstreams", [])} if code == 200 else None
+    if listed != names:
+        raise SetupError("GET /v2/workstreams does not list exactly the seeded Workstreams with a live Card")
+
+
 def _read_problems(base: str, header: str, ws: str, card: str) -> list[str]:
     problems = []
     code, body = fetch(base, f"/cards?workstream={ws}", header)
@@ -628,6 +761,85 @@ def _read_problems(base: str, header: str, ws: str, card: str) -> list[str]:
     if code != 200 or body.get("paused") is not False:
         problems.append(f"GET /v2/workstreams/{ws} returned {code} without paused: false")
     return problems
+
+
+def _card_facts(card: Mapping[str, Any]) -> tuple[Any, ...]:
+    """A served Card's identity, status, parents, Unit and target (with its head only on a Build: a lane's served
+    head is the one its run reported)."""
+    pr, local = card.get("pr") or {}, card.get("local_target") or {}
+    ref = pr.get("number") if pr else local.get("branch")
+    head = (pr or local).get("head_sha") if card.get("phase") == "build" else None
+    target = (ref, head) if pr or local else None
+    return (card.get("id"), card.get("status"), tuple(sorted(card.get("parents") or ())), card.get("unit"), target)
+
+
+def _planned_facts(card: Any) -> tuple[Any, ...]:
+    t = card.target
+    target = None if t is None else (t.branch or t.pr_number, t.head_sha if card.phase == "build" else None)
+    return (card.id, card.status, tuple(sorted(card.parents)), card.unit, target)
+
+
+def check_seeded(base: str, header: str, plan: Any) -> None:
+    """Readiness of a seeded session: the guard refuses a missing header, `/status` counts the seeded Repositories,
+    the board stores exactly the planned Cards (archived ones included), the Workstream list names exactly the
+    seeded Workstreams the product's own live-Workstream rule finds (a Workstream with no live Card is not listed),
+    and every Workstream's live Cards, Trail and (when listed) detail read back as planned through the listener."""
+    _check_guard(base, header, len(plan.repos))
+    live = _stored_live_workstreams(plan)
+    _check_listed(base, header, live)
+    for ws in plan.workstreams:
+        problems = _seeded_problems(base, header, ws, ws.name in live)
+        if problems:
+            raise SetupError(f"Workstream {ws.name!r} does not read back as seeded: {'; '.join(problems)}")
+    _check_inbox(base, header)
+
+
+def _stored_live_workstreams(plan: Any) -> set[str]:
+    """The seeded Workstreams `metrics.scope_workstream_ids` (the Workstream list's own scope rule) finds on this
+    run's board, read only; `SetupError` unless the board stores exactly the planned Cards with their statuses and
+    that rule names no Workstream beyond the seed."""
+    from factonio import metrics
+    from factonio.foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, open_board_ro
+
+    with open_board_ro() as conn:
+        rows = conn.execute(f"SELECT id, status, {KANBAN_WORKSTREAM_COLUMN} FROM tasks").fetchall()
+        live = set(metrics.scope_workstream_ids(conn, None))
+    planned = {(c.id, c.status, ws.name) for ws in plan.workstreams for c in ws.cards}
+    if {tuple(r) for r in rows} != planned:
+        raise SetupError("the board does not store exactly the seeded Cards and statuses")
+    if not live <= {ws.name for ws in plan.workstreams}:
+        raise SetupError("the board has a live Workstream the seed does not declare")
+    return live
+
+
+def _seeded_problems(base: str, header: str, ws: Any, listed: bool) -> list[str]:
+    problems = []
+    code, body = fetch(base, f"/cards?workstream={ws.name}", header)
+    want = sorted(_planned_facts(c) for c in ws.cards if c.status != "archived")
+    if code != 200 or sorted(_card_facts(c) for c in body.get("cards", [])) != want:
+        problems.append(f"GET /cards returned {code} without exactly its live Cards, parents, Units and targets")
+    verdicts = {c.id: c.verdict for c in ws.cards if c.verdict is not None and c.status != "archived"}
+    if code == 200 and verdicts != {c["id"]: c.get("verdict") for c in body["cards"] if c["id"] in verdicts}:
+        problems.append("GET /cards does not report the seeded verdicts")
+    code, body = fetch(base, f"/trail?workstream={ws.name}&limit=1000", header)
+    planned = ["start_workstream", *("spawn_verify" for _ in ws.rounds), *(e.decision for e in ws.trail)]
+    if code != 200 or [d.get("decision") for d in reversed(body.get("decisions", []))] != planned:
+        problems.append(f"GET /trail returned {code} without exactly its seeded decisions in order")
+    code, body = fetch(base, f"/v2/workstreams/{ws.name}", header)
+    if listed and (code != 200 or body.get("paused") is not False):
+        problems.append(f"GET /v2/workstreams/{ws.name} returned {code} without paused: false")
+    elif not listed and code != 404:  # the detail serves only a live Workstream
+        problems.append(f"GET /v2/workstreams/{ws.name} returned {code} for a Workstream with no live Card")
+    return problems
+
+
+def _check_inbox(base: str, header: str) -> None:
+    code, body = fetch(base, "/v2/inbox?scope=global", header)
+    if code != 200 or not isinstance(body.get("items"), list):
+        raise SetupError(f"GET /v2/inbox returned {code}")
+    for item in body["items"]:
+        if fetch(base, f"/v2/inbox/{item.get('id')}", header)[0] != 200:
+            raise SetupError("an open Inbox item does not read back")
 
 
 # Signals that arrived while allocation was in flight (None: not deferring): raised once cleanup is owned.
@@ -674,22 +886,29 @@ def gather_facts(args: argparse.Namespace, env: Mapping[str, str]) -> tuple[Pare
     return parent, protected, fence, list(args.workstream or [])
 
 
-def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence, scene: Optional[str] = None) -> int:
+def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence, plan: Any = None,
+          scene: Optional[str] = None) -> int:
+    """Set up, prove and serve one session: the Workstreams ``names`` plus ``scene``, or the validated seed ``plan``."""
     before = {t.ident for t in threading.enumerate() if t.ident is not None}
     listener: Optional[Listener] = None
+    undo: Callable[[], None] = _no_kick
     try:
         _make_dirs(run)
         os.chdir(run)
         tempfile.tempdir = None
         verify_isolation(run, fence)
-        cards = seed(names)
+        cards: Any = seed(names) if plan is None else seed_plan(plan, run, owned, fence)
         plans = seed_plan_review(run) if scene == PLAN_SCENE else {}
+        undo = confine_background_io()
         token = secrets.token_urlsafe(32)
         header_file = write_header(run, token)
         listener = Listener(token)
         listener.start()
         base = f"http://127.0.0.1:{listener.port}{API_PREFIX}"
-        check_ready(base, f"Authorization: Bearer {token}", cards, plans)
+        if plan is None:
+            check_ready(base, f"Authorization: Bearer {token}", cards, plans)
+        else:
+            check_seeded(base, f"Authorization: Bearer {token}", plan)
         if not owned.intact():
             raise SetupError("the run directory was replaced during setup")
         record: dict[str, Any] = {"home": str(run / "hermes"), "base_url": base, "header_file": str(header_file),
@@ -706,6 +925,7 @@ def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence, scene:
         if listener is not None:
             listener.stop()
         _join_new_threads(before)
+        undo()
         os.chdir("/")
 
 
@@ -718,13 +938,15 @@ def run(args: argparse.Namespace) -> int:
     planned = Path(parent.place.resolved) / name
     os.environ.clear()
     os.environ.update(isolated_env(original, planned, protected, fence))
-    for path in (str(PLUGIN_ROOT), str(PLUGIN_ROOT / "src")):
+    for path in (str(PLUGIN_ROOT), str(PLUGIN_ROOT / "src"), str(TOOLS_DIR)):
         sys.path.insert(0, path)
     from factonio.foundation.validators import validate_workstream_slug
 
-    names = admit_workstreams(requested, validate_workstream_slug)
-    if args.scene == PLAN_SCENE and set(names) & set(PLAN_WORKSTREAMS):
-        raise Refused(f"duplicate --workstream: {', '.join(PLAN_WORKSTREAMS)} belong to --scene {PLAN_SCENE}")
+    plan = admit_seed(args.seed or [], requested)
+    names = admit_workstreams(requested, validate_workstream_slug) if plan is None else []
+    if args.scene == PLAN_SCENE and (plan is not None or set(names) & set(PLAN_WORKSTREAMS)):
+        raise Refused(f"--scene {PLAN_SCENE} is never combined with --seed or a duplicate --workstream: "
+                      f"{', '.join(PLAN_WORKSTREAMS)} belong to --scene {PLAN_SCENE}")
     admit_parent(parent, protected, fence)
     _hold_signals()  # a handled signal before `owned` exists and its cleanup is armed would leak the directory
     try:
@@ -734,7 +956,7 @@ def run(args: argparse.Namespace) -> int:
         raise
     try:
         _release_signals()
-        return serve(planned, owned, names, fence, args.scene)
+        return serve(planned, owned, names, fence, plan, args.scene)
     finally:
         _ignore_signals()
         owned.remove()
@@ -748,6 +970,9 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
                         help=f"seed this Workstream (repeatable; default: {DEFAULT_WORKSTREAM})")
     parser.add_argument("--scene", choices=(PLAN_SCENE,),
                         help=f"also seed the {PLAN_SCENE} scene: {', '.join(PLAN_WORKSTREAMS)} (see below)")
+    parser.add_argument("--seed", action="append", metavar="JSON",
+                        help="start from this declarative seed instead of the default Workstream (once; `-` reads it "
+                             "from stdin; never with --workstream): see the seed format below")
     parser.add_argument("--parent", metavar="DIR",
                         help="existing safe directory for this run's new unique directory "
                              "(default: the user's ~/.cache, else the user's home)")
