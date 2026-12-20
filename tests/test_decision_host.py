@@ -14,7 +14,9 @@ import inspect
 import io
 import json
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import types
 import unittest
@@ -583,6 +585,48 @@ class TestAuthorityChat(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", policy)
         self.assertNotIn(probe["id"], page.text, "the page embeds no probe data")
         self.assertNotIn("innerHTML", script)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the sheet script")
+    def test_authority_sheet_reports_an_unknown_outcome_when_the_lost_answer_cannot_be_read_back(self):
+        from dashboard.decision_host_sheet import SHEET_SCRIPT
+        statuses = {after: run_sheet(SHEET_SCRIPT, after) for after in ("unreadable", "open", "recorded")}
+        self.assertTrue(statuses["unreadable"].startswith("Outcome unknown: the request did not complete."),
+                        statuses)
+        self.assertTrue(statuses["open"].startswith("Not recorded: the request did not complete."), statuses)
+        self.assertTrue(statuses["recorded"].startswith("Recorded: confirm (receipt d_000000000009)"), statuses)
+
+
+# Runs the sheet script under node with a minimal DOM: the first read serves an open probe, the POST of the first
+# choice loses its answer, and the recovery read is ``AFTER`` (unreadable, still open, or recorded).
+_SHEET_HARNESS = r"""
+const AFTER = process.argv[1];
+const el = () => ({ textContent: "", kids: [], replaceChildren() { this.kids = []; }, append(b) { this.kids.push(b); },
+                    querySelectorAll() { return this.kids; }, addEventListener(t, f) { this.click = f; } });
+const ids = { status: el(), choices: el(), question: el(), effect: el(), meta: el() };
+globalThis.document = { getElementById: (id) => ids[id], createElement: () => el() };
+globalThis.location = { pathname: "/api/plugins/factonio/v2/decision-host/probes/d_000000000001" };
+const probe = { id: "d_000000000001", version: "1", state: "open", question: "q", effect: "e", expires_at: "x",
+                terms_digest: "0".repeat(64), choices: [{ id: "confirm", label: "Confirm", intent: "i" }],
+                receipt: null, continuation: "not_started", summary: null };
+let reads = 0;
+globalThis.fetch = async (url, opts) => {
+  if (opts && opts.method === "POST") throw new Error("connection lost");
+  reads += 1;
+  if (reads > 1 && AFTER === "unreadable") throw new Error("offline");
+  const receipt = reads > 1 && AFTER === "recorded"
+    ? { id: "d_000000000009", choice: "confirm", surface: "mobile" } : null;
+  const request = receipt ? { ...probe, state: "decided", choices: [], receipt, continuation: "accepted" } : probe;
+  return { ok: true, status: 200, json: async () => ({ request }) };
+};
+eval(SCRIPT);
+setTimeout(() => { ids.choices.kids[0].click(); setTimeout(() => process.stdout.write(ids.status.textContent), 50); }, 50);
+"""
+
+
+def run_sheet(script: str, after: str) -> str:
+    code = _SHEET_HARNESS.replace("eval(SCRIPT);", f"eval({json.dumps(script)});")
+    done = subprocess.run(["node", "-e", code, after], capture_output=True, text=True, timeout=30, check=True)
+    return done.stdout
 
 
 class TestAuthorityCli(unittest.TestCase):
