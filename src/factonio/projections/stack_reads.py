@@ -31,7 +31,7 @@ def _key(target: Mapping[str, Any]) -> tuple[str, Any]:
 
 def gather(by_ws: Mapping[Any, Sequence[Mapping[str, Any]]], result: Mapping[str, Any],
            own: Mapping[str, Sequence[Mapping[str, Any]]], registry: Mapping[str, Any]
-           ) -> tuple[dict[str, Targets], dict[str, list[dict[str, Any]]], dict[str, tuple[dict[str, Any], ...]]]:
+           ) -> tuple[dict[str, Targets], dict[str, list[Mapping[str, Any]]], dict[str, tuple[dict[str, Any], ...]]]:
     """``(stack targets, their gate observations, extra read targets)`` per Workstream of ``by_ws`` (its cards):
     ``own`` holds each Workstream's `change_gate_targets` (whose heads pin a parent's deadline), ``result`` the
     `metrics.thread_cards` read (its ``change_gates``)."""
