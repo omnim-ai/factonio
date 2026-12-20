@@ -22,6 +22,7 @@ from ..foundation.validators import (
     require_clean_str,
     validate_change_id,
     validate_default_branch,
+    validate_forge_host,
     validate_full_sha,
     validate_repo_path,
 )
@@ -100,8 +101,10 @@ def build_countersign_evidence(
     verdicts: Any,
     panel_consensus: Any,
     live_state: Any,
+    host: Any = None,
 ) -> dict[str, Any]:
     """The ``countersign_rejection`` evidence object; ``ValueError`` on any wrong type or grammar (never coerced).
+    A self-hosted forge ``host`` (``None``: the forge's default host, or the local forge) is recorded when set.
 
     ``change_id`` is typed as for specialist evidence: an ``int`` names a numbered Change, a ``str`` a branch (an
     unpublished branch on any forge). ``verify_card_ids`` (sorted, unique, at most `MAX_COUNTERSIGN_CARD_IDS`) and
@@ -128,7 +131,21 @@ def build_countersign_evidence(
         "verdicts": _verdicts(verdicts, cards),
         "panel_consensus": consensus,
         "live_state": _choice(live_state, COUNTERSIGN_LIVE_STATES, "live_state", optional=True),
+        **({} if host is None else {"host": validate_forge_host(host)}),
     }
+
+
+def branch_decision_pins(*, forge: str, host: Optional[str], base_branch: Optional[str]) -> dict[str, Any]:
+    """The evidence a branch countersign carries for the Repository registration that signed it (its ``forge`` and
+    self-hosted ``host``, ``None`` on the default host) and its verified ``base_branch``. Signing (existing coverage,
+    replay) and every gate honouring a branch decision compare exactly these (`evidence_pinned`)."""
+    return {"forge": forge, "host": host, "base_branch": base_branch}
+
+
+def evidence_pinned(row: Mapping[str, Any], pinned: Mapping[str, Any]) -> bool:
+    """Whether ``row``'s evidence equals ``pinned`` on each of its keys (an absent key reads as ``None``)."""
+    ev = row.get("evidence")
+    return isinstance(ev, Mapping) and all(ev.get(k) == v for k, v in pinned.items())
 
 
 def _same_change(stored: Any, wanted: Any) -> bool:
@@ -340,13 +357,14 @@ def specialist_countersign_rows(conn: sqlite3.Connection, repo: Any, change_id: 
 
 def covering_countersign_id(
     conn: sqlite3.Connection, *, repo: Any, change_id: Any, head_sha: Any, failing_card_ids: Iterable[Any],
-    panel_id: Any,
+    panel_id: Any, pinned: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
-    """Id of the newest active countersign that `countersign_covers` the target, read on the caller's ``conn`` (e.g.
-    inside the write transaction that would otherwise append one)."""
+    """Id of the newest active countersign that `countersign_covers` the target and is `evidence_pinned` to
+    ``pinned``, read on the caller's ``conn`` (e.g. inside the write transaction that would otherwise append one)."""
     for row in _change_rows(conn, _FIND_SQL, (COUNTERSIGN_DECISION,), repo, change_id):
-        if countersign_covers(row, repo=repo, change_id=change_id, head_sha=head_sha, failing_card_ids=failing_card_ids,
-                              panel_id=panel_id):
+        if evidence_pinned(row, pinned or {}) and countersign_covers(
+                row, repo=repo, change_id=change_id, head_sha=head_sha, failing_card_ids=failing_card_ids,
+                panel_id=panel_id):
             return str(row["id"])
     return None
 

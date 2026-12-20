@@ -55,6 +55,16 @@ class TestCountersignCore(unittest.TestCase):
         self.assertEqual(local["change_id"], "feat/x")
         branch = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "change_id": "feat/x"})
         self.assertEqual((branch["forge"], branch["change_id"]), ("github", "feat/x"))
+        self.assertNotIn("host", branch)
+        ghe = cs.build_countersign_evidence(**{**_CS_EVIDENCE, "change_id": "feat/x", "host": "ghe.example.com"})
+        self.assertEqual(ghe["host"], "ghe.example.com")
+        pins = cs.branch_decision_pins(forge="github", host=None, base_branch="main")
+        self.assertTrue(cs.evidence_pinned({"evidence": branch}, pins))
+        for other in ({"host": "ghe.example.com"}, {"forge": "gitlab"}, {"base_branch": "release"}):
+            with self.subTest(pins=other):
+                self.assertFalse(cs.evidence_pinned({"evidence": branch}, {**pins, **other}))
+        self.assertFalse(cs.evidence_pinned({"evidence": ghe}, pins))
+        self.assertFalse(cs.evidence_pinned({"evidence": None}, pins))
         self.assertEqual(cs.COUNTERSIGN_ACTORS, ("cli", "human"))
         self.assertIn(cs.COUNTERSIGN_DECISION, trail.RESERVED_SYSTEM_DECISIONS)
         bad = [
@@ -75,6 +85,7 @@ class TestCountersignCore(unittest.TestCase):
             {"panel_consensus": "reject"}, {"panel_id": "vp_abc"}, {"panel_id": "vp_abc", "panel_consensus": "pass"},
             {"panel_id": "", "panel_consensus": "reject"}, {"panel_id": "/srv/x", "panel_consensus": "reject"},
             {"live_state": "closed"}, {"live_state": ""},
+            {"host": ""}, {"host": "ghe example.com"}, {"host": 7}, {"host": "ghe.example.com\x00"},
         ]
         for change in bad:
             with self.subTest(change=change), self.assertRaises(ValueError):

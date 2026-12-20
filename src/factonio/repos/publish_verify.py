@@ -26,7 +26,9 @@ from ..foundation.store_kanban import (
 from ..trail import find_active_spawn_verify, journey_acceptances, query_decisions_by_name_safe
 from ..trail.countersign import (
     COUNTERSIGN_VERDICTS,
+    branch_decision_pins,
     countersign_covers,
+    evidence_pinned,
     find_countersigns,
     latest_mechanical_verify_receipts,
     mechanical_verify_rows,
@@ -45,6 +47,7 @@ from ..verification.panel import (
     verdict_bucket,
 )
 from ..verification.formal import validate_mechanical_verify_receipt
+from ..verification.deferred_criteria import superseded_card_ids
 from ..harness.journey_receipt import (
     acceptance_receipt_errors, claims_acceptance, is_journey_receipt, journey_receipt_errors, receipt_base_ref,
 )
@@ -531,7 +534,7 @@ def countersign_acceptance(
         head = row["evidence"].get("head_sha")
         if outcome.round_head_sha is not None and _recorded_head(head) != outcome.round_head_sha:
             continue
-        if any(row["evidence"].get(k) != v for k, v in (pinned or {}).items()):
+        if not evidence_pinned(row, pinned or {}):
             continue
         if countersign_covers(row, repo=full_repo, change_id=change_id, head_sha=head,
                               failing_card_ids=outcome.failing_card_ids, panel_id=outcome.panel_id) \
@@ -610,18 +613,21 @@ def verify_gate(
 
 
 def branch_countersign_gate(
-    full_repo: str, forge: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
+    full_repo: str, forge: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str], *,
+    host: Optional[str],
 ) -> tuple[Optional[str], VerifyOutcome]:
     """``(countersign id, outcome)`` of an unpublished or local-forge branch's local verification at exactly ``sha``
-    against ``target_base``: the outcome's refusal stands unless an active owner countersign of that registered
-    ``forge``, branch, base and head covers exactly its rejected / inconclusive failing set (no patch continuity; a
-    Mechanical Verification hold, an incomplete round or an unreadable store never is)."""
+    against ``target_base``: the outcome's refusal stands unless an active owner countersign of that registration
+    (``forge`` and self-hosted ``host``: `branch_decision_pins`), branch, base and head covers its whole current
+    rejected / inconclusive failing set (no patch continuity; a Mechanical Verification hold, an incomplete round or
+    an unreadable store never is)."""
     outcome = local_verify_outcome(full_repo, branch, sha, target_base, workstream)
     if outcome.refusal is None:
         return None, outcome
     bind = head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=target_base)
+    pinned = branch_decision_pins(forge=forge, host=host, base_branch=target_base)
     return countersign_acceptance(outcome, full_repo=full_repo, change_id=branch, live_head=sha, bind=bind,
-                                  pinned={"forge": forge, "base_branch": target_base}), outcome
+                                  pinned=pinned), outcome
 
 
 def local_verification_refusal(
@@ -639,38 +645,61 @@ def local_verification_refusal(
 
 
 def _local_failing_outcome(refusal: str, status: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]],
+                           runs: Mapping[Any, Sequence[Mapping[str, Any]]],
                            mechanical_checks_pass: Callable[[set[str]], bool]) -> VerifyOutcome:
-    """The countersignable failing set of a local branch's refused verification: a standard round whose cards are all
-    ``done`` passes or ``reject`` / ``inconclusive`` (the ``blockers``) with a Code Check and either a Behavior Check
-    card or passing Mechanical Checks standing in for it (``mechanical_checks_pass`` over the Code Check card ids), or
-    a panel whose rostered consensus is ``reject`` / ``inconclusive`` with every lane done; anything else carries none."""
+    """The countersignable failing set of a local branch's refused verification, over its current cards (never a
+    superseded deferral: `_superseded_lanes`): every lane ``done`` and every current standard card a ``pass`` or a
+    failing ``reject`` / ``inconclusive``. A standard round also needs a Code Check and either a Behavior Check card or
+    passing Mechanical Checks standing in for it (``mechanical_checks_pass`` over the Code Check card ids); a panel
+    round (`_local_panel_outcome`) carries its failing panel together with every failing standard card. Anything else
+    carries none."""
     lanes = [lane for lane in status.get("lanes") or [] if isinstance(lane, Mapping)]
     by_id = {str(t.get("id")): t for t in tasks}
     if status.get("consensus") not in COUNTERSIGN_VERDICTS or not lanes or any(
             lane.get("status") != "done" for lane in lanes):
         return VerifyOutcome(refusal)
-    if status.get("mode") == "panel":
-        return _local_panel_outcome(refusal, status, lanes, by_id)
-    standard = [lane for lane in lanes if not lane.get("panel_id")]
+    superseded = _superseded_lanes(status, lanes, by_id, runs)
+    standard = [lane for lane in lanes if not lane.get("panel_id") and str(lane["task_id"]) not in superseded]
     buckets = {str(lane["task_id"]): verdict_bucket(lane.get("verdict")) for lane in standard}
-    code_ids = {str(lane["task_id"]) for lane in standard if lane.get("phase") == "verify-code"}
-    behavior = any(lane.get("phase") == "verify-behavior" for lane in standard)
-    if not code_ids or any(b not in ("pass", *COUNTERSIGN_VERDICTS) for b in buckets.values()) \
-            or not (behavior or mechanical_checks_pass(code_ids)):
+    if any(b not in ("pass", *COUNTERSIGN_VERDICTS) for b in buckets.values()):
         return VerifyOutcome(refusal)
     failing = {card: str(b) for card, b in buckets.items() if b in COUNTERSIGN_VERDICTS}
+    if status.get("mode") == "panel":
+        return _local_panel_outcome(refusal, status, lanes, by_id, failing)
+    code_ids = {str(lane["task_id"]) for lane in standard if lane.get("phase") == "verify-code"}
+    behavior = any(lane.get("phase") == "verify-behavior" for lane in standard)
+    if not code_ids or not (behavior or mechanical_checks_pass(code_ids)):
+        return VerifyOutcome(refusal)
     return VerifyOutcome(refusal, verdicts=failing, workstreams=_card_workstreams(by_id, list(failing)))
 
 
+def _superseded_lanes(status: Mapping[str, Any], lanes: Sequence[Mapping[str, Any]],
+                      by_id: Mapping[str, Mapping[str, Any]],
+                      runs: Mapping[Any, Sequence[Mapping[str, Any]]]) -> frozenset[str]:
+    """`superseded_card_ids` over the lane facts `local_branch_verification_status` reads (its one verified base,
+    each card's ``created_at`` and latest run metadata), so both judge the same current cards."""
+    def facts(lane: Mapping[str, Any]) -> dict[str, Any]:
+        card_runs = runs.get(lane["task_id"]) or [{}]
+        return {**lane, "base": status.get("base_branch"), "created_at": by_id.get(str(lane["task_id"]), {}).get(
+            "created_at"), "metadata": parse_json_dict(card_runs[-1].get("metadata"))}
+
+    return superseded_card_ids([facts(lane) for lane in lanes])
+
+
 def _local_panel_outcome(refusal: str, status: Mapping[str, Any], lanes: list[Mapping[str, Any]],
-                         by_id: Mapping[str, Mapping[str, Any]]) -> VerifyOutcome:
+                         by_id: Mapping[str, Mapping[str, Any]], failing: Mapping[str, str]) -> VerifyOutcome:
+    """The rejected / inconclusive panel with every ``failing`` standard card of the same target: only a known roster
+    whose every lane is present and returned a verdict proves the consensus."""
     panel_id = str(status.get("panel_id") or "")
-    members = [str(lane["task_id"]) for lane in lanes if panel_id and lane.get("panel_id") == panel_id]
-    workstreams = _card_workstreams(by_id, members)
+    members = [lane for lane in lanes if panel_id and lane.get("panel_id") == panel_id]
+    member_ids = [str(lane["task_id"]) for lane in members]
+    workstreams = _card_workstreams(by_id, member_ids)
     roster = expected_panel_lane_ids(panel_id, [{"workstream": ws} for ws in workstreams]) if members else None
-    if roster is None or not set(roster) <= set(members):
-        return VerifyOutcome(refusal)  # an unknown roster or a missing lane never proves the consensus
-    return VerifyOutcome(refusal, panel_id=panel_id, panel_consensus=str(status["consensus"]), workstreams=workstreams,
+    if roster is None or not set(roster) <= set(member_ids) \
+            or any(verdict_bucket(lane.get("verdict")) is None for lane in members):
+        return VerifyOutcome(refusal)
+    return VerifyOutcome(refusal, verdicts=dict(failing), panel_id=panel_id, panel_consensus=str(status["consensus"]),
+                         workstreams=_card_workstreams(by_id, [*member_ids, *failing]),
                          panel_round=str(status["consensus"]))
 
 
@@ -719,7 +748,7 @@ def local_verify_outcome(
         return _local_mechanical_checks_pass(code_ids, branch=branch, base_branch=target_base, sha=sha,
                                             workstream=workstream)
 
-    outcome = replace(_local_failing_outcome(refusal, status, tasks, mechanical), round_head_sha=sha)
+    outcome = replace(_local_failing_outcome(refusal, status, tasks, runs, mechanical), round_head_sha=sha)
     refs = _receipt_refs({} if row is None else row["evidence"], [runs.get(card, []) for card in sorted(lane_ids)])
     return replace(_mechanical_verify_hold(outcome, full_repo, branch, live_head=sha, base_branch=target_base,
                                            refs=refs, workstreams=(workstream or "", *outcome.workstreams)),

@@ -644,7 +644,7 @@ def _local_gate(full_repo: str, branch: str, sha: str, base: Optional[str],
     journey = journey_receipt_refusal(full_repo, branch, [sha], base, entry_checkout(get_repo(full_repo)))
     if journey is not None:
         return None, VerifyOutcome(journey)
-    return branch_countersign_gate(full_repo, "local", branch, sha, base, workstream)
+    return branch_countersign_gate(full_repo, "local", branch, sha, base, workstream, host=None)
 
 
 def _local_refusal(full_repo: str, branch: str, sha: str, base: Optional[str],

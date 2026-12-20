@@ -36,6 +36,7 @@ from ..trail.countersign import (
     COUNTERSIGN_DECISION,
     MAX_COUNTERSIGN_CARD_IDS,
     SPECIALIST_COUNTERSIGN_DECISION,
+    branch_decision_pins,
     build_countersign_evidence,
     countersign_covers,
     countersign_landed,
@@ -63,7 +64,8 @@ from .specialist_gate import SpecialistStoreUnavailableError, countersign_expect
 _T = TypeVar("_T")
 _REVISION_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 # The caller's request inside the evidence: an idempotency key's fingerprint never covers the round's verdicts or the
-# forge's mutable ``live_state``, so the same request replays across an ``open`` -> ``merged`` transition.
+# forge's mutable ``live_state``, so the same request replays across an ``open`` -> ``merged`` transition. A branch
+# request also covers its registration and verified base (`_branch_pins`).
 _REQUEST_EVIDENCE_KEYS = ("schema_version", "repo", "forge", "change_id", "head_sha", "verify_card_ids", "panel_id")
 
 COUNTERSIGN_OWNER_ONLY_ERROR = (
@@ -310,6 +312,14 @@ def _base_branch(state: Any) -> Optional[str]:
         return None
 
 
+def _branch_pins(cid: Any, evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """A branch decision's registration and verified base (`branch_decision_pins`), which its existing coverage and
+    replay compare exactly as every gate honouring it does; none for a numbered Change."""
+    if not isinstance(cid, str):
+        return {}
+    return branch_decision_pins(forge=evidence["forge"], host=evidence.get("host"), base_branch=evidence["base_branch"])
+
+
 def countersign_change(
     repo: Any, change_id: Any, *, expected_head_sha: Any, verify_card_ids: Sequence[Any] = (), panel_id: Any = None,
     why: Any, actor: Any, workstream: Any = None, idempotency_key: Any = None,
@@ -346,15 +356,16 @@ def countersign_change(
     evidence = build_countersign_evidence(
         repo=full_repo, forge=forge, change_id=cid, head_sha=sha, base_branch=_base_branch(state),
         verify_card_ids=cards, panel_id=panel, verdicts=dict(outcome.verdicts),
-        panel_consensus=outcome.panel_consensus, live_state=live)
+        panel_consensus=outcome.panel_consensus, live_state=live, host=repo_identity(entry).host)
+    pins = _branch_pins(cid, evidence)
     row, status = _write(
         {"workstream": ws, "repo_slug": str(entry.get("slug") or ""), "phase": "merge",
          "card_id": cards[0] if cards else "", "actor": who, "why": why_text, "evidence": evidence,
          "result": "countersigned", "idempotency_key": key},
         _expected(outcome),
         existing=lambda conn: covering_countersign_id(conn, repo=full_repo, change_id=cid, head_sha=sha,
-                                                      failing_card_ids=cards, panel_id=panel),
-        request_evidence={k: evidence[k] for k in _REQUEST_EVIDENCE_KEYS})
+                                                      failing_card_ids=cards, panel_id=panel, pinned=pins),
+        request_evidence={k: evidence.get(k) for k in (*_REQUEST_EVIDENCE_KEYS, *pins)})
     reconciled = None
     if live == "merged":
         reconciled = _reconcile(entry, cid, sha, state, row, who, lambda r: countersign_covers(

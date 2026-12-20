@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
 
 from ..config.config import get_repo, single_line
 from ..foundation.git_cli import git_err
-from ..foundation.ports import ChangeCreatedError, CreateChangeReq
+from ..foundation.ports import ChangeCreatedError, CreateChangeReq, RepoIdentity
 from ..foundation.validators import (
     normalize_repo,
     validate_branch_field,
@@ -223,11 +223,12 @@ def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Opt
     return None
 
 
-def _countersigned(result: dict[str, Any], forge: str, refusal: str, *, full_repo: str, branch: str, sha: str,
-                   target_base: str, workstream: Optional[str]) -> bool:
-    """Whether an active owner countersign (`branch_countersign_gate`) accepts exactly the local verification
-    ``refusal`` just read (a different second read never lifts it); records its id in ``result``."""
-    accepted, outcome = branch_countersign_gate(full_repo, forge, branch, sha, target_base, workstream)
+def _countersigned(result: dict[str, Any], identity: RepoIdentity, refusal: str, *, full_repo: str, branch: str,
+                   sha: str, target_base: str, workstream: Optional[str]) -> bool:
+    """Whether an active owner countersign of this registration (`branch_countersign_gate`) accepts exactly the local
+    verification ``refusal`` just read (a different second read never lifts it); records its id in ``result``."""
+    accepted, outcome = branch_countersign_gate(full_repo, identity.forge, branch, sha, target_base, workstream,
+                                                host=identity.host)
     if accepted is None or outcome.refusal != refusal:
         return False
     result["countersign_decision_id"] = accepted
@@ -235,8 +236,8 @@ def _countersigned(result: dict[str, Any], forge: str, refusal: str, *, full_rep
 
 
 def _publish_authorization_refusal(
-    finish: _Finish, result: dict[str, Any], *, full_repo: str, forge: str, branch: str, sha: str, target_base: str,
-    workstream: Optional[str], consent: dict[str, Any],
+    finish: _Finish, result: dict[str, Any], *, full_repo: str, identity: RepoIdentity, branch: str, sha: str,
+    target_base: str, workstream: Optional[str], consent: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
     """Refuse unless `publish_authorization` allows: the exact ``(repo, branch, head_sha)`` passed local verification
     against ``target_base`` (or an active owner countersign covers its exact failing set: `_countersigned`) and the
@@ -244,7 +245,7 @@ def _publish_authorization_refusal(
     refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
     result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
                                                           "base_branch")}
-    if refusal is not None and _countersigned(result, forge, refusal, full_repo=full_repo, branch=branch, sha=sha,
+    if refusal is not None and _countersigned(result, identity, refusal, full_repo=full_repo, branch=branch, sha=sha,
                                               target_base=target_base, workstream=workstream):
         refusal = None
     review = specialist_review(full_repo, {"branch": branch}, live_head=result.get("head_sha"), target_base=target_base,
@@ -650,7 +651,7 @@ def publish_pr(
     stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha, consent)
     if stop is not None:
         return stop
-    stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, forge=repo_forge_id(entry),
+    stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, identity=repo_identity(entry),
                                           branch=clean_branch, sha=sha, target_base=target_base,
                                           workstream=workstream, consent=consent)
     if stop is not None:
