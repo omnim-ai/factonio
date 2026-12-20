@@ -11,14 +11,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import UNIT_SLUG_RE
 from ..foundation.vocabulary import contains_holdout_reference, format_change_ref
 from ..metrics.workstream_summary import norm_phase
-from ..trail.gate_snapshots import gate_snapshot_ttl_s
+from ..trail import is_gate_snapshot_due
 from ..verification.rounds import card_age_key
-from .workstream_units import epoch_ms
 
 Card = Mapping[str, Any]
 
@@ -303,11 +303,11 @@ def _observation(target: Mapping[str, Any], gates: Sequence[Mapping[str, Any]]) 
 def stack_candidates(served: Sequence[Mapping[str, Any]], unit_rows: Sequence[Mapping[str, Any]],
                      rounds: Sequence[Sequence[Sequence[Card]]], targets: Mapping[str, Mapping[str, Any]],
                      gates: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Clock-free ``{reason, checked_ms, due_ms, change}`` by served key of each Queued Unit whose served reason is
+    """Clock-free ``{reason, observation, head_sha, change}`` by served key of each Queued Unit whose served reason is
     ``verify_not_started`` and whose newest round's Build (also its latest Build: a tie gives nothing) carries a
     stack parent target (`card_repos.stack_parent_targets`) with one `_observation`: ``reason`` is the
     ``stack_parent`` reason (``parent.unit_key`` the one other served Unit owning that Change, else ``None``; several:
-    nothing), ``due_ms`` the gate observation's refresh deadline (`gate_snapshot_ttl_s`), ``change`` the lowercase
+    nothing), ``observation`` what the gate observation's refresh deadline reads, ``change`` the lowercase
     ``(repo, number)`` a landing vetoes. `stack_at` adds the clock and the landing veto at read time."""
     found = (_candidate(i, served, unit_rows, rounds[i], targets, gates) for i in range(len(served)))
     return {served[i]["key"]: c for i, c in enumerate(found) if c is not None}
@@ -325,25 +325,29 @@ def _candidate(i: int, served: Sequence[Mapping[str, Any]], unit_rows: Sequence[
     snap = _observation(target, gates) if target is not None else None
     if target is None or snap is None:
         return None
-    parents, checked = _parent_unit(i, target, unit_rows), epoch_ms(snap.get("checked_at"))
+    parents = _parent_unit(i, target, unit_rows)
     ref, url = format_change_ref(target["forge"], target["change_id"]), target.get("url")
-    if parents is None or len(parents) > 1 or checked is None or ref is None or not isinstance(url, str):
+    if parents is None or len(parents) > 1 or ref is None or not isinstance(url, str):
         return None
     parent = {"ref": ref, "url": url, "unit_key": served[parents[0]]["key"] if parents else None}
+    raw_ci = snap.get("ci")
+    ci = {k: raw_ci.get(k) for k in ("checks_passed", "checks_failed", "checks_pending")} \
+        if isinstance(raw_ci, Mapping) else {}  # what its deadline reads
+    deadline = {**{k: snap.get(k) for k in ("ok", "checked_at", "head_sha", "has_required_checks")}, "ci": ci}
     return {"reason": {"kind": "stack_parent", "sentence": STACK_PARENT.format(ref=ref), "on": [], "parent": parent},
-            "checked_ms": checked, "due_ms": checked + 1000 * gate_snapshot_ttl_s(snap, target["head_sha"]),
-            "change": [str(target["repo"]).lower(), target["change_id"]]}
+            "observation": deadline, "head_sha": target["head_sha"], "change": [str(target["repo"]).lower(), target["change_id"]]}
 
 
 def stack_at(candidates: Any, now_ms: int, landed: Optional[frozenset[tuple[str, int]]]) -> dict[str, dict[str, Any]]:
-    """The ``stack_parent`` reason of each `stack_candidates` entry still proven at ``now_ms``: its observation is
-    neither future-dated nor due (`trail.is_gate_snapshot_due`'s deadline) and ``landed`` (the governing landings
-    read for this request; ``None``: unreadable) does not settle its Change. A view that predates the candidates
-    serves none."""
+    """The ``stack_parent`` reason of each `stack_candidates` entry still proven at ``now_ms`` (UTC epoch ms): its
+    observation is neither future-dated nor due (`trail.is_gate_snapshot_due`, pinned to the parent's head when
+    known) and ``landed`` (the governing landings read for this request; ``None``: unreadable) does not settle its
+    Change. A view that predates the candidates serves none."""
     if landed is None or not isinstance(candidates, Mapping):
         return {}
-    return {key: c["reason"] for key, c in candidates.items()
-            if c["checked_ms"] <= now_ms < c["due_ms"] and tuple(c["change"]) not in landed}
+    now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
+    return {key: c["reason"] for key, c in candidates.items() if tuple(c["change"]) not in landed
+            and not is_gate_snapshot_due(c["observation"], now, head_sha=c["head_sha"])}
 
 
 def apply_stack(payload: Mapping[str, Any], reasons: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:

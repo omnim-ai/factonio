@@ -803,11 +803,17 @@ class TestStackParentContract(unittest.TestCase):
                 schemas._check_dependencies(None, units)
 
     def test_stack_parent_clock_and_landing_veto(self):
-        cand = {"u": {"reason": {"kind": "stack_parent"}, "checked_ms": 10, "due_ms": 20, "change": ["acme/a", 7]}}
-        self.assertEqual(deps.stack_at(cand, 10, frozenset()), {"u": {"kind": "stack_parent"}})
-        for now, landed in ((9, frozenset()), (20, frozenset()), (15, frozenset({("acme/a", 7)})), (15, None)):
+        from factonio.trail.gate_snapshots import PENDING_TTL_S
+
+        seen = {"ok": True, "checked_at": "2026-12-20T00:00:10Z", "head_sha": None, "has_required_checks": None, "ci": {}}
+        at = 1_797_724_810_000  # seen["checked_at"] in UTC epoch ms
+        cand = {"u": {"reason": {"kind": "stack_parent"}, "observation": seen, "head_sha": None, "change": ["acme/a", 7]}}
+        self.assertEqual(deps.stack_at(cand, at, frozenset()), {"u": {"kind": "stack_parent"}})
+        self.assertEqual(deps.stack_at(cand, at + PENDING_TTL_S * 1000 - 1, frozenset()), {"u": {"kind": "stack_parent"}})
+        for now, landed in ((at - 1, frozenset()), (at + PENDING_TTL_S * 1000, frozenset()), (at, frozenset({("acme/a", 7)})), (at, None)):
             self.assertEqual(deps.stack_at(cand, now, landed), {}, (now, landed))
-        self.assertEqual(deps.stack_at(None, 15, frozenset()), {})
+        self.assertEqual(deps.stack_at({"u": {**cand["u"], "observation": {**seen, "checked_at": None}}}, at, frozenset()), {})
+        self.assertEqual(deps.stack_at(None, at, frozenset()), {})
         payload = {"units": [{"key": "u", "queue_reason": dict(ORDINARY)}, {"key": "v", "queue_reason": None}]}
         served = deps.apply_stack(payload, {"u": {"kind": "stack_parent"}, "v": {"kind": "stack_parent"}})
         self.assertEqual([u["queue_reason"] for u in served["units"]], [{"kind": "stack_parent"}, None])
