@@ -137,6 +137,10 @@ class TestCapabilityReport(unittest.TestCase):
         verdict = core.caller_verdict(owner_cli(), no_proc)
         self.assertEqual(verdict.code, "owner_input_unavailable")
         self.assertIn("process ancestry", verdict.reason)
+        for surface in ("dashboard", "mobile"):  # a non-Linux server cannot show an agent started it
+            self.assertEqual((no_proc[surface]["state"], no_proc[surface]["owner_input"]), ("unavailable", False))
+            phone = core.Caller(surface=surface, worker=False, automation=(), interactive=True)
+            self.assertEqual(core.caller_verdict(phone, no_proc).code, "owner_input_unavailable", surface)
         no_gate = core.support_report(replace(FULL, host_admission=False))
         self.assertFalse(no_gate["dashboard"]["owner_input"])
         web = core.Caller(surface="dashboard", worker=False, automation=(), interactive=True)

@@ -63,17 +63,21 @@ class HostFacts:
 
 
 _HERMES = "a Hermes host with a known version"
-_ANCESTRY = "process ancestry to tell a human shell from an agent terminal"
+_ANCESTRY = "process ancestry to tell a human launch from an agent terminal"
 _ADMISSION = "the host's authenticated plugin routes"
 _INJECTION = "keyed session injection"
 _MESSAGES = "conversation-bound messages with in-place edits"
 
 
 def _prerequisites(surface: str, capability: str, facts: HostFacts) -> list[str]:
-    """The absent host prerequisites of one capability of ``surface``, as safe phrases."""
+    """The absent host prerequisites of one capability of ``surface``, as safe phrases. Owner input on every surface
+    needs process ancestry: the CLI and the server behind the HTTP surfaces are told apart from an agent-started one
+    only by their process chain."""
     missing = [] if facts.hermes_version else [_HERMES]
+    if capability == "owner_input" and not facts.process_ancestry:
+        missing.append(_ANCESTRY)
     if surface == "cli":
-        return missing + ([] if facts.process_ancestry or capability == "review" else [_ANCESTRY])
+        return missing
     missing += [] if facts.host_admission else [_ADMISSION]
     if capability == "driver" and not facts.keyed_injection:
         missing.append(_INJECTION)
