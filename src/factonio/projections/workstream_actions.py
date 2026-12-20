@@ -135,19 +135,26 @@ class Retirements:
     order: Mapping[str, Chrono]
     panels: Mapping[str, Chrono]
 
-    def round_start(self, ids: Collection[Any], panel_id: Any = None) -> Optional[Chrono]:
+    def round_start(self, ids: Collection[Any]) -> Optional[Chrono]:
         """Board creation order (`chrono_key`: ``created_at``, then the board's ``seq`` for a same-second tie) of a
-        rejection round's earliest card: one of its own Cards (``ids``) or a lane of its panel (``panel_id``); ``None``
-        when none is on the board. Looks up only that round's ids."""
-        starts = [at for i in ids if (at := self.order.get(str(i))) is not None]
-        if isinstance(panel_id, str) and (at := self.panels.get(panel_id)) is not None:
-            starts.append(at)
-        return min(starts, default=None)
+        specialist roster round's earliest Card (``ids``); ``None`` when none is on the board. Looks up only those ids."""
+        return min((at for i in ids if (at := self.order.get(str(i))) is not None), default=None)
+
+    def failing_start(self, ids: Collection[Any], panel_id: Any = None) -> Optional[Chrono]:
+        """Board creation order of a review's current failing set (`countersign_target`): the newest of its
+        independently replaceable failures, each failing Card (``ids``) on its own and its panel (``panel_id``) as one
+        failure dated by its earliest lane, so an older surviving failure never backdates a fresher one. ``None``
+        (never retired) when the set is empty or any failure is not on the board."""
+        starts = [self.order.get(str(i)) for i in ids]
+        if panel_id is not None:
+            starts.append(self.panels.get(panel_id) if isinstance(panel_id, str) else None)
+        known = [at for at in starts if at is not None]
+        return max(known) if known and len(known) == len(starts) else None
 
     def retirement(self, key: str, start: Optional[Chrono], max_retries: Any) -> tuple[bool, Optional[str]]:
         """``(retired, reason)`` of the rejection round governing delivery group ``key``: retired exactly when a Build
-        stamped with the same Unit and Repository was created after the round's first card (``start``,
-        `round_start`), whatever its status; with the `retry_reason` of the newest such Build while one is queued or
+        stamped with the same Unit and Repository was created after the round's start (``start``: `round_start`,
+        `failing_start`), whatever its status; with the `retry_reason` of the newest such Build while one is queued or
         running, else ``None`` (superseded: nothing to decide). An unidentified rejection or an unattributed round
         (``None``) is never retired."""
         ident = self.units.get(key)
@@ -233,7 +240,7 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         return []
     reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
     if retry is None:
-        start = retired.round_start(target["verify_card_ids"], target["panel_id"])
+        start = retired.failing_start(target["verify_card_ids"], target["panel_id"])
         done, reason = retired.retirement(str(unit["key"]), start, facts.meta.get("max_retries"))
         if done and reason is None:
             return []
