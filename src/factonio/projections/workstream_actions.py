@@ -5,7 +5,7 @@ eligibility and the reasons a unit cannot land. Zero I/O.
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
 from ..metrics.workstream_summary import (
     can_publish,
@@ -160,13 +160,13 @@ def retirements(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> d
     return out
 
 
-def retirement(retired: Retirements, key: str, newer: Optional[Callable[[Chrono], bool]], max_retries: Any
+def retirement(retired: Retirements, key: str, start: Optional[Chrono], max_retries: Any
                ) -> tuple[bool, Optional[str]]:
     """``(retired, reason)`` of the rejection round that governs unit ``key``: retired only by a Build of
-    ``retired[key]`` that started after that round (``newer``; ``None`` when the round's start is unknown: never
-    retired), with the `retry_reason` of the newest such Build while one is queued or running, else ``None``
-    (superseded: nothing to decide)."""
-    later = [index for at, index in retired.get(key, ()) if newer is not None and newer(at)]
+    ``retired[key]`` created after that round's first board card (``start``, `round_start`; ``None``: the round is
+    unattributed and never retired), with the `retry_reason` of the newest such Build while one is queued or running,
+    else ``None`` (superseded: nothing to decide)."""
+    later = [index for at, index in retired.get(key, ()) if start is not None and at > start]
     pending = [i for i in later if i is not None]
     return bool(later), retry_reason(max(pending), max_retries) if pending else None
 
@@ -177,12 +177,12 @@ def unit_round_facts(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts
     return [[list(r.cards) for r in unit_plan(u)] for u in units], retirements(units, facts)
 
 
-def _target_start(cards: Sequence[Card], target: Mapping[str, Any]) -> Optional[Chrono]:
-    """`chrono_key` of the earliest card of the countersign ``target``'s round (its failing cards and its panel's
-    lanes), else ``None``."""
-    ids, panel = {str(i) for i in target["verify_card_ids"]}, target["panel_id"]
+def round_start(cards: Sequence[Card], ids: Collection[str], panel_id: Any = None) -> Optional[Chrono]:
+    """Board creation order (`chrono_key`: ``created_at``, then the board's ``seq`` for a same-second tie) of a
+    rejection round's earliest card: one of its own Cards (``ids``) or a lane of its panel (``panel_id``); ``None``
+    when none is on the board. The one precedence source of `retirement` for both rejection kinds."""
     return min((chrono_key(c) for c in cards
-                if str(c.get("id")) in ids or panel is not None and c.get("panel_id") == panel), default=None)
+                if str(c.get("id")) in ids or panel_id is not None and c.get("panel_id") == panel_id), default=None)
 
 
 def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
@@ -209,9 +209,8 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         return []
     reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
     if retry is None:
-        start = _target_start(unit["cards"], target)
-        done, reason = retirement(retired, str(unit["key"]), None if start is None else (lambda at: at > start),
-                                  facts.meta.get("max_retries"))
+        start = round_start(facts.cards, {str(i) for i in target["verify_card_ids"]}, target["panel_id"])
+        done, reason = retirement(retired, str(unit["key"]), start, facts.meta.get("max_retries"))
         if done and reason is None:
             return []
     return [actions.countersign_action(

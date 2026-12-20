@@ -183,19 +183,26 @@ class TestReviewRejectionRetirement(unittest.TestCase):
                 self.assertEqual((item["lane"], item["needs_you"]), (lane, False))
 
 
-def _review_facts(at: float = T0 + 10, round_id: str = "d_r1") -> dict[str, Any]:
+def _review_facts(at: float = T0 + 10, round_id: str = "d_r1", card_id: Any = "t_sp1") -> dict[str, Any]:
+    """A required ``sec`` rejection of roster round ``round_id`` whose specialist Card is ``card_id`` (`_roster`)."""
     roster = {"id": round_id, "index": 1, "ts": datetime.fromtimestamp(at, timezone.utc).isoformat(),
               "head_sha": SHA, "policy_revision": "e" * 64, "pr_number": 7, "rostered": True}
     review = {"state": "blocked", "reason": "A required reviewer rejected.", "countersignable": True,
               "failing_reviewer_ids": ["sec"], "policy_revision": "e" * 64, "countersign_id": None, "round": roster,
-              "history": [], "reviewers": [{"id": "sec", "name": "Security", "role": "required", "state": "reject"}]}
+              "history": [], "reviewers": [{"id": "sec", "name": "Security", "role": "required", "state": "reject",
+                                            "card_id": card_id}]}
     return {KEY7: {"repo": "acme/api", "target": {"pr_number": 7}, "change_id": 7, "live_head": SHA,
                    "target_base": "main", "lifecycle": "open", "review": review}}
 
 
+def _roster(at: float = T0 + 10, cid: str = "t_sp1", **kw: Any) -> dict[str, Any]:
+    """The specialist Card a roster round started on the board."""
+    return fx._card(cid, "verify-specialist", "done", at, pr={"repo": "acme/api", "number": 7, "head_sha": SHA}, **kw)
+
+
 class TestSpecialistRejectionRetirement(unittest.TestCase):
     def test_a_required_specialist_rejection_follows_the_same_retirement(self):
-        passed = [{**c, "verdict": "pass"} for c in _rejected()]
+        passed = [*({**c, "verdict": "pass"} for c in _rejected()), _roster()]
         reviews = _review_facts()
         [item] = _rejections(_view(passed, specialist_reviews=reviews), "specialist_rejection").values()
         self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["enabled"]), ("needs_you", True))
@@ -209,21 +216,60 @@ class TestSpecialistRejectionRetirement(unittest.TestCase):
         self.assertEqual((unit["specialist_review"]["state"], unit["specialist_review"]["actions"]), ("blocked", []))
 
     def test_only_a_build_newer_than_the_governing_roster_retires_it(self):
-        passed = [{**c, "verdict": "pass"} for c in _rejected()]
-        cases = {"newer roster": (_review_facts(T0 + 200, "d_r2"), "needs_you"),
-                 "roster time unknown": ({KEY7: {**_review_facts()[KEY7], "review": {
-                     **_review_facts()[KEY7]["review"], "round": {"id": "d_r1", "ts": None}}}}, "needs_you")}
-        for name, (reviews, lane) in cases.items():
+        passed = [*({**c, "verdict": "pass"} for c in _rejected()), _roster()]
+        cases = {"newer roster": (_review_facts(T0 + 200, "d_r2", "t_sp2"), [_roster(T0 + 200, "t_sp2")]),
+                 "roster Card not on the board": (_review_facts(card_id="t_gone"), []),
+                 "roster without Cards": (_review_facts(card_id=None), [])}
+        for name, (reviews, extra) in cases.items():
             for status in ("done", "running"):
                 with self.subTest(name, status=status):
-                    view = _view([*passed, _retry(status)], specialist_reviews=reviews)
+                    view = _view([*passed, *extra, _retry(status)], specialist_reviews=reviews)
                     item = _rejections(view, "specialist_rejection")[KEY7]
-                    self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["enabled"]), (lane, True))
-        view = _view([*passed, _retry("done"), _retry(at=T0 + 300, cid="t_r3")], specialist_reviews=_review_facts(
-            T0 + 200, "d_r2"))
+                    self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["enabled"]),
+                                     ("needs_you", True))
+        view = _view([*passed, _roster(T0 + 200, "t_sp2"), _retry("done"), _retry(at=T0 + 300, cid="t_r3")],
+                     specialist_reviews=_review_facts(T0 + 200, "d_r2", "t_sp2"))
         item = _rejections(view, "specialist_rejection")[KEY7]
         self.assertEqual((item["lane"], _sign(item, "countersign_specialists")["disabled_reason"]),
                          ("handled", "Retry 3 of 4 is running"))
+
+
+class TestSameSecondBoardOrder(unittest.TestCase):
+    """Integer-second ``created_at`` (as Kanban stores it) ties between a rejection round and an untargeted retry are
+    decided by board insertion order (``seq``) for both kinds and every retry state."""
+
+    STATES = (("todo", True), ("ready", True), ("running", True), ("done", False), ("blocked", False))
+
+    def _cases(self) -> dict[str, tuple[list[dict[str, Any]], dict[str, Any], str, str]]:
+        reviewed = [{**c, "seq": i} for i, c in enumerate(_rejected())]  # the round's first card: t_vc, seq 1
+        passed = [*({**c, "verdict": "pass"} for c in reviewed), _roster(seq=3)]
+        return {"review_rejection": (reviewed, {}, "countersign", "t_vc"),
+                "specialist_rejection": (passed, {"specialist_reviews": _review_facts()}, "countersign_specialists",
+                                         "t_sp1")}
+
+    def test_a_retry_inserted_after_the_round_in_the_same_second_retires_it(self):
+        for kind, (cards, kw, sign_kind, _) in self._cases().items():
+            for status, pending in self.STATES:
+                with self.subTest(kind, status=status):
+                    view = _view([*cards, _retry(status, at=T0 + 10, seq=9)], **kw)
+                    items = _rejections(view, kind)
+                    if not pending:
+                        self.assertEqual((items, view[0]["needs_you_count"]), ({}, 0))
+                        continue
+                    sign = _sign(items[KEY7], sign_kind)
+                    self.assertEqual((items[KEY7]["lane"], items[KEY7]["needs_you"], sign["enabled"],
+                                      sign["disabled_reason"]), ("handled", False, False, "Retry 2 of 4 is running"))
+
+    def test_a_build_inserted_before_the_round_in_the_same_second_never_retires_it(self):
+        for kind, (cards, kw, sign_kind, first) in self._cases().items():
+            for status, _ in self.STATES:
+                with self.subTest(kind, status=status):
+                    earlier = [{**c, "seq": c["seq"] + 1} if c["seq"] >= 1 else c for c in cards]
+                    self.assertTrue(any(c["id"] == first and c["created_at"] == T0 + 10 for c in earlier))
+                    view = _view([*earlier, _retry(status, at=T0 + 10, seq=1)], **kw)
+                    item = _rejections(view, kind)[KEY7]
+                    self.assertEqual((item["lane"], item["needs_you"], _sign(item, sign_kind)["enabled"]),
+                                     ("needs_you", True, True))
 
 
 if __name__ == "__main__":
