@@ -522,23 +522,6 @@ def _events_wait(raw: Optional[str]) -> int:
     return int(raw)
 
 
-# One list member: unquoted text and whole quoted strings, so a comma inside a quoted entity tag never splits it.
-_ETAG_MEMBER_RE = re.compile(r'(?:[^,"]|"[^"]*"?)+')
-
-
-def _if_none_match(request: Request) -> tuple[set[str], bool]:
-    """``(entity tags, wildcard)`` of ``If-None-Match``: tags (weak or strong) unquoted; ``wildcard`` iff a member is
-    the bare ``*`` (RFC 9110 13.1.2), never a quoted ``"*"``."""
-    tags, wildcard = set(), False
-    for raw in request.headers.getlist("if-none-match"):
-        for part in _ETAG_MEMBER_RE.findall(raw):
-            tag = part.strip()
-            wildcard |= tag == "*"
-            tag = tag.removeprefix("W/")
-            tags.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
-    return tags, wildcard
-
-
 @router.get("/v2/events")
 def v2_events(request: Request):
     """Change feed ``{cursor, reset, events[]}`` after ``since``; ``wait=0..25`` long-polls (watermark re-read every
@@ -551,7 +534,7 @@ def v2_events(request: Request):
         except ValueError:
             raise _v2_error(422, "invalid_request", "since must be a cursor returned by GET /v2/events.") from None
     deadline = time.monotonic() + _events_wait(query.get("wait"))
-    tags, wildcard = _if_none_match(request)
+    tags, wildcard = _validation.if_none_match(request)
     while True:
         try:
             events, cursor, reset = _projection_events.changes_since(since)
@@ -691,48 +674,20 @@ async def _v2_json_body(request: Request) -> Any:
         raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
 
 
-_RESOURCES_FIELDS = ("resources", "tab", "stop", "confirmed")
-_RESOURCES_OWNER_ONLY = "Shared resource capacity is owner-only: it cannot be changed from a Factonio worker."
-
-
 @router.get("/v2/resources")
 def v2_resources(request: Request):
-    """Every shared resource slot with the Card holding it, and each resource's FIFO queue (live from `resources.db`,
-    Card titles from `kanban.db`); ``503`` when `config.yaml` is unreadable."""
+    """The live slot board behind the Resources tab (`v2_writes.resources_board`); ``503`` unreadable store."""
     _v2_query(request, ())
-    settings = _config.read_plugin_settings_strict()
-    if settings is None:
-        raise _v2_error(503, "store_unavailable", "config.yaml is unreadable.")
-    return _v2_public(_schemas.ResourcesBoardV2, _projection_repos.resources_board(settings))
+    with _as_v2_error():
+        return _v2_public(_schemas.ResourcesBoardV2, _v2_writes.resources_board())
 
 
 @router.put("/v2/resources")
 def v2_put_resources(request: Request, payload: Any = Depends(_v2_json_body)):
-    """Replace the owner's ``settings.resources`` and/or set ``settings.resources_tab``
-    (``{resources?: {name: count | [slot names]}, tab?: bool, stop?: bool, confirmed: true}``, at least one of the
-    first two), validated like the config file and stored compactly in one write. ``stop: true`` then asks every hook
-    holding a slot the new capacity lacks to stop; without it those hooks finish first. ``403`` from a worker; ``422``
-    on any other body (nothing is written); ``503`` when `config.yaml` is unreadable. ``200 {ok, resources, stopping}``."""
+    """Owner preview or edit of the shared resources (`v2_writes.resources_write`): ``403`` / ``422`` / ``503``."""
     _v2_query(request, ())
-    if _config.is_worker_profile():
-        raise _v2_error(403, "forbidden", _RESOURCES_OWNER_ONLY)
     with _as_v2_error():
-        body = _validation.require_json_object(payload)
-        if any(k not in _RESOURCES_FIELDS for k in body) or not ({"resources", "tab"} & body.keys()):
-            raise _validation.unprocessable("Body must be {resources?, tab?, confirmed} with resources or tab.")
-        _validation.require_confirmed(body)
-        if not isinstance(body.get("stop", False), bool):
-            raise _validation.unprocessable("stop must be true or false.")
-        try:
-            _config.save_resource_settings({k: v for k, v in body.items() if k in ("resources", "tab")})
-        except ValueError as exc:
-            raise _validation.unprocessable(str(exc)) from None
-    settings = _config.read_plugin_settings_strict()
-    if settings is None:
-        raise _v2_error(503, "store_unavailable", "config.yaml is unreadable after the write.")
-    stopping = _projection_repos.stop_removed_slots(settings) if body.get("stop") is True else 0
-    return _v2_public(_schemas.ResourcesWriteResponseV2,
-                      {"ok": True, "resources": _projection_repos.resources_policy(settings), "stopping": stopping})
+        return _v2_public(_schemas.ResourcesWriteResponseV2, _v2_writes.resources_write(payload))
 
 
 @router.post("/v2/trail/decisions", status_code=201)

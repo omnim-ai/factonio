@@ -22,6 +22,7 @@ class SharedResourceV2(_Wire):
     in_use: int = Field(ge=0)
     queued: int = Field(ge=0)
     busy: list[str] = Field(description="Labels held right now, including removed slots still finishing.")
+    retiring: list[str] = Field(description="Busy labels capacity no longer has: removed slots still finishing.")
 
 
 class ResourcesPolicyV2(_Wire):
@@ -85,8 +86,8 @@ class ResourcesConfirmV2(_Wire):
     @model_validator(mode="after")
     def _choices(self) -> "ResourcesConfirmV2":
         if self.choices[:1] != ["finish"] or len(set(self.choices)) != len(self.choices) or (
-                ("stop" in self.choices) == (self.stop_refusal is not None)):
-            raise ValueError("choices start with finish; stop is offered exactly when it is not refused")
+                "stop" in self.choices and self.stop_refusal is not None):
+            raise ValueError("choices start with finish; stop is never offered beside a stop refusal")
         return self
 
 

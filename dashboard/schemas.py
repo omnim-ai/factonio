@@ -352,7 +352,9 @@ class TelemetryPolicyV2(_Wire):
 
 
 if TYPE_CHECKING:
-    from dashboard.schemas_resources import ResourcesPolicyV2
+    from dashboard.schemas_resources import (ResourceAffectedV2, ResourceBoardItemV2, ResourceQueueEntryV2, ResourcesBoardV2,
+                                             ResourcesConfirmV2, ResourceSlotV2, ResourcesPolicyV2, ResourcesWriteResponseV2,
+                                             ResourceUserV2, SharedResourceV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _res: exec(compile(_res.read(), _res.name, "exec"))  # like schemas_history.py
 
 

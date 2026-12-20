@@ -1822,7 +1822,7 @@ var getRepos = (ctx) => ctx.rest("/v2/repos");
 var getRepo = (ctx, slug) => ctx.rest(`/v2/repos/${seg(slug)}`);
 var getPolicy = (ctx) => ctx.rest("/v2/policy");
 var getResources = (ctx) => ctx.rest("/v2/resources");
-var putResources = (ctx, write) => ctx.rest("/v2/resources", { method: "PUT", body: { ...write, confirmed: true } });
+var putResources = (ctx, write, confirmed) => ctx.rest("/v2/resources", { method: "PUT", body: { ...write, confirmed } });
 var getInsights = (ctx, query) => ctx.rest(withQuery("/v2/insights", QUERY_PARAMS.insights, query));
 var getInsightsDetail = (ctx, query) => ctx.rest(withQuery("/v2/insights/detail", QUERY_PARAMS.insightsDetail, query));
 var postRefresh = (ctx, workstream) => ctx.rest("/v2/refresh", { method: "POST", body: workstream === undefined ? {} : { workstream } });
@@ -9414,7 +9414,7 @@ function draftSlots(d) {
     return slotNumbers(d).map((n, i) => (d.named[i] ?? "").trim() || n);
   return WHOLE.test(d.start.trim()) ? countUp(d.start.trim(), d.count) : Array(d.count).fill("");
 }
-var newDraft2 = () => ({ original: null, name: "", count: 1, naming: "numbered", start: "0", named: [], stop: false });
+var newDraft2 = () => ({ original: null, name: "", count: 1, naming: "numbered", start: "0", named: [] });
 function isNumbered(slots) {
   const first = slots[0] ?? "";
   const run = WHOLE.test(first) ? countUp(first, slots.length) : [];
@@ -9423,11 +9423,7 @@ function isNumbered(slots) {
 function draftOf(name, slots) {
   const first = slots[0] ?? "";
   const numbered = isNumbered(slots);
-  return { original: name, name, count: slots.length, naming: numbered ? "numbered" : "named", start: numbered ? first : "0", named: numbered ? [] : slots, stop: false };
-}
-function removedBusy(d, usage) {
-  const kept = new Set(draftSlots(d));
-  return (usage?.busy ?? []).filter((label) => !kept.has(label));
+  return { original: name, name, count: slots.length, naming: numbered ? "numbered" : "named", start: numbered ? first : "0", named: numbered ? [] : slots };
 }
 function missingPart(d) {
   if (d.name.trim() === "")
@@ -9606,9 +9602,7 @@ function EnvLine({ d }) {
     ]
   });
 }
-function ConfirmRemove({ name, usage, saving, onKeep, onRemove }) {
-  const inUse = usage?.in_use ?? 0;
-  const busy = usage === undefined || inUse + usage.queued === 0 ? "" : ` ${inUse} in use and ${usage.queued} waiting.`;
+function ConfirmRemove({ name, saving, onKeep, onRemove }) {
   return /* @__PURE__ */ jsxs25("div", {
     className: "fc2-res-actions fc2-res-formbar",
     role: "group",
@@ -9616,7 +9610,7 @@ function ConfirmRemove({ name, usage, saving, onKeep, onRemove }) {
     children: [
       /* @__PURE__ */ jsx33("span", {
         className: "fc2-res-grow",
-        children: `Remove ${name}?${busy} Hooks that claim it will wait until it is added back.`
+        children: `Remove ${name}? Hooks that claim it will wait until it is added back.`
       }, "q"),
       /* @__PURE__ */ jsx33("button", {
         type: "button",
@@ -9625,80 +9619,73 @@ function ConfirmRemove({ name, usage, saving, onKeep, onRemove }) {
         onClick: onKeep,
         children: "Keep"
       }, "k"),
-      inUse === 0 ? /* @__PURE__ */ jsx33("button", {
+      /* @__PURE__ */ jsx33("button", {
         type: "button",
         className: "fc2-btn fc2-btn--sm fc2-res-remove",
         "data-action": "confirm-remove",
         disabled: saving,
-        onClick: () => onRemove(false),
+        onClick: onRemove,
         children: "Remove"
-      }, "r") : [
-        /* @__PURE__ */ jsx33("button", {
-          type: "button",
-          className: "fc2-btn fc2-btn--sm",
-          "data-action": "confirm-remove",
-          disabled: saving,
-          onClick: () => onRemove(false),
-          children: inUse === 1 ? "Remove when it finishes" : "Remove when they finish"
-        }, "r"),
-        /* @__PURE__ */ jsx33("button", {
-          type: "button",
-          className: "fc2-btn fc2-btn--sm fc2-res-remove",
-          "data-action": "confirm-remove-stop",
-          disabled: saving,
-          onClick: () => onRemove(true),
-          children: inUse === 1 ? "Remove and requeue it" : "Remove and requeue them"
-        }, "s")
-      ]
+      }, "r")
     ]
   });
 }
-function RemovedBusy({ d, labels, onChange }) {
+function BusyChoice({ confirm, saving, onChoose, onBack }) {
+  const labels = confirm.affected.flatMap((a) => a.labels.map((l) => `${a.name} ${l}`));
   const n = labels.length;
   const them = n === 1 ? "it" : "them";
-  const option = (stop, title, detail) => /* @__PURE__ */ jsxs25("label", {
-    className: "fc2-res-choice",
-    children: [
-      /* @__PURE__ */ jsx33("input", {
-        type: "radio",
-        name: "removed-busy",
-        checked: d.stop === stop,
-        onChange: () => onChange({ ...d, stop })
-      }, "i"),
-      /* @__PURE__ */ jsxs25("span", {
-        children: [
-          /* @__PURE__ */ jsx33("span", {
-            className: "fc2-res-choice-t",
-            children: title
-          }, "a"),
-          /* @__PURE__ */ jsx33("span", {
-            className: "fc2-help",
-            children: detail
-          }, "b")
-        ]
-      }, "t")
-    ]
-  }, String(stop));
-  return /* @__PURE__ */ jsxs25("fieldset", {
+  return /* @__PURE__ */ jsxs25("div", {
     className: "fc2-res-busy",
+    role: "group",
+    "aria-label": "Slots in use",
     "data-removed-busy": labels.join(","),
     children: [
-      /* @__PURE__ */ jsx33("legend", {
+      /* @__PURE__ */ jsx33("p", {
         className: "fc2-label",
         children: `${n === 1 ? "A hook is" : `${n} hooks are`} using ${n === 1 ? "a slot" : "slots"} this change removes (${labels.join(", ")})`
       }, "l"),
-      option(false, `Let ${them} finish`, `${n === 1 ? "It keeps its slot" : "They keep their slots"} until ${n === 1 ? "its hook ends" : "their hooks end"}. Meanwhile at most ${d.count} ${d.count === 1 ? "slot is" : "slots are"} in use.`),
-      option(true, `Stop ${them} now`, `${n === 1 ? "Its hook goes" : "Their hooks go"} back in the queue at the front and ${n === 1 ? "runs" : "run"} again from the start.`)
+      /* @__PURE__ */ jsxs25("div", {
+        className: "fc2-res-actions fc2-res-formbar",
+        children: [
+          /* @__PURE__ */ jsx33("button", {
+            type: "button",
+            className: "fc2-btn fc2-btn--sm",
+            "data-action": "busy-back",
+            disabled: saving,
+            onClick: onBack,
+            children: "Back"
+          }, "k"),
+          /* @__PURE__ */ jsx33("button", {
+            type: "button",
+            className: "fc2-btn fc2-btn--sm",
+            "data-action": "busy-finish",
+            disabled: saving,
+            onClick: () => onChoose(false),
+            children: `Let ${them} finish`
+          }, "f"),
+          confirm.choices.includes("stop") ? /* @__PURE__ */ jsx33("button", {
+            type: "button",
+            className: "fc2-btn fc2-btn--sm fc2-res-remove",
+            "data-action": "busy-stop",
+            disabled: saving,
+            onClick: () => onChoose(true),
+            children: `Stop and requeue ${them}`
+          }, "s") : null
+        ]
+      }, "b"),
+      confirm.stop_refusal === null ? null : /* @__PURE__ */ jsx33("p", {
+        className: "fc2-help",
+        children: confirm.stop_refusal
+      }, "r")
     ]
   });
 }
-function FormBar({ d, usage, saving, onCancel, onRemove }) {
+function FormBar({ d, saving, onCancel, onRemove }) {
   const [confirming, setConfirming] = useState(false);
   const missing = missingPart(d);
   if (confirming)
     return /* @__PURE__ */ jsx33(ConfirmRemove, {
       name: d.original ?? "",
-      usage,
       saving,
       onKeep: () => setConfirming(false),
       onRemove
@@ -9806,8 +9793,7 @@ function NameField({ d, hint, error, onChange }) {
     ]
   });
 }
-function ResourceForm({ d, usage, hints, onChange, error, saving, onSubmit, onCancel, onRemove }) {
-  const removed = removedBusy(d, usage);
+function ResourceForm({ d, usage, hints, onChange, error, saving, busy, onSubmit, onCancel, onRemove }) {
   const onKeyDown = (e) => {
     if (e.key === "Escape" && !saving) {
       e.preventDefault();
@@ -9841,19 +9827,13 @@ function ResourceForm({ d, usage, hints, onChange, error, saving, onSubmit, onCa
       /* @__PURE__ */ jsx33(EnvLine, {
         d
       }, "env"),
-      removed.length === 0 ? null : /* @__PURE__ */ jsx33(RemovedBusy, {
-        d,
-        labels: removed,
-        onChange
-      }, "busy"),
       error?.field === "form" ? /* @__PURE__ */ jsx33("p", {
         className: "fc2-err",
         role: "alert",
         children: error.message
       }, "e") : null,
-      /* @__PURE__ */ jsx33(FormBar, {
+      busy ?? /* @__PURE__ */ jsx33(FormBar, {
         d,
-        usage,
         saving,
         onCancel,
         onRemove
@@ -9868,7 +9848,7 @@ var LOCK = "host";
 var RESOURCES_HREF = pageHref({ tab: "resources" });
 var plural2 = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 function ResourceRow({ r, onEdit }) {
-  const retiring = r.busy.filter((label) => !r.slots.includes(label)).length;
+  const retiring = r.retiring.length;
   return /* @__PURE__ */ jsxs26("li", {
     className: "fc2-res-row",
     "data-resource": r.name,
@@ -9945,19 +9925,25 @@ function useResourcesWrite(ctx) {
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, "resources");
   const [error, setError] = useState(null);
-  const write = async (body, done) => {
+  const [busy, setBusy] = useState(null);
+  const send = async (body, confirmed) => {
     if (!locks.claim(LOCK))
-      return false;
+      return null;
     setError(null);
-    let res;
     try {
-      res = await putResources(ctx, body);
+      return await putResources(ctx, body, confirmed);
     } catch (err) {
       setError({ field: "form", message: parseV2Error(err).message });
-      return false;
+      return null;
     } finally {
       locks.release(LOCK);
     }
+  };
+  const commit = async (body, done) => {
+    const res = await send(body, true);
+    if (res === null)
+      return false;
+    setBusy(null);
     for (const key of ["policy", "resources"])
       client.invalidateQueries({ queryKey: v2Key(key) }).catch(() => {
         return;
@@ -9965,16 +9951,36 @@ function useResourcesWrite(ctx) {
     host.notify({ kind: "success", message: res.stopping > 0 ? `${done}; stopping ${plural2(res.stopping, "hook", "hooks")}` : done });
     return true;
   };
-  return { write, error, setError, saving: locks.has(LOCK) };
+  const write = async (body, done) => {
+    if (body.resources === undefined)
+      return commit(body, done);
+    const preview = await send(body, false);
+    if (preview === null)
+      return false;
+    if (preview.confirm !== null && preview.confirm.affected.length > 0) {
+      setBusy({ body, done, confirm: preview.confirm });
+      return false;
+    }
+    return commit(body, done);
+  };
+  const choose = (stop) => busy === null ? Promise.resolve(false) : commit({ ...busy.body, ...stop ? { stop: true } : {} }, busy.done);
+  return { write, choose, busy, setBusy, error, setError, saving: locks.has(LOCK) };
 }
+var busyChoice = (busy, saving, onChoose, onBack) => busy === null ? null : /* @__PURE__ */ jsx34(BusyChoice, {
+  confirm: busy.confirm,
+  saving,
+  onChoose,
+  onBack
+}, "busy");
 function ResourcesSection({ ctx, resources }) {
   const [draft, setDraft] = useState(null);
-  const { write, error, setError, saving } = useResourcesWrite(ctx);
+  const { write, choose, busy, setBusy, error, setError, saving } = useResourcesWrite(ctx);
   if (resources === undefined)
     return null;
   const open = (d) => {
     setDraft(d);
     setError(null);
+    setBusy(null);
   };
   const finish = (pending) => {
     pending.then((ok) => {
@@ -9989,11 +9995,12 @@ function ResourcesSection({ ctx, resources }) {
     if (Object.hasOwn(others, name))
       setError({ field: "name", message: `Another resource is named ${name}.` });
     else
-      finish(write({ resources: { ...others, [name]: draftSlots(d) }, ...d.stop && removedBusy(d, usage(d)).length > 0 ? { stop: true } : {} }, `Saved ${name}`));
+      finish(write({ resources: { ...others, [name]: draftSlots(d) } }, `Saved ${name}`));
   };
   function usage(d) {
     return resources?.items.find((r) => r.name === d.original);
   }
+  const choice = busyChoice(busy, saving, (stop) => finish(choose(stop)), () => setBusy(null));
   const form = (d) => /* @__PURE__ */ jsx34(ResourceForm, {
     d,
     usage: usage(d),
@@ -10001,12 +10008,14 @@ function ResourcesSection({ ctx, resources }) {
     onChange: (next) => {
       setDraft(next);
       setError(null);
+      setBusy(null);
     },
     error,
     saving,
+    busy: choice,
     onSubmit: (e) => save(e, d),
     onCancel: () => open(null),
-    onRemove: (stop) => finish(write({ resources: othersOf(resources, d), ...stop ? { stop: true } : {} }, `Removed ${d.original ?? ""}`))
+    onRemove: () => finish(write({ resources: othersOf(resources, d) }, `Removed ${d.original ?? ""}`))
   }, "form");
   const toggle = () => {
     write({ tab: !resources.tab }, resources.tab ? "Resources tab hidden" : "Resources tab shown");
