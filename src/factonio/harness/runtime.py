@@ -82,7 +82,8 @@ from .runtime_parts.hook_runs import (
     HOOK_ENV_VARS as HOOK_ENV_VARS, attempt_outcome as attempt_outcome,
 )
 from .runtime_parts.host_lock import (
-    HOST_LOCK_ENV, LOCK_UNAVAILABLE_PREFIX, HostLockUnavailable, held_lock_env, host_hook_lock, requires_host_lock,
+    HOST_LOCK_ENV, LOCK_UNAVAILABLE_PREFIX, HostLockGate, HostLockUnavailable, held_lock_env, host_hook_lock,
+    lock_is_inherited, requires_host_lock,
     unscheduled_hook,
 )
 from .runtime_parts.cache_env import (
@@ -679,7 +680,8 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
                   opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
                   as_of: Optional[date] = None, changed_files_file: Optional[str] = None, *,
-                  scheduled: bool = True, resource_vars: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+                  scheduled: bool = True, resource_vars: Optional[Mapping[str, str]] = None,
+                  host_taken: Optional[tuple[int, float]] = None) -> dict[str, Any]:
     """One hook's result (``changed_files_file``: `write_changed_files_file`). A hook declaring ``report`` is gated on the host around its command: an entry already at
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
     the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise). A
@@ -691,7 +693,8 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     before any attempt) and is judged on that ``HEAD`` and ``as_of`` (`reports.JourneyRun`). The whole scheduled hook (every
     attempt and its report gate) holds the `host_hook_lock` (exclusive for an ``exclusive`` hook, else shared); its
     facts land in ``host``, its wait never counts toward ``duration_s``, and a hook that cannot take it never runs.
-    ``resource_vars`` (the held `resource_env` and `HOLD_ENV`) reach the command."""
+    ``resource_vars`` (the held `resource_env` and `HOLD_ENV`) reach the command; ``host_taken`` is the host hook
+    lock a claimed hook already took together with its slots (`HostLockGate`), held as is."""
     public = hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
     config = report_config(hook)
@@ -720,7 +723,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     flake: Optional[dict[str, Any]] = None
     report: Optional[dict[str, Any]] = None
     try:
-        scope = host_hook_lock(hook.get("exclusive") is True) if scheduled else unscheduled_hook()
+        scope = host_hook_lock(hook.get("exclusive") is True, host_taken) if scheduled else unscheduled_hook()
         with scope as host:
             started = time.monotonic()
             if "flake_runs" in hook:
@@ -740,15 +743,6 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": entry["ok"] is True, "duration_s": duration})
     record_hook_run(hook, attempts)
     return entry
-
-
-def _named_hooks(hooks: list[dict[str, Any]], names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
-    if names is None:
-        return hooks
-    unknown = sorted(set(names) - {h["name"] for h in hooks})
-    if unknown:
-        raise ValueError(f"Unknown hook name(s): {', '.join(unknown)}")
-    return [h for h in hooks if h["name"] in set(names)]
 
 
 def run_harness_hooks(
@@ -840,16 +834,18 @@ def run_harness_hooks(
                 try:
                     with claim.running() if claim is not None else contextlib.nullcontext():
                         return _execute_hook(hook, root, hook_timeout, base_ref,
-                                             (os.path.join(caches, str(index)), shared_root), progress_cb,
-                                             cache_env, session, opt_outs, slotted_cache_env, as_of, changed_list,
-                                             scheduled=scheduled, resource_vars=claim.env() if claim else chain)
+                                             (os.path.join(caches, str(index)), shared_root),
+                                             _requeue_progress(progress_cb, claim), cache_env, session, opt_outs,
+                                             slotted_cache_env, as_of, changed_list, scheduled=scheduled,
+                                             resource_vars=claim.env() if claim else chain,
+                                             host_taken=claim.take_host() if claim else None)
                 except EnvRunnerError:
                     aborted.set()
                     raise
 
             def run_wave(wave: tuple[int, ...]) -> None:
                 workers = max(1, min(len(wave), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
-                _run_claimed_wave(wave, planned, workers, run, root.name, stoppable,
+                _run_claimed_wave(wave, planned, workers, run, (root.name, stoppable, scheduled),
                                  lambda event: emit_progress(progress_cb, event), completed)
 
             not_run = _run_batches(run_wave, hook_list, parallel, completed)
@@ -882,31 +878,59 @@ def _inherited_hold_env() -> dict[str, str]:
     return {HOLD_ENV: ",".join(hold_chain())} if os.environ.get(HOLD_ENV) else {}
 
 
-def _deadlocked(planned: tuple[dict[str, Any], int], exc: Exception,
-               emit: Callable[[dict[str, Any]], None]) -> Optional[dict[str, Any]]:
-    """The failed, never-run result of a hook whose wait closed a proven cycle (`ResourceDeadlock`); ``None`` for
-    any other error, which the run re-raises."""
-    if not isinstance(exc, ResourceDeadlock):
+def _requeue_progress(progress_cb: Optional[ProgressCallback], claim: Optional[Reservation]
+                      ) -> Optional[ProgressCallback]:
+    """``progress_cb`` for a claimed hook's run: its ``hook_finished`` becomes ``hook_requeued`` when the owner
+    stopped it (``claim.stopped``), so a stopped run is never reported as a completed failure; its replacement run
+    reports its own ``hook_started`` / ``hook_finished``."""
+    if progress_cb is None or claim is None:
+        return progress_cb
+    callback = progress_cb
+
+    def emit(event: dict[str, Any]) -> None:
+        if event.get("event") == "hook_finished" and claim.stopped is not None:
+            event = {k: v for k, v in event.items() if k not in ("ok", "duration_s")} | {"event": "hook_requeued"}
+        callback(event)
+    return emit
+
+
+def _refused(planned: tuple[dict[str, Any], int], exc: Exception,
+             emit: Callable[[dict[str, Any]], None]) -> Optional[dict[str, Any]]:
+    """The failed, never-run result of a hook whose wait closed a proven cycle (`ResourceDeadlock`, also in
+    ``deadlock``) or whose host hook lock could not be opened (`HostLockUnavailable`); ``None`` for any other
+    error, which the run re-raises."""
+    if not isinstance(exc, (ResourceDeadlock, HostLockUnavailable)):
         return None
     public = hook_public(*planned)
     emit({"event": "hook_finished", **public, "ok": False, "duration_s": 0.0})
+    deadlock = {"deadlock": str(exc)} if isinstance(exc, ResourceDeadlock) else {}
+    stderr = str(exc) if deadlock else f"{LOCK_UNAVAILABLE_PREFIX}{exc}"
     return {**public, "command": planned[0]["command"], "exit_code": None, "ok": False, "timed_out": False,
-            "stdout": "", "stderr": str(exc), "duration_s": 0.0, "resources": {}, "deadlock": str(exc)}
+            "stdout": "", "stderr": stderr, "duration_s": 0.0, "resources": {}, **deadlock}
 
 
 def _run_claimed_wave(wave: Sequence[int], planned: Sequence[tuple[dict[str, Any], int]], workers: int,
-                     run: Callable[[int, Optional[Reservation]], Optional[dict[str, Any]]], repo: str, stoppable: bool,
-                     emit: Callable[[dict[str, Any]], None], completed: dict[int, dict[str, Any]]) -> None:
+                     run: Callable[[int, Optional[Reservation]], Optional[dict[str, Any]]],
+                     where: tuple[str, bool, bool], emit: Callable[[dict[str, Any]], None],
+                     completed: dict[int, dict[str, Any]]) -> None:
     """One `hook_schedule` wave through `admit_wave` with a `resources.db` `Reservation` for each hook of ``planned``
-    claiming ``resources``: ``hook_waiting`` events (``emit``) while it waits and a proven deadlock's never-run
-    failure, each result recorded in ``completed`` as it finishes. `ResourceStoreError` when the store is unusable."""
+    claiming ``resources`` (``where``: the repo label, whether its runtime can be stopped, whether it is scheduled
+    on the host hook lock): ``hook_waiting`` events (``emit``) while it waits and a refused hook's never-run failure
+    (`_refused`), each result recorded in ``completed`` as it finishes. A scheduled claimed hook that does not
+    inherit the host hook lock takes its slots and that lock together (`HostLockGate`), so a slot holder never
+    waits for the lock. `ResourceStoreError` when the store is unusable."""
+    repo, stoppable, scheduled = where
+
     def reserve(index: int) -> Optional[Reservation]:
         hook = planned[index][0]
-        return Reservation(hook["resources"], hook["name"], repo, stoppable=stoppable) if hook.get("resources") else None
+        if not hook.get("resources"):
+            return None
+        gate = HostLockGate(hook.get("exclusive") is True) if scheduled and not lock_is_inherited() else None
+        return Reservation(hook["resources"], hook["name"], repo, stoppable=stoppable, gate=gate)
 
     admit_wave(wave, workers, run, reserve,
                lambda i, info: emit({"event": "hook_waiting", **hook_public(*planned[i]), **info}),
-               lambda i, exc: _deadlocked(planned[i], exc, emit), POLL_INTERVAL_S, completed)
+               lambda i, exc: _refused(planned[i], exc, emit), POLL_INTERVAL_S, completed)
 
 
 def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT, *,

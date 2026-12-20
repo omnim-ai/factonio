@@ -1,8 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { inspectorHref, pageHref } from '../../api/routes'
-import { useV2Query } from '../../api/live'
+import { useKept, useV2Query } from '../../api/live'
 import { useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
-import { getResources, v2Key } from '../../api/v2'
+import { getResources, parseV2Error, v2Key } from '../../api/v2'
 import { Glyph } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
 import { fmtAgo } from '../../pure/formatters'
@@ -61,10 +61,11 @@ function ResourceDetail({ r }: { r: ResourceBoardItemV2 }) {
   </div>
 }
 
-function Board({ data }: { data: ResourcesBoardV2 }) {
+function Board({ data, refreshError }: { data: ResourcesBoardV2; refreshError: string | null }) {
   const [picked, setPicked] = useState<string | null>(null)
   const current = data.items.find(r => r.name === picked) ?? data.items[0]
   return <div className="fc2-res-board">
+    {refreshError === null ? null : <p key="x" className="fc2-err" role="alert" data-refresh-error="true">{`Couldn't refresh: ${refreshError} Showing the last reading; retrying.`}</p>}
     {data.error === null ? null : <p key="w" className="fc2-note" data-tone="warn"><Glyph kind="dia" />{` ${data.error}`}</p>}
     {current === undefined
       ? <p key="none" className="fc2-help">{'No shared resources are configured. '}<NavLink key="l" href={SETTINGS_HREF}>{'Add one in Settings'}</NavLink></p>
@@ -79,7 +80,8 @@ function Board({ data }: { data: ResourcesBoardV2 }) {
 /** Slot use is read live from `resources.db`, outside the change feed, so the open tab polls instead of waiting for an event. */
 export const RESOURCES_POLL_MS = 3_000
 
-/** The Resources tab (`GET /v2/resources`): who holds each slot and who waits, reloaded on open and polled while open. */
+/** The Resources tab (`GET /v2/resources`): who holds each slot and who waits, reloaded on open and polled while open.
+ * A failed refresh keeps the last good reading (`useKept`) with the error shown, and polling goes on until it recovers. */
 export function ResourcesBoard({ ctx }: { ctx: PluginContext }) {
   const client = useQueryClient()
   const openedRef = useRef(false)
@@ -91,5 +93,7 @@ export function ResourcesBoard({ ctx }: { ctx: PluginContext }) {
     client.invalidateQueries({ queryKey: RESOURCES_KEY }).catch(() => undefined)
   }, [client])
   const { query, paused } = useV2Query<ResourcesBoardV2>(ctx, { queryKey: RESOURCES_KEY, queryFn: () => getResources(ctx) }, RESOURCES_POLL_MS)
-  return <ScreenState query={query} paused={paused}>{data => <Board data={data} />}</ScreenState>
+  const kept = useKept(query)
+  const refreshError = kept.isError && kept.data !== undefined ? parseV2Error(kept.error).message : null
+  return <ScreenState query={kept} paused={paused}>{data => <Board data={data} refreshError={refreshError} />}</ScreenState>
 }

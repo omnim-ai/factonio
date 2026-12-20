@@ -719,6 +719,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-res-form { display: flex; flex-direction: column; gap: 14px; margin: 4px 0; padding: 12px 14px 12px; border-radius: var(--fc2-r2); background: var(--fc2-bg-2); }
 .fc2-res-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; margin: 0; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; color: var(--fc2-fg-0); }
 .fc2-res-form .fc2-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.fc2-res-fields { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 0; border: 0; min-width: 0; }
 .fc2-res-form .fc2-help { margin: 0; }
 .fc2-res-name-in { width: 100%; max-width: 280px; }
 .fc2-res-form .fc2-in::placeholder { color: var(--fc2-fg-2); opacity: 1; }

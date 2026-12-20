@@ -371,11 +371,21 @@ export function useValue(v) {
   return v.get();
 }
 
-export function useQuery({ queryKey, queryFn, enabled = true }) {
+// `refetchInterval` polling, like the host's: a due poll refetches only when a query asking for that interval renders
+// again (its view is still open), so polling stops once that view closes.
+const pollTimers = new Map();
+const pollDue = new Set();
+
+export function useQuery({ queryKey, queryFn, enabled = true, refetchInterval }) {
   if (!enabled) {
     return { data: undefined, isLoading: false, isError: false, dataUpdatedAt: 0 };
   }
   const key = JSON.stringify(queryKey);
+  const every = typeof refetchInterval === 'number' && refetchInterval > 0 ? refetchInterval : 0;
+  if (every && pollDue.delete(key) && cache.has(key)) cache.set(key, { ...cache.get(key), version: -1 });
+  if (every && !pollTimers.has(key)) {
+    pollTimers.set(key, setTimeout(() => { pollTimers.delete(key); pollDue.add(key); __rerender(); }, every));
+  }
   if (!cache.has(key) || state.__version !== cache.get(key).version) {
     try {
       const res = queryFn();

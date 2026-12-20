@@ -407,7 +407,7 @@ export const V2_POLICY = {
     file_sink: 'default', sinks: ['file', 'http'], auth_header_env: ['OTEL_EXPORTER_OTLP_TRACES_HEADERS', 'OTEL_EXPORTER_OTLP_HEADERS'],
     auth_headers_configured: 1, warnings: [],
   },
-  resources: { tab: true, name_hint: 'Letters, digits and _, starting with a letter. Names may not differ only by case.', slot_hint: 'Slot names are unique and contain no spaces or commas.', error: null, stop_supported: true, items: [{ name: 'browser', slots: ['0'], in_use: 1, queued: 1, busy: ['0'], retiring: [] }, { name: 'port', slots: ['10001', '10002'], in_use: 1, queued: 0, busy: ['10001'], retiring: [] }] },
+  resources: { tab: true, name_hint: 'Letters, digits and _, starting with a letter. Names may not differ only by case.', slot_hint: 'Slot names are unique and contain no spaces or commas.', error: null, stop_supported: true, items: [{ name: 'browser', slots: ['0'], in_use: 1, queued: 1, busy: ['0'], retiring: [], configured: true }, { name: 'port', slots: ['10001', '10002'], in_use: 1, queued: 0, busy: ['10001'], retiring: [], configured: true }] },
   doctor: {
     ok: false, failing: ['GitLab CLI signed in'], warnings_count: 1,
     checks: [{ name: 'Kanban database', ok: true }, { name: 'GitHub CLI signed in', ok: true }, { name: 'GitLab CLI signed in', ok: false }, { name: 'Decision trail', ok: true }, { name: 'Worker profile', ok: true }],
@@ -927,6 +927,11 @@ export async function bootPlugin(restHandler, stored = {}) {
   const ctx = {
     rest: (path, opts) => {
       restLog.push({ at: Date.now(), method: (opts && opts.method) || 'GET', path, body: opts && opts.body !== undefined ? opts.body : null });
+      // `window.__fcResourcesDown = true` fails the Resources board read (`GET /v2/resources`, 503) until set false:
+      // an outage a Behavior Check can start and end while the tab stays open.
+      if (globalThis.__fcResourcesDown === true && String(path).split('?')[0] === '/v2/resources' && !(opts && opts.method)) {
+        return Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'resources.db is unreadable.' } } });
+      }
       const fault = typeof globalThis.__fcRestFault === 'function' ? globalThis.__fcRestFault(path) : undefined;
       if (fault !== undefined) return fault;
       const v2 = v2Fixture(path);

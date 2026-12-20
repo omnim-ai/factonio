@@ -696,7 +696,7 @@ def open_trail_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
 
 def query_trail_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
     """Read-only `trail.db` handle for every query path: never creates, migrates, or write-locks it
-    (``immutable=1`` only for an idle store whose caller fails closed on a change, see `store_kanban.sqlite_idle`)."""
+    (``immutable=1`` only for an idle store whose caller fails closed on a change, see `sqlite_store.sqlite_idle`)."""
     seams = facade()
     conn = seams._open_trail_ro(path, immutable=True) if immutable else seams._open_trail_ro(path)
     try:

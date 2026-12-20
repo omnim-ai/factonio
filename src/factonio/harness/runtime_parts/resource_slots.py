@@ -6,7 +6,9 @@ A hold is one hook run's whole claim (one request row per resource). It starts o
 so no hold ever keeps a partial allocation. Per resource the queue is FIFO among feasible holds: a hold waits while an
 earlier feasible hold still waits for that resource, even when that leaves slots idle. A hold the host cannot serve
 (capacities unreadable, a resource it does not configure, or a claim above its capacity) waits with a reason and is
-skipped by the holds behind it. A label removed from capacity stays held until its hold ends and still counts toward
+skipped by the holds behind it, and so is a hold whose slots are free but which waits for the host hook lock
+(``lock_wait``: it takes slots and lock together, so it never holds a slot while waiting for the lock and must not
+hold up a hook that runs inside the lock holder). A label removed from capacity stays held until its hold ends and still counts toward
 the new limit (``retiring``).
 """
 
@@ -49,6 +51,7 @@ class _Hold:
     hook: str
     repo: str
     within: frozenset[str]
+    lock_wait: bool = False
     wants: dict[str, tuple[int, int]] = field(default_factory=dict)  # resource -> (request id, needed), waiting only
     held: Counter[str] = field(default_factory=Counter)
 
@@ -58,7 +61,8 @@ def holds(rows: Sequence[Row]) -> dict[str, _Hold]:
     out: dict[str, _Hold] = {}
     for r in sorted(rows, key=lambda r: int(r["id"])):
         h = out.setdefault(str(r["hold"]), _Hold(int(r["id"]), str(r["hook"]), str(r["repo"]),
-                                                 frozenset(x for x in str(r["within"] or "").split(",") if x)))
+                                                 frozenset(x for x in str(r["within"] or "").split(",") if x),
+                                                 bool(r.get("lock_wait"))))
         if r["acquired_at"] is None:
             h.wants[str(r["resource"])] = (int(r["id"]), int(r["needed"]))
         elif r.get("label") is not None:
@@ -82,7 +86,7 @@ def admission(rows: Sequence[Row], hold: str, capacities: Optional[Capacities]) 
     if capacities is None or blocked:
         return Admission(waits=tuple(Wait(r, me.wants[r][1], None if capacities is None else capacities.get(r),
                                           capacities is not None) for r in blocked))
-    feasible = {k for k, h in table.items() if h.wants and not _infeasible(h.wants, capacities)}
+    feasible = {k for k, h in table.items() if h.wants and not h.lock_wait and not _infeasible(h.wants, capacities)}
     taken: dict[str, set[str]] = {}
     for r in rows:
         if r["acquired_at"] is not None and r.get("label") is not None:
@@ -133,7 +137,7 @@ def _could_start(key: str, table: Mapping[str, _Hold], done: set[str], held: Cou
         return True  # running, or waiting for the owner to raise capacity: a wait, not a cycle
     for resource, (request_id, needed) in wants.items():
         ahead = any(k not in done and k != key and resource in h.wants and h.wants[resource][0] < request_id
-                    and not _infeasible(h.wants, capacities) for k, h in table.items())
+                    and not h.lock_wait and not _infeasible(h.wants, capacities) for k, h in table.items())
         if ahead or len(capacities[resource]) - held[resource] < needed:
             return False
     return True

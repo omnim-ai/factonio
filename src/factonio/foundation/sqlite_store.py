@@ -1,10 +1,11 @@
-"""SQLite mechanics of `resources.db` (the shared resource slot queue): read-only and writable opens, the one-time
-setup guard and schema setup, and ``BEGIN IMMEDIATE`` transactions. The store keeps its own schema, queries and failure
-policy. Stdlib only, so every layer may use it."""
+"""Shared SQLite mechanics (`resources.db`, `summaries.db`, the idle check of every ``immutable=1`` reader): read-only
+and writable opens, the one-time setup guard and schema setup, and ``BEGIN IMMEDIATE`` transactions. Each store keeps
+its own schema, queries and failure policy. Stdlib only, so every layer may use it."""
 
 from __future__ import annotations
 
 import fcntl
+import os
 import sqlite3
 import threading
 import time
@@ -13,6 +14,14 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 LOCK_POLL_S = 0.01
+
+
+def sqlite_idle(path: Path) -> bool:
+    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
+    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
+    closed when the file changes under the read."""
+    real = path.resolve()
+    return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
 
 
 def open_ro(path: Path, *, timeout_s: float) -> sqlite3.Connection:

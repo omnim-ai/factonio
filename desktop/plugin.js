@@ -1174,6 +1174,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-res-form { display: flex; flex-direction: column; gap: 14px; margin: 4px 0; padding: 12px 14px 12px; border-radius: var(--fc2-r2); background: var(--fc2-bg-2); }
 .fc2-res-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; margin: 0; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; color: var(--fc2-fg-0); }
 .fc2-res-form .fc2-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.fc2-res-fields { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 0; border: 0; min-width: 0; }
 .fc2-res-form .fc2-help { margin: 0; }
 .fc2-res-name-in { width: 100%; max-width: 280px; }
 .fc2-res-form .fc2-in::placeholder { color: var(--fc2-fg-2); opacity: 1; }
@@ -9214,12 +9215,18 @@ function ResourceDetail({ r }) {
     ]
   });
 }
-function Board({ data }) {
+function Board({ data, refreshError }) {
   const [picked, setPicked] = useState(null);
   const current = data.items.find((r) => r.name === picked) ?? data.items[0];
   return /* @__PURE__ */ jsxs23("div", {
     className: "fc2-res-board",
     children: [
+      refreshError === null ? null : /* @__PURE__ */ jsx30("p", {
+        className: "fc2-err",
+        role: "alert",
+        "data-refresh-error": "true",
+        children: `Couldn't refresh: ${refreshError} Showing the last reading; retrying.`
+      }, "x"),
       data.error === null ? null : /* @__PURE__ */ jsxs23("p", {
         className: "fc2-note",
         "data-tone": "warn",
@@ -9278,11 +9285,14 @@ function ResourcesBoard({ ctx }) {
     });
   }, [client]);
   const { query, paused } = useV2Query(ctx, { queryKey: RESOURCES_KEY, queryFn: () => getResources(ctx) }, RESOURCES_POLL_MS);
+  const kept = useKept(query);
+  const refreshError = kept.isError && kept.data !== undefined ? parseV2Error(kept.error).message : null;
   return /* @__PURE__ */ jsx30(ScreenState, {
-    query,
+    query: kept,
     paused,
     children: (data) => /* @__PURE__ */ jsx30(Board, {
-      data
+      data,
+      refreshError
     })
   });
 }
@@ -9295,7 +9305,7 @@ function ResourcesTab({ ctx }) {
   });
 }
 function useResourcesTabShown(ctx) {
-  return useQuery({ queryKey: RESOURCES_KEY, queryFn: () => getResources(ctx) }).data?.tab === true;
+  return useKept(useQuery({ queryKey: RESOURCES_KEY, queryFn: () => getResources(ctx) })).data?.tab === true;
 }
 var RESOURCES_TAB = { id: "resources", label: "Resources", shipped: true, Panel: ResourcesTab };
 
@@ -9813,17 +9823,23 @@ function ResourceForm({ d, usage, hints, onChange, error, saving, busy, onSubmit
         d,
         usage
       }, "h"),
-      /* @__PURE__ */ jsx33(NameField, {
-        d,
-        hint: hints.name_hint,
-        error: error?.field === "name" ? error.message : null,
-        onChange
-      }, "n"),
-      /* @__PURE__ */ jsx33(Slots, {
-        d,
-        onChange,
-        hint: hints.slot_hint
-      }, "s"),
+      /* @__PURE__ */ jsxs25("fieldset", {
+        className: "fc2-res-fields",
+        disabled: saving,
+        children: [
+          /* @__PURE__ */ jsx33(NameField, {
+            d,
+            hint: hints.name_hint,
+            error: error?.field === "name" ? error.message : null,
+            onChange
+          }, "n"),
+          /* @__PURE__ */ jsx33(Slots, {
+            d,
+            onChange,
+            hint: hints.slot_hint
+          }, "s")
+        ]
+      }, "f"),
       /* @__PURE__ */ jsx33(EnvLine, {
         d
       }, "env"),
@@ -9847,24 +9863,25 @@ import { jsx as jsx34, jsxs as jsxs26 } from "react/jsx-runtime";
 var LOCK = "host";
 var RESOURCES_HREF = pageHref({ tab: "resources" });
 var plural2 = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-function ResourceRow({ r, onEdit }) {
+function ResourceRow({ r, saving, onEdit }) {
   const retiring = r.retiring.length;
   return /* @__PURE__ */ jsxs26("li", {
     className: "fc2-res-row",
     "data-resource": r.name,
+    "data-configured": r.configured ? "true" : "false",
     children: [
       /* @__PURE__ */ jsx34("code", {
         className: "fc2-mono fc2-res-name",
         children: r.name
       }, "n"),
       /* @__PURE__ */ jsx34(SlotChips, {
-        slots: r.slots,
-        numbered: isNumbered(r.slots)
+        slots: r.configured ? r.slots : r.retiring,
+        numbered: isNumbered(r.configured ? r.slots : r.retiring)
       }, "s"),
       /* @__PURE__ */ jsxs26("span", {
         className: "fc2-help",
         children: [
-          `${r.in_use} of ${r.slots.length} in use`,
+          r.configured ? `${r.in_use} of ${r.slots.length} in use` : "Removed",
           r.queued > 0 ? /* @__PURE__ */ jsx34("span", {
             className: "fc2-tone",
             "data-tone": "warn",
@@ -9877,14 +9894,15 @@ function ResourceRow({ r, onEdit }) {
           }, "r") : null
         ]
       }, "u"),
-      /* @__PURE__ */ jsx34("button", {
+      r.configured ? /* @__PURE__ */ jsx34("button", {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "edit-resource",
         "aria-label": `Edit ${r.name}`,
+        disabled: saving,
         onClick: onEdit,
         children: "Edit"
-      }, "e")
+      }, "e") : null
     ]
   });
 }
@@ -9920,51 +9938,71 @@ function TabSwitch({ on, saving, onToggle }) {
     ]
   });
 }
-var othersOf = (resources, d) => Object.fromEntries(resources.items.filter((r) => r.name !== d.original).map((r) => [r.name, r.slots]));
+var othersOf = (resources, d) => Object.fromEntries(resources.items.filter((r) => r.configured && r.name !== d.original).map((r) => [r.name, r.slots]));
 function useResourcesWrite(ctx) {
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, "resources");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(null);
-  const send = async (body, confirmed) => {
+  const [flight, setFlight] = useState(false);
+  const generationRef = useRef(0);
+  const current = (gen) => gen === generationRef.current;
+  const bump = () => {
+    generationRef.current += 1;
+    setBusy(null);
+    setError(null);
+  };
+  const send = async (body, confirmed, gen) => {
     if (!locks.claim(LOCK))
       return null;
     setError(null);
     try {
       return await putResources(ctx, body, confirmed);
     } catch (err) {
-      setError({ field: "form", message: parseV2Error(err).message });
+      if (current(gen))
+        setError({ field: "form", message: parseV2Error(err).message });
       return null;
     } finally {
       locks.release(LOCK);
     }
   };
-  const commit = async (body, done) => {
-    const res = await send(body, true);
+  const commit = async (body, done, gen) => {
+    const res = await send(body, true, gen);
     if (res === null)
       return false;
-    setBusy(null);
     for (const key of ["policy", "resources"])
       client.invalidateQueries({ queryKey: v2Key(key) }).catch(() => {
         return;
       });
     host.notify({ kind: "success", message: res.stopping > 0 ? `${done}; stopping ${plural2(res.stopping, "hook", "hooks")}` : done });
+    if (!current(gen))
+      return false;
+    setBusy(null);
     return true;
   };
-  const write = async (body, done) => {
+  const preview = async (body, done, gen) => {
     if (body.resources === undefined)
-      return commit(body, done);
-    const preview = await send(body, false);
-    if (preview === null)
+      return commit(body, done, gen);
+    const previewed = await send(body, false, gen);
+    if (previewed === null || !current(gen))
       return false;
-    if (preview.confirm !== null && preview.confirm.affected.length > 0) {
-      setBusy({ body, done, confirm: preview.confirm });
+    if (previewed.confirm !== null && previewed.confirm.affected.length > 0) {
+      setBusy({ body, done, confirm: previewed.confirm, gen });
       return false;
     }
-    return commit(body, done);
+    return commit(body, done, gen);
   };
-  const choose = (stop) => busy === null ? Promise.resolve(false) : commit({ ...busy.body, ...stop ? { stop: true } : {} }, busy.done);
-  return { write, choose, busy, setBusy, error, setError, saving: locks.has(LOCK) };
+  const flow = async (run) => {
+    setFlight(true);
+    try {
+      return await run;
+    } finally {
+      setFlight(false);
+    }
+  };
+  const write = (body, done) => flow(preview(body, done, generationRef.current));
+  const choose = (stop) => busy === null || !current(busy.gen) ? Promise.resolve(false) : flow(commit({ ...busy.body, ...stop ? { stop: true } : {} }, busy.done, busy.gen));
+  return { write, choose, busy, bump, error, setError, saving: flight || locks.has(LOCK) };
 }
 var busyChoice = (busy, saving, onChoose, onBack) => busy === null ? null : /* @__PURE__ */ jsx34(BusyChoice, {
   confirm: busy.confirm,
@@ -9974,13 +10012,12 @@ var busyChoice = (busy, saving, onChoose, onBack) => busy === null ? null : /* @
 }, "busy");
 function ResourcesSection({ ctx, resources }) {
   const [draft, setDraft] = useState(null);
-  const { write, choose, busy, setBusy, error, setError, saving } = useResourcesWrite(ctx);
+  const { write, choose, busy, bump, error, setError, saving } = useResourcesWrite(ctx);
   if (resources === undefined)
     return null;
   const open = (d) => {
+    bump();
     setDraft(d);
-    setError(null);
-    setBusy(null);
   };
   const finish = (pending) => {
     pending.then((ok) => {
@@ -9990,6 +10027,8 @@ function ResourcesSection({ ctx, resources }) {
   };
   const save = (e, d) => {
     e.preventDefault();
+    if (saving)
+      return;
     const name = d.name.trim();
     const others = othersOf(resources, d);
     if (Object.hasOwn(others, name))
@@ -10000,15 +10039,14 @@ function ResourcesSection({ ctx, resources }) {
   function usage(d) {
     return resources?.items.find((r) => r.name === d.original);
   }
-  const choice = busyChoice(busy, saving, (stop) => finish(choose(stop)), () => setBusy(null));
+  const choice = busyChoice(busy, saving, (stop) => finish(choose(stop)), bump);
   const form = (d) => /* @__PURE__ */ jsx34(ResourceForm, {
     d,
     usage: usage(d),
     hints: resources,
     onChange: (next) => {
+      bump();
       setDraft(next);
-      setError(null);
-      setBusy(null);
     },
     error,
     saving,
@@ -10057,6 +10095,7 @@ function ResourcesSection({ ctx, resources }) {
               children: form(draft)
             }, r.name) : /* @__PURE__ */ jsx34(ResourceRow, {
               r,
+              saving,
               onEdit: () => open(draftOf(r.name, r.slots))
             }, r.name))
           }, "rows"),
@@ -10072,6 +10111,7 @@ function ResourcesSection({ ctx, resources }) {
         type: "button",
         className: "fc2-btn fc2-btn--sm fc2-res-add",
         "data-action": "add-resource",
+        disabled: saving,
         onClick: () => open(newDraft2()),
         children: [
           /* @__PURE__ */ jsx34(Glyph, {

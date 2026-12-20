@@ -29,7 +29,7 @@ except ImportError:  # non-POSIX: the in-process lock alone serializes init
     fcntl = None  # type: ignore[assignment]
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.store_kanban import sqlite_idle
+from ..foundation.sqlite_store import immediate, open_rw, sqlite_idle
 from . import core
 
 logger = logging.getLogger(__name__)
@@ -311,17 +311,6 @@ def _init_guard(path: Path, wait_s: float) -> Iterator[None]:
         _INIT_LOCK.release()
 
 
-def _connect(target: Path, busy_ms: int) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(target), timeout=busy_ms / 1000, isolation_level=None)
-    try:
-        conn.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
-    except sqlite3.Error:
-        conn.close()
-        raise
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def open_summaries_rw(path: Optional[Path] = None, *, busy_ms: int = BUSY_TIMEOUT_MS) -> sqlite3.Connection:
     """Writable WAL connection waiting at most ``busy_ms`` on contention.
 
@@ -330,10 +319,10 @@ def open_summaries_rw(path: Optional[Path] = None, *, busy_ms: int = BUSY_TIMEOU
     target = resolve_db_path(path)
     key = str(target.resolve())
     if key in _INITIALIZED and target.is_file():
-        return _connect(target, busy_ms)
+        return open_rw(target, busy_ms=busy_ms)
     target.parent.mkdir(parents=True, exist_ok=True)
     with _init_guard(target, busy_ms / 1000):
-        conn = _connect(target, busy_ms)
+        conn = open_rw(target, busy_ms=busy_ms)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA_SQL)
@@ -352,14 +341,8 @@ def _writing(db_path: Optional[Path], busy_ms: int = BUSY_TIMEOUT_MS) -> Iterato
     """
     target = resolve_db_path(db_path)
     try:
-        with closing(open_summaries_rw(target, busy_ms=busy_ms)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            conn.execute("COMMIT")
+        with closing(open_summaries_rw(target, busy_ms=busy_ms)) as conn, immediate(conn):
+            yield conn
     except sqlite3.Error:
         _INITIALIZED.discard(str(target.resolve()))
         raise

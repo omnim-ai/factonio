@@ -183,8 +183,8 @@ function NameField({ d, hint, error, onChange }: { d: ResourceDraft; hint: strin
   </div>
 }
 
-/** The create/edit form: name, how many slots and how they are named. The server validates the name on save and
- * decides which slots in use it removes (`busy`, its choices). */
+/** The create/edit form: name, how many slots and how they are named, disabled while a save is in flight. The
+ * server validates the name on save and decides which slots in use it removes (`busy`, its choices). */
 export function ResourceForm({ d, usage, hints, onChange, error, saving, busy, onSubmit, onCancel, onRemove }: {
   d: ResourceDraft; usage: SharedResourceV2 | undefined; hints: Pick<ResourcesPolicyV2, 'name_hint' | 'slot_hint'>; onChange: Edit
   error: { field: ErrorField; message: string } | null; saving: boolean; busy: ReactNode
@@ -193,8 +193,10 @@ export function ResourceForm({ d, usage, hints, onChange, error, saving, busy, o
   const onKeyDown = (e: KeyboardEvent<HTMLFormElement>) => { if (e.key === 'Escape' && !saving) { e.preventDefault(); onCancel() } }
   return <form className="fc2-res-form" data-resources-editor="true" aria-labelledby="fc2-res-form-h" aria-busy={saving ? 'true' : 'false'} noValidate onSubmit={onSubmit} onKeyDown={onKeyDown}>
     <FormHead key="h" d={d} usage={usage} />
-    <NameField key="n" d={d} hint={hints.name_hint} error={error?.field === 'name' ? error.message : null} onChange={onChange} />
-    <Slots key="s" d={d} onChange={onChange} hint={hints.slot_hint} />
+    <fieldset key="f" className="fc2-res-fields" disabled={saving}>
+      <NameField key="n" d={d} hint={hints.name_hint} error={error?.field === 'name' ? error.message : null} onChange={onChange} />
+      <Slots key="s" d={d} onChange={onChange} hint={hints.slot_hint} />
+    </fieldset>
     <EnvLine key="env" d={d} />
     {error?.field === 'form' ? <p key="e" className="fc2-err" role="alert">{error.message}</p> : null}
     {busy ?? <FormBar key="bar" d={d} saving={saving} onCancel={onCancel} onRemove={onRemove} />}

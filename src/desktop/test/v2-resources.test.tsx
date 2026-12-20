@@ -37,9 +37,9 @@ const restLog = (m: Mounted) => m.rests.map(r => ({ path: r.path, method: r.opts
 const NAME_HINT = 'Letters, digits and _, starting with a letter. Names may not differ only by case.'
 const SLOT_HINT = 'Slot names are unique and contain no spaces or commas.'
 const RESOURCES: PolicyResponse['resources'] = { tab: false, name_hint: NAME_HINT, slot_hint: SLOT_HINT, error: null, stop_supported: true, items: [
-  { name: 'browser', slots: ['0'], in_use: 1, queued: 2, busy: ['0'], retiring: [] },
-  { name: 'port', slots: ['10001', '10002'], in_use: 0, queued: 0, busy: [], retiring: [] },
-  { name: 'display', slots: [':1', ':2'], in_use: 0, queued: 0, busy: [], retiring: [] },
+  { name: 'browser', slots: ['0'], in_use: 1, queued: 2, busy: ['0'], retiring: [], configured: true },
+  { name: 'port', slots: ['10001', '10002'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true },
+  { name: 'display', slots: [':1', ':2'], in_use: 0, queued: 0, busy: [], retiring: [], configured: true },
 ] }
 
 function openResources(rest?: RestHandler, resources: PolicyResponse['resources'] = RESOURCES) {
@@ -202,7 +202,7 @@ describe('Shared resources (owner capacity)', () => {
   })
 
   test('a save the server finds removing slots in use offers its choices, and only the server decides which', async () => {
-    const busy = { ...RESOURCES, items: [{ name: 'port', slots: ['10001', '10002', '10003'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: [] }] }
+    const busy = { ...RESOURCES, items: [{ name: 'port', slots: ['10001', '10002', '10003'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: [], configured: true }] }
     const confirm: ResourcesConfirmV2 = { affected: [{ name: 'port', labels: ['10003'] }], choices: ['finish', 'stop'], stop_refusal: null }
     const m = openResources(server(confirm, { ok: true, resources: busy, stopping: 1, confirm: null }), busy)
     edit(m, 'port')
@@ -215,7 +215,7 @@ describe('Shared resources (owner capacity)', () => {
     await settle(m)
     expect(writes(m).map(r => r.body)).toEqual([{ resources: { port: ['10001', '10002'] }, stop: true, confirmed: true }])
     expect(env.notifications).toEqual([{ kind: 'success', message: 'Saved port; stopping 1 hook' }])
-    tree = openResources(undefined, { ...busy, items: [{ name: 'port', slots: ['10001'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: ['10003'] }] }).tree()
+    tree = openResources(undefined, { ...busy, items: [{ name: 'port', slots: ['10001'], in_use: 2, queued: 0, busy: ['10001', '10003'], retiring: ['10003'], configured: true }] }).tree()
     expect(normText(get(resSection(tree), byAttr('data-resource', 'port')))).toContain('2 of 1 in use · 1 removed slot finishing')
   })
 
@@ -238,7 +238,7 @@ describe('Shared resources (owner capacity)', () => {
   test('a long numbered run collapses to its first slots and the last, in the rows and the form; named slots never do', () => {
     const many = Array.from({ length: 40 }, (_, i) => String(10001 + i))
     const names = Array.from({ length: 8 }, (_, i) => `:${i + 1}`)
-    const m = openResources(undefined, { ...RESOURCES, items: [{ name: 'port', slots: many, in_use: 0, queued: 0, busy: [], retiring: [] }, { name: 'display', slots: names, in_use: 0, queued: 0, busy: [], retiring: [] }] })
+    const m = openResources(undefined, { ...RESOURCES, items: [{ name: 'port', slots: many, in_use: 0, queued: 0, busy: [], retiring: [], configured: true }, { name: 'display', slots: names, in_use: 0, queued: 0, busy: [], retiring: [], configured: true }] })
     const rowChips = (name: string) => findAll(get(m.render(), byAttr('data-resource', name)), n => hasCls('fc2-chip')(n) || hasCls('fc2-res-gap')(n)).map(h => normText(h.node))
     expect(rowChips('port')).toEqual(['10001', '10002', '10003', '… 36 more …', '10040'])
     expect(rowChips('display')).toEqual(names)
@@ -247,6 +247,45 @@ describe('Shared resources (owner capacity)', () => {
     expect(chips(m.render()).length).toBe(5)
     for (let i = 0; i < 33; i++) press(m, 'fewer-slots')
     expect(chips(m.render())).toEqual(['10001', '10002', '10003', '10004', '10005', '10006'])
+  })
+
+  test('a removed resource still draining is shown but never editable or resubmitted with another edit', async () => {
+    const draining = { ...RESOURCES, items: [RESOURCES.items[0]!, { name: 'port', slots: [], in_use: 1, queued: 0, busy: ['4107'], retiring: ['4107'], configured: false }] }
+    const m = openResources(server(NO_BUSY, { ...saved, resources: draining }), draining)
+    let tree = m.render()
+    const port = get(resSection(tree), byAttr('data-resource', 'port'))
+    expect([normText(port), find(port, byAttr('aria-label', 'Edit port'))]).toEqual(['port 4107 Removed · 1 removed slot finishing', null])
+    tree = edit(m, 'browser')
+    press(m, 'more-slots')
+    await saveResources(m)
+    tree = press(m, 'add-resource')
+    type(tree, 'name', 'gpu')
+    await saveResources(m)
+    expect(writes(m).map(r => r.body)).toEqual([
+      { resources: { browser: ['0', '1'] }, confirmed: true },
+      { resources: { browser: ['0'], gpu: ['0'] }, confirmed: true },
+    ])
+  })
+
+  test('a late save never replaces or closes a newer draft, and edits wait while a save is in flight', async () => {
+    let release: (v: unknown) => void = () => undefined
+    const late = new Promise(resolve => { release = resolve })
+    const m = openResources((_p, opts) => (opts?.body as { confirmed?: boolean } | undefined)?.confirmed === false ? late : saved)
+    edit(m, 'browser')
+    ;(resForm(m.render()).props['onSubmit'] as (e: unknown) => void)(makeEvent())
+    let tree = m.render()
+    const disabled = (t: unknown) => [get(t, byAttr('aria-label', 'Edit port')).props['disabled'], get(resForm(t), n => n.type === 'fieldset').props['disabled']]
+    expect(disabled(tree)).toEqual([true, true])
+    ;(resForm(tree).props['onSubmit'] as (e: unknown) => void)(makeEvent())  // a second submit sends nothing
+    expect(restLog(m).length).toBe(1)
+    press(m, 'cancel-resources')  // Cancel stays available: it drops the draft this save belonged to
+    tree = edit(m, 'port')
+    type(tree, 'name', 'ports')
+    release({ ok: false, resources: RESOURCES, stopping: 0, confirm: { affected: [{ name: 'browser', labels: ['0'] }], choices: ['finish'], stop_refusal: null } })
+    tree = await settle(m)
+    expect([resInput(tree, 'name').props['value'], find(resForm(tree), byAttr('data-removed-busy', 'browser 0'))]).toEqual(['ports', null])
+    expect(writes(m)).toEqual([])  // the superseded preview is never committed
+    expect(get(tree, byAttr('aria-label', 'Edit browser')).props['disabled']).toBe(false)
   })
 
   test('Cancel and Escape drop the form', () => {
@@ -318,6 +357,27 @@ describe('Resources tab (GET /v2/resources)', () => {
     openTab(BOARD).tree()
     expect(env.client.invalidated).toEqual(['factonio/v2/resources'])
     expect(env.queries.filter(q => q.key.join('/') === 'factonio/v2/resources').map(q => q.interval)).toContain(3000)
+  })
+
+  test('an open tab keeps its last reading, its polling and the tab itself through a refresh error, then recovers', () => {
+    let state: QueryResult = ok(BOARD)
+    const table = (key: string): QueryResult | undefined => ({ status: ok({ capabilities: ['v2_repos', 'v2_policy', 'v2_resources', 'v2_resources_write'], attention: null }), repos: ok(REPOS), policy: ok(POLICY), resources: state } as Record<string, QueryResult>)[key]
+    env.queryData = { v2: (o: UseQueryOptions<unknown>) => table(String(o.queryKey[2])) ?? LOADING }
+    const m = mountArea('page')
+    setLocation('#/factonio?tab=resources')
+    const tree = () => { m.render(); return m.render() }
+    tree()
+    state = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'resources.db is unreadable.' } } } }
+    let t = tree()
+    const selected = (x: unknown) => get(x, n => n.props['role'] === 'tab' && n.props['aria-selected'] === 'true').props['data-tab']
+    expect([tabs(t), selected(t)]).toEqual([['work', 'ledger', 'insights', 'resources', 'settings'], 'resources'])
+    expect(find(t, byAttr('data-resource-detail', 'browser'))).not.toBeNull()  // last good content
+    expect(normText(get(t, byAttr('data-refresh-error', 'true')))).toBe("Couldn't refresh: resources.db is unreadable. Showing the last reading; retrying.")
+    expect(env.queries.filter(q => q.key.join('/') === 'factonio/v2/resources').map(q => q.interval)).toContain(3000)  // still polling
+    state = ok({ ...BOARD, items: [BOARD.items[1]] })
+    t = tree()
+    expect([find(t, byAttr('data-refresh-error', 'true')), selected(t), find(t, byAttr('data-resource-detail', 'port')) !== null]).toEqual([null, 'resources', true])
+    expect(m.rests).toEqual([])  // reading never writes
   })
 
   test('no resources points to Settings', () => {

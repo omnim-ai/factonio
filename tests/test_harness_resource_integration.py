@@ -268,7 +268,8 @@ class TestResourceRecovery(unittest.TestCase):
             self.assertIsNone(keep.poll(lambda: {"browser": ("0", "1")}))
             drain = store.Reservation({"port": 1}, "drain", "other", stoppable=True)  # a port the owner retired earlier
             self.assertIsNone(drain.poll(lambda: {"port": ("4107",)}))
-            thread, out = in_thread(lambda: hr.run_harness_hooks(repo))
+            events: list[dict[str, Any]] = []
+            thread, out = in_thread(lambda: hr.run_harness_hooks(repo, progress_cb=events.append))
             jobs.wait_started("pw")
             first = jobs.start("pw")
             self.assertEqual(first[1], "1")
@@ -300,6 +301,11 @@ class TestResourceRecovery(unittest.TestCase):
             pw = out[0]["results"][0]
             self.assertEqual((pw["ok"], pw["requeued"], pw["resources"]),
                              (True, ["the host owner removed the shared resource slot it held"], {"browser": ["0"]}), pw)
+            # the stopped run is reported as requeued, never as a completed failure; the replacement reports its own
+            self.assertEqual([(e["event"], e.get("ok")) for e in events if e["event"].startswith("hook_") and
+                              e["event"] != "hook_waiting"],
+                             [("hook_started", None), ("hook_requeued", None), ("hook_started", None),
+                              ("hook_finished", True)])
 
     def test_a_nested_run_that_needs_its_outer_hooks_slot_fails_instead_of_hanging(self):
         with isolated_hermes_home() as home:
@@ -324,6 +330,45 @@ class TestResourceRecovery(unittest.TestCase):
             self.assertTrue(out["ok"], out)
             self.assertIn("Shared resources would deadlock: outer", out["stdout"])
             self.assertIsNone(jobs.start("nested"))
+
+    def test_an_exclusive_hooks_nested_claim_passes_a_claimant_waiting_for_the_host_lock(self):
+        # A holds the exclusive host lock and its command runs a nested managed hook claiming the only browser; B,
+        # a shared claimant queued first, must not take the slot and then wait for A's lock (a mixed-lock cycle)
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            inner = v5_repo(home, [jobs.hook("nested")])
+            nested = ("import sys, json, pathlib, time; sys.path.insert(0, sys.argv[1]);"
+                      "gate = pathlib.Path(sys.argv[3]); gate.with_suffix('.held').write_text('')\n"
+                      "while not gate.exists(): time.sleep(0.02)\n"
+                      "from factonio.harness.runtime_parts import resource_store as s; s.POLL_INTERVAL_S = 0.02\n"
+                      "from tests._harness_fixtures import approval_stub\n"
+                      "with approval_stub():\n"
+                      "    from factonio.harness.runtime import run_harness_hooks; import factonio.harness.runtime as r\n"
+                      "    r.POLL_INTERVAL_S = 0.02\n"
+                      "    res = run_harness_hooks(sys.argv[2])\n"
+                      "print(json.dumps(res['results'][0]['ok']))")
+            outer = {"name": "outer", "kind": "custom", "exclusive": True,
+                     "command": [sys.executable, "-c", nested, str(PLUGIN_ROOT / "src"), str(inner), str(home / "go")]}
+            a_repo = v5_repo(home / "a", [outer])
+            b_repo = v5_repo(home / "b", [jobs.hook("b")])
+            env = {"PYTHONPATH": os.pathsep.join([str(PLUGIN_ROOT / "src"), str(PLUGIN_ROOT)])}
+            with mock.patch.dict(os.environ, env):
+                a, a_out = in_thread(lambda: hr.run_harness_hooks(a_repo))
+                until(lambda: (home / "go.held").exists())  # A's command runs under the exclusive lock
+                b, b_out = in_thread(lambda: hr.run_harness_hooks(b_repo))
+                until(lambda: any(r["hook"] == "b" for r in store.live_rows()))
+                time.sleep(0.2)  # B polls several times
+                self.assertEqual([r["hook"] for r in store.live_rows() if r["acquired_at"] is not None], [])
+                (home / "go").write_text("")
+                a.join(60)
+                b.join(60)
+            self.assertFalse(a.is_alive() or b.is_alive(), "the runs deadlocked")
+            outer_res, b_res = a_out[0]["results"][0], b_out[0]["results"][0]
+            self.assertEqual((outer_res["ok"], outer_res["stdout"].strip()), (True, "true"), outer_res)
+            self.assertEqual((b_res["ok"], b_res["resources"]), (True, {"browser": ["0"]}), b_res)
+            self.assertLess(jobs.end("nested"), jobs.start("b")[0])  # the nested hook ran first, then B
+            self.assertEqual(b_res["host"]["lock"], "shared")
 
     def test_a_lost_runner_with_a_live_child_never_overlaps_and_recovers_after_it_exits(self):
         with isolated_hermes_home():

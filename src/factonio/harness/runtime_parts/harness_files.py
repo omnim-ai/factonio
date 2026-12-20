@@ -357,7 +357,8 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json, and ``batch`` unless it is
     schema v5 (`hook_report_version_errors`). Explicit ``hooks`` may be a subset of the approved schedule (owner
     approval binds each one's batch membership), selected only once the discovered complete plan passed
-    `refuse_invalid_plan`."""
+    `refuse_invalid_plan`, and each must claim exactly the ``resources`` its discovered declaration claims
+    (claims stay outside the approval digest, so a weaker copy is refused here, before anything queues or runs)."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
@@ -372,9 +373,20 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     if version_errors:
         raise ValueError(version_errors[0])
     hook_list = validate_hooks(hooks, subset=explicit)
+    if explicit:
+        _refuse_changed_claims(hook_list, info)
     if names is not None and (isinstance(names, str) or not names or not all(isinstance(n, str) for n in names)):
         raise ValueError("Hook names must be a non-empty list of declared hook names")
     unknown = sorted(set(names or ()) - {h["name"] for h in hook_list})
     if unknown:
         raise ValueError(f"Unknown hook name(s): {', '.join(map(repr, unknown))}")
     return [h for h in hook_list if (kinds is None or h["kind"] in kinds) and (names is None or h["name"] in names)]
+
+
+def _refuse_changed_claims(hook_list: list[dict[str, Any]], info: Mapping[str, Any]) -> None:
+    """``ValueError`` when an explicit hook's ``resources`` differ from its discovered declaration's (same name)."""
+    declared = {h["name"]: h.get("resources") for h in validate_hooks(info.get("hooks") or [])}
+    changed = sorted(h["name"] for h in hook_list if h["name"] in declared and h.get("resources") != declared[h["name"]])
+    if changed:
+        raise ValueError(f"Hook(s) {', '.join(map(repr, changed))} must claim exactly the resources "
+                         f"{HARNESS_JSON_NAME} declares for them")

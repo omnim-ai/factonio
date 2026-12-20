@@ -126,6 +126,22 @@ def capture_full_streams() -> Iterator[list[tuple[str, str]]]:
         _FULL_STREAMS.reset(token)
 
 
+# The private callback of `track_process_groups`, per thread / task context (never process-wide).
+_SPAWNED: contextvars.ContextVar[Optional[Callable[[int], None]]] = contextvars.ContextVar(
+    "factonio_spawned_groups", default=None)
+
+
+@contextlib.contextmanager
+def track_process_groups(record: Callable[[int], None]) -> Iterator[None]:
+    """Call ``record(pgid)`` with the new process group (= session) of every `run_process_captured` command started
+    in this context while it is open, right after it is spawned and before its output is read."""
+    token = _SPAWNED.set(record)
+    try:
+        yield
+    finally:
+        _SPAWNED.reset(token)
+
+
 def _communicate(proc: subprocess.Popen[Any], timeout: Union[int, float], mod: Any) -> tuple[bytes, bytes, bool]:
     """``(stdout, stderr, timed_out)``; a timeout kills the process group and appends a note to ``stderr``."""
     try:
@@ -178,6 +194,9 @@ def run_process_captured(
         code, err = 126 if isinstance(exc, PermissionError) else 127, str(exc).encode("utf-8", "replace")
     else:
         try:
+            record = _SPAWNED.get()
+            if record is not None and os.name == "posix":
+                record(proc.pid)
             out, err, timed_out = _communicate(proc, timeout, mod)
             code = None if timed_out else proc.returncode
         finally:

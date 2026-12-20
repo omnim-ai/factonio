@@ -51,7 +51,8 @@ from ..metrics import otlp
 from ..setup.profile_setup import run_doctor
 from . import memo, specialists
 from .actions import approve_harness_action, revoke_harness_action
-from .watermark import StoreUnavailableError
+from .served import TITLE_MAX_CHARS, served_text
+from .watermark import StoreUnavailableError, host_roots
 
 PRECEDENCE: tuple[str, ...] = ("repo", "global", "default")
 SOURCES: tuple[str, ...] = (*PRECEDENCE, "invalid")
@@ -683,7 +684,8 @@ def _capacities(settings: Mapping[str, Any]) -> tuple[dict[str, tuple[str, ...]]
 def resources_policy(settings: Mapping[str, Any]) -> dict[str, Any]:
     """The `/v2/policy` ``resources`` block from one live `resources.db` snapshot: each owner-configured or still
     busy resource with its slot labels, live ``in_use`` / ``queued`` counts and ``busy`` labels (removed ones still
-    finishing included), the Resources tab switch, the name and slot rules in words, and whether this host can stop
+    finishing included), whether the owner configures it (``configured``: only those form the editable capacity a
+    write replaces; a removed resource still draining is shown, never resubmitted), the Resources tab switch, the name and slot rules in words, and whether this host can stop
     a hook on a removed slot. An invalid ``settings.resources`` or an unreadable store serves no items and an
     ``error`` (never an idle reading)."""
     capacities, error = _capacities(settings)
@@ -694,7 +696,7 @@ def resources_policy(settings: Mapping[str, Any]) -> dict[str, Any]:
         except resource_store.ResourceStoreError as exc:
             capacities, error = {}, f"Live slot use is unavailable: {exc}"
     items = [{"name": name, "slots": view["labels"], "in_use": len(view["held"]), "queued": len(view["queued"]),
-              "busy": [label for label, _ in view["held"]], "retiring": view["retiring"]}
+              "busy": [label for label, _ in view["held"]], "retiring": view["retiring"], "configured": name in capacities}
              for name, view in resource_slots.board(rows, capacities).items() if view["labels"] or view["held"]]
     return {"tab": settings.get("resources_tab") is True, "name_hint": RESOURCE_NAME_HINT,
             "slot_hint": RESOURCE_SLOT_HINT, "error": error, "items": items,
@@ -703,8 +705,9 @@ def resources_policy(settings: Mapping[str, Any]) -> dict[str, Any]:
 
 def resources_board(settings: Mapping[str, Any]) -> dict[str, Any]:
     """`GET /v2/resources`: from one live snapshot, every resource by name with each slot's holder (labels in
-    configured order), its retiring slots and its FIFO queue (oldest first), Card titles read in one batch. A holder
-    whose Card the board no longer has keeps its id with an empty title and Workstream. `StoreUnavailableError` when
+    configured order), its retiring slots and its FIFO queue (oldest first), Card titles read in one batch and
+    served through `served_text` (a title naming a host path or holdout is withheld as empty). A holder whose Card
+    the board no longer has keeps its id with an empty title and Workstream. `StoreUnavailableError` when
     `resources.db` is unreadable; an invalid ``settings.resources`` is a readable ``error``."""
     capacities, error = _capacities(settings)
     try:
@@ -712,10 +715,12 @@ def resources_board(settings: Mapping[str, Any]) -> dict[str, Any]:
     except resource_store.ResourceStoreError as exc:
         raise StoreUnavailableError(str(exc)) from None
     heads = _card_heads({str(r["card_id"]) for r in rows if r["card_id"]})
+    roots = host_roots(read_registry()) if heads else ()
 
     def who(row: Mapping[str, Any], since: Any) -> dict[str, Any]:
         head = heads.get(str(row["card_id"] or ""), {})
-        return {"card_id": row["card_id"], "title": head.get("title", ""), "workstream": head.get("workstream", ""),
+        title = served_text(head.get("title"), TITLE_MAX_CHARS, roots) or ""
+        return {"card_id": row["card_id"], "title": title, "workstream": head.get("workstream", ""),
                 "hook": row["hook"], "repo": row["repo"], "since": float(since)}
 
     items = []
@@ -748,10 +753,12 @@ def _card_heads(card_ids: set[str]) -> dict[str, dict[str, str]]:
 def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
     """The owner's ``PUT /v2/resources`` (``body`` already strictly typed): under the settings lock, decide which busy
     labels this edit removes (`resource_slots.displaced`, never every retired label). ``confirmed: false`` previews
-    that with the owner's choices and writes nothing; ``confirmed: true`` writes ``resources`` / ``tab`` in one
-    write, then (``stop: true``) asks only the displaced hooks to stop and requeue. ``ValueError`` (nothing written)
-    for an invalid value or a stop this host cannot do safely; `StoreUnavailableError` for an unreadable store. A
-    retried identical save removes nothing, so it stops nothing again."""
+    that with the owner's choices and writes nothing; ``confirmed: true`` with ``stop: true`` first records the
+    displaced hooks' stops inert (`resource_store.mark_stop`), then writes ``resources`` / ``tab`` in one write, then
+    activates exactly those stops (`confirm_stop`); a store failure before the write leaves settings unchanged, and a
+    failure after it leaves the recorded stops for a retry of the same edit to activate. ``ValueError`` (nothing
+    written) for an invalid value or a stop this host cannot do safely; `StoreUnavailableError` for an unreadable or
+    failing store. A retried identical save removes nothing new, so it stops nothing again."""
     with config.settings_lock():
         settings = config.read_plugin_settings_strict()
         if settings is None:
@@ -762,25 +769,37 @@ def save_resources(body: Mapping[str, Any]) -> dict[str, Any]:
         removed = resource_slots.removed_labels(old, new)
         try:
             rows = resource_store.live_rows() if removed else []
+            refusal = resource_store.stop_refusal(rows, old, new)
+            if body["confirmed"] is not True:
+                return {"ok": False, "resources": resources_policy(settings), "stopping": 0,
+                        "confirm": _confirm(rows, removed, refusal)}
+            if body.get("stop") is True and refusal is not None:
+                raise ValueError(refusal)
+            key = resource_store.mark_stop(old, new) if body.get("stop") is True else None
+            try:
+                config.save_settings(write)
+            except BaseException:
+                if key is not None:
+                    resource_store.cancel_stop(key)
+                raise
+            stopping = resource_store.confirm_stop(key, STOP_REASON) if key is not None else 0
         except resource_store.ResourceStoreError as exc:
             raise StoreUnavailableError(str(exc)) from None
-        refusal = resource_store.stop_refusal(rows, old, new)
-        if body["confirmed"] is not True:
-            affected: dict[str, list[str]] = {}
-            for held in resource_slots.displaced(rows, removed).values():
-                for name, labels in held.items():
-                    affected.setdefault(name, []).extend(labels)
-            confirm = {"affected": [{"name": n, "labels": sorted(set(ls))} for n, ls in sorted(affected.items())],
-                       "choices": ["finish"] if refusal else ["finish", "stop"], "stop_refusal": refusal}
-            return {"ok": False, "resources": resources_policy(settings), "stopping": 0, "confirm": confirm}
-        if body.get("stop") is True and refusal is not None:
-            raise ValueError(refusal)
-        config.save_settings(write)
-        stopping = resource_store.owner_stop(old, new, STOP_REASON) if body.get("stop") is True else 0
         saved = config.read_plugin_settings_strict()
     if saved is None:
         raise StoreUnavailableError("config.yaml is unreadable after the write")
     return {"ok": True, "resources": resources_policy(saved), "stopping": stopping, "confirm": None}
+
+
+def _confirm(rows: list[dict[str, Any]], removed: Mapping[str, frozenset[str]], refusal: Optional[str]
+             ) -> dict[str, Any]:
+    """A preview's ``confirm``: the busy labels the edit removes and the owner's choices for them."""
+    affected: dict[str, list[str]] = {}
+    for held in resource_slots.displaced(rows, removed).values():
+        for name, labels in held.items():
+            affected.setdefault(name, []).extend(labels)
+    return {"affected": [{"name": n, "labels": sorted(set(ls))} for n, ls in sorted(affected.items())],
+            "choices": ["finish"] if refusal else ["finish", "stop"], "stop_refusal": refusal}
 
 
 def load_policy(plugin_dir: Path) -> dict[str, Any]:

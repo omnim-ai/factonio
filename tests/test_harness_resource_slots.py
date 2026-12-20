@@ -5,10 +5,12 @@ shell (`resource_store`: job-lifetime ownership, recovery, forged chains). Real-
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -94,6 +96,23 @@ class TestHookSchema(unittest.TestCase):
                          ["hook 'e2e' declares `resources`; declare resource claims in .factonio/harness.json hooks"])
         self.assertEqual(md_v5_key_errors("- **e2e** (`custom`): `run` [covers: `resources: x`]\nresources: `x`\n"), [])
 
+    def test_an_explicit_hook_copy_must_claim_exactly_what_its_declaration_claims(self):
+        from factonio.harness.runtime_parts.harness_files import selected_hooks
+        from tests.test_harness_resource_integration import v5_repo
+
+        declared = {"name": "claimed", "kind": "custom", "command": ["true"], "resources": {"browser": 2}}
+        with isolated_hermes_home() as home:
+            repo = v5_repo(home, [{**declared, "batch": 1}, {"name": "lint", "kind": "custom", "command": ["true"],
+                                                              "batch": 2}])
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            base = {k: v for k, v in declared.items() if k != "resources"} | {"batch": 1}
+            for weaker in ({}, {"resources": {"browser": 1}}, {"resources": {"browser": 2, "port": 1}}):
+                with self.subTest(weaker=weaker), self.assertRaisesRegex(ValueError, "must claim exactly"):
+                    selected_hooks(repo, [base | weaker], None, manifest)
+            same = selected_hooks(repo, [base | {"resources": {"browser": 2}}], None, manifest)
+            self.assertEqual(same[0]["resources"], {"browser": 2})
+            self.assertEqual([h["name"] for h in selected_hooks(repo, None, None, None, ["claimed"])], ["claimed"])
+
     def test_adding_a_claim_keeps_the_approval_digest(self):
         from factonio.harness import approval as ha
 
@@ -147,6 +166,14 @@ class TestAdmission(unittest.TestCase):
                          "Waiting for browser resource: 1 removed slot is still in use; it frees up as those hooks end")
         self.assertIsNone(core.admission(rows, "c", {"browser": ("0", "1")}).labels)
         self.assertEqual(core.admission(rows[1:], "c", {"browser": ("0", "1")}).labels, {"browser": ("0",)})
+
+
+    def test_a_hold_waiting_for_the_host_lock_never_holds_up_the_queue_behind_it(self):
+        rows = [{**row(1, "b", "browser", waiting=True), "lock_wait": 1}, row(2, "nested", "browser", waiting=True)]
+        self.assertEqual(core.admission(rows, "nested", self.CAPS).labels, {"browser": ("0",)})
+        rows[0]["lock_wait"] = 0
+        self.assertEqual(core.wait_message(core.admission(rows, "nested", self.CAPS).waits[0]),
+                         "Waiting for browser resource: 1 ahead in the queue")
 
 
 class TestDeadlocks(unittest.TestCase):
@@ -227,6 +254,49 @@ class TestStore(unittest.TestCase):
                 assert child.stdin is not None
                 child.stdin.close()
                 child.wait(30)
+                self.assertIsNone(later.poll(self.CAPS))
+            finally:
+                later.close()
+
+    def test_a_clean_environment_child_of_a_managed_command_keeps_the_label_and_a_stop_ends_it(self):
+        from factonio.foundation.git_cli import run_process_captured
+
+        # the command starts a child with an empty environment (no hold marker) and exits at once
+        launcher = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+                    " env={}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
+        with isolated_hermes_home():
+            held = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
+            self.assertIsNone(held.poll(self.CAPS))
+            with held.running():
+                out = run_process_captured([sys.executable, "-c", launcher], Path.cwd(), 30, {**os.environ, **held.env()})
+            child = int(out["stdout"].strip())
+            held.close()  # the runner and the marked command are gone; the clean child is not
+            later = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
+            try:
+                self.assertEqual(later.poll(self.CAPS)[0]["message"], "Waiting for browser resource: all 1 slot in use")
+                self.assertTrue(Path(f"/proc/{child}").exists() or os.kill(child, 0) is None)
+                store.end_job_tree(held.hold)  # an owner stop reaches the clean child through its process group
+                deadline = time.monotonic() + 30
+                while later.poll(self.CAPS) is not None:
+                    self.assertLess(time.monotonic(), deadline, "the label never came back")
+                    time.sleep(0.05)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child, 0)
+            finally:
+                later.close()
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child, 9)
+
+    def test_an_unreadable_group_record_keeps_the_label(self):
+        with isolated_hermes_home():
+            held = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
+            self.assertIsNone(held.poll(self.CAPS))
+            store._groups_path(held.hold).write_text("not a group\n", encoding="ascii")
+            held.close()
+            later = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
+            try:
+                self.assertIsNotNone(later.poll(self.CAPS))  # no positive evidence of release
+                store._groups_path(held.hold).write_text("", encoding="ascii")
                 self.assertIsNone(later.poll(self.CAPS))
             finally:
                 later.close()

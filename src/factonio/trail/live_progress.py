@@ -285,6 +285,9 @@ def _on_hook_event(snap: dict[str, Any], event: Mapping[str, Any], now_iso: str)
         return
     if event.get("event") == "hook_waiting":
         hooks[idx].update(waiting_message=waiting_message_or_none(event.get("message")))
+    elif event.get("event") == "hook_requeued":  # an owner stop: its replacement run reports its own progress
+        hooks[idx].update(status="requeued", started_at=None, duration_s=None, waiting_message=None)
+        snap["active_timeout_s"] = None
     elif event.get("event") == "hook_started":
         hooks[idx].update(status="running", started_at=now_iso, duration_s=None, waiting_message=None)
         snap["active_timeout_s"] = hooks[idx]["timeout_s"]
@@ -303,7 +306,7 @@ def apply_progress_event(snapshot: Mapping[str, Any], event: Any, now_iso: str) 
     if kind == "hooks_planned":
         snap.update(hooks=_planned_hooks(event), harness_present=True)
         _formal_rollup(snap, now_iso)
-    elif kind in ("hook_waiting", "hook_started", "hook_finished"):
+    elif kind in ("hook_waiting", "hook_requeued", "hook_started", "hook_finished"):
         _on_hook_event(snap, event, now_iso)
     return snap
 

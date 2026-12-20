@@ -50,7 +50,8 @@ _CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _VERDICT_SEVERITY: dict[Optional[str], int] = {"reject": 3, "warn": 2, None: 1, "pass": 0}
 CARD_STAGE = {"running": "running", "done": "pass", "blocked": "fail", "triage": "fail"}
 CHECK_STAGE = {"pass": "pass", "fail": "fail", "pending": "pending", "skipped": "skipped", "running": "running",
-                "queued": "running"}
+                "queued": "running", "requeued": "pending"}
+REQUEUED_TEXT = "Requeued: the host owner stopped it to remove its resource slot; it runs again from the start"
 
 
 # --- pure helpers ---------------------------------------------------------------------------------------------
@@ -429,8 +430,13 @@ def _formal_rows(receipt: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 
 def _status_text(group: str, item: Mapping[str, Any], roots: Sequence[str]) -> Optional[str]:
-    """A harness hook's resource wait message (`waiting_message_or_none`), the only per-check status line served."""
-    message = waiting_message_or_none(item.get("waiting_message")) if group == "harness" else None
+    """A harness hook's resource wait message (`waiting_message_or_none`), else `REQUEUED_TEXT` for a hook an owner
+    stop requeued: the only per-check status lines served."""
+    if group != "harness":
+        return None
+    message = waiting_message_or_none(item.get("waiting_message"))
+    if message is None and item.get("status") == "requeued":
+        return REQUEUED_TEXT
     return served_text(message, roots=roots) if message else None
 
 

@@ -23,6 +23,8 @@ class SharedResourceV2(_Wire):
     queued: int = Field(ge=0)
     busy: list[str] = Field(description="Labels held right now, including removed slots still finishing.")
     retiring: list[str] = Field(description="Busy labels capacity no longer has: removed slots still finishing.")
+    configured: bool = Field(description="Whether settings.resources configures it: only configured resources are "
+                                         "the capacity a write replaces; a removed one still in use is not.")
 
 
 class ResourcesPolicyV2(_Wire):

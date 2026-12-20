@@ -215,6 +215,28 @@ class TestLiveSnapshotCore(unittest.TestCase):
         snap = apply_progress_event(snap, {"event": "hook_started", "name": "e2e"}, t2)
         self.assertEqual((snap["hooks"][0]["status"], snap["hooks"][0]["waiting_message"]), ("running", None))
 
+    def test_an_owner_stopped_hook_shows_requeued_until_its_replacement_run_reports(self):
+        from factonio.trail.live_progress import apply_progress_event, normalize_live_snapshot
+        from tests import test_v2_workstreams as tw
+
+        t0, t1 = _iso(NOW), _iso(NOW + timedelta(seconds=5))
+        snap = apply_progress_event(_snap(), _planned(("e2e", "static_check", False, 600)), t0)
+        snap = apply_progress_event(snap, {"event": "hook_started", "name": "e2e"}, t0)
+        snap = apply_progress_event(snap, {"event": "hook_requeued", "name": "e2e"}, t1)
+        live = normalize_live_snapshot(snap)
+        assert live is not None
+        hook = live["hooks"][0]
+        self.assertEqual((hook["status"], hook["started_at"], hook["duration_s"]), ("requeued", None, None))
+        receipt = tw._receipt("acme-api", "e2e", "pending")
+        receipt["hooks"] = [{"name": "e2e", "status": "requeued"}]
+        units = tw._by_key(tw.ws.project_workstream(tw._facts(tw.TestRepoScopedUnits()._two_repo_cards(),
+                                                               meta={"mechanical_verifications": [receipt]})))
+        row = {c["name"]: c for c in units["pr:acme/api#7"]["checks"]}["e2e"]
+        self.assertEqual((row["state"], row["status_text"].split(":")[0]), ("pending", "Requeued"))
+        snap = apply_progress_event(snap, {"event": "hook_started", "name": "e2e"}, t1)
+        snap = apply_progress_event(snap, {"event": "hook_finished", "name": "e2e", "ok": True, "duration_s": 2}, t1)
+        self.assertEqual(snap["hooks"][0]["status"], "pass")  # the replacement run's own outcome
+
     def test_a_waiting_harness_check_serves_its_wait_message_on_the_workstream(self):
         from tests import test_v2_workstreams as tw
 

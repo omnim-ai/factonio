@@ -108,7 +108,7 @@ const sessionAnswers = (o: Answers = {}): Answers => ({
 })
 
 let clock: ReturnType<typeof spyOn<DateConstructor, 'now'>> | null = null
-beforeEach(() => { clock = spyOn(Date, 'now').mockReturnValue(NOW) })
+beforeEach(() => { clock = spyOn(Date, 'now').mockReturnValue(NOW); env.navigations.length = 0 })
 afterEach(() => {
   clock?.mockRestore()
   clock = null
