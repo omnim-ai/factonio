@@ -65,7 +65,7 @@ class DecisionHostProbeV1(_Wire):
     question: str; effect: str; expires_at: str; terms_digest: str; driver: bool
     choices: list[DecisionHostChoiceV1]; intent_prefix_chars: int = Field(ge=1)
     receipt: Optional[DecisionHostReceiptV1]
-    continuation: Literal["not_requested", "not_started", "pending", "accepted", "not_delivered", "unknown"]
+    continuation: Literal["not_requested", "not_started", "accepted", "not_delivered", "unknown"]
 
 
 class DecisionHostProbeResponse(_Wire): request: DecisionHostProbeV1

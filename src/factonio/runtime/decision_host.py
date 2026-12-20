@@ -8,9 +8,10 @@ only an explicit choice bound to the exact probe, generation, terms, choice and 
 owner, and it never claims attested human presence.
 
 A probe's only effects are its own reserved Trail rows (`trail.decision_host`) and, after a new choice commits, one
-fixed notice to the session key the owner named when opening it, through the host's public keyed
-``inject_message``. Host acceptance is recorded as accepted, never as proof that the session acted. Mobile is
-deferred (omnim-ai/factonio#675): no chat command, chat message or phone page is offered.
+attempt to queue a fixed notice for the session key the owner named when opening it, through the host's public keyed
+``inject_message``, never retried. Host acceptance is recorded as accepted, never as proof that the session acted; a
+lost outcome reads ``unknown``. Mobile is deferred (omnim-ai/factonio#675): no chat command, chat message or phone page
+is offered.
 """
 
 from __future__ import annotations
@@ -48,8 +49,10 @@ from ..verification.decision_host import (
 PROBE_TTL = timedelta(minutes=30)
 PROBE_CHOICES: tuple[str, ...] = ("confirm", "decline")
 PROBE_QUESTION = "Confirm this harmless decision-host probe?"
-PROBE_EFFECT = ("Records your choice on the Decision Trail and sends one fixed notice to the session named when the "
-                "probe was opened. Nothing else changes.")
+PROBE_EFFECTS = {False: "Records your choice on the Decision Trail. No session is notified; nothing else changes.",
+                 True: ("Records your choice on the Decision Trail, then makes one attempt to queue a fixed notice for "
+                        "the session named when the probe was opened (delivery is not guaranteed and is never "
+                        "retried). Nothing else changes.")}
 _SESSION_KEY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,255}\Z")
 class DecisionRefused(Exception):
     """A refused decision-host request: nothing was written. ``status`` follows the public error contract."""
@@ -141,6 +144,7 @@ def _now() -> datetime:
 
 
 _UNAVAILABLE = "The Decision Trail is unavailable; nothing was recorded."
+_UNVERIFIED = "The Decision Trail could not be read, so this probe and any recorded choice could not be checked."
 
 
 def _valid_session(driver_session: Optional[str]) -> bool:
@@ -155,7 +159,7 @@ def _open(driver_session: Optional[str], actor: str, surface: str, now: Callable
     expires = (now() + PROBE_TTL).isoformat()
     try:
         row = store.open_probe({"generation": 1, "question": PROBE_QUESTION, "choices": list(PROBE_CHOICES),
-                                "effect": PROBE_EFFECT, "expires_at": expires, "driver_session": driver_session},
+                                "effect": PROBE_EFFECTS[driver_session is not None], "expires_at": expires, "driver_session": driver_session},
                                actor=actor)
     except (sqlite3.Error, OSError):
         raise DecisionRefused(503, "store_unavailable", _UNAVAILABLE) from None
@@ -209,20 +213,17 @@ def _load(probe_id: str, unavailable: str = _UNAVAILABLE) -> _Probe:
     return _Probe(record)
 
 
-def _outcome(probe: _Probe) -> Optional[Mapping[str, Any]]:
-    """The recorded continuation outcome: the newest attempt's, else a recovered ``unknown`` one, else ``None``."""
-    rows = [c["evidence"] for c in probe.record["continuations"]]
-    known = [e for e in rows if e.get("accepted") is not None]
-    return (known or rows or [None])[-1]
-
-
 def _continuation(probe: _Probe) -> str:
+    """A committed choice's notice attempt runs in the request that committed it, so a choice with no recorded
+    outcome lost that evidence: ``unknown`` (it may or may not have been queued; it is never sent again)."""
     if probe.evidence.get("driver_session") is None:
         return "not_requested"
-    outcome = _outcome(probe)
-    if outcome is None:
-        return "pending" if probe.record["choice"] is not None else "not_started"
-    return {True: "accepted", None: "unknown"}.get(outcome.get("accepted"), "not_delivered")
+    if probe.record["choice"] is None:
+        return "not_started"
+    outcomes = probe.record["continuations"]
+    if not outcomes:
+        return "unknown"
+    return "accepted" if outcomes[-1]["evidence"].get("accepted") is True else "not_delivered"
 
 
 def _view(probe: _Probe, surface: str, now: datetime) -> dict[str, Any]:
@@ -238,13 +239,10 @@ def _view(probe: _Probe, surface: str, now: datetime) -> dict[str, Any]:
             "intent_prefix_chars": INTENT_PREFIX_CHARS, "receipt": receipt, "continuation": _continuation(probe)}
 
 
-def _read(probe_id: str, surface: str, now: Callable[[], datetime] = _now) -> dict[str, Any]:
-    return _view(_load(probe_id), surface, now())
-
-
 def probe_view(probe_id: str, surface: str, now: Callable[[], datetime] = _now) -> dict[str, Any]:
-    """The public view of one probe for ``surface`` (each open choice carries its binding ``intent``)."""
-    return _read(probe_id, surface, now)
+    """The public view of one probe for ``surface`` (each open choice carries its binding ``intent``). An unreadable
+    Trail is a 503 that cannot say whether a choice was recorded."""
+    return _view(_load(probe_id, _UNVERIFIED), surface, now())
 
 
 def result_text(probe_id: str, receipt: Mapping[str, Any]) -> str:
@@ -254,26 +252,22 @@ def result_text(probe_id: str, receipt: Mapping[str, Any]) -> str:
             "test; no action is needed.")
 
 
+def _keyed_route(key: str) -> Optional[str]:
+    """``key`` when the host routes an injection by it, else ``None`` (no attempt; recorded not delivered). A classic
+    CLI host queues every injection into its own REPL whatever key it names, and reports ``session_surface()``
+    ``cli``; a host that cannot say is treated the same."""
+    surface = getattr(get_plugin_host(), "session_surface", None)
+    return key if callable(surface) and surface() != "cli" else None
+
+
 def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> None:
-    """After a new choice: send one fixed continuation notice to the named session and record the host's answer."""
+    """After a new choice: one attempt to queue the fixed notice for the named session; record the host's answer."""
     key = probe.evidence.get("driver_session")
     if key is None:
         return
-    accepted = inject_session_notice(lambda: key, lambda: result_text(probe.id, receipt))
-    try:
+    accepted = inject_session_notice(lambda: _keyed_route(key), lambda: result_text(probe.id, receipt))
+    with contextlib.suppress(sqlite3.Error, OSError):  # the choice stands; its outcome then reads unknown
         store.record_continuation(probe.id, str(receipt["id"]), accepted=accepted)
-    except (sqlite3.Error, OSError):  # the choice stands; a replay records the lost outcome as unknown
-        pass
-
-
-def _recover_continuation(probe: _Probe) -> None:
-    """On a replayed choice whose continuation outcome was never recorded: record it as ``unknown`` (the notice may
-    or may not have been sent), never sending the notice again."""
-    choice = probe.record["choice"]
-    if probe.evidence.get("driver_session") is None or choice is None or probe.record["continuations"]:
-        return
-    with contextlib.suppress(sqlite3.Error, OSError):
-        store.record_continuation(probe.id, str(choice["id"]), accepted=None)
 
 
 def _record(probe: _Probe, terms: Terms, intent: str, key: Any, now: Callable[[], datetime]) -> tuple[Any, bool]:
@@ -309,9 +303,7 @@ def decide(probe_id: str, caller: Caller, *, choice: Any, version: Any, idempote
     terms = probe.terms(choice, caller.surface)
     _refuse(confirm(terms), 409)
     row, replayed = _record(probe, terms, intent_digest(terms), idempotency_key, now)
-    if replayed:
-        _recover_continuation(_load(probe_id, _UNREAD_CHOICE))
-    else:
+    if not replayed:
         _wake(probe, row)
     view = _view(_load(probe_id, _UNREAD_CHOICE), caller.surface, now())
     return {"request": view, "receipt": view["receipt"], "replayed": replayed}

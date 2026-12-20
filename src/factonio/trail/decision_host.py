@@ -2,7 +2,7 @@
 
 A probe is a harmless owner-opened question whose only effects are its own Trail rows: the opening
 ``decision_host_probe``, at most one owner ``decision_host_choice`` and the ``decision_host_continuation`` outcome of
-the fixed notice sent to the session the owner named. All three names are reserved system decisions, so no note,
+the one attempt to queue a fixed notice for the session the owner named. All three names are reserved system decisions, so no note,
 agent tool or ``POST /trail/decisions`` can forge or supersede one. The choice is appended once per probe inside one
 ``BEGIN IMMEDIATE`` transaction; a replay of the same idempotency key returns the original receipt.
 """
@@ -93,11 +93,11 @@ def record_choice(probe_id: str, evidence: Mapping[str, Any], *, expires_at: str
     return row, status == "replayed"
 
 
-def record_continuation(probe_id: str, receipt_id: str, *, accepted: Optional[bool],
+def record_continuation(probe_id: str, receipt_id: str, *, accepted: bool,
                         db_path: Optional[Path] = None) -> dict[str, Any]:
-    """Append the outcome of the fixed continuation notice for ``receipt_id`` (``accepted``: the host accepted it;
-    never proof that the session acted on it; ``None``: the outcome was lost and is unknown)."""
+    """Append the outcome of the one attempt to queue the fixed continuation notice for ``receipt_id`` (``accepted``:
+    the host accepted it, never proof that the session acted on it). A choice with no such row lost its outcome."""
     return log_decision(CONTINUATION_DECISION, actor="orchestrator", phase="decision_host",
                         why="Fixed continuation notice for a decision-host probe choice.",
                         evidence={"probe_id": probe_id, "receipt_id": receipt_id, "accepted": accepted},
-                        result={True: "accepted", None: "unknown"}.get(accepted, "not_delivered"), db_path=db_path)
+                        result="accepted" if accepted else "not_delivered", db_path=db_path)

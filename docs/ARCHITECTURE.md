@@ -91,10 +91,11 @@ approval mode grants nothing. [runtime/decision_host.py](../src/factonio/runtime
 and runs the disposable probe end to end. `hermes factonio decision-host` and `/v2/decision-host/probes/*` are thin
 adapters. The reserved `decision_host_probe`, `decision_host_choice` and `decision_host_continuation` rows
 ([trail/decision_host.py](../src/factonio/trail/decision_host.py)) hold at most one choice per probe. A new choice
-sends one fixed notice to the session key the owner named when opening the probe, through the host's keyed
-`inject_message`, and never to another session. A replay sends nothing. HTTP owner input checks the process chain
+makes one attempt to queue a fixed notice for the session key the owner named when opening the probe, through the
+host's keyed `inject_message`, never to another session. A classic CLI host routes to its own REPL, so it gets no
+attempt. A replay sends nothing. HTTP owner input checks the process chain
 that started the server, not the gateway's own environment, which gains agent session keys as it runs turns. A
-continuation outcome lost to a store failure reads `unknown` on replay, without a second notice. Host acceptance is
+committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ### Storage write ownership

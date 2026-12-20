@@ -48,6 +48,9 @@ class FakeHost:
     def post_message(self, text: str) -> Any:
         raise AssertionError("the probe never posts outside a session")
 
+    def session_surface(self) -> str:
+        return ""  # a gateway serving a plugin route, outside any session: keyed routing applies
+
 
 @contextlib.contextmanager
 def owner_home(host: Optional[FakeHost] = None, facts: core.HostFacts = FULL) -> Iterator[Path]:
@@ -56,7 +59,8 @@ def owner_home(host: Optional[FakeHost] = None, facts: core.HostFacts = FULL) ->
             mock.patch.object(dh, "_process_environs", return_value=[{}, OWNER_SHELL]), \
             mock.patch.object(dh, "_serving_environs", return_value=[OWNER_SHELL]), \
             mock.patch.object(dh, "host_facts", return_value=facts), \
-            mock.patch("factonio.summaries.worker.get_plugin_host", return_value=host):
+            mock.patch("factonio.summaries.worker.get_plugin_host", return_value=host), \
+            mock.patch.object(dh, "get_plugin_host", return_value=host):
         yield home
 
 
@@ -424,6 +428,19 @@ class TestAuthorityHttp(unittest.TestCase):
                                                actor="cli", idempotency_key=key, now=dh._now)
             self.assertEqual(trail_rows(home), before)
 
+    def test_authority_probe_terms_promise_only_what_the_choice_can_do(self):
+        api, host = _Http(), FakeHost()
+        with owner_home(host):
+            silent, named = api.open(session=None), api.open()
+            recorded = api.post(silent["id"], choice_body(silent)).json()["request"]
+        self.assertIn("No session is notified", silent["effect"])
+        self.assertNotIn("sends", silent["effect"])
+        self.assertIn("one attempt", named["effect"])
+        self.assertIn("not guaranteed", named["effect"])
+        self.assertNotEqual(silent["effect"], named["effect"])
+        self.assertEqual((recorded["effect"], recorded["continuation"], host.calls),
+                         (silent["effect"], "not_requested", []))
+
     def test_authority_expired_probe_accepts_no_choice(self):
         api = _Http()
         with owner_home() as home:
@@ -444,17 +461,20 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual((res.status_code, res.json()["request"]["continuation"], len(host.calls)),
                          (201, "not_delivered", 1))
 
-    def test_authority_lost_continuation_outcome_reads_unknown_on_replay_without_a_second_notice(self):
+    def test_authority_lost_continuation_outcome_reads_unknown_at_once_and_is_never_resent(self):
         api, host = _Http(), FakeHost()
-        with owner_home(host):
+        with owner_home(host) as home:
             probe = api.open()
             with mock.patch.object(dh.store, "record_continuation", side_effect=sqlite3.OperationalError("locked")):
                 first = api.post(probe["id"], choice_body(probe))
+            reads = [api.get(probe["id"]).json()["request"], dh.probe_view(probe["id"], "cli")]
             again = api.post(probe["id"], choice_body(probe))
-            later = api.post(probe["id"], choice_body(probe))
-        self.assertEqual((first.status_code, first.json()["request"]["continuation"]), (201, "pending"))
+            rows = [r[0] for r in trail_rows(home)]
+        self.assertEqual((first.status_code, first.json()["request"]["continuation"]), (201, "unknown"))
+        self.assertEqual([r["continuation"] for r in reads], ["unknown", "unknown"], "a reload needs no replay")
+        self.assertEqual([r["receipt"] for r in reads], [first.json()["receipt"]] * 2)
         self.assertEqual((again.status_code, again.json()["request"]["continuation"]), (200, "unknown"))
-        self.assertEqual(later.json()["request"]["continuation"], "unknown")
+        self.assertEqual(rows, ["decision_host_probe", "decision_host_choice"], "nothing guesses the lost outcome")
         self.assertEqual(len(host.calls), 1, "the notice is never sent twice")
 
     def test_authority_store_failures_never_deny_a_committed_write(self):
@@ -522,6 +542,36 @@ class TestAuthorityContinuation(unittest.TestCase):
         self.assertEqual([c[2] for c in host.calls], [driver, sibling])
         self.assertIn(mine["id"], host.calls[0][0])
         self.assertNotIn(mine["id"], host.calls[1][0])
+
+    def test_authority_on_the_pinned_host_a_notice_reaches_only_the_named_session_or_none(self):
+        """The real Hermes ``PluginContext.inject_message``: a `hermes factonio` CLI process has no gateway, TUI or
+        bound REPL, so it declines; a classic REPL host would queue any keyed message into its own REPL, so the
+        probe declines there before asking; a gateway receives exactly the named key."""
+        from queue import SimpleQueue
+        from types import SimpleNamespace
+
+        from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+        driver, outcomes, routed = "agent:main:local:dm:local-driver", {}, []
+        for shape in ("cli_process", "repl_host", "gateway"):
+            with self.subTest(shape=shape), owner_home() as home:
+                (home / "config.yaml").write_text(
+                    "plugins:\n  entries:\n    factonio:\n      allow_gateway_injection: true\n", encoding="utf-8")
+                manager = PluginManager()
+                ctx = PluginContext(PluginManifest(name="factonio"), manager)
+                repl = SimpleNamespace(_agent_running=False, _pending_input=SimpleQueue(), _interrupt_queue=SimpleQueue())
+                if shape == "repl_host":
+                    manager._cli_ref = repl
+                if shape == "gateway":
+                    manager.set_gateway_message_injector(self, lambda **target: routed.append(target) or True)
+                api = _Http()
+                probe = api.open(session=driver)
+                with mock.patch("factonio.summaries.worker.get_plugin_host", return_value=ctx), \
+                        mock.patch.object(dh, "get_plugin_host", return_value=ctx):
+                    outcomes[shape] = api.post(probe["id"], choice_body(probe)).json()["request"]["continuation"]
+                self.assertTrue(repl._pending_input.empty() and repl._interrupt_queue.empty(), "no REPL gets it")
+        self.assertEqual(outcomes, {"cli_process": "not_delivered", "repl_host": "not_delivered", "gateway": "accepted"})
+        self.assertEqual([t["session_key"] for t in routed], [driver])
 
     def test_authority_no_mobile_chat_command_or_chat_message_entry_point_exists(self):
         package = PLUGIN_ROOT / "src" / "factonio"
@@ -603,6 +653,21 @@ class TestAuthorityCli(unittest.TestCase):
         self.assertEqual((code, after["state"]), (1, "decided"))
         self.assertIn("may have been recorded", both)
         self.assertNotIn("nothing was recorded", both)
+
+    def test_authority_an_unreadable_trail_after_a_committed_choice_is_unverified_never_unrecorded(self):
+        api = _Http()
+        with owner_home():
+            probe = api.open(session=None)
+            self.assertEqual(api.post(probe["id"], choice_body(probe)).status_code, 201)
+            with mock.patch.object(dh.store, "read_probe", side_effect=sqlite3.OperationalError("locked")):
+                got = api.get(probe["id"])
+                code, shown, _ = self._run("show", probe_id=probe["id"])
+            after = api.get(probe["id"]).json()["request"]
+        self.assertEqual((got.status_code, got.json()["detail"]["code"], code), (503, "store_unavailable", 1))
+        for message in (got.json()["detail"]["message"], shown):
+            self.assertIn("could not be checked", message)
+            self.assertNotIn("nothing was recorded", message)
+        self.assertEqual((after["state"], after["receipt"]["choice"]), ("decided", "confirm"))
 
     def test_authority_cli_open_reports_an_unavailable_store_as_json(self):
         with owner_home(), mock.patch.object(dh.store, "open_probe", side_effect=sqlite3.OperationalError("x")):
