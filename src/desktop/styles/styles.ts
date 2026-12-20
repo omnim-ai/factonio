@@ -273,6 +273,11 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-unit-text > .fc2-unit-title { line-height: 20px; }
 .fc2-unit-reason { display: block; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); white-space: normal; overflow-wrap: anywhere; }
 .fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
+/* A stack parent's reason: a line under its row button (sibling links, never nested), aligned past a hidden spine. */
+.fc2-unit-after { display: flex; gap: 10px; padding: 0 8px 4px; }
+.fc2-unit-after > .fc2-spine { visibility: hidden; }
+.fc2-unit-after > .fc2-unit-reason { flex: 1 1 auto; min-width: 0; }
+.fc2-reason-change, .fc2-unit-reason > .fc2-link { min-width: 24px; min-height: 24px; vertical-align: middle; overflow-wrap: anywhere; }
 .fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
 .fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
 .fc2-deps td { padding: 4px 8px; border-top: 1px solid var(--fc2-line); line-height: 24px; vertical-align: top; }

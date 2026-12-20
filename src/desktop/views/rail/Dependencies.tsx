@@ -4,6 +4,7 @@
 // is its exact served title, a link that focuses its card in this workstream; a node with no card is plain text.
 import type { DependencyNodeV2, DependencyPlanV2, QueueReasonV2, UnitSummaryV2, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { CHEVRON } from '../../components/Disclosure'
+import { ReasonSentence, parentUnitKey } from '../../components/StackReason'
 
 /** The served plan; null when absent (an older backend), null (no usable plan) or outside the contract. */
 export function planOf(ws: WorkstreamSummaryV2): DependencyPlanV2 | null {
@@ -40,11 +41,17 @@ function UnitRef({ units, onGo, unitKey, title }: Named & { unitKey: string | nu
   return <button type="button" className="fc2-link fc2-dep-ref" data-action="go-unit" data-unit={unit.key} onClick={() => onGo(unit.key)}>{unit.title}</button>
 }
 
-/** A served reason: its sentence, then each Unit it names (a key with no served card is left out: no title to show). */
-export function ReasonLines({ reason, units, onGo }: Named & { reason: QueueReasonV2 }) {
+/** Hand a served Change URL to the host. */
+export type OpenChange = (url: string) => void
+
+/** A served reason: its sentence (a stack parent's reference opens its Change), then each Unit it names, a stack
+ * parent's own Unit last (a key with no served card is left out: no title to show). */
+export function ReasonLines({ reason, units, onGo, onChange }: Named & { reason: QueueReasonV2; onChange: OpenChange }) {
+  const parent = parentUnitKey(reason)
   return [
-    <p key="s" className="fc2-dep-why">{reason.sentence}</p>,
-    ...reason.on.filter(k => units.some(u => u.key === k)).map(k => <UnitRef key={`on/${k}`} units={units} onGo={onGo} unitKey={k} title={k} />),
+    <p key="s" className="fc2-dep-why"><ReasonSentence reason={reason} onOpenChange={onChange} /></p>,
+    ...[...reason.on, ...(parent === null ? [] : [parent])].filter(k => units.some(u => u.key === k))
+      .map(k => <UnitRef key={`on/${k}`} units={units} onGo={onGo} unitKey={k} title={k} />),
   ]
 }
 
@@ -59,12 +66,12 @@ function Parents({ plan, node, units, onGo }: Named & { plan: DependencyPlanV2; 
 }
 
 /** An open `Dependencies` row's lines on one card: its served reason, then its plan parents or that it is outside. */
-export function UnitDependencies({ plan, unit, units, onGo }: Named & { plan: DependencyPlanV2; unit: UnitSummaryV2 }) {
+export function UnitDependencies({ plan, unit, units, onGo, onChange }: Named & { plan: DependencyPlanV2; unit: UnitSummaryV2; onChange: OpenChange }) {
   const reason = reasonOf(unit)
   const node = plan.nodes.find(n => n.unit_key === unit.key)
   const outside = node === undefined && plan.outside_unit_keys.includes(unit.key)
   return <div className="fc2-dep" data-unit={unit.key}>
-    {reason === null ? null : <ReasonLines key="r" reason={reason} units={units} onGo={onGo} />}
+    {reason === null ? null : <ReasonLines key="r" reason={reason} units={units} onGo={onGo} onChange={onChange} />}
     {node === undefined ? null : <Parents key="p" plan={plan} node={node} units={units} onGo={onGo} />}
     {outside ? <p key="o" className="fc2-dep-note">{'This Unit is outside the plan.'}</p> : null}
   </div>

@@ -217,3 +217,69 @@ describe('Work tab: Unit identity reads stay linear in the served collection', (
     })
   }
 })
+
+describe('Work tab: a stack_parent reason', () => {
+  const STACKED = "Its Build passed. It's stacked on #568, which hasn't landed yet."
+  const PR = 'https://github.com/omnim-ai/factonio/pull/568'
+  const stacked = (unitKey: string | null) => ({ kind: 'stack_parent', sentence: STACKED, on: [], parent: { ref: '#568', url: PR, unit_key: unitKey } })
+  const withReason = (r: unknown) => [OUTSIDE, GRAND, { ...CHILD, queue_reason: r }, ROOT]
+  /** Mount with a recording host and return the tree, the opened URLs and the mount. */
+  function mounted(hash: string) {
+    const opened: string[] = []
+    const m = mountArea('page', { ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
+    return { tree: atLocation(hash, () => again(m)), opened, m }
+  }
+  const controls = (n: HostNode) => findAll(n, h => h.type === 'button').map(h => [h.node.props['data-action'], normText(h.node)])
+  /** The harness joins sibling nodes with a space; the DOM text has none before the comma. */
+  const said = (n: HostNode) => reasonText(n)?.replace('#568 ,', '#568,') ?? null
+  const nested = (n: HostNode) => findAll(n, byAttr('data-action', 'open-unit')).some(h => findAll(h.node, b => b.type === 'button').length > 1)
+
+  test('plan table: served sentence, the reference opens the exact PR, the parent Unit link opens that Unit; nothing nests', async () => {
+    v2Env()
+    current.detail = detail({ units: withReason(stacked('pr:1')) })
+    const { tree, opened } = mounted(INSPECT)
+    const child = rows(tree)[1]!
+    expect(said(child)).toBe(`${STACKED} ${ROOT.title}`)
+    expect(controls(get(child, hasCls('fc2-unit-reason')))).toEqual([['open-parent-change', '#568'], ['go-unit', ROOT.title]])
+    expect(nested(child)).toBe(false)
+    const before = env.navigations.length
+    fire(find(child, byAttr('data-action', 'open-parent-change')))
+    await Promise.resolve(); await Promise.resolve()
+    expect([opened, env.navigations.length]).toEqual([[PR], before])
+    fire(find(child, byAttr('data-action', 'go-unit')))
+    expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&unit=pr%3A1`)
+  })
+
+  test('Workstreams list and no-plan list: the reason is a sibling line under the row button; an outside parent links only the PR', async () => {
+    for (const [hash, plan] of [['#/factonio?tab=work', PLAN], [INSPECT, null]] as const) {
+      v2Env()
+      current.list = listOf([summary({ units: withReason(stacked(null)) })])
+      current.detail = detail({ units: withReason(stacked('pr:1')), dependency_plan: plan })
+      const { tree, opened } = mounted(hash)
+      const row = get(hash === INSPECT ? unitsOf(tree) : tree, n => hasCls('fc2-unit')(n) && n.props['data-unit'] === 'pr:2', 'pr:2')
+      const button = get(row, byAttr('data-action', 'open-unit'))
+      expect([row.props['data-linked'], normText(button), nested(row)]).toEqual(['true', `${CHILD.title} queued`, false])
+      expect(find(button, hasCls('fc2-unit-reason'))).toBeNull()
+      const wanted = hash === INSPECT ? [['open-parent-change', '#568'], ['go-unit', ROOT.title]] : [['open-parent-change', '#568']]
+      expect([said(row), controls(get(row, hasCls('fc2-unit-after')))]).toEqual([hash === INSPECT ? `${STACKED} ${ROOT.title}` : STACKED, wanted])
+      fire(find(row, byAttr('data-action', 'open-parent-change')))
+      await Promise.resolve(); await Promise.resolve()
+      expect(opened).toEqual([PR])
+    }
+  })
+
+  test('an old payload without parent data reads as plain text; a refresh to the ordinary reason removes both links', () => {
+    v2Env()
+    const { parent: _drop, ...old } = stacked('pr:1')
+    current.detail = detail({ units: withReason(old) })
+    let tree = open(mountArea('page'))
+    expect([said(rows(tree)[1]!), controls(get(rows(tree)[1]!, hasCls('fc2-unit-reason')))]).toEqual([STACKED, []])
+    current.detail = detail({ units: withReason(stacked('pr:1')) })
+    const m = mountArea('page')
+    tree = open(m)
+    expect(findAll(tree, byAttr('data-action', 'open-parent-change')).length).toBe(1)
+    current.detail = detail({ units: withReason(reason('verify_not_started', VERIFY)) })
+    tree = again(m)
+    expect([reasonText(rows(tree)[1]!), find(tree, byAttr('data-action', 'open-parent-change')), find(rows(tree)[1]!, byAttr('data-action', 'go-unit'))]).toEqual([VERIFY, null, null])
+  })
+})

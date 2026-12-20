@@ -1,4 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import { openExternalUrl } from '../../api/host'
 import type { Disclosure } from '../../api/host'
 import { useState } from '../../api/runtime'
 import { Badge, TONE_GLYPH, pausedGlyph } from '../../components/Badge'
@@ -65,7 +66,7 @@ interface Pointed { readonly key: string; readonly at: number }
 /** The section's dependency view: the shown plan (null: no `Dependencies` row), whether it is open, and the requests. */
 interface DepsState {
   plan: ReturnType<typeof shownPlan>; open: boolean; jump: Pointed | null; lit: Pointed | null
-  onGo: GoTo; onWhy: (key: string) => void; toggle: () => void
+  onGo: GoTo; onWhy: (key: string) => void; toggle: () => void; onChange: (url: string) => void
 }
 
 type UnitsProps = SectionProps & { units: readonly UnitSummaryV2[]; detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean; deps: DepsState; listId: string }
@@ -74,7 +75,7 @@ type UnitsProps = SectionProps & { units: readonly UnitSummaryV2[]; detail: Scre
 function whyOf(u: UnitSummaryV2, ws: WorkstreamSummaryV2, deps: DepsState): WhyLink | null {
   const reason = reasonOf(u)
   if (reason === null) return null
-  return { reason: <ReasonLines reason={reason} units={ws.units} onGo={deps.onGo} />, open: deps.plan === null ? null : () => deps.onWhy(u.key) }
+  return { reason: <ReasonLines reason={reason} units={ws.units} onGo={deps.onGo} onChange={deps.onChange} />, open: deps.plan === null ? null : () => deps.onWhy(u.key) }
 }
 
 function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown, deps, listId }: UnitsProps) {
@@ -86,7 +87,7 @@ function Units({ ctx, ws, units, items, taxonomy, open, detail, paused, shown, d
       return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)}
         taxonomy={taxonomy} open={open.isOpen(id, status, fallback)} onOpen={next => open.set(id, status, fallback, next)} disclosure={open} focus={shown?.id === id ? shown.at : null}
         jump={deps.jump?.key === u.key ? deps.jump.at : null} lit={deps.open && deps.lit?.key === u.key ? deps.lit.at : null} why={whyOf(u, ws, deps)}
-        deps={plan === null ? null : <UnitDependencies key="deps" plan={plan} unit={u} units={ws.units} onGo={deps.onGo} />} />
+        deps={plan === null ? null : <UnitDependencies key="deps" plan={plan} unit={u} units={ws.units} onGo={deps.onGo} onChange={deps.onChange} />} />
     })}
   </ul>
 }
@@ -107,7 +108,7 @@ function UnitGroups(p: Omit<UnitsProps, 'units' | 'listId'> & { listIds: ListIds
 
 /** The section's `Dependencies` disclosure (closed at first) and its local focus and highlight requests; a link to a
  * card first calls `reveal` (a done card's collapsed `Done · N` opens). */
-function useDeps(ws: WorkstreamSummaryV2, reveal: GoTo): DepsState {
+function useDeps(ctx: PluginContext, ws: WorkstreamSummaryV2, reveal: GoTo): DepsState {
   const [open, setOpen] = useState(false)
   const [jump, setJump] = useState<Pointed | null>(null)
   const [lit, setLit] = useState<Pointed | null>(null)
@@ -117,6 +118,7 @@ function useDeps(ws: WorkstreamSummaryV2, reveal: GoTo): DepsState {
     onGo: key => { reveal(key); setJump({ key, at: (jump?.at ?? 0) + 1 }) },
     onWhy: key => { setOpen(true); setLit({ key, at: (lit?.at ?? 0) + 1 }) },
     toggle: () => { setOpen(!open); setLit(null) },
+    onChange: url => openExternalUrl(ctx, url),
   }
 }
 
@@ -141,7 +143,7 @@ function Body(p: SectionProps) {
   const anyOpen = framing !== null || visible.some(u => unitOpen(p.open, p.ws.workstream, u))
   const { query, paused } = useWorkstreamDetail(p.ctx, p.ws.workstream, anyOpen)
   useServedGates(p.ctx, p.ws.workstream, query.data?.units)
-  const deps = useDeps(p.ws, key => { if (!doneShown) openDoneAt(p, key) })
+  const deps = useDeps(p.ctx, p.ws, key => { if (!doneShown) openDoneAt(p, key) })
   const listIds = { rest: domId('wu', p.ws.workstream), done: domId('wud', p.ws.workstream) }
   const plannedId = domId('wp', p.ws.workstream)
   return <div className="fc2-rws-body">

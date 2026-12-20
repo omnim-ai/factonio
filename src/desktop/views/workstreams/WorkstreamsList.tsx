@@ -1,5 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent } from 'react'
+import { openExternalUrl } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
 import { getWorkstreams, taxonomyLabel } from '../../api/v2'
 import { Badge, pausedGlyph } from '../../components/Badge'
@@ -43,7 +44,7 @@ function WorkstreamCard({ ctx, w, labels, go, current }: { ctx: PluginContext; w
     </header>
     <AuditLink key="a" count={w.audit_count} workstream={w.workstream} />
     {w.units.length > 0
-      ? <UnitList key="u" units={w.units} byKey={byKey} labels={labels} doneId={domId('wldone', w.workstream)} current={key => here && current.unit === key} onOpen={key => go({ ws: w.workstream, unit: key, stage: null })} />
+      ? <UnitList key="u" units={w.units} byKey={byKey} labels={labels} doneId={domId('wldone', w.workstream)} current={key => here && current.unit === key} onOpen={key => go({ ws: w.workstream, unit: key, stage: null })} onChange={url => openExternalUrl(ctx, url)} />
       : <p key="u" className="fc2-help fc2-ws-pad">{noUnitsCopy(w.framing)}</p>}
   </article>
 }
