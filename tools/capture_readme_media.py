@@ -201,11 +201,21 @@ def harness_handler(react: str = "shim") -> type[HarnessHandler]:
     return RealReactHarnessHandler
 
 
-def serve(port: int, react: str = "shim") -> None:
+def seeded_handler(base: type[HarnessHandler], seeded: dict[str, tuple[str, str]]) -> type[HarnessHandler]:
+    """``base`` serving only the seeded sidebar (`capture_readme_media_seeded`): every other harness page is a 404, so
+    no demo scene is reachable beside the seeded one."""
+
+    routes = {**{k: v for k, v in base.routes.items() if not k.endswith(".html")}, **seeded}
+    handler: type[HarnessHandler] = type("SeededHarnessHandler", (base,), {"routes": routes})
+    return handler
+
+
+def serve(port: int, react: str = "shim", seeded: dict[str, tuple[str, str]] | None = None) -> None:
     socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.TCPServer(("127.0.0.1", port), harness_handler(react)) as httpd:
+    handler = harness_handler(react) if seeded is None else seeded_handler(harness_handler(react), seeded)
+    with socketserver.TCPServer(("127.0.0.1", port), handler) as httpd:
         print(f"Serving Factonio Desktop capture harness on http://127.0.0.1:{port}", flush=True)
-        for route in [r for r in sorted(VIRTUAL_ROUTES) if r.endswith(".html")]:
+        for route in [r for r in sorted(handler.routes) if r.endswith(".html")]:
             print(f"  http://127.0.0.1:{port}{route}", flush=True)
         httpd.serve_forever()
 
@@ -660,6 +670,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=18432, help="Loopback port (default: 18432).")
     parser.add_argument("--react", choices=("shim", "real"), default="shim",
                         help="--serve-only renderer: the zero-dependency shim (default) or the host's real React (bun install first).")
+    parser.add_argument("--seed", action="append", default=None, metavar="JSON",
+                        help="--serve-only: serve only the sidebar of a short-lived `tools/verify_fixture.py --seed` "
+                             "session's read-only snapshot (`-`: the JSON on stdin; see that tool's --help).")
     parser.add_argument("--encode-gifs", action="store_true", help="Encode GIFs from captured PNG frames.")
     parser.add_argument("--frames-dir", type=Path, default=None, help="Directory containing workflow/ and repo-editor/ PNG frames.")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "docs" / "images", help="Output directory for PNGs and GIFs.")
@@ -669,16 +682,39 @@ def _build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = _build_parser()
     args = parser.parse_args()
+    if args.seed and not args.serve_only:
+        print("Error: --seed works only with --serve-only", file=sys.stderr)
+        return 2
     if args.check_deps:
         return check_deps()
     elif args.capture:
         return _run_capture(args)
     elif args.serve_only:
-        serve(args.port, args.react)
-        return 0
+        return _run_serve(args)
     elif args.encode_gifs:
         return _run_encode_gifs(args)
     parser.print_help()
+    return 0
+
+
+def _run_serve(args: argparse.Namespace) -> int:
+    """Serve the harness; with ``--seed``, only after the seeded snapshot was taken (a refused seed exits 2 and an
+    unavailable snapshot 1, before anything is served)."""
+    seeded = None
+    if args.seed:
+        from capture_readme_media_seeded import SeedRefused, SnapshotUnavailable, seeded_routes, take_snapshot
+
+        try:
+            if len(args.seed) > 1:
+                raise SeedRefused("--seed is given once")
+            seeded = seeded_routes(take_snapshot(sys.stdin.read() if args.seed[0] == "-" else args.seed[0]))
+        except SeedRefused as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        except SnapshotUnavailable as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    serve(args.port, args.react, seeded)
     return 0
 
 
