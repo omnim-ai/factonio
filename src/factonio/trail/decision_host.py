@@ -20,7 +20,6 @@ from . import (
     log_decision_once,
     new_decision_id,
     query_decisions_in_append_order,
-    validate_idempotency_key,
 )
 
 PROBE_DECISION = "decision_host_probe"
@@ -82,7 +81,8 @@ def record_choice(probe_id: str, evidence: Mapping[str, Any], *, expires_at: str
     with the same request replays its receipt; a changed request with that key, an existing choice or an expired
     probe is `ProbeChoiceConflict`; a missing or malformed key is ``ValueError`` (the Trail's key is optional, the
     probe's is required). Every refusal writes nothing."""
-    validate_idempotency_key(idempotency_key)
+    if idempotency_key is None:  # `log_decision_once` validates every other key; only ``None`` would skip it
+        raise ValueError("idempotency_key is required")
     try:
         row, status = log_decision_once(
             CHOICE_DECISION, existing=_claim(probe_id, expires_at, now), actor=actor, phase="decision_host",
