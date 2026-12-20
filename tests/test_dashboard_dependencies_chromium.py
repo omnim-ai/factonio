@@ -2,7 +2,9 @@
 `?scene=dependencies*` scene at 1024 and 1440 px in light and dark has zero horizontal overflow, readable new text
 (contrast at least 4.5:1, nothing clipped) and new controls at least 24 by 24 px. Real key presses: Tab reaches a
 Depends-on chip with visible focus, and Enter or Space focuses its plan row in view without navigating or fetching.
-The legacy scene renders today's list without a table or reason line."""
+The legacy scene renders today's list without a table or reason line. The opt-in ``&stack=1`` variant (dashboard and
+sidebar, plan and no plan): each ``stack_parent`` reference and parent Unit link is a sibling of every other control,
+wraps unclipped at 4.5:1 and 24 by 24 px, and the keyboard reaches both; the reference never navigates."""
 
 from __future__ import annotations
 
@@ -44,6 +46,27 @@ MEASURE_JS = r"""(() => {
   };
 })()"""
 
+# The stack_parent links of either surface (open every inline `Queued — why?` first), measured as rendered.
+STACK_JS = MEASURE_JS.split("  const work =")[0] + r"""  for (const w of document.querySelectorAll('[data-action="why"]:not([aria-expanded="true"])')) w.click();  // a plan: opens Dependencies
+  return new Promise(done => setTimeout(() => {
+    const box = el => el.getBoundingClientRect();
+    const host = el => el.closest('.fc2-unit-reason, .fc2-dep');
+    const links = [...document.querySelectorAll('[data-action="open-parent-change"]')].filter(l => box(l).width > 0);  // rendered only
+    // A parent Unit link: the rail's next sibling of the sentence (`on` is empty), the list's link in its reason line.
+    const unitOf = l => { const p = l.closest('.fc2-dep-why'); const n = p?.nextElementSibling;
+      return p ? (n?.dataset.action === 'go-unit' ? [n] : []) : [...host(l).querySelectorAll('[data-action="go-unit"]')]; };
+    const units = links.flatMap(unitOf);
+    const said = l => { const t = (l.closest('.fc2-dep-why, .fc2-unit-reason') ?? l.parentElement).textContent.trim(); return t.slice(0, t.indexOf('yet.') + 4); };
+    const row = el => [el.dataset.action, el.textContent.trim(), Math.min(box(el).width, box(el).height) >= 24, Number(ratio(el).toFixed(2)) >= 4.5,
+      !!el.parentElement.closest('button'), host(el).scrollWidth <= host(el).clientWidth + 1];
+    done({ overflow: document.body.dataset.qaOverflow ?? null, scroll_x: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      sentences: [...new Set(links.map(said))].sort(), links: links.map(row), units: units.map(row) });
+  }, 200));
+})()"""
+STACK_SENTENCE = "Its Build passed. It's stacked on #{}, which hasn't landed yet."
+STACK_PAGES = {f"{page} {scene}": f"/__harness/{page}.html?scene={scene}&stack=1" + ("&pane=260" if page == "sidebar" else "")
+               for page in ("dashboard", "sidebar") for scene in ("dependencies", "dependencies-no-plan")}
+
 # Focus row 4's Change link, Tab to its first chip, then activate it (`key`).
 CHIP_JS = r"""(() => { document.querySelector('.fc2-dep-row[data-dep="4"] [data-action="open-change"]').focus(); window.__fcProbeHref = location.href; })()"""
 ROW_JS = r"""(() => { const a = document.activeElement, r = a.getBoundingClientRect();
@@ -70,6 +93,22 @@ def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
         page.evaluate("window.scrollTo(0, 0); document.querySelectorAll('*').forEach(e => { e.scrollTop = 0; })")
         page.press(key, 300)
         out[f"chip {key}"] = {"chip": chip, "row": page.evaluate(ROW_JS), "after": page.focus()}
+    for (name, path), width, theme in itertools.product(STACK_PAGES.items(), WIDTHS, ("dark", "light")):
+        page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
+        page.goto(f"{base}{path}&theme={theme}")
+        page.settle(300)
+        out[f"stack {name} {width} {theme}"] = page.evaluate(STACK_JS)
+    page.goto(f"{base}/__harness/dashboard.html?scene=dependencies&stack=1")
+    page.settle(300)
+    page.evaluate("""(() => { document.querySelector('.fc2-work-detail .fc2-dep-row[data-unit="pr:571"] [data-action="open-unit"]').focus();
+      window.__fcProbeHref = location.href; })()""")
+    keys: list[Any] = []
+    for key in ("Tab", "Enter", "Tab"):
+        page.press(key, 300)
+        keys.append({**page.focus(), "href_same": page.evaluate("location.href === window.__fcProbeHref")})
+    page.press("Enter", 300)
+    keys.append({"href": page.evaluate("location.href")})
+    out["stack keys"] = keys
     return out
 
 
@@ -81,14 +120,14 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
 
     def test_every_scene_fits_without_horizontal_overflow_or_clipped_text(self):
         for name, r in self.rows.items():
-            if " chip " in name:
+            if " chip " in name or " stack " in name:
                 continue
             with self.subTest(scene=name):
                 self.assertEqual((r["overflow"], r["scroll_x"], r["clipped"], r["outside_table"]), ("", False, [], 0), json.dumps(r))
 
     def test_new_text_reads_at_4_5_to_1_and_new_controls_are_24_px(self):
         for name, r in self.rows.items():
-            if " chip " in name or " dependencies-legacy " in name:
+            if " chip " in name or " stack " in name or " dependencies-legacy " in name:
                 continue
             with self.subTest(scene=name):
                 self.assertEqual((r["low"], r["small"]), ([], []))
@@ -125,6 +164,28 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
                 self.assertNotEqual(r["chip"]["outline"].split()[0], "none")
                 self.assertEqual(r["row"], {"id": f"fc2-dep-{WS}-2", "tag": "TR", "href_same": True, "in_view": True, "outline": "solid"})
                 self.assertEqual(r["after"]["rest_calls"], r["chip"]["rest_calls"])  # no fetch on dependency navigation
+
+    def test_stack_parent_links_wrap_read_and_never_nest_on_both_surfaces(self):
+        ok = [True, True, False, True]  # >= 24 px, >= 4.5:1, inside no button, its line unclipped
+        for react, name in itertools.product(self.runs, (f"{p} {w} {t}" for p in STACK_PAGES for w in WIDTHS for t in ("dark", "light"))):
+            r = self.runs[react][f"stack {name}"]
+            with self.subTest(react=react, page=name):
+                self.assertEqual((r["overflow"] or "", r["scroll_x"]), ("", False), json.dumps(r))
+                self.assertEqual(r["sentences"], sorted([STACK_SENTENCE.format(567), STACK_SENTENCE.format(568)]), json.dumps(r))
+                self.assertEqual({x[1] for x in r["links"]}, {"#567", "#568"}, json.dumps(r))
+                # Only the #568 child names its parent Unit (served here); #567's parent is outside this Workstream.
+                self.assertEqual({x[1] for x in r["units"]}, {"Insights 2: performance summary API" if name.startswith("dashboard")
+                                                              else "Insights 2: performance summary API (stacked on #556)"}, json.dumps(r))
+                self.assertEqual([x[2:] for x in r["links"] + r["units"]], [ok] * (len(r["links"]) + len(r["units"])), json.dumps(r))
+
+    def test_stack_parent_keyboard_reaches_the_change_then_the_unit_and_only_the_unit_navigates(self):
+        for react in self.runs:
+            change, pressed, unit, went = self.runs[react]["stack keys"]
+            with self.subTest(react=react):
+                self.assertEqual((change["action"], change["label"], change["focus_visible"], change["href_same"]), ("open-parent-change", "#568", True, True))
+                self.assertEqual((pressed["action"], pressed["href_same"], pressed["rest_calls"]), ("open-parent-change", True, change["rest_calls"]))
+                self.assertEqual((unit["action"], unit["label"], unit["focus_visible"]), ("go-unit", "Insights 2: performance summary API", True))
+                self.assertIn("unit=pr%3A568", went["href"])
 
 
 if __name__ == "__main__":

@@ -69,7 +69,7 @@ DASHBOARD_HTML = f"""<!doctype html>
     // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|decide|older|all` opens the Retry assessment Unit in the
     // Inspector (`retryLimitScene`); the owner scene's `POST /retry-decision` succeeds once, then serves the decision.
     const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard') ?? ciFreshnessScene(qs.get('scene'), 'dashboard');
-    const deps = workDepsScene(qs.get('scene'));
+    const deps = workDepsScene(qs.get('scene'), qs.get('stack') === '1');  // `&stack=1`: opt-in stacked Queued children
     // `?scene=ci-freshness`: Unit #7's CI freshly pending; a due scoped `POST /v2/refresh` yields unavailable, the next
     // passing CI (`ciFreshnessScene`), in the Inspector at its Merge Gate.
     const lanes = cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? retryLimit?.answer;
@@ -240,7 +240,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
     // `?scene=ci-freshness` expands Unit #7 with freshly pending CI that only due scoped refreshes advance (`ciFreshnessScene`).
     const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene'));
-    const deps = dependenciesScene(qs.get('scene'));
+    const deps = dependenciesScene(qs.get('scene'), qs.get('stack') === '1');  // `&stack=1`: opt-in stacked Queued children
     const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{
       const base = window.__fcV2Scene;

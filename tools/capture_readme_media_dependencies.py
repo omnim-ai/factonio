@@ -7,7 +7,9 @@ passed, a matched root, an unspawned node and a Unit outside the plan, beside a 
 `dependencies-stress` thirteen nodes with long titles, a one-character title (`A`: its link still 24 by 24 px), several
 parents and a reference to a planned node; `dependencies-ids` Queued cards with a reason and Change numbers `#1`, `#12`
 and `#12345`, with a plan and without one;
-`dependencies-legacy` the `dependencies` data with both additions omitted (an older backend). Every list and detail
+`dependencies-legacy` the `dependencies` data with both additions omitted (an older backend). Opt-in `&stack=1` on
+`dependencies*` (never a default scene): Insights 4 stacked on open #568 (Insights 2, served here) and Insights 2 stacked
+on #567 outside this Workstream, both `stack_parent` reasons in omnim-ai/factonio. Every list and detail
 payload validates against `dashboard/schemas.py` (`tests/test_desktop_plugin.py`). Not a production route.
 """
 
@@ -83,6 +85,12 @@ const depIds = () => [
   railWs(DW_SOLO, 'Change numbers without a plan', 'in_progress', [depQueued('pr:12345', 'Z', DEP_UNKNOWN, { n: 12345 }),
     depQueued('pr:12', 'Y', DEP_VERIFY, { built: true, n: 12 }), depQueued('pr:1', 'X', DEP_UNKNOWN, { n: 1 })], { planned_units: 3, dependency_plan: null }),
 ];
+/** A served `stack_parent` reason: stacked on Change `n` of omnim-ai/factonio, its Unit `unitKey` here (null: none). */
+const depStacked = (n, unitKey) => ({ kind: 'stack_parent', sentence: `Its Build passed. It's stacked on #${n}, which hasn't landed yet.`, on: [],
+  parent: { ref: `#${n}`, url: `https://github.com/omnim-ai/factonio/pull/${n}`, unit_key: unitKey } });
+/** `&stack=1`: the Insights Workstream's two stacked Queued children (#570 on #568 here, #568 on #567 elsewhere). */
+const depStack = (w) => (w.workstream !== DW_INSIGHTS ? w : { ...w, units: w.units.map(u => (u.key === 'pr:570'
+  ? depQueued('pr:570', u.title, depStacked(568, 'pr:568'), { built: true, n: 570 }) : u.key === 'pr:568' ? { ...u, queue_reason: depStacked(567, null) } : u)) });
 /** An older backend's Workstream: both additions omitted. */
 const depLegacy = ({ dependency_plan: _plan, ...w }) => ({ ...w, units: w.units.map(({ queue_reason: _reason, ...u }) => u) });
 const DEP_LISTS = {
@@ -92,9 +100,9 @@ const DEP_LISTS = {
 };
 
 /** `?scene=dependencies*`: its `__fcV2Scene` answer, stored choices and whether the disclosure starts open; else undefined. */
-export function dependenciesScene(scene) {
+export function dependenciesScene(scene, stack = false) {
   if (!Object.hasOwn(DEP_LISTS, scene)) return undefined;
-  const list = railList('session', DEP_LISTS[scene]());
+  const list = railList('session', DEP_LISTS[scene]().map(w => (stack && scene !== 'dependencies-legacy' ? depStack(w) : w)));
   const details = Object.fromEntries(list.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w)]));
   const inbox = railInbox('session', []);
   const answer = (route, query = '') => sceneRoute(route, query, { list: rescoped(list), details, inbox: rescoped(inbox), trail: RAIL_TRAIL });
@@ -112,17 +120,18 @@ export function dependenciesQa(root) {
     if (why.closest('.fc2-urow-sub').getBoundingClientRect().height > 24.5) out.push(`line2:${why.closest('[data-unit]').dataset.unit}`);
   }
   const line2 = [...root.querySelectorAll('[data-action="why"]')].flatMap(w => [...w.closest('.fc2-urow-sub').querySelectorAll('button, a')]);
-  for (const b of [...root.querySelectorAll('[data-action="why"], [data-action="go-unit"], [data-action="toggle-deps"]'), ...line2]) {
+  for (const b of [...root.querySelectorAll('[data-action="why"], [data-action="go-unit"], [data-action="toggle-deps"], [data-action="open-parent-change"]'), ...line2]) {
     const r = b.getBoundingClientRect();
     if (r.width > 0 && (r.width < 24 || r.height < 24)) out.push(`small:${b.dataset.action}`);
   }
   return [...new Set(out)];
 }
 /** `[<scene> <path>, [model, payload]]` for every scene's list and details (validated like `V2_SCHEMAS`). */
-export const dependenciesSceneFixtures = () => Object.keys(DEP_LISTS).flatMap(scene => {
-  const { answer } = dependenciesScene(scene);
+export const dependenciesSceneFixtures = () => Object.keys(DEP_LISTS).flatMap(scene => [false, true].flatMap(stack => {
+  const { answer } = dependenciesScene(scene, stack);
   const list = answer('/v2/workstreams', 'scope=session');
-  return [[`${scene} /v2/workstreams?scope=session`, ['WorkstreamListResponse', servedPayload(list)]],
-    ...list.workstreams.map(w => [`${scene} /v2/workstreams/${w.workstream}`, ['WorkstreamDetailResponse', servedPayload(answer(`/v2/workstreams/${w.workstream}`))]])];
-});
+  const name = stack ? `${scene}&stack=1` : scene;
+  return [[`${name} /v2/workstreams?scope=session`, ['WorkstreamListResponse', servedPayload(list)]],
+    ...list.workstreams.map(w => [`${name} /v2/workstreams/${w.workstream}`, ['WorkstreamDetailResponse', servedPayload(answer(`/v2/workstreams/${w.workstream}`))]])];
+}));
 """
