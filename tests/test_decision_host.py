@@ -56,7 +56,7 @@ def owner_home(host: Optional[FakeHost] = None, facts: core.HostFacts = FULL) ->
             mock.patch.object(dh, "_process_environs", return_value=[{}, OWNER_SHELL]), \
             mock.patch.object(dh, "_serving_environs", return_value=[OWNER_SHELL]), \
             mock.patch.object(dh, "host_facts", return_value=facts), \
-            mock.patch.object(dh, "get_plugin_host", return_value=host):
+            mock.patch("factonio.summaries.worker.get_plugin_host", return_value=host):
         yield home
 
 
@@ -379,6 +379,50 @@ class TestAuthorityHttp(unittest.TestCase):
                                  "blank_key": (422, "invalid_request"), "unknown_probe": (404, "not_found")})
         self.assertEqual((won.status_code, lost.status_code, reused.status_code), (201, 409, 409))
         self.assertEqual(lost.json()["detail"]["code"], "conflict")
+
+    def test_authority_a_malformed_idempotency_key_is_refused_twice_and_records_nothing(self):
+        absent = object()
+        for choice in ("confirm", "decline"):
+            for name, key in (("missing", absent), ("null", None), ("empty", ""), ("blank", " "), ("number", 7),
+                              ("bool", True), ("list", ["key-0001"]), ("object", {"k": "key-0001"})):
+                api, host = _Http(), FakeHost()
+                with self.subTest(choice=choice, key=name), owner_home(host) as home:
+                    probe = api.open()
+                    before = trail_rows(home)
+                    body = choice_body(probe, choice)
+                    if key is absent:
+                        del body["idempotency_key"]
+                    else:
+                        body["idempotency_key"] = key
+                    codes = [(r.status_code, r.json().get("detail", {}).get("code"))
+                             for r in (api.post(probe["id"], body), api.post(probe["id"], body))]
+                    self.assertEqual(codes, [(422, "invalid_request")] * 2)
+                    self.assertEqual(trail_rows(home), before)
+                    self.assertEqual(host.calls, [])
+                    self.assertEqual(api.get(probe["id"]).json()["request"]["state"], "open")
+            api, host = _Http(), FakeHost()
+            with self.subTest(choice=choice, key="valid"), owner_home(host) as home:
+                probe = api.open()
+                first, again = (api.post(probe["id"], choice_body(probe, choice, key="key-valid")) for _ in range(2))
+                self.assertEqual((first.status_code, again.status_code), (201, 200), first.text)
+                self.assertEqual((first.json()["receipt"], again.json()["replayed"]), (again.json()["receipt"], True))
+                self.assertEqual(len(host.calls), 1)
+                self.assertEqual([r[0] for r in trail_rows(home)], list(PROBE_DECISIONS))
+
+    def test_authority_every_probe_entry_point_requires_a_well_formed_key_before_any_write(self):
+        with owner_home(FakeHost()) as home:
+            probe = dh.open_probe(owner_cli(), driver_session=None)
+            before = trail_rows(home)
+            for key in (None, "", " ", 7):
+                with self.subTest(key=key):
+                    with self.assertRaises(dh.DecisionRefused) as refused:
+                        dh.decide(probe["id"], owner_cli(), choice="confirm", version=probe["version"],
+                                  idempotency_key=key, confirm=lambda _terms: core.ALLOWED)
+                    self.assertEqual((refused.exception.status, refused.exception.code), (422, "invalid_request"))
+                    with self.assertRaises(ValueError):
+                        dh.store.record_choice(probe["id"], {"choice": "confirm"}, expires_at=probe["expires_at"],
+                                               actor="cli", idempotency_key=key, now=dh._now)
+            self.assertEqual(trail_rows(home), before)
 
     def test_authority_expired_probe_accepts_no_choice(self):
         api = _Http()

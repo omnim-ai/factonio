@@ -50,7 +50,10 @@ from ..config.config import (
     WORKSTREAM_MODES as WORKSTREAM_MODES,
     get_root_hermes_home_path as get_root_hermes_home_path,
 )
-from ..foundation.validators import normalize_repo as normalize_repo
+from ..foundation.validators import (
+    normalize_repo as normalize_repo,
+    validate_idempotency_key as validate_idempotency_key,
+)
 from ..foundation.vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
     AUDIT_FINDING_KINDS as AUDIT_FINDING_KINDS,
     GATE_LOOSENING_TOKENS as GATE_LOOSENING_TOKENS,
@@ -268,6 +271,7 @@ __all__ = [
     "trail_db_path",
     "trail_payload",
     "trail_writable",
+    "validate_idempotency_key",
     "validate_user_decision",
     "workstream_column",
     "workstream_closure_marks_from_trail",

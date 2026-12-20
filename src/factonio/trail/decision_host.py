@@ -20,6 +20,7 @@ from . import (
     log_decision_once,
     new_decision_id,
     query_decisions_in_append_order,
+    validate_idempotency_key,
 )
 
 PROBE_DECISION = "decision_host_probe"
@@ -75,11 +76,13 @@ def _claim(probe_id: str, expires_at: str, now: Callable[[], datetime]) -> Calla
     return existing
 
 
-def record_choice(probe_id: str, evidence: Mapping[str, Any], *, expires_at: str, actor: str, idempotency_key: str,
+def record_choice(probe_id: str, evidence: Mapping[str, Any], *, expires_at: str, actor: str, idempotency_key: Any,
                   now: Callable[[], datetime], db_path: Optional[Path] = None) -> tuple[dict[str, Any], bool]:
     """Append the probe's one ``decision_host_choice`` receipt: ``(row, replayed)``. A committed ``idempotency_key``
     with the same request replays its receipt; a changed request with that key, an existing choice or an expired
-    probe is `ProbeChoiceConflict`; a malformed key is ``ValueError``. Every refusal writes nothing."""
+    probe is `ProbeChoiceConflict`; a missing or malformed key is ``ValueError`` (the Trail's key is optional, the
+    probe's is required). Every refusal writes nothing."""
+    validate_idempotency_key(idempotency_key)
     try:
         row, status = log_decision_once(
             CHOICE_DECISION, existing=_claim(probe_id, expires_at, now), actor=actor, phase="decision_host",

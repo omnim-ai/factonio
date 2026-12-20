@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import ancestor_environs, in_worker_context
-from ..summaries import get_plugin_host
+from ..summaries import get_plugin_host, inject_session_notice
 from ..trail import decision_host as store
 from ..trail import scrub_public
 from ..verification.decision_host import (
@@ -259,12 +259,7 @@ def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> None:
     key = probe.evidence.get("driver_session")
     if key is None:
         return
-    text = result_text(probe.id, receipt)
-    inject = getattr(get_plugin_host(), "inject_message", None)
-    try:
-        accepted = callable(inject) and inject(text, role="user", session_key=key) is True
-    except Exception:  # a host failure is reported as not delivered, never retried blindly
-        accepted = False
+    accepted = inject_session_notice(lambda: key, lambda: result_text(probe.id, receipt))
     try:
         store.record_continuation(probe.id, str(receipt["id"]), accepted=accepted)
     except (sqlite3.Error, OSError):  # the choice stands; a replay records the lost outcome as unknown
