@@ -126,12 +126,14 @@ export function dependenciesQa(root) {
   }
   return [...new Set(out)];
 }
-/** `[<scene> <path>, [model, payload]]` for every scene's list and details (validated like `V2_SCHEMAS`). */
-export const dependenciesSceneFixtures = () => Object.keys(DEP_LISTS).flatMap(scene => [false, true].flatMap(stack => {
+/** `[<scene> <path>, [model, payload]]` for every scene's list and details (validated like `V2_SCHEMAS`); `stacks`
+ * `[true]`: the opt-in `&stack=1` variants instead (`dependenciesStackFixtures`). */
+export const dependenciesSceneFixtures = (stacks = [false]) => Object.keys(DEP_LISTS).flatMap(scene => stacks.flatMap(stack => {
   const { answer } = dependenciesScene(scene, stack);
   const list = answer('/v2/workstreams', 'scope=session');
   const name = stack ? `${scene}&stack=1` : scene;
   return [[`${name} /v2/workstreams?scope=session`, ['WorkstreamListResponse', servedPayload(list)]],
     ...list.workstreams.map(w => [`${name} /v2/workstreams/${w.workstream}`, ['WorkstreamDetailResponse', servedPayload(answer(`/v2/workstreams/${w.workstream}`))]])];
 }));
+export const dependenciesStackFixtures = () => dependenciesSceneFixtures([true]);
 """

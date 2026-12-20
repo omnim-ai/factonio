@@ -97,9 +97,11 @@ export function workDepsScene(scene, stack = false) {
 }
 /** `[work:<scene> <path>, [model, payload]]` for every scene read (validated like `V2_SCHEMAS`); the `work:` prefix
  * keeps them apart from the sidebar's same-named dependency scenes. */
-export const workDepsSceneFixtures = () => WORK_DEPS_SCENES.flatMap(scene => [false, true].flatMap(stack => {
+export const workDepsSceneFixtures = (stacks = [false]) => WORK_DEPS_SCENES.flatMap(scene => stacks.flatMap(stack => {
   const { answer } = workDepsScene(scene, stack);
   return [['/v2/workstreams', 'WorkstreamListResponse'], [`/v2/workstreams/${WD_WS}`, 'WorkstreamDetailResponse'], [`/v2/workstreams/${WD_HOUSE}`, 'WorkstreamDetailResponse']]
     .map(([route, model]) => [`work:${scene}${stack ? '&stack=1' : ''} ${route}`, [model, servedPayload(answer(route, 'scope=global'))]]);
 }));
+/** The opt-in `&stack=1` variants of `workDepsSceneFixtures`. */
+export const workDepsStackFixtures = () => workDepsSceneFixtures([true]);
 """.replace("__SCENES__", json.dumps(WORK_DEPS_SCENES))
