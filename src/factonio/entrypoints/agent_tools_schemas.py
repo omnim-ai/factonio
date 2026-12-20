@@ -206,7 +206,8 @@ BOOTSTRAP_VERIFY_PARAMETERS: dict[str, Any] = {
         "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
         "dry_run": {"type": "boolean", "default": False,
                     "description": "init / migrate (other actions refuse it): return generated or migrated content "
-                    "without writing (migrate writes are owner-only: refused in worker runs unless dry_run)."},
+                    "without writing (migrate writes are owner-only: refused in worker runs unless dry_run; init "
+                    "refuses it with prove)."},
         "prove": {
             "type": "boolean",
             "default": False,
@@ -340,7 +341,7 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
         "verified_head_sha": {"type": "string", "description": "HEAD the existing verdict was given on."},
         "push": {"type": "boolean", "default": True, "description": "Force-with-lease push the rebased head."},
         "retarget": {"type": "boolean", "default": True, "description": "Retarget the Change base on its forge."},
-        "dry_run": {"type": "boolean", "default": False, "description": "Rebase and compare only; no push/retarget."},
+        "dry_run": {"type": "boolean", "default": False, "description": "Rebase and compare only; no push/retarget and no Trail row."},
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
     },

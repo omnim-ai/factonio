@@ -695,6 +695,8 @@ class TestRestack(unittest.TestCase):
                 self.assertEqual((res["pushed"], res["retargeted"]), (False, False))
                 self.assertNotEqual(res["new_head_sha"], fx.child_sha)
             self.assertTrue(dry["dry_run"])
+            [row] = _trail_rows("restack_change")
+            self.assertIs(row["evidence"]["dry_run"], False, "only the real restack records a row")
             self.assertEqual(fx.origin_ref("feat/child"), fx.child_sha)
             self.assertEqual(gh.edits(), [])
             self._assert_clean(fx, before, tmp_before)

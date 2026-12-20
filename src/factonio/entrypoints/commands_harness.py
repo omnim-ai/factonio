@@ -470,7 +470,7 @@ def build_harness_parser(p: Any) -> Any:
     p.add_argument("--dry-run", action="store_true",
                    help="init / migrate / approve / *-starter: report what would be written, writing nothing "
                         "(migrate --dry-run --json prints the full migrated manifest, including the converted setup "
-                        "argv); every other action refuses it.")
+                        "argv); init --prove and every other action refuse it.")
     p.add_argument(
         "--base",
         dest="base_ref",
@@ -482,7 +482,8 @@ def build_harness_parser(p: Any) -> Any:
     p.add_argument(
         "--prove",
         action="store_true",
-        help="init: run Doctor, required hooks and an evidence-survival probe; fail closed and roll back on failure.",
+        help="init: run Doctor, required hooks and an evidence-survival probe; fail closed and roll back on failure "
+             "(refuses --dry-run: the proof runs in the checkout).",
     )
     p.add_argument("--run-doctor", action="store_true", help="check: also run the Doctor commands.")
     p.add_argument("--run-hooks", action="store_true", help="check: also run declared hooks.")

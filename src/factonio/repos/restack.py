@@ -201,8 +201,11 @@ def _resolve_old_base(
 
 def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optional[str],
                     card_id: Optional[str], actor: Optional[str]) -> None:
+    """Record the ``restack_change`` row; a dry run reports what it would do and records nothing on any path."""
     from ..trail import record_transition
 
+    if result.get("dry_run"):
+        return
     if result.get("refused"):
         outcome = "refused"
     elif result.get("conflict"):

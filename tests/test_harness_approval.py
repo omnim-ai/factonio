@@ -76,6 +76,19 @@ def _store_path(home: Path) -> Path:
     return home / "plugin-data" / "factonio" / "harness_approvals.json"
 
 
+def _home_files(home: Path, repo: Path) -> dict[str, bytes]:
+    """Every file under the Hermes home outside the checkout (approvals store, its lock, trail.db and its WAL, ...);
+    take it after `_trail_rows`, whose first read creates the WAL files."""
+    return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*"))
+            if p.is_file() and repo not in p.parents}
+
+
+def _trail_rows() -> list[dict[str, Any]]:
+    from factonio import trail
+
+    return list(trail.query_decisions(limit=500))
+
+
 def _register(repo: Path) -> None:
     from factonio.repos import add_repo
 
@@ -500,11 +513,14 @@ class TestApprovalStore(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             for env in ({"HERMES_KANBAN_TASK": "t_1"}, {"HERMES_PROFILE": "factonio"}):
-                for kw in ({}, {"actor": "human"}, {"actor": "human", "revoke": True}):
+                for kw in ({}, {"actor": "human"}, {"actor": "human", "revoke": True}, {"dry_run": True},
+                           {"dry_run": True, "revoke": True}):
                     with self.subTest(env=env, kw=kw), mock.patch.dict(os.environ, env), \
                             self.assertRaises(HarnessApprovalError) as ctx:
                         approve_harness(str(repo), **kw)
                     self.assertIn("owner-only", str(ctx.exception))
+            with self.assertRaises(ValueError):
+                approve_harness(str(repo), dry_run="yes")  # type: ignore[arg-type]  # a non-bool is refused
             self.assertFalse(_store_path(home).exists())
             self.assertTrue(approve_harness(str(repo), actor="human")["approved"])  # owner Dashboard session
 
@@ -1446,6 +1462,121 @@ class TestGapWaiverApproval(unittest.TestCase):
             code, out, _ = run("harness", "check", str(repo), "--run-doctor", "--run-hooks", "--json")
             self.assertEqual(code, 0, out)
             self.assertEqual(_markers(marks), ["doctor", "hook"])
+
+
+class TestApproveDryRunWritesNothing(unittest.TestCase):
+    def _approve(self, *args: str) -> dict[str, Any]:
+        code, out, err = harness_cli()("harness", "approve", *args, "--json")
+        self.assertEqual(code, 0, out + err)
+        return json.loads(out)
+
+    def assert_dry_run_unwritten(self, home: Path, repo: Path, *args: str) -> dict[str, Any]:
+        rows = _trail_rows()
+        before = _home_files(home, repo)
+        res = self._approve(str(repo), *args, "--dry-run")
+        self.assertEqual(_home_files(home, repo), before, "a dry run wrote under the Hermes home")
+        self.assertEqual(_trail_rows(), rows, "a dry run wrote a Trail row")
+        self.assertIs(res["dry_run"], True)
+        self.assertEqual(_git(repo, "status", "--porcelain", "--untracked-files=all"), "")
+        return res
+
+    def test_new_and_already_approved_digests_and_revoke_are_byte_identical(self):
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            store = _store_path(home)
+            fresh = self.assert_dry_run_unwritten(home, repo)
+            self.assertFalse(store.exists())
+            real = self._approve(str(repo))
+            self.assertEqual({k: v for k, v in fresh.items() if k not in ("dry_run", "approved_at")},
+                             {k: v for k, v in real.items() if k != "approved_at"}, "same result shape")
+            self.assertEqual(real["approval_change"], "added")
+            before = store.read_bytes()
+
+            unchanged = self.assert_dry_run_unwritten(home, repo)
+            self.assertEqual(unchanged["approval_change"], "unchanged")
+            head = _git(repo, "rev-parse", "HEAD")
+            pinned = self.assert_dry_run_unwritten(home, repo, "--ref", head)  # a real run appends grant[1]
+            self.assertEqual((pinned["approval_change"], pinned["commit"]), ("extended", head))
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            manifest["phases"]["doctor"].append("true")
+            _write(repo, ".factonio/harness.json", json.dumps(manifest))
+            _git(repo, "commit", "-qam", "edit doctor")
+            edited = self.assert_dry_run_unwritten(home, repo)
+            self.assertEqual((edited["approval_change"], edited["previous_digest"]), ("added", real["digest"]))
+            self.assertEqual(store.read_bytes(), before)
+
+            revoked = self.assert_dry_run_unwritten(home, repo, "--revoke")
+            self.assertEqual((revoked["revoked"], revoked["approval_change"], revoked["revoked_digests"]),
+                             (True, "revoked", [real["digest"]]))
+            self.assertEqual(store.read_bytes(), before)
+            self.assertEqual(self._approve(str(repo), "--revoke")["approval_change"], "revoked")
+            self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["approvals"], {})
+            after = store.read_bytes()
+            self.assertEqual(self.assert_dry_run_unwritten(home, repo, "--revoke")["approval_change"], "unchanged")
+            self.assertEqual(store.read_bytes(), after)
+
+    def test_text_output_names_the_dry_run(self):
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            code, out, err = harness_cli()("harness", "approve", str(repo), "--dry-run")
+            self.assertEqual(code, 0, out + err)
+            self.assertTrue(out.startswith("DRY RUN: nothing was written"), out)
+            self.assertFalse(_store_path(home).exists())
+
+
+class TestActionsWithoutDryRunRefuseIt(unittest.TestCase):
+    def test_cli_refuses_dry_run_where_it_cannot_be_honored(self):
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            head = _git(repo, "rev-parse", "HEAD")
+            rows = _trail_rows()
+            before = _home_files(home, repo)
+            for argv in (["audit"], ["check"], ["setup"], ["run-mechanical-checks"],
+                         ["approve", "--accept-journey-loosening", "--ref", head, "--base", head, "--why", "x"]):
+                with self.subTest(argv=argv):
+                    code, out, _ = harness_cli()("harness", argv[0], str(repo), *argv[1:], "--dry-run", "--json")
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("no dry run", json.loads(out)["error"])
+            self.assertEqual(_home_files(home, repo), before)
+            self.assertEqual(_trail_rows(), rows)
+            self.assertEqual(sorted(p.name for p in (home / "m").iterdir()), [])
+
+    def test_bootstrap_verify_tool_refuses_dry_run_outside_init_and_migrate(self):
+        from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
+
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            rows = _trail_rows()
+            for action in ("audit", "check", "show"):
+                with self.subTest(action=action), self.assertRaises(ValueError) as ctx:
+                    _tool_bootstrap_verify({"action": action, "repo": str(repo), "dry_run": True})
+                self.assertIn("no dry run", str(ctx.exception))
+            self.assertEqual(_trail_rows(), rows)
+            self.assertTrue(_tool_bootstrap_verify({"action": "init", "repo": str(repo), "force": True,
+                                                    "dry_run": True})["dry_run"])
+
+    def test_init_prove_dry_run_is_refused_before_any_approved_hook_runs_in_the_checkout(self):
+        from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
+        from factonio.harness import approve_harness, bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            hooks = [{"name": "report", "kind": "custom", "command": "touch report.txt"}]
+            self.assertTrue(bootstrap_verify_harness(str(repo), hooks=hooks)["written"])
+            _commit_all(repo, "harness")
+            approve_harness(str(repo))  # an approved hook that writes into the checkout when the proof runs it
+            files = {str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*")) if p.is_file()}
+            rows = _trail_rows()
+            before = _home_files(home, repo)
+            code, out, _ = harness_cli()("harness", "init", str(repo), "--force", "--prove", "--dry-run", "--json")
+            self.assertEqual(code, 1, out)
+            self.assertIn("has no dry run", json.loads(out)["error"])
+            with self.assertRaisesRegex(ValueError, "refuses prove=true with dry_run=true"):
+                _tool_bootstrap_verify({"action": "init", "repo": str(repo), "force": True, "prove": True,
+                                        "dry_run": True})
+            self.assertEqual({str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*"))
+                              if p.is_file()}, files, "the checkout is byte-identical")
+            self.assertEqual((_home_files(home, repo), _trail_rows()), (before, rows))
 
 
 class TestJourneyLooseningAcceptanceCli(unittest.TestCase):

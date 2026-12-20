@@ -669,6 +669,10 @@ def _run_harness(args: Any) -> dict[str, Any]:
         raise ValueError(f"harness {action} has no dry run (nothing was run or written); --dry-run applies only to "
                          f"harness {', '.join(HARNESS_DRY_RUN_ACTIONS)}")
     if action == "init":
+        if args.dry_run and args.prove:
+            raise ValueError("harness init --prove has no dry run: the proof runs the approved hooks in the checkout "
+                             "(nothing was run or written); preview with `harness init --dry-run`, then prove with "
+                             "`harness init --force --prove`")
         return bootstrap_verify_harness(args.repo, force=bool(args.force), dry_run=bool(args.dry_run), prove=bool(args.prove))
     if action == "check":
         return check_harness(
