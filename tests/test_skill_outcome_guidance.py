@@ -605,5 +605,82 @@ class TestFirstPassDiscoveryExercise(unittest.TestCase):
         self.assertFalse(_complete_first_pass({"verdict": "pass", "findings": [repo, unread]}))
 
 
+# The build reference's correction exercise as an executable model: a finding at one route of a shared parser.
+_MAX_BODY = 8
+
+
+def _item_api(repair: str) -> dict[str, Any]:
+    """Route -> handler under ``repair`` (``base`` is the reported bug); each repair is a different implementation."""
+    schema = {"body": {"required": repair == "required-schema", "max": _MAX_BODY}}
+
+    def parse_item(body: str) -> int:
+        if repair != "rewrite-parse" and len(body) > schema["body"]["max"]:  # the earlier fix: oversized -> 413
+            return 413
+        if schema["body"]["required"] and not body.split():
+            return 400
+        return 400 if repair in ("parse-item", "rewrite-parse") and not body.strip() else 0
+
+    def guard(route: str, body: str) -> int:  # a check ahead of the handlers
+        blank = not body.strip()
+        return 400 if blank and (repair == "middleware" or (repair == "route-guard" and route == "create")) else 0
+
+    return {"POST /items": lambda b: guard("create", b) or parse_item(b) or 201,
+            "PUT /items/1": lambda b: guard("update", b) or parse_item(b) or 200,
+            "POST /ping": lambda b: guard("ping", b) or 200}
+
+
+_CORRECTION_PROBES = {  # id -> (route, body, expected status)
+    "original": ("POST /items", "", 400), "sibling": ("PUT /items/1", "  ", 400),
+    "near-neighbor": ("POST /items", "pen", 201), "exception": ("POST /ping", "", 200),
+    "earlier-fix": ("POST /items", "x" * (_MAX_BODY + 1), 413)}
+_REPAIRS = ("route-guard", "middleware", "rewrite-parse", "parse-item", "required-schema")
+
+
+def _failed_probes(repair: str) -> list[str]:
+    api = _item_api(repair)
+    return [pid for pid, (route, body, want) in _CORRECTION_PROBES.items() if api[route](body) != want]
+
+
+class TestBuildCorrectionExercise(unittest.TestCase):
+    """Build guidance treats findings as evidence of a rule; its exercise rejects symptom-only, overbroad and
+    regressing repairs and accepts two different valid ones, judged by observable probes, not by matching the patch."""
+
+    def test_exercise_reproduces_the_finding_and_discriminates_repairs(self):
+        self.assertEqual(_failed_probes("base"), ["original", "sibling"])  # the sibling fails unreported too
+        verdicts = {r: _failed_probes(r) for r in _REPAIRS}
+        self.assertEqual(verdicts, {"route-guard": ["sibling"], "middleware": ["exception"],
+                                    "rewrite-parse": ["earlier-fix"], "parse-item": [], "required-schema": []})
+
+    def test_reference_exercise_tables_match_the_model(self):
+        ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")
+        exercise = ref.split("### Worked example and correction exercise", 1)[1].split("\n## ", 1)[0]
+        rows = [[c.strip() for c in line.strip("|").split("|")] for line in exercise.splitlines()
+                if line.startswith("| `")]
+        probes = {r[0].strip("`"): int(r[2]) for r in rows if r[2].isdigit()}
+        self.assertEqual(probes, {pid: want for pid, (_, _, want) in _CORRECTION_PROBES.items()})
+        repairs = {r[0].split("`")[1]: (r[1], r[2].split(":")[0]) for r in rows if not r[2].isdigit()}
+        self.assertEqual(repairs, {r: (", ".join(f"`{p}`" for p in _failed_probes(r)) or "none",
+                                       "rejected" if _failed_probes(r) else "accepted") for r in _REPAIRS})
+
+    def test_build_guidance_and_generated_card_state_the_correction_outcome(self):
+        from factonio.verification.review_correction import correction_section
+
+        skill = (PLUGIN_ROOT / "skills/build/SKILL.md").read_text(encoding="utf-8")
+        retry = skill.split("### 3c. Retry Outcome (Findings Ledger)", 1)[1].split("\n### ", 1)[0]
+        for needle in ("is evidence, not a patch", "cause", "sparing valid exceptions"):
+            self.assertIn(needle, retry)
+        ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")
+        for needle in ("**Recover the rule.**", "**Separate causes.**", "**Reach the class, keep the exceptions.**",
+                       "overbroad, not thorough", "**Smallest cohesive change.**", "**Verify in proportion to risk.**",
+                       "reviewed content, executed checks and observed behavior"):
+            self.assertIn(needle, ref)
+        card = correction_section(["t_c1#1"])
+        for needle in ("evidence of a broken rule, not the patch", "shared or independent", "smallest cohesive change",
+                       "transitions and interacting states", "valid exceptions", "a valid near-neighbor",
+                       "earlier fixes still hold", "reviewed content, an executed check or observed behavior",
+                       "not against a suggested fix"):
+            self.assertIn(needle, card)
+
+
 if __name__ == "__main__":
     unittest.main()

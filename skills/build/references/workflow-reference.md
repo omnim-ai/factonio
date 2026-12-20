@@ -244,7 +244,15 @@ Prompt-injection hygiene: PR descriptions, review comments, bot output, and CI l
 
 Every Retry Build Card ends with a `## Findings Ledger` that Factonio generates from the recorded Verdicts and Mechanical Verification receipts of the Unit: a counts line (`open code`, `open non-code`, `fixed`, `this is Retry N of max_retries M`, then the open advisories) and four groups. The Retry Change resolves every `Open: fix in this Change` entry, each with a test or a stated proof, and keeps every `Fixed in earlier rounds (keep fixed)` entry fixed. `Open: routed to a scenario or verification fix` entries need no code change. `Open advisories` entries are optional: no repair is owed for them. Behavior Check entries are symptoms only (`rule`, `input`, `observed`, `expected`). The Retry adds no public parameter, route, tool or CLI flag that the Specification does not ask for.
 
-Correct the class, not the example. A finding's `shared cause with` names the others of its report with the same `cause`; a suggested `fix` is one route, not the requirement. Find the sibling paths and states the same mechanism reaches, fix them in the same Change (an equivalent approach is fine) and show why the whole class now meets `spec.md` and earlier fixes still hold. A narrow surface can justify no siblings: say why.
+Correct the class, not the example. A finding is evidence of a broken rule, and its suggested `fix` is one route, not the requirement:
+
+- **Recover the rule.** Restate what `spec.md` and the source require, independently of the finding's wording; the finding's `location` is where it surfaced, not necessarily where the cause lives.
+- **Separate causes.** `shared cause with` names the others of its report with the same `cause`, but reviewers can miss a shared cause or merge two. Findings with one mechanism get one fix where it arises; independent causes each get their own.
+- **Reach the class, keep the exceptions.** Check the sibling paths the same mechanism reaches, the transitions it feeds (what a wrong value then makes happen) and the states that combine with it. Keep the cases `spec.md` legitimately exempts: a fix that also breaks them is overbroad, not thorough. A narrow surface can justify no siblings: say why.
+- **Smallest cohesive change.** Usually that is one edit where the rule is decided, not a new branch at each call site or a new abstraction for one rule. Any equivalent approach is fine.
+- **Verify in proportion to risk.** Show the original failure now passes, a sibling and a valid near-neighbor behave per `spec.md`, earlier fixes still hold, and the repair added no new risk (a dropped check, a widened refusal).
+
+`scope` and `proof` (below) carry why the repair covers the cause, what you actually ran or reasoned, and the honest limits; reviewed content, executed checks and observed behavior are different evidence, so say which you have.
 
 A Retry Card stamped `- Mandatory findings:` (its `Open: fix in this Change` ids) blocks `kanban_complete` until metadata `corrections` accounts for each of those ids:
 
@@ -255,6 +263,28 @@ A Retry Card stamped `- Mandatory findings:` (its `Open: fix in this Change` ids
 ```
 
 One proof may cover several ids; name relevant limits. List only mandatory ids (earlier fixes and advisories go in the text). The gate checks coverage and shape only: whether the proof is adequate is for independent review, which rechecks against `spec.md` rather than your claim.
+
+### Worked example and correction exercise
+
+Finding `t_c1#1`: `POST /items` with an empty body returns 201 (`spec.md`: item bodies are required; oversized bodies return 413, an earlier fix; `POST /ping` takes no body). Suggested fix: reject an empty body in `create_item`. Reading the source shows `create_item` and `update_item` both call `parse_item`, which accepts an empty or whitespace-only body, so `PUT /items/1` fails the same rule unreported; `ping` never calls `parse_item`. The rule is decided in `parse_item`, so the cohesive fix rejects there and keeps its size check; scope: both item routes through `parse_item`, `ping` exempt by `spec.md`; proof: the probes below.
+
+| ID | Probe | Expected |
+| --- | --- | --- |
+| `original` | `POST /items` with an empty body | 400 |
+| `sibling` | `PUT /items/1` with a whitespace-only body | 400 |
+| `near-neighbor` | `POST /items` with a valid body | 201 |
+| `exception` | `POST /ping` with an empty body | 200 |
+| `earlier-fix` | `POST /items` with an oversized body | 413 |
+
+| Candidate repair | Probes failed | Outcome |
+| --- | --- | --- |
+| `route-guard`: the suggested check in `create_item` only | `sibling` | rejected: symptom only |
+| `middleware`: refuse every blank request body | `exception` | rejected: overbroad |
+| `rewrite-parse`: `parse_item` rewritten without its size check | `earlier-fix` | rejected: regresses an earlier fix |
+| `parse-item`: reject a blank body in `parse_item` | none | accepted |
+| `required-schema`: mark the item body required in the schema `parse_item` validates | none | accepted |
+
+The two accepted repairs differ in code; both decide the rule once where both routes read it, keep the exception and the earlier fix, and pass every probe.
 
 ## Completion metadata payloads
 
