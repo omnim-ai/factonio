@@ -5,7 +5,8 @@ Run from the checkout under review. Each run creates a private Hermes home under
 its `kanban.db` and `trail.db`, records a `start_workstream` decision and one ready Build Card per Workstream through
 Factonio's own Card creation gate, and serves this checkout's Dashboard API router on IPv4 loopback behind a fresh
 per-run bearer header. The worker identity, ancestry checks and delegation fence stay in force: reads succeed and
-owner-only actions (pause, resume) return the Dashboard's own 403. Nothing is copied from, or written to, a real Hermes
+owner-only writes (pause, resume, resources, countersign, harness approve, trail override) return the Dashboard's own
+403. Nothing is copied from, or written to, a real Hermes
 home; Ctrl-C or SIGTERM stops the listener and removes this run's files.
 """
 
@@ -50,7 +51,25 @@ ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"/trail")),
     ("GET", re.compile(r"/v2/workstreams(?:/[^/]+)?")),
     ("POST", re.compile(r"/workstreams/[^/]+/(?:pause|resume)")),
+    ("GET", re.compile(r"/v2/resources")),
+    ("PUT", re.compile(r"/v2/resources")),
+    ("POST", re.compile(r"/countersign")),
+    ("POST", re.compile(r"/repos/[^/]+/harness/approve")),
+    ("POST", re.compile(r"/v2/trail/decisions")),
 )
+
+
+def owner_only_writes(ws: str) -> tuple[tuple[str, str, dict[str, Any]], ...]:
+    """Every served write (method, path, valid-looking body): readiness proves each returns the Dashboard's own
+    owner-only 403 under the session's worker authority, leaving `config.yaml` and `trail.db` byte-identical."""
+    return (
+        ("POST", f"/workstreams/{ws}/pause", {"confirmed": True}),
+        ("POST", f"/workstreams/{ws}/resume", {"confirmed": True}),
+        ("PUT", "/v2/resources", {"resources": {"browser": 1}, "confirmed": True}),
+        ("POST", "/countersign", {"repo": ws, "confirmed": True}),
+        ("POST", f"/repos/{ws}/harness/approve", {"revoke": True, "confirmed": True}),
+        ("POST", "/v2/trail/decisions", {"kind": "override", "workstream": ws, "why": "verify fixture"}),
+    )
 
 EPILOG = """\
 example (two terminals; `--json` needs curl >= 7.82):
@@ -65,8 +84,16 @@ example (two terminals; `--json` needs curl >= 7.82):
   curl -q --noproxy '*' -si -H "@$H" "$B/trail?workstream=$W"     # 200, its start_workstream in "decisions"
   curl -q --noproxy '*' -si -H "@$H" "$B/v2/workstreams/$W"       # 200, "paused": false
   curl -q --noproxy '*' -si -H "@$H" "$B/v2/workstreams"          # 200, lists every seeded Workstream
+  curl -q --noproxy '*' -si -H "@$H" "$B/v2/resources"            # 200, the read-only slot board
   curl -q --noproxy '*' -si -H "@$H" --json '{"confirmed":true}' "$B/workstreams/$W/pause"   # 403, owner-only
-  (the same POST to .../resume is 403 too; repeat the reads: nothing changed)
+  curl -q --noproxy '*' -si -H "@$H" -X PUT --json '{"resources":{"browser":1},"confirmed":true}' "$B/v2/resources"
+                                                                  # 403, owner-only ("code": "forbidden")
+  curl -q --noproxy '*' -si -H "@$H" --json '{"repo":"'$W'","confirmed":true}' "$B/countersign"          # 403
+  curl -q --noproxy '*' -si -H "@$H" --json '{"revoke":true,"confirmed":true}' "$B/repos/$W/harness/approve"  # 403
+  curl -q --noproxy '*' -si -H "@$H" --json '{"kind":"override","workstream":"'$W'""}' "$B/v2/trail/decisions"   # 403
+  (the same POST to .../resume is 403 too; readiness already proved every one of these 403s and that
+   <home>/config.yaml (absent until written) and <home>/plugin-data/factonio/trail.db stayed byte-identical;
+   repeat the reads: nothing changed)
   Ctrl-C (or kill -TERM <pid>) stops the session: the listener closes and the home and header file are removed.
 
 refusals: an invalid or duplicate --workstream, or a parent that is missing, untrusted, or at or inside a real Hermes
@@ -473,8 +500,10 @@ class Listener:
         self.sock.close()
 
 
-def fetch(base: str, path: str, header: Optional[str] = None, body: Optional[bytes] = None) -> tuple[int, Any]:
-    """One loopback request (never through a proxy) to ``base`` (``http://127.0.0.1:<port><prefix>``)."""
+def fetch(base: str, path: str, header: Optional[str] = None, body: Optional[bytes] = None,
+          method: Optional[str] = None) -> tuple[int, Any]:
+    """One loopback request (never through a proxy) to ``base`` (``http://127.0.0.1:<port><prefix>``); the method
+    defaults to POST with a body, else GET."""
     hostport, _, prefix = base.removeprefix("http://").partition("/")
     conn = http.client.HTTPConnection(hostport, timeout=60)
     headers = {"Content-Type": "application/json"} if body is not None else {}
@@ -482,15 +511,17 @@ def fetch(base: str, path: str, header: Optional[str] = None, body: Optional[byt
         name, _, value = header.partition(":")
         headers[name.strip()] = value.strip()
     try:
-        conn.request("POST" if body is not None else "GET", f"/{prefix}{path}", body=body, headers=headers)
+        conn.request(method or ("POST" if body is not None else "GET"), f"/{prefix}{path}", body=body,
+                     headers=headers)
         res = conn.getresponse()
         return res.status, json.loads(res.read() or b"null")
     finally:
         conn.close()
 
 
-def check_ready(base: str, header: str, cards: Mapping[str, str]) -> None:
-    """Readiness is real: the guard refuses a missing header, and every populated read works over the listener."""
+def check_ready(base: str, header: str, cards: Mapping[str, str], guarded: Sequence[Path] = ()) -> None:
+    """Readiness is real: the guard refuses a missing header, every populated read works over the listener, and every
+    served write is the Dashboard's own owner-only 403 that leaves each ``guarded`` file byte-identical."""
     if fetch(base, "/status")[0] != 401:
         raise SetupError("the session accepted a request without its header")
     code, body = fetch(base, "/status", header)
@@ -500,10 +531,36 @@ def check_ready(base: str, header: str, cards: Mapping[str, str]) -> None:
     listed = {w.get("workstream") for w in body.get("workstreams", [])} if code == 200 else None
     if listed != set(cards):
         raise SetupError("GET /v2/workstreams does not list exactly the seeded Workstreams")
+    code, body = fetch(base, "/v2/resources", header)
+    if code != 200 or not (isinstance(body, dict) and isinstance(body.get("items"), list)):
+        raise SetupError(f"GET /v2/resources returned {code} without its resources board")
     for ws, card in cards.items():
         problems = _read_problems(base, header, ws, card)
         if problems:
             raise SetupError(f"Workstream {ws!r} is not observable: {'; '.join(problems)}")
+        problems = _owner_only_problems(base, header, ws, guarded)
+        if problems:
+            raise SetupError(f"the session would not refuse an owner-only write: {'; '.join(problems)}")
+
+
+def _file_bytes(path: Path) -> Optional[bytes]:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _owner_only_problems(base: str, header: str, ws: str, guarded: Sequence[Path]) -> list[str]:
+    before = [_file_bytes(path) for path in guarded]
+    problems = []
+    for method, path, body in owner_only_writes(ws):
+        code, reply = fetch(base, path, header, json.dumps(body).encode(), method)
+        if code != 403 or "owner-only" not in json.dumps(reply):
+            problems.append(f"{method} {path} returned {code}, not the Dashboard's owner-only 403")
+    changed = [path.name for path, old in zip(guarded, before, strict=True) if _file_bytes(path) != old]
+    if changed:
+        problems.append(f"{', '.join(changed)} changed")
+    return problems
 
 
 def _read_problems(base: str, header: str, ws: str, card: str) -> list[str]:
@@ -578,7 +635,9 @@ def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence) -> int
         listener = Listener(token)
         listener.start()
         base = f"http://127.0.0.1:{listener.port}{API_PREFIX}"
-        check_ready(base, f"Authorization: Bearer {token}", cards)
+        from factonio.trail.store import trail_db_path
+
+        check_ready(base, f"Authorization: Bearer {token}", cards, (run / "hermes" / "config.yaml", trail_db_path()))
         if not owned.intact():
             raise SetupError("the run directory was replaced during setup")
         print(json.dumps({"home": str(run / "hermes"), "base_url": base, "header_file": str(header_file),
