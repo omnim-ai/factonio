@@ -269,6 +269,51 @@ class TestStore(unittest.TestCase):
                                  text=True, timeout=60)
             self.assertEqual(out.stdout.strip(), "")  # the runner released: the inherited value is stale
 
+    def test_wait_admits_at_once_or_reports_each_new_reason_until_the_slot_frees(self):
+        events: list[dict[str, Any]] = []
+        with isolated_hermes_home(), mock.patch.object(store, "POLL_INTERVAL_S", 0):
+            first = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
+            first.wait(events.append, self.CAPS)
+            self.assertEqual((first.labels, events), ({"browser": ("0",)}, []))
+            second = store.Reservation({"browser": 1}, "b", "svc", stoppable=True)
+            polls: list[int] = []
+
+            def caps() -> dict[str, tuple[str, ...]]:
+                polls.append(1)
+                if len(polls) == 3:  # two polls see the same reason, then the holder ends
+                    first.close()
+                return {"browser": ("0",)}
+
+            second.wait(events.append, caps)
+            self.assertEqual(len(polls), 3)
+            self.assertEqual(events, [{"resource": "browser", "needed": 1,
+                                       "message": "Waiting for browser resource: all 1 slot in use"}])
+            self.assertEqual(second.labels, {"browser": ("0",)})
+            second.close()
+
+    def test_wait_gives_up_on_a_confirmed_cycle_and_on_a_lost_queue_place(self):
+        events: list[dict[str, Any]] = []
+        with isolated_hermes_home(), mock.patch.object(store, "POLL_INTERVAL_S", 0):
+            outer = store.Reservation({"browser": 1}, "outer", "svc", stoppable=True)
+            outer.wait(events.append, self.CAPS)
+            with mock.patch.object(store, "hold_chain", return_value=(outer.hold,)):
+                inner = store.Reservation({"browser": 1}, "inner", "svc", stoppable=True)
+            with self.assertRaises(store.ResourceDeadlock) as raised:
+                inner.wait(events.append, self.CAPS)
+            self.assertEqual(str(raised.exception),
+                             "Shared resources would deadlock: outer (svc) holds browser and runs a hook that waits; "
+                             "inner (svc) holds nothing and waits for browser. This hook gave up so the others can run.")
+            self.assertEqual(len(events), 1)  # the first poll only waits; the second confirms the same cycle
+            inner.close()
+            outer.close()
+            lost = store.Reservation({"browser": 1}, "lost", "svc", stoppable=True)
+            with store._write() as conn:
+                conn.execute("DELETE FROM requests WHERE hold = ?", (lost.hold,))
+            with self.assertRaisesRegex(store.ResourceStoreError, "lost this hook's queue place"):
+                lost.wait(events.append, self.CAPS)
+            self.assertEqual(len(events), 1)
+            lost.close()
+
     def test_resource_env_names_only_held_allocations(self):
         self.assertEqual(store.resource_env({"port": ("10001", "10002"), "browser": ("0",)}),
                          {"FACTONIO_RESOURCE_PORT": "10001,10002", "FACTONIO_RESOURCE_BROWSER": "0"})

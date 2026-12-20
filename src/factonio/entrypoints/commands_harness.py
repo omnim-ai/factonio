@@ -362,7 +362,8 @@ def _print_harness_resources(res: dict[str, Any]) -> None:
     for name, info in (res.get("resources") or {}).items():
         print(f"{name}: {len(info['held'])} of {info['capacity']} slots in use, {len(info['queued'])} queued")
         for h in info["held"]:
-            print(f"  slot {h['label']}: {h['repo']} {h['hook']}" + (f" (card {h['card_id']})" if h["card_id"] else ""))
+            print(f"  slot {h['label']}: {h['repo']} {h['hook']}" + (f" (card {h['card_id']})" if h["card_id"] else "")
+                  + (" (retiring)" if h["label"] in info["retiring"] else ""))
         for q in info["queued"]:
             print(f"  queued: {q['repo']} {q['hook']} needs {q['needed']}" + (f" (card {q['card_id']})" if q["card_id"] else ""))
     for hook, claims in (res.get("claims") or {}).items():

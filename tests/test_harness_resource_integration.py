@@ -6,6 +6,8 @@ start, end and slot labels, so every assertion is on observed job behavior. Focu
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -370,6 +372,95 @@ class TestResourceRecovery(unittest.TestCase):
                     harness_run_hooks(repo, names=["nope"])
             self.assertIsNone(jobs.start("pw"))
             self.assertEqual(store.live_rows(), [])
+
+
+def printed(action: str, res: dict[str, Any]) -> list[str]:
+    from factonio.entrypoints.commands_harness import print_harness
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        print_harness(action, res)
+    return buf.getvalue().splitlines()
+
+
+class TestResourceCliOutput(unittest.TestCase):
+    """The human-readable `harness run-hooks` / `harness resources` output of real results."""
+
+    def setUp(self) -> None:
+        fast(self)
+
+    def owned(self, repo: Path) -> Any:
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch("factonio.harness.check.owned_worktree",
+                                       return_value={"root": repo, "approval_key": "k"}))
+        stack.enter_context(mock.patch("factonio.harness.check.owned_label", return_value="svc"))
+        return stack
+
+    def test_run_hooks_lists_held_slots_failures_requeues_not_run_hooks_and_refusals(self):
+        from factonio.harness import harness_run_hooks
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 1\n")
+            jobs = Jobs(home)
+            repo = v5_repo(home, [jobs.hook("pw", 1, code=3), jobs.hook("later", 2, browser=False)])
+            with self.owned(repo):
+                res = harness_run_hooks(repo)
+                lines = printed("run-hooks", res)
+                self.assertEqual(lines[0], "FAIL: svc hooks")
+                self.assertRegex(lines[1], r"^  \[FAIL\] pw \(exit 3; [\d.]+s; held browser=0 after [\d.]+s wait\)$")
+                self.assertEqual(lines[2:], ["  [NOT RUN] later"])
+                pw = {**res["results"][0], "ok": True, "requeued": ["stopped by the owner"] * 2}
+                again = printed("run-hooks", {**res, "ok": True, "results": [pw], "not_run": [], "warnings": ["slow cache"]})
+                self.assertEqual(again[0], "OK: svc hooks")
+                self.assertRegex(again[1], r"^  \[OK  \] pw \(exit 3; [\d.]+s; held browser=0 after [\d.]+s wait; "
+                                           r"requeued 2x\)$")
+                self.assertEqual(again[2:], ["  Warning: slow cache"])
+                path = repo / ".factonio" / "harness.json"
+                data = json.loads(path.read_text(encoding="utf-8"))
+                path.write_text(json.dumps({**data, "hooks": [jobs.hook("pw", 1, code=3, browser=False),
+                                                              *data["hooks"][1:]]}), encoding="utf-8")
+                res = harness_run_hooks(repo)
+            lines = printed("run-hooks", res)
+            self.assertEqual(len(lines), 1, lines)
+            self.assertRegex(lines[0], r"^REFUSED: svc hooks: gate loosening vs HEAD, nothing was run: Gate loosening: "
+                                       r"hook 'pw' removes its committed `resources.browser` \(1\) \(vs [0-9a-f]+\)$")
+            self.assertEqual(printed("run-hooks", {"repo": "svc", "ok": True, "results": [
+                {"name": "lint", "ok": True, "exit_code": 0, "duration_s": 0.1}]}),
+                ["OK: svc hooks", "  [OK  ] lint (exit 0; 0.1s)"])
+
+    def test_resources_lists_capacity_holders_retiring_slots_the_queue_claims_and_errors(self):
+        from factonio.harness import harness_resources
+
+        with isolated_hermes_home() as home:
+            write_resources(home, "        resources:\n          browser: 2\n")
+            repo = v5_repo(home, [{"name": "pw", "kind": "custom", "command": "true", "resources": {"browser": 1}}])
+            with self.owned(repo):
+                self.assertEqual(printed("resources", harness_resources(repo)),
+                                 ["browser: 0 of 2 slots in use, 0 queued", "claim: pw browser=1"])
+                caps = lambda: {"browser": ("0", "1")}  # noqa: E731
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a"}):
+                    a = store.Reservation({"browser": 1}, "a", "svc", stoppable=True)
+                b = store.Reservation({"browser": 1}, "b", "other", stoppable=True)
+                self.assertIsNone(a.poll(caps))
+                self.assertIsNone(b.poll(caps))
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_c"}):
+                    c = store.Reservation({"browser": 1}, "c", "svc", stoppable=True)
+                d = store.Reservation({"browser": 1}, "d", "svc", stoppable=True)
+                write_resources(home, "        resources:\n          browser: 1\n")  # label 1 now retires
+                try:
+                    self.assertEqual(printed("resources", harness_resources(repo)), [
+                        "browser: 2 of 1 slots in use, 2 queued", "  slot 0: svc a (card t_a)",
+                        "  slot 1: other b (retiring)", "  queued: svc c needs 1 (card t_c)", "  queued: svc d needs 1",
+                        "claim: pw browser=1"])
+                    write_resources(home, "        resources: 3\n")
+                    res = harness_resources(repo)
+                    self.assertFalse(res["ok"])
+                    lines = printed("resources", res)
+                    self.assertTrue(lines[0].startswith("FAIL: svc resources: "), lines)
+                    self.assertEqual(lines[1:], ["claim: pw browser=1"])
+                finally:
+                    for r in (a, b, c, d):
+                        r.close()
 
 
 if __name__ == "__main__":
