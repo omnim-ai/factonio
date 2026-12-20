@@ -6,7 +6,9 @@ its `kanban.db` and `trail.db`, records a `start_workstream` decision and one re
 Factonio's own Card creation gate, and serves this checkout's Dashboard API router on IPv4 loopback behind a fresh
 per-run bearer header. The worker identity, ancestry checks and delegation fence stay in force: reads (status, Cards,
 trail, Workstreams, the Inbox and its items) succeed, Inbox actions are not served (404), and owner-only actions
-(pause, resume) return the Dashboard's own 403. Nothing is copied from, or written to, a real Hermes
+(pause, resume) return the Dashboard's own 403. Each `--specialist` registers its Repository (offline, never cloned)
+and seeds that Repository's first specialist reviewer policy through the owner writer's own validation, before the
+session serves; at runtime policy writes stay owner-only. Nothing is copied from, or written to, a real Hermes
 home; Ctrl-C or SIGTERM stops the listener and removes this run's files.
 """
 
@@ -36,6 +38,8 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 API_PREFIX = "/api/plugins/factonio"
 DEFAULT_WORKSTREAM = "verify-demo"
 MAX_WORKSTREAMS = 8
+MAX_SPECIALISTS = 16
+SPECIALIST_KEYS = frozenset({"repo", "id", "name", "role", "brief"})
 RUN_PREFIX = "factonio-verify-"
 WORKER_PROFILE = "factonio"
 FENCE_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
@@ -73,10 +77,20 @@ example (two terminals; `--json` needs curl >= 7.82):
   (the same POST to .../resume is 403 too; repeat the reads: nothing changed)
   Ctrl-C (or kill -TERM <pid>) stops the session: the listener closes and the home and header file are removed.
 
-refusals: an invalid or duplicate --workstream, or a parent that is missing, untrusted, or at or inside a real Hermes
-home (its root above a named profile, an alias, a symlink or a pinned store included) exits 2 before anything is
-created; protected paths report `unsafe`. A failed setup exits 1 after removing what it created. Display the header
-file's contents nowhere: it is this run's only credential.
+specialist reviewers (repeatable; each value one JSON object with exactly repo, id, name, role, brief):
+  python3 -B tools/verify_fixture.py --specialist \
+    '{"repo":"acme/sample","id":"sdk","name":"SDK compatibility","role":"required","brief":"Flag removed methods."}'
+    -> registers acme/sample (offline: no clone, no forge call) with that policy before serving; the ready line adds
+       "repos": {"acme/sample": "acme-sample"} and "repos_count" on /status counts it. A Unit of a Change of that
+       Repository then serves its "specialist_review" on /v2/workstreams/<W> and, once a required reviewer rejects,
+       a "specialist_rejection" in /v2/inbox, exactly as an owner-configured policy would. Policy writes through the
+       running session stay owner-only (`hermes factonio specialists set ...` exits 1; PATCH /repos is not served).
+
+refusals: an invalid or duplicate --workstream, an invalid --specialist (bad JSON, a missing or unknown field, an
+invalid repo, id, name, role or brief, a duplicate id or too many reviewers), or a parent that is missing, untrusted,
+or at or inside a real Hermes home (its root above a named profile, an alias, a symlink or a pinned store included)
+exits 2 before anything is created; protected paths report `unsafe`. A failed setup exits 1 after removing what it
+created. Display the header file's contents nowhere: it is this run's only credential.
 """
 
 
@@ -241,6 +255,46 @@ def admit_workstreams(names: Sequence[str], validate: Callable[[str], str]) -> l
             raise Refused(f"duplicate --workstream {name!r}")
         out.append(valid)
     return out
+
+
+def admit_specialists(values: Sequence[str], repo_name: Callable[[str], str],
+                      validate: Callable[[list[Any]], list[Any]]) -> dict[str, list[Any]]:
+    """``{owner/name: validated reviewers}`` from the ``--specialist`` JSON values, grouped by Repository in order;
+    ``repo_name`` canonicalizes a GitHub ``owner/name`` and ``validate`` is the policy validator (both raise
+    ``ValueError``). Error messages never echo the raw value."""
+    if len(values) > MAX_SPECIALISTS:
+        raise Refused(f"at most {MAX_SPECIALISTS} --specialist values are allowed")
+    grouped: dict[str, list[Any]] = {}
+    for n, raw in enumerate(values, 1):
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            raise Refused(f"--specialist #{n} is not valid JSON") from None
+        if not isinstance(item, dict) or set(item) != SPECIALIST_KEYS:
+            raise Refused(f"--specialist #{n} must be a JSON object with exactly: {', '.join(sorted(SPECIALIST_KEYS))}")
+        try:
+            repo = repo_name(item["repo"]) if isinstance(item["repo"], str) else ""
+        except ValueError:
+            repo = ""
+        if not repo:
+            raise Refused(f"--specialist #{n} has an invalid repo: expected a GitHub owner/name")
+        grouped.setdefault(repo, []).append({k: v for k, v in item.items() if k != "repo"})
+    for repo, reviewers in grouped.items():
+        try:
+            grouped[repo] = validate(reviewers)
+        except ValueError as exc:
+            raise Refused(f"invalid --specialist policy for {repo}: {exc}") from None
+    return grouped
+
+
+def github_repo(spec: str) -> str:
+    """The canonical ``owner/name`` of a github.com Repository spec (`add_repo`'s own parser); ``ValueError`` else."""
+    from factonio.repos.registry import resolve_add_identity
+
+    full, _, host, local_only, _ = resolve_add_identity(spec, forge="github")
+    if host is not None or local_only:
+        raise ValueError("not a github.com owner/name")
+    return full
 
 
 def _protected_hit(parent: Place, chain: Sequence[Identity], protected: Place) -> Optional[str]:
@@ -416,6 +470,19 @@ def seed(names: Sequence[str]) -> dict[str, str]:
     return cards
 
 
+def seed_specialists(policies: Mapping[str, list[Any]], run: Path) -> dict[str, str]:
+    """Register each Repository offline (its checkout path an absent directory in ``run``) and seed its first policy
+    through `repos.registry.seed_specialist_policy`; ``{owner/name: slug}``."""
+    from factonio.repos.registry import add_repo, seed_specialist_policy
+
+    slugs: dict[str, str] = {}
+    for repo, reviewers in policies.items():
+        entry = add_repo(repo, local_path=str(run / "checkouts" / repo), clone=False, inspect_remote=False)["repo"]
+        slugs[repo] = str(entry["slug"])
+        seed_specialist_policy(slugs[repo], list(reviewers))
+    return slugs
+
+
 def write_header(run: Path, token: str) -> Path:
     path = run / "session.header"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -493,13 +560,15 @@ def fetch(base: str, path: str, header: Optional[str] = None, body: Optional[byt
         conn.close()
 
 
-def check_ready(base: str, header: str, cards: Mapping[str, str]) -> None:
+def check_ready(base: str, header: str, cards: Mapping[str, str], repos: int = 0) -> None:
     """Readiness is real: the guard refuses a missing header, and every populated read works over the listener."""
     if fetch(base, "/status")[0] != 401:
         raise SetupError("the session accepted a request without its header")
     code, body = fetch(base, "/status", header)
     if code != 200 or not (isinstance(body, dict) and body.get("ok") is True):
         raise SetupError(f"GET /status returned {code}")
+    if body.get("repos_count") != repos:
+        raise SetupError(f"GET /status does not count the {repos} seeded Repositories")
     code, body = fetch(base, "/v2/workstreams", header)
     listed = {w.get("workstream") for w in body.get("workstreams", [])} if code == 200 else None
     if listed != set(cards):
@@ -568,7 +637,8 @@ def gather_facts(args: argparse.Namespace, env: Mapping[str, str]) -> tuple[Pare
     return parent, protected, fence, list(args.workstream or [])
 
 
-def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence) -> int:
+def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence,
+          policies: Optional[Mapping[str, list[Any]]] = None) -> int:
     before = {t.ident for t in threading.enumerate() if t.ident is not None}
     listener: Optional[Listener] = None
     try:
@@ -577,16 +647,17 @@ def serve(run: Path, owned: OwnedDir, names: Sequence[str], fence: Fence) -> int
         tempfile.tempdir = None
         verify_isolation(run, fence)
         cards = seed(names)
+        repos = seed_specialists(policies or {}, run)
         token = secrets.token_urlsafe(32)
         header_file = write_header(run, token)
         listener = Listener(token)
         listener.start()
         base = f"http://127.0.0.1:{listener.port}{API_PREFIX}"
-        check_ready(base, f"Authorization: Bearer {token}", cards)
+        check_ready(base, f"Authorization: Bearer {token}", cards, len(repos))
         if not owned.intact():
             raise SetupError("the run directory was replaced during setup")
         print(json.dumps({"home": str(run / "hermes"), "base_url": base, "header_file": str(header_file),
-                          "cards": cards}), flush=True)
+                          "cards": cards, "repos": repos}), flush=True)
         try:
             while listener.thread.is_alive():
                 listener.thread.join(0.5)
@@ -612,9 +683,11 @@ def run(args: argparse.Namespace) -> int:
     os.environ.update(isolated_env(original, planned, protected, fence))
     for path in (str(PLUGIN_ROOT), str(PLUGIN_ROOT / "src")):
         sys.path.insert(0, path)
+    from factonio.config.config.specialists import validate_policy
     from factonio.foundation.validators import validate_workstream_slug
 
     names = admit_workstreams(requested, validate_workstream_slug)
+    policies = admit_specialists(args.specialist or [], github_repo, validate_policy)
     admit_parent(parent, protected, fence)
     _hold_signals()  # a handled signal before `owned` exists and its cleanup is armed would leak the directory
     try:
@@ -624,7 +697,7 @@ def run(args: argparse.Namespace) -> int:
         raise
     try:
         _release_signals()
-        return serve(planned, owned, names, fence)
+        return serve(planned, owned, names, fence, policies)
     finally:
         _ignore_signals()
         owned.remove()
@@ -636,6 +709,9 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
         epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workstream", action="append", metavar="NAME",
                         help=f"seed this Workstream (repeatable; default: {DEFAULT_WORKSTREAM})")
+    parser.add_argument("--specialist", action="append", metavar="JSON",
+                        help="seed a specialist reviewer of a Repository registered offline (repeatable; one JSON "
+                             "object with exactly repo, id, name, role (required|advisory) and brief)")
     parser.add_argument("--parent", metavar="DIR",
                         help="existing safe directory for this run's new unique directory "
                              "(default: the user's ~/.cache, else the user's home)")

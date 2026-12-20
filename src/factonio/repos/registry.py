@@ -677,6 +677,7 @@ def update_repo(
 
 SPECIALIST_POLICY_DECISION = "update_specialist_policy"
 SPECIALIST_POLICY_ACTORS: tuple[str, ...] = ("cli", "human")
+SPECIALIST_POLICY_SEED_ACTOR = "verify_fixture"
 SPECIALIST_POLICY_OWNER_ONLY_ERROR = (
     "Specialist reviewer policy writes are owner-only: run `hermes factonio specialists set|remove` or the Dashboard "
     "Repository settings outside the factonio worker profile and outside any Kanban worker run (HERMES_KANBAN_TASK)."
@@ -779,6 +780,25 @@ def write_specialist_policy(
     `SpecialistPolicyUnavailableError` is raised. An edit that changes nothing writes nothing (``changed: False``).
     """
     _check_policy_write(actor, expected_policy_digest)
+    return _write_policy(slug_or_full, edit, expected_policy_digest=expected_policy_digest, actor=str(actor))
+
+
+def seed_specialist_policy(slug_or_full: str, reviewers: list[Any]) -> dict[str, Any]:
+    """The disposable Verify fixture's setup seed (``tools/verify_fixture.py``, its only caller): `write_specialist_policy`
+    (same validation, lock, rollback and ``update_specialist_policy`` row, actor ``verify_fixture``) without the owner
+    gate, so it creates a Repository's first policy but never edits one: a stored policy (valid or not) is refused
+    (``ValueError``) with nothing written. The fixture calls it only after proving every store resolves inside its own
+    disposable home, and before it serves."""
+    def first_policy(current: Optional[list[Any]]) -> list[Any]:
+        if current != []:
+            raise ValueError("a seed only creates a Repository's first specialist policy; one is already stored")
+        return reviewers
+
+    return _write_policy(slug_or_full, first_policy, expected_policy_digest=None, actor=SPECIALIST_POLICY_SEED_ACTOR)
+
+
+def _write_policy(slug_or_full: Any, edit: Callable[[Optional[list[Any]]], Any], *, expected_policy_digest: Any,
+                  actor: str) -> dict[str, Any]:
     with contextlib.ExitStack() as stack:
         repos = _locked_registry(stack)
         found = get_repo(slug_or_full, repos) if isinstance(slug_or_full, str) else None
@@ -806,7 +826,7 @@ def write_specialist_policy(
             entry[_specialists.POLICY_KEY] = new
         else:
             entry.pop(_specialists.POLICY_KEY, None)
-        row = _save_recorded(repos, slug, entry, str(actor), evidence)
+        row = _save_recorded(repos, slug, entry, actor, evidence)
     return _policy_result(slug, entry, evidence, changed=True, decision_id=row["id"])
 
 

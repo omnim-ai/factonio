@@ -40,6 +40,11 @@ vf: Any = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = vf
 _spec.loader.exec_module(vf)
 
+SEEDED = [{"repo": "acme/sample", "id": "sdk", "name": "SDK compatibility", "role": "required",
+           "brief": "Flag removed methods."},
+          {"repo": "acme/sample", "id": "maint", "name": "Maintainability", "role": "advisory",
+           "brief": "Flag duplication."}]
+SEED_ARGS = [arg for item in SEEDED for arg in ("--specialist", json.dumps(item))]
 WORKER_KEYS = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_PROFILE", "HERMES_DELEGATED_CHILD_CONTEXT")
 
 
@@ -133,8 +138,48 @@ class TestAdmissionPolicy(unittest.TestCase):
         for method, path in (("POST", p + "/status"), ("GET", p + "/doctor"), ("POST", p + "/workstreams/w/done"),
                              ("POST", p + "/trail/decisions"), ("GET", p + "/v2/workstreams/w/x"), ("GET", "/docs"),
                              ("GET", p + "/workstreams/w/pause"), ("GET", p), ("POST", p + "/v2/inbox"),
-                             ("POST", p + "/v2/inbox/x-0/recheck"), ("GET", p + "/v2/inbox/x-0/recheck")):
+                             ("POST", p + "/v2/inbox/x-0/recheck"), ("GET", p + "/v2/inbox/x-0/recheck"),
+                             ("PATCH", p + "/repos/x"), ("GET", p + "/v2/repos/x"), ("POST", p + "/countersign")):
             self.assertFalse(vf.route_allowed(method, path), path)
+
+    def test_specialists_group_by_repository_and_refuse_invalid_input_without_echoing_it(self):
+        from factonio.config.config.specialists import validate_policy
+
+        got = vf.admit_specialists([json.dumps(i) for i in SEEDED] + [json.dumps({**SEEDED[0], "repo": "o/r"})],
+                                   vf.github_repo, validate_policy)
+        self.assertEqual({repo: [(r["id"], r["role"], r["model"]) for r in rs] for repo, rs in got.items()},
+                         {"acme/sample": [("sdk", "required", None), ("maint", "advisory", None)],
+                          "o/r": [("sdk", "required", None)]})
+        self.assertEqual(vf.admit_specialists([], vf.github_repo, validate_policy), {})
+        secret = "s3cret-value"
+        bad = {
+            "not JSON": (f"{{{secret}", "not valid JSON"), "a list": ("[]", "exactly"),
+            "missing brief": (json.dumps({k: v for k, v in SEEDED[0].items() if k != "brief"}), "exactly"),
+            "extra model": (json.dumps({**SEEDED[0], "model": secret}), "exactly"),
+            "bad repo": (json.dumps({**SEEDED[0], "repo": f"{secret}/a/b"}), "invalid repo"),
+            "local repo": (json.dumps({**SEEDED[0], "repo": "local/x"}), "invalid repo"),
+            "enterprise repo": (json.dumps({**SEEDED[0], "repo": "https://ghe.example/a/b"}), "invalid repo"),
+            "repo type": (json.dumps({**SEEDED[0], "repo": 7}), "invalid repo"),
+            "bad role": (json.dumps({**SEEDED[0], "role": "boss"}), "role must be one of"),
+            "bad id": (json.dumps({**SEEDED[0], "id": "Bad Id"}), r"\.id must match"),
+            "empty brief": (json.dumps({**SEEDED[0], "brief": " "}), "brief"),
+            "blank name": (json.dumps({**SEEDED[0], "name": ""}), "name"),
+        }
+        for label, (raw, needle) in bad.items():
+            with self.subTest(label), self.assertRaisesRegex(vf.Refused, needle) as caught:
+                vf.admit_specialists([raw], vf.github_repo, validate_policy)
+            self.assertNotIn(secret, str(caught.exception))
+        for values, needle in (([json.dumps(SEEDED[0])] * 2, "duplicates"),
+                               ([json.dumps({**SEEDED[0], "id": f"r{i}"}) for i in range(9)], "at most 8"),
+                               ([json.dumps(SEEDED[0])] * (vf.MAX_SPECIALISTS + 1), "at most 16")):
+            with self.subTest(needle), self.assertRaisesRegex(vf.Refused, needle):
+                vf.admit_specialists(values, vf.github_repo, validate_policy)
+
+    def test_only_the_fixture_seeds_specialist_policy_without_the_owner_gate(self):
+        callers = sorted(str(path.relative_to(PLUGIN_ROOT)) for top in ("src", "dashboard", "tools", "skills")
+                         for path in (PLUGIN_ROOT / top).rglob("*.py")
+                         if "seed_specialist_policy" in path.read_text(encoding="utf-8"))
+        self.assertEqual(callers, ["src/factonio/repos/registry.py", "tools/verify_fixture.py"])
 
     def test_default_parent_is_the_user_cache_else_the_user_home(self):
         with tempfile.TemporaryDirectory(dir=profile_free_temp_root()) as tmp:
@@ -418,6 +463,8 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
             for case_env, args, want, needle in (
                 (env, ["--parent", str(t["base"] / "alias" / "profiles")], 2, "unsafe"),
                 (env, ["--parent", str(t["parent"]), "--workstream", "a", "--workstream", "a"], 2, "duplicate"),
+                (env, ["--parent", str(t["parent"]), *SEED_ARGS, "--specialist", json.dumps({**SEEDED[0], "role": "x"})],
+                 2, "invalid --specialist"),
                 ({**env, "HERMES_DELEGATED_CHILD_CONTEXT": "1"}, ["--parent", str(t["parent"])], 1, "setup failed"),
             ):
                 with self.subTest(args=args):
@@ -473,7 +520,8 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
     def test_readiness_refuses_every_unobservable_read(self):
         cards = {"w": "t_1"}
         good = {
-            "/status": (200, {"ok": True}), "/v2/workstreams": (200, {"workstreams": [{"workstream": "w"}]}),
+            "/status": (200, {"ok": True, "repos_count": 0}),
+            "/v2/workstreams": (200, {"workstreams": [{"workstream": "w"}]}),
             "/cards?workstream=w": (200, {"cards": [{"id": "t_1", "status": "ready"}]}),
             "/trail?workstream=w": (200, {"decisions": [{"decision": "start_workstream"}]}),
             "/v2/workstreams/w": (200, {"paused": False}),
@@ -486,6 +534,7 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
             vf.check_ready("b", "h", cards)
         for path, reply, needle in (
             ("/status", (200, {"ok": "yes"}), "GET /status returned 200"),
+            ("/status", (200, {"ok": True, "repos_count": 1}), "count the 0 seeded Repositories"),
             ("/v2/workstreams", (500, None), "exactly the seeded"),
             ("/cards?workstream=w", (200, {"cards": []}), "GET /cards returned 200"),
             ("/trail?workstream=w", (403, {}), "GET /trail returned 403"),
@@ -499,6 +548,57 @@ class TestInProcess(_SessionChecks, unittest.TestCase):
                 vf.check_ready("b", "h", cards)
 
 
+class TestSpecialistSeed(unittest.TestCase):
+    """A seeded policy is served exactly as an owner-configured one, while every policy write stays owner-only."""
+
+    def test_a_seeded_required_specialist_is_served_and_policy_writes_stay_owner_only(self):
+        with _tree() as t:
+            code, ready, err = _main_in_process(t["env"], [*SEED_ARGS, "--parent", str(t["parent"])],
+                                                during=self._served_and_owner_only)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(list(t["parent"].iterdir()), [])
+
+    def _served_and_owner_only(self, ready: dict[str, Any]) -> None:
+        """Runs inside the session's own environment: a Change of the seeded Repository whose required reviewer
+        rejects is served as a blocked review with an Inbox ``specialist_rejection``."""
+        from tests import test_land_gate_wiring as lg
+        from tests import test_v2_specialists as v2
+        from tests.test_merged_pr_unit_settlement import _insert_cards
+
+        from factonio.config.config import get_repo
+        from factonio.entrypoints.commands_specialists import handle_specialists_write
+        from factonio.repos import registry
+
+        self.assertEqual((ready["repos"], _call(ready, "/status")[1]["repos_count"]), ({"acme/sample": "acme-sample"}, 1))
+        policy = [{**{k: v for k, v in item.items() if k != "repo"}, "model": None} for item in SEEDED]
+        stored = get_repo("acme-sample")["specialist_reviewers"]
+        self.assertEqual(stored, policy)
+        _insert_cards(Path(ready["home"]) / "kanban.db", "verify-demo", [v2._build()])
+        v2._snapshot()
+        cards = lg._round(policy, workstream="verify-demo")
+        lg._finish(cards["sdk"], "reject", "sdk", findings=["removed Client.close"])
+        [review] = [u["specialist_review"] for u in _call(ready, "/v2/workstreams/verify-demo")[1]["units"]
+                    if u["specialist_review"]]
+        self.assertEqual((review["state"], review["failing_reviewer_ids"], review["policy_revision"]),
+                         ("blocked", ["sdk"], lg._revision(policy)))
+        self.assertEqual({r["id"]: r["role"] for r in review["reviewers"]}, {"sdk": "required", "maint": "advisory"})
+        items = _call(ready, "/v2/inbox?scope=global")[1]["items"]
+        self.assertEqual([i["workstream"] for i in items if i["kind"] == "specialist_rejection"], ["verify-demo"])
+
+        with self.assertRaisesRegex(registry.SpecialistPolicyOwnerOnlyError, "owner-only"):
+            registry.write_specialist_policy("acme-sample", lambda current: [], actor="cli")
+        with self.assertRaisesRegex(ValueError, "first specialist policy"):
+            registry.seed_specialist_policy("acme-sample", [])
+        cli_err = io.StringIO()
+        with contextlib.redirect_stderr(cli_err), self.assertRaises(SystemExit) as exited:
+            handle_specialists_write(mock.Mock(), as_json=False)
+        self.assertEqual(exited.exception.code, 1)
+        self.assertIn("owner-only", cli_err.getvalue())
+        for path in ("/repos/acme-sample", "/v2/repos/acme-sample", "/countersign"):
+            self.assertEqual(_call(ready, path, body={})[0], 404, path)
+        self.assertEqual(get_repo("acme-sample")["specialist_reviewers"], stored)
+
+
 class TestSession(_SessionChecks, unittest.TestCase):
     def test_help_documents_startup_requests_refusals_and_cleanup(self):
         res = subprocess.run([sys.executable, "-B", str(TOOL), "--help"], capture_output=True, text=True, timeout=60,
@@ -507,7 +607,8 @@ class TestSession(_SessionChecks, unittest.TestCase):
         for needle in ("--workstream verify-demo --workstream verify-second", "base_url", "header_file", "cards",
                        "curl -q --noproxy '*' -si -H \"@$H\" \"$B/status\"", "401", "403, owner-only", "--parent",
                        "paused\": false", "start_workstream", "$B/v2/inbox?scope=global", "$B/v2/inbox/<item id>",
-                       "Ctrl-C", "removed", "unsafe"):
+                       "Ctrl-C", "removed", "unsafe", "--specialist", '"role":"required"', "specialist_rejection",
+                       "owner-only (`hermes factonio specialists set ...` exits 1"):
             self.assertIn(needle, res.stdout)
 
     def test_concurrent_sessions_serve_populated_isolated_worker_reads_then_tear_down(self):
