@@ -278,7 +278,8 @@ class TestDesignDecisionScope(_Fixture):
 
 
 class TestDrivingSessionContinuation(_Fixture):
-    """A controlled driver consumes the real notice and uses the registered `factonio_log_decision` tool."""
+    """The recorded decision named by the real notice, and its echo through the registered `factonio_log_decision`
+    tool; the dispatch that follows is `test_design_decision_driver`'s."""
 
     def test_woken_driver_uses_the_recorded_decision_without_a_second_row(self):
         from factonio import trail
