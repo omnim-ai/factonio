@@ -22,12 +22,12 @@ from .runtime import (
     effective_stack_metadata,
     find_dead_globs,
     frozen_baseline_base,
+    harness_plan_errors,
     head_commit,
     invariant_files,
     is_git_repo_path,
     registered_opt_ins,
     resolve_repo,
-    verify_md_hook_errors,
 )
 from .schema import (
     ENV_EXIT_CODES,
@@ -42,7 +42,6 @@ from .schema import (
     is_str_list,
     str_list,
     unchecked_gate,
-    validate_manifest,
     watched_file_warnings,
 )
 
@@ -142,7 +141,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
         return audit_missing_harness(result, root, base_ref, target["repo"], info, profile)
 
     manifest = _readable_manifest(info)
-    result["manifest_errors"] = _collect_manifest_errors(info, manifest)
+    result["manifest_errors"] = [e for group in harness_plan_errors(info) for e in group]
     result["warnings"].extend(result["manifest_errors"])
     is_git = is_git_repo_path(root)
     base_sha, base_source = audit_resolve_base(result, root, base_ref, manifest, is_git)
@@ -198,17 +197,6 @@ def audit_regenerable_dirs(manifest: Optional[dict[str, Any]]) -> list[str]:
         return list(effective_stack_metadata(manifest)["regenerable_dirs"])
     except ValueError:
         return []
-
-
-def _collect_manifest_errors(info: dict[str, Any], manifest: Optional[dict[str, Any]]) -> list[str]:
-    """Schema errors of the discovered ``harness.json`` (or its load error) plus malformed `verify.md` hooks."""
-    errors: list[str] = []
-    if info["manifest_error"]:
-        errors = [info["manifest_error"]]
-    elif manifest is not None:
-        errors = validate_manifest(manifest)
-    errors.extend(verify_md_hook_errors(info))
-    return errors
 
 
 def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, Any], target_repo: str,

@@ -8,7 +8,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from ..profiles import (
     ARCHITECTURE_BASELINE, ARCHITECTURE_CHECK, ARCHITECTURE_COMMAND, manifest_stack, toolkit_metadata,
@@ -19,7 +19,7 @@ from ..detect import build_feature_map
 from ..markdown import render_verify_md, update_verify_md_schema_line
 from ..runtime import discover_harness, now_iso
 from ..runtime_parts.fs_primitives import atomic_write, facade, restore_tree, snapshot_tree
-from ..runtime_parts.harness_files import harness_paths, load_json
+from ..runtime_parts.harness_files import harness_paths, harness_plan_errors, load_json
 from ..runtime_parts.git_repo import head_commit, is_git_repo_path, resolve_repo
 from ..schema import (
     BATCH_KEY, DuplicateBatchError, HARNESS_DIR_NAME, HARNESS_JSON_NAME, HARNESS_SCHEMA_VERSION, V3_ONLY_MANIFEST_KEYS,
@@ -56,6 +56,17 @@ def refused(base: dict[str, Any], existing: list[str]) -> dict[str, Any]:
         "proof": unproven(),
         "error": f"Harness already exists ({', '.join(existing)}); pass force=True (--force) to overwrite.",
     }
+
+
+def refuse_invalid_batch_plan(info: Mapping[str, Any]) -> None:
+    """init's use of the shared complete-plan preflight (`harness_plan_errors` of the discovered ``info``):
+    regeneration may repair an otherwise invalid harness, but never one declaring a ``batch`` (in harness.json hooks,
+    a JSON-string list included, or on a verify.md hook line) while its plan is invalid, since regenerating would
+    silently flatten or rewrite that schedule. Raises ``ValueError`` before anything is written, dry runs included."""
+    errors = [e for group in harness_plan_errors(info) for e in group]
+    hooks = parse_hooks_list(info["manifest"].get("hooks")) if isinstance(info.get("manifest"), dict) else []
+    if errors and (info.get("md_batch_errors") or any(isinstance(h, dict) and BATCH_KEY in h for h in hooks)):
+        raise ValueError(f"Refusing to regenerate over an invalid batch schedule: {'; '.join(errors)}")
 
 
 def prior_manifest(harness_json: Path) -> dict[str, Any]:

@@ -35,6 +35,7 @@ from .runtime import (
     execution_approval_kwargs,
     facade,
     git_common_dir,
+    harness_plan_errors,
     open_runner_session,
     path_is_file,
     resolve_commit,
@@ -45,7 +46,6 @@ from .runtime import (
     runtime_runner,
     snapshot_cache_env,
     strict_git_probe,
-    verify_md_hook_errors,
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
@@ -61,7 +61,6 @@ from .schema import (
     sanitize_mutation_paths,
     scrub_worktree_paths,
     str_feature_map,
-    validate_manifest,
     validate_setup_timeout,
     validate_timeout,
 )
@@ -838,9 +837,7 @@ def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Op
 def _valid_manifest(info: dict[str, Any]) -> bool:
     """Whether ``info`` carries a present, readable, schema-valid manifest whose effective hooks (verify.md-sourced
     ones included) validate too (host-side, before any runner opens or setup runs)."""
-    manifest = info.get("manifest")
-    return bool(info.get("present") and not info.get("manifest_error") and isinstance(manifest, dict)
-                and not validate_manifest(manifest) and not verify_md_hook_errors(info))
+    return bool(info.get("present") and isinstance(info.get("manifest"), dict) and not any(harness_plan_errors(info)))
 
 
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],

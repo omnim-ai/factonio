@@ -32,6 +32,7 @@ from .runtime import (
     facade,
     find_dead_globs,
     get_root_hermes_home_path,
+    harness_plan_errors,
     head_commit,
     invariant_files,
     is_git_repo_path,
@@ -45,7 +46,6 @@ from .runtime import (
     setup_mutation,
     setup_state_snapshot,
     snapshot_cache_env,
-    verify_md_hook_errors,
 )
 from .schema import (
     DEFAULT_SETUP_TIMEOUT,
@@ -60,7 +60,6 @@ from .schema import (
     normalize_setup_steps,
     str_feature_map,
     validate_hooks,
-    validate_manifest,
     watched_file_warnings,
 )
 
@@ -111,14 +110,12 @@ def check_run_hooks(root: Path, info: dict[str, Any], errors: list[str],
 def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
                     warnings: list[str]) -> tuple[list[str], dict[str, Any]]:
     """Manifest schema errors and the `find_dead_globs` verdict on the discovered harness's feature_map globs."""
-    manifest_errors: list[str] = []
+    # The shared complete-plan preflight; a corrupt harness.json blocks, never falling back to verify.md's commands.
+    manifest_errors = harness_plan_errors(info)[0]
     globs = find_dead_globs(root, None)
     if info["manifest_error"]:
-        # Blocking: a corrupt harness.json must never fall back to running verify.md's commands.
-        manifest_errors = [info["manifest_error"]]
-        errors.append(info["manifest_error"])
+        errors.extend(manifest_errors)
     elif info["manifest"] is not None:
-        manifest_errors = validate_manifest(info["manifest"])
         manifest_errors += [] if manifest_errors else journey_probe_errors(root, info["hooks"])
         errors.extend(manifest_errors)
         globs = find_dead_globs(root, info["manifest"])
@@ -296,7 +293,7 @@ def check_harness(
     warnings: list[str] = []
     check_sections(info, errors, warnings)
     manifest_errors, globs = check_manifest(root, info, errors, warnings)
-    md_hook_errors = verify_md_hook_errors(info)
+    md_hook_errors = harness_plan_errors(info)[1]
     errors.extend(md_hook_errors)
     harness_base = formal_base(root, info)
     formal = check_formal_invariants(root, info, harness_base)
@@ -378,7 +375,7 @@ def list_journeys(repo_spec: str, evidence: Optional[str] = None) -> dict[str, A
     errors: list[str] = []
     check_sections(info, errors, [])
     check_manifest(root, info, errors, [])
-    errors += verify_md_hook_errors(info)
+    errors += harness_plan_errors(info)[1]
     configs: list[tuple[str, ReportConfig]] = []
     if not errors:
         configs = [(hook["name"], config) for hook in validate_hooks(info["hooks"])

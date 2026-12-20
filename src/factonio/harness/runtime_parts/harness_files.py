@@ -14,10 +14,11 @@ from ..markdown import effective_hooks_and_phases, md_batch_errors, split_sectio
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, hook_report_version_errors, is_str_list,
-    DuplicateBatchError, reject_duplicate_batch, schema_deprecation_error, validate_hooks, validate_sensitivity_probes, sanitize_mutation_paths,
-    setup_command_errors, version_key_errors,
+    DuplicateBatchError, reject_duplicate_batch, schema_deprecation_error, validate_hooks, validate_manifest,
+    validate_sensitivity_probes, sanitize_mutation_paths, setup_command_errors, version_key_errors,
 )
 from .fs_primitives import ABSENT_ERRNOS, path_is_file, read_confined_file
+from .git_repo import verify_md_hook_errors
 
 
 def read_text(path: Path, limit: int = MAX_FILE_BYTES) -> str:
@@ -223,7 +224,7 @@ def discover_harness_dir(repo_path: str | Path,
         "phases": phases,
         "hooks": hooks,
         # verify.md hook lines declaring `batch` (schedules live only in harness.json); `verify_md_hook_errors` and
-        # `refuse_verify_md_batches` refuse them whichever file the hooks come from
+        # `harness_plan_errors` refuse them whichever file the hooks come from
         "md_batch_errors": md_batch_errors(sections_map.get("Hooks", "")),
         "sensitivity_probes": discovered_probes(manifest),
     }
@@ -299,12 +300,29 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
     return summary
 
 
-def refuse_verify_md_batches(info: Mapping[str, Any]) -> None:
-    """``ValueError`` naming every `verify.md` hook line declaring ``batch`` (`md_batch_errors` of ``info``, a
-    `discover_harness_dir` result), so no hook path runs a Markdown schedule."""
-    errors = info.get("md_batch_errors") or []
+def harness_plan_errors(info: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """The one complete-plan preflight of a `discover_harness_dir` result ``info`` that Check (so Mechanical Checks),
+    Mechanical Verification, audit, init and the hook runner share before anything runs or is written:
+    ``(harness.json errors, verify.md hook errors)``. It judges the ORIGINAL declaration, never discovery's tolerant
+    projection: a corrupt harness.json, `validate_manifest` (a JSON-string ``hooks`` list decoded duplicate-aware,
+    the whole batch schedule included) and `verify_md_hook_errors` (verify.md-sourced hooks and any verify.md
+    ``batch`` key)."""
+    manifest = info.get("manifest")
+    if info.get("manifest_error"):
+        manifest_errors = [str(info["manifest_error"])]
+    else:
+        manifest_errors = validate_manifest(manifest) if isinstance(manifest, dict) else []
+    return manifest_errors, verify_md_hook_errors(dict(info))
+
+
+def refuse_invalid_plan(info: Mapping[str, Any]) -> None:
+    """``ValueError`` naming a deprecated harness (``schema_error``) or listing every `harness_plan_errors` of ``info``:
+    nothing may run from an invalid plan, whatever subset a caller selects."""
+    if info.get("schema_error"):
+        raise ValueError(info["schema_error"])
+    errors = [e for group in harness_plan_errors(info) for e in group]
     if errors:
-        raise ValueError("; ".join(f"{VERIFY_MD_NAME} {e}" for e in errors))
+        raise ValueError("Refusing to run hooks from an invalid harness plan: " + "; ".join(errors))
 
 
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
@@ -314,16 +332,15 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else ``manifest``: explicit
     ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json, and ``batch`` unless it is
     schema v5 (`hook_report_version_errors`). Explicit ``hooks`` may be a subset of the approved schedule (owner
-    approval binds each one's batch membership)."""
+    approval binds each one's batch membership), selected only once the discovered complete plan passed
+    `refuse_invalid_plan`."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
     explicit = hooks is not None
+    info = discover_harness_dir(root)
+    refuse_invalid_plan(info)
     if hooks is None:
-        info = discover_harness_dir(root)
-        refuse_verify_md_batches(info)
-        if info["schema_error"]:
-            raise ValueError(info["schema_error"])
         hooks, manifest = info["hooks"], info["manifest"]
     version_errors = hook_report_version_errors(manifest, hooks)
     if version_errors:

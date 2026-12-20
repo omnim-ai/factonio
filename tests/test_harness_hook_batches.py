@@ -244,6 +244,13 @@ class TestHookBatchSchema(unittest.TestCase):
         self.assertEqual([sorted(h) for h in parse_md_hooks(body)], [["command", "kind", "name", "optional"]] * 2)
         self.assertEqual(md_batch_errors(body),
                          ["hook 'lint' declares `batch`; declare batches in .factonio/harness.json hooks"])
+        # only a metadata key counts: `batch:` text inside a backticked value or in prose is never a declaration
+        values = ('- **a** (`custom`): `true` [report: `{"reason":"Known flaky batch: investigate"}`]\n'
+                  "- **b** (`custom`): `true` nightly, batch: not a schedule\n"
+                  "- **c** (`custom`): `true` [covers: `batch: x`, `y`; report: `batch: `]\n")
+        self.assertEqual(md_batch_errors(values), [])
+        self.assertEqual(md_batch_errors(values.replace("investigate\"}`]", "investigate\"}`; batch: `1`]")),
+                         ["hook 'a' declares `batch`; declare batches in .factonio/harness.json hooks"])
 
     def test_init_writes_v5_for_batched_hooks_keeps_it_on_force_and_refuses_a_broken_schedule(self) -> None:
         from factonio.harness import bootstrap_verify_harness
@@ -700,6 +707,129 @@ class TestHookBatchMarkdownFallback(unittest.TestCase):
         with isolated_hermes_home() as home:
             res = hr.run_harness_hooks(self._repo(home, "flat"))
             self.assertEqual((res["ok"], res["ran"], "not_run" in res), (True, 2, False), res)
+
+
+class TestHookBatchCompletePlanPreflight(unittest.TestCase):
+    """One complete-plan preflight (`harness_plan_errors`) guards Check, Mechanical Checks, Mechanical Verification,
+    init and the hook runner: ``batch`` text inside a backticked metadata value is never a declaration, and the runner
+    judges the original declaration (a JSON-string list's repeated key, a gapped schedule) before any selection."""
+
+    REASON = "Known flaky batch: investigate"
+
+    def _v4_report_repo(self, home: Path, *, md_sourced: bool, md_batch: bool = False) -> Path:
+        """A flat schema-v4 harness whose JUnit hook quarantines a test with `REASON`, its verify.md rendered by
+        `render_verify_md` (the hooks come from verify.md when ``md_sourced``); ``md_batch`` adds a real ``batch:``
+        metadata key to that hook line."""
+        from factonio.harness.markdown import render_verify_md
+
+        repo = _harnessed_repo(home)
+        rel = "out/junit.xml"
+        code = f"mkdir -p out && printf '%s' '<testsuite><testcase name=\"a\"/></testsuite>' > {rel}"
+        quarantine = {"test": "pkg.flaky", "owner": "team-core", "expires_at": "2027-01-31", "reason": self.REASON}
+        hook = {"name": "props", "kind": "property_test", "command": code,
+                "report": {"parser": "junit", "path": rel, "quarantined_tests": [quarantine]}}
+        data = _set_hooks(repo, [hook], schema_version=4)
+        text = render_verify_md(data)
+        self.assertIn(self.REASON, text)
+        if md_batch:
+            text = text.replace("}]}`]\n", "}]}`; batch: `1`]\n", 1)
+            self.assertIn("; batch: `1`]", text)
+        (repo / ".factonio" / "verify.md").write_text(text, encoding="utf-8")
+        if md_sourced:
+            data.pop("hooks")
+            (repo / ".factonio" / "harness.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        with (repo / ".gitignore").open("a", encoding="utf-8") as fh:
+            fh.write("out/\n")
+        _commit_all(repo, "flat v4 report harness")
+        approve_test_repo(repo)
+        return repo
+
+    def test_a_backticked_report_reason_containing_batch_keeps_flat_v4_working_everywhere(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        surfaces = TestHookBatchMarkdownFallback._surfaces()
+        for md_sourced in (False, True):
+            with self.subTest(md_sourced=md_sourced), isolated_hermes_home() as home:
+                repo = self._v4_report_repo(home, md_sourced=md_sourced)
+                for surface, run in surfaces.items():
+                    res = run(repo)
+                    self.assertIs(res.get("ok", (res.get("mechanical_checks") or {}).get("ok")), True,
+                                  (surface, res))
+                for parallel in (False, True):
+                    res = hr.run_harness_hooks(repo, parallel_hooks=parallel)
+                    self.assertEqual((res["ok"], res["ran"], res["passed"]), (True, 1, 1), res)
+                before = (repo / ".factonio" / "harness.json").read_bytes()
+                res = bootstrap_verify_harness(str(repo), force=True, dry_run=True)
+                self.assertFalse(res["written"], res)
+                self.assertEqual((repo / ".factonio" / "harness.json").read_bytes(), before)
+
+    def test_a_real_batch_metadata_key_beside_that_report_is_still_refused(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        refusal = "verify.md hook 'props' declares `batch`"
+        for md_sourced in (False, True):
+            with self.subTest(md_sourced=md_sourced), isolated_hermes_home() as home:
+                repo = self._v4_report_repo(home, md_sourced=md_sourced, md_batch=True)
+                res = check_harness(str(repo), run_doctor=True, run_hooks=True)
+                self.assertFalse(res["ok"], res)
+                self.assertIn(refusal, " ".join(res["errors"]))
+                self.assertFalse(res.get("hook_results"), res)
+                with self.assertRaisesRegex(ValueError, re.escape(refusal)):
+                    hr.run_harness_hooks(repo)
+                with self.assertRaisesRegex(ValueError, re.escape(refusal)):
+                    bootstrap_verify_harness(str(repo), force=True, dry_run=True)
+
+    def _json_string_repo(self, home: Path, first: int, second: int) -> Path:
+        """lint declares ``batch`` twice (``first`` then ``second``) inside a JSON-string ``hooks`` list."""
+        repo = _v5_repo(home, [])
+        lint, suite = (f"touch {home / n}" for n in ("lint-ran", "suite-ran"))
+        raw = ('[{"name": "lint", "kind": "custom", "command": %s, "batch": %d, "batch": %d}, '
+               '{"name": "suite", "kind": "custom", "command": %s, "batch": 2}]'
+               % (json.dumps(lint), first, second, json.dumps(suite)))
+        _set_hooks(repo, raw)  # type: ignore[arg-type]  # a JSON-string hooks list is a supported declaration
+        _commit_all(repo, "json-string schedule")
+        approve_test_repo(repo)  # the real owner approval of this exact digest, never a stubbed match
+        return repo
+
+    def test_the_runner_refuses_a_repeated_batch_in_a_json_string_hooks_list(self) -> None:
+        from factonio.harness import check_harness
+
+        for label, (first, second) in {"conflicting": (2, 1), "equal": (1, 1)}.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo = self._json_string_repo(home, first, second)
+                self.assertFalse(check_harness(str(repo))["ok"])
+                for kw in ({}, {"parallel_hooks": True}):
+                    with mock.patch.object(hr, "runner_session_scope", side_effect=AssertionError("runner opened")), \
+                            self.assertRaisesRegex(ValueError, "more than once"):
+                        hr.run_harness_hooks(repo, **kw)
+                with self.assertRaisesRegex(ValueError, "more than once"):
+                    hr.selected_hooks(repo, None, None)
+                self.assertFalse((home / "lint-ran").exists() or (home / "suite-ran").exists())
+
+    def test_an_explicit_selection_never_runs_from_a_gapped_original_schedule(self) -> None:
+        with isolated_hermes_home() as home:
+            lint = {"name": "lint", "kind": "custom", "command": f"touch {home / 'lint-ran'}", "batch": 1}
+            suite = {"name": "suite", "kind": "custom", "command": f"touch {home / 'suite-ran'}", "batch": 3}
+            repo = _v5_repo(home, [lint, suite])
+            approve_test_repo(repo)
+            for kw in ({}, {"parallel_hooks": True}):
+                for selection in ({"hooks": [lint]}, {"kinds": ["custom"]}, {}):
+                    with self.subTest(**kw, selection=sorted(selection)), \
+                            self.assertRaisesRegex(ValueError, "without gaps"):
+                        hr.run_harness_hooks(repo, **selection, **kw)
+            self.assertFalse((home / "lint-ran").exists() or (home / "suite-ran").exists())
+
+    def test_valid_subsets_of_a_validated_plan_still_run(self) -> None:
+        with isolated_hermes_home() as home:
+            lint = {"name": "lint", "kind": "custom", "command": f"touch {home / 'lint-ran'}", "batch": 1}
+            opt = {"name": "opt", "kind": "custom", "command": "true", "batch": 2, "optional": True}
+            suite = {"name": "suite", "kind": "custom", "command": f"touch {home / 'suite-ran'}", "batch": 3}
+            repo = _v5_repo(home, [lint, opt, suite])
+            approve_test_repo(repo)
+            for kw in ({}, {"parallel_hooks": True}):
+                res = hr.run_harness_hooks(repo, hooks=[lint, suite], **kw)  # the required-only subset skips batch 2
+                self.assertEqual((res["ok"], res["ran"]), (True, 2), res)
+            self.assertTrue((home / "lint-ran").exists() and (home / "suite-ran").exists())
 
 
 class TestHookBatchApproval(unittest.TestCase):
