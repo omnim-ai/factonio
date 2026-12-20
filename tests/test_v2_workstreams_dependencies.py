@@ -579,5 +579,240 @@ class TestRoutes(unittest.TestCase):
             self.assertEqual(_changed(before, enrichment_snapshot(home)), set())
 
 
+# ---- stack_parent: a proven unlanded stack parent Change (stamped Build + successful current gate observation) ----
+STACK_T0 = 1_797_000_000.0  # the Builds' clock; gate observations are captured at STACK_T0 + 60 unless a test says not
+STACK_HEAD = "a" * 40
+ORDINARY = {"kind": "verify_not_started", "sentence": VERIFY, "on": [], "parent": None}
+
+
+def _stack_sentence(ref: str) -> str:
+    return f"Its Build passed. It's stacked on {ref}, which hasn't landed yet."
+
+
+def _stack_body(unit: str, stamp: Optional[str]) -> str:
+    lines = f"- Target base branch: `child-base`\n- Stack parent Change: `{stamp}`\n" if stamp else ""
+    return f"## Factonio Build Card\n- Repository: `acme/sample` (`/x`)\n- Unit: `{unit}`\n{lines}\n## Unit\nstacked on #7\n"
+
+
+def _task(conn: Any, title: str, body: str, at: float, done: bool, number: int, skill: str = "build",
+          parents: tuple[str, ...] = (), verdict: Optional[str] = None) -> str:
+    from unittest import mock
+
+    from hermes_cli import kanban_db
+
+    with mock.patch("time.time", return_value=at):
+        cid = kanban_db.create_task(conn, title=title, body=body, assignee="factonio", tenant="ws-st",
+                                    skills=[f"factonio:{skill}"], initial_status="running", parents=parents)
+        if done:
+            meta = {"repo": "acme/sample", "pr_number": number, "head_sha": STACK_HEAD, **({"verdict": verdict} if verdict else {})}
+            assert kanban_db.complete_task(conn, cid, summary="ok", fire_lifecycle_hook=False, metadata=meta)
+    return cid
+
+
+@contextlib.contextmanager
+def _stacked(stamp: Optional[str] = "acme/sample#7", *, parent_card: bool = True, forge: str = "github",
+             waiting: bool = False, retry_stamp: Any = False) -> Iterator[tuple[Path, Any]]:
+    """Registered ``acme/sample`` (``forge``) and Workstream ``ws-st``: Build ``parent`` of Change #7 (unless
+    ``parent_card`` is false) and the child Build of Change #8 stamped ``stamp`` (finished, no Verify; ``waiting``: a
+    todo Build whose Kanban parent is the running parent Build). With a ``retry_stamp`` (``None``: unstamped) the
+    stamped Build is rejected and a later Retry Build carries that stamp."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from factonio.repos import add_repo
+    from tests._env import isolated_hermes_home
+
+    ws.memo.clear()
+    with isolated_hermes_home(stores=True) as home:
+        repo = home / "dev" / "sample"
+        (repo / ".git").mkdir(parents=True)
+        add_repo("acme/sample", local_path=str(repo), clone=False, inspect_remote=False,
+                 **({"forge": "gitlab"} if forge == "gitlab" else {}))
+        with connect_closing(db_path=home / "kanban.db") as conn:
+            up = _task(conn, "[build] Parent", _stack_body("parent", None), STACK_T0, not waiting, 7) if parent_card else None
+            first = _task(conn, "[build] Child", _stack_body("child", stamp), STACK_T0 + 1, not waiting, 8,
+                          parents=(up,) if up and waiting else ())
+            if waiting:
+                conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (first,))
+                conn.commit()
+            if retry_stamp is not False:
+                check = _task(conn, "[verify:code] #8", "## Verify\n", STACK_T0 + 2, True, 8, "verify-code", (first,), "fail")
+                _task(conn, "[build] Retry child, still stacked on #7", _stack_body("child", retry_stamp), STACK_T0 + 3,
+                      True, 8, parents=(check,))
+        yield home, _client()[1]
+    ws.memo.clear()
+
+
+def _observe(change: int = 7, *, state: str = "OPEN", ok: bool = True, at: float = STACK_T0 + 60,
+             forge: str = "github") -> None:
+    from datetime import datetime, timezone
+
+    from factonio.trail.gate_snapshots import capture_gate_snapshot
+
+    url = f"https://github.com/acme/sample/pull/{change}"
+    gate = {"ok": True, "repo": "acme/sample", "url": url, "state": state, "head_sha": STACK_HEAD,
+            "head_rollup_state": "SUCCESS", "check_details": []} if ok else \
+        {"ok": False, "repo": "acme/sample", "error": "HTTP 502 bad gateway"}
+    assert capture_gate_snapshot(gate, repo_slug="acme-sample", forge=forge, change_id=change, url=url,
+                                 now=datetime.fromtimestamp(at, timezone.utc))
+
+
+def _stack_reads(client: Any, now: float = STACK_T0 + 61) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(child's reason, the detail)`` of ``ws-st`` read at ``now`` by both reads, which must agree."""
+    from unittest import mock
+
+    with mock.patch("factonio.projections.ci_freshness.now_ms", return_value=int(now * 1000)):
+        summary, detail = _both(client, "ws-st")
+    _agree(unittest.TestCase(), summary, detail)
+    child = next(u for u in detail["units"] if u["key"].endswith("#8") or u["title"] == "Child")  # todo: no Change
+    return child["queue_reason"], detail
+
+
+class TestStackParentRoutes(unittest.TestCase):
+    def test_stack_parent_same_workstream_parent_links_the_change_and_its_unit(self):
+        with _stacked() as (_, client):
+            _observe()
+            reason, detail = _stack_reads(client)
+            parent = next(u for u in detail["units"] if u["key"].endswith("#7"))
+            self.assertEqual(reason, {"kind": "stack_parent", "sentence": _stack_sentence("#7"), "on": [],
+                                      "parent": {"ref": "#7", "url": "https://github.com/acme/sample/pull/7",
+                                                 "unit_key": parent["key"]}})
+
+    def test_stack_parent_closed_without_merge_is_unlanded(self):
+        with _stacked() as (_, client):
+            _observe(state="CLOSED")
+            self.assertEqual(_stack_reads(client)[0]["kind"], "stack_parent")
+
+    def test_stack_parent_outside_the_workstream_links_only_the_change(self):
+        with _stacked(parent_card=False) as (_, client):
+            _observe()
+            self.assertEqual(_stack_reads(client)[0]["parent"],
+                             {"ref": "#7", "url": "https://github.com/acme/sample/pull/7", "unit_key": None})
+
+    def test_stack_parent_gitlab_uses_the_merge_request_reference(self):
+        with _stacked(parent_card=False, forge="gitlab") as (_, client):
+            _observe(forge="gitlab")
+            reason, _ = _stack_reads(client)
+            self.assertEqual((reason["sentence"], reason["parent"]["ref"]), (_stack_sentence("!7"), "!7"))
+            self.assertRegex(reason["parent"]["url"], r"^https://gitlab\.com/acme/sample/-/merge_requests/7$")
+
+    def test_stack_parent_doubt_serves_the_ordinary_reason(self):
+        cases = {
+            "merged": {"observe": {"state": "MERGED"}}, "never observed": {"observe": None},
+            "failed read after open": {"observe": {}, "then": {"ok": False, "at": STACK_T0 + 61}, "now": STACK_T0 + 62},
+            "future-dated": {"observe": {"at": STACK_T0 + 600}}, "due": {"observe": {}, "now": STACK_T0 + 86_400 * 30},
+            "another Change observed": {"observe": {"change": 6}},
+        }
+        for name, case in cases.items():
+            with self.subTest(name), _stacked(parent_card=name != "merged") as (_, client):
+                for found in (case["observe"], case.get("then")):
+                    if found is not None:
+                        _observe(**found)
+                self.assertEqual(_stack_reads(client, case.get("now", STACK_T0 + 61))[0], ORDINARY)
+
+    def test_stack_parent_needs_one_valid_stamp_in_the_builds_own_repository(self):
+        stamps = {"none (free text only)": None, "malformed": "acme/sample#x7", "zero": "acme/sample#0",
+                  "self": "acme/sample#8", "unregistered": "acme/other#7",
+                  "duplicate": "acme/sample#7`\n- Stack parent Change: `acme/sample#9"}
+        for name, stamp in stamps.items():
+            with self.subTest(name), _stacked(stamp) as (_, client):
+                _observe()
+                _observe(8)
+                self.assertEqual(_stack_reads(client)[0], ORDINARY)
+
+    def test_stack_parent_a_retry_without_a_stamp_never_reports_the_old_stack(self):
+        with _stacked(retry_stamp=None) as (_, client):
+            _observe()
+            self.assertEqual(_stack_reads(client)[0], ORDINARY)
+        with _stacked(retry_stamp="acme/sample#7") as (_, client):  # control: the Retry's own stamp counts
+            _observe()
+            self.assertEqual(_stack_reads(client)[0]["kind"], "stack_parent")
+
+    def test_stack_parent_a_direct_upstream_wait_comes_first(self):
+        with _stacked(waiting=True) as (_, client):
+            _observe()
+            self.assertEqual(_stack_reads(client)[0]["kind"], "upstream_unit")
+
+    def test_stack_parent_landing_and_gate_changes_show_on_the_next_warm_read(self):
+        from factonio import trail
+
+        with _stacked(parent_card=False) as (_, client):
+            _observe()
+            self.assertEqual(_stack_reads(client)[0]["kind"], "stack_parent")
+            _observe(ok=False, at=STACK_T0 + 61)  # an external gate-only transition re-keys the warm view
+            self.assertEqual(_stack_reads(client, STACK_T0 + 62)[0], ORDINARY)
+            _observe(at=STACK_T0 + 63)
+            self.assertEqual(_stack_reads(client, STACK_T0 + 64)[0]["kind"], "stack_parent")
+            trail.log_decision("land_change", workstream="ws-elsewhere", repo_slug="acme-sample", phase="merge",
+                               why="merged", evidence={"change_id": 7, "repo": "acme/sample"}, result="merged")
+            self.assertEqual(_stack_reads(client, STACK_T0 + 64)[0], ORDINARY)  # a landing beats the cached open
+            ws.memo.clear()  # restart
+            self.assertEqual(_stack_reads(client, STACK_T0 + 64)[0], ORDINARY)
+
+    def test_stack_parent_keeps_badges_actions_attention_and_refresh_targets(self):
+        def facts(stamp: Optional[str]) -> tuple[Any, ...]:
+            with _stacked(stamp, parent_card=False) as (home, client):
+                _observe()
+                before = enrichment_snapshot(home)
+                reason, detail = _stack_reads(client)
+                for _ in range(2):
+                    _stack_reads(client)
+                self.assertEqual(_changed(before, enrichment_snapshot(home)), set())
+                targets = [(t["repo_slug"], t["change_id"]) for v in ws.load_scope(only="ws-st").views
+                           for t in v[1]["gate_targets"]]
+                units = [(u["key"], u["badge"], u["actions"], u.get("need")) for u in detail["units"]]
+                return reason["kind"], units, detail["needs_you_count"], detail["status"], targets
+
+        stacked, plain = facts("acme/sample#7"), facts(None)
+        self.assertEqual((stacked[0], plain[0]), ("stack_parent", "verify_not_started"))
+        self.assertEqual(stacked[1:], plain[1:])
+        self.assertNotIn(("acme-sample", 7), stacked[4])
+
+
+class TestStackParentContract(unittest.TestCase):
+    def test_stack_parent_reason_invariants(self):
+        schemas = _schemas()
+        ok = {"kind": "stack_parent", "sentence": _stack_sentence("#568"), "on": [],
+              "parent": {"ref": "#568", "url": "https://github.com/acme/api/pull/568", "unit_key": None}}
+        schemas.QueueReasonV2.model_validate(ok)
+        schemas.QueueReasonV2.model_validate({**ok, "sentence": _stack_sentence("!5"), "parent": {**ok["parent"], "ref": "!5"}})
+        parent = ok["parent"]
+        bad = [{**ok, "sentence": _stack_sentence("#567")}, {**ok, "parent": None}, {k: ok[k] for k in ("kind", "sentence", "on")},
+               {**ok, "on": ["pr:x"]}, {**ok, "parent": {**parent, "url": "http://github.com/x"}},
+               {**ok, "parent": {**parent, "url": "javascript:alert(1)"}}, {**ok, "parent": {**parent, "url": "https://a b"}},
+               {**ok, "parent": {**parent, "ref": "568"}}, {**ok, "parent": {**parent, "unit_key": ""}},
+               {**ORDINARY, "parent": parent}, {**ok, "parent": {**parent, "extra": 1}}]
+        for payload in bad:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                schemas.QueueReasonV2.model_validate(payload)
+        self.assertIsNone(schemas.QueueReasonV2.model_validate({k: ORDINARY[k] for k in ("kind", "sentence", "on")}).parent)
+
+    def test_stack_parent_unit_key_names_another_served_unit(self):
+        from types import SimpleNamespace
+
+        schemas = _schemas()
+        reason = schemas.QueueReasonV2.model_validate({
+            "kind": "stack_parent", "sentence": _stack_sentence("#7"), "on": [],
+            "parent": {"ref": "#7", "url": "https://github.com/acme/api/pull/7", "unit_key": "pr:acme/api#7"}})
+
+        def unit(key: str, r: Any = None) -> Any:
+            return SimpleNamespace(key=key, badge="Queued", queue_reason=r)
+
+        schemas._check_dependencies(None, [unit("pr:acme/api#8", reason), unit("pr:acme/api#7")])
+        for units in ([unit("pr:acme/api#8", reason)], [unit("pr:acme/api#7", reason)]):
+            with self.subTest(units=units), self.assertRaises(ValueError):
+                schemas._check_dependencies(None, units)
+
+    def test_stack_parent_clock_and_landing_veto(self):
+        cand = {"u": {"reason": {"kind": "stack_parent"}, "checked_ms": 10, "due_ms": 20, "change": ["acme/a", 7]}}
+        self.assertEqual(deps.stack_at(cand, 10, frozenset()), {"u": {"kind": "stack_parent"}})
+        for now, landed in ((9, frozenset()), (20, frozenset()), (15, frozenset({("acme/a", 7)})), (15, None)):
+            self.assertEqual(deps.stack_at(cand, now, landed), {}, (now, landed))
+        self.assertEqual(deps.stack_at(None, 15, frozenset()), {})
+        payload = {"units": [{"key": "u", "queue_reason": dict(ORDINARY)}, {"key": "v", "queue_reason": None}]}
+        served = deps.apply_stack(payload, {"u": {"kind": "stack_parent"}, "v": {"kind": "stack_parent"}})
+        self.assertEqual([u["queue_reason"] for u in served["units"]], [{"kind": "stack_parent"}, None])
+        self.assertEqual(payload["units"][0]["queue_reason"], ORDINARY)  # the memoized payload is untouched
+
+
 if __name__ == "__main__":
     unittest.main()
