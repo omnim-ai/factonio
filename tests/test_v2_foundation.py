@@ -350,7 +350,10 @@ class TestV2Schemas(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 s.InboxResponse.model_validate(bad)
         status = {"ok": True, "repos_count": 0, "counts": {}, "models": {}, "cross_model_warning": None,
-                  "api_version": 1, "capabilities": [], "attention": summary}
+                  "api_version": 1, "capabilities": [], "attention": summary,
+                  "decision_support": {k: {"state": "unavailable", "reason": "Missing x.", "owner_input": False,
+                                           "review": False, "edit_in_place": False, "driver": False}
+                                       for k in ("desktop", "dashboard", "cli", "mobile")}}
         s.StatusResponse.model_validate(status)
         with self.assertRaises(ValidationError):
             s.StatusResponse.model_validate({**status, "attention": {**summary, "outside_need_you_count": 0}})
