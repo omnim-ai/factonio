@@ -5,10 +5,11 @@ unwindowed ``spawn_verify`` history and the board state of every Card it names, 
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Mapping, Optional, Sequence
 
 from ..config.config import PLUGIN_ID
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, open_board, open_board_ro
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board, open_board_ro
 from ..trail import query_decisions_by_name
 from ..verification.pause import verification_key
 from ..verification.round_replay import (
@@ -58,16 +59,18 @@ def _board_cards(board: Optional[str], workstream: str, ids: Sequence[str]) -> d
 def admission(ctx: Mapping[str, Any], panel: Optional[Mapping[str, Any]], receipt: Optional[Mapping[str, Any]],
               plan: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     """`select_round` for this request, read under the caller's board lock. The owner's resume (``resume_of``) and an
-    unpinned target always create; an unreadable Trail or board raises (never a fresh round on missing evidence)."""
+    unpinned target always create; an unreadable Trail or board is ``state_unknown`` (never a fresh round on missing
+    evidence)."""
     request = replay_request(ctx, panel, receipt, plan)
     if ctx.get("resume_of") is not None or request["key"] is None:
         return CREATE_FRESH
-    rows = [r for r in query_decisions_by_name("spawn_verify", workstream=ctx["workstream"]) if matches(request, r)]
-    if not rows:
-        return CREATE_FRESH
-    named = list(dict.fromkeys(i for r in rows for i in classify(r, {})["card_ids"]))
-    cards = _board_cards(ctx["board"], ctx["workstream"], named)
-    return select_round(request, [classify(r, cards) for r in rows])
+    try:
+        rows = [r for r in query_decisions_by_name("spawn_verify", workstream=ctx["workstream"]) if matches(request, r)]
+        named = list(dict.fromkeys(i for r in rows for i in classify(r, {})["card_ids"]))
+        cards = _board_cards(ctx["board"], ctx["workstream"], named)
+    except (sqlite3.Error, OSError) as exc:
+        raise CardStateUnknown(f"this Change's recorded Verify rounds cannot be read ({exc})", ctx["workstream"]) from exc
+    return select_round(request, [classify(r, cards) for r in rows]) if rows else CREATE_FRESH
 
 
 def _panel_lane(lane: Mapping[str, Any]) -> dict[str, Any]:

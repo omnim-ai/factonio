@@ -300,6 +300,19 @@ class TestVerifyRoundAdmission(unittest.TestCase):
         self.assertNotIn("round_reused", fresh)
         self.assertEqual(_live_count(), 4)
 
+    def test_scope_unreadable_history_starts_nothing(self) -> None:
+        import sqlite3
+
+        from factonio.foundation.store_kanban import CardStateUnknown
+
+        self._home()
+        self._verify()
+        with mock.patch("factonio.orchestrator.verify_replay.query_decisions_by_name",
+                        side_effect=sqlite3.OperationalError("disk I/O error")):
+            with self.assertRaisesRegex(CardStateUnknown, "recorded Verify rounds cannot be read"):
+                self._verify(run_hint="again")
+        self.assertEqual((_task_count(), len(_trail_rows("spawn_verify", WS))), (2, 1))
+
     def test_scope_history_beyond_a_recent_page_and_mechanical_only(self) -> None:
         from factonio import trail
 
