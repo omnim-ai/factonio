@@ -6,10 +6,11 @@ the served action's own."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
-from ..metrics.design_decision import settled_id
+from ..foundation.vocabulary import stored_text
+from ..metrics.design_decision import design_target_choice, scoped_choice, settled_id
 from ..metrics.workstream_summary.governing import public_governing_row
 from ..metrics.workstream_summary.projection import design_awaiting
 from ..trail import design_decided, governing_decisions_from_trail, log_decision_once
@@ -17,9 +18,20 @@ from ..verification.panel import classify_phase_from_card, parse_arena_tag
 from .retry_wake import wake_design_driver
 
 
+def design_choice(decision: Any, *, phase: Any, workstream: Any, card_id: Any, supersedes_id: Any) -> Optional[str]:
+    """The once-only Design choice of a request (`scoped_choice`) whose Card the board shows is a Factonio Design Card
+    of its Workstream (`design_target_choice`), else ``None`` (a generic Trail write that wakes no one). The one
+    boundary of the sidebar action and agent logging; `DesignCardFactsUnavailable` on an unreadable board."""
+    choice = scoped_choice(decision, phase=phase, workstream=workstream, card_id=card_id, supersedes_id=supersedes_id)
+    if choice is None:
+        return None
+    status, tasks, _ = query_workstream_cards(resolve_kanban_db_path(None), workstream=stored_text(workstream))
+    return design_target_choice(choice, status, {str(t.get("id")): classify_phase_from_card(t) for t in tasks}, card_id)
+
+
 def record_design_decision(decision: str, choice: str, *, workstream: str, card_id: str, **fields: Any
                            ) -> tuple[dict[str, Any], str]:
-    """Append ``decision`` on Design Card ``card_id`` of ``workstream`` unless that Card already records a Design
+    """For a `design_choice` ``choice``: append ``decision`` on Design Card ``card_id`` of ``workstream`` unless that Card already records a Design
     decision there (`design_decided`, compared as stored), in the same Trail write transaction: ``(row, "written" |
     "existing" | "replayed")``; the other choice raises `DesignDecisionConflict` and writes nothing. An idempotency
     key keeps its replay / conflict precedence."""

@@ -28,6 +28,17 @@ HUMAN_DECISION_FIELDS = (
 )
 
 
+def _record_human_decision(decision: str, kwargs: dict[str, Any]) -> tuple[dict[str, Any], bool, Optional[bool]]:
+    """A Design decision on an actual Design Card of its Workstream (`design_choice`) is recorded once and may wake;
+    any other decision is a generic append with ``notified`` ``None``."""
+    choice = _design_op.design_choice(decision, phase=kwargs["phase"], workstream=kwargs["workstream"],
+                                      card_id=kwargs["card_id"], supersedes_id=kwargs["supersedes_id"])
+    if choice is None:
+        row, replayed = _trail.log_decision_idempotent(decision, **kwargs)
+        return row, replayed, None
+    return _design_op.record_owner_design_decision(decision, choice, **kwargs)
+
+
 def log_human_decision(request: Request, response: Response, payload: Any) -> Any:
     body = validation.require_json_object(payload)
     if "actor" in body:
@@ -44,20 +55,16 @@ def log_human_decision(request: Request, response: Response, payload: Any) -> An
     fields = {name: validation.require_clean_str(body, name) for name in ("repo", "card_id", "result", "supersedes_id")}
     evidence = validation.human_decision_evidence(body)
     idempotency_key = validation.human_decision_idempotency_key(request, body)
-    choice = _design.scoped_choice(decision, phase=phase, workstream=workstream, card_id=fields["card_id"],
-                                   supersedes_id=fields["supersedes_id"])
     kwargs = {"workstream": workstream, "repo_slug": fields["repo"], "phase": phase, "card_id": fields["card_id"],
               "actor": "human", "why": why, "evidence": evidence, "result": fields["result"],
               "supersedes_id": fields["supersedes_id"], "reject_reserved": True, "idempotency_key": idempotency_key}
-    notified: Optional[bool] = None
     try:
         _trail.validate_user_decision(str(decision))
-        if choice is None:
-            row, replayed = _trail.log_decision_idempotent(decision, **kwargs)
-        else:
-            row, replayed, notified = _design_op.record_owner_design_decision(decision, choice, **kwargs)
+        row, replayed, notified = _record_human_decision(str(decision), kwargs)
     except (_trail.IdempotencyConflictError, _design.DesignDecisionConflict) as exc:
         raise HTTPException(status_code=409, detail=validation.scrub_public(str(exc))) from exc
+    except _design.DesignCardFactsUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except _trail.DecisionNotFoundError as exc:
         raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.") from exc
     except ValueError as exc:
