@@ -976,30 +976,25 @@ def find_mechanical_verify_receipt(
 
 
 def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every workstream, or ``None``
-    (the first of `find_active_spawn_verify_rows`, with its read-only and fail-closed contract)."""
-    rows = find_active_spawn_verify_rows(repo, pr_number, db_path=db_path)
-    return rows[0] if rows else None
+    """The first of `find_active_spawn_verify_rows` (its contract), or ``None``."""
+    return next(iter(find_active_spawn_verify_rows(repo, pr_number, db_path=db_path)), None)
 
 
 def find_active_spawn_verify_rows(repo: str, pr_number: int, *, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
     """Every non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every workstream, newest first.
 
     Selected at the storage boundary (decision, repository spellings and supersession in SQL, the PR over every
-    remaining row) with no display cap, so unrelated trail rows can never push a round out of view. Ordered by
-    round creation (``ts`` then insertion order). Read-only (``mode=ro``): only a genuinely missing `trail.db` yields
-    ``[]``; a dangling symlink or non-regular file raises ``OSError`` and ``sqlite3.Error`` / ``OSError`` propagate so
-    the caller can fail closed. ``ValueError`` on a malformed repo or PR number.
+    remaining row) with no display cap, ordered by round creation (``ts``, then insertion). Read-only: only a missing
+    `trail.db` yields ``[]``; a dangling symlink or non-regular file raises ``OSError`` and ``sqlite3.Error`` /
+    ``OSError`` propagate (fail closed). ``ValueError`` on a malformed repo or PR number.
     """
     require_clean_str(repo, "repo", non_empty=True)
     pr = validate_pr_number(pr_number)
     path = resolve_db_path(db_path)
     if not trail_db_exists(path):
         return []
-    raw = repo.strip()
-    slugs = [raw, resolve_repo_slug(raw), parse_forge_repo_spec(raw, default_host=None)[1]]
+    slugs = [raw := repo.strip(), resolve_repo_slug(raw), parse_forge_repo_spec(raw, default_host=None)[1]]
     with closing(query_trail_ro(path)) as conn:
-        cursor = conn.execute(ACTIVE_DV_SQL.format(decisions="?", where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])
-        found = [row_to_dict(row) for row in cursor]
-    return [{**row, "superseded_by": [], "is_superseded": False} for row in found
-            if row["evidence"].get("pr_number") == pr]
+        found = [row_to_dict(row) for row in conn.execute(ACTIVE_DV_SQL.format(
+            decisions="?", where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])]
+    return [{**row, "superseded_by": [], "is_superseded": False} for row in found if row["evidence"].get("pr_number") == pr]

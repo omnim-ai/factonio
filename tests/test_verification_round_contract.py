@@ -51,7 +51,7 @@ def panel(sha: str, verdicts: tuple[str, str] = ("reject", "pass"), *, local: bo
           panel_id: str = PANEL) -> list[str]:
     """A complete two-vendor panel round: lane ``i`` Code Check gets ``verdicts[i]``, every Behavior Check passes."""
     lanes, ids = [], []
-    for vendor, verdict in zip(("openai", "anthropic"), verdicts):
+    for vendor, verdict in zip(("openai", "anthropic"), verdicts, strict=True):
         code = _card("code", sha, local=local, panel=panel_id, vendor=vendor)
         check = _card("behavior", sha, local=local, panel=panel_id, vendor=vendor)
         _complete(code, verdict, head_sha=sha)
