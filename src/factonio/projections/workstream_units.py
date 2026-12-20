@@ -10,7 +10,7 @@ from functools import cached_property
 from collections.abc import Mapping, Set as AbstractSet
 from typing import Any, Optional, Sequence
 
-from ..foundation.validators import FULL_SHA_RE
+from ..foundation.validators import FULL_SHA_RE, is_full_sha
 from ..foundation.vocabulary import HOLDOUT_REDACTED, canonical_or_legacy, duration_or_none
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
@@ -394,7 +394,8 @@ def gate_cells(snap: Mapping[str, Any], ci: str) -> list[dict[str, Optional[str]
 def merge_gate_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], method: Optional[str]
                     ) -> Optional[dict[str, Any]]:
     """The served ``merge_gate``: a merged Unit always reads the settled ``pass`` view (its pinned snapshot's cells,
-    else none); an open Unit reads its stored snapshot, else ``None``."""
+    else none); an open Unit reads its stored snapshot, else ``None``. ``head_sha`` is the Unit's head; an open
+    snapshot's own observed HEAD is ``observed_head_sha`` (``None`` when it records no full one)."""
     if unit["merged"]:
         if gate is None:
             return {"state": "pass", "method": method, "head_sha": unit_head(unit["cards"]), "cells": [],
@@ -405,9 +406,10 @@ def merge_gate_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], 
     if gate is None:
         return None
     snap = gate["snapshot"]
+    observed = snap.get("head_sha")
     return {"state": _gate_stage(unit, gate), "method": method, "head_sha": gate["head_sha"],
             "cells": gate_cells(snap, gate["ci"]), "snapshot_ms": epoch_ms(snap.get("checked_at")),
-            "stale": gate["stale"] is True}
+            "stale": gate["stale"] is True, "observed_head_sha": observed.lower() if is_full_sha(observed) else None}
 
 
 _URL_MAX_CHARS = 2048

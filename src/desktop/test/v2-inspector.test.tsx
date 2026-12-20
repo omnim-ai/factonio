@@ -350,7 +350,7 @@ describe('Unit Inspector', () => {
     expect(findAll(ai, hasCls('fc2-card')).map(h => [h.node.props['data-id'], normText(h.node)])).toEqual([['t_code1', 'verify-code openai · gpt-5 pass'], ['t_beh1', 'verify-behavior google · gemini reject']])
     expect(get(ai, byAttr('data-countersign', 't_cs1')).props['className']).toBe('fc2-note')
     const gate = show('merge_gate')
-    expect(normText(get(gate, byAttr('role', 'status')))).toBe('This Merge Gate snapshot is stale; a refresh is under way.')
+    expect(normText(get(gate, byAttr('role', 'status')))).toBe('This Merge Gate snapshot is stale.')
     expect(normText(gate)).toContain('State running Method squash Head abcdef012345')
     // Merge Gate cells are the rail's Cell: state glyph, label and served value (no badges).
     expect([findAll(gate, hasCls('fc2-cell')).map(h => [normText(h.node), get(h.node, hasCls('fc2-tone')).props['data-tone']]), find(gate, hasCls('fc2-badge'))])
