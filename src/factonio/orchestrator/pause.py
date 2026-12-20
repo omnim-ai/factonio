@@ -292,15 +292,16 @@ def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict
 
 
 def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str],
-                 card: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+                 card: Optional[Mapping[str, Any]] = None, pause_hold: bool = False) -> Optional[str]:
     """The pause gate of the single Card creation point, run under `kanban_spawn_lock` on every board: refuses while
-    the Workstream is paused, except a Verification Card of the owner's running resume of that very pause
-    (``resume_of``, `resume_card_refusal`); raises `WorkstreamOnOtherBoard` on a board the Workstream does not live on, and
-    `StateUnknown` when the state cannot be established or the Trail takes no write. Once the state is known, an
-    archived Workstream raises `WorkstreamArchived` ahead of any pause or resume."""
-    state = read_state(conn, workstream)
+    the Workstream is paused, except the hold Card (``pause_hold``) and a Verification Card of the owner's running
+    resume of that pause (``resume_of``, `resume_card_refusal`); raises `WorkstreamArchived` whatever the exemption,
+    `WorkstreamOnOtherBoard` on a board it does not live on, and `StateUnknown` when the state is unknown."""
+    state = None if pause_hold else read_state(conn, workstream)
     if archived(conn, workstream):
         raise WorkstreamArchived(workstream)
+    if state is None:
+        return None
     require_writable(workstream)  # the Card's Trail rows must be recordable: a read-only or locked Trail is unknown
     require_own_board(conn, workstream, state)  # one board per Workstream, paused or not
     row = state["decision"]
