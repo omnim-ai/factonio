@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
 import os
 import sys
@@ -29,6 +30,11 @@ from factonio.metrics.plan_facts import define_facts  # noqa: E402
 SPEC = "# Migration plan\n\n## Goals\n- Reversible schema migration.\n\n## Task DAG\n1. migrate\n"
 DIGEST = hashlib.sha256(SPEC.encode()).hexdigest()
 API = "/api/plugins/factonio"
+# Under the 1 MiB read bound, yet each short host-path line grows into a longer placeholder past the served bound.
+EXPANDING = ("# Migration plan\n\n## Goals\n- Reversible migration.\n\n## Proposed work\n" + "/h/x\n" * 160_000
+             + "\n## Acceptance criteria\n- LAST_REQUIRED_CRITERION\n")
+WITHHELD_CRITERIA = ("# Migration plan\n\n## Goals\n- Reversible migration.\n\n## Proposed work\n- Add migration.\n\n"
+                     "## Acceptance criteria\n- Verify output in /home/u/out.txt\n")
 
 
 def _facts(**kw: Any) -> core.PlanFacts:
@@ -136,6 +142,23 @@ class TestPlanReviewCore(unittest.TestCase):
         for bad in ("", "   ", None, 3, "x" * 4001, "a\0b", "a\x1b[31m"):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 core.clean_feedback(bad)
+
+    def test_a_clipped_or_section_withheld_plan_is_never_presentable(self):
+        from factonio.projections.served import plan_presentable, served_plan
+
+        clipped = EXPANDING
+        self.assertLessEqual(len(clipped.encode()), 1 << 20)
+        self.assertTrue(served_plan(clipped).truncated)  # the placeholders outgrow the served bound
+        self.assertFalse(plan_presentable(clipped))
+        self.assertFalse(plan_presentable(WITHHELD_CRITERIA))
+        self.assertFalse(plan_presentable("# Plan\n## /home/u/criteria\n- a\n"))  # a withheld heading
+        self.assertFalse(plan_presentable("# T\n```sh\n/home/u/run\n```\n"))  # fences are not content
+        # An incidental redaction is indicated without disabling an otherwise complete plan.
+        incidental = WITHHELD_CRITERIA + "- Reversible down step.\n"
+        self.assertTrue(plan_presentable(incidental))
+        self.assertEqual(served_plan(incidental).withheld_lines, 1)
+        self.assertTrue(plan_presentable("# T\n```sh\n# comment\n/home/u/run\n```\n"))
+        self.assertTrue(plan_presentable(SPEC))
 
     def test_arena_candidates_and_foreign_cards_are_never_canonical_defines(self):
         rows = [("t_c", "[define] [arena:a] X", "done", '["factonio:define"]', "factonio", 2),
@@ -347,6 +370,24 @@ class TestPlanGate(unittest.TestCase):
             self.assertIsNone(plan_create_directive({"title": "Buy milk", "tenant": "groceries"}))
             self.assertIsNone(plan_create_directive({"title": "[define] x", "skills": ["factonio:define"],
                                                      "tenant": ws}))
+
+
+    def test_generic_create_without_a_workstream_is_unchanged_under_auto_and_refused_when_ask_may_apply(self):
+        from factonio.config.config.plan import PlanPolicyUnavailable
+        from factonio.orchestrator import plan_gate
+
+        build = {"title": "[build] x", "skills": ["factonio:build"]}
+        with _owner_home(policy=None):  # auto everywhere: no tenant, an unknown or invalid one all pass
+            for extra in ({}, {"tenant": "never-started-i1"}, {"tenant": "a/b"}):
+                self.assertIsNone(plan_gate.generic_create_refusal({**build, **extra}, None), extra)
+            with mock.patch.object(plan_gate, "resolve_plan_approval", side_effect=PlanPolicyUnavailable("bad")):
+                self.assertEqual(plan_gate.generic_create_refusal(build, None), plan_gate.GENERIC_CREATE_GUIDANCE)
+        with _owner_home():  # this Repository asks: work whose Repository cannot be told fails closed
+            for extra in ({}, {"tenant": "never-started-i1"}, {"body": "- Repository: `acme/sample`\n"}):
+                self.assertEqual(plan_gate.generic_create_refusal({**build, **extra}, None),
+                                 plan_gate.GENERIC_CREATE_GUIDANCE, extra)
+            self.assertIsNone(plan_gate.generic_create_refusal({"title": "Buy milk"}, None))
+            self.assertIsNone(plan_gate.generic_create_refusal({"title": "[build] x", "skills": ["other"]}, None))
 
 
 class TestPlanDecision(unittest.TestCase):
@@ -581,6 +622,44 @@ class TestPlanReviewHttp(unittest.TestCase):
             self.assertEqual((status, detail["code"]), (503, "revision_pending"))
             self.assertTrue(detail["decision_id"])
             self.assertEqual(post(approve)[1]["code"], "conflict")  # the recorded change request settled it
+
+    def test_a_clipped_or_criteria_withheld_plan_is_served_unavailable_and_cannot_be_decided(self):
+        from factonio.config.config import spec_file_path
+        from factonio.orchestrator.plan_gate import PlanApprovalRequired, read_plan
+
+        for text in (EXPANDING, WITHHELD_CRITERIA):
+            with _owner_home():
+                ws, client = _defined()["workstream"], self._client()
+                item = next(i for i in client.get(f"{API}/v2/inbox", params={"scope": "global"}).json()["items"]
+                            if i["kind"] == "plan_review")
+                spec_file_path(ws).write_text(text, encoding="utf-8")
+                review = client.get(f"{API}/v2/workstreams/{ws}").json()["plan_review"]
+                self.assertEqual(review["state"], "unavailable", len(text))
+                listed = client.get(f"{API}/v2/inbox", params={"scope": "global"}).json()["items"]
+                self.assertEqual([i for i in listed if i["kind"] == "plan_review"], [])
+                self.assertEqual(client.get(f"{API}/v2/inbox/{item['id']}").status_code, 404)
+                with self.assertRaisesRegex(PlanApprovalRequired, "cannot be reviewed"):
+                    _build(ws)
+                # Even pins naming this exact revision cannot approve it.
+                facts, view, _ = read_plan(ws)
+                assert view is not None and facts.spec_digest is not None
+                pins = {"repo": "acme-sample", "workstream": ws, "card_id": view["card_id"],
+                        "expected_run_id": view["run_id"], "spec_digest": facts.spec_digest, "choice": "approve",
+                        "request_key": core.request_key(facts, view["card_id"], view["run_id"], facts.spec_digest,
+                                                        None), "confirmed": True}
+                resp = client.post(f"{API}/plan-decision", json=pins)
+                self.assertEqual((resp.status_code, resp.json()["detail"]["code"]), (409, "conflict"))
+
+    def test_add_takes_no_plan_policy_and_update_does(self):
+        import argparse
+
+        from factonio.entrypoints.commands_repos import build_add_parser, build_update_parser
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            build_add_parser(argparse.ArgumentParser()).parse_args(["acme/sample", "--plan-approval", "ask"])
+        for value in ("ask", "auto", "inherit"):
+            parsed = build_update_parser(argparse.ArgumentParser()).parse_args(["acme", "--plan-approval", value])
+            self.assertEqual(parsed.plan_approval, value)
 
     def test_policy_is_served_and_patched_owner_only(self):
         with _owner_home(policy=None):

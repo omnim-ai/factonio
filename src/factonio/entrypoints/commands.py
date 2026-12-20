@@ -196,8 +196,7 @@ def _refuse_in_worker(command: str, as_json: bool) -> None:
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     policy_kwargs = {
         k: getattr(args, k)
-        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "merge_method", "plan_approval",
-                  *REPO_OPT_IN_FIELDS)
+        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "merge_method", *REPO_OPT_IN_FIELDS)
         if getattr(args, k, None) is not None
     }
     policy_kwargs.update(retry_limit_kwargs(args))

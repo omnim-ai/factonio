@@ -171,8 +171,9 @@ def refusal(facts: PlanFacts, view: Optional[Mapping[str, Any]], work: str) -> s
         "held": f"the owner held the plan; it waits for Approve plan or Request changes with {OWNER_SURFACES}",
         "revision_requested": "the owner requested changes: wait for the Define revision to complete, then the owner "
                               "reviews the revised plan",
-        "unavailable": "the plan (spec.md) is missing, unreadable, unsafe, empty or over 1 MiB, so it cannot be "
-                       "reviewed: let Define write it again, then the owner reviews it",
+        "unavailable": "the plan (spec.md) is missing, unreadable, unsafe, empty or over 1 MiB, or redaction would "
+                       "clip it or withhold a whole section, so it cannot be reviewed: let Define write it again, then "
+                       "the owner reviews it",
     }[state]
     return f"{head}: {nxt}. Silence is not approval; nothing was created and no Retry was spent."
 

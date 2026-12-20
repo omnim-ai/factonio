@@ -162,7 +162,6 @@ def build_add_parser(p: Any) -> Any:
     p.add_argument(
         "--overlap-rebase-policy", default=None, metavar="{strict,conflicts_only}", help=_OVERLAP_HELP + ".",
     )
-    p.add_argument("--plan-approval", choices=["ask", "auto"], default=None, help=_PLAN_HELP + ".")
     p.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=GATE_CI_HELP)
     p.add_argument("--generated-rebuild-command", default=None, metavar="CMD", help=_REBUILD_HELP + ".")

@@ -27,11 +27,13 @@ from ..metrics.plan_review import (
 )
 from ..trail import log_decision_once, record_transition
 from .common import facade, phase_model_kwargs
-from .plan_gate import OWNER_ONLY, read_plan
+from .plan_gate import OWNER_ONLY, feedback_unsafe, read_plan
 
 FEEDBACK_HEADING = "## Owner Plan Feedback (revision requested)"
 _TITLE_TAG_RE = re.compile(r"^(?:\s*\[(?:define|arena:[^\]]*)\])+\s*", re.IGNORECASE)
 _REVISION_SUFFIX = " (plan revision)"
+PIN_MAX_CHARS = 200
+UNSAFE_FEEDBACK = "feedback must not name private verification scenarios, host paths or terminal control characters"
 
 
 class PlanDecisionConflict(ValueError):
@@ -53,23 +55,33 @@ def _owner_only() -> None:
         raise PermissionError(OWNER_ONLY)
 
 
-def _pins(args: Mapping[str, Any]) -> dict[str, Any]:
-    """The validated pins (``ValueError`` on anything else; nothing is coerced)."""
+def _text_pin(args: Mapping[str, Any], name: str) -> None:
+    value = args[name]
+    if not isinstance(value, str) or not value.strip() or len(value) > PIN_MAX_CHARS \
+            or any(ord(c) < 32 or 0x7F <= ord(c) < 0xA0 or 0xD800 <= ord(c) < 0xE000 for c in value):
+        raise ValueError(f"{name} must be the non-blank text the review served")
+
+
+def plan_pins(args: Mapping[str, Any]) -> dict[str, Any]:
+    """The validated pins of one plan decision, shared by every caller (``ValueError`` on anything else, never echoing
+    a submitted value; nothing is coerced): ``repo``, ``workstream``, ``card_id``, ``expected_run_id``,
+    ``spec_digest``, ``request_key``, ``choice`` and, for ``request_changes`` only, safe ``feedback``."""
     validate_workstream_slug(args["workstream"])
     for name in ("repo", "card_id", "request_key"):
-        value = args[name]
-        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 or ord(c) == 0x7F for c in value):
-            raise ValueError(f"{name} must be the non-blank text the review served")
+        _text_pin(args, name)
     if type(args["expected_run_id"]) is not int or args["expected_run_id"] < 1:
         raise ValueError("expected_run_id must be a positive integer (the reviewed Define run)")
     if not isinstance(args["spec_digest"], str) or not DIGEST_RE.match(args["spec_digest"]):
         raise ValueError("spec_digest must be the lowercase SHA-256 the review served")
-    if args["choice"] not in CHOICES:
+    if not isinstance(args["choice"], str) or args["choice"] not in CHOICES:
         raise ValueError(f"choice must be one of {', '.join(CHOICES)}")
     feedback = args.get("feedback")
     if (args["choice"] == "request_changes") != (feedback is not None):
         raise ValueError("feedback is required for request_changes and refused for any other choice")
-    return {**args, "feedback": None if feedback is None else clean_feedback(feedback)}
+    text = None if feedback is None else clean_feedback(feedback)
+    if text is not None and feedback_unsafe(text):
+        raise ValueError(UNSAFE_FEEDBACK)
+    return {**args, "feedback": text}
 
 
 def _matches(view: Optional[Mapping[str, Any]], pins: Mapping[str, Any]) -> bool:
@@ -106,7 +118,7 @@ def record_plan_decision(args: Mapping[str, Any], *, board: Optional[str] = None
     `RevisionPending` (recorded, revision not delivered: retry the identical submission). Never starts Design or
     Build: approval only makes the ordinary next step eligible."""
     _owner_only()
-    pins = _pins(args)
+    pins = plan_pins(args)
     if facade().get_repo(pins["repo"]) is None:
         raise LookupError(f"Repository {pins['repo']!r} is not registered")
     with state_unknown_boundary(pins["workstream"]), kanban_spawn_lock(resolve_kanban_db_path(board)):

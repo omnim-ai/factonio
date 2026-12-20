@@ -7,7 +7,7 @@ from __future__ import annotations
 import codecs
 import functools
 import re
-from typing import Any, Iterable, NamedTuple, Optional, Sequence
+from typing import Any, Iterable, Iterator, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED, PLAN_MAX_BYTES, contains_holdout_reference, is_host_path_value
 from ..metrics.workstream_summary.core import clip_line
@@ -150,6 +150,34 @@ def served_plan(text: str, roots: Sequence[str] = ()) -> ServedLines:
     return served_lines(text, path_markers([*roots, RUNS_MARKER]), max_bytes=PLAN_MAX_BYTES, host_paths=True)
 
 
+_HEADING_RE = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
+_FENCE_RE = re.compile(r" {0,3}(?:```|~~~)")
+
+
+def _sections(source: Sequence[str], served: Sequence[str]) -> Iterator[tuple[bool, list[str]]]:
+    """Each Markdown section of a plan as ``(heading withheld, served non-blank body lines)`` (the text before the first
+    heading is a section without a heading; a ``#`` line inside a fenced code block is body, not a heading)."""
+    heading_withheld, body, fenced = False, list[str](), False
+    for raw, shown in zip(source, served, strict=True):
+        if not fenced and _HEADING_RE.match(raw):
+            yield heading_withheld, body
+            heading_withheld, body = shown == HOLDOUT_REDACTED, []
+            continue
+        if _FENCE_RE.match(raw):
+            fenced = not fenced  # a fence line is markup, never the section's content
+        elif raw.strip():
+            body.append(shown)
+    yield heading_withheld, body
+
+
 def plan_presentable(text: Optional[str], roots: Sequence[str] = ()) -> bool:
-    """Whether a plan can be served whole: text with at least one non-blank line its line policy does not withhold."""
-    return text is not None and bool(safe_lines(served_plan(text, roots)).strip())
+    """Whether a plan can be served whole for a decision (#472): never clipped, never withheld whole, and no section
+    loses its heading or every non-blank body line to the line policy, so each part of the scope, the proposed work
+    and the acceptance criteria the plan states stays visible; an incidental withheld line is only indicated."""
+    if text is None:
+        return False
+    served = served_plan(text, roots)
+    if served.truncated or not safe_lines(served).strip():
+        return False
+    return not any(withheld or (body and all(line == HOLDOUT_REDACTED for line in body))
+                   for withheld, body in _sections(text.split("\n"), served.text.split("\n")))

@@ -420,7 +420,6 @@ def add_repo(
     default_branch: Optional[str] = None,
     design_provider: Any = _UNSET,
     design_approval: Any = _UNSET,
-    plan_approval: Any = _UNSET,
     publish_policy: Any = _UNSET,
     gate_verify_on_ci: Any = _UNSET,
     overlap_rebase_policy: Any = _UNSET,
@@ -468,7 +467,6 @@ def add_repo(
     design_updates: dict[str, Any] = dict(_resolve_design_updates(design_provider, design_approval))
     design_updates.update(_validate_editable_fields({
         k: v for k, v in (
-            ("plan_approval", plan_approval),
             ("gate_verify_on_ci", gate_verify_on_ci),
             ("overlap_rebase_policy", overlap_rebase_policy),
             ("generated_rebuild_command", generated_rebuild_command),

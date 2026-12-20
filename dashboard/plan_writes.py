@@ -14,12 +14,9 @@ from . import bootstrap, validation
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _plan_gate = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.plan_gate")
 _plan_decision = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.plan_decision")
-_plan_review = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics.plan_review")
 _store_kanban = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.store_kanban")
 
 PIN_FIELDS = ("repo", "workstream", "card_id", "expected_run_id", "spec_digest", "request_key", "choice")
-UNSAFE_FEEDBACK = ("feedback must not name private verification scenarios, host paths or terminal control "
-                   "characters.")
 STORE_DOWN = "kanban.db, trail.db or config.yaml is unavailable: the decision was not recorded."
 Error = Callable[[int, str, str], Exception]
 
@@ -30,41 +27,21 @@ def refuse_worker(error: Error) -> None:
         raise error(403, "forbidden", _plan_gate.OWNER_ONLY)
 
 
-def _feedback(body: dict[str, Any]) -> Any:
-    if (body["choice"] == "request_changes") != ("feedback" in body):
-        raise validation.unprocessable("feedback is sent with request_changes only, and always with it.")
-    if "feedback" not in body:
-        return None
-    try:
-        text = _plan_review.clean_feedback(body["feedback"])
-    except ValueError as exc:
-        raise validation.unprocessable(f"{exc}.") from None
-    if _plan_gate.feedback_unsafe(text):
-        raise validation.unprocessable(UNSAFE_FEEDBACK)
-    return text
-
-
 def plan_decision_request(body: dict[str, Any]) -> dict[str, Any]:
     """The arguments of a strictly validated body: exactly the served pins, ``confirmed: true`` and, for
-    ``request_changes`` only, ``feedback`` (``HTTPException`` 422 on anything else; nothing is coerced and no
-    submitted value is echoed back)."""
+    ``request_changes`` only, ``feedback`` (``HTTPException`` 422 on anything else; the pins are judged by the one
+    shared `orchestrator.plan_decision.plan_pins`: nothing is coerced and no submitted value is echoed back)."""
     allowed = {*PIN_FIELDS, "confirmed", "feedback"}
     if not set(body) <= allowed or not {*PIN_FIELDS, "confirmed"} <= set(body):
         raise validation.unprocessable(f"The body takes exactly: {', '.join(PIN_FIELDS)}, confirmed and, for "
                                        "request_changes only, feedback.")
     validation.require_confirmed(body)
-    out: dict[str, Any] = {name: validation.require_clean_str(body, name, required=True)
-                           for name in ("repo", "card_id", "request_key")}
-    out["workstream"] = validation.validate_workstream_slug(body["workstream"])
-    if type(body["expected_run_id"]) is not int or body["expected_run_id"] < 1:
-        raise validation.unprocessable("expected_run_id must be a positive integer (the reviewed Define run).")
-    digest = body["spec_digest"]
-    if not isinstance(digest, str) or not _plan_review.DIGEST_RE.match(digest):
-        raise validation.unprocessable("spec_digest must be the lowercase SHA-256 the review served.")
-    if not isinstance(body["choice"], str) or body["choice"] not in _plan_review.CHOICES:
-        raise validation.unprocessable(f"choice must be one of {', '.join(_plan_review.CHOICES)}.")
-    return {**out, "expected_run_id": body["expected_run_id"], "spec_digest": digest, "choice": body["choice"],
-            "feedback": _feedback(body)}
+    if "feedback" in body and body["feedback"] is None:
+        raise validation.unprocessable("feedback must be text, sent with request_changes only.")
+    try:
+        return _plan_decision.plan_pins({name: body.get(name) for name in (*PIN_FIELDS, "feedback")})
+    except ValueError as exc:
+        raise validation.unprocessable(f"{exc}.") from None
 
 
 def _pending(exc: Any) -> HTTPException:

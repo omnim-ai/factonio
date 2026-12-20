@@ -20,7 +20,9 @@ from ..foundation.store_kanban import StateUnknown, open_board_ro
 from ..foundation.validators import validate_workstream_slug
 from ..metrics.plan_facts import load_one, trail_ro
 from ..metrics.plan_review import PlanFacts, admission, parse_stamp, stamp_line
-from ..projections.served import RUNS_MARKER, path_markers, plan_presentable, withholds_line
+from ..projections.plan_review import presenter
+from ..projections.served import RUNS_MARKER, path_markers, withholds_line
+from ..projections.watermark import host_roots
 from ..verification.pause import card_phase
 
 GATED_PHASES = frozenset({"build", "design"})
@@ -44,11 +46,12 @@ def read_plan(workstream: str, conn: Any = None, board: Optional[str] = None
     try:
         registry = list_repos()
         settings = read_plugin_settings_strict()
+        served = presenter(host_roots(registry))  # the very line policy the review is served with
         with trail_ro() as tconn:
             if conn is not None:
-                return load_one(conn, tconn, workstream, registry, settings, plan_presentable)
+                return load_one(conn, tconn, workstream, registry, settings, served)
             with open_board_ro(board) as kconn:
-                return load_one(kconn, tconn, workstream, registry, settings, plan_presentable)
+                return load_one(kconn, tconn, workstream, registry, settings, served)
     except (sqlite3.Error, OSError, ValueError, StateUnknown) as exc:
         raise PlanStoreUnavailable(f"the plan review of workstream {workstream!r} cannot be read ({exc})") from None
 
@@ -161,11 +164,31 @@ GENERIC_CREATE_GUIDANCE = ("Create Factonio Build work with factonio_spawn_build
                            "never does. Nothing was created.")
 
 
+def _auto_everywhere() -> bool:
+    """Whether plan ``auto`` governs the global level and every registered Repository (no work can need a plan)."""
+    return _policy(None) == "auto" and all(_policy(r) == "auto" for r in list_repos().values() if isinstance(r, Mapping))
+
+
+def _generic_repo(args: Mapping[str, Any], workstream: Any) -> Optional[dict[str, Any]]:
+    """The registered Repository of generic work: its Workstream's start entry, else its body's ``- Repository:`` line
+    (``None``: it cannot be told)."""
+    try:
+        slug: Optional[str] = validate_workstream_slug(workstream)
+    except (ValueError, TypeError):
+        slug = None  # no usable Workstream: the body alone can name the Repository
+    if slug is not None:
+        facts, _, _ = read_plan(slug, board=args.get("board"))
+        if facts.repo is not None:
+            return _registered(facts.repo)
+    found = _REPO_LINE_RE.search(str(args.get("body") or ""))
+    return _registered(found["repo"]) if found else None
+
+
 def generic_create_refusal(args: Any, env_workstream: Optional[str]) -> Optional[str]:
     """Why a generic ``kanban_create`` of Factonio Build or Design work is refused (``None``: allowed): under plan
-    ``ask`` it is never an alternate unchecked route; a ``factonio:*`` Build or Design skill whose Repository or policy
-    cannot be told falls back to the global policy. Unrelated Hermes tasks (no Factonio skill, no Factonio Workstream)
-    pass."""
+    ``ask`` it is never an alternate unchecked route. Under ``auto`` everywhere nothing changes; otherwise the policy of
+    its Repository decides, and a ``factonio:*`` Build or Design skill whose Repository or policy cannot be told is
+    refused (fail closed). Unrelated Hermes tasks (no Factonio skill, no Factonio Repository) pass."""
     if not isinstance(args, Mapping):
         return None
     raw = args.get("skills")
@@ -173,12 +196,12 @@ def generic_create_refusal(args: Any, env_workstream: Optional[str]) -> Optional
     if card_phase({"skills": sorted(skills), "title": args.get("title")}) not in GATED_PHASES:
         return None
     factonio = any(skill.startswith("factonio:") for skill in skills)  # a Build / Design skill, legacy ones too
-    workstream = args.get("tenant") or args.get("workstream") or env_workstream
     try:
-        facts, _, _ = read_plan(validate_workstream_slug(workstream), board=args.get("board"))
-        repo = _registered(facts.repo)
-        if repo is None and not factonio:
+        if _auto_everywhere():
             return None
+        repo = _generic_repo(args, args.get("tenant") or args.get("workstream") or env_workstream)
+        if repo is None:
+            return GENERIC_CREATE_GUIDANCE if factonio else None
         return GENERIC_CREATE_GUIDANCE if _policy(repo) != "auto" else None
-    except (ValueError, PlanStoreUnavailable, TypeError):  # PlanApprovalRequired: an unreadable policy
+    except (ValueError, PlanStoreUnavailable, TypeError, OSError):  # PlanApprovalRequired: an unreadable policy
         return GENERIC_CREATE_GUIDANCE if factonio else None
