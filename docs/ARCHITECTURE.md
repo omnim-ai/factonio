@@ -76,9 +76,10 @@ Who may propose, authorize and execute an owner decision is one server-side rule
 `decision_support` report that `GET /status` serves for `desktop`, `dashboard`, `cli` and `mobile`. Each surface
 reports `state` `supported` / `unavailable` / `unproven`, a safe `reason` and the booleans `owner_input`, `review`,
 `edit_in_place` and `driver`. The report describes the installation and is never authority for one caller. Checks
-Factonio enforces itself count once their host prerequisites hold: owner input and review on the CLI, Desktop and
-Dashboard. A phone path, in-place delivery or exact-session continuation counts only after the owner demonstrates it
-on a real configuration and its evidence is recorded in `DEMONSTRATED`. A simulated channel never does.
+Factonio enforces itself count once their host prerequisites hold: review everywhere, and owner input on the CLI, the
+Dashboard and the phone's signed-in review sheet. Desktop owner input, in-place delivery and exact-session
+continuation depend on how the host forwards or delivers them. They count only after the owner demonstrates them on
+a real configuration and the evidence is recorded in `DEMONSTRATED`. A simulated channel never does.
 
 The same core decides whether one caller may record a choice. It refuses a worker, any agent, agent-terminal or
 known automation marker (process-chain environment, HTTP client User-Agent, a request another page made) and a

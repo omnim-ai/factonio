@@ -16,7 +16,6 @@ SHEET_SCRIPT = r"""(() => {
   const api = m ? location.pathname : null;
   const $ = (id) => document.getElementById(id);
   const say = (text) => { $("status").textContent = text; };
-  const surface = { "X-Factonio-Surface": "mobile" };
   const problem = (res, body) => (body && body.detail && body.detail.message) || `Request failed (${res.status}).`;
   function render(p) {
     $("question").textContent = p.question;
@@ -40,7 +39,7 @@ SHEET_SCRIPT = r"""(() => {
   }
   async function load() {
     if (!api) { say("This is not a probe link."); return; }
-    const res = await fetch(api, { headers: surface, credentials: "same-origin" });
+    const res = await fetch(api + "?surface=mobile", { credentials: "same-origin" });
     const body = await res.json().catch(() => null);
     if (!res.ok || !body) { say(problem(res, body)); return; }
     render(body.request);
@@ -48,10 +47,10 @@ SHEET_SCRIPT = r"""(() => {
   async function choose(p, c) {
     for (const b of $("choices").querySelectorAll("button")) b.disabled = true;
     say("Recording…");
-    const res = await fetch(api + "/choices", {
-      method: "POST", credentials: "same-origin",
-      headers: { ...surface, "Content-Type": "application/json", "X-Factonio-Owner-Intent": c.intent },
-      body: JSON.stringify({ version: p.version, choice: c.id, inputs: {}, idempotency_key: crypto.randomUUID() }),
+    const res = await fetch(api + "/choices?surface=mobile", {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: p.version, choice: c.id, inputs: {}, idempotency_key: crypto.randomUUID(),
+                             intent: c.intent }),
     });
     const body = await res.json().catch(() => null);
     if (!res.ok || !body) { say(`Not recorded: ${problem(res, body)}`); return; }

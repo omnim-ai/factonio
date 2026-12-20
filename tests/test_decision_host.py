@@ -73,13 +73,15 @@ def owner_cli() -> core.Caller:
     return core.Caller(surface="cli", worker=False, automation=(), interactive=True)
 
 
-def headers(intent: Optional[str] = None, ua: Optional[str] = BROWSER, **extra: str) -> dict[str, str]:
-    out = {"user-agent": ua or "", "sec-fetch-site": "same-origin", **extra}
-    return {**out, "x-factonio-owner-intent": intent} if intent is not None else out
+def headers(ua: Optional[str] = BROWSER, site: str = "same-origin") -> dict[str, str]:
+    return {"user-agent": ua or "", "sec-fetch-site": site}
 
 
-def choice_body(probe: dict[str, Any], choice: str = "confirm", key: str = "key-0001") -> dict[str, Any]:
-    return {"version": probe["version"], "choice": choice, "inputs": {}, "idempotency_key": key}
+def choice_body(probe: dict[str, Any], choice: str = "confirm", key: str = "key-0001",
+                intent: Optional[str] = None) -> dict[str, Any]:
+    """A choice carrying the served intent of ``choice`` (or the given ``intent``)."""
+    return {"version": probe["version"], "choice": choice, "inputs": {}, "idempotency_key": key,
+            "intent": intent_of(probe, choice) if intent is None else intent}
 
 
 def intent_of(probe: dict[str, Any], choice: str = "confirm") -> str:
@@ -91,10 +93,12 @@ class TestCapabilityReport(unittest.TestCase):
         report = core.support_report(FULL)
         self.assertEqual(report["cli"], {"state": "supported", "reason": None, "owner_input": True, "review": True,
                                          "edit_in_place": False, "driver": False})
-        for surface in ("desktop", "dashboard"):
-            self.assertEqual((report[surface]["state"], report[surface]["owner_input"], report[surface]["driver"]),
-                             ("unproven", True, False))
-            self.assertIn("driver", report[surface]["reason"])
+        self.assertEqual((report["dashboard"]["state"], report["dashboard"]["owner_input"], report["dashboard"]["driver"]),
+                         ("unproven", True, False))
+        self.assertEqual(report["dashboard"]["reason"], "Not yet demonstrated on a real configuration: driver.")
+        desktop = report["desktop"]
+        self.assertEqual((desktop["state"], desktop["owner_input"], desktop["review"]), ("unproven", False, True))
+        self.assertIn("owner input, driver", desktop["reason"], "Desktop forwarding is the host's, so it needs a demo")
         mobile = report["mobile"]
         self.assertEqual((mobile["state"], mobile["owner_input"], mobile["review"]), ("unproven", True, True))
         self.assertFalse(mobile["edit_in_place"] or mobile["driver"], "no device delivery is claimed without evidence")
@@ -174,7 +178,7 @@ class TestAuthorityCore(unittest.TestCase):
     def test_authority_worker_origin_is_refused_in_every_approval_mode(self):
         report = core.support_report(FULL)
         for mode in (None, "off", "smart", "manual", "yolo"):
-            for surface in core.SURFACES[:3]:
+            for surface in ("dashboard", "cli", "mobile"):
                 caller = core.Caller(surface=surface, worker=True, automation=(), interactive=True,
                                      declared_actor="owner", approval_mode=mode)
                 self.assertEqual(core.caller_verdict(caller, report).code, "worker_origin", (mode, surface))
@@ -238,10 +242,11 @@ class _Http:
         return dict(res.json()["request"])
 
     def get(self, probe_id: str, surface: str = "dashboard") -> Any:
-        return self.client.get(f"{API}/v2/decision-host/probes/{probe_id}", headers={"x-factonio-surface": surface})
+        return self.client.get(f"{API}/v2/decision-host/probes/{probe_id}?surface={surface}")
 
-    def post(self, probe_id: str, body: Any, hdrs: dict[str, str]) -> Any:
-        return self.client.post(f"{API}/v2/decision-host/probes/{probe_id}/choices", json=body, headers=hdrs)
+    def post(self, probe_id: str, body: Any, hdrs: Optional[dict[str, str]] = None, surface: str = "dashboard") -> Any:
+        return self.client.post(f"{API}/v2/decision-host/probes/{probe_id}/choices?surface={surface}", json=body,
+                                headers=headers() if hdrs is None else hdrs)
 
 
 class TestAuthorityHttp(unittest.TestCase):
@@ -249,8 +254,8 @@ class TestAuthorityHttp(unittest.TestCase):
         api, host = _Http(), FakeHost()
         with owner_home(host) as home:
             probe = api.open()
-            first = api.post(probe["id"], choice_body(probe), headers(intent_of(probe)))
-            again = api.post(probe["id"], choice_body(probe), headers(intent_of(probe)))
+            first = api.post(probe["id"], choice_body(probe))
+            again = api.post(probe["id"], choice_body(probe))
             rows = trail_rows(home)
             view = api.get(probe["id"]).json()["request"]
         self.assertEqual((first.status_code, again.status_code), (201, 200), first.text)
@@ -267,14 +272,13 @@ class TestAuthorityHttp(unittest.TestCase):
         with owner_home() as home:
             probe = api.open()
             before = trail_rows(home)
-            good = headers(intent_of(probe))
-            cases = [headers(None), headers(intent_of(probe), ua="curl/8.9.1"), headers(intent_of(probe), ua=None),
-                     {**good, "sec-fetch-site": "cross-site"}, {**good, "x-factonio-surface": "cli"},
-                     {**good, "x-factonio-surface": "watch"}]
-            codes = [api.post(probe["id"], choice_body(probe), h).status_code for h in cases]
-            unknown = api.post("d_ffffffffffff", choice_body(probe), headers(None)).json()
+            cases = [(headers(ua="curl/8.9.1"), "dashboard"), (headers(ua=None), "dashboard"),
+                     (headers(ua="Mozilla/5.0 HeadlessChrome/140.0"), "dashboard"), (headers(site="cross-site"), "dashboard"),
+                     (headers(), "cli"), (headers(), "watch"), (headers(), "desktop")]
+            codes = [api.post(probe["id"], choice_body(probe), h, surface).status_code for h, surface in cases]
+            unknown = api.post("d_ffffffffffff", {"garbage": True}, headers(ua="curl/8.9.1")).json()
             with mock.patch("factonio.config.config.is_worker_profile", return_value=True):
-                worker = api.post(probe["id"], choice_body(probe), good)
+                worker = api.post(probe["id"], choice_body(probe))
             self.assertEqual(trail_rows(home), before)
         self.assertEqual(codes, [403] * len(cases))
         self.assertEqual(unknown["detail"]["code"], "forbidden", "403 comes before the target lookup")
@@ -285,7 +289,7 @@ class TestAuthorityHttp(unittest.TestCase):
         with owner_home() as home:
             probe = api.open()
             with mock.patch.object(dh, "_process_environs", return_value=[{"AI_AGENT": "hermes-agent"}]):
-                res = api.post(probe["id"], choice_body(probe), headers(intent_of(probe)))
+                res = api.post(probe["id"], choice_body(probe))
             self.assertEqual(len(trail_rows(home)), 1)
         self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"))
 
@@ -295,24 +299,25 @@ class TestAuthorityHttp(unittest.TestCase):
             probe = api.open(session=None)
             intent = intent_of(probe)
             results = {
-                "other_choice_intent": api.post(probe["id"], choice_body(probe), headers(intent_of(probe, "decline"))),
-                "other_surface_intent": api.post(probe["id"], choice_body(probe),
-                                                 headers(intent, **{"x-factonio-surface": "desktop"})),
-                "stale_version": api.post(probe["id"], {**choice_body(probe), "version": "2"}, headers(intent)),
-                "extra_field": api.post(probe["id"], {**choice_body(probe), "actor": "owner"}, headers(intent)),
-                "inputs": api.post(probe["id"], {**choice_body(probe), "inputs": {"x": 1}}, headers(intent)),
-                "unknown_choice": api.post(probe["id"], choice_body(probe, "approve"), headers(intent)),
-                "blank_key": api.post(probe["id"], choice_body(probe, key=" "), headers(intent)),
-                "unknown_probe": api.post("d_ffffffffffff", choice_body(probe), headers(intent)),
+                "other_choice_intent": api.post(probe["id"], choice_body(probe, intent=intent_of(probe, "decline"))),
+                "other_surface_intent": api.post(probe["id"], choice_body(probe), surface="mobile"),
+                "prefix_intent": api.post(probe["id"], choice_body(probe, intent=intent[:8])),
+                "stale_version": api.post(probe["id"], {**choice_body(probe), "version": "2"}),
+                "extra_field": api.post(probe["id"], {**choice_body(probe), "actor": "owner"}),
+                "no_intent": api.post(probe["id"], {k: v for k, v in choice_body(probe).items() if k != "intent"}),
+                "inputs": api.post(probe["id"], {**choice_body(probe), "inputs": {"x": 1}}),
+                "unknown_choice": api.post(probe["id"], choice_body(probe, "approve", intent=intent)),
+                "blank_key": api.post(probe["id"], choice_body(probe, key=" ")),
+                "unknown_probe": api.post("d_ffffffffffff", choice_body(probe)),
             }
             self.assertEqual(len(trail_rows(home)), 1)
-            won = api.post(probe["id"], choice_body(probe), headers(intent))
-            lost = api.post(probe["id"], choice_body(probe, "decline", key="key-0002"),
-                            headers(intent_of(probe, "decline")))
-            reused = api.post(probe["id"], choice_body(probe, "decline"), headers(intent_of(probe, "decline")))
+            won = api.post(probe["id"], choice_body(probe))
+            lost = api.post(probe["id"], choice_body(probe, "decline", key="key-0002"))
+            reused = api.post(probe["id"], choice_body(probe, "decline"))
             self.assertEqual([r[0] for r in trail_rows(home)], ["decision_host_probe", "decision_host_choice"])
         codes = {k: (v.status_code, v.json()["detail"]["code"]) for k, v in results.items()}
         self.assertEqual(codes, {"other_choice_intent": (409, "stale_snapshot"), "other_surface_intent": (409, "stale_snapshot"),
+                                 "prefix_intent": (409, "stale_snapshot"), "no_intent": (422, "invalid_request"),
                                  "stale_version": (409, "stale_snapshot"), "extra_field": (422, "invalid_request"),
                                  "inputs": (422, "invalid_request"), "unknown_choice": (422, "invalid_request"),
                                  "blank_key": (422, "invalid_request"), "unknown_probe": (404, "not_found")})
@@ -324,7 +329,8 @@ class TestAuthorityHttp(unittest.TestCase):
         with owner_home() as home:
             probe = dh.open_probe(owner_cli(), driver_session=None,
                                   now=lambda: datetime.now(timezone.utc) - timedelta(hours=1))
-            res = api.post(probe["id"], choice_body(probe), headers("0" * 64))
+            res = api.post(probe["id"], {"version": probe["version"], "choice": "confirm", "inputs": {},
+                                         "idempotency_key": "key-0001", "intent": "0" * 64})
             view = api.get(probe["id"]).json()["request"]
             self.assertEqual(len(trail_rows(home)), 1)
         self.assertEqual((res.status_code, view["state"], view["choices"]), (409, "expired", []))
@@ -333,7 +339,7 @@ class TestAuthorityHttp(unittest.TestCase):
         api, host = _Http(), FakeHost(accept=False)
         with owner_home(host) as home:
             probe = api.open()
-            res = api.post(probe["id"], choice_body(probe), headers(intent_of(probe)))
+            res = api.post(probe["id"], choice_body(probe))
             self.assertEqual(trail_rows(home)[-1], ("decision_host_continuation", "orchestrator"))
         self.assertEqual((res.status_code, res.json()["request"]["continuation"], len(host.calls)),
                          (201, "not_delivered", 1))
@@ -364,8 +370,7 @@ def chat_open(chat: FakeChat, platform: str = "telegram", key: str = "agent:main
 class TestAuthorityChat(unittest.TestCase):
     def _choose_on_sheet(self, api: _Http, probe_id: str) -> Any:
         probe = api.get(probe_id, "mobile").json()["request"]
-        return api.post(probe_id, choice_body(probe, key=f"sheet-{probe_id}"),
-                        headers(intent_of(probe), **{"x-factonio-surface": "mobile"}))
+        return api.post(probe_id, choice_body(probe, key=f"sheet-{probe_id}"), surface="mobile")
 
     def test_authority_chat_probe_posts_one_summary_and_updates_it_in_place_after_the_sheet_choice(self):
         api, host, chat = _Http(), FakeHost(), FakeChat(FakeSummary())
