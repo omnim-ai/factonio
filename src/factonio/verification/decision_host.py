@@ -42,6 +42,10 @@ AUTOMATION_USER_AGENTS: tuple[str, ...] = (
     "undici", "axios/", "httpie", "libwww-perl", "postmanruntime", "okhttp", "headlesschrome", "playwright",
     "puppeteer", "selenium", "webdriver", "electron-fetch", "testclient",
 )
+# The exact values `hermes` and the gateway `setdefault` into their own environment to advertise themselves to their
+# children. In the caller's own environment they say nothing about who launched it; an agent terminal still shows
+# them, and its session keys, on the initial environment of the shell or tool process that ran ``hermes``.
+LAUNCHER_ADVERTISEMENT: Mapping[str, str] = {"AI_AGENT": "hermes-agent", "HERMES_AGENT": "true"}
 OTHER_PAGE_FETCH_SITES: frozenset[str] = frozenset({"cross-site", "same-site"})
 INTENT_PREFIX_CHARS = 8
 
@@ -134,6 +138,13 @@ def env_markers(environs: Iterable[Mapping[str, str]]) -> tuple[str, ...]:
     """The sorted `AGENT_ENV_MARKERS` set non-blank in any of ``environs``."""
     found = {key for env in environs for key in AGENT_ENV_MARKERS if str(env.get(key) or "").strip()}
     return tuple(sorted(found))
+
+
+def caller_environs(own: Mapping[str, str], ancestors: Iterable[Mapping[str, str]]) -> list[Mapping[str, str]]:
+    """The environments `env_markers` reads for one process: its own, less the `LAUNCHER_ADVERTISEMENT` its launcher
+    set on itself, then its ancestors' initial environments unchanged (nearest first)."""
+    mine = {key: value for key, value in own.items() if LAUNCHER_ADVERTISEMENT.get(key) != value}
+    return [mine, *ancestors]
 
 
 def http_markers(user_agent: Optional[str], fetch_site: Optional[str]) -> tuple[str, ...]:

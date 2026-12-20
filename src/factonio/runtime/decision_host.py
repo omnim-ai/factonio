@@ -17,14 +17,14 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config import config as _config
-from ..config.config import ancestor_environs, in_worker_context, parse_environ
+from ..config.config import ancestor_environs, in_worker_context
 from ..summaries import get_plugin_host
 from ..trail import decision_host as store
 from ..verification.decision_host import (
@@ -34,6 +34,7 @@ from ..verification.decision_host import (
     HostFacts,
     Terms,
     Verdict,
+    caller_environs,
     caller_verdict,
     env_markers,
     http_markers,
@@ -87,7 +88,7 @@ def host_facts() -> HostFacts:
     return HostFacts(
         hermes_version=_hermes_version(),
         host_admission=_importable("hermes_cli.dashboard_auth"),
-        process_ancestry=os.access("/proc/self/environ", os.R_OK),
+        process_ancestry=sys.platform.startswith("linux"),
         keyed_injection=callable(getattr(host, "inject_message", None)),
         conversation_messages=callable(getattr(host, "post_message", None)),
     )
@@ -98,14 +99,10 @@ def support() -> dict[str, dict[str, Any]]:
     return support_report(host_facts())
 
 
-def _process_environs() -> list[dict[str, str]]:
-    """The initial environments of this process and its ancestors (``/proc``; the ``os.environ`` edits the
-    ``hermes`` launcher makes to itself do not count)."""
-    try:
-        own = [parse_environ(Path("/proc/self/environ").read_bytes())]
-    except OSError:
-        own = []
-    return own + ancestor_environs()
+def _process_environs() -> list[Mapping[str, str]]:
+    """This process's environment and its ancestors' initial ones (`caller_environs`, over the `ancestor_environs`
+    walk `in_worker_context` already uses)."""
+    return caller_environs(os.environ, ancestor_environs())
 
 
 def cli_caller(*, interactive: bool) -> Caller:

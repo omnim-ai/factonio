@@ -9,8 +9,8 @@ import asyncio
 import base64
 import contextlib
 import hashlib
-import re
 import io
+import re
 import sqlite3
 import sys
 import unittest
@@ -191,6 +191,25 @@ class TestAuthorityCore(unittest.TestCase):
             caller = replace(owner_cli(), automation=markers)
             self.assertEqual(core.caller_verdict(caller, core.support_report(FULL)).code, "automation_origin")
         self.assertEqual(core.env_markers([{"AI_AGENT": "  "}, {"PATH": "/bin"}]), ())
+
+    def test_authority_only_the_launchers_own_advertisement_is_discounted(self):
+        launched = {"PATH": "/bin", "AI_AGENT": "hermes-agent", "HERMES_AGENT": "true"}
+        self.assertEqual(core.env_markers(core.caller_environs(launched, [{"SHELL": "/bin/zsh"}])), ())
+        for own, ancestors in (({**launched, "HERMES_SESSION_ID": "s1"}, []),
+                               ({**launched, "AI_AGENT": "claude-code"}, []),
+                               (launched, [{"AI_AGENT": "hermes-agent", "HERMES_EXEC_ASK": "1"}])):
+            self.assertTrue(core.env_markers(core.caller_environs(own, ancestors)), (own, ancestors))
+
+    def test_authority_cli_caller_reads_the_terminal_that_launched_hermes(self):
+        launched = {"PATH": "/bin", "AI_AGENT": "hermes-agent", "HERMES_AGENT": "true"}
+        with mock.patch.dict(dh.os.environ, launched, clear=True), \
+                mock.patch("factonio.config.config.is_worker_profile", return_value=False):
+            with mock.patch.object(dh, "ancestor_environs", return_value=[{"SHELL": "/bin/zsh"}]):
+                owner = dh.cli_caller(interactive=True)
+            with mock.patch.object(dh, "ancestor_environs", return_value=[{"HERMES_EXEC_ASK": "1"}]):
+                agent = dh.cli_caller(interactive=True)
+        self.assertEqual(owner.automation, ())
+        self.assertEqual(agent.automation, ("HERMES_EXEC_ASK",))
 
     def test_authority_http_and_ui_automation_clients_are_refused(self):
         for ua in ("curl/8.9.1", "python-requests/2.32", "python-httpx/0.28", "Go-http-client/1.1", "testclient",
@@ -420,7 +439,8 @@ class TestAuthorityChat(unittest.TestCase):
         self.assertEqual((page.status_code, bad.status_code), (200, 422))
         self.assertTrue(page.headers["content-type"].startswith("text/html"))
         policy = page.headers["content-security-policy"]
-        script = re.search(r"<script>(.*)</script>", page.text, re.S).group(1)
+        script = page.text.partition("<script>")[2].rpartition("</script>")[0]
+        self.assertTrue(script.strip(), "the sheet carries one inline script")
         digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
         self.assertIn(f"script-src 'sha256-{digest}'", policy)
         self.assertIn("frame-ancestors 'none'", policy)
