@@ -49,7 +49,7 @@ class PlanFacts(NamedTuple):
     policy: Optional[str]  # effective ``plan_approval`` (``None``: the policy store is unreadable)
     defines: tuple[DefineFact, ...]  # canonical Define Cards, oldest first
     spec_digest: Optional[str]  # SHA-256 of the exact `spec.md` bytes (``None``: missing or unreadable)
-    presentable: bool  # the shell can serve the whole public plan text (non-empty, safe, within the read bound)
+    presentable: bool  # the shell can serve the whole public plan text (unclipped, no section withheld whole)
     decisions: tuple[Mapping[str, Any], ...] = ()  # ``plan_decision`` rows in Decision Trail append order
 
 
