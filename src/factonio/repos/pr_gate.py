@@ -35,6 +35,7 @@ from .forge import (
     repo_forge_id,
 )
 from .registry import registered_checkout
+from .gate_verify import with_verify_barrier
 from .gate_query import (
     GRAPHQL_RETRY as GRAPHQL_RETRY, GateQueryError, GraphQLRetryPolicy as GraphQLRetryPolicy,
     PR_GATE_MAX_PAGES as _PR_GATE_MAX_PAGES, PR_GATE_QUERY as PR_GATE_QUERY, as_dict as _as_dict,
@@ -782,20 +783,21 @@ def _inspect_stack_gate(
     """Gate a whole PR stack bottom-to-top in category-major order.
 
     Category order across all PRs: ``conflicts`` (conflicts/drift) -> ``review_threads`` -> ``ci_failed``
-    -> ``human_approval`` -> ``ci_pending`` (lowest pending frontier). ``contiguous_ready_run`` is the
+    -> ``human_approval`` -> ``ci_pending`` (lowest pending frontier); each PR also sits behind its Verify barrier
+    (`with_verify_barrier`). ``contiguous_ready_run`` is the
     longest ready prefix from the root, ``ceiling`` the first PR above it that blocks, and ``ready_to_merge`` is True only when
     every PR in an acyclic stack is ready.
     """
     remote = validate_remote(remote)
     numbers = _validate_stack_numbers(pr_numbers)
 
+    repo_entry = get_repo(repo_spec)
     gates = {
-        n: inspect_pr_gate(
+        n: with_verify_barrier(inspect_pr_gate(
             repo_spec, n, check_trunk_drift=check_trunk_drift, fetch=fetch, remote=remote, record_trail=False,
-        )
+        ), repo_entry)
         for n in numbers
     }
-    repo_entry = get_repo(repo_spec)
     full_repo = str(repo_entry["repo"]) if repo_entry else normalize_repo(repo_spec)[0]
     errors = {n: str(g.get("error") or "gate inspection failed") for n, g in gates.items() if not g.get("ok")}
     if errors:

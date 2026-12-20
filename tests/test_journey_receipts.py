@@ -575,13 +575,13 @@ class TestJourneyReceiptLanding(unittest.TestCase):
             seen.append(head)
             return [{"id": "d_round", "evidence": _journey_receipt()}] if head == other else []
 
-        with mock.patch.object(pv, "_latest_spawn_verify", return_value=(True, {"evidence": {"head_sha": other.upper()}})), \
+        with mock.patch.object(pv, "_spawn_rounds", return_value=(True, [{"evidence": {"head_sha": other.upper()}}])), \
                 mock.patch.object(pv, "latest_mechanical_verify_receipts", side_effect=rows), \
                 mock.patch.object(pv, "verify_state_outcome") as state:
             accepted, outcome = pv.verify_gate("acme/sample", 7, live_head=SHA, allow_patch_continuity=True, cwd=None,
                                                base_branch="main")
         self.assertEqual((seen, accepted, outcome.countersignable), ([SHA, other], None, False))
-        with mock.patch.object(pv, "_latest_spawn_verify", return_value=(True, None)) as spawn, \
+        with mock.patch.object(pv, "_spawn_rounds", return_value=(True, [])) as spawn, \
                 mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[]), \
                 mock.patch.object(pv, "_read_verify_cards", return_value=[]):
             pv.verify_gate("acme/sample", 7, live_head=SHA, allow_patch_continuity=True, cwd=None, base_branch="main")

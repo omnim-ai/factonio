@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -36,6 +36,7 @@ from ..trail import (
 from .deferred_criteria import (
     deferral_ci_status as deferral_ci_status, deferred_kinds as deferred_kinds, superseded_card_ids,
 )
+from .verify_rounds import round_head, round_tier, superseded_round_card_ids
 from .panel_parts.stamps import (
     ARENA_ROLES as _ARENA_ROLES, ARENA_TAG_RE as _ARENA_TAG_RE, BEHAVIOR_TASK_KEYS as _BEHAVIOR_TASK_KEYS,
     card_header_block as _card_header_block, classify_phase, CODE_TASK_KEYS as _CODE_TASK_KEYS,
@@ -488,7 +489,7 @@ def _apply_panel_status(
     elif summary["consensus"] != "pass" or summary.get("merge_allowed") is not True or summary["missing_lane_ids"]:
         out["reason"] = f"Panel {pid} consensus is {summary['consensus']}: {summary.get('reason') or 'not passing'}"
     elif blockers:
-        out["reason"] = blocker_note
+        out.update(reason=blocker_note, panel_passed=True)
     else:
         out.update(verified=True, reason=f"Panel {pid} passed with every expected lane at {sha}.")
 
@@ -581,6 +582,39 @@ def _apply_standard_status(
     out.update(consensus="pending", reason=f"Local verification incomplete: {detail}.")
 
 
+def _standard_lane_ids(ev: Mapping[str, Any]) -> list[str]:
+    return [str(v) for v in (_evidence_id(ev, _CODE_TASK_KEYS), _evidence_id(ev, _BEHAVIOR_TASK_KEYS)) if v is not None]
+
+
+def _local_round_history(
+    lanes: list[dict[str, Any]], *, branch: str, base_branch: str, sha: str, workstream: Optional[str],
+    trail_db: Optional[Path],
+) -> tuple[frozenset[str], list[str]]:
+    """``(Cards of older rostered standard rounds at exactly (branch, base_branch, sha), the newest such round's
+    missing Cards)``: once a newer standard round is rostered there, the older rounds are history and the newest one
+    must be whole (two partial rounds never make a pair). Only a done Card with an explicit verdict is superseded (an
+    active or verdict-less Card still holds); unrostered Cards and an unreadable `trail.db` supersede nothing."""
+    rows = _spawn_verify_rows(workstream, trail_db, include_superseded=False) or []
+    mine = [row for row in rows if row.get("decision") == "spawn_verify" and isinstance(row.get("evidence"), dict)
+            and (row["evidence"].get("branch"), row["evidence"].get("base_branch")) == (branch, base_branch)
+            and round_head(row["evidence"]) == sha]
+    settled = {str(lane["task_id"]) for lane in lanes if lane["status"] == "done" and verdict_bucket(lane["verdict"])}
+    superseded = superseded_round_card_ids(mine, _standard_lane_ids) & settled
+    newest = next((row["evidence"] for row in mine if round_tier(row["evidence"]) == "standard"), None)
+    if not superseded or newest is None:
+        return superseded, []
+    present = {str(lane["task_id"]) for lane in lanes}
+    return superseded, [card for card in _standard_lane_ids(newest) if card not in present]
+
+
+def current_standard_lanes(lanes: Sequence[Mapping[str, Any]]) -> tuple[list[Any], list[Any]]:
+    """``(current standard lanes, their reject / inconclusive blockers)``: the unpaneled lanes not marked
+    ``superseded`` by `local_branch_verification_status`, the one selection local verification and a branch
+    countersign both judge."""
+    standard = [lane for lane in lanes if not lane.get("panel_id") and lane.get("superseded") is not True]
+    return standard, [lane for lane in standard if verdict_bucket(lane.get("verdict")) in ("reject", "inconclusive")]
+
+
 def local_branch_verification_status(
     db_path: Path,
     *,
@@ -601,8 +635,10 @@ def local_branch_verification_status(
     a ``spawn_verify`` row recording passing Mechanical Checks receipt for that exact target and
     ``verify-code`` card stands in for it (``blackbox_mode: mechanical_only``); a missing, malformed,
     mismatched or failing receipt refuses. Any rejecting or inconclusive standard card at that SHA refuses in
-    both modes, except a deferral-only Behavior Check a later passing one supersedes (`superseded_card_ids`): it
-    stays in ``lanes`` but neither blocks nor counts as a card that must pass. Returns ``{verified, mode, consensus,
+    both modes, except a deferral-only Behavior Check a later passing one supersedes (`superseded_card_ids`) and
+    the Cards of an older rostered standard round a newer one replaced at that branch, base and SHA
+    (`_local_round_history`; the newest round's Cards must all be present): they stay in ``lanes`` (marked
+    ``superseded``) but neither block nor count as cards that must pass. Returns ``{verified, mode, consensus,
     reason, panel_id, base_branch, lanes}`` (plus ``blackbox_mode`` for Mechanical Checks only); `kanban.db` is
     opened ``mode=ro`` and never created.
     """
@@ -628,8 +664,16 @@ def local_branch_verification_status(
     superseded = superseded_card_ids([{**lane, "base": lane["_base"], "created_at": task.get("created_at"),
                                        "metadata": parse_json_dict((runs[-1] if runs else {}).get("metadata"))}
                                       for task, runs, lane in matched])
-    standard = [lane for lane in lanes if not lane["panel_id"] and lane["task_id"] not in superseded]
-    blockers = [lane for lane in standard if verdict_bucket(lane["verdict"]) in ("reject", "inconclusive")]
+    replaced, missing = _local_round_history(lanes, branch=branch, base_branch=bases[0], sha=sha,
+                                             workstream=workstream, trail_db=trail_db)
+    superseded = superseded | replaced
+    for lane in lanes:
+        if lane["task_id"] in superseded:
+            lane["superseded"] = True
+    if missing:
+        return {**out, "reason": f"Local verification incomplete: the newest round's card(s) {', '.join(missing)} "
+                "were not found."}
+    standard, blockers = current_standard_lanes(lanes)
     blocker_note = (
         f"{len(blockers)} standard verification card(s) rejected or were inconclusive at this SHA: "
         + ", ".join(str(b["task_id"]) for b in blockers)

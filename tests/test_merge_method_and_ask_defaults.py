@@ -921,7 +921,13 @@ class TestMergePrHardening(unittest.TestCase):
         self.assertEqual((dict(outcome().verdicts), outcome().round_head_sha), ({code: "reject"}, None))
         _spawn_row(verify_code_task_id=code, verify_behavior_task_id="t_gone")
         self.assertFalse(outcome().countersignable, "a missing card")
-        _spawn_row(panel_id="vp_rej001", panel_lanes=self._panel("vp_rej001", {"openai": "reject", "google": "pass"}))
+        lanes = self._panel("vp_rej001", {"openai": "reject", "google": "pass"})
+        _spawn_row(panel_id="vp_rej001", panel_lanes=lanes)
+        self.assertFalse(outcome().countersignable, "the standard tier's newest round is still missing a card")
+        rerun = _verify_card("code"), _verify_card("behavior")
+        for card in rerun:
+            _complete(card, "pass")
+        _spawn_row(verify_code_task_id=rerun[0], verify_behavior_task_id=rerun[1])
         self.assertEqual((outcome().panel_id, outcome().panel_consensus, outcome().failing_card_ids),
                          ("vp_rej001", "reject", []))
 

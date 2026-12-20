@@ -888,7 +888,7 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         _finish(cards["sdk"], "pass", "sdk")
         gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", gh), \
-                mock.patch.object(publish_verify, "_latest_spawn_verify", return_value=(True, older)):
+                mock.patch.object(publish_verify, "_spawn_rounds", return_value=(True, [older])):
             res = merge_pr(REPO, 21, expected_head_sha=SHA)  # a round recorded between the two reads
         self.assertEqual((res["merged"], res["check"], _merges(gh)), (False, "specialist_review", []), res)
         self.assertIn("not the Verify round the built-in checks judged", res["error"])

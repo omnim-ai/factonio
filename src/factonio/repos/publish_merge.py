@@ -46,6 +46,7 @@ from .git_ops import (
 )
 from .absorbed_stack import settle_absorbed_children
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
+from .gate_verify import change_verify_outcome, local_gate, with_verify_barrier
 from .pause_gate import forge_pause_refusal
 from .pr_gate import (
     enqueue_gate_hold,
@@ -83,12 +84,10 @@ from .publish_verify import (
     CardRuns as CardRuns,
     HeadBinding as HeadBinding,
     TaskRuns as TaskRuns,
-    branch_countersign_gate,
     card_header,
     countersign_acceptance as countersign_acceptance,
     exact_head_proof,
     infer_merge_trail_context as infer_merge_trail_context,
-    journey_receipt_refusal,
     local_verification_refusal as local_verification_refusal,
     local_verify_outcome as local_verify_outcome,
     verify_gate,
@@ -616,17 +615,20 @@ def inspect_change_gate(
     actor: str = "orchestrator",
 ) -> dict[str, Any]:
     """The Merge Gate of one Change: a PR / MR number, or (``local`` forge) a branch name gated against the
-    registered default branch. Invalid ids raise ``ValueError`` before any forge call; with ``record_trail`` one
-    ``change_gate`` row is appended."""
+    registered default branch, behind the Verify barrier at its live head (`with_verify_barrier`; a
+    ``verified_head_sha`` lets a proven patch-continuous rebase carry its verdict). Invalid ids raise ``ValueError``
+    before any forge call; with ``record_trail`` one ``change_gate`` row is appended."""
     entry = get_repo(repo_spec)
     forge = repo_forge_id(entry)
     cid = validate_change_id(change_id, forge=forge)
     if forge != "local":
-        return inspect_pr_gate(repo_spec, int(cid), verified_head_sha=verified_head_sha, fetch=fetch,
-                               record_trail=record_trail, workstream=workstream, card_id=card_id, actor=actor)
-    assert entry is not None  # a `local` forge id only resolves from a registered entry
-    gate = inspect_forge_gate(repo_spec, entry, cid, verified_head_sha=verified_head_sha, check_trunk_drift=False,
-                               fetch=False, remote="origin", merge_pinned=bool(verified_head_sha))
+        gate = inspect_pr_gate(repo_spec, int(cid), verified_head_sha=verified_head_sha, fetch=fetch,
+                               record_trail=False)
+    else:
+        assert entry is not None  # a `local` forge id only resolves from a registered entry
+        gate = inspect_forge_gate(repo_spec, entry, cid, verified_head_sha=verified_head_sha, check_trunk_drift=False,
+                                  fetch=False, remote="origin", merge_pinned=bool(verified_head_sha))
+    gate = with_verify_barrier(gate, entry, allow_patch_continuity=bool(verified_head_sha))
     if record_trail:
         record_change_gate(repo_spec, cid, gate, workstream=workstream, card_id=card_id, actor=actor)
     return gate
@@ -637,32 +639,17 @@ def _refusal(res: dict[str, Any], error: str, *, refused: bool = True) -> dict[s
     return res
 
 
-def _local_gate(full_repo: str, branch: str, sha: str, base: Optional[str],
-                workstream: Optional[str]) -> tuple[Optional[str], VerifyOutcome]:
-    """``(countersign id, outcome)`` of a local branch's verification at exactly ``sha`` against ``base``, refused
-    first (no countersign covers it) by a stale journey receipt at ``sha`` (`journey_receipt_refusal`)."""
-    journey = journey_receipt_refusal(full_repo, branch, [sha], base, entry_checkout(get_repo(full_repo)))
-    if journey is not None:
-        return None, VerifyOutcome(journey)
-    return branch_countersign_gate(full_repo, "local", branch, sha, base, workstream, host=None)
-
-
 def _local_refusal(full_repo: str, branch: str, sha: str, base: Optional[str],
                    workstream: Optional[str]) -> Optional[str]:
-    accepted, outcome = _local_gate(full_repo, branch, sha, base, workstream)
+    accepted, outcome = local_gate(full_repo, branch, sha, base, workstream, entry_checkout(get_repo(full_repo)))
     return None if accepted else held_refusal(outcome)
 
 
 def _verify_outcome(
     entry: dict[str, Any], gate: dict[str, Any], sha: str, workstream: Optional[str],
 ) -> tuple[Optional[str], VerifyOutcome]:
-    """``(countersign id, outcome)`` of the Verify state at exactly ``sha``: a local branch's local verification
-    against its base; a merge request's Verify / Panel state, as for a GitHub PR."""
-    full_repo, base = str(entry["repo"]), gate.get("base_branch")
-    if gate.get("forge") == "local":
-        return _local_gate(full_repo, str(gate["change_id"]), sha, base, workstream)
-    return verify_gate(full_repo, int(gate["change_id"]), live_head=sha, allow_patch_continuity=False,
-                       cwd=entry_checkout(entry), base_branch=base)
+    """`change_verify_outcome` of the registered ``entry`` (no patch continuity at landing)."""
+    return change_verify_outcome(entry, {**gate, "repo": entry["repo"]}, sha, workstream)
 
 
 def _authorization_refusal(
