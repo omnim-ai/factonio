@@ -461,16 +461,15 @@ def _entry_problem(path: Path) -> tuple[Optional[str], int]:
     """Why ``path`` is not a regular, non-symlink, readable and writable file (``"missing"``, …), and its size."""
     try:
         st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return f"unreadable ({path.name} is {'a symlink, ' * stat.S_ISLNK(st.st_mode)}not a regular file)", 0
+        if not os.access(path, _RW):
+            os.lstat(path)  # SQLite may have removed it meanwhile: only that ENOENT is absence
+            return f"unreadable (read-only: {path.name} is not readable and writable)", 0
     except FileNotFoundError:
         return "missing", 0
     except OSError as exc:
         return f"unreadable ({exc.strerror or exc})", 0
-    if stat.S_ISLNK(st.st_mode):
-        return f"unreadable ({path.name} is a symlink, not a regular file)", 0
-    if not stat.S_ISREG(st.st_mode):
-        return f"unreadable ({path.name} is not a regular file)", 0
-    if not os.access(path, _RW):  # or SQLite removed it meanwhile
-        return f"unreadable (read-only: {path.name} is not readable and writable)" if os.path.lexists(path) else "missing", 0
     return None, st.st_size
 
 
