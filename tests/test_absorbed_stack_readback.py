@@ -392,3 +392,13 @@ class TestRecordedObjectDecoding(unittest.TestCase):
                 self.assertEqual(parse_json_dict(raw), ordinary)
                 self.assertEqual(readable_handoffs([{"metadata": raw}]), [readable])
         self.assertEqual(readable_handoffs([{}, {"metadata": "[]"}, {"metadata": '{"b": 1}'}]), [{}, None, {"b": 1}])
+
+    def test_the_shared_decoder_keeps_objects_and_decodes_only_json_strings(self) -> None:
+        from factonio.verification.panel import parse_json_object_or_none
+
+        obj: dict[str, Any] = {}
+        self.assertIs(parse_json_object_or_none(obj), obj)
+        self.assertEqual(parse_json_object_or_none(' {"a": [1]} '), {"a": [1]})
+        for raw in (None, "", " ", "null", "[]", '"x"', "7", "nope", b"{}", bytearray(b"{}"), False, 0, [{}]):
+            with self.subTest(raw=raw):
+                self.assertIsNone(parse_json_object_or_none(raw))

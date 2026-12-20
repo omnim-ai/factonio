@@ -367,6 +367,22 @@ def closed_record(conn: sqlite3.Connection, repo: Any, change_id: Any) -> Option
     return None
 
 
+def _read_optional_snapshot(
+    db_path: Optional[Path], read: Callable[[sqlite3.Connection], list[dict[str, Any]]]
+) -> Optional[list[dict[str, Any]]]:
+    """``read`` on one read-only snapshot of `trail.db` (``db_path``, else the default), closed afterwards. Strictly
+    read-only: an absent store yields ``[]`` and is never created; `sqlite3.Error` / `OSError` anywhere (path,
+    open, read) yields ``None`` (unknown: callers fail closed)."""
+    try:
+        path = resolve_db_path(db_path)
+        if not trail_db_exists(path):
+            return []
+        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+            return read(conn)
+    except (sqlite3.Error, OSError):
+        return None
+
+
 _PUBLICATIONS_SQL = (
     "SELECT * FROM decisions WHERE decision IN ('publish_change', 'publish_pr') ORDER BY ts DESC, rowid DESC"
 )
@@ -378,18 +394,14 @@ def active_publications(*, db_path: Optional[Path] = None) -> Optional[list[dict
     ``evidence_readable``: whether its stored evidence is a JSON object (`audit.evidence_object`), read in the same
     snapshot, since the public ``evidence`` reads a malformed or non-object value as an object. Strictly read-only: an
     absent `trail.db` yields ``[]``, an unreadable one ``None`` (callers fail closed)."""
-    try:
-        path = resolve_db_path(db_path)
-        if not trail_db_exists(path):
-            return []
-        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-            stored = conn.execute(_PUBLICATIONS_SQL).fetchall()
-            rows = enrich(conn, stored)
-            for row, raw in zip(rows, stored, strict=True):
-                row["evidence_readable"] = evidence_object(raw["evidence_json"]) is not None
-            return [r for r in rows if r["is_superseded"] is False]
-    except (sqlite3.Error, OSError):
-        return None
+    def active(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        stored = conn.execute(_PUBLICATIONS_SQL).fetchall()
+        rows = enrich(conn, stored)
+        for row, raw in zip(rows, stored, strict=True):
+            row["evidence_readable"] = evidence_object(raw["evidence_json"]) is not None
+        return [r for r in rows if r["is_superseded"] is False]
+
+    return _read_optional_snapshot(db_path, active)
 
 
 def countersign_row(conn: sqlite3.Connection, decision_id: str,
@@ -418,14 +430,8 @@ def find_countersigns(repo: Any, change_id: Any, *, db_path: Optional[Path] = No
     """
     wanted_repo = validate_repo_path(repo)
     wanted_change = validate_change_id(change_id, forge="local" if isinstance(change_id, str) else "github")
-    try:
-        path = resolve_db_path(db_path)
-        if not trail_db_exists(path):
-            return []
-        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-            return _change_rows(conn, _FIND_SQL, (decision,), wanted_repo, wanted_change)
-    except (sqlite3.Error, OSError):
-        return None
+    return _read_optional_snapshot(
+        db_path, lambda conn: _change_rows(conn, _FIND_SQL, (decision,), wanted_repo, wanted_change))
 
 
 _RECEIPT_DECISIONS_SQL = f"decision IN ({','.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)})"
