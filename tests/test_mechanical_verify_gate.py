@@ -37,6 +37,7 @@ from tests._mechanical_verify import (
     _register,
     _register_repo,
     _store,
+    keep_workstream_live, retire_cards,
 )
 from tests._repo_fixtures import SHA as PR_SHA
 from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
@@ -2284,20 +2285,19 @@ class TestSurfaces(unittest.TestCase):
             self.assertEqual(code, 0, out)
             fast = json.loads(out)
             self.assertEqual((fast["mechanical_verify_decision_id"], fast["mechanical_verify"]["reused"]), (receipt_id, True))
-            self.assertEqual((fast["verification_mode"]["diff_mode"], fast["blackbox_mode"]),
-                             ("fast_path", "mechanical_only"))
+            self.assertEqual((fast["verification_mode"]["diff_mode"], fast["blackbox_mode"]), ("fast_path", "mechanical_only"))
             self.assertEqual((fast["spawned_cards"], _task_count()), ([fast["verify_code_task_id"]], 1))
+            keep_workstream_live()  # once its rounds retire
             for flags in (("--has-ui",), ()):
                 with self.subTest(flags=flags):
                     before = _task_count()
                     code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, *flags)
                     full = json.loads(out)
                     self.assertEqual((code, full["mechanical_verify_decision_id"]), (0, receipt_id))
-                    self.assertEqual((full["verification_mode"]["diff_mode"], full["blackbox_mode"]),
-                                     ("full", "full"))
+                    self.assertEqual((full["verification_mode"]["diff_mode"], full["blackbox_mode"]), ("full", "full"))
                     self.assertEqual((len(full["spawned_cards"]), _task_count() - before), (2, 2))
-            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--head-sha", head,
-                               "--no-ui")
+                    retire_cards(full["spawned_cards"])  # the next identical request is a genuine rerun
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--head-sha", head, "--no-ui")
             self.assertEqual(code, 0, out)
             self.assertIn("Verification: diff_mode=fast_path blackbox_mode=mechanical_only", out)
             code, _, err = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, "--no-ui", "--has-ui")

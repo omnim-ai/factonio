@@ -120,3 +120,19 @@ def _register_repo(repo: Path, *, specs: tuple[str, ...] = (), **kw: Any) -> Non
     write_spec(*specs)
     if (repo / ".factonio").is_dir():
         approve_test_repo("acme/svc")
+
+
+def retire_cards(ids: list[str]) -> None:
+    """Archive a round's Cards (an owner retiring it): the next identical Verify request is a genuine rerun."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        assert all([kb.archive_task(conn, i) for i in ids]), ids
+
+
+def keep_workstream_live(workstream: str = WORKSTREAM) -> str:
+    """A Build Card that keeps ``workstream`` live while its retired Verify rounds are archived."""
+    from factonio.orchestrator import spawn_build_card
+
+    return str(spawn_build_card("acme/svc", workstream, "Keep", "Keep the Workstream live.")["task_id"])

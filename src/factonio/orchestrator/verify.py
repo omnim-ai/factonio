@@ -58,6 +58,7 @@ from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan, subscribe_specialists
+from .verify_replay import admission, reused_result, supersede
 
 
 def scrub_mechanical_checks_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -225,8 +226,9 @@ def base_result(ctx: dict[str, Any], rigor: str) -> dict[str, Any]:
 
 
 def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, Any]) -> None:
-    """The round's durable receipt: a Trail that refuses it fails the round (an ordinary round's Cards roll back)."""
-    trail.log_decision(
+    """The round's durable receipt: a Trail that refuses it fails the round (an ordinary round's Cards roll back).
+    Its id is kept as ``ctx["spawn_decision"]`` for the rounds it supersedes."""
+    row = trail.log_decision(
         "spawn_verify",
         workstream=ctx["workstream"],
         repo_slug=ctx["slug"],
@@ -236,9 +238,13 @@ def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, An
         evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("mv_evidence", {}),
                   "harness_present": ctx["harness_present"],
                   **({} if ctx["acceptance_path"] is None else {"acceptance_contract": True}),
+                  **({"review_base": ctx["review_base"]} if ctx.get("review_base") else {}),
+                  **({"supersedes": ctx["supersedes"]} if ctx.get("supersedes") else {}),
+                  **({"verification_mode": ctx["verification_mode"]} if ctx.get("verification_mode") else {}),
                   **unit_field(ctx.get("unit"))},
         result="spawned",
     )
+    ctx["spawn_decision"] = row.get("id") if isinstance(row, Mapping) else None
 
 
 LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id")
@@ -581,10 +587,30 @@ def spawn_verification_pair(
                          unit=clean_unit, mode=mode)
     ctx["resume_of"], ctx["resume_nonce"] = resume_of, uuid.uuid4().hex[:12]
     ctx["resume_decision"] = resume_decision_id(workstream, resume_of) if resume_of is not None else None
-    plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
+    ctx["review_base"] = local["base_branch"] if local is not None else gate.get("base_branch")
+    plan = specialist_plan(ctx, reviewers, ctx["review_base"])
     with board_lock(board):
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
         require_linked_documents(ctx, behavior=receipt is None)
-        if panel is not None:
-            return mv_spawned(spawn_panel_verify(ctx, panel, mode, plan), gate)
-        return mv_spawned(spawn_standard_verify(ctx, mode, receipt, plan), gate)
+        return admit_round(ctx, gate, panel, mode, receipt, plan)
+
+
+def admit_round(ctx: dict[str, Any], gate: dict[str, Any], panel: Optional[dict[str, Any]],
+                mode: Optional[dict[str, Any]], receipt: Optional[dict[str, Any]], plan: Optional[dict[str, Any]]
+                ) -> dict[str, Any]:
+    """Under the board spawn lock: replay the governing round of this request (`verify_replay.admission`), refuse a
+    conflicting one, or create the round, then archive the queued rounds it supersedes."""
+    admit = admission(ctx, panel, receipt, plan)
+    if admit["action"] == "refuse":
+        raise ValueError(admit["reason"])
+    if admit["action"] == "reuse":
+        preflight_card_creation(ctx["workstream"], ctx["board"])  # a paused or closed Workstream replays nothing
+        base = {**base_result(ctx, "standard"), **mode_result(mode)}  # a legacy row recorded no mode
+        reused = reused_result(ctx, base, admit["round"])
+        original = reused.get("mechanical_verify_decision_id")
+        return {**mv_spawned(reused, gate), **({"mechanical_verify_decision_id": original} if original else {})}
+    ctx["supersedes"], ctx["verification_mode"] = [r["decision_id"] for r in admit["supersede"]], mode
+    res = spawn_panel_verify(ctx, panel, mode, plan) if panel is not None else spawn_standard_verify(ctx, mode, receipt, plan)
+    if admit["supersede"]:
+        res["superseded_cards"] = supersede(ctx, admit["supersede"], ctx.get("spawn_decision"))
+    return mv_spawned(res, gate)

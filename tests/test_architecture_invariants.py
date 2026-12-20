@@ -1379,7 +1379,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "status_watchdog_finding", "workstream_card_attention"),
     **_domain("orchestrator", "define_executable_tests", "define_use_cases", "direct_build_spec", "journey_receipts",
               "mechanical_verify_gate",
-              "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel",
+              "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_round_replay",
               "workstream_modes", "workstream_done", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge", "intervention_resume_environment",
               "archived_workstream_creation", "archived_workstream_admission",
