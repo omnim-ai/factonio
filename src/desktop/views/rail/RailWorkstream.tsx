@@ -2,6 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { Disclosure } from '../../api/host'
 import { useState } from '../../api/runtime'
 import { Badge, TONE_GLYPH, pausedGlyph } from '../../components/Badge'
+import { useServedGates } from '../../components/CiEvidence'
 import { DoneSection, isDone, splitDone } from '../../components/DoneSection'
 import type { InboxItemV2, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ScreenQuery } from '../../components/ScreenState'
@@ -139,6 +140,7 @@ function Body(p: SectionProps) {
   const visible = doneShown ? p.ws.units : p.ws.units.filter(u => !isDone(u))
   const anyOpen = framing !== null || visible.some(u => unitOpen(p.open, p.ws.workstream, u))
   const { query, paused } = useWorkstreamDetail(p.ctx, p.ws.workstream, anyOpen)
+  useServedGates(p.ctx, p.ws.workstream, query.data?.units)
   const deps = useDeps(p.ws, key => { if (!doneShown) openDoneAt(p, key) })
   const listIds = { rest: domId('wu', p.ws.workstream), done: domId('wud', p.ws.workstream) }
   const plannedId = domId('wp', p.ws.workstream)

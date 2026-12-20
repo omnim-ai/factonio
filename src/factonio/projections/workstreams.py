@@ -47,7 +47,7 @@ from ..metrics.workstream_summary import (
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..trail import receipt_history_from_trail
-from . import actions as actions, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, store, taxonomy
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, retry_limit, specialists, store, taxonomy
 from . import unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
@@ -481,7 +481,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
-    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items}
+    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "retry": items, "ci_freshness": ci_freshness.index(unit_rows, facts)}
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:

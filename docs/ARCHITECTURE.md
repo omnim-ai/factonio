@@ -202,6 +202,11 @@ contract: every label, state, eligibility and change notification a `/v2` client
   slice of the memoized detail (keyed by each
   [Workstream](https://factonio.omnim.ai/docs/reference/glossary/#term-workstream)'s watermark version), so list and
   detail always agree.
+- `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
+  both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
+  view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
+  Age and eligibility come from `trail.gate_snapshot_ttl_s`, the refresher's own policy. It is display only, never a
+  gate verdict, landing or refresh.
 - `workstream_pause.py` serves `paused` on both reads, `null` when the pause state cannot be established. It is read
   per request, outside every memo. The list reads only its page's rows, in one batch (`orchestrator.listed_paused`).
   After owner status's store checks, one chunked Trail query and one hold Card query feed
@@ -271,7 +276,13 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
   The only other writes are explicit owner controls: `POST /v2/trail/decisions`, `PATCH /repos/{slug}`,
   `POST /repos/{slug}/harness/audit`, `POST /workstreams/{ws}/archive`, `POST /workstreams/{ws}/done` (Mark Done,
   offered only while the served status is not `done` and `GET /status` advertises `workstream_done`, eligibility
-  decided by the server) and `POST /v2/refresh`. `api/locks.ts` keeps one context-wide single-flight lock and the last
+  decided by the server) and `POST /v2/refresh`. `api/ciRefresh.ts` is the one visible-only CI refresh seam. An
+  expanded rail Unit and an open Inspector share one schedule per plugin context and Workstream. It wakes at the
+  served `refresh_at_ms`, posts the Workstream-scoped refresh under the 60 s throttle of `api/v2.ts` and re-reads
+  while evidence stays due. Deadlines only schedule: a rejected request qualifies the observations it was about (by
+  Unit, Change, revision and observation) until a newer one replaces them, and a 202 is never an observation. A hidden
+  document, the last subscriber leaving or disposal stops it. It also picks the one
+  pane that announces a Change's CI evidence. `api/locks.ts` keeps one context-wide single-flight lock and the last
   server refusal per target and mutation kind, so a row remounted by the refetch a `409` triggers keeps both.
 - The rail's open/closed choices are one status-keyed `ctx.storage` override store (`rail.disclosure`,
   `api/host.ts` `useDisclosure`): an override applies only while the served status it was made at holds.

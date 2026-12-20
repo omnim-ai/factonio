@@ -1,6 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, KeyboardEvent, RefObject } from 'react'
-import { actionExecutorFor, actionId } from '../api/actions'
+import { actionId, useActionExecutor } from '../api/actions'
 import { useFocusWhen } from '../api/host'
 import type { InputValues } from '../api/actions'
 import { useEffect, useQueryClient, useState } from '../api/runtime'
@@ -29,9 +29,7 @@ function useActionRun(ctx: PluginContext, action: ActionV2, onDone?: (result: un
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<V2ClientError | null>(null)
   const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
-  const executor = actionExecutorFor(ctx)
-  const [, setVersion] = useState(0)
-  useEffect(() => executor.subscribe(() => setVersion(v => v + 1)), [executor])
+  const executor = useActionExecutor(ctx)
   const run = async (values: InputValues): Promise<boolean> => {
     setBusy(true)
     setError(null)
@@ -105,13 +103,18 @@ function DisabledAction({ action, compact, name, focus }: Omit<Shared, 'ctx'>) {
   </div>
 }
 
+/** What a plain action reads while its request is outstanding, where it differs from its label. */
+const BUSY_LABEL: Readonly<Partial<Record<string, string>>> = { refresh_gate: 'Refreshing gate\u2026' }
+
 function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help }: Shared) {
   const r = useActionRun(ctx, action, onDone)
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   const helpId = help ? domId(action, 'help') : undefined
+  // While outstanding it stays focusable (aria-disabled, not disabled) and ignores further activation.
   return <div className="fc2-act" data-kind={action.kind} data-confirmation="none" data-density={density(compact)}>
-    <button key="b" ref={ref} type="button" className={btn(compact)} data-action="run" title={help ? undefined : action.consequence_label} aria-label={name} aria-describedby={helpId} disabled={r.busy} aria-busy={r.busy ? 'true' : 'false'} onClick={() => { void r.run({}) }}>
-      {marked(action.label)}
+    <button key="b" ref={ref} type="button" className={btn(compact)} data-action="run" title={help ? undefined : action.consequence_label} aria-label={name} aria-describedby={helpId}
+      aria-disabled={r.busy ? 'true' : undefined} aria-busy={r.busy ? 'true' : 'false'} onClick={() => { if (!r.busy) void r.run({}) }}>
+      {r.busy ? BUSY_LABEL[action.kind] ?? marked(action.label) : marked(action.label)}
     </button>
     {help || explain === true ? <p key="c" id={helpId} className="fc2-help" data-part="consequence">{marked(action.consequence_label)}</p> : null}
     <ErrorLine key="e" error={r.error} />

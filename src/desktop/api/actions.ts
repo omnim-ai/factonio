@@ -4,7 +4,7 @@
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
 import type { ActionV2 } from '../types/api.generated'
 import { PendingLocks } from './locks'
-import { host } from './runtime'
+import { host, useEffect, useState } from './runtime'
 import { V2_KEY, parseV2Error } from './v2'
 import type { V2ClientError } from './v2'
 
@@ -84,12 +84,19 @@ export function refreshStale(client: Pick<QueryClient, 'invalidateQueries'> | nu
 
 export class ActionExecutor {
   private readonly inflight = new PendingLocks()
+  /** The in-flight actions by `actionId`, for surfaces that show what is outstanding beside the control. */
+  private readonly running = new Map<string, ActionV2>()
   private readonly attempts = new Map<string, { sig: string; key: string }>()
 
   constructor(private readonly ctx: Pick<PluginContext, 'rest'>, private readonly makeKey: () => string = newIdempotencyKey) {}
 
   busy(action: ActionV2): boolean {
     return this.inflight.has(actionId(action))
+  }
+
+  /** The actions now in flight (whichever surface started them). */
+  outstanding(): ActionV2[] {
+    return [...this.running.values()]
   }
 
   /** Called whenever any action of this executor starts or settles, so a remounted control re-renders. */
@@ -113,7 +120,9 @@ export class ActionExecutor {
     const first = Object.values(fields)[0]
     if (first !== undefined) return { ok: false, error: { status: null, code: 'invalid_request', message: first }, fields }
     const id = actionId(action)
-    if (!this.inflight.claim(id)) return { ok: false, skipped: true }
+    if (this.inflight.has(id)) return { ok: false, skipped: true }
+    this.running.set(id, action)
+    this.inflight.claim(id)
     const base = actionBody(action, values, null)
     const key = action.accepts_idempotency_key === true ? this.keyFor(id, JSON.stringify(base)) : null
     try {
@@ -127,6 +136,7 @@ export class ActionExecutor {
       if (refreshesOnStale(action, error)) refreshStale(client, error.message)
       return { ok: false, error }
     } finally {
+      this.running.delete(id)
       this.inflight.release(id)
     }
   }
@@ -142,4 +152,12 @@ export function actionExecutorFor(ctx: Pick<PluginContext, 'rest'>): ActionExecu
     executors.set(ctx, ex)
   }
   return ex
+}
+
+/** This context's executor; the caller re-renders whenever any of its actions starts or settles. */
+export function useActionExecutor(ctx: Pick<PluginContext, 'rest'>): ActionExecutor {
+  const executor = actionExecutorFor(ctx)
+  const [, setVersion] = useState(0)
+  useEffect(() => executor.subscribe(() => setVersion(v => v + 1)), [executor])
+  return executor
 }
