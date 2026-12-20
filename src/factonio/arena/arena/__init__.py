@@ -21,7 +21,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-from ...config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, kanban_spawn_lock, single_line, spec_file_path
+from ...config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, kanban_spawn_lock, single_line
+from ...config.config.approved_spec import spec_link
 from ...foundation.store_kanban import (
     auto_subscribe_task,
     create_workstream_task,
@@ -147,7 +148,7 @@ def _commit_arena_spawn(
     repo = spec["repo"]
     judge = spec["judge"]
     repo_path = str(repo["path"])
-    canonical_spec = spec_file_path(workstream)
+    canonical_spec = spec_link(workstream, manifest_extra.get("plan_line", ""))  # plan ask: the approved snapshot
     for cand in candidates:
         body = candidate_body(
             target=canon_target,

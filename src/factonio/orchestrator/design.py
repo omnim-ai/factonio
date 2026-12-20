@@ -10,8 +10,8 @@ from ..config.config import (
     design_dir_path,
     kanban_spawn_lock,
     resolve_design_provider,
-    spec_file_path,
 )
+from ..config.config.approved_spec import spec_link
 from ..foundation.store_kanban import (
     create_workstream_task,
     find_idempotent_task,
@@ -79,7 +79,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
     repo_path = str(repo["path"])
-    spec_path = spec_file_path(workstream)
+    spec_path = spec_link(workstream, plan_line)  # plan ask: the approved snapshot, never the mutable spec.md
     design_dir = design_dir_path(workstream)
     design_info = resolve_design_provider(repo_slug=slug, override=provider)
 

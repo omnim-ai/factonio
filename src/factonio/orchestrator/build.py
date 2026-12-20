@@ -14,8 +14,8 @@ from ..config.config import (
     kanban_spawn_lock,
     resolve_publish_policy,
     resolve_repo_max_retries,
-    spec_file_path,
 )
+from ..config.config.approved_spec import spec_link
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..foundation.store_kanban import (
     create_workstream_task,
@@ -294,7 +294,7 @@ def spawn_build_locked(
     full_repo = str(repo["repo"])
     repo_path = str(repo["path"])
     project_slug = str(repo.get("project_slug") or slug)
-    spec_path = spec_file_path(workstream)
+    spec_path = spec_link(workstream, plan_line)  # plan ask: the approved snapshot, never the mutable spec.md
     design_dir = has_design_artifacts(workstream)
     model_info = phase_model_kwargs("build", slug)
     publish_policy = resolve_publish_policy(repo=repo)
@@ -410,7 +410,7 @@ def spawn_build_locked(
             "worktrees_excluded": worktrees_excluded,
             **unit_field(clean_unit),
             **overrides,
-            **_plan_evidence(plan_line),
+            **({} if replay else _plan_evidence(plan_line)),  # a replay binds nothing new: the Card keeps its own
         },
         result="spawned",
     )

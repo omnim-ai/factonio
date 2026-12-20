@@ -16,6 +16,8 @@ import json
 import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
+from ..foundation.vocabulary import parse_stamp as parse_stamp, stamp_line as stamp_line
+
 PLAN_DECISION = "plan_decision"
 PLAN_REVISION_DECISION = "spawn_plan_revision"
 CHOICES: tuple[str, ...] = ("approve", "request_changes", "hold")
@@ -25,7 +27,6 @@ FEEDBACK_MAX = 4000
 REQUEST_KEY_HEX = 20
 REVISION_KEY_PREFIX = "plan-revision:"
 DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-_STAMP_RE = re.compile(r"^- Plan approval: `(?P<id>[^`\s]+)` \(spec sha256 `(?P<digest>[0-9a-f]{64})`\)$", re.MULTILINE)
 CHOICE_LABELS: dict[str, str] = {"approve": "Approve plan", "request_changes": "Request changes", "hold": "Hold"}
 CHOICE_RESULTS: dict[str, str] = {"approve": "approved", "request_changes": "changes_requested", "hold": "held"}
 OWNER_SURFACES = ("the Desktop Needs you review (Approve plan, Request changes or Hold), backed by the Dashboard's "
@@ -179,17 +180,6 @@ def refusal(facts: PlanFacts, view: Optional[Mapping[str, Any]], work: str) -> s
                        "are fine: they show as placeholders), then the owner reviews it",
     }[state]
     return f"{head}: {nxt}. Silence is not approval; nothing was created and no Retry was spent."
-
-
-def stamp_line(stamp: tuple[str, str]) -> str:
-    """The ``- Plan approval:`` header line admitted Design and Build Cards carry."""
-    return f"- Plan approval: `{stamp[0]}` (spec sha256 `{stamp[1]}`)\n"
-
-
-def parse_stamp(body: Any) -> Optional[tuple[str, str]]:
-    """The one ``(decision id, digest)`` stamp of a Card body; ``None`` when it has none or more than one."""
-    matches = list(_STAMP_RE.finditer(body)) if isinstance(body, str) else []
-    return (matches[0]["id"], matches[0]["digest"]) if len(matches) == 1 else None
 
 
 def clean_feedback(value: Any) -> str:

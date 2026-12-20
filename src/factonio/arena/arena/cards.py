@@ -5,7 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional
 
-from ...config.config import PLUGIN_ID, WORKER_PROFILE, design_dir_path, holdout_dir_path, spec_file_path
+from ...config.config import PLUGIN_ID, WORKER_PROFILE, design_dir_path, holdout_dir_path
+from ...config.config.approved_spec import spec_link
 from ...foundation.store_kanban import auto_subscribe_task, create_workstream_task
 from ...foundation.validators import SLUG_RE, stamp_token
 
@@ -189,7 +190,7 @@ def create_judge_card(
     board: Optional[str],
     plan_line: str = "",
 ) -> str:
-    canonical_spec = spec_file_path(workstream)
+    canonical_spec = spec_link(workstream, plan_line)  # plan ask: the approved snapshot (Design judge)
     body = _judge_body(
         target=target,
         arena_id=arena_id,

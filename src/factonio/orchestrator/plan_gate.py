@@ -4,7 +4,8 @@ Card creation point and of generic ``kanban_create`` Build / Design work.
 Every decision is `metrics.plan_review`'s; this module gathers the facts (`metrics.plan_facts.load_one` over the board,
 the Decision Trail, the strict policy and the confined `spec.md` read). The gate runs before a producer's first side
 effect and again at `foundation.store_kanban.create_workstream_task` (registered after the pause gate), where the Card
-must carry the ``- Plan approval:`` stamp of the current approval: queued work never receives a silently substituted
+must carry the ``- Plan approval:`` stamp of the current approval and link the content-addressed snapshot of the
+approved bytes, written once there (`config.config.approved_spec`): queued work never receives a silently substituted
 plan. The owner's write is `orchestrator.plan_decision`.
 """
 
@@ -14,7 +15,8 @@ import re
 import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
-from ..config.config import list_repos, read_plugin_settings_strict, registered_entry
+from ..config.config import list_repos, read_plugin_settings_strict, registered_entry, spec_file_path
+from ..config.config.approved_spec import snapshot_approved_spec
 from ..config.config.plan import PlanPolicyUnavailable, resolve_plan_approval
 from ..foundation.store_kanban import StateUnknown, open_board_ro
 from ..foundation.validators import validate_workstream_slug
@@ -120,15 +122,28 @@ def plan_card_refusal(conn: Any, workstream: str, card: Mapping[str, Any]) -> Op
     without the approved current revision, or without exactly its ``- Plan approval:`` stamp."""
     if card_phase(dict(card)) not in GATED_PHASES:
         return None
-    facts, _, _ = read_plan(workstream, conn)
+    facts, _, text = read_plan(workstream, conn)
     if _policy(_work_repo(facts, card.get("body"))) == "auto":
         return None
     verdict = admission(facts, work="Design" if card_phase(dict(card)) == "design" else "Build")
     if not verdict.allowed:
         return verdict.refusal
-    if parse_stamp(card.get("body")) != verdict.stamp:
+    if verdict.stamp is None or parse_stamp(card.get("body")) != verdict.stamp:
         return (f"the Card does not carry the current plan approval of workstream {workstream!r}: create it through "
                 "factonio_spawn_build / factonio_spawn_design, which stamp the approved revision")
+    return _approved_input_refusal(workstream, verdict.stamp[1], text, card.get("body"))
+
+
+def _approved_input_refusal(workstream: str, digest: str, text: Optional[str], body: Any) -> Optional[str]:
+    """Admitted work reads only the approved bytes: the Card may not link the mutable `spec.md`, and the approved
+    snapshot its `spec_link` names is written once from this very read and verified (a tampered one refuses)."""
+    if f"`{spec_file_path(workstream)}`" in str(body or ""):
+        return (f"the Card links the mutable spec.md of workstream {workstream!r}, not its approved Specification "
+                "snapshot: create it through factonio_spawn_build / factonio_spawn_design")
+    try:
+        snapshot_approved_spec(workstream, digest, (text or "").encode("utf-8"))
+    except (OSError, ValueError) as exc:
+        return str(exc)
     return None
 
 

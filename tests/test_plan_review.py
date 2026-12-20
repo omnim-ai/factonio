@@ -432,6 +432,137 @@ class TestPlanGate(unittest.TestCase):
             self.assertIsNone(plan_gate.generic_create_refusal({"title": "[build] x", "skills": ["other"]}, None))
 
 
+_LINK_RE = __import__("re").compile(r"^- Spec(?:ification)?: `([^`]+)`$", __import__("re").MULTILINE)
+_MODELS = {"candidate_models": ["openai/gpt-5", "anthropic/claude-x"], "judge_model": "google/gemini-x"}
+
+
+def _linked_spec(body: str) -> Path:
+    [link] = set(_LINK_RE.findall(body))
+    return Path(link)
+
+
+class TestApprovedSpecification(unittest.TestCase):
+    """Queued admitted work reads the exact approved bytes, never a later edit of the canonical `spec.md` (#472)."""
+
+    def _queue_every_kind(self, ws: str) -> list[tuple[str, str]]:
+        from factonio.arena.arena import evaluate_arena, spawn_arena
+        from factonio.orchestrator import spawn_design_card
+
+        cards = [("build", _build(ws)["task_id"]), ("design", spawn_design_card("acme/sample", ws, title="UI")["task_id"])]
+        judged = spawn_arena("acme/sample", ws, "UI", target="design", **_MODELS)
+        for cid in judged["candidate_task_ids"]:
+            _complete(cid)
+        cards.append(("arena_design_judge", judged["judge_task_id"]))
+        deferred = spawn_arena("acme/sample", ws, "Second UI", target="design", auto_judge=False, **_MODELS)
+        cards += [("arena_design_candidate", cid) for cid in deferred["candidate_task_ids"]]
+        later = spawn_arena("acme/sample", ws, "Third UI", target="design", auto_judge=False, **_MODELS)
+        for cid in later["candidate_task_ids"]:
+            _complete(cid)
+        judge = evaluate_arena(arena_id=later["arena_id"], spawn_judge=True, judge_model="google/gemini-x")
+        self.assertTrue(judge["spawned_judge"], judge)
+        cards.append(("arena_deferred_judge", judge["judge"]["task_id"]))
+        return cards
+
+    def test_queued_work_of_every_kind_reads_the_approved_bytes_after_a_spec_edit(self):
+        from factonio.config.config import spec_file_path
+        from factonio.orchestrator.plan_decision import record_plan_decision
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            record_plan_decision(_pins(ws, "approve"))
+            cards = self._queue_every_kind(ws)
+            self.assertEqual({k for k, _ in cards}, {"build", "design", "arena_design_judge", "arena_design_candidate",
+                                                    "arena_deferred_judge"})
+            path = spec_file_path(ws)
+            path.write_text(SPEC + "\n## New unreviewed scope\n- Replace the schema.\n", encoding="utf-8")
+            self.assertEqual(_view(ws)["state"], "pending")
+            for kind, card_id in cards:
+                with connect_closing() as conn:
+                    self.assertIsNotNone(kb.claim_task(conn, card_id), kind)
+                body = _task(card_id).body
+                link = _linked_spec(body)
+                self.assertEqual((link.parent.name, link.name), ("approved", f"{DIGEST}.md"), kind)
+                self.assertEqual(link.read_bytes(), SPEC.encode(), kind)
+                self.assertEqual(core.parse_stamp(body)[1], hashlib.sha256(link.read_bytes()).hexdigest(), kind)
+                self.assertNotIn(f"`{path}`", body, kind)
+                self.assertFalse(os.access(link, os.W_OK) and link.stat().st_mode & 0o222, kind)
+
+    def test_a_tampered_missing_or_symlinked_snapshot_refuses_and_never_falls_back_to_spec_md(self):
+        from factonio.arena.arena import spawn_arena
+        from factonio.config.config import kanban_spawn_lock, spec_file_path
+        from factonio.config.config.approved_spec import approved_spec_valid
+        from factonio.foundation.store_kanban import (CardCreationRefused, create_workstream_task, open_board,
+                                                      resolve_kanban_db_path)
+        from factonio.orchestrator import spawn_design_card
+        from factonio.orchestrator.plan_decision import record_plan_decision
+
+        with _owner_home() as home:
+            ws = _defined()["workstream"]
+            out = record_plan_decision(_pins(ws, "approve"))
+            queued = _task(_build(ws)["task_id"]).body
+            snapshot = _linked_spec(queued)
+            self.assertTrue(approved_spec_valid(ws, DIGEST))
+            before = _task_count()
+            producers = (lambda: _build(ws, unit="migrate"), lambda: spawn_design_card("acme/sample", ws, title="UI"),
+                         lambda: spawn_arena("acme/sample", ws, "UI", target="design", **_MODELS))
+            os.chmod(snapshot, 0o644)
+            snapshot.write_text(SPEC + "- tampered\n", encoding="utf-8")
+            self.assertFalse(approved_spec_valid(ws, DIGEST))
+            for produce in producers:
+                with self.assertRaisesRegex(ValueError, "does not match its approved digest"):
+                    produce()
+            target = home / "elsewhere.md"
+            target.write_text(SPEC, encoding="utf-8")
+            snapshot.unlink()
+            snapshot.symlink_to(target)
+            self.assertFalse(approved_spec_valid(ws, DIGEST))
+            with self.assertRaisesRegex(ValueError, "does not match its approved digest"):
+                _build(ws, unit="migrate")
+            self.assertEqual(_task_count(), before)
+            snapshot.unlink()  # missing: the queued Card still names only the approved snapshot, never spec.md
+            self.assertNotIn(f"`{spec_file_path(ws)}`", queued)
+            self.assertEqual(_linked_spec(queued), snapshot)
+            self.assertFalse(snapshot.exists())
+            with kanban_spawn_lock(resolve_kanban_db_path(None)), open_board(None) as conn:
+                with self.assertRaisesRegex(CardCreationRefused, "links the mutable spec.md"):
+                    create_workstream_task(conn, title="[build] sneaky", assignee="factonio", created_by="factonio",
+                                           body=core.stamp_line((out["decision_id"], DIGEST))
+                                           + f"- Specification: `{spec_file_path(ws)}`\n",
+                                           workstream=ws, skills=["factonio:build"])
+            self.assertTrue(_build(ws, unit="migrate")["ok"])  # the next admission rewrites the exact bytes once
+            self.assertEqual(snapshot.read_bytes(), SPEC.encode())
+
+    def test_plan_auto_links_the_canonical_spec_and_writes_no_snapshot(self):
+        from factonio.config.config import run_data_dir, spec_file_path
+
+        with _owner_home(policy=None):
+            ws = _defined()["workstream"]
+            body = _task(_build(ws)["task_id"]).body
+            self.assertEqual(_linked_spec(body), spec_file_path(ws))
+            self.assertFalse((run_data_dir(ws) / "approved").exists())
+
+    def test_an_idempotent_build_replay_keeps_the_cards_original_plan_binding(self):
+        from factonio.config.config import spec_file_path
+        from factonio.orchestrator.plan_decision import record_plan_decision
+        from factonio.trail import query_decisions
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            first = record_plan_decision(_pins(ws, "approve"))
+            card = _build(ws, idempotency_key="unit-k")["task_id"]
+            spec_file_path(ws).write_text(SPEC + "\n2. backfill\n", encoding="utf-8")
+            second = record_plan_decision(_pins(ws, "approve"))
+            self.assertNotEqual(first["decision_id"], second["decision_id"])
+            self.assertEqual(_build(ws, idempotency_key="unit-k")["task_id"], card)
+            rows = [r for r in query_decisions(workstream=ws) if r["decision"] == "spawn_build" and r["card_id"] == card]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(sorted((r["evidence"].get("plan_decision_id") or "") for r in rows), ["", first["decision_id"]])
+            self.assertEqual({r["evidence"].get("spec_digest") for r in rows}, {DIGEST, None})
+            self.assertEqual(core.parse_stamp(_task(card).body), (first["decision_id"], DIGEST))
+
+
 class TestPlanDecision(unittest.TestCase):
     def test_hold_then_request_changes_dispatches_one_revision_with_feedback_and_keeps_work_gated(self):
         from factonio.orchestrator.plan_decision import PlanDecisionConflict, record_plan_decision

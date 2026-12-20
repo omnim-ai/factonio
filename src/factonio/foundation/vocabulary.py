@@ -858,3 +858,20 @@ class StateUnknown(Exception):
     def __init__(self, message: str, workstream: Optional[str] = None) -> None:
         super().__init__(message if message.startswith("state_unknown") else f"state_unknown: {message}")
         self.workstream = workstream
+
+
+# --- the owner's plan approval stamp (#472) -------------------------------------------------------------------------
+
+_PLAN_STAMP_RE = re.compile(r"^- Plan approval: `(?P<id>[^`\s]+)` \(spec sha256 `(?P<digest>[0-9a-f]{64})`\)$",
+                            re.MULTILINE)
+
+
+def stamp_line(stamp: tuple[str, str]) -> str:
+    """The ``- Plan approval:`` header line admitted Design and Build Cards carry."""
+    return f"- Plan approval: `{stamp[0]}` (spec sha256 `{stamp[1]}`)\n"
+
+
+def parse_stamp(body: Any) -> Optional[tuple[str, str]]:
+    """The one ``(decision id, digest)`` stamp of a Card body; ``None`` when it has none or more than one."""
+    matches = list(_PLAN_STAMP_RE.finditer(body)) if isinstance(body, str) else []
+    return (matches[0]["id"], matches[0]["digest"]) if len(matches) == 1 else None
