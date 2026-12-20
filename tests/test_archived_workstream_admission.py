@@ -150,6 +150,46 @@ class TestArchivedWorkstreamRefusesEverySurface(unittest.TestCase):
                     self.assert_refused(run(), before, name != "build")
             self.assertEqual(_open_holds(), [])
 
+    def test_the_locked_creation_boundary_refuses_a_pause_hold_of_an_archived_workstream(self):
+        """The pause exemption is not an archive exemption: the owner's own (replacement) hold Card, created under the
+        board lock, refuses once the Workstream is archived, leaving every Card and Trail row as it was."""
+        from factonio.foundation.store_kanban import open_board, owner_action
+        from factonio.orchestrator.pause import board_lock, ensure_hold
+        from factonio.orchestrator.pause_owner import WorkstreamArchived
+
+        with _started():
+            pause = _cli("pause", WS)
+            self.assertTrue(pause["ok"], pause)
+            with board_lock(None), open_board(None) as conn, owner_action(WS, pause["decision_id"]):
+                self.assertEqual(ensure_hold(conn, WS, pause["decision_id"]), _open_holds()[0])  # not archived: kept
+            archived = _cli("archive", WS)
+            self.assertEqual((archived["rc"], archived["ok"]), (0, True), archived)
+            before = _snapshot()
+            for attempt in (1, 2):
+                with self.subTest(attempt=attempt), board_lock(None), open_board(None) as conn, \
+                        owner_action(WS, pause["decision_id"]), self.assertRaises(WorkstreamArchived):
+                    ensure_hold(conn, WS, pause["decision_id"])
+            self.assertEqual(_snapshot(), before)
+            self.assertEqual(_open_holds(), [])
+
+    def test_a_paused_workstream_still_gets_a_replacement_hold(self):
+        """Not archived: a closed hold of a running pause is replaced under the lock, as before."""
+        from hermes_cli import kanban_db as kb
+
+        from factonio.foundation.store_kanban import open_board, owner_action
+        from factonio.orchestrator.pause import board_lock, ensure_hold
+
+        with _started():
+            pause = _cli("pause", WS)
+            self.assertTrue(pause["ok"], pause)
+            [first] = _open_holds()
+            with _board() as conn:
+                kb.archive_task(conn, first)
+            with board_lock(None), open_board(None) as conn, owner_action(WS, pause["decision_id"]):
+                replacement = ensure_hold(conn, WS, pause["decision_id"])
+            self.assertNotEqual(replacement, first)
+            self.assertEqual(_open_holds(), [replacement])
+
     def test_a_partial_archive_and_other_workstreams_keep_normal_admission(self):
         from hermes_cli import kanban_db as kb
 
