@@ -18,6 +18,7 @@ UNSUPPORTED_PLATFORM_ERROR = posix_support_error(os.name, sys.platform)
 
 if UNSUPPORTED_PLATFORM_ERROR is None:
     from .entrypoints.commands import register_cli
+    from .entrypoints.commands_decision_host import register_probe_command
     from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
     from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
     from .arena.arena import add_evaluate_listener, add_spawn_listener
@@ -336,6 +337,7 @@ def register(ctx: Any) -> None:
     ctx.register_hook("pre_tool_call", make_pre_tool_call_hook(ctx))
     ctx.register_hook("post_approval_response", post_approval_response)
     register_cli(ctx, PLUGIN_DIR)
+    register_probe_command(ctx)
     _register_watchdog(ctx)
     _register_summary_hooks(ctx)
     _register_otlp_hooks(ctx)

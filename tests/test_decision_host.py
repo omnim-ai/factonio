@@ -1,0 +1,468 @@
+"""Unit 1 host-trust: the public `decision_support` capability report (``-k capability``) and the application-level
+owner authorization boundary of the disposable decision-host probe (``-k authority``), over the pure core, the
+isolated `/api/plugins/factonio` router and the human CLI against throwaway stores (never a live profile)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import contextlib
+import hashlib
+import re
+import io
+import sqlite3
+import sys
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.entrypoints import commands_decision_host as cli  # noqa: E402
+from factonio.runtime import decision_host as dh  # noqa: E402
+from factonio.trail.decisions import RESERVED_SYSTEM_DECISIONS, validate_user_decision  # noqa: E402
+from factonio.verification import decision_host as core  # noqa: E402
+from tests.test_v2_workstreams import API, _client  # noqa: E402
+
+FULL = core.HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True,
+                      conversation_messages=True)
+BROWSER = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
+PROBE_DECISIONS = ("decision_host_probe", "decision_host_choice", "decision_host_continuation")
+
+
+class FakeHost:
+    def __init__(self, accept: bool = True) -> None:
+        self.accept, self.calls = accept, []
+
+    def inject_message(self, content: str, role: str = "user", *, session_key: Optional[str] = None) -> bool:
+        self.calls.append((content, role, session_key))
+        return self.accept
+
+    def post_message(self, text: str) -> Any:
+        raise AssertionError("the probe never posts outside a session")
+
+
+@contextlib.contextmanager
+def owner_home(host: Optional[FakeHost] = None, facts: core.HostFacts = FULL) -> Iterator[Path]:
+    """An isolated home whose serving process carries no worker or agent markers, on ``facts``."""
+    with isolated_hermes_home() as home, \
+            mock.patch.object(dh, "_process_environs", return_value=[]), \
+            mock.patch.object(dh, "host_facts", return_value=facts), \
+            mock.patch.object(dh, "get_plugin_host", return_value=host):
+        yield home
+
+
+def trail_rows(home: Path) -> list[tuple[str, str]]:
+    db = home / "plugin-data" / "factonio" / "trail.db"
+    if not db.exists():
+        return []
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        marks = ",".join("?" * len(PROBE_DECISIONS))
+        return conn.execute(f"SELECT decision, actor FROM decisions WHERE decision IN ({marks}) ORDER BY rowid",
+                            PROBE_DECISIONS).fetchall()
+
+
+def owner_cli() -> core.Caller:
+    return core.Caller(surface="cli", worker=False, automation=(), interactive=True)
+
+
+def headers(intent: Optional[str] = None, ua: Optional[str] = BROWSER, **extra: str) -> dict[str, str]:
+    out = {"user-agent": ua or "", "sec-fetch-site": "same-origin", **extra}
+    return {**out, "x-factonio-owner-intent": intent} if intent is not None else out
+
+
+def choice_body(probe: dict[str, Any], choice: str = "confirm", key: str = "key-0001") -> dict[str, Any]:
+    return {"version": probe["version"], "choice": choice, "inputs": {}, "idempotency_key": key}
+
+
+def intent_of(probe: dict[str, Any], choice: str = "confirm") -> str:
+    return next(c["intent"] for c in probe["choices"] if c["id"] == choice)
+
+
+class TestCapabilityReport(unittest.TestCase):
+    def test_capability_full_host_supports_local_owner_paths_and_reports_device_paths_unproven(self):
+        report = core.support_report(FULL)
+        self.assertEqual(report["cli"], {"state": "supported", "reason": None, "owner_input": True, "review": True,
+                                         "edit_in_place": False, "driver": False})
+        for surface in ("desktop", "dashboard"):
+            self.assertEqual((report[surface]["state"], report[surface]["owner_input"], report[surface]["driver"]),
+                             ("unproven", True, False))
+            self.assertIn("driver", report[surface]["reason"])
+        mobile = report["mobile"]
+        self.assertEqual((mobile["state"], mobile["owner_input"], mobile["review"]), ("unproven", True, True))
+        self.assertFalse(mobile["edit_in_place"] or mobile["driver"], "no device delivery is claimed without evidence")
+        self.assertIn("edit in place, driver", mobile["reason"])
+
+    def test_capability_missing_hermes_makes_every_surface_unavailable(self):
+        report = core.support_report(replace(FULL, hermes_version=None))
+        for surface, entry in report.items():
+            self.assertEqual(entry["state"], "unavailable", surface)
+            self.assertIn("Hermes host", entry["reason"])
+            self.assertFalse(entry["owner_input"], surface)
+
+    def test_capability_partial_host_without_message_edits_makes_only_mobile_unavailable(self):
+        report = core.support_report(replace(FULL, conversation_messages=False))
+        self.assertEqual(report["mobile"]["state"], "unavailable")
+        self.assertIn("in-place edits", report["mobile"]["reason"])
+        self.assertEqual((report["cli"]["state"], report["dashboard"]["state"]), ("supported", "unproven"))
+
+    def test_capability_partial_host_without_keyed_injection_has_no_driver_but_keeps_owner_input(self):
+        report = core.support_report(replace(FULL, keyed_injection=False))
+        for surface in ("desktop", "dashboard", "mobile"):
+            self.assertEqual(report[surface]["state"], "unavailable", surface)
+            self.assertIn("keyed session injection", report[surface]["reason"])
+        self.assertTrue(report["dashboard"]["owner_input"])
+        self.assertEqual(report["cli"]["state"], "supported")
+
+    def test_capability_missing_ancestry_or_admission_prevents_the_affected_owner_input(self):
+        no_proc = core.support_report(replace(FULL, process_ancestry=False))
+        self.assertEqual((no_proc["cli"]["state"], no_proc["cli"]["owner_input"], no_proc["cli"]["review"]),
+                         ("unavailable", False, True))
+        verdict = core.caller_verdict(owner_cli(), no_proc)
+        self.assertEqual(verdict.code, "owner_input_unavailable")
+        self.assertIn("process ancestry", verdict.reason)
+        no_gate = core.support_report(replace(FULL, host_admission=False))
+        self.assertFalse(no_gate["dashboard"]["owner_input"])
+        web = core.Caller(surface="dashboard", worker=False, automation=(), interactive=True)
+        self.assertEqual(core.caller_verdict(web, no_gate).code, "owner_input_unavailable")
+
+    def test_capability_only_demonstrated_evidence_counts_as_device_coverage(self):
+        self.assertEqual(core.DEMONSTRATED, frozenset(), "no device or session path is demonstrated in code yet")
+        shown = frozenset(("mobile", c) for c in core.CAPABILITIES) | {("dashboard", "driver")}
+        report = core.support_report(replace(FULL, demonstrated=shown))
+        self.assertEqual((report["mobile"]["state"], report["dashboard"]["state"]), ("supported", "supported"))
+        self.assertEqual(report["desktop"]["state"], "unproven")
+        self.assertFalse(core.support_report(replace(FULL, demonstrated=shown, hermes_version=None))["mobile"]["review"])
+
+    def test_capability_status_route_serves_decision_support_by_surface(self):
+        _, client = _client()
+        with owner_home():
+            res = client.get(f"{API}/status")
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(set(body["decision_support"]), set(core.SURFACES))
+        self.assertIn("decision_host_probe", body["capabilities"])
+        for entry in body["decision_support"].values():
+            self.assertEqual(set(entry), {"state", "reason", "owner_input", "review", "edit_in_place", "driver"})
+        self.assertNotEqual(body["decision_support"]["mobile"]["state"], "supported")
+
+    def test_capability_status_with_an_unknown_host_is_never_ready(self):
+        _, client = _client()
+        with isolated_hermes_home(), mock.patch.object(dh, "_hermes_version", return_value=None):
+            support = client.get(f"{API}/status").json()["decision_support"]
+        self.assertTrue(all(e["state"] == "unavailable" and not e["owner_input"] for e in support.values()))
+
+    def test_capability_cli_status_is_read_only_anywhere(self):
+        out = io.StringIO()
+        with isolated_hermes_home() as home, mock.patch.object(dh, "host_facts", return_value=FULL), \
+                mock.patch("factonio.config.config.is_worker_profile", return_value=True), \
+                contextlib.redirect_stdout(out):
+            cli.handle_decision_host(argparse.Namespace(action="status", probe_id=None, choice=None,
+                                                        driver_session=None), False, PLUGIN_ROOT)
+            self.assertEqual(trail_rows(home), [])
+        self.assertIn("mobile    unproven", out.getvalue())
+
+
+class TestAuthorityCore(unittest.TestCase):
+    def test_authority_worker_origin_is_refused_in_every_approval_mode(self):
+        report = core.support_report(FULL)
+        for mode in (None, "off", "smart", "manual", "yolo"):
+            for surface in core.SURFACES[:3]:
+                caller = core.Caller(surface=surface, worker=True, automation=(), interactive=True,
+                                     declared_actor="owner", approval_mode=mode)
+                self.assertEqual(core.caller_verdict(caller, report).code, "worker_origin", (mode, surface))
+
+    def test_authority_agent_terminal_markers_refuse_the_cli(self):
+        for env in ({"AI_AGENT": "hermes-agent"}, {"HERMES_AGENT": "true"}, {"HERMES_SESSION_KEY": "agent:main"},
+                    {"HERMES_GATEWAY_SESSION": "1"}, {"CLAUDECODE": "1"}, {"CI": "true"}):
+            markers = core.env_markers([{"PATH": "/bin"}, env])
+            self.assertEqual(markers, tuple(env), env)
+            caller = replace(owner_cli(), automation=markers)
+            self.assertEqual(core.caller_verdict(caller, core.support_report(FULL)).code, "automation_origin")
+        self.assertEqual(core.env_markers([{"AI_AGENT": "  "}, {"PATH": "/bin"}]), ())
+
+    def test_authority_http_and_ui_automation_clients_are_refused(self):
+        for ua in ("curl/8.9.1", "python-requests/2.32", "python-httpx/0.28", "Go-http-client/1.1", "testclient",
+                   BROWSER.replace("Chrome/", "HeadlessChrome/"), "Mozilla/5.0 Playwright/1.50", None, ""):
+            self.assertTrue(core.http_markers(ua, "same-origin"), ua)
+        self.assertEqual(core.http_markers(BROWSER, "cross-site"), ("fetch-site:other-page",))
+        self.assertEqual(core.http_markers(BROWSER, "same-origin"), ())
+        self.assertEqual(core.http_markers(BROWSER, None), ())
+
+    def test_authority_declared_actor_flags_and_approval_mode_never_grant(self):
+        report = core.support_report(FULL)
+        for caller in (core.Caller("cli", False, (), False, declared_actor="owner", approval_mode="off"),
+                       core.Caller("phone", False, (), True, declared_actor="human"),
+                       core.Caller("dashboard", False, ("user-agent:curl",), True, declared_actor="owner")):
+            self.assertFalse(core.caller_verdict(caller, report).allowed, caller)
+        self.assertEqual(core.caller_verdict(owner_cli(), report), core.ALLOWED)
+
+    def test_authority_intent_binds_request_generation_terms_choice_inputs_and_surface(self):
+        terms = core.Terms("d_000000000001", 1, "a" * 64, "confirm", {}, "dashboard")
+        digest = core.intent_digest(terms)
+        self.assertEqual(core.intent_verdict(digest, terms), core.ALLOWED)
+        for changed in (replace(terms, request_id="d_000000000002"), replace(terms, generation=2),
+                        replace(terms, terms_digest="b" * 64), replace(terms, choice="decline"),
+                        replace(terms, inputs={"why": "x"}), replace(terms, audience="mobile")):
+            self.assertEqual(core.intent_verdict(digest, changed).code, "intent_mismatch", changed)
+        self.assertEqual(core.intent_verdict(digest[:8], terms).code, "intent_mismatch")
+        self.assertEqual(core.intent_verdict(None, terms).code, "intent_missing")
+        self.assertEqual(core.typed_prefix_verdict(digest[:8].upper(), terms), core.ALLOWED)
+        self.assertFalse(core.typed_prefix_verdict(digest[:7], terms).allowed)
+
+    def test_authority_probe_choice_names_are_reserved_from_notes_and_agent_tools(self):
+        for name in PROBE_DECISIONS:
+            self.assertIn(name, RESERVED_SYSTEM_DECISIONS)
+            with self.assertRaises(ValueError):
+                validate_user_decision(name.upper())
+        from factonio.entrypoints import agent_tools_schemas
+        self.assertNotIn("decision_host", Path(agent_tools_schemas.__file__).read_text(encoding="utf-8"))
+
+
+class _Http:
+    def __init__(self) -> None:
+        _, self.client = _client()
+
+    def open(self, session: Optional[str] = "agent:main:telegram:dm:42") -> dict[str, Any]:
+        """Open a probe as the owner's CLI, then read it as the Dashboard serves it (dashboard-bound intents)."""
+        probe_id = dh.open_probe(owner_cli(), driver_session=session)["id"]
+        res = self.get(probe_id)
+        assert res.status_code == 200, res.text
+        return dict(res.json()["request"])
+
+    def get(self, probe_id: str, surface: str = "dashboard") -> Any:
+        return self.client.get(f"{API}/v2/decision-host/probes/{probe_id}", headers={"x-factonio-surface": surface})
+
+    def post(self, probe_id: str, body: Any, hdrs: dict[str, str]) -> Any:
+        return self.client.post(f"{API}/v2/decision-host/probes/{probe_id}/choices", json=body, headers=hdrs)
+
+
+class TestAuthorityHttp(unittest.TestCase):
+    def test_authority_owner_choice_records_once_wakes_the_named_session_and_replays(self):
+        api, host = _Http(), FakeHost()
+        with owner_home(host) as home:
+            probe = api.open()
+            first = api.post(probe["id"], choice_body(probe), headers(intent_of(probe)))
+            again = api.post(probe["id"], choice_body(probe), headers(intent_of(probe)))
+            rows = trail_rows(home)
+            view = api.get(probe["id"]).json()["request"]
+        self.assertEqual((first.status_code, again.status_code), (201, 200), first.text)
+        self.assertEqual(first.json()["receipt"], again.json()["receipt"])
+        self.assertEqual((first.json()["replayed"], again.json()["replayed"]), (False, True))
+        self.assertEqual(rows, [("decision_host_probe", "cli"), ("decision_host_choice", "human"),
+                                ("decision_host_continuation", "orchestrator")])
+        self.assertEqual([c[2] for c in host.calls], ["agent:main:telegram:dm:42"])
+        self.assertIn(first.json()["receipt"]["id"], host.calls[0][0])
+        self.assertEqual((view["state"], view["choices"], view["continuation"]), ("decided", [], "accepted"))
+
+    def test_authority_refused_callers_get_403_before_any_read_and_write_nothing(self):
+        api = _Http()
+        with owner_home() as home:
+            probe = api.open()
+            before = trail_rows(home)
+            good = headers(intent_of(probe))
+            cases = [headers(None), headers(intent_of(probe), ua="curl/8.9.1"), headers(intent_of(probe), ua=None),
+                     {**good, "sec-fetch-site": "cross-site"}, {**good, "x-factonio-surface": "cli"},
+                     {**good, "x-factonio-surface": "watch"}]
+            codes = [api.post(probe["id"], choice_body(probe), h).status_code for h in cases]
+            unknown = api.post("d_ffffffffffff", choice_body(probe), headers(None)).json()
+            with mock.patch("factonio.config.config.is_worker_profile", return_value=True):
+                worker = api.post(probe["id"], choice_body(probe), good)
+            self.assertEqual(trail_rows(home), before)
+        self.assertEqual(codes, [403] * len(cases))
+        self.assertEqual(unknown["detail"]["code"], "forbidden", "403 comes before the target lookup")
+        self.assertEqual(worker.status_code, 403)
+
+    def test_authority_a_server_started_by_an_agent_is_not_the_owners(self):
+        api = _Http()
+        with owner_home() as home:
+            probe = api.open()
+            with mock.patch.object(dh, "_process_environs", return_value=[{"AI_AGENT": "hermes-agent"}]):
+                res = api.post(probe["id"], choice_body(probe), headers(intent_of(probe)))
+            self.assertEqual(len(trail_rows(home)), 1)
+        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (403, "forbidden"))
+
+    def test_authority_stale_invalid_and_competing_inputs_write_nothing(self):
+        api = _Http()
+        with owner_home(FakeHost()) as home:
+            probe = api.open(session=None)
+            intent = intent_of(probe)
+            results = {
+                "other_choice_intent": api.post(probe["id"], choice_body(probe), headers(intent_of(probe, "decline"))),
+                "other_surface_intent": api.post(probe["id"], choice_body(probe),
+                                                 headers(intent, **{"x-factonio-surface": "desktop"})),
+                "stale_version": api.post(probe["id"], {**choice_body(probe), "version": "2"}, headers(intent)),
+                "extra_field": api.post(probe["id"], {**choice_body(probe), "actor": "owner"}, headers(intent)),
+                "inputs": api.post(probe["id"], {**choice_body(probe), "inputs": {"x": 1}}, headers(intent)),
+                "unknown_choice": api.post(probe["id"], choice_body(probe, "approve"), headers(intent)),
+                "blank_key": api.post(probe["id"], choice_body(probe, key=" "), headers(intent)),
+                "unknown_probe": api.post("d_ffffffffffff", choice_body(probe), headers(intent)),
+            }
+            self.assertEqual(len(trail_rows(home)), 1)
+            won = api.post(probe["id"], choice_body(probe), headers(intent))
+            lost = api.post(probe["id"], choice_body(probe, "decline", key="key-0002"),
+                            headers(intent_of(probe, "decline")))
+            reused = api.post(probe["id"], choice_body(probe, "decline"), headers(intent_of(probe, "decline")))
+            self.assertEqual([r[0] for r in trail_rows(home)], ["decision_host_probe", "decision_host_choice"])
+        codes = {k: (v.status_code, v.json()["detail"]["code"]) for k, v in results.items()}
+        self.assertEqual(codes, {"other_choice_intent": (409, "stale_snapshot"), "other_surface_intent": (409, "stale_snapshot"),
+                                 "stale_version": (409, "stale_snapshot"), "extra_field": (422, "invalid_request"),
+                                 "inputs": (422, "invalid_request"), "unknown_choice": (422, "invalid_request"),
+                                 "blank_key": (422, "invalid_request"), "unknown_probe": (404, "not_found")})
+        self.assertEqual((won.status_code, lost.status_code, reused.status_code), (201, 409, 409))
+        self.assertEqual(lost.json()["detail"]["code"], "conflict")
+
+    def test_authority_expired_probe_accepts_no_choice(self):
+        api = _Http()
+        with owner_home() as home:
+            probe = dh.open_probe(owner_cli(), driver_session=None,
+                                  now=lambda: datetime.now(timezone.utc) - timedelta(hours=1))
+            res = api.post(probe["id"], choice_body(probe), headers("0" * 64))
+            view = api.get(probe["id"]).json()["request"]
+            self.assertEqual(len(trail_rows(home)), 1)
+        self.assertEqual((res.status_code, view["state"], view["choices"]), (409, "expired", []))
+
+    def test_authority_undelivered_continuation_is_recorded_not_retried(self):
+        api, host = _Http(), FakeHost(accept=False)
+        with owner_home(host) as home:
+            probe = api.open()
+            res = api.post(probe["id"], choice_body(probe), headers(intent_of(probe)))
+            self.assertEqual(trail_rows(home)[-1], ("decision_host_continuation", "orchestrator"))
+        self.assertEqual((res.status_code, res.json()["request"]["continuation"], len(host.calls)),
+                         (201, "not_delivered", 1))
+
+
+class FakeSummary:
+    def __init__(self, ok: bool = True, fallback: bool = False) -> None:
+        self.ok, self.fallback, self.edits = ok, fallback, []
+
+    def edit(self, text: str) -> dict[str, Any]:
+        self.edits.append(text)
+        return {"ok": True, "message_id": "m1", "edited": not self.fallback, **({"fallback": True} if self.fallback else {})}
+
+
+class FakeChat:
+    def __init__(self, summary: FakeSummary) -> None:
+        self.summary, self.posts = summary, []
+
+    async def post(self, text: str) -> FakeSummary:
+        self.posts.append(text)
+        return self.summary
+
+
+def chat_open(chat: FakeChat, platform: str = "telegram", key: str = "agent:main:telegram:dm:42") -> str:
+    return asyncio.run(dh.open_from_chat(session_key=key, platform=platform, post=chat.post))
+
+
+class TestAuthorityChat(unittest.TestCase):
+    def _choose_on_sheet(self, api: _Http, probe_id: str) -> Any:
+        probe = api.get(probe_id, "mobile").json()["request"]
+        return api.post(probe_id, choice_body(probe, key=f"sheet-{probe_id}"),
+                        headers(intent_of(probe), **{"x-factonio-surface": "mobile"}))
+
+    def test_authority_chat_probe_posts_one_summary_and_updates_it_in_place_after_the_sheet_choice(self):
+        api, host, chat = _Http(), FakeHost(), FakeChat(FakeSummary())
+        with owner_home(host) as home:
+            reply = chat_open(chat)
+            probe_id = re.search(r"probe (d_[0-9a-f]{12})", reply).group(1)
+            res = self._choose_on_sheet(api, probe_id)
+            rows = trail_rows(home)
+        self.assertEqual(res.status_code, 201, res.text)
+        self.assertEqual(len(chat.posts), 1)
+        self.assertIn(f"/api/plugins/factonio/v2/decision-host/probes/{probe_id}?format=sheet", chat.posts[0])
+        self.assertEqual(chat.summary.edits, [host.calls[0][0]])
+        self.assertIn("via mobile", chat.summary.edits[0])
+        self.assertEqual([c[2] for c in host.calls], ["agent:main:telegram:dm:42"])
+        body = res.json()["request"]
+        self.assertEqual((body["summary"], body["continuation"]), ("updated", "accepted"))
+        self.assertEqual([r[0] for r in rows], list(PROBE_DECISIONS))
+
+    def test_authority_chat_summary_is_never_reposted_after_restart_or_reported_edited_on_fallback(self):
+        api, chat, fallback = _Http(), FakeChat(FakeSummary()), FakeChat(FakeSummary(fallback=True))
+        with owner_home(FakeHost()):
+            lost = re.search(r"d_[0-9a-f]{12}", chat_open(chat)).group(0)
+            dh._SUMMARIES.clear()  # a gateway restart drops the host's in-memory message handle
+            first = self._choose_on_sheet(api, lost).json()["request"]
+            moved = re.search(r"d_[0-9a-f]{12}", chat_open(fallback)).group(0)
+            second = self._choose_on_sheet(api, moved).json()["request"]
+        self.assertEqual((first["summary"], len(chat.posts), chat.summary.edits), ("not_live", 1, []))
+        self.assertEqual(second["summary"], "posted_new")
+
+    def test_authority_chat_probe_needs_a_messaging_chat_and_is_refused_in_workers(self):
+        chat = FakeChat(FakeSummary())
+        with owner_home() as home:
+            replies = [chat_open(chat, platform=p) for p in ("cli", "desktop", "tui", "")]
+            replies.append(chat_open(chat, key=""))
+            with mock.patch("factonio.config.config.is_worker_profile", return_value=True):
+                replies.append(chat_open(chat))
+            self.assertEqual(trail_rows(home), [])
+        self.assertEqual(chat.posts, [])
+        self.assertTrue(all("nothing was opened" in r.lower() for r in replies), replies)
+
+    def test_authority_sheet_is_static_text_rendering_under_a_strict_policy(self):
+        api = _Http()
+        with owner_home():
+            probe = api.open()
+            page = api.client.get(f"{API}/v2/decision-host/probes/{probe['id']}?format=sheet")
+            bad = api.client.get(f"{API}/v2/decision-host/probes/{probe['id']}?format=html")
+        self.assertEqual((page.status_code, bad.status_code), (200, 422))
+        self.assertTrue(page.headers["content-type"].startswith("text/html"))
+        policy = page.headers["content-security-policy"]
+        script = re.search(r"<script>(.*)</script>", page.text, re.S).group(1)
+        digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+        self.assertIn(f"script-src 'sha256-{digest}'", policy)
+        self.assertIn("frame-ancestors 'none'", policy)
+        self.assertNotIn(probe["id"], page.text, "the page embeds no probe data")
+        self.assertNotIn("innerHTML", script)
+
+
+class TestAuthorityCli(unittest.TestCase):
+    def _run(self, action: str, *, probe_id: Optional[str] = None, choice: Optional[str] = None,
+             typed: str = "", tty: bool = True) -> tuple[int, str]:
+        args = argparse.Namespace(action=action, probe_id=probe_id, choice=choice, driver_session=None)
+        out, code = io.StringIO(), 0
+        with mock.patch.object(cli, "_interactive", return_value=tty), \
+                mock.patch("builtins.input", return_value=typed), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(out):
+            try:
+                cli.handle_decision_host(args, False, PLUGIN_ROOT)
+            except SystemExit as exc:
+                code = int(exc.code or 0)
+        return code, out.getvalue()
+
+    def test_authority_cli_decide_needs_a_terminal_and_the_typed_prefix_of_these_terms(self):
+        with owner_home() as home:
+            probe = dh.open_probe(owner_cli(), driver_session=None)
+            no_tty = self._run("decide", probe_id=probe["id"], choice="confirm", tty=False)
+            wrong = self._run("decide", probe_id=probe["id"], choice="confirm", typed="00000000")
+            self.assertEqual(len(trail_rows(home)), 1)
+            prefix = intent_of(dh.probe_view(probe["id"], "cli"))[:core.INTENT_PREFIX_CHARS]
+            ok = self._run("decide", probe_id=probe["id"], choice="confirm", typed=prefix)
+            rows = trail_rows(home)
+        self.assertEqual(no_tty[0], 1)
+        self.assertIn("interactive", no_tty[1])
+        self.assertEqual(wrong[0], 1)
+        self.assertEqual(ok, (0, ok[1]))
+        self.assertIn("Recorded.", ok[1])
+        self.assertEqual(rows[-1], ("decision_host_choice", "cli"))
+
+    def test_authority_cli_in_an_agent_terminal_is_refused_before_anything_is_read(self):
+        with owner_home() as home, \
+                mock.patch.object(dh, "_process_environs", return_value=[{"HERMES_SESSION_KEY": "agent:main"}]):
+            opened = self._run("open")
+            decided = self._run("decide", probe_id="d_ffffffffffff", choice="confirm", typed="x")
+            self.assertEqual(trail_rows(home), [])
+        self.assertEqual((opened[0], decided[0]), (1, 1))
+        self.assertIn("agent terminal", decided[1])
+        self.assertNotIn("No such", decided[1])
+
+
+if __name__ == "__main__":
+    unittest.main()
