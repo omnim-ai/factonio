@@ -169,6 +169,7 @@ class TestPlanReviewCore(unittest.TestCase):
                 core.clean_feedback(bad)
 
     def test_host_paths_show_inline_and_any_line_withheld_whole_or_clipping_makes_the_plan_unavailable(self):
+        from factonio.foundation.vocabulary import is_host_path_value
         from factonio.projections.served import HOST_PATH_PLACEHOLDER, plan_presentable, served_plan
 
         self.assertLessEqual(len(EXPANDING.encode()), 1 << 20)
@@ -195,6 +196,10 @@ class TestPlanReviewCore(unittest.TestCase):
             self.assertIn(kept, bug.text)
         self.assertTrue(plan_presentable(SPEC))
         self.assertEqual(served_plan(SPEC), (SPEC, 0, 0, False))
+        for glued in "|<>{@$":  # a path glued after a table pipe, an angle, a brace, an at or a dollar sign
+            self.assertNotIn("/home/", served_plan(f"- cell {glued}/home/u/x {glued}").text, glued)
+            self.assertTrue(is_host_path_value(f"{glued}/home/u/x"), glued)
+        self.assertEqual(served_plan("| a | /home/u/x | b |").text, f"| a | {HOST_PATH_PLACEHOLDER} | b |")
 
     def test_arena_candidates_and_foreign_cards_are_never_canonical_defines(self):
         rows = [("t_c", "[define] [arena:a] X", "done", '["factonio:define"]', "factonio", 2),
@@ -627,6 +632,97 @@ class TestApprovedSpecification(unittest.TestCase):
             self.assertEqual(core.parse_stamp(_task(card).body), (first["decision_id"], DIGEST))
 
 
+def _git(repo_path: str, *args: str) -> str:
+    import subprocess
+
+    who = {f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER")
+           for field, value in (("NAME", "t"), ("EMAIL", "t@example.invalid"))}
+    return subprocess.check_output(["git", "-C", repo_path, *args], text=True, env={**os.environ, **who}).strip()
+
+
+def _heads(repo_path: str) -> set[str]:
+    return set(_git(repo_path, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines())
+
+
+class TestRefusedBuildSeedsNoBranch(unittest.TestCase):
+    ROUTES = ({"base_branch": "parent"}, {"seed_branch": "parent"}, {})  # stacked, a local Retry seed, ordinary
+
+    def _refused_everywhere(self, target: str, ws: str, repo_path: str, error: str) -> None:
+        from factonio.orchestrator import spawn_build_card
+
+        _git(repo_path, "branch", "-f", "parent", "HEAD")
+        for route in self.ROUTES:
+            heads, cards = _heads(repo_path), _task_count()
+            with self.assertRaisesRegex(ValueError, error, msg=route) as caught:
+                spawn_build_card(target, ws, "Second", "Migrate", unit="two", **route)
+            self.assertIn("Nothing was created", str(caught.exception))
+            self.assertEqual((_heads(repo_path), _task_count()), (heads, cards), route)
+
+    def test_a_changed_approved_snapshot_refuses_before_any_branch_is_seeded(self):
+        from factonio.config.config import get_repo
+        from factonio.orchestrator.plan_decision import record_plan_decision
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            record_plan_decision(_pins(ws, "approve"))
+            snapshot = _linked_spec(_task(_build(ws, unit="one")["task_id"]).body)
+            snapshot.unlink()
+            snapshot.write_text("Changed snapshot\n")
+            self._refused_everywhere("acme/sample", ws, get_repo("acme-sample")["path"], "snapshot")
+
+    def test_a_substituted_auto_repository_refuses_before_any_branch_is_seeded(self):
+        from factonio.config.config import get_repo
+
+        with _owner_home() as home:
+            _register(home, "acme/second")  # plan auto (no override), the Workstream's own Repository asks
+            ws = _defined()["workstream"]
+            self._refused_everywhere("acme/second", ws, get_repo("acme-second")["path"], "never transfers")
+
+    def test_a_late_refusal_rolls_back_only_this_attempts_unmoved_seed(self):
+        from factonio.config.config import get_repo
+        from factonio.foundation.store_kanban import CardCreationRefused
+        from factonio.orchestrator import build
+        from factonio.orchestrator.plan_decision import record_plan_decision
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            record_plan_decision(_pins(ws, "approve"))
+            repo_path = get_repo("acme-sample")["path"]
+            _git(repo_path, "branch", "parent", "HEAD")
+            for route in self.ROUTES[:2]:
+                heads, cards = _heads(repo_path), _task_count()
+                with mock.patch.object(build, "create_workstream_task", side_effect=CardCreationRefused("late")):
+                    with self.assertRaisesRegex(CardCreationRefused, "late"):
+                        _build(ws, unit="two", **route)
+                self.assertEqual((_heads(repo_path), _task_count()), (heads, cards), route)
+
+            def advance_then_refuse(*_: Any, **kw: Any) -> str:  # someone else committed on the seeded branch
+                _git(repo_path, "update-ref", f"refs/heads/{kw['branch_name']}",
+                     _git(repo_path, "commit-tree", "-m", "x", "-p", "HEAD", "HEAD^{tree}"))
+                raise CardCreationRefused("late")
+
+            heads = _heads(repo_path)
+            with mock.patch.object(build, "create_workstream_task", side_effect=advance_then_refuse):
+                with self.assertRaises(CardCreationRefused):
+                    _build(ws, unit="two", base_branch="parent")
+            self.assertEqual(len(_heads(repo_path) - heads), 1)  # an advanced branch is never deleted
+            seeded = _build(ws, unit="three", seed_branch="parent")  # a valid seeded Build keeps its branch
+            self.assertTrue(seeded["branch_seeded"])
+            self.assertIn(f"refs/heads/{seeded['branch_name']}", _heads(repo_path))
+
+    def test_plan_auto_seeds_stacked_and_retry_branches_as_before(self):
+        from factonio.config.config import get_repo
+
+        with _owner_home(policy=None):
+            ws = _defined()["workstream"]
+            repo_path = get_repo("acme-sample")["path"]
+            _git(repo_path, "branch", "parent", "HEAD")
+            for route in self.ROUTES[:2]:
+                out = _build(ws, unit="two", **route)
+                self.assertTrue(out["branch_seeded"], route)
+                self.assertIn(f"refs/heads/{out['branch_name']}", _heads(repo_path))
+
+
 class TestPlanDecision(unittest.TestCase):
     def test_hold_then_request_changes_dispatches_one_revision_with_feedback_and_keeps_work_gated(self):
         from factonio.orchestrator.plan_decision import PlanDecisionConflict, record_plan_decision
@@ -714,6 +810,42 @@ class TestPlanDecision(unittest.TestCase):
                 pd.record_plan_decision(pins)
             self.assertEqual(_task_count(), before + 1)
             self.assertEqual(len([r for r in query_decisions(workstream=ws) if r["decision"] == "plan_decision"]), 1)
+
+    def test_an_interrupted_revision_is_delivered_only_by_the_identical_still_eligible_submission(self):
+        from factonio.orchestrator import plan_decision as pd
+        from factonio.projections import memo
+        from factonio.repos import update_repo
+        from factonio.trail import query_decisions
+
+        def plan_rows() -> list[Any]:
+            return [r for r in query_decisions(workstream=ws) if r["decision"] == "plan_decision"]
+
+        with _owner_home() as home:
+            _register(home, "acme/second")
+            ws = _defined()["workstream"]
+            pins = _pins(ws, "request_changes", "Add a rollback step.")
+            with mock.patch.object(pd, "create_workstream_task", side_effect=OSError("disk full")):
+                with self.assertRaises(pd.RevisionPending) as caught:
+                    pd.record_plan_decision(pins)
+            before, rows = _task_count(), len(plan_rows())
+            for change in ({"card_id": "t_other"}, {"expected_run_id": pins["expected_run_id"] + 1},
+                           {"spec_digest": "a" * 64}, {"repo": "acme-second"}, {"request_key": "kother"},
+                           {"choice": "hold", "feedback": None}, {"feedback": "Different feedback."}):
+                with self.assertRaises(pd.PlanDecisionConflict, msg=change):
+                    pd.record_plan_decision({**pins, **change})
+                self.assertEqual((_task_count(), len(plan_rows())), (before, rows), change)
+            update_repo("acme-sample", actor="human", plan_approval="auto")  # the policy changed: no dispatch
+            with self.assertRaises(pd.PlanDecisionConflict):
+                pd.record_plan_decision(pins)
+            self.assertEqual((_task_count(), len(plan_rows())), (before, rows))
+            update_repo("acme-sample", actor="human", plan_approval="ask")
+            memo.clear()  # as after a restart: only the committed decision is recovered
+            out = pd.record_plan_decision(dict(pins))
+            self.assertEqual(out["decision_id"], caught.exception.decision_id)
+            self.assertEqual((_task_count(), len(plan_rows())), (before + 1, rows))
+            with self.assertRaises(pd.PlanDecisionConflict):
+                pd.record_plan_decision(pins)
+            self.assertEqual((_task_count(), len(plan_rows())), (before + 1, rows))
 
     def test_a_failed_revision_dispatch_then_a_spec_edit_never_reopens_approval(self):
         from factonio.config.config import spec_file_path

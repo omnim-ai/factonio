@@ -724,7 +724,7 @@ HOST_PATH_RE = re.compile(
 _HOST_PATH_START_RE = re.compile(r"(?:/|~/|~\\|[A-Za-z]:[\\/])")
 _HOST_PATH_MARKER_RE = re.compile(r"\.hermes|hermes_home|hermes-home|plugin-data", re.IGNORECASE)
 _HOST_PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s\"'=(\[:,`])(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
+    r"(?:^|[\s\"'=(\[:,`|<>{}@$])(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
 )
 
 

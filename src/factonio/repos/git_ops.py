@@ -616,3 +616,16 @@ def seed_stacked_branch(
         return {**out, "reason": f"base branch {base!r} not found locally (refs/heads or {remote}/)"}
     except (OSError, subprocess.SubprocessError) as exc:
         return {**out, "reason": str(exc)}
+
+
+def unseed_branch(repo_path: str | Path, branch_name: str, seeded_commit: str) -> bool:
+    """Delete local ``branch_name`` only while it still points at ``seeded_commit`` (`git update-ref -d` with the old
+    value, so an advanced or replaced branch is kept); ``True`` when it is gone. The rollback of a provisional seed
+    (`seed_stacked_branch`) whose Card was refused."""
+    branch = validate_default_branch(branch_name)
+    try:
+        proc = _facade._run_git(["update-ref", "--no-deref", "-m", "factonio: roll back a refused seed", "-d",
+                                 f"refs/heads/{branch}", seeded_commit], cwd=Path(repo_path).expanduser())
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0

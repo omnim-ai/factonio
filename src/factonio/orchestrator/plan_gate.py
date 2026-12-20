@@ -12,13 +12,16 @@ silently substituted plan. The owner's write is `orchestrator.plan_decision`.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import list_repos, read_plugin_settings_strict, registered_entry, spec_file_path
-from ..config.config.approved_spec import ApprovedSpecRefused, read_approved_spec, snapshot_approved_spec
+from ..config.config.approved_spec import (
+    ApprovedSpecRefused, approved_spec_path, approved_spec_valid, read_approved_spec, snapshot_approved_spec,
+)
 from ..config.config.plan import PlanPolicyUnavailable, resolve_plan_approval
 from ..foundation.store_kanban import (StateUnknown, open_board, open_board_ro, read_task_row, resolve_kanban_db_path,
                                        task_workstream)
@@ -81,19 +84,28 @@ def require_admission(repo: Mapping[str, Any], workstream: str, *, work: str, bo
                       conn: Any = None) -> str:
     """The ``- Plan approval:`` stamp line new ``work`` (``Design`` / ``Build``) on ``repo`` carries, ``""`` under
     plan ``auto``; `PlanApprovalRequired` (nothing created) unless the owner approved the current revision of this
-    very Repository's Workstream. Call it before any side effect and under `kanban_spawn_lock`."""
-    if _policy(repo) == "auto":
+    very Repository's Workstream and its approved bytes are intact. The same checks as the Card creation point
+    (`plan_card_refusal`), read-only: call it before any side effect (guards, assessments, branch seeding) and under
+    `kanban_spawn_lock`."""
+    if _auto_everywhere():
         return ""
     try:
-        facts, _, _ = read_plan(workstream, conn, board)
+        facts, _, text = read_plan(workstream, conn, board)
     except PlanStoreUnavailable as exc:
         raise PlanApprovalRequired(f"Plan approval cannot be checked: {exc}. Nothing was created.") from None
+    # The Workstream's own Repository governs (as at the Card creation point), never a substituted ``repo``.
+    governing = _policy(_registered(facts.repo)) if facts.repo is not None else _policy(repo)
+    if governing == "auto" and _policy(repo) == "auto":
+        return ""
     if facts.repo is not None and facts.repo != str(repo.get("slug")):
         raise PlanApprovalRequired(f"Workstream {workstream!r} was started on Repository {facts.repo!r}, not "
                                    f"{repo.get('slug')!r}: plan approval never transfers. Nothing was created.")
     verdict = admission(facts, work=work)
     if not verdict.allowed or verdict.stamp is None:
         raise PlanApprovalRequired(verdict.refusal or "Plan approval is required. Nothing was created.")
+    refused = _approved_bytes_refusal(workstream, verdict.stamp[1], text)
+    if refused is not None:
+        raise PlanApprovalRequired(f"{refused}. Nothing was created.")
     return stamp_line(verdict.stamp)
 
 
@@ -151,14 +163,27 @@ def _approved_input_refusal(workstream: str, digest: str, text: Optional[str], b
     return None
 
 
-CardGate = Callable[[Any, str, Optional[str], Optional[Mapping[str, Any]]], Optional[str]]
+def _approved_bytes_refusal(workstream: str, digest: str, text: Optional[str]) -> Optional[str]:
+    """Why the approved bytes of ``digest`` cannot back new work, checked without writing (`require_admission`): the
+    plan read now must be exactly those bytes, and an existing snapshot must verify (a first use writes it later, at
+    the Card creation point)."""
+    if text is None or hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+        return "the approved Specification bytes do not match the approved digest"
+    if os.path.lexists(approved_spec_path(workstream, digest)) and not approved_spec_valid(workstream, digest):
+        return (f"the approved Specification snapshot of workstream {workstream!r} does not match its approved digest "
+                "(remove the snapshot to let the next admission rewrite it)")
+    return None
+
+
+CardGate = Callable[[Any, str, Optional[str], Mapping[str, Any], bool], Optional[str]]
 
 
 def after_pause(pause_gate: CardGate) -> CardGate:
     """The registered Card creation gate: ``pause_gate`` first, then the plan gate (`card_refusal`)."""
-    def gate(conn: Any, workstream: str, resume_of: Optional[str], card: Optional[Mapping[str, Any]] = None
-             ) -> Optional[str]:
-        return pause_gate(conn, workstream, resume_of, card) or card_refusal(conn, workstream, resume_of, card)
+    def gate(conn: Any, workstream: str, resume_of: Optional[str], card: Mapping[str, Any],
+             pause_hold: bool = False) -> Optional[str]:
+        return pause_gate(conn, workstream, resume_of, card, pause_hold) or card_refusal(conn, workstream, resume_of,
+                                                                                         card)
     return gate
 
 

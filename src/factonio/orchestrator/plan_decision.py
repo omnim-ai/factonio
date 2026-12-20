@@ -23,7 +23,7 @@ from ..foundation.validators import validate_workstream_slug
 from ..metrics.plan_facts import plan_rows
 from ..metrics.plan_review import (
     CHOICE_LABELS, CHOICE_RESULTS, CHOICES, DIGEST_RE, PLAN_DECISION, PLAN_REVISION_DECISION, Binding, PlanFacts,
-    binding, clean_feedback, decision_evidence, governing, revision_key,
+    binding, clean_feedback, decision_evidence, governing, review, revision_key,
 )
 from ..trail import log_decision_once, record_transition
 from .common import facade, phase_model_kwargs
@@ -161,14 +161,33 @@ def record_plan_decision(args: Mapping[str, Any], *, board: Optional[str] = None
     return _result(facts, pins["choice"], str(row["id"]), view["spec_digest"], revision)
 
 
-def _replayed(facts: PlanFacts, settled: Binding, pins: Mapping[str, Any], board: Optional[str]) -> dict[str, Any]:
-    """A repeat of an already recorded choice: only an identical ``request_changes`` whose revision is still missing
-    completes that dispatch (``201``); every other repeat is ``409`` with no second effect."""
+def _recoverable(facts: PlanFacts, settled: Binding, pins: Mapping[str, Any]) -> Optional[str]:
+    """The stored feedback of ``settled`` when ``pins`` may complete its interrupted Define revision, else ``None``:
+    plan ``ask`` still governs, ``settled`` is the Workstream's governing ``request_changes`` still awaiting its
+    revision (`review` ``revision_requested``), and the submission is exactly its committed binding (Repository,
+    Define Card, run, digest, request key, choice and normalized feedback), never a freshly presented key."""
+    view = review(facts)
     row = next((r for r in facts.decisions if r.get("id") == settled.decision_id), {})
     stored = (row.get("evidence") or {}).get("feedback")
-    if settled.choice == pins["choice"] == "request_changes" and stored == pins["feedback"] and \
-            find_idempotent_task(resolve_kanban_db_path(board), revision_key(settled.decision_id)) is None:
-        revision = _revision(facts, settled.decision_id, settled.card_id, str(stored), board)
+    if facts.policy != "ask" or view is None or view["state"] != "revision_requested" \
+            or view["decision_id"] != settled.decision_id or settled.choice != "request_changes" \
+            or not isinstance(stored, str):
+        return None
+    committed = (facts.repo, settled.card_id, settled.run_id, settled.spec_digest, settled.request_key,
+                 settled.choice, stored)
+    submitted = (pins["repo"], pins["card_id"], pins["expected_run_id"], pins["spec_digest"], pins["request_key"],
+                 pins["choice"], pins["feedback"])
+    return stored if committed == submitted else None
+
+
+def _replayed(facts: PlanFacts, settled: Binding, pins: Mapping[str, Any], board: Optional[str]) -> dict[str, Any]:
+    """A repeat of an already recorded choice: only the identical, still eligible ``request_changes``
+    (`_recoverable`) whose revision is still missing completes that dispatch (``201``, the same decision); every other
+    repeat is ``409`` with no second effect."""
+    stored = _recoverable(facts, settled, pins)
+    if stored is not None and find_idempotent_task(resolve_kanban_db_path(board), revision_key(settled.decision_id)) \
+            is None:
+        revision = _revision(facts, settled.decision_id, settled.card_id, stored, board)
         return _result(facts, settled.choice, settled.decision_id, settled.spec_digest, revision)
     raise PlanDecisionConflict(f"the owner already decided this review ({CHOICE_LABELS[settled.choice]}, "
                                f"{settled.decision_id}); it is decided once")

@@ -147,7 +147,7 @@ def serve_path(raw: Any, roots: Sequence[str] = ()) -> Optional[str]:
 
 
 HOST_PATH_PLACEHOLDER = "[host path]"
-_PATH_CHARS = r"[^\s`'\"<>(){}\[\],;]"  # a path runs to whitespace, a quote, a bracket or a separator
+_PATH_CHARS = r"[^\s`'\"<>(){}\[\],;|]"  # a path runs to whitespace, a quote, a bracket or a separator
 _PATH_HEAD = r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)/|~[/\\]|[A-Za-z]:[/\\])"
 _TOKEN_START = r"(?<![^\s`'\"<>(){}\[\],;])"  # only at a token start, so a long token is scanned once, never per char
 
@@ -161,7 +161,7 @@ def _plan_path_re(markers: tuple[str, ...]) -> re.Pattern[str]:
                       *(re.escape(m).replace("/", r"[/\\]") for m in markers)])
     quoted = "|".join(rf"(?<={q}){_PATH_HEAD}[^{q}]*(?={q})" for q in "\"'`")  # a quoted path may hold spaces
     return re.compile(rf"{quoted}|\A(?:/|~[/\\]|[A-Za-z]:[/\\]){_PATH_CHARS}*"
-                      rf"|(?:\A|(?<=[\s\"'=(\[:,`])){_PATH_HEAD}{_PATH_CHARS}*"
+                      rf"|(?:\A|(?<=[\s\"'=(\[:,`|<>{{}}@$])){_PATH_HEAD}{_PATH_CHARS}*"
                       rf"|{_TOKEN_START}{_PATH_CHARS}*?(?i:{named}){_PATH_CHARS}*")
 
 

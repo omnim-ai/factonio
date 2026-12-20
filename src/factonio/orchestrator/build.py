@@ -285,6 +285,7 @@ def spawn_build_locked(
 ) -> dict[str, Any]:
     """`spawn_build_card` after input validation, holding `kanban_spawn_lock`."""
     from ..repos import ensure_worktrees_excluded
+    from ..repos.git_ops import unseed_branch
 
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
     plan_line = require_admission(repo, workstream, work="Build", board=board)  # plan ask: before any side effect
@@ -357,34 +358,24 @@ def spawn_build_locked(
     if seed_source is not None and not replay:
         seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch)
     branch_seeded = bool(branch_kwargs)
-    worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
-
     card_title = f"[build] {_LEADING_BUILD_TAGS_RE.sub('', unit_title.strip())}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
-    with open_board(board) as conn:
-        task_id = create_workstream_task(
-            conn,
-            title=card_title,
-            body=body,
-            assignee=WORKER_PROFILE,
-            created_by=PLUGIN_ID,
-            workspace_kind="worktree",
-            workspace_path=repo_path,
-            project_id=project_slug,
-            workstream=workstream,
-            parents=parents or [],
-            idempotency_key=idempotency_key,
-            skills=["factonio:build"],
-            model_override=model_info["model_override"],
-            provider_override=model_info["provider_override"],
-            reasoning_effort=model_info["reasoning_effort"],
-            goal_mode=False,
-            session_id=effective_session_id,
-            board=board,
-            completion_contract=contract,
-            **branch_kwargs,
-        )
-        subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
+    created = False
+    try:  # a newly seeded branch is provisional until its Card exists: any refusal before that rolls it back
+        worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
+        with open_board(board) as conn:
+            task_id = create_workstream_task(
+                conn, title=card_title, body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID,
+                workspace_kind="worktree", workspace_path=repo_path, project_id=project_slug, workstream=workstream,
+                parents=parents or [], idempotency_key=idempotency_key, skills=["factonio:build"],
+                model_override=model_info["model_override"], provider_override=model_info["provider_override"],
+                reasoning_effort=model_info["reasoning_effort"], goal_mode=False, session_id=effective_session_id,
+                board=board, completion_contract=contract, **branch_kwargs)
+            created = True
+            subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
+    finally:
+        if not created and seed is not None and seed.get("seeded") and branch_kwargs:
+            unseed_branch(repo_path, branch_kwargs["branch_name"], str(seed["base_commit"]))
 
     record_transition(
         "spawn_build",
