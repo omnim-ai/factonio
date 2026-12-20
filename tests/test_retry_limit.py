@@ -1519,6 +1519,14 @@ class TestEarlyAssessmentRepeats(unittest.TestCase):
         self.assertIsNone(ra.scoped_assessment(None, **scope))
         self.assertIsNone(ra.scoped_assessment(mine, **{**scope, "workstream": "w2"}))
 
+    def test_early_assessment_the_keyed_card_is_the_newest_with_the_key_archived_too(self):
+        old, new, other = ({"id": i, "status": st, "created_at": at, "seq": at} for i, st, at in (
+            ("t_a", "done", 1), ("t_b", "archived", 2), ("t_c", "ready", 3)))
+        keys = {"t_a": "k", "t_b": "k", "t_c": "k2"}
+        self.assertEqual(ra.keyed_card([old, new, other], keys, "k")["id"], "t_b")
+        self.assertEqual(ra.keyed_card([new, old], {"t_a": "k"}, "k")["id"], "t_a")
+        self.assertIsNone(ra.keyed_card([old, new], keys, "k3"))
+
     def test_early_assessment_a_finding_of_the_newest_round_itself_is_no_earlier_round(self):
         tasks, runs = repeat_round(LINKED, header=prior_header(linkable="`t_v2a#1`@`20`") + PANEL.format("r2", "b"))
         tasks.append({**card("t_v2a", "code", 3, header=target_stamp(7, SHA2, 1) + PANEL.format("r2", "a")),
