@@ -477,5 +477,106 @@ class TestReviewCorrectionGuidance(unittest.TestCase):
                 self.assertEqual(score_rubric_compliance(cand, phase="verify-code", expect=expect)["verdict"], verdict)
 
 
+# The verify-code reference's reviewer exercise as an executable model: verdict reuse with two independent faults.
+_TARGET = {"repo": "acme/app", "number": 7, "head": "h1", "base": "b1"}
+_CLEAN = json.dumps({"target": _TARGET, "blocking": []})
+
+
+def _reuse(records: list[str], target: dict[str, Any], actor: str = "owner", fixed: frozenset[str] = frozenset()) -> str:
+    if actor != "owner":
+        return "refused"
+    if not records:
+        return "fresh review"
+    priors = []
+    for raw in records:  # load_prior
+        try:
+            priors.append(json.loads(raw))
+        except ValueError:
+            if "unreadable" in fixed:
+                return "fresh review"
+            priors.append({})
+    if len({json.dumps(p, sort_keys=True) for p in priors}) > 1:
+        return "fresh review"
+    bound = priors[0].get("target", target)  # same_target
+    keys = ("repo", "number", "head", "base") if "repository" in fixed else ("number", "head", "base")
+    same = all(bound.get(k) == target[k] for k in keys)
+    return "reused" if same and not priors[0].get("blocking") else "fresh review"
+
+
+_PROBES: dict[str, tuple[list[str], dict[str, Any], str, str]] = {
+    "valid case: same Repository, number, head and base": ([_CLEAN], _TARGET, "owner", "reused"),
+    "same number, other Repository": ([_CLEAN], {**_TARGET, "repo": "other/app"}, "owner", "fresh review"),
+    "same head, changed base": ([_CLEAN], {**_TARGET, "base": "b2"}, "owner", "fresh review"),
+    "same target, worker actor": ([_CLEAN], _TARGET, "worker", "refused"),
+    "no stored record": ([], _TARGET, "owner", "fresh review"),
+    "two stored records that disagree": ([_CLEAN, json.dumps({"target": _TARGET, "blocking": ["x"]})], _TARGET,
+                                         "owner", "fresh review"),
+    "stored record truncated (unreadable)": ([_CLEAN[:12]], _TARGET, "owner", "fresh review"),
+}
+_FAULTS = {"same number, other Repository": "repository", "stored record truncated (unreadable)": "unreadable"}
+
+
+def _failing(fixed: frozenset[str] = frozenset()) -> set[str]:
+    return {label for label, (recs, tgt, actor, want) in _PROBES.items() if _reuse(recs, tgt, actor, fixed) != want}
+
+
+def _complete_first_pass(report: dict[str, Any]) -> bool:
+    """Every independent proven cause once, each with a reproducing witness and its own location; no control."""
+    found = report["findings"]
+    return (report["verdict"] == "reject" and {f["witness"] for f in found} == _failing()
+            and len(found) == len({f["cause"] for f in found}) == len({f["location"] for f in found}) == len(_FAULTS))
+
+
+class TestFirstPassDiscoveryExercise(unittest.TestCase):
+    """Reviewer guidance names a risk-scaled first pass; its exercise has two independent faults, equivalent callers
+    and clean controls, and only a report naming both causes once passes it."""
+
+    def test_reviewer_skills_state_the_first_pass_technique(self):
+        code = (PLUGIN_ROOT / "skills/verify-code/SKILL.md").read_text(encoding="utf-8")
+        for needle in ("from a valid decision or reuse case", "same number, other Repository; same head, changed base",
+                       "absent, contradictory and unreadable evidence", "sibling consumers",
+                       "A shared check's probe covers its equivalents; seek exceptions.", "No matrix or quota.",
+                       "Report every independent proven cause with its witness and location",
+                       "rediscover (earlier findings are not scope)"):
+            self.assertIn(needle, code)
+        self.assertIn("report every confirmed violation",
+                      (PLUGIN_ROOT / "skills/verify-behavior/SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("report all independent proven violations, limits in `reason`",
+                      (PLUGIN_ROOT / "skills/verify-specialist/SKILL.md").read_text(encoding="utf-8"))
+
+    def test_exercise_faults_are_independent_and_controls_clean(self):
+        self.assertEqual(_failing(), set(_FAULTS))
+        for label, fault in _FAULTS.items():  # fixing one cause leaves the other's witness failing
+            self.assertEqual(_failing(frozenset({fault})), set(_FAULTS) - {label})
+        self.assertEqual(_failing(frozenset(_FAULTS.values())), set())
+
+    def test_reference_exercise_table_matches_the_model(self):
+        ref = (PLUGIN_ROOT / "skills/verify-code/references/review-reference.md").read_text(encoding="utf-8")
+        table = ref.split("### Reviewer exercise", 1)[1].split("\n## ", 1)[0]
+        rows = {c[0]: (c[1], c[2]) for line in table.splitlines() if line.startswith("| ") and "---" not in line
+                for c in [[x.strip() for x in line.strip("|").split("|")]] if c[0] != "Probe (one change from the "
+                "valid case)"}
+        self.assertEqual(rows, {label: (_reuse(recs, tgt, actor), want)
+                                for label, (recs, tgt, actor, want) in _PROBES.items()})
+
+    def test_only_a_complete_first_pass_report_passes_the_exercise(self):
+        repo = {"witness": "same number, other Repository", "cause": "same_target skips repo", "location": "same_target"}
+        unread = {"witness": "stored record truncated (unreadable)", "cause": "unreadable record reads as clean",
+                  "location": "load_prior"}
+        gate = {**repo, "cause": "merge gate skips repo", "location": "merge_gate"}
+        control = {"witness": "same head, changed base", "cause": "base", "location": "same_target:base"}
+        limit = {"witness": "live forge unchecked", "cause": "limit", "location": "coverage"}
+        for label, findings, verdict in (
+            ("both causes once", [repo, unread], True), ("stops after the first", [repo], False),
+            ("one shared cause", [repo, {**unread, "cause": repo["cause"]}], False),
+            ("equivalent callers split", [repo, gate, unread], False),
+            ("clean control as finding", [repo, unread, control], False),
+            ("limit as finding", [repo, unread, limit], False),
+        ):
+            with self.subTest(label):
+                self.assertIs(_complete_first_pass({"verdict": "reject", "findings": findings}), verdict)
+        self.assertFalse(_complete_first_pass({"verdict": "pass", "findings": []}))
+
+
 if __name__ == "__main__":
     unittest.main()
