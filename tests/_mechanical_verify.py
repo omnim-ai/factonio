@@ -136,3 +136,14 @@ def keep_workstream_live(workstream: str = WORKSTREAM) -> str:
     from factonio.orchestrator import spawn_build_card
 
     return str(spawn_build_card("acme/svc", workstream, "Keep", "Keep the Workstream live.")["task_id"])
+
+
+def done_builds(workstream: str, count: int) -> list[str]:
+    """``count`` completed Build Cards of ``workstream``: each later one a Retry whose Verify round is a fresh one."""
+    from factonio.orchestrator import spawn_build_card
+    from tests._repo_fixtures import _complete
+
+    ids = [str(spawn_build_card("acme/svc", workstream, f"Build {i}", "Build it.")["task_id"]) for i in range(count)]
+    for task_id in ids:
+        _complete(task_id, None)
+    return ids

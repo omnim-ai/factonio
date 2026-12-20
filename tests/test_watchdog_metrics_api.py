@@ -31,7 +31,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
-from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
+from tests._mechanical_verify import done_builds, start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -1773,7 +1773,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             self.assertFalse((home / "nope.db").exists())
             _cp_register(home, specs=("ws-loc",))
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
-            pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
+            pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA, impl_card_id=(builds := done_builds("ws-loc", 2))[0])
             pending = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
             self.assertEqual((pending["verified"], pending["mode"], pending["consensus"]), (False, "standard", "pending"))
             self.assertEqual(len(pending["lanes"]), 2)
@@ -1781,7 +1781,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             _cp_complete(pair["verify_behavior_task_id"], None)
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"],
                              "a done card without an explicit verdict never counts as a pass")
-            again = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
+            again = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA, impl_card_id=builds[1])  # a Retry Build
             _cp_complete(again["verify_code_task_id"], "pass")
             _cp_complete(again["verify_behavior_task_id"], "pass")
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
@@ -1789,7 +1789,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
             _cp_register(home, specs=("ws-loc",))
-            pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
+            pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA, impl_card_id=(builds := done_builds("ws-loc", 2))[0])
             _cp_complete(pair["verify_code_task_id"], "pass")
             _cp_complete(pair["verify_behavior_task_id"], "pass")
             ok = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA.upper())
@@ -1801,7 +1801,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
                 with self.subTest(kwargs=kwargs):
                     args = {"repo": "acme/svc", "branch": "feat/x", "head_sha": _SHA, **kwargs}
                     self.assertFalse(status(db, **args)["verified"])
-            reject = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
+            reject = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA, impl_card_id=builds[1])
             _cp_complete(reject["verify_behavior_task_id"], "reject", findings=["boom"])
             rej = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
             self.assertEqual((rej["verified"], rej["consensus"]), (False, "reject"))

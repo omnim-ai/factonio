@@ -368,6 +368,11 @@ class TestRoundSelection(unittest.TestCase):
             (req_high, [self._round("active")], "refuse"),
             (req_high, [self._round("settled")], "create"),
             ({**req_high, "panel": (("c", None, None, None),)}, [self._round("queued", **high)], "create"),
+            ({**self.REQUEST, "contract_sha256": "new"}, [self._round("settled", contract_sha256="old")], "create"),
+            ({**self.REQUEST, "contract_sha256": "new"}, [self._round("active", contract_sha256="old")], "refuse"),
+            ({**self.REQUEST, "contract_sha256": "same"}, [self._round("active", contract_sha256="same")], "reuse"),
+            (self.REQUEST, [self._round("queued", zero_scope=True)], "create"),
+            ({**self.REQUEST, "zero_scope": True}, [self._round("active")], "reuse"),
         ]
         for request, rounds, action in cases:
             with self.subTest(request=request, rounds=rounds):

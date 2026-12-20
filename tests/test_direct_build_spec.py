@@ -336,16 +336,18 @@ class TestZeroScopeBriefing(unittest.TestCase):
                 self.assert_zero(res)
                 if harness:
                     self.assertIn("Passed — Acceptance Criteria Only", self._bodies(res)[1][0])
-                panel = json.loads(tools["factonio_spawn_verify"]["handler"]({
-                    "repo": "acme/svc", "workstream": ws, "branch": "feat", "base_branch": "main", "head_sha": head,
-                    "rigor": "high", "panel_models": TWO_VENDORS}))
+                high = {"repo": "acme/svc", "workstream": ws, "branch": "feat", "base_branch": "main", "head_sha": head,
+                        "rigor": "high", "panel_models": TWO_VENDORS}
+                panel = json.loads(tools["factonio_spawn_verify"]["handler"](high))
                 self.assertTrue(panel["ok"], panel)
                 self.assert_zero(panel)
 
                 holdout = holdout_dir_path(ws)
                 (holdout / "s1.md").write_text("Export twice.\n", encoding="utf-8")
+                fresh = json.loads(tools["factonio_spawn_verify"]["handler"](high))  # supersedes the zero-scope panel
+                self.assertEqual((fresh["ok"], fresh.get("round_reused")), (True, None), fresh)
                 code, res = _verify(run, ws, head, "--rigor", "standard")  # the reused receipt hides nothing
-                self.assertEqual(code, 0, res)
+                self.assertEqual((code, res.get("round_reused")), (0, True), res)
                 self.assert_full(res)
                 if harness:
                     self.assertIn("run EVERY prose scenario", self._bodies(res)[1][0])

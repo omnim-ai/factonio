@@ -107,9 +107,21 @@ def matches(request: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
     return key is not None and key == request["key"] and _same_base(request, ev) and _same_build(request, row)
 
 
+def same_obligations(request: Mapping[str, Any], evidence: Mapping[str, Any]) -> bool:
+    """The round reviewed the same linked documents (digest, when both are known) and specialist policy, and a round
+    run with zero hidden scenarios never covers a request that now has some."""
+    recorded = evidence.get("contract_sha256")
+    if recorded and request.get("contract_sha256") and recorded != request["contract_sha256"]:
+        return False
+    if evidence.get("zero_scope") is True and not request.get("zero_scope"):
+        return False
+    return recorded_specialists(evidence) == request["specialists"]
+
+
 def covers(request: Mapping[str, Any], evidence: Mapping[str, Any]) -> bool:
     """Whether a recorded round satisfies the request: high covers standard (and high with the same roster), and
-    the round must carry the same specialist policy; a Code Check-only round never covers a full Behavior Check."""
+    the round carries the same obligations (`same_obligations`); a Code Check-only round never covers a full
+    Behavior Check."""
     rigor = recorded_rigor(evidence)
     if rigor == "high":
         if request["rigor"] == "high" and panel_roster(evidence.get("panel_lanes")) != request["panel"]:
@@ -118,7 +130,7 @@ def covers(request: Mapping[str, Any], evidence: Mapping[str, Any]) -> bool:
         return False
     elif evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY and request["behavior"] == "full":
         return False
-    return recorded_specialists(evidence) == request["specialists"]
+    return same_obligations(request, evidence)
 
 
 def classify(row: Mapping[str, Any], cards: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:

@@ -5,11 +5,18 @@ unwindowed ``spawn_verify`` history and the board state of every Card it names, 
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.config import PLUGIN_ID
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board, open_board_ro
+from ..foundation.store_kanban import (
+    KANBAN_WORKSTREAM_COLUMN,
+    CardStateUnknown,
+    open_board,
+    open_board_ro,
+    preflight_card_creation,
+)
 from ..trail import query_decisions_by_name
 from ..verification.pause import verification_key
 from ..verification.round_replay import (
@@ -22,6 +29,8 @@ from ..verification.round_replay import (
     specialist_key,
 )
 from .common import facade, mapping_or_empty
+from .mechanical_verify import mv_spawned
+from .run_documents import linked_documents
 
 CREATE_FRESH: dict[str, Any] = {"action": "create", "supersede": []}
 SUPERSEDED_NOTE = (
@@ -42,7 +51,21 @@ def replay_request(ctx: Mapping[str, Any], panel: Optional[Mapping[str, Any]], r
         "panel": request_roster(panel["entries"]) if panel is not None else None,
         "behavior": "full" if receipt is None else "mechanical_only",
         "specialists": None if plan is None else specialist_key(plan["policy_revision"], reviewers),
+        "contract_sha256": ctx.get("contract_sha256"),
+        "zero_scope": bool(ctx.get("zero_scope")),
     }
+
+
+def contract_sha256(ctx: Mapping[str, Any]) -> Optional[str]:
+    """One digest of the documents a full round links (Specification, selected Acceptance Contract): an amended
+    contract is a changed review requirement. ``None`` when one cannot be read (then it is not compared)."""
+    digest = hashlib.sha256()
+    try:
+        for path, _ in linked_documents(ctx, behavior=True):
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 def _board_cards(board: Optional[str], workstream: str, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
@@ -162,3 +185,34 @@ def supersede(ctx: Mapping[str, Any], rounds: Sequence[Mapping[str, Any]], decis
             if kanban_db.archive_task(conn, card_id, signal_fn=_never_signal):
                 retired.append(card_id)
     return retired
+
+
+def _round_evidence(ctx: Mapping[str, Any], mode: Any, supersedes: list[Any]) -> dict[str, Any]:
+    """What the new ``spawn_verify`` row adds so later requests can match it: review base, linked-document digest,
+    zero hidden scenarios, the original mode and the rounds it supersedes."""
+    out = {"review_base": ctx.get("review_base"), "contract_sha256": ctx.get("contract_sha256"),
+           "zero_scope": True if ctx.get("zero_scope") else None, "verification_mode": mode,
+           "supersedes": supersedes or None}
+    return {k: v for k, v in out.items() if v}
+
+
+def admit_round(ctx: dict[str, Any], gate: dict[str, Any], panel: Optional[Mapping[str, Any]],
+                receipt: Optional[Mapping[str, Any]], plan: Optional[Mapping[str, Any]], *,
+                base: Mapping[str, Any], spawn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Under the board spawn lock, after every gate: replay the governing round (`admission`), refuse a conflicting
+    one (``ValueError`` with its reason), or ``spawn`` the round and then archive the queued rounds it supersedes."""
+    ctx["contract_sha256"] = contract_sha256(ctx)
+    admit = admission(ctx, panel, receipt, plan)
+    if admit["action"] == "refuse":
+        raise ValueError(admit["reason"])
+    if admit["action"] == "reuse":
+        preflight_card_creation(ctx["workstream"], ctx["board"])  # a paused or closed Workstream replays nothing
+        reused = reused_result(ctx, base, admit["round"])
+        original = reused.get("mechanical_verify_decision_id")
+        return {**mv_spawned(reused, gate), **({"mechanical_verify_decision_id": original} if original else {})}
+    ctx["round_evidence"] = _round_evidence(ctx, base.get("verification_mode"),
+                                            [r["decision_id"] for r in admit["supersede"]])
+    res = spawn()
+    if admit["supersede"]:
+        res["superseded_cards"] = supersede(ctx, admit["supersede"], ctx.get("spawn_decision"))
+    return mv_spawned(res, gate)
