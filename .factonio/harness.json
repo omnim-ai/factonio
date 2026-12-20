@@ -112,6 +112,7 @@
         "src/factonio/verification/findings_ledger.py",
         "src/factonio/verification/pause.py",
         "src/factonio/verification/rounds.py",
+        "src/factonio/verification/round_replay.py",
         "src/factonio/verification/retry_assessment.py",
         "src/factonio/verification/retry_wake_notice.py",
         "src/factonio/verification/review_correction.py",
