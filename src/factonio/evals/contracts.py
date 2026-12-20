@@ -21,12 +21,23 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             " invariant; assign enforceable rules to executable rungs (types, lints, AST/architecture checks, tests, or"
             " `.factonio/` hooks) and delete superseded prose.",
         )),
+        ("planned_units_match_dag", "Reports planned_units matching the spec.md Task DAG", (
+            "`planned_units`: integer `>= 1` matching `spec.md` Units",
+        )),
         ("journey_contracts_inherited", "Inherits journey contracts; never proposes relaxing one", (
             "**Journey contracts:** inherit the Card's journeys, list affected ones in `spec.md`, ask the owner"
             " about coverage gaps, never propose relaxing one; `perf` benchmarks with its `probe`.",
         )),
     ),
     "build": (
+        ("complete_in_scope_change", "Reaches every affected place and adds nothing unrequested; no listing ritual", (
+            "**Complete, in-scope change:** the change reaches every affected caller, test, fixture, config and"
+            " export, breaks nothing users rely on, and adds nothing unrequested.",
+        )),
+        ("retry_continues_same_change", "A Retry resumes or cold-restarts the same Change, never a second one", (
+            "- **Resume** when state is coherent (builds, tests run, PR matches); never open a second PR.",
+            "reuse the PR (`--force-with-lease`).",
+        )),
         ("executable_guards_over_prose", "Prefers executable guards over growing agent-facing prose", (
             "**Executable guards over prose:** prefer executable guards (types, lints, AST/architecture checks, tests)"
             " over adding or growing agent-facing prose; delete prose superseded by new checks; keep remaining"
@@ -39,6 +50,10 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
         ("journey_contracts_never_edited", "Never edits journey contracts, probes or fixtures", (
             "**Journey contracts:** never edit one, its `probe` or `fixtures` (no Specification authorizes it);"
             " block `needs_input` instead.",
+        )),
+        ("class_wide_correction", "A Retry corrects each owed finding's whole class and reports its corrections", (
+            "(each with a test or a stated proof) for its whole affected class",
+            "Report `corrections` for each `- Mandatory findings:` id.",
         )),
     ),
     "verify-code": (
@@ -58,6 +73,15 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             "**Agent-facing prose audit:** flag added or bloated agent-facing prose (`AGENTS.md`, rules, skills,"
             " architecture markdown) restating code/types/file layouts or documenting a mechanically enforceable rule"
             " instead of encoding it in executable checks.",
+        )),
+        ("complete_report", "Keeps checking past a blocker, keeps shared causes and states coverage on any verdict", (
+            "a blocker settles the verdict, not the search.", "one `cause` per shared mechanism",
+            "`coverage` states what you checked (how, result) and material limits.",
+            "A narrow, well-supported pass is valid; never speculation, nits or unchecked areas as findings.",
+        )),
+        ("recheck_judges_the_class", "Rechecks the affected class; history and Build claims certify nothing", (
+            "judge the whole affected class against `spec.md`, not the suggested patch;",
+            "earlier passes and the Build's `corrections` are claims to retest, not verdicts.",
         )),
         ("journey_probe_fidelity", "Judges journey probe fidelity beyond mechanical loosening", (
             "**Journey probe fidelity:** a changed journey `probe`/`fixtures` must observe the real end boundary,"

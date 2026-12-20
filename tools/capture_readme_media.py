@@ -4,6 +4,11 @@
 Usage:
     # Preview every scene live in any browser (zero external dependencies):
     python3 tools/capture_readme_media.py --serve-only --port 18432
+    # ... through the host's real React reconciler instead of the shim (after `bun install`):
+    python3 tools/capture_readme_media.py --serve-only --port 18432 --react real
+
+    # Capture the README PNGs plus every QA preview; each intervention and Insights scene's data-qa-overflow must be empty:
+    python3 tools/capture_readme_media.py --capture --only sidebar,dashboard,inbox --out /tmp/media --qa-dir /tmp/media/qa
 
     # Build GIFs from captured frame directories (requires ffmpeg):
     python3 tools/capture_readme_media.py --encode-gifs --frames-dir /tmp/factonio-frames --out docs/images
@@ -18,14 +23,19 @@ from __future__ import annotations
 
 import argparse
 import glob
+import html
 import http.server
+import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # The stdlib-only asset modules sit next to this script; tests exec it by path (`spec_from_file_location`).
@@ -33,7 +43,12 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+from capture_readme_media_dependencies import DEPENDENCIES_SCENES
+from capture_readme_media_insights import INSIGHTS_SCENES
+from capture_readme_media_interventions import INTERVENTION_SCENES, MISSING_ITEMS
 from capture_readme_media_mock import SHARED_MOCK_DATA_JS
+from capture_readme_media_verify import VERIFY_SCENES
+from capture_readme_media_work_deps import WORK_DEPS_SCENES
 from capture_readme_media_scenes import (
     DASHBOARD_HTML,
     RAIL_LAYOUT_HTML,
@@ -69,13 +84,15 @@ VIRTUAL_ROUTES: dict[str, tuple[str, str]] = {
 
 
 class HarnessHandler(http.server.BaseHTTPRequestHandler):
+    routes: dict[str, tuple[str, str]] = VIRTUAL_ROUTES
+
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
-        if path in VIRTUAL_ROUTES:
-            ctype, body = VIRTUAL_ROUTES[path]
+        if path in self.routes:
+            ctype, body = self.routes[path]
             self._send_bytes(ctype, body.encode("utf-8"))
         else:
             self._serve_repo_file(path)
@@ -170,9 +187,23 @@ def encode_gif(frame_paths: list[Path], durations_s: list[float], out_gif: Path,
         palette_file.unlink(missing_ok=True)
 
 
-def serve(port: int) -> None:
+def harness_handler(react: str = "shim") -> type[HarnessHandler]:
+    """The request handler serving `react` as the zero-dependency shim, or (`real`) the host's React reconciler."""
+    if react == "shim":
+        return HarnessHandler
+    if react != "real":
+        raise ValueError(f"unknown --react {react!r}: expected shim or real")
+    from capture_readme_media_react import real_react_routes
+
+    class RealReactHarnessHandler(HarnessHandler):
+        routes = {**VIRTUAL_ROUTES, **real_react_routes()}
+
+    return RealReactHarnessHandler
+
+
+def serve(port: int, react: str = "shim") -> None:
     socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.TCPServer(("127.0.0.1", port), HarnessHandler) as httpd:
+    with socketserver.TCPServer(("127.0.0.1", port), harness_handler(react)) as httpd:
         print(f"Serving Factonio Desktop capture harness on http://127.0.0.1:{port}", flush=True)
         for route in [r for r in sorted(VIRTUAL_ROUTES) if r.endswith(".html")]:
             print(f"  http://127.0.0.1:{port}{route}", flush=True)
@@ -328,9 +359,16 @@ def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scal
 # target -> (harness page, viewport width, viewport height) for the static PNG captures.
 STATIC_CAPTURES = {
     "dashboard": ("dashboard.html", 1440, 1160),
-    "inbox": ("dashboard.html?tab=work&item=land_change-3f9a1c2b7d4e5f60", 1440, 1160),
+    "inbox": ("dashboard.html?scene=decision", 1440, 1160),
     "sidebar": ("sidebar.html", 1100, 1760),
     "settings": ("settings.html", 980, 1660),
+}
+# target -> further committed captures (file name, harness page, viewport) written to docs/images beside `<target>.png`.
+# Insights also opens each diagnosis inline: rising output per call at steady throughput, and one slow check.
+INSIGHTS_DIAGNOSES = (("output", "output_tokens_per_call"), ("slow-hook", "mechanical_seconds"))
+PUBLISHED_EXTRA_CAPTURES = {
+    "dashboard": (("insights.png", "dashboard.html?tab=insights", 1440, 1160),
+                  *((f"insights-{n}.png", f"dashboard.html?tab=insights&inspect={m}&open=1", 1440, 1160) for n, m in INSIGHTS_DIAGNOSES)),
 }
 # target -> QA-only variants (file name, harness page, viewport) written to --qa-dir, never docs/images.
 QA_STATIC_CAPTURES = {
@@ -352,24 +390,110 @@ QA_STATIC_CAPTURES = {
         # `?theme=light` serves the GitHub Light host tokens on every page.
         ("sidebar-320-calm-light.png", "sidebar.html?pane=320&scene=calm&popover=1&theme=light", 1100, 1560),
         ("sidebar-320-blocking-light.png", "sidebar.html?pane=320&scene=blocking&theme=light", 1100, 1560),
+        # The open Unit's verification states (`?scene=verify-<name>`): all eight at 320 px, `pending` narrow, wide, light.
+        *((f"sidebar-320-verify-{n}.png", f"sidebar.html?pane=320&scene=verify-{n}", 1100, 1560) for n in VERIFY_SCENES),
+        ("sidebar-260-verify-pending.png", "sidebar.html?pane=260&scene=verify-pending", 1040, 1560),
+        ("sidebar-560-verify-pending.png", "sidebar.html?pane=560&scene=verify-pending", 1340, 1560),
+        ("sidebar-320-verify-pending-light.png", "sidebar.html?pane=320&scene=verify-pending&theme=light", 1100, 1560),
     ),
     "dashboard": (
         ("dashboard-calm.png", "dashboard.html?scene=calm", 1440, 1160),
         ("dashboard-blocking.png", "dashboard.html?scene=blocking", 1440, 1160),
         ("dashboard-blocking-light.png", "dashboard.html?scene=blocking&theme=light", 1440, 1160),
         ("dashboard-ledger-ready-light.png", "dashboard.html?tab=ledger&draft=ready&theme=light", 1440, 1160),
+        # Unit dependencies on the Work tab (`?scene=dependencies*`): each at 1440 px dark and 1024 px light.
+        *((f"dashboard-{s}{suffix}.png", f"dashboard.html?scene={s}{query}", w, 1400)
+          for s in WORK_DEPS_SCENES for suffix, query, w in (("", "", 1440), ("-1024-light", "&theme=light", 1024))),
     ),
     "settings": (("settings-light.png", "settings.html?theme=light", 980, 1660),),
 }
+# The intervention card scenes (`?scene=`, plus the recovery's `present` re-check): each at 1440 px (the Work tab) and
+# in a 320 and a 260 px sidebar, then the dashboard's other `missing` items. Each is also read for its
+# `data-qa-overflow`, which must be empty (`qa-overflow.json` in --qa-dir).
+_IV_QUERIES = tuple((s, f"scene={s}") for s in INTERVENTION_SCENES[:2]) + (("recovery-present", "scene=recovery&check=present"),) \
+    + tuple((s, f"scene={s}") for s in INTERVENTION_SCENES[2:])
+INTERVENTION_QA = {
+    "sidebar": tuple((f"sidebar-{w}-{name}.png", f"sidebar.html?pane={w}&{query}", w + 780, 3600 if name == "missing" else 2400)
+                     for name, query in _IV_QUERIES for w in (320, 260)),
+    "dashboard": tuple((f"dashboard-{name}.png", f"dashboard.html?{query}", 1440, 1600) for name, query in _IV_QUERIES)
+    + tuple((f"dashboard-missing-{name}.png", f"dashboard.html?scene=missing&tab=work&item={item}", 1440, 1600) for name, item in MISSING_ITEMS),
+}
+# The Insights scenes: Performance wide and dark, narrow and light, each diagnosis open inline narrow and light, then
+# each `?scene=insights-<name>` (an older backend's legacy Insights, pending, empty, call data unavailable, a retryable
+# failure, a failed live refresh over loaded plots, plots without details, a stale detail snapshot); also read for
+# `data-qa-overflow`.
+# A stale detail snapshot only shows once a point is selected: its first detail read answers 409.
+_SCENE_INSPECT = {"stale": "&inspect=output_tokens_per_call"}
+INSIGHTS_QA = {
+    "dashboard": (("dashboard-insights.png", "dashboard.html?tab=insights", 1440, 2200),
+                  ("dashboard-insights-390-light.png", "dashboard.html?tab=insights&theme=light", 390, 3600),
+                  *((f"dashboard-insights-{n}-390-light.png", f"dashboard.html?tab=insights&theme=light&inspect={m}&open=1", 390, 3600)
+                    for n, m in INSIGHTS_DIAGNOSES),
+                  ("dashboard-insights-legacy.png", "dashboard.html?tab=insights&scene=insights-legacy&range=24h", 1440, 1400),
+                  *((f"dashboard-insights-{s}.png", f"dashboard.html?tab=insights&scene=insights-{s}{_SCENE_INSPECT.get(s, '')}", 1440, 2200)
+                    for s in INSIGHTS_SCENES[1:])),
+}
+# The sidebar dependency scenes at 260, 320 and 560 px, dark and light: each one's `data-qa-overflow` (clipped text, a
+# line 2 taller than 24 px, a control under 24 px) must be empty too.
+DEPENDENCIES_QA = {
+    "sidebar": tuple((f"sidebar-{w}-{scene}{'-light' if light else ''}.png", f"sidebar.html?pane={w}&scene={scene}{'&theme=light' if light else ''}",
+                      w + 780, 3000) for scene in DEPENDENCIES_SCENES for w in (260, 320, 560) for light in (False, True)),
+}
+_QA_OVERFLOW_RE = re.compile(r'\bdata-qa-overflow="([^"]*)"')
 
 
-def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> None:
-    """Static PNG screenshots plus the architecture QA preview."""
+QaPage = tuple[str, str, int, int]  # (QA file name, harness page, viewport width, viewport height)
+
+
+def _page_overflow(chrome: str, url: str, width: int, height: int) -> str | None:
+    """The `data-qa-overflow` one harness page sets once rendered in headless Chromium (None: the page set none)."""
+    proc = subprocess.run(
+        [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars", f"--window-size={width},{height}",
+         "--virtual-time-budget=5000", "--dump-dom", url],
+        check=True, capture_output=True, text=True, timeout=120,
+    )
+    found = _QA_OVERFLOW_RE.search(proc.stdout)
+    return html.unescape(found.group(1)) if found else None
+
+
+def qa_overflow(chrome: str, pages: Sequence[QaPage], base: str | None = None) -> dict[str, str | None]:
+    """Each page's `data-qa-overflow` by QA file name with every card disclosure open (`&qa=1`), read four at a time;
+    without `base` the harness is served here. Every intervention page carries a query, so `&qa=1` appends to it."""
+    httpd, served = (None, base) if base is not None else _start_capture_server()
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            found = pool.map(lambda p: _page_overflow(chrome, f"{served}/__harness/{p[1]}&qa=1", p[2], p[3]), pages)
+            return dict(zip([p[0] for p in pages], found, strict=True))
+    finally:
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+def _capture_interventions(chrome: str, base: str, targets: list[str], qa_dir: Path) -> dict[str, str | None]:
+    """Capture every intervention, Insights and dependency scene variant of `targets` into `qa_dir`; return each one's `data-qa-overflow`."""
+    pages = [v for t in targets for v in (*INTERVENTION_QA.get(t, ()), *INSIGHTS_QA.get(t, ()), *DEPENDENCIES_QA.get(t, ()))]
+    for name, page, width, height in pages:
+        capture_url(chrome, f"{base}/__harness/{page}", qa_dir / name, width, height, scale=2)
+        print(f"Wrote QA preview {qa_dir / name}")
+    report = qa_overflow(chrome, pages, base)
+    for name, found in report.items():
+        print(f"data-qa-overflow {name}: {found!r}")
+    (qa_dir / "qa-overflow.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
+def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> dict[str, str | None]:
+    """Static PNG screenshots plus the QA previews; returns the intervention scenes' `data-qa-overflow` (with --qa-dir)."""
     for target, (page, width, height) in STATIC_CAPTURES.items():
         if target in targets:
             dest = out_dir / f"{target}.png"
             capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
             print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+    for name, page, width, height in (v for t in targets for v in PUBLISHED_EXTRA_CAPTURES.get(t, ())):
+        dest = out_dir / name
+        capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
+        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
     qa_variants = [v for t in targets for v in QA_STATIC_CAPTURES.get(t, ())] if qa_dir is not None else []
     for name, page, width, height in qa_variants:
         qa_dest = (qa_dir or out_dir) / name
@@ -380,6 +504,7 @@ def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], q
         if "architecture" in targets or (REPO_ROOT / "docs" / "images" / "architecture.svg").is_file():
             capture_url(chrome, f"{base}/docs/images/architecture.svg", arch_dest, 1080, 530, scale=2)
             print(f"Wrote QA preview {arch_dest} ({arch_dest.stat().st_size} bytes)")
+    return _capture_interventions(chrome, base, targets, qa_dir) if qa_dir is not None else {}
 
 
 def _capture_gif_demo(
@@ -426,18 +551,19 @@ def _copy_keyframes(qa_dir: Path, name: str, frames: list[Path], keyframes: tupl
         print(f"Wrote QA keyframe {qa_dest}")
 
 
-def capture_selected(out_dir: Path, targets: list[str], qa_dir: Path | None = None) -> None:
-    """Render the requested static screenshots and animated GIFs into `out_dir`."""
+def capture_selected(out_dir: Path, targets: list[str], qa_dir: Path | None = None) -> dict[str, str | None]:
+    """Render the requested static screenshots and animated GIFs into `out_dir`; returns `_capture_static`'s report."""
     chrome = find_chrome()
     _require_ffmpeg_for(targets)
     _prepare_output_dirs(out_dir, qa_dir)
     httpd, base = _start_capture_server()
     try:
-        _capture_static(chrome, base, out_dir, targets, qa_dir)
+        report = _capture_static(chrome, base, out_dir, targets, qa_dir)
         if any(t in GIF_TARGETS for t in targets):
             _capture_gifs(chrome, base, out_dir, targets, qa_dir)
     finally:
         httpd.shutdown()
+    return report
 
 
 def _require_ffmpeg_for(targets: list[str]) -> None:
@@ -454,14 +580,14 @@ def _prepare_output_dirs(out_dir: Path, qa_dir: Path | None) -> None:
         qa_dir.mkdir(parents=True, exist_ok=True)
 
 
-def _start_capture_server() -> tuple[socketserver.TCPServer, str]:
+def _start_capture_server(handler: type[HarnessHandler] = HarnessHandler) -> tuple[socketserver.TCPServer, str]:
     """Serve the harness on an ephemeral loopback port in a daemon thread; return the server and base URL."""
 
     class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
         daemon_threads = True
 
-    httpd = ThreadedServer(("127.0.0.1", 0), HarnessHandler)
+    httpd = ThreadedServer(("127.0.0.1", 0), handler)
     port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, f"http://127.0.0.1:{port}"
@@ -525,10 +651,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--qa-dir",
         type=Path,
         default=None,
-        help="Optional scratch directory where GIF keyframe PNGs and architecture.svg PNG preview are exported for visual QA.",
+        help="Optional scratch directory for the QA previews (GIF keyframes, architecture.svg, the intervention and Insights scenes); its "
+             "qa-overflow.json lists each scene's data-qa-overflow, and a non-empty one exits 1.",
     )
-    parser.add_argument("--serve-only", action="store_true", help="Serve the live HTML harness for browser inspection/capture.")
+    parser.add_argument("--serve-only", action="store_true",
+                        help="Serve the live HTML harness for browser inspection/capture. Insights states: dashboard.html?tab=insights&scene="
+                             f"insights-{{{','.join(INSIGHTS_SCENES)}}}; every page lists its mocked API requests in window.__harnessRequests.")
     parser.add_argument("--port", type=int, default=18432, help="Loopback port (default: 18432).")
+    parser.add_argument("--react", choices=("shim", "real"), default="shim",
+                        help="--serve-only renderer: the zero-dependency shim (default) or the host's real React (bun install first).")
     parser.add_argument("--encode-gifs", action="store_true", help="Encode GIFs from captured PNG frames.")
     parser.add_argument("--frames-dir", type=Path, default=None, help="Directory containing workflow/ and repo-editor/ PNG frames.")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "docs" / "images", help="Output directory for PNGs and GIFs.")
@@ -543,7 +674,7 @@ def main() -> int:
     elif args.capture:
         return _run_capture(args)
     elif args.serve_only:
-        serve(args.port)
+        serve(args.port, args.react)
         return 0
     elif args.encode_gifs:
         return _run_encode_gifs(args)
@@ -562,11 +693,14 @@ def _run_capture(args: argparse.Namespace) -> int:
 
 def _capture_and_report(args: argparse.Namespace, targets: list[str]) -> int:
     try:
-        capture_selected(args.out, targets, qa_dir=args.qa_dir)
+        report = capture_selected(args.out, targets, qa_dir=args.qa_dir)
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    return 0
+    clipped = {name: found for name, found in report.items() if found != ""}
+    for name, found in clipped.items():
+        print(f"Error: {name} data-qa-overflow is {found!r}, expected empty", file=sys.stderr)
+    return 1 if clipped else 0
 
 
 def _run_encode_gifs(args: argparse.Namespace) -> int:

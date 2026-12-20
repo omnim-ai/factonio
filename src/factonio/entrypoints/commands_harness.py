@@ -163,6 +163,8 @@ def _print_harness_check(res: dict[str, Any]) -> None:
             name = r.get("name") or r["command"]
             print(f"  {label}: [{'OK  ' if r['ok'] else 'FAIL'}] {name} (exit {r['exit_code']})")
             _print_journey_results((r.get("report") or {}).get("journeys") or {}, "    ")
+    for name in (res.get("hook_results") or {}).get("not_run") or []:
+        print(f"  Hooks: [NOT RUN] {name} (a required hook failed in an earlier batch)")
     for inv in (res.get("formal_invariants") or {}).get("invariants") or []:
         since = f" since {str(inv.get('sync_commit'))[:12]}" if inv.get("sync_commit") else ""
         print(f"  formal_spec: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
@@ -227,6 +229,10 @@ def _print_harness_run_mechanical_checks(res: dict[str, Any]) -> None:
         print(f"  {key}: {la.get(key)}")
     for err in res.get("errors") or []:
         print(f"  Error: {err}")
+    for opt in res.get("optional_hook_results") or []:
+        print(f"  Optional: [{'OK  ' if opt.get('ok') else 'FAIL'}] {opt.get('name')} (display-only, never blocks)")
+    for name in res.get("not_run_hooks") or []:
+        print(f"  Not run: {name} (a required hook failed in an earlier batch)")
 
 
 def _fmt_cmd(cmd: Any) -> str:
@@ -244,6 +250,8 @@ def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
     for probe in commands.get("sensitivity_probes") or []:
         pair = f"{_fmt_cmd(probe.get('command'))} / {_fmt_cmd(probe.get('negative_command'))}"
         lines.append(f"  sensitivity_probes: {pair}")
+    lines += [f"  hook_batches: batch {e.get('batch')} {e.get('hook')}{' (optional)' if e.get('optional') else ''}"
+              for e in commands.get("hook_batches") or [] if isinstance(e, dict)]
     return lines
 
 
@@ -263,6 +271,8 @@ def _print_harness_approve(res: dict[str, Any]) -> None:
               f"{accepted['base_sha'][:12]} head {accepted['head_sha'][:12]} digest {accepted['findings_digest'][:12]}")
         for j in accepted["loosened_journeys"]:
             print(f"    {j['journey']} [{j['hook']}]: {j['reason']}")
+        if accepted.get("allowed_paths"):
+            print(f"    allowed paths: {', '.join(accepted['allowed_paths'])}")
 
 
 _AUDIT_LIST_KEYS = (
@@ -533,7 +543,10 @@ def build_harness_parser(p: Any) -> Any:
                    help="approve (owner only): with --ref <full head SHA>, --base <ref> and --why, record one reserved "
                    "journey_contract_acceptance of exactly that head's journey-contract loosening against the base, "
                    "then approve the head's harness; refused for a head without journey loosening or one that changes "
-                   "any file outside .factonio/ and its journeys' probe / fixtures.")
+                   "any file outside .factonio/ and its journeys' probe / fixtures not named by --allow-path.")
+    p.add_argument("--allow-path", dest="allow_paths", action="append", default=None, metavar="PATH",
+                   help="approve --accept-journey-loosening (repeatable): one exact repository-relative companion file "
+                   "the Change also changes (no glob or directory); every such file must be named.")
     p.add_argument("--why", default=None, help="approve --accept-journey-loosening: the owner's rationale (required).")
     p.add_argument("--evidence", default=None,
                    help="journeys: evaluate this journey_perf evidence file (a regular, non-symlink file of at most "

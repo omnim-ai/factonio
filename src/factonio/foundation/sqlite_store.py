@@ -1,12 +1,10 @@
-"""SQLite mechanics shared by every store Factonio opens (`trail.db`, `summaries.db`, `resources.db`, and `kanban.db`
-read-only): idle detection, read-only and writable opens, the one-time setup guard and schema setup, read snapshots,
-``BEGIN IMMEDIATE`` transactions and table introspection. Each store keeps its own schema, queries, migrations and
-failure policy. Stdlib only, so every layer may use it."""
+"""SQLite mechanics of `resources.db` (the shared resource slot queue): read-only and writable opens, the one-time
+setup guard and schema setup, and ``BEGIN IMMEDIATE`` transactions. The store keeps its own schema, queries and failure
+policy. Stdlib only, so every layer may use it."""
 
 from __future__ import annotations
 
 import fcntl
-import os
 import sqlite3
 import threading
 import time
@@ -17,20 +15,9 @@ from typing import Callable, Iterator, Optional
 LOCK_POLL_S = 0.01
 
 
-def sqlite_idle(path: Path) -> bool:
-    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
-    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
-    closed when the file changes under the read."""
-    real = path.resolve()
-    return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
-
-
-def open_ro(path: Path, *, timeout_s: float, immutable: bool = False) -> sqlite3.Connection:
-    """``mode=ro`` connection with rows by name: never creates, migrates or write-locks the store. ``immutable`` (only
-    for a store with no ``-wal`` / ``-shm``, see `sqlite_idle`) takes no lock and leaves no sidecars, so
-    its caller must fail closed if the file changes during the read."""
-    uri = f"{path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(f"{uri}&immutable=1" if immutable else uri, uri=True, timeout=timeout_s)
+def open_ro(path: Path, *, timeout_s: float) -> sqlite3.Connection:
+    """``mode=ro`` connection with rows by name: never creates, migrates or write-locks the store."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout_s)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -93,23 +80,6 @@ def ensure_schema(conn: sqlite3.Connection, path: Path, schema_sql: str, *, read
 
 
 @contextmanager
-def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
-    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.
-
-    Always rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op.
-    """
-    if conn is None or conn.in_transaction:
-        yield
-        return
-    conn.execute("BEGIN")
-    try:
-        yield
-    finally:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-
-
-@contextmanager
 def immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """One ``BEGIN IMMEDIATE`` transaction (the write lock is taken up front), committed on success and rolled back
     on any error, which is re-raised."""
@@ -120,19 +90,3 @@ def immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
-
-
-def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False) -> set[str]:
-    """Column names of ``table`` (empty when it does not exist). An unreadable or corrupt database also reads as
-    empty, unless ``strict`` propagates its `sqlite3.Error` (callers that must fail closed)."""
-    try:
-        return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    except sqlite3.Error:
-        if strict:
-            raise
-        return set()
-
-
-def has_table(conn: sqlite3.Connection, table: str) -> bool:
-    """Whether ``table`` exists; a corrupt or unreadable store raises (unlike `table_columns`)."""
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone() is not None

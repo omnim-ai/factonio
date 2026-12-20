@@ -7,9 +7,10 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, tick } from './harness'
+import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
 
 const { STYLES } = await import('../styles/styles')
+const { framingSettled, stepWord } = await import('../views/rail/FramingRows')
 
 type Rec = Record<string, unknown>
 type Opts = UseQueryOptions<unknown>
@@ -94,7 +95,8 @@ const DETAIL = (anchorMs: number, o: Rec = {}) => ({
 interface Answers { [key: string]: unknown }
 
 /** Answer `['factonio','v2',...rest]` queries by `rest.join('/')`; anything unlisted stays loading. */
-function serve(answers: Answers) {
+function serve(served: Answers) {
+  const answers = servedSpines(served)
   env.queryData = { v2: (o: Opts) => {
     const k = (o.queryKey as QueryKey).slice(2).join('/')
     return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
@@ -158,77 +160,83 @@ describe('unit Signal Spine', () => {
   const expanded = (tree: unknown) => findAll(tree, byAttr('data-action', 'toggle-unit')).filter(h => h.node.props['aria-expanded'] === 'true').map(h => h.node.props['data-unit'])
   const stageRow = (tree: unknown, code: string) => get(tree, n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code, `stage ${code}`)
   const detailQueries = () => env.queries.filter(q => (q.key as unknown[]).join('/') === 'factonio/v2/workstream/alpha' && q.enabled).length
+  /** Opens `code`'s detail unless its served status already opened it. */
+  const openStage = (m: Mounted, code: string) => {
+    if (stageRow(m.render(), code).props['aria-expanded'] !== 'true') fire(find(m.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code))
+  }
+  const peekAt = (m: Mounted, code: string) => get(m.render(), n => n.props['className'] === 'fc2-sp-peek' && n.props['data-stage'] === code, `${code} detail`)
 
-  test('a unit row opens its Signal Spine in place and never navigates, at 320px and 600px; the open set survives a remount', () => {
-    for (const width of [320, 600]) {
-      env.navigations.length = 0
-      const storage = makeStorage()
-      const m = mountRail({ width, storage })
-      m.render()
-      toggle(m, 'pr:1')
-      toggle(m, 'pr:2')
-      const tree = m.render()
-      expect([width, env.navigations, expanded(tree)]).toEqual([width, [], ['pr:1', 'pr:2']])
-      expect(storage.data['rail.open']).toEqual(['alpha\u0000pr:1', 'alpha\u0000pr:2'])
-      // One workstream detail query for the open section, however many of its rows are open.
-      expect(detailQueries()).toBe(1)
-      const body = get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_1'))
-      expect([body.props['data-layout'], get(section(tree, 'alpha'), n => n.props['aria-controls'] === 'fc2-ub-alpha-pr_3a_1').props['data-unit']]).toEqual([width >= 560 ? 'side' : undefined, 'pr:1'])
-      // Four stage rows, each named by its served label and state for screen readers; served cells only (one Harness
-      // summary cell, served verdicts, served Merge Gate words); the served featured stage's detail is open.
-      const stages = findAll(body, byAttr('data-action', 'stage')).map(h => h.node)
-      expect(stages.map(n => get(n, byAttr('role', 'img')).props['aria-label'])).toEqual(['Build passed', 'Mechanical Verification passed', 'AI Verification passed', 'Merge Gate running'])
-      expect(stages.map(normText)).toEqual(['Build 2 rounds 1m 30s sonnet', 'Mechanical Verification 1m 8s Harness 2/2', 'AI Verification 42s Code Check Pass Behavior Check Pass', 'Merge Gate CI Running Reviews Approved Branch Up to date'])
-      expect(findAll(get(stages[1], hasCls('fc2-sp-cells')), byAttr('role', 'img')).map(g => g.node.props['aria-label'])).toEqual(['Harness passed'])
-      expect([stages.map(n => n.props['aria-expanded']), get(body, hasCls('fc2-sp-peek')).props['data-stage']]).toEqual([['false', 'false', 'false', 'true'], 'merge_gate'])
-      // A running or failing stage shows its live strip without a click: the CI checks that are not green.
-      expect(findAll(get(body, hasCls('fc2-sp-live')), hasCls('fc2-ck')).map(h => normText(h.node))).toEqual(['e2e', 'unit 1m 15s Open the run'])
-      // Remount with the same storage: still open. A second click closes, still without navigating.
-      const again = mountRail({ width, storage })
-      again.render()
-      expect(expanded(again.render())).toEqual(['pr:1', 'pr:2'])
-      toggle(again, 'pr:1')
-      expect([expanded(again.render()), storage.data['rail.open'], env.navigations]).toEqual([['pr:2'], ['alpha\u0000pr:2'], []])
-    }
-    // The stored set keeps only non-blank ids, the 24 most recent.
-    const stored = makeStorage({ 'rail.open': [...Array.from({ length: 30 }, (_, i) => `w\u0000u${i}`), '', 7, 'alpha\u0000pr:2'] })
-    const m = mountRail({ storage: stored })
-    expect(expanded(m.render())).toEqual(['pr:2'])
+  test('a unit row opens its Signal Spine in place and never navigates; the open override survives a remount', () => {
+    const storage = makeStorage()
+    const m = mountRail({ storage })
+    m.render()
     toggle(m, 'pr:1')
-    expect((stored.data['rail.open'] as string[]).length).toBe(24)
-    expect((stored.data['rail.open'] as string[]).slice(-2)).toEqual(['alpha\u0000pr:2', 'alpha\u0000pr:1'])
-    expect(mountRail({ storage: makeStorage({ 'rail.open': 'alpha\u0000pr:1' }) }).render()).toBeTruthy()
+    toggle(m, 'pr:2')
+    const tree = m.render()
+    // This fixture serves no `activity` (an older backend): closed by default, so each open is an override.
+    expect([env.navigations, expanded(tree)]).toEqual([[], ['pr:1', 'pr:2']])
+    expect(storage.data['rail.disclosure']).toEqual([{ id: 'alpha\u0000pr:1', open: true, status_at_toggle: '' }, { id: 'alpha\u0000pr:2', open: true, status_at_toggle: '' }])
+    // One workstream detail query for the open section, however many of its rows are open.
+    expect(detailQueries()).toBe(1)
+    const body = get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_1'))
+    expect([body.props['data-layout'], get(section(tree, 'alpha'), n => n.props['aria-controls'] === 'fc2-ub-alpha-pr_3a_1').props['data-unit']]).toEqual([undefined, 'pr:1'])
+    // Four stage rows, each named by its served label and state for screen readers: no round chip, duration or
+    // repeated check cells (only the Merge Gate's served words); no stage is in trouble, so every detail is closed.
+    const stages = findAll(body, byAttr('data-action', 'stage')).map(h => h.node)
+    expect(stages.map(n => get(n, byAttr('role', 'img')).props['aria-label'])).toEqual(['Build passed', 'Mechanical Verification passed', 'AI Verification passed', 'Merge Gate running'])
+    expect(stages.map(normText)).toEqual(['Build Passed', 'Mechanical Verification Passed', 'AI Verification Passed', 'Merge Gate Running CI Running Reviews Approved Branch Up to date'])
+    expect(stages.map(n => n.props['aria-label'])).toEqual(['Build Passed', 'Mechanical Verification Passed', 'AI Verification Passed', 'Merge Gate Running'])
+    expect([stages.map(n => n.props['aria-expanded']), find(body, hasCls('fc2-sp-peek'))]).toEqual([['false', 'false', 'false', 'false'], null])
+    // This list serves no `retry_summary` (an older backend): the open unit's head says only its served round count.
+    const head = (key: string) => get(tree, n => n.type === 'li' && n.props['data-unit'] === key)
+    expect([normText(get(head('pr:1'), hasCls('fc2-rt'))), find(head('pr:2'), hasCls('fc2-rt'))]).toEqual(['Round 2', null])
+    // A running or failing stage shows its live strip without a click: the CI checks that are not green.
+    expect(findAll(get(body, hasCls('fc2-sp-live')), hasCls('fc2-ck')).map(h => normText(h.node))).toEqual(['e2e', 'unit 1m 15s Open the run'])
+    // Remount with the same storage: still open. A second click returns to the default and deletes the entry.
+    const again = mountRail({ storage })
+    again.render()
+    expect(expanded(again.render())).toEqual(['pr:1', 'pr:2'])
+    toggle(again, 'pr:1')
+    expect([expanded(again.render()), storage.data['rail.disclosure'], env.navigations]).toEqual([['pr:2'], [{ id: 'alpha\u0000pr:2', open: true, status_at_toggle: '' }], []])
   })
 
-  test('the served featured stage opens one flat detail with its served facts; another stage replaces it; Escape closes it; from 560px it sits beside the spine', () => {
-    for (const width of [320, 600]) {
-      const m = mountRail({ width })
-      m.render()
-      toggle(m, 'pr:1')
-      let tree = m.render()
-      const peek = get(tree, hasCls('fc2-sp-peek'))
-      expect([stageRow(tree, 'merge_gate').props['aria-expanded'], stageRow(tree, 'merge_gate').props['aria-controls'], peek.props['id']]).toEqual(['true', 'fc2-ub-alpha-pr_3a_1-merge_gate', 'fc2-ub-alpha-pr_3a_1-merge_gate'])
-      expect(normText(peek)).toBe(`${width >= 560 ? 'Merge Gate ' : ''}1 of 3 CI checks passed. squash Head abcdef123456 Open Merge Gate in Inspector ↗`)
-      expect(get(peek, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
-      // Same state, new place: under its stage row when narrow, in the right column when wide.
-      const side = find(tree, hasCls('fc2-u-side'))
-      const inSide = side === null ? null : find(side.node, hasCls('fc2-sp-peek'))
-      expect([width, inSide !== null, find(stageRow(tree, 'merge_gate'), hasCls('fc2-sp-peek'))]).toEqual([width, width >= 560, null])
-      // Another stage replaces it (one per unit); the row's ↗ and the footer follow the open stage.
-      fire(find(tree, n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'build'))
-      tree = m.render()
-      expect(findAll(tree, hasCls('fc2-sp-peek')).map(h => h.node.props['data-stage'])).toEqual(['build'])
-      expect(normText(get(tree, hasCls('fc2-sp-peek')))).toContain('sonnet 30s Round 1 Code Check: Reject 6m 54s Open Build in Inspector ↗')
-      expect(get(section(tree, 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=build')
-      expect(get(get(tree, hasCls('fc2-u-foot')), n => n.type === 'a').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=build')
-      // Escape closes it and hands focus back to its stage row.
-      expect(keydown(get(tree, hasCls('fc2-sp-peek')), 'Escape').prevented).toBe(true)
-      tree = m.render()
-      expect([find(tree, hasCls('fc2-sp-peek')), m.focusLog.at(-1)?.startsWith('Build'), env.navigations]).toEqual([null, true, []])
-      expect(keydown(get(tree, hasCls('fc2-u-body')), 'Enter').prevented).toBe(false)
-      // Closed by the owner, it stays closed; the row's ↗ falls back to the served featured stage.
-      expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
-    }
+  test('a stage row opens its flat detail under it with its served facts; details open independently; Escape closes one', () => {
+    const m = mountRail()
+    m.render()
+    toggle(m, 'pr:1')
+    fire(find(m.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'merge_gate'))
+    let tree = m.render()
+    const peek = get(tree, hasCls('fc2-sp-peek'))
+    expect([stageRow(tree, 'merge_gate').props['aria-expanded'], stageRow(tree, 'merge_gate').props['aria-controls'], peek.props['id']]).toEqual(['true', 'fc2-ub-alpha-pr_3a_1-merge_gate', 'fc2-ub-alpha-pr_3a_1-merge_gate'])
+    expect([normText(peek), find(peek, n => n.type === 'a')]).toEqual(['1 of 3 CI checks passed. squash Head abcdef123456', null])
+    // One layout: the detail sits under its own stage row, never in a side column; its dashboard icon is on the row.
+    const gateLi = get(tree, n => n.type === 'li' && n.props['data-stage'] === 'merge_gate')
+    const icon = get(get(gateLi, hasCls('fc2-sp-hd')), byAttr('data-action', 'open-dashboard'))
+    expect([icon.props['href'], icon.props['aria-label'], icon.props['title']]).toEqual(['/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate', 'Open Merge Gate in dashboard', 'Open Merge Gate in dashboard'])
+    expect([find(tree, hasCls('fc2-u-side')), find(gateLi, hasCls('fc2-sp-peek')) !== null]).toEqual([null, true])
+    // Another stage opens beside it (each its own detail); the unit's foot links the Unit, each detail its stage. Lanes
+    // are named by phase (models stay in the Inspector) and earlier rounds are not repeated in the rail.
+    fire(find(tree, n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'build'))
+    tree = m.render()
+    expect(findAll(tree, hasCls('fc2-sp-peek')).map(h => h.node.props['data-stage'])).toEqual(['build', 'merge_gate'])
+    const buildPeek = () => get(m.render(), n => n.props['className'] === 'fc2-sp-peek' && n.props['data-stage'] === 'build')
+    expect(normText(buildPeek())).toBe('Build Done 30s Earlier rounds, oldest first Round Build Time 1 Done 30s')
+    expect(find(m.render(), hasCls('fc2-u-foot'))).toBeNull()
+    const unitIcon = get(get(m.render(), hasCls('fc2-urow-sub')), byAttr('data-action', 'open-dashboard'))
+    expect([unitIcon.props['href'], unitIcon.props['aria-label']]).toEqual(['/factonio?tab=work&ws=alpha&unit=pr%3A1', 'Open Land me in dashboard'])
+    // Escape in an open stage closes that one detail and hands focus back to its stage row.
+    const stageLi = (code: string) => get(m.render(), n => n.type === 'li' && n.props['data-stage'] === code)
+    expect(keydown(stageLi('build'), 'Escape').prevented).toBe(true)
+    tree = m.render()
+    expect([findAll(tree, hasCls('fc2-sp-peek')).map(h => h.node.props['data-stage']), m.focused()?.startsWith('Build'), env.navigations]).toEqual([['merge_gate'], true, []])
+    expect(keydown(get(tree, hasCls('fc2-u-body')), 'Enter').prevented).toBe(false)
+    // Escape in the other open stage closes it too, focus on its row; in a closed stage Escape is left to the host
+    // (neither prevented nor stopped), and other keys never close.
+    expect(keydown(stageLi('merge_gate'), 'Enter')).toEqual({ stopped: false, prevented: false })
+    expect(keydown(stageLi('merge_gate'), 'Escape')).toEqual({ stopped: true, prevented: true })
+    tree = m.render()
+    expect([stageRow(tree, 'merge_gate').props['aria-expanded'], find(tree, hasCls('fc2-sp-peek')), m.focused()?.startsWith('Merge Gate'), expanded(tree)]).toEqual(['false', null, true, ['pr:1']])
+    expect(keydown(stageLi('merge_gate'), 'Escape')).toEqual({ stopped: false, prevented: false })
   })
 
   test('a waiting harness check shows the served wait message under its name', () => {
@@ -257,15 +265,16 @@ describe('unit Signal Spine', () => {
       const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': { ...base, units } }) })
       m.render()
       toggle(m, 'pr:1')
-      return normText(get(m.render(), hasCls('fc2-sp-peek')))
+      openStage(m, 'merge_gate')
+      return normText(peekAt(m, 'merge_gate'))
     }
     const cases: [Rec, string, string][] = [
       [{ state: 'merged', merge_gate: null }, 'pass', 'Merged. The Merge Gate settled when this change landed.'],
       [{ state: 'merged', merge_gate: null }, 'pending', 'Merged. The Merge Gate settled when this change landed.'],
       [{ state: 'done', merge_gate: null }, 'pass', 'Merge Gate passed.'],
-      [{ state: 'attention', merge_gate: null }, 'fail', 'Merge Gate failed.'],
+      [{ state: 'attention', merge_gate: null }, 'fail', 'Merge Gate rejected.'],
       [{ merge_gate: null }, 'pending', NOT_STARTED],
-      [{ state: 'merged', merge_gate: SETTLED }, 'pass', 'Merged. The Merge Gate settled when this change landed. squash Head abcdef123456 Open Merge Gate in Inspector ↗'],
+      [{ state: 'merged', merge_gate: SETTLED }, 'pass', 'Merged. The Merge Gate settled when this change landed. squash Head abcdef123456'],
       [{ state: 'merged', merge_gate: { ...SETTLED, snapshot_ms: NOW - 120_000 } }, 'pass', 'squash Head abcdef123456 Checked '],
     ]
     for (const [o, status, want] of cases) {
@@ -276,10 +285,10 @@ describe('unit Signal Spine', () => {
     // The settled sentence stands in only for an empty settled gate; stored cells render under the stage row.
     const CELLS = [{ key: 'ci', label: 'CI', value: '3 of 3', state: 'pass' }]
     const withCells = peekOf({ state: 'merged', merge_gate: { ...SETTLED, cells: CELLS, snapshot_ms: NOW - 120_000 } }, 'pass')
-    expect(withCells).toBe('squash Head abcdef123456 Checked 2m ago Open Merge Gate in Inspector ↗')
+    expect(withCells).toBe('squash Head abcdef123456 Checked 2m ago')
   })
 
-  test('need pointer: an item the stack holds is one pointer line (one hold per screen), stray unit actions stay; Open in Work otherwise; footer', () => {
+  test('need line: an item the stack holds has no line in the unit (one hold per screen), stray unit actions stay; Action in dashboard otherwise; foot', () => {
     const COUNTERSIGN = { ...LAND, kind: 'countersign', label: 'Countersign', confirmation: 'confirm', endpoint: '/countersign', accepts_idempotency_key: false, inputs: [{ name: 'reason', label: 'Reason', type: 'multiline', required: true, max_length: 500 }] }
     const rejected = item('rej:2', 'review_rejection', true, { unit_key: 'pr:2', sentence: 'Code Check rejected round 1.', actions: [COUNTERSIGN] })
     const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream !== 'alpha' ? w : { ...w, units: w.units.map(u => (u.key === 'pr:2' ? { ...u, need: { item_id: 'rej:2', kind: 'review_rejection' } } : u)) })) }
@@ -293,61 +302,78 @@ describe('unit Signal Spine', () => {
     toggle(m, 'pr:2')
     let tree = m.render()
     const body = (key: string) => get(m.render(), byAttr('id', `fc2-ub-alpha-${key.replace(':', '_3a_')}`))
-    const pointer = (key: string) => get(body(key), hasCls('fc2-u-pointer'))
-    // The stack holds both items: each open unit points at it, so the sidebar shows the one Land hold (in the stack).
-    expect([normText(pointer('pr:1')), get(pointer('pr:1'), byAttr('data-action', 'jump-to-need')).props['aria-label'], get(pointer('pr:2'), byAttr('data-action', 'jump-to-need')).props['aria-label']])
-      .toEqual(['In Needs you above · Jump to action', 'Jump to Land #41 in Needs you', 'Jump to Countersign in Needs you'])
+    // The stack holds both items: no pointer row in either unit, so the sidebar shows the one Land hold (in the stack).
+    expect([find(body('pr:1'), hasCls('fc2-u-pointer')), find(body('pr:2'), hasCls('fc2-u-pointer')), find(tree, byAttr('data-action', 'jump-to-need'))]).toEqual([null, null, null])
     const holds = (t: unknown) => findAll(t, hasCls('fc2-hold')).map(h => h.node.props['aria-label'])
     expect([holds(tree), holds(get(tree, hasCls('fc2-needs'))), find(body('pr:2'), hasCls('fc2-u-need')), find(body('pr:2'), byAttr('name', 'reason'))])
       .toEqual([['Land #41: Item land:1', 'Publish change: Land me'], ['Land #41: Item land:1'], null, null])
     // The unit's enabled Publish the item does not serve stays inline; never the disabled Countersign, never a link out.
     const strip = get(body('pr:1'), hasCls('fc2-u-need'))
     expect([findAll(strip, hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(strip, n => n.type === 'a')]).toEqual([['publish_change'], null])
-    // A need the scope's inbox does not hold: one `Open in Work ↗` line to its gate (the unit's own actions inline).
+    // A need the scope's inbox does not hold: one `Action in dashboard ↗` line to its gate (the unit's own actions inline).
     serve(sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [] }, 'workstream/alpha': detail }))
     const away = get(body('pr:2'), hasCls('fc2-u-pointer'))
-    expect([normText(away), get(away, n => n.type === 'a').props['href']]).toEqual(['Open in Work ↗', '/factonio?tab=work&item=rej%3A2'])
+    expect([normText(away), get(away, n => n.type === 'a').props['href']]).toEqual(['Action in dashboard ↗', '/factonio?tab=work&item=rej%3A2'])
     serve(sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [...SESSION_INBOX.items, rejected] }, 'workstream/alpha': detail }))
     tree = m.render()
-    // Footer: the change as a forge link, head, method and the way into the Inspector at the featured stage.
-    const foot = get(get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_1')), hasCls('fc2-u-foot'))
-    expect(normText(foot)).toBe('#41 abcdef123456 squash Open in Inspector ↗')
-    expect(get(foot, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
-    fire(find(foot, byAttr('data-action', 'open-change')))
-    // Without a served need the spine has no strip; the running AI stage shows its lanes grouped by served phase, live.
+    // No foot: the unit's dashboard icon is on line 2 (beside the change), head and method in the Merge Gate detail.
+    expect(find(get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_1')), n => n.props['className'] === 'fc2-u-foot' || n.props['data-action'] === 'open-dashboard' && n.props['href'] === '/factonio?tab=work&ws=alpha&unit=pr%3A1')).toBeNull()
+    // Without a served need the spine has no strip; the running AI stage shows its lanes named by served phase, in one
+    // grid: the running lane's word and live clock, the decided lane's verdict and frozen time (no model names).
     serve(sessionAnswers({ 'workstream/alpha': detail }))
     tree = m.render()
     expect(find(get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_2')), hasCls('fc2-u-need'))).toBeNull()
     const ai = get(get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_2')), n => n.props['data-stage'] === 'ai_verification' && n.type === 'li')
-    expect(findAll(ai, hasCls('fc2-lanes-g')).map(h => normText(h.node))).toEqual([expect.stringMatching(/^Code Check gpt-6 1m \d+s$/), 'Behavior Check opus Pass 30s'])
+    const lanes = get(ai, hasCls('fc2-lanes'))
+    expect(normText(lanes)).toMatch(/^Code Check Running 1m \d+s Behavior Check Pass 30s$/)
+    // The running lane spins (decorative: its visible word names the state); the decided lane does not.
+    expect([findAll(lanes, byAttr('data-glyph', 'spinner')).map(h => h.node.props['aria-hidden']), findAll(lanes, byAttr('data-glyph', 'run')).length]).toEqual([['true'], 0])
   })
 
-  test('served Refresh gate (Merge Gate) and Re-check panel (AI Verification) run in place; nothing navigates', async () => {
+  test('a served record_retry_decision never renders on the rail: not on the stack row, its opened item or the unit strip, also when the inbox does not hold it', () => {
+    const RETRY = { ...LAND, kind: 'record_retry_decision', label: 'Choose one more Build', confirmation: 'confirm', endpoint: '/retry-decision', accepts_idempotency_key: false,
+      pins: { repo: 'acme', workstream: 'alpha', unit: 'u1', assessment_card_id: 't_as', choice: 'complete_fix' }, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
+    const decide = item('retry:1', 'retry_limit_decision', true, { unit_key: 'pr:1', sentence: 'Retry limit: choose what happens next', actions: [RETRY, { ...RETRY, label: 'Choose a verification fix' }] })
+    const base = DETAIL(NOW - 30_000)
+    const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [RETRY, LAND] } : u)) }
+    const retryKinds = (t: unknown) => findAll(t, n => n.props['data-kind'] === 'record_retry_decision' || normText(n) === 'Choose one more Build').length
+    // With the item in the stack, and with an inbox that does not hold it (the unit's own actions are then stray).
+    for (const held of [true, false]) {
+      const items = held ? [decide, ...SESSION_INBOX.items] : SESSION_INBOX.items
+      const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': detail, [`inbox/session/${S}`]: { ...SESSION_INBOX, items } }) })
+      m.render()
+      toggle(m, 'pr:1')
+      const tree = m.render()
+      expect([retryKinds(tree), findAll(tree, n => n.props['data-kind'] === 'land_change').length > 0]).toEqual([0, true])
+      const row = find(tree, byAttr('data-id', 'retry:1'))
+      expect(row !== null).toBe(held)
+      if (row !== null) {
+        fire(find(row.node, hasCls('fc2-item-head')))
+        expect(retryKinds(m.render())).toBe(0)
+      }
+    }
+  })
+
+  test('served Refresh gate (Merge Gate) runs in place; Re-check panel stays in the Inspector (never in the rail); nothing navigates', async () => {
     const none = { enabled: true, disabled_reason: null, method: 'POST', inputs: [], confirmation: 'none', accepts_idempotency_key: false }
     const REFRESH = { ...none, kind: 'refresh_gate', label: 'Refresh gate', consequence_label: 'Re-reads the CI and review state of change 41 from the forge.', endpoint: '/changes/acme/41/refresh-gate', pins: { expected_head_sha: 'abcdef1234567890', workstream: 'alpha' } }
     const RECHECK = { ...none, kind: 'recheck_panel', label: 'Re-check panel', consequence_label: 'Re-aggregates the verification panel.', endpoint: '/panels/evaluate', pins: { panel_id: 'vp_0123abcd', workstream: 'alpha' } }
     const base = DETAIL(NOW)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [REFRESH, RECHECK] } : u)) }
-    for (const width of [320, 600]) {
-      env.navigations.length = 0
-      const m = mountRail({ width, answers: sessionAnswers({ 'workstream/alpha': detail }), rest: () => ({ ok: true }) })
-      m.render()
-      toggle(m, 'pr:1')
-      // The featured Merge Gate detail carries Refresh gate; the need strip never repeats stage actions.
-      const peek = () => get(m.render(), hasCls('fc2-sp-peek'))
-      expect([width, findAll(peek(), hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(m.render(), hasCls('fc2-u-need'))]).toEqual([width, ['refresh_gate'], null])
-      fire(find(peek(), byAttr('data-action', 'run')))
-      await tick()
-      fire(find(m.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'ai_verification'))
-      expect(findAll(peek(), hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['recheck_panel'])
-      fire(find(peek(), byAttr('data-action', 'run')))
-      await tick()
-      expect([width, m.posts()]).toEqual([width, [
-        { path: '/changes/acme/41/refresh-gate', opts: { method: 'POST', body: { expected_head_sha: 'abcdef1234567890', workstream: 'alpha', confirmed: true } } },
-        { path: '/panels/evaluate', opts: { method: 'POST', body: { panel_id: 'vp_0123abcd', workstream: 'alpha', confirmed: true } } },
-      ]])
-      expect([width, env.navigations, m.client.invalidated.includes('factonio/v2')]).toEqual([width, [], true])
-    }
+    const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': detail }), rest: () => ({ ok: true }) })
+    m.render()
+    toggle(m, 'pr:1')
+    // The Merge Gate detail carries Refresh gate; the need strip never repeats stage actions.
+    openStage(m, 'merge_gate')
+    expect([findAll(peekAt(m, 'merge_gate'), hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(m.render(), hasCls('fc2-u-need'))]).toEqual([['refresh_gate'], null])
+    fire(find(peekAt(m, 'merge_gate'), byAttr('data-action', 'run')))
+    await tick()
+    openStage(m, 'ai_verification')
+    expect([findAll(m.render(), byAttr('data-kind', 'recheck_panel')), normText(m.render()).includes('Re-check panel')]).toEqual([[], false])
+    expect(m.posts()).toEqual([
+      { path: '/changes/acme/41/refresh-gate', opts: { method: 'POST', body: { expected_head_sha: 'abcdef1234567890', workstream: 'alpha', confirmed: true } } },
+    ])
+    expect([env.navigations, m.client.invalidated.includes('factonio/v2')]).toEqual([[], true])
   })
 
   test('an open unit has no Decisions of its own at 320px and 600px, and reads no unit Ledger rows', () => {
@@ -360,7 +386,7 @@ describe('unit Signal Spine', () => {
     }
   })
 
-  test('merged and done rows lead with a Completed dot; a merged row and footer show the merge icon, not the word', () => {
+  test('merged and done rows lead with a Completed dot; every row\'s line 2 carries its served badge word; no merge icon', () => {
     const extra = [unit('m7', 'merged'), unit('d7', 'done', 'Done one', { badge: 'Done', status_line: 'Done' }), unit('q7', 'queued')]
     const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream === 'alpha' ? { ...w, units: [...w.units, ...extra] } : w)) }
     const merged = DETAIL(NOW, { units: DETAIL(NOW).units.map(u => (u.key === 'pr:1' ? { ...u, state: 'merged', need: null } : u)) })
@@ -370,66 +396,68 @@ describe('unit Signal Spine', () => {
     const dot = (key: string) => findAll(get(row(key), hasCls('fc2-urow-title')), byAttr('aria-label', 'Completed')).map(h => [h.node.props['data-glyph'], h.node.props['role']])
     expect(['m7', 'd7', 'q7', 'pr:1', 'pr:2'].map(dot)).toEqual([[['dot', 'img']], [['dot', 'img']], [], [], []])
     expect(get(get(row('m7'), hasCls('fc2-urow-title')), hasCls('fc2-spine-step')).props['data-tone']).toBe('ok')
-    // The merged row's right slot: the named merge icon, never the word; other rows keep their served badge word.
-    const icon = get(row('m7'), byAttr('data-glyph', 'merge'))
-    expect([normText(row('m7')), icon.props['role'], icon.props['aria-label'], get(row('m7'), hasCls('fc2-merge')).props['title']]).toEqual(['Unit m7', 'img', 'Merged', 'Merged'])
-    expect([normText(row('d7')), normText(row('q7')), find(row('d7'), byAttr('data-glyph', 'merge'))]).toEqual(['Done one Done', 'Unit q7 Queued', null])
+    // The toggle is the title (and a running spinner or Needs you); the served word sits on line 2 of every row.
+    const line2 = (key: string) => get(get(alpha, n => n.type === 'li' && n.props['data-unit'] === key), hasCls('fc2-urow-sub'))
+    expect(['m7', 'd7', 'q7'].map(k => [normText(row(k)), normText(get(line2(k), hasCls('fc2-urow-badge')))])).toEqual([['Unit m7', 'Merged'], ['Done one', 'Done'], ['Unit q7', 'Queued']])
+    expect(find(alpha, byAttr('data-glyph', 'merge'))).toBe(null)
+    // Every row's line 2 ends in its dashboard icon (a closed one too); no foot when open, no merge icon.
+    expect(['m7', 'd7', 'q7'].map(k => get(line2(k), byAttr('data-action', 'open-dashboard')).props['aria-label'])).toEqual(['Open Unit m7 in dashboard', 'Open Done one in dashboard', 'Open Unit q7 in dashboard'])
     toggle(m, 'pr:1')
-    const foot = get(get(m.render(), byAttr('id', 'fc2-ub-alpha-pr_3a_1')), hasCls('fc2-u-foot'))
-    expect([normText(get(foot, hasCls('fc2-facts'))), get(foot, byAttr('data-glyph', 'merge')).props['aria-label']]).toEqual(['#41 abcdef123456 squash', 'Merged'])
-    expect(STYLES).toContain('.fc2-u-main { min-width: 0; overflow: hidden; }')
+    expect([find(m.render(), hasCls('fc2-u-foot')), find(m.render(), byAttr('data-glyph', 'merge'))]).toEqual([null, null])
     expect([STYLES.includes('.fc2-dots'), STYLES.includes('.fc2-u-dec')]).toEqual([false, false])
   })
 
-  test('the Harness cell is one glyph and passed/total: fail, else running, else warn, else waiting, else passed', () => {
+  test('without a served receipt the Harness row is one glyph and passed/total: fail, else running, else warn, else waiting, else passed', () => {
     const cell = (states: string[]) => {
       const checks = states.map((s, i) => check('harness', `h${i}`, s))
       const answers = sessionAnswers({ 'workstream/alpha': DETAIL(NOW, { units: DETAIL(NOW).units.map(u => (u.key === 'pr:1' ? { ...u, checks } : u)) }) })
       const m = mountRail({ width: 600, answers })
       m.render()
       toggle(m, 'pr:1')
-      const mech = get(get(m.render(), byAttr('id', 'fc2-ub-alpha-pr_3a_1')), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'mechanical_verification')
-      const cells = get(mech, hasCls('fc2-sp-cells'))
-      return [normText(cells), findAll(cells, byAttr('role', 'img')).map(h => h.node.props['aria-label']).join('|')]
+      openStage(m, 'mechanical_verification')
+      const row = find(peekAt(m, 'mechanical_verification'), n => n.type === 'li' && n.props['data-name'] === 'Harness')
+      return row === null ? ['', ''] : [normText(row.node), findAll(row.node, byAttr('role', 'img')).map(h => h.node.props['aria-label']).join('|')]
     }
-    expect(cell(['pass', 'warn', 'pending', 'running', 'fail'])).toEqual(['Harness 1/5', 'Harness failed'])
-    expect(cell(['pass', 'warn', 'pending', 'running'])).toEqual(['Harness 1/4', 'Harness running'])
-    expect(cell(['pass', 'pending', 'warn'])).toEqual(['Harness 1/3', 'Harness needs attention'])
-    expect(cell(['skipped', 'pending', 'pass'])).toEqual(['Harness 1/3', 'Harness waiting'])
-    expect(cell(['pass', 'skipped'])).toEqual(['Harness 1/2', 'Harness passed'])
-    expect(cell(Array<string>(25).fill('pass'))).toEqual(['Harness 25/25', 'Harness passed'])
+    expect(cell(['pass', 'warn', 'pending', 'running', 'fail'])).toEqual(['Harness 1/5 —', 'Harness rejected'])
+    expect(cell(['pass', 'warn', 'pending', 'running'])).toEqual(['Harness 1/4 —', 'Harness running'])
+    expect(cell(['pass', 'pending', 'warn'])).toEqual(['Harness 1/3 —', 'Harness needs attention'])
+    expect(cell(['skipped', 'pending', 'pass'])).toEqual(['Harness 1/3 —', 'Harness waiting'])
+    expect(cell(['pass', 'skipped'])).toEqual(['Harness 1/2 —', 'Harness passed'])
+    expect(cell(Array<string>(25).fill('pass'))).toEqual(['Harness 25/25 —', 'Harness passed'])
     expect(cell([])).toEqual(['', ''])
   })
 
-  test('the chosen stage detail survives a remount at 320px and 560px; closing it is remembered; closing the unit forgets it', () => {
-    const storage = makeStorage()
-    const m = mountRail({ width: 320, storage })
-    m.render()
-    toggle(m, 'pr:1')
-    const pick = (mm: Mounted, code: string) => fire(find(mm.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code))
-    pick(m, 'ai_verification')
-    expect(storage.data['rail.stage']).toEqual([['alpha\u0000pr:1', 'ai_verification']])
+  test('a stage override survives a remount and holds only while its served status does; a fail or warn stage opens by default', () => {
+    const U1 = 'alpha\u0000pr:1'
+    const storage = makeStorage({ 'rail.disclosure': [{ id: U1, open: true, status_at_toggle: '' }] })
     const peeks = (mm: Mounted) => findAll(mm.render(), hasCls('fc2-sp-peek')).map(h => h.node.props['data-stage'])
-    let again = m
-    for (const width of [320, 560]) {
-      again = mountRail({ width, storage })
-      again.render()
-      expect([width, peeks(again), stageRow(again.render(), 'ai_verification').props['aria-expanded']]).toEqual([width, ['ai_verification'], 'true'])
-    }
-    // Closing the stage detail is remembered too; closing the unit forgets the choice (the served featured stage again).
-    pick(again, 'ai_verification')
-    expect([storage.data['rail.stage'], peeks(mountRail({ width: 320, storage }))]).toEqual([[['alpha\u0000pr:1', null]], []])
-    toggle(again, 'pr:1')
-    toggle(again, 'pr:1')
-    expect([storage.data['rail.stage'], peeks(again), peeks(mountRail({ storage }))]).toEqual([[], ['merge_gate'], ['merge_gate']])
-    // Stored pairs keep only non-blank ids and served stage codes, the 24 most recent.
-    const junk = [...Array.from({ length: 30 }, (_, i) => [`w\u0000u${i}`, 'build']), ['alpha\u0000pr:1', 'bogus'], ['', 'build'], 'x', ['alpha\u0000pr:2', 'build', 1]]
-    const stored = makeStorage({ 'rail.open': ['alpha\u0000pr:1'], 'rail.stage': [...junk, ['alpha\u0000pr:1', 'build']] })
-    const s = mountRail({ storage: stored })
-    expect(peeks(s)).toEqual(['build'])
-    pick(s, 'mechanical_verification')
-    expect([(stored.data['rail.stage'] as unknown[]).length, (stored.data['rail.stage'] as unknown[]).at(-1)]).toEqual([24, ['alpha\u0000pr:1', 'mechanical_verification']])
-    expect(peeks(mountRail({ storage: makeStorage({ 'rail.open': ['alpha\u0000pr:1'], 'rail.stage': 'merge_gate' }) }))).toEqual(['merge_gate'])
+    const m = mountRail({ storage })
+    expect(peeks(m)).toEqual([])
+    openStage(m, 'ai_verification')
+    expect(storage.data['rail.disclosure']).toEqual([{ id: U1, open: true, status_at_toggle: '' }, { id: `${U1}\u0000ai_verification`, open: true, status_at_toggle: 'pass' }])
+    expect(peeks(mountRail({ storage }))).toEqual(['ai_verification'])
+    // Served AI Verification turns `fail`: the `pass` entry no longer applies (fail opens by default) and is deleted.
+    const failing = (status: string) => sessionAnswers({ 'workstream/alpha': DETAIL(NOW, { units: DETAIL(NOW).units.map(u => (u.key !== 'pr:1' ? u
+      : { ...u, stage_flow: u.stage_flow.map(f => (f.stage === 'ai_verification' ? { ...f, status } : f)) })) }) })
+    const f = mountRail({ storage, answers: failing('fail') })
+    expect(peeks(f)).toEqual(['ai_verification'])
+    f.render()
+    expect(storage.data['rail.disclosure']).toEqual([{ id: U1, open: true, status_at_toggle: '' }])
+    // Closed while failing: held at `fail`; a served `warn` drops it and the stage opens again.
+    fire(find(f.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'ai_verification'))
+    expect([peeks(f), (storage.data['rail.disclosure'] as unknown[]).at(-1)]).toEqual([[], { id: `${U1}\u0000ai_verification`, open: false, status_at_toggle: 'fail' }])
+    expect(peeks(mountRail({ storage, answers: failing('fail') }))).toEqual([])
+    expect(peeks(mountRail({ storage, answers: failing('warn') }))).toEqual(['ai_verification'])
+    // A defensive guard, not recency: only well-formed entries (one per id) are read, at most 500.
+    const junk = [...Array.from({ length: 600 }, (_, i) => ({ id: `w\u0000u${i}`, open: true, status_at_toggle: 'x' })), { id: '', open: true, status_at_toggle: '' },
+      { id: 'alpha\u0000pr:2', open: 'yes', status_at_toggle: '' }, 'x', [U1, true], { id: U1, open: true, status_at_toggle: '' }]
+    const stored = makeStorage({ 'rail.disclosure': junk })
+    const g = mountRail({ storage: stored })
+    expect(expanded(g.render())).toEqual(['pr:1'])
+    toggle(g, 'pr:2')
+    const kept = stored.data['rail.disclosure'] as { id: string }[]
+    expect([kept.length, kept.at(-2)?.id, kept.at(-1)?.id]).toEqual([500, U1, 'alpha\u0000pr:2'])
+    expect(mountRail({ storage: makeStorage({ 'rail.disclosure': 'alpha' }) }).render()).toBeTruthy()
   })
 
   test('every open workstream (all units closed, or none yet) has a closed Decisions: opening reads GET /v2/trail?workstream=&preset=human&limit=5, newest 5 and All in Ledger', async () => {
@@ -474,7 +502,9 @@ describe('unit Signal Spine', () => {
     tree = m.render()
     // gamma (done: filtered out by Active, closed by default) is listed and opened; its unit's spine is open in place.
     expect([wsIds(tree), get(section(tree, 'gamma'), byAttr('data-action', 'toggle-ws')).props['aria-expanded'], expanded(section(tree, 'gamma'))]).toEqual([['alpha', 'beta', 'gamma'], 'true', ['m4']])
-    expect([storage.data['rail.open'], m.focusLog.at(-1), env.scrolls.at(-1), env.navigations]).toEqual([['gamma\u0000m4'], 'Unit m4', 'Unit m4', []])
+    // Both opens are overrides at their served status (done gamma; a unit without served activity), kept like a click.
+    expect([storage.data['rail.disclosure'], m.focusLog.at(-1), env.scrolls.at(-1), env.navigations])
+      .toEqual([[{ id: 'gamma', open: true, status_at_toggle: 'done' }, { id: 'gamma\u0000m4', open: true, status_at_toggle: '' }], 'Unit m4', 'Unit m4', []])
     expect(env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled).map(q => q.key[3])).toEqual(['gamma'])
     // A merged unit is listed inline (no fold): it opens and takes focus directly.
     showFrom('fyi:8')
@@ -495,19 +525,25 @@ describe('unit Signal Spine', () => {
     const flow = [stage('build', 'Build', 'pass', 0, 1), stage('mechanical_verification', 'Mechanical Verification', 'fail', 1, 2), stage('ai_verification', 'AI Verification', 'pass', 2, 3), stage('merge_gate', 'Merge Gate', 'fail', 3, 4)]
     const base = DETAIL(NOW)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, checks: [...fails('harness'), ...fails('ci')], stage_flow: flow } : u)) }
-    for (const width of [320, 600]) for (const [code, group] of [['mechanical_verification', 'harness'], ['merge_gate', 'ci']] as const) {
+    for (const [code, group] of [['mechanical_verification', 'harness'], ['merge_gate', 'ci']] as const) {
       const opened: string[] = []
-      const m = mountRail({ width, answers: sessionAnswers({ 'workstream/alpha': detail }), ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
+      const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': detail }), ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
       m.render()
       toggle(m, 'pr:1')
-      // The served featured stage (Merge Gate) is open already; Mechanical Verification opens on click.
-      if (code !== 'merge_gate') fire(find(m.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code))
+      // Both stages are served `fail`: their details are open by default.
       const tree = m.render()
       const names = (n: unknown) => findAll(n, hasCls('fc2-ck')).map(h => h.node.props['data-name'])
-      const live = get(get(tree, n => n.type === 'li' && n.props['data-stage'] === code), hasCls('fc2-sp-live'))
-      expect([width, code, names(live), normText(live)]).toEqual([width, code, [1, 2, 3].map(n => `${group}${n}`), expect.stringContaining('and 2 more in the Inspector')])
-      const peek = get(tree, hasCls('fc2-sp-peek'))
-      expect([width, code, names(peek)]).toEqual([width, code, [`${group}4`, `${group}5`]])
+      const li = get(tree, n => n.type === 'li' && n.props['data-stage'] === code)
+      const peek = get(li, hasCls('fc2-sp-peek'))
+      if (code === 'merge_gate') {
+        // The Merge Gate keeps its strip open: the first three, then the rest in its detail.
+        const live = get(li, hasCls('fc2-sp-live'))
+        expect([code, names(live), normText(live)]).toEqual([code, [1, 2, 3].map(n => `${group}${n}`), expect.stringContaining('and 2 more in the Inspector')])
+        expect([code, names(peek)]).toEqual([code, [`${group}4`, `${group}5`]])
+      } else {
+        // An open Mechanical Verification carries its rows in its detail: every failing check, once.
+        expect([code, find(li, hasCls('fc2-sp-live')), names(peek)]).toEqual([code, null, [1, 2, 3, 4, 5].map(n => `${group}${n}`)])
+      }
       const fifth = get(peek, n => n.props['data-name'] === `${group}5`)
       expect(normText(fifth)).toBe(`${group}5 5s Open the run`)
       fire(find(fifth, byAttr('data-action', 'open-run')))
@@ -529,10 +565,11 @@ describe('unit Signal Spine', () => {
     })
     const legacyDetail = { ...drop(base, ['framing_cards', 'audit_count']), units: base.units.map(u => legacyUnit(u as Rec)) }
     const answers = sessionAnswers({ 'meta/taxonomy': drop(TAXONOMY, ['card_phases']), [`workstreams/session/${S}`]: legacyList, 'workstream/alpha': legacyDetail })
-    // A backend without only the rail fields: the badge word stands in for the status line, no timer, no need cue.
+    // A backend without only the rail fields: line 2 still says the served badge word, no timer, no need cue.
     const railless = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => ({ ...w, units: w.units.map(u => drop(u, RAIL)) })) }
     const before = section(mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: railless }) }).render(), 'alpha')
-    expect(['pr:1', 'pr:2'].map(k => normText(get(before, n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === k)))).toEqual(['Land me Waiting on CI #41', 'Busy one Running'])
+    const rowAndLine = (k: string) => [normText(get(before, n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === k)), normText(get(get(before, n => n.type === 'li' && n.props['data-unit'] === k), hasCls('fc2-urow-sub')))]
+    expect(['pr:1', 'pr:2'].map(rowAndLine)).toEqual([['Land me', 'Waiting on CI #41'], ['Busy one', 'Running']])
     for (const width of [320, 600]) {
       const m = mountRail({ width, answers })
       expect(rows(section(m.render(), 'alpha'))).toEqual(['pr:1', 'pr:2'])
@@ -546,7 +583,7 @@ describe('unit Signal Spine', () => {
       // Absent additive fields render nothing: no badge word, no change number, no retry chip, no cell words.
       const tree = m.render()
       expect(normText(get(section(tree, 'alpha'), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === 'pr:1'))).toBe('Land me')
-      expect(normText(stageRow(tree, 'merge_gate'))).toBe('Merge Gate CI Reviews Branch')
+      expect(normText(stageRow(tree, 'merge_gate'))).toBe('Merge Gate Running CI Reviews Branch')
     }
   })
 
@@ -568,17 +605,16 @@ describe('unit Signal Spine', () => {
     fire(find(body(keys[0] ?? ''), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'build'))
     fire(find(body(keys[1] ?? ''), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'build'))
     tree = m.render()
-    const peeks = findAll(tree, hasCls('fc2-sp-peek')).map(h => h.node.props['id'])
+    const peeks = findAll(tree, n => n.props['className'] === 'fc2-sp-peek' && n.props['data-stage'] === 'build').map(h => h.node.props['id'])
     expect([new Set(peeks).size, peeks.every((id, i) => id === `${controls[i] ?? ''}-build`)]).toEqual([2, true])
-    // b2 is a finished Build card with no verdict: announced as done.
-    const lane = get(get(tree, byAttr('data-id', 'b2')), byAttr('role', 'img'))
-    expect(lane.props['aria-label']).toBe('Done')
-    // No harness rows but a failed Formal outcome (a failed pin checkout): shown, never "Not started".
-    fire(find(body(keys[0] ?? ''), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'mechanical_verification'))
+    // b2 is a finished Build card with no verdict: Done in words beside a done dot.
+    const lane = get(tree, byAttr('data-id', 'b2'))
+    expect([normText(get(lane, hasCls('fc2-ln-word'))), get(lane, byAttr('data-glyph', 'dot')).props['aria-hidden']]).toEqual(['Done', 'true'])
+    // No harness rows but a failed Formal outcome (a failed pin checkout): shown (open by default), never "Not started".
     const opened = body(keys[0] ?? '')
-    expect(normText(get(opened, hasCls('fc2-sp-peek')))).not.toContain('Not started')
+    expect(normText(get(opened, n => n.props['className'] === 'fc2-sp-peek' && n.props['data-stage'] === 'mechanical_verification'))).not.toContain('Not started')
     expect(findAll(opened, hasCls('fc2-ck')).map(h => h.node.props['data-name'])).toEqual(['Formal Check'])
-    expect(normText(get(opened, n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'mechanical_verification'))).toContain('Formal Check failed')
+    expect(normText(get(opened, n => n.props['className'] === 'fc2-sp-peek' && n.props['data-stage'] === 'mechanical_verification'))).toContain('Formal Check Rejected')
   })
 
   test('a detail payload without units renders its rows and an open unit calmly instead of throwing', () => {
@@ -600,23 +636,28 @@ describe('unit Signal Spine', () => {
     expect(findAll(live, n => n.type === 'li').map(h => normText(h.node))).toEqual(['Define acme · opus 1m 15s'])
     expect(get(live, byAttr('data-glyph', 'spinner')).props['aria-label']).toBe('Running')
     expect(normText(section(tree, 'alpha'))).not.toContain('No delivery units yet.')
-    expect(normText(get(section(tree, 'beta'), byAttr('data-unit', 'pr:7')))).toBe('Live one 1m 10s Build · opus ↗')
+    expect(normText(get(section(tree, 'beta'), byAttr('data-unit', 'pr:7')))).toBe('Live one 1m 10s Running')
+    // Served unavailable execution time (null seconds, no anchor): both running rows show no clock, never a `0s`.
+    const unknown = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [{ ...framing, framing_active: { ...ACTIVE, active_seconds: null, anchor_epoch_ms: null } },
+      ws('beta', 'in_progress', [unit('pr:7', 'running', 'Live one', { status_line: 'Build · opus', active_seconds: null, live_anchors_ms: [] })])] } }) }).render()
+    expect([normText(get(section(unknown, 'alpha'), byAttr('aria-label', 'Framing in progress'))), normText(get(section(unknown, 'beta'), byAttr('data-unit', 'pr:7')))])
+      .toEqual(['Define acme · opus', 'Live one Running'])
     // REST log: every enabled read runs, and none is a workstream detail (live timers and framing included).
     for (const q of env.queries.filter(r => r.enabled)) {
       try { await q.fn?.({} as never) } catch { /* a stub answer is enough */ }
     }
     expect([m.rests.map(r => r.path).filter(p => /^\/v2\/workstreams\/[^?]/.test(p)), env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled)]).toEqual([[], []])
-    // A design awaiting approval whose item sits in the stack: one pointer line, never a second control.
+    // A design awaiting approval whose item sits in the stack: no line here, never a second control (it acts there).
     const awaiting = ws('alpha', 'needs_you', [], { framing: { define: 'done', design: 'awaiting' }, framing_need: { item_id: 'design:a', kind: 'approve_design' } })
     const box = { ...SESSION_INBOX, items: [item('design:a', 'approve_design', true, { unit_key: null, sentence: 'The design waits for you.', actions: [APPROVE, REVISE] })] }
     const d = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [awaiting] }, [`inbox/session/${S}`]: box }) })
     const alpha = section(d.render(), 'alpha')
-    expect([normText(get(alpha, hasCls('fc2-u-pointer'))), find(alpha, hasCls('fc2-u-need')), find(alpha, byAttr('data-action', 'open-confirm'))]).toEqual(['In Needs you above · Jump to action', null, null])
+    expect([find(alpha, hasCls('fc2-u-pointer')), find(alpha, hasCls('fc2-rws-need')), find(alpha, hasCls('fc2-u-need')), find(alpha, byAttr('data-action', 'open-confirm'))]).toEqual([null, null, null, null])
     expect(normText(alpha)).toContain('Units appear when the design is approved.')
     // A need whose item the inbox in scope lacks: its served kind and the one way out (↗).
     tree = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [{ ...awaiting, framing_need: { item_id: 'design:x', kind: 'approve_design' } }] } }) }).render()
     const far = get(section(tree, 'alpha'), hasCls('fc2-rws-need'))
-    expect([normText(far), get(far, n => n.type === 'a').props['href']]).toEqual(['Approve design Open in Work ↗', '/factonio?tab=work&item=design%3Ax'])
+    expect([normText(far), get(far, n => n.type === 'a').props['href']]).toEqual(['Approve design Action in dashboard ↗', '/factonio?tab=work&item=design%3Ax'])
     tree = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [{ ...framing, framing: { define: 'done', design: null }, framing_active: null }] } }) }).render()
     expect(normText(section(tree, 'alpha'))).toContain('No delivery units yet.')
   })
@@ -647,12 +688,13 @@ describe('Define and Design rows', () => {
       const li = get(spine(tree), n => n.type === 'li' && n.props['data-stage'] === 'define')
       const g = get(li, n => n.props['data-glyph'] !== undefined)
       expect([li.props['className'], li.props['data-status'], g.props['data-glyph'], get(li, hasCls('fc2-spine-step')).props['data-tone'], g.props['aria-label'], normText(get(li, hasCls('fc2-sp-word')))])
-        .toEqual(['fc2-sp-stage', status, glyph, tone, `Define ${word}`, word])
+        .toEqual(['fc2-sp-stage', status, glyph, tone, `Define ${word}`, word.charAt(0).toUpperCase() + word.slice(1)])
     }
+    expect(stepWord('awaiting')).toBe('Awaiting your approval')
     expect(STYLES).toContain('.fc2-sp-stage:is([data-status="pending"], [data-status="skipped"]) .fc2-sp-name { color: var(--fc2-fg-1); font-weight: 400; }')
   })
 
-  test('a row: label, state word, vendor / model chip (vendor foldable, full title) and the ticking time of a running step, else its wall time', () => {
+  test('a row is one line: label, state word and the ticking time of a running step, else its wall time; no model on the row', () => {
     const steps = [RUNNING[0] ?? {}, STEP('design', 'Design', 'pass', { card_count: 1, wall_seconds: 754, latest: { ...LATEST, card_id: 't_g1', status: 'done', anchor_epoch_ms: null, vendor: null, model_short: 'gpt-6.1' } })]
     // Capture the shared 1s card clock's tick so the clock advances on demand, not in real time.
     const ticks: (() => void)[] = []
@@ -666,11 +708,10 @@ describe('Define and Design rows', () => {
       interval.mockRestore()
     }
     const define = stepRow(tree, 'define')
-    expect([normText(get(define, hasCls('fc2-sp-name'))), get(define, byAttr('data-chip', 'vendor')).props['title'], normText(get(define, hasCls('fc2-chip-vendor')))])
-      .toEqual(['Define running anthropic · opus', 'anthropic · opus', 'anthropic ·'])
+    expect([normText(get(define, hasCls('fc2-sp-name'))), find(define, byAttr('data-chip', 'vendor')), find(define, hasCls('fc2-ln-model'))]).toEqual(['Define Running', null, null])
     expect([normText(get(define, hasCls('fc2-sp-time'))), get(define, hasCls('fc2-timer')).props['data-live']]).toEqual(['1m 15s', 'true'])
     const design = stepRow(tree, 'design')
-    expect([normText(design), find(design, hasCls('fc2-chip-vendor')), get(design, hasCls('fc2-timer')).props['data-live']]).toEqual(['Design done gpt-6.1 12m 34s', null, 'false'])
+    expect([normText(design), find(design, byAttr('data-chip', 'vendor')), get(design, hasCls('fc2-timer')).props['data-live']]).toEqual(['Design Done 12m 34s', null, 'false'])
     // The old line and running row are gone; nothing reads the workstream detail while every row is closed.
     expect([find(section(tree, 'alpha'), hasCls('fc2-frame')), find(section(tree, 'alpha'), byAttr('aria-label', 'Framing in progress')), detailReads()]).toEqual([null, null, 0])
     // The clock advances 5s: the running Define ticks to exactly 1m 20s; Design's wall time stays put.
@@ -678,6 +719,16 @@ describe('Define and Design rows', () => {
     for (const t of ticks) t()
     tree = m.render()
     expect([ticks.length, normText(get(stepRow(tree, 'define'), hasCls('fc2-sp-time'))), normText(get(stepRow(tree, 'design'), hasCls('fc2-timer')))]).toEqual([1, '1m 20s', '12m 34s'])
+  })
+
+  test('the model lives in the opened step detail, not on its row', () => {
+    const m = mountRail({ answers: answers(framed(RUNNING), { 'workstream/alpha': undefined }) })
+    const models = (n: unknown) => findAll(n, hasCls('fc2-ln-model')).map(h => normText(h.node))
+    expect([models(stepRow(m.render(), 'define')), find(section(m.render(), 'alpha'), byAttr('aria-label', 'Define detail'))]).toEqual([[], null])
+    toggle(m.render(), 'define')
+    const tree = m.render()
+    expect([models(get(section(tree, 'alpha'), byAttr('aria-label', 'Define detail'))), models(stepRow(tree, 'define')), find(stepRow(tree, 'define'), byAttr('data-chip', 'vendor'))])
+      .toEqual([['opus'], [], null])
   })
 
   test('a row opens in place: its cards (one row from latest until the detail arrives), Arenas, the idle line and its Inspector link', () => {
@@ -691,43 +742,90 @@ describe('Define and Design rows', () => {
     const peek = get(section(tree, 'alpha'), byAttr('aria-label', 'Define detail'))
     expect([row.props['aria-expanded'], row.props['aria-controls'], peek.props['id'], peek.props['role'], detailReads() > 0, env.navigations]).toEqual(['true', peek.props['id'], row.props['aria-controls'], 'group', true, []])
     expect([findAll(get(peek, byAttr('aria-label', 'Define cards')), n => n.type === 'li').map(h => normText(h.node)), findAll(peek, hasCls('fc2-facts')).map(h => normText(h.node))])
-      .toEqual([['opus running 1m 15s'], ['1 Arena']])
+      .toEqual([['opus Running 1m 15s'], ['1 Arena']])
     const m = mountRail({ answers: answers(framed(RUNNING), { 'workstream/alpha': detail }) })
     toggle(m.render(), 'define')
     let open = get(section(m.render(), 'alpha'), byAttr('aria-label', 'Define detail'))
     expect([findAll(get(open, byAttr('aria-label', 'Define cards')), n => n.type === 'li').map(h => h.node.props['data-id']), findAll(open, hasCls('fc2-facts')).map(h => normText(h.node))])
       .toEqual([['t_d0', 't_d1'], ['Spec shoot-out judging 3 candidates']])
-    expect([normText(get(open, n => n.type === 'a')), get(open, n => n.type === 'a').props['href']]).toEqual(['Open Define in Inspector ↗', '/factonio?tab=work&ws=alpha&stage=define'])
+    expect([normText(get(open, n => n.type === 'a')), get(open, n => n.type === 'a').props['href']]).toEqual(['Define in dashboard ↗', '/factonio?tab=work&ws=alpha&stage=define'])
     // One row open at a time: Design replaces Define; its queued idle line; Escape closes it.
     toggle(m.render(), 'design')
     open = get(section(m.render(), 'alpha'), byAttr('aria-label', 'Design detail'))
-    expect([find(section(m.render(), 'alpha'), byAttr('aria-label', 'Define detail')), normText(open)]).toEqual([null, 'Look open 2 candidates Starts when Define finishes. Open Design in Inspector ↗'])
+    expect([find(section(m.render(), 'alpha'), byAttr('aria-label', 'Define detail')), normText(open)]).toEqual([null, 'Look open 2 candidates Starts when Define finishes. Design in dashboard ↗'])
     keydown(open, 'Escape')
     expect([stepRow(m.render(), 'design').props['aria-expanded'], find(section(m.render(), 'alpha'), byAttr('role', 'group'))]).toEqual(['false', null])
+    // Escape on the open step's own row closes it as well; on the closed row it is left to the host.
+    toggle(m.render(), 'design')
+    expect(keydown(stepRow(m.render(), 'design'), 'Escape')).toEqual({ stopped: true, prevented: true })
+    expect([stepRow(m.render(), 'design').props['aria-expanded'], keydown(stepRow(m.render(), 'design'), 'Escape').prevented]).toEqual(['false', false])
   })
 
-  test('a step need held by the stack is one pointer whose Jump to action reveals it in place; otherwise Open in Work ↗', () => {
+  test('a step need held by the stack has no line in the workstream (it acts there); otherwise Action in dashboard ↗', () => {
     const steps = [STEP('define', 'Define', 'pass', { card_count: 1 }), STEP('design', 'Design', 'awaiting', { card_count: 1, need: { item_id: 'design:a', kind: 'approve_design' } })]
     const box = { ...SESSION_INBOX, items: [item('design:a', 'approve_design', true, { unit_key: null, actions: [APPROVE, REVISE] })] }
-    const storage = makeStorage()
-    const m = mountRail({ storage, answers: answers(framed(steps, { status: 'needs_you', framing: { define: 'done', design: 'awaiting' } }), { [`inbox/session/${S}`]: box }) })
+    const m = mountRail({ answers: answers(framed(steps, { status: 'needs_you', framing: { define: 'done', design: 'awaiting' } }), { [`inbox/session/${S}`]: box }) })
     const alpha = section(m.render(), 'alpha')
-    const pointer = get(alpha, hasCls('fc2-u-pointer'))
-    const jump = get(pointer, byAttr('data-action', 'jump-to-need'))
-    expect([normText(pointer), jump.props['aria-label'], findAll(alpha, byAttr('data-action', 'open-confirm')).length]).toEqual(['In Needs you above · Jump to action', 'Jump to Approve design in Needs you', 0])
-    fire(find(pointer, byAttr('data-action', 'jump-to-need')))
-    expect([(storage.data['rail.focus'] as Rec | undefined)?.['itemId'], (storage.data['rail.focus'] as Rec | undefined)?.['scope'], env.navigations]).toEqual(['design:a', 'session', []])
+    expect([find(alpha, hasCls('fc2-u-pointer')), find(alpha, hasCls('fc2-rws-need')), find(alpha, byAttr('data-action', 'jump-to-need')), findAll(alpha, byAttr('data-action', 'open-confirm')).length]).toEqual([null, null, null, 0])
     const elsewhere = [steps[0] ?? {}, { ...steps[1], need: { item_id: 'design:x', kind: 'approve_design' } }]
     const far = section(mountRail({ answers: answers(framed(elsewhere)) }).render(), 'alpha')
-    expect([normText(get(far, hasCls('fc2-rws-need'))), find(far, hasCls('fc2-u-pointer'))]).toEqual(['Approve design Open in Work ↗', null])
+    expect([normText(get(far, hasCls('fc2-rws-need'))), find(far, hasCls('fc2-u-pointer'))]).toEqual(['Approve design Action in dashboard ↗', null])
   })
 
-  test('Decisions is counted when served and subordinate (12px, weight 400, --fc2-fg-2) at workstream level', () => {
-    const summary = (w: Rec) => normText(get(get(section(mountRail({ answers: answers(w) }).render(), 'alpha'), hasCls('fc2-rws-dec')), hasCls('fc2-disc-btn')))
-    expect([summary(framed(RUNNING, { human_decision_count: 7 })), summary(framed(RUNNING, { human_decision_count: 0 })), summary(framed(RUNNING, { human_decision_count: null })), summary(framed(RUNNING))])
-      .toEqual(['Decisions · 7', 'Decisions · 0', 'Decisions', 'Decisions'])
+  test('Decisions is the card foot: counted when served, absent at a served zero, unnumbered when unknown; subordinate (12px, weight 400, --fc2-fg-2)', () => {
+    const body = (w: Rec) => get(section(mountRail({ answers: answers(w) }).render(), 'alpha'), hasCls('fc2-rws-body'))
+    const summary = (w: Rec) => normText(get(get(body(w), hasCls('fc2-rws-dec')), hasCls('fc2-disc-btn')))
+    expect([summary(framed(RUNNING, { human_decision_count: 7 })), summary(framed(RUNNING, { human_decision_count: null })), summary(framed(RUNNING))])
+      .toEqual(['Decisions · 7', 'Decisions', 'Decisions'])
+    // A known zero: no Decisions row and no hairline (the rule is the foot's own top border).
+    expect([find(body(framed(RUNNING, { human_decision_count: 0 })), hasCls('fc2-rws-dec')), find(body(framed(RUNNING, { human_decision_count: 0 })), byAttr('data-note', 'decisions'))]).toEqual([null, null])
+    // The foot is the body's last child, after the steps and units.
+    const kids = ([] as unknown[]).concat(body(framed(RUNNING, { human_decision_count: 2 })).props['children']).flat(3).filter(Boolean) as { props: Rec }[]
+    expect(kids.at(-1)?.props['className']).toBe('fc2-rws-dec')
     expect(STYLES).toContain('.fc2-rws-dec .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }')
     expect(STYLES).toMatch(/\n\.fc2-rws-dec \{[^}]*font-size: var\(--fc2-t12\)/)
+  })
+
+  test('settled Define and Design: one compact line of two controls (a skipped step says so); one opens at a time in place; Escape closes it', () => {
+    const steps = [STEP('define', 'Define', 'pass', { card_count: 1, wall_seconds: 754 }), STEP('design', 'Design', 'skipped')]
+    expect([framingSettled(steps as never), framingSettled([steps[0], STEP('design', 'Design', 'pending')] as never), framingSettled([steps[0]] as never)]).toEqual([true, false, false])
+    const m = mountRail({ answers: answers(framed(steps)) })
+    const pair = () => get(section(m.render(), 'alpha'), hasCls('fc2-sp--pair'))
+    expect(findAll(pair(), isRow('define')).length + findAll(pair(), isRow('design')).length).toBe(2)
+    // Label then glyph by CSS order; a passed step is its label, a skipped step also says Skipped; no clocks, chips or chevrons.
+    expect(['define', 'design'].map(ph => normText(get(pair(), isRow(ph))))).toEqual(['Define', 'Design Skipped'])
+    expect([find(pair(), hasCls('fc2-sp-time')), find(pair(), hasCls('fc2-chip-vendor')), find(pair(), hasCls('fc2-chev'))]).toEqual([null, null, null])
+    expect(get(get(pair(), isRow('define')), n => n.props['data-glyph'] !== undefined).props['aria-label']).toBe('Define done')
+    // Opening Design shows its skipped explanation and dashboard link under the whole line, without opening Define.
+    fire(find(pair(), isRow('design')))
+    let alpha = section(m.render(), 'alpha')
+    const peek = get(alpha, byAttr('aria-label', 'Design detail'))
+    expect([get(pair(), isRow('design')).props['aria-expanded'], get(pair(), isRow('design')).props['aria-controls'], get(pair(), isRow('define')).props['aria-expanded'], find(alpha, byAttr('aria-label', 'Define detail'))])
+      .toEqual(['true', peek.props['id'], 'false', null])
+    expect([normText(get(peek, n => n.type === 'a')), env.navigations]).toEqual(['Design in dashboard ↗', []])
+    expect(normText(peek)).toContain('Skipped')
+    // One at a time: Define replaces Design; Escape closes it.
+    fire(find(pair(), isRow('define')))
+    alpha = section(m.render(), 'alpha')
+    expect([find(alpha, byAttr('aria-label', 'Design detail')), find(alpha, byAttr('aria-label', 'Define detail')) !== null]).toEqual([null, true])
+    expect(keydown(get(alpha, byAttr('aria-label', 'Define detail')), 'Escape')).toEqual({ stopped: true, prevented: true })
+    expect([get(pair(), isRow('define')).props['aria-expanded'], find(section(m.render(), 'alpha'), byAttr('role', 'group'))]).toEqual(['false', null])
+    // Any live step keeps the full rows (no pair): pending, running, awaiting, warn, fail.
+    for (const live of ['pending', 'running', 'awaiting', 'warn', 'fail']) {
+      const tree = mountRail({ answers: answers(framed([steps[0] ?? {}, STEP('design', 'Design', live)])) }).render()
+      expect([live, find(section(tree, 'alpha'), hasCls('fc2-sp--pair')), findAll(spine(tree), n => n.props['data-action'] === 'framing-step').length]).toEqual([live, null, 2])
+    }
+  })
+
+  test('Quick with both steps skipped omits the pair and keeps the Quick cue; Standard with both skipped keeps it', () => {
+    const skipped = [STEP('define', 'Define', 'skipped'), STEP('design', 'Design', 'skipped')]
+    const quick = section(mountRail({ answers: answers(framed(skipped, { mode: 'quick' })) }).render(), 'alpha')
+    expect([find(quick, byAttr('data-action', 'framing-step')), normText(get(quick, hasCls('fc2-rws-mode')))]).toEqual([null, '· Quick'])
+    const standard = section(mountRail({ answers: answers(framed(skipped)) }).render(), 'alpha')
+    expect([findAll(standard, byAttr('data-action', 'framing-step')).length, find(standard, hasCls('fc2-rws-mode'))]).toEqual([2, null])
+    // A Quick workstream with a live step keeps its rows.
+    const live = section(mountRail({ answers: answers(framed([STEP('define', 'Define', 'skipped'), STEP('design', 'Design', 'running')], { mode: 'quick' })) }).render(), 'alpha')
+    expect(findAll(live, byAttr('data-action', 'framing-step')).length).toBe(2)
   })
 
   test('Unit 5 styles add no motion of their own; reduced motion and a paused renderer zero every transition; the sticky bar is gone', () => {

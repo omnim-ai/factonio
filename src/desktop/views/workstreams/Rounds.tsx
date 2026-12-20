@@ -1,16 +1,21 @@
 // Build rounds and their cards: vendor chips and live / final timers from the served `active_seconds` +
 // `anchor_epoch_ms` (live = active + now − anchor, ticking on the shared 1 s card clock).
+import type { ReactNode } from 'react'
 import { useCardClock } from '../../api/clock'
 import { Badge } from '../../components/Badge'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { CardV2, RoundV2 } from '../../types/api.generated'
 
-/** A card's active time: final from `active_seconds`, live while `anchor_epoch_ms` is set. */
-export function CardTime({ active, anchor }: { active: number | null; anchor: number | null }) {
-  const now = useCardClock(anchor !== null)
-  if (active === null && anchor === null) return null
-  const live = anchor === null ? 0 : Math.max(0, (now - anchor) / 1000)
-  return <span className="fc2-timer" data-live={anchor === null ? 'false' : 'true'}>{fmtDur((active ?? 0) + live)}</span>
+/** The anchor a timer may tick from: only a served running card's; any other status ignores a stale anchor. */
+export const liveAnchor = (running: boolean, anchor: number | null): number | null => (running ? anchor : null)
+
+/** A card's active time: live from `anchor_epoch_ms` only while `running`, else fixed at `active_seconds`. */
+export function CardTime({ active, anchor, running }: { active: number | null; anchor: number | null; running: boolean }) {
+  const ticking = liveAnchor(running, anchor)
+  const now = useCardClock(ticking !== null)
+  if (active === null && ticking === null) return null
+  const live = ticking === null ? 0 : Math.max(0, (now - ticking) / 1000)
+  return <span className="fc2-timer" data-live={ticking === null ? 'false' : 'true'}>{fmtDur((active ?? 0) + live)}</span>
 }
 
 const named = (s: string | null): s is string => typeof s === 'string' && s !== ''
@@ -32,7 +37,7 @@ export function CardRow({ card }: { card: CardV2 }) {
     <span key="t" className="fc2-card-title">{card.title}</span>
     <VendorChip key="v" vendor={card.vendor} model={card.model_short} />
     {card.verdict ? <span key="vd" className="fc2-chip" data-chip="verdict">{card.verdict}</span> : null}
-    <CardTime key="time" active={card.active_seconds} anchor={card.anchor_epoch_ms} />
+    <CardTime key="time" active={card.active_seconds} anchor={card.anchor_epoch_ms} running={card.status === 'running'} />
   </li>
 }
 
@@ -44,23 +49,30 @@ function RoundHead({ round }: { round: RoundV2 }) {
   </div>
 }
 
-/** Rounds oldest → newest (served order), each with the cards `keep` selects. */
-export function RoundList({ rounds, keep = () => true }: { rounds: readonly RoundV2[]; keep?: (card: CardV2) => boolean }) {
-  return <ol className="fc2-rounds">
-    {rounds.map(r => <li key={String(r.index)} className="fc2-round" data-round={String(r.index)}>
-      <RoundHead key="h" round={r} />
-      <ul key="c" className="fc2-cards">{r.cards.filter(keep).map(c => <CardRow key={c.id} card={c} />)}</ul>
-    </li>)}
-  </ol>
+/** An entry that is not a round (the Retry assessment), placed just after round `after` (unknown: after the newest). */
+export interface Entry { readonly after: number | null; readonly node: ReactNode }
+
+/** Rounds oldest → newest (served order), each with the cards `keep` selects; `entry` between them. */
+export function RoundList({ rounds, keep = () => true, entry = null }: { rounds: readonly RoundV2[]; keep?: (card: CardV2) => boolean; entry?: Entry | null }) {
+  const items: ReactNode[] = rounds.map(r => <li key={String(r.index)} className="fc2-round" data-round={String(r.index)}>
+    <RoundHead key="h" round={r} />
+    <ul key="c" className="fc2-cards">{r.cards.filter(keep).map(c => <CardRow key={c.id} card={c} />)}</ul>
+  </li>)
+  if (entry !== null) {
+    const at = rounds.findIndex(r => r.index === entry.after)
+    items.splice(at < 0 ? items.length : at + 1, 0, entry.node)
+  }
+  return <ol className="fc2-rounds">{items}</ol>
 }
 
-/** Every round of the unit, oldest to newest. */
-export function RoundsHistory({ rounds }: { rounds: readonly RoundV2[] }) {
+/** Every round of the unit, oldest to newest, and its Retry assessment `entry` when one is served. */
+export function RoundsHistory({ rounds, entry = null }: { rounds: readonly RoundV2[]; entry?: Entry | null }) {
+  const counted = plural(rounds.length, 'round', 'rounds')
   return <section className="fc2-sec" aria-labelledby="fc2-hist-h" data-section="history">
     <div key="h" className="fc2-sec-head">
       <h3 key="t" id="fc2-hist-h">{'History'}</h3>
-      <span key="m" className="fc2-sec-note">{`${plural(rounds.length, 'round', 'rounds')}, oldest to newest`}</span>
+      <span key="m" className="fc2-sec-note">{`${entry === null ? counted : `${counted} and 1 Retry assessment`}, oldest to newest`}</span>
     </div>
-    {rounds.length > 0 ? <RoundList key="r" rounds={rounds} /> : <p key="r" className="fc2-help">{'No cards yet. Cards appear when Build starts.'}</p>}
+    {rounds.length > 0 || entry !== null ? <RoundList key="r" rounds={rounds} entry={entry} /> : <p key="r" className="fc2-help">{'No cards yet. Cards appear when Build starts.'}</p>}
   </section>
 }

@@ -50,7 +50,7 @@ auxiliary:
 ```
 
 - Set on an `auxiliary.factonio_*` slot, a per-Repository `models.<key>` mapping entry, or a Panel or Arena (rival candidates, one judge) member mapping (`repos.<slug>.models.verify_panel`, `auxiliary.factonio_verify_panel`, `settings.verify_panel`, `panel_models`, `candidate_models`, `judge_model`).
-- **Levels:** `none` (thinking off), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, normalized with `.strip().lower()`. A missing key, `null`, `""` or whitespace means unset: the Card (Kanban task) inherits the worker profile's `agent.reasoning_effort` (or the provider default).
+- **Levels:** `none` (thinking off), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`, normalized with `.strip().lower()`. A missing key, `null`, `""` or whitespace means unset: the Card (Kanban task) inherits the worker profile's `agent.reasoning_effort` (or the provider default).
 - **Precedence (independent of the model):** `repos.<slug>.models.<key>` mapping entries in model-key order (`verify_code` / `verify_behavior` before `verify`, `build` before `implement`), then `auxiliary.factonio_<phase>` (`factonio_build` before `factonio_implement`). The first layer that sets it wins.
 - A Repository model override without `reasoning_effort` (a string entry included) keeps the auxiliary effort. `models.design: {reasoning_effort: low}` overrides only the effort.
 - **Invalid values fail closed:** unknown strings and non-strings (YAML `true`/`false`, numbers, lists, mappings) stop the chain with `reasoning_effort: null`, `reasoning_effort_source: invalid` and a `reasoning_effort_warning` naming the config path.
@@ -104,7 +104,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 - Also `factonio_update_repo` from chat, or `/factonio` (`PATCH /api/plugins/factonio/repos/<slug>`, which requires `"confirmed": true`).
 - Each update appends an immutable `update_repo` row to `trail.db` with the changed fields and the actor (`human` Dashboard, `cli`, `orchestrator` agent tool).
-- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check` and `flag_audit`. Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not.
+- **Owner-only:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, `design_approval`, `o11y_check`, `flag_audit` and `specialist_reviewers` ([written separately](#writing-the-policy-owner-only)). Agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs in the `factonio` worker profile refuse them, the owner CLI and `PATCH /repos/{slug}` do not.
 - **Retry limits:** only `--max-retries N` / `max_retries` (an integer `>= 1`) on `add`, `update` / `edit`, `factonio_add_repo`, `factonio_update_repo` and `PATCH /repos/{slug}`, persisted as `max_retries` in `repos.json`.
 - The default is the global `default_max_retries` (3) Retries (re-runs) per Unit (scoped task) after a rejected Verdict (check result), CI failure, crash or timeout.
 - The retired `--max-fix-rounds` / `max_fix_rounds` input and invalid values fail closed with no write (CLI exit `2` / `1`, tool `ok: false`, HTTP `422`).
@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Specialist reviewers
 
-A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. No supported surface writes it yet, and no gate or countersign uses it yet. Verify rounds spawn one Card per reviewer (below).
+A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. Only the owner [writes it](#writing-the-policy-owner-only). Only an owner [specialist countersign](#owner-countersign-of-failing-specialist-reviewers) accepts a failing required result. Verify rounds spawn one Card per reviewer, and required reviewers gate publication and landing (below). Two [example briefs](examples/specialist-reviewers/README.md) come with an offline walkthrough.
 
 Stored fields (the key is absent when there are no reviewers):
 
@@ -137,6 +137,26 @@ Stored fields (the key is absent when there are no reviewers):
 - A reviewer with `model: null` reports `model.selection: inherit` and the Code Check model in `resolved_model`. A chosen model reports `chosen`.
 - Specialist reviewer Cards have their own Card phase, `verify-specialist`, chosen by the `factonio:verify-specialist` skill and the `- Specialist reviewer:` header stamp, never by the Card title. They are never counted as a Code Check, Behavior Check or Verification Panel lane.
 
+### Writing the policy (owner-only)
+
+One registry writer (`repos.registry.write_specialist_policy`) serves both owner surfaces:
+
+```bash
+hermes factonio specialists set <repo> <id> [--name N] [--role required|advisory] [--brief TEXT | --brief-file F] \
+  [--model M [--provider P] [--reasoning-effort E] | --inherit-model] [--expected-policy-digest D] --confirm
+hermes factonio specialists remove <repo> <id> [--expected-policy-digest D] --confirm
+```
+
+- `set` edits the reviewer with that `id` (only the flags given change) or adds it (then `--name`, `--role` and `--brief` are needed, and the model inherits unless `--model` is given). The `id` never changes. `remove` deletes the reviewer.
+- `PATCH /repos/{slug}` takes the full list as `specialist_reviewers` with `expected_specialist_policy_digest` (the `policy_digest` the edit started from) and `"confirmed": true`, and no other field. An empty list removes the key.
+- A worker context, an agent tool (`factonio_update_repo` / `factonio_add_repo` refuse `specialist_reviewers`) and a worker-origin request (`403`) get an `owner-only` refusal before anything is read. `hermes factonio update` has no flag for it.
+- The whole new list is validated before any write (`422` / exit `1`). A different `policy_digest` is a stale or concurrent edit: `409` (exit `1`) naming the `expected` `policy_digest`. Edits run under the registry lock, so two edits from one read land exactly once.
+- Only the `specialist_reviewers` key changes. Every other Repository setting is kept. An edit that changes nothing writes nothing (`changed: false`).
+- Each change appends one reserved `update_specialist_policy` Decision Trail row (actor `cli` or `human`) with `changed_reviewers[]` (`id`, `change` `added` / `edited` / `removed`, old and new `role`, `brief_sha256` and model selection), the old and new `required_policy_revision` and `policy_digest`. Brief text and names are never recorded. The result also reports `decision_id`, `changed_reviewers`, both revisions and `specialist_policy`.
+- An unreadable registry or `trail.db` fails closed (`503` / exit `1`). When the trail row cannot be written, the registry is restored.
+- A stored policy that is invalid can only be replaced as a whole with `PATCH /repos/{slug}`. `set` and `remove` refuse it.
+- Advisory-only edits keep `required_policy_revision`, so they never stale a round. Any required change makes earlier rounds `stale` until a fresh Verify.
+
 ### Specialist Cards on every Verify round
 
 - `hermes factonio verify` validates the stored policy before anything runs. An invalid policy exits non-zero with no receipt and no Card, also with `--mechanical-only`.
@@ -147,6 +167,48 @@ Stored fields (the key is absent when there are no reviewers):
 - A reviewer whose Card fails to start is recorded with `card_id: null` and a scrubbed `start_error` (status `not_started`). The built-in Cards and the other reviewers are unaffected.
 - Every created specialist Card is subscribed for completion wakes. A failed subscription keeps the Card `pending` with its `card_id` and turns the round's `subscribed` to `false`. Recheck that Card's status instead of waiting for a wake.
 - With no reviewers, the result, the `spawn_verify` row and the Cards are exactly as before: no `specialists` key.
+
+### Required specialist review at publication and landing
+
+One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) gates `publish-change` of a verified local branch and every landing path (`land-change`, `factonio_land_change` and the dashboard), and `hermes factonio specialists status` reports it. It reads only the stored policy and the target's **newest** `spawn_verify` round. An older passing round never counts.
+
+- `state` is `not_applicable` (no required reviewer now and none on that round), `pass` (every required reviewer passed), `countersigned` (an owner countersign covers exactly the failing required reviewers, [below](#owner-countersign-of-failing-specialist-reviewers)) or `blocked`. Only `blocked` refuses, with `check: specialist_review` and a reason naming each blocking reviewer and its next action. Advisory reviewers never delay a gate.
+- The round must match the current `required_policy_revision`, the live head and the target base exactly. A round recorded with a `null` base never matches. Any change to the required set, including removing the last required reviewer, needs a fresh full Verify.
+- A required reviewer is `pass`, `reject`, `inconclusive`, `pending`, `not_started`, `stale` or `missing` (no round, as for an untracked Change, or no roster entry). It is `crashed` when its Card ended without a completed run. It is `malformed` when the Card is not that reviewer's `verify-specialist` Card and stamp, or its result lacks a valid `verdict`, `reviewer_id`, `head_sha`, `reason` or `findings`. It is also `malformed` when its trusted header names another Repository, Change or branch, base, head or Workstream than the round, or when more than one round rosters it. Titles are never read.
+- A gate reads the specialist review from the same round its built-in checks judged. A different newest round blocks until the rounds settle.
+- `history[]` keeps each recorded round with its reviewers' Verdicts, findings and reviewed `brief_sha256`, including the deciding round once a policy edit makes it stale or removes its reviewers. A shown Verdict reports the brief digest it reviewed.
+- A local-first round counts for a numbered Change only through a `published` `publish_change` row linking that branch, head and base to the Change.
+- An invalid stored policy, a malformed roster or an unreadable `trail.db` or `kanban.db` blocks both gates. It is never read as "no policy".
+- With no policy and no roster, both gates are exactly as before. A round with an advisory-only roster is still recorded on the gate's trail row.
+- `specialists status` (JSON and text) withholds a review reason or reviewer name, reason or finding (history included) naming a host path, such as the Hermes home, as `[redacted]`, as the Dashboard API does. Ids, digests, heads and revisions are kept.
+
+### Owner countersign of failing specialist reviewers
+
+`hermes factonio countersign <repo> <change_id> --expected-head-sha <sha> --specialist <id>... --policy-revision <rev> --why <text> --confirm` (or `POST /countersign` with `specialist_reviewer_ids` and `policy_revision`) records one owner `countersign_specialist` Decision Trail row. It is a reserved system decision: no agent tool, `factonio_log_decision` or `POST /trail/decisions` can write or supersede it.
+
+- Owner-only: a worker context is refused before anything is read or written.
+- `change_id` is a Change number for an open Change, or a branch name for an unlanded branch (any forge, read from the registered checkout against `--base-branch` or the default branch). On a `local` forge every Change is a branch, so a digits-only name such as `123` is a branch. On GitHub or GitLab the CLI reads digits as a Change number. Over HTTP there a JSON integer is a Change and a string a branch, and a digits-only string is refused.
+- A refusal exits `1` (HTTP `409`) and names the `expected` `specialist_reviewer_ids`, `policy_revision`, `head_sha` and `base_branch`.
+- It is refused unless the target's newest round is fresh at the live head and base and every required reviewer completed. At least one must be `reject` or `inconclusive`, and the named ids must equal that failing set exactly. `--policy-revision` must equal the current `required_policy_revision`.
+- A merged Change, a landed branch, a pending, missing, stale, crashed or malformed required reviewer and an unreadable store are refused too.
+- Evidence: `schema_version`, `repo`, `forge`, `change_id` (an integer Change or a string branch), `base_branch`, `head_sha`, `policy_revision`, `round_id` and `reviewers[]` of `{id, card_id, verdict, brief_sha256}` sorted by `id`.
+- It covers a review only while every one of those fields equals the target's current facts (the failing set compared as a set). A fresh Verify round, a moved head or base, a new required revision, another Card or Verdict, a revoked or superseded row each cover nothing.
+- On a `local` forge the branch is the Change: its countersign covers that branch's specialist check at landing. On GitHub or GitLab a countersign of an unpublished branch covers that branch's specialist check at publication only and never covers the Change opened from it: landing needs its own countersign of the Change. It is never publish approval.
+- It never covers a built-in Code Check, Behavior Check or Panel rejection, and a `countersign_rejection` never covers a specialist. `--specialist` excludes `--card` and `--panel`.
+- `--revoke <decision_id>` supersedes an active specialist countersign with a `revoked` row, as for a built-in one. A countersign already cited by a merged `land_change` or published `publish_change` row cannot be revoked.
+- `publish_change` and `land_change` rows record `specialist_review` and, when a countersign decided it, `specialist_countersign_decision_id`.
+
+### Specialist reviews in the Dashboard API
+
+The `/v2` read models serve the same decision as the gates. They never decide it again and never write.
+
+- `GET /v2/repos` items carry `specialist_policy_summary` (`required_count`, `advisory_count`, `required_policy_revision`, `valid`). An invalid stored policy counts nothing and reads `valid: false`.
+- `GET /v2/repos/{slug}` adds `specialist_policy`: the `specialists list` view (`valid`, `error`, `policy_digest`, `required_policy_revision`, `reviewers[]` with brief, digests, model selection and `resolved_model`) plus `editable` and `edit_disabled_reason` (`false` and the owner-only reason in a worker context).
+- `GET /v2/workstreams/{workstream}` Units carry `specialist_review`, the `specialists status` fields of the Unit's open Change or branch, read in the same snapshot as the rest of the Workstream. A numbered Change is judged at the head and base of its newest Merge Gate snapshot while that snapshot is `ok` and fresh for the Unit's head. Otherwise its base is unknown. A branch is judged at its current round: the newest Card its own Repository stamped at a new head. A late result for an earlier head never replaces it. Another Repository's stamp of the same branch name never counts. An unknown head or base blocks as `stale`. A merged Unit keeps the review it landed on, read-only: the round, state, revision and countersign its merged `land_change` row recorded. Never the merge SHA, the current policy or a later round: that round's results stay current, so an advisory result that arrives after landing is shown. A landing that recorded none is served as `not_recorded` with no round, reviewers or history: nothing is inferred from its head, the merge SHA, the current policy or a later round. A landing whose recorded round is missing, superseded or malformed is `blocked`, with no round, reviewers or history: no other round is shown in its place. Later rounds naming the same Cards never change the landed reviewers' results. A merged Unit's specialist review serves no action and no `specialist_rejection` inbox item. It is `null` when no policy is stored and no round recorded a roster. Then nothing extra is read.
+- The review carries a served `label` and `tone`: `Blocked`, `Passed`, `Countersigned`, `Not required` or (a merged Unit's unrecorded landing) `Not recorded`. Each reviewer row carries one too: `Running`, `Not started`, `No result`, `Stale`, `Crashed`, `Unreadable`, `Passed`, `Rejected` or `Inconclusive`. The `round` and each `history[]` round carry their 1-based `index`, head, base and required revision, and each `history[]` round keeps its reviewers' results as reviewed.
+- `actions[]` holds `countersign_specialists` only when the server judged the review countersignable. It is pinned to `change_id`, `expected_head_sha`, the exact `specialist_reviewer_ids`, `policy_revision` and `base_branch` and posts to `POST /countersign`. It is disabled while a Build retry runs. A countersigned review serves `revoke_countersign` instead.
+- `GET /v2/inbox` lists a `specialist_rejection` item (needs-you on a Change confirmed open, `handled` while a Build retry runs) with that same action. Pending, unfinished and advisory-only reviews are never items.
+- `GET /status` `capabilities` includes `specialist_reviewers`. A client without it shows no editor or panel.
 
 ## Harness (schema v4)
 
@@ -163,11 +225,11 @@ hermes factonio harness approve owner/repo
 hermes factonio harness check owner/repo --run-doctor --run-hooks --json
 ```
 
-- `harness init` writes v4. A v3 manifest stays supported without `toolkit` / `gap_waivers` / the schema-v4-only kinds.
+- `harness init` writes v4 (v5 when the given hooks declare a `batch`, see [Ordered check batches](#ordered-check-batches-schema-v5)). A v3 manifest stays supported without `toolkit` / `gap_waivers` / the schema-v4-only kinds.
 - **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`, see below).
 - **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`). Each runs with `HUSKY=0` so a `prepare` script cannot rewrite the checkout's `core.hooksPath`, and an `env HUSKY=1 ...` argv prefix overrides it.
 - **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`, one persistent per-repository root `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval key)[:16]>/` (mode `0700`), shared by setup, hooks, read-only probes and later runs.
-  - Each name a matched Stack Pack declares in `slotted_cache_env` (today only `js_ts`'s `NPM_CONFIG_CACHE`: npm/npx unpack without locking) resolves to a persistent `slot-<n>` subdirectory, exclusively `flock`ed by each setup run and hook using it.
+  - Each name a matched Stack Pack declares in `slotted_cache_env` resolves to a persistent `slot-<n>` subdirectory, exclusively `flock`ed by each setup run and hook using it. These are `js_ts`'s `NPM_CONFIG_CACHE` (npm/npx unpack without locking) and `python`'s `MYPY_CACHE_DIR` (separate checkouts would overwrite each other's module entries).
   - The slot is the lowest free of 8, so sequential runs reuse `slot-0` while setup, concurrent hooks and overlapping runs never share one. When all 8 are busy, a throwaway directory.
   - Other names stay shared: their tools lock or write atomically.
   - Under `devcontainer` the root maps to `/tmp/factonio-cache-<id>` inside the session container, removed afterwards, so those caches last one session.
@@ -199,7 +261,7 @@ hermes factonio harness check owner/repo --run-doctor --run-hooks --json
   - No two entries share a (`gap`, `stack`) pair. An all-stacks waiver (no `stack`) excludes stack-scoped waivers of the same `gap`.
 - `harness init --force` keeps `toolkit` and `gap_waivers` verbatim, plus each prior `stack` token that selects a Stack Pack they reference but auto-detection no longer finds. It refuses (writing nothing, `--dry-run` included) when the regenerated manifest would not validate.
 - A live schema v2 manifest fails closed (`schema_version 2 is retired`) in `harness check`, `audit`, `show` and [Mechanical Verification](https://factonio.omnim.ai/docs/reference/glossary/#term-mechanical-verification) before anything runs.
-- `hermes factonio harness migrate <repo>` converts a schema v2 or v3 Harness to schema v4, keeping every key verbatim. `--dry-run --json` prints the migrated manifest, `from_schema_version`, `already_current` and an `approval_reminder` (`null` when the digest is unchanged, as for v3 -> v4).
+- `hermes factonio harness migrate <repo>` converts a schema v2 or v3 Harness to schema v4, keeping every key verbatim. A v5 Harness is already current: never downgraded, its schedule kept. `--dry-run --json` prints the migrated manifest, `from_schema_version`, `already_current` and an `approval_reminder` (`null` when the digest is unchanged, as for v3 -> v4).
 - `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands, and nothing runs until the live digest matches.
 
 ### Stack Packs
@@ -693,15 +755,18 @@ Every weakening of a committed journey blocks ([Manual](https://factonio.omnim.a
 The owner, and only the owner, may accept one Change's journey loosening, bound to its exact base, head and findings.
 
 ```bash
-hermes factonio harness approve <repo> --ref <full head sha> --base <ref> --accept-journey-loosening --why "<rationale>" [--json]
+hermes factonio harness approve <repo> --ref <full head sha> --base <ref> --accept-journey-loosening --why "<rationale>" [--allow-path <file>]... [--json]
 ```
 
 - It runs only outside the `factonio` worker profile and any Kanban worker run. There it exits 1 and writes nothing.
 - It reads the committed base and head Harnesses with `git show` and compares them like Mechanical Verification does on a clean checkout of the head.
 - It refuses (exit 1, zero writes) a blank `--why`, an unregistered Repository, a `--ref` that is not a full commit SHA, a SHA that does not resolve, and a head without journey loosening.
 - It also refuses a Change touching any file outside `.factonio/` and the base or head journeys' `probe` / `fixtures`: a product Change never accepts its own yardstick change.
+  - The one exception is owner-named companion files: each repeatable `--allow-path <file>` names one exact, normalized repository-relative file (no glob, `.` / `..` segment, absolute path or trailing `/`).
+  - The named set must equal the Change's files outside `.factonio/` and the journeys' `probe` / `fixtures` (`git diff base...head`). An unnamed file, or a named directory, unchanged file or yardstick path, refuses with zero writes.
+  - `--allow-path` without `--accept-journey-loosening` exits 1.
 - It records one reserved `journey_contract_acceptance` row (`actor` `cli`) in `trail.db`.
-  - The row binds the Repository, base SHA, head SHA, the canonical journey-findings digest, the head's Harness approval digest and the rationale.
+  - The row binds the Repository, base SHA, head SHA, the canonical journey-findings digest, the head's Harness approval digest and the rationale, plus `allowed_paths` (sorted) when files were named. A new head or base, and so any other file set, voids it.
   - It then approves the head's Harness digest.
 - A repeat returns the existing row (`journey_acceptance.status: existing`) and writes no second row.
 - Mechanical Verification treats the loosening as accepted only when every loosening finding is a journey finding and an active acceptance matches the Repository, base SHA, head SHA and digest exactly.
@@ -741,8 +806,36 @@ A hook that cannot share the machine runs alone first ([Manual](https://factonio
 
 - `"exclusive": true` on schema-v3+ hooks (default `false`), e.g. a heavy build or a daemon-spawning tool. Any non-boolean is a schema error, and v2 / verify.md hooks may not declare it.
 - With parallel hooks (`--parallel-hooks`, `FACTONIO_PARALLEL_HOOKS=1` or Mechanical Verification), each exclusive hook runs alone first, in manifest order, then the others share the bounded pool. Without parallel hooks nothing changes.
+- Exclusive means the host scheduling pool. By default every hook of every Factonio hook run sharing one root `HERMES_HOME` (Mechanical Verification, `harness check --run-hooks`), with or without parallel hooks, takes a host lock: an exclusive hook holds it alone, the others share it. A waiting exclusive hook holds off hooks that arrive after it. Lock wait never counts toward `timeout_s` or `duration_s`.
+- To run a registered Repository outside that pool, list its exact approval key (one `repo:<slug>` per line) in `<root HERMES_HOME>/plugin-data/factonio/unscheduled-hooks`. Its hooks can overlap **even another Repository's exclusive hook**. They report `lock: "none"`. A Repository that declares any exclusive hook always stays in the pool, even when running a subset. This setting does not affect command approval or data-integrity locks.
+- A run nested in a hook that holds the lock reuses it (`lock: "inherited"`). A hook whose lock cannot be opened or taken fails without running (`hook did not run: host hook lock unavailable: ...`).
+- Each hook result carries `host`: `lock`, `lock_wait_s`, `started_at` / `ended_at`, `load_1m` (at start and end) and `cpus`. A failing hook's Mechanical Verification receipt error ends with `; host: load 1m <start>→<end> on <cpus> CPUs, <lock> lock after <wait> s wait`.
 - The report keeps manifest order. `exclusive` never changes the owner approval digest, and toggling it is not gate loosening.
 
+### Ordered check batches (schema v5)
+
+Cheap checks gate expensive ones: a later batch starts only after every earlier check finished and every required one passed.
+
+```json
+{"schema_version": 5, "hooks": [
+  {"name": "lint", "kind": "static_check", "command": ["make", "lint"], "batch": 1},
+  {"name": "db", "kind": "custom", "command": ["make", "test-db"], "batch": 2},
+  {"name": "playwright", "kind": "custom", "command": ["npx", "playwright", "test"], "batch": 2}
+]}
+```
+
+- Batches are all or none: opt in with `schema_version: 5` and a `batch` on **every** hook in `harness.json` (v5 keeps every v4 capability). A v5 manifest with no `batch` at all is valid and runs flat. Equal numbers form one batch, and batches run in ascending order whatever the declaration order. Above, neither suite starts before lint finishes, and both may then run together.
+- The whole schedule is validated before setup, Doctor or any hook runs: positive JSON integers from 1 to N without gaps (one batch is valid). A hook run with an explicit selection (some hooks or kinds) runs only once the complete declared plan validates.
+- Batches live only in `harness.json` `hooks` (a JSON list or a JSON-string list). Only a `batch:` metadata key counts, never `batch:` text inside a backticked value (such as a report reason) or prose. A `verify.md` hook line declaring one is refused (`declare batches in .factonio/harness.json hooks`) by `check`, Mechanical Checks, Mechanical Verification, every hook run and `harness init` (`--force` and `--dry-run` included), before anything runs or is written. A v5 `harness.json` without `hooks` whose `verify.md` hooks carry no `batch` runs flat.
+- A partial assignment (some hooks batched, some not), a gap, `null`, booleans, strings, fractions, zero, negatives or a repeated `batch` key is a `manifest_errors` entry, and nothing runs. So is a v3 / v4 hook declaring `batch`. `harness init --force` keeps a valid `harness.json` schedule and refuses (writing nothing, `--dry-run` included) to regenerate over an invalid one.
+- Each batch finishes before the next is admitted. Serial runs keep declaration order inside a batch. With parallel hooks each exclusive hook runs alone first, then the rest of that batch shares the bounded pool and host lock.
+- A required failure (exit, timeout, failed report or flaky outcome) still lets its batch peers finish, then stops every later batch and fails the run. Optional failures stay visible as warnings (and as display-only `optional_hook_results` in Mechanical Checks and Mechanical Verification) and never block. A runner abort stays a session error.
+- Results list only completed checks (`ran`, `passed` and `failed_required` count nothing else). On a batch stop `check --run-hooks --json` adds `hook_results.not_run`, every blocked name in manifest order, and text output prints them as `[NOT RUN]`.
+- Mechanical Checks, Mechanical Verification and its saved receipt add `not_run_hooks` and keep the full `required_hooks`, so missing evidence never passes or earns a fast path. The receipt also names them in `public_errors`.
+- Without any `batch` (v3, v4, or v5), execution, digest and results are unchanged: every hook runs, even after a required failure, and a flat v5 manifest has the same approval digest as its v4 equivalent.
+- Adding, editing or removing a `batch` changes the owner approval digest (`hook_batches`: name, command, requiredness and batch), so `hermes factonio harness approve <repo>` is needed again. A run cannot move an approved hook to another batch.
+- Gate loosening compares the committed schedule by hook name. A required hook that had to pass before another hook could start must stay required and in a strictly earlier batch.
+- Merging it into its successor's batch is loosening even when it stays first in the file or exclusive. Splitting later checks into more batches, or moving it while it still precedes them, is not. Approval never overrides loosening.
 ### Shared resource slots
 
 Hooks that need a scarce host resource (a browser, a fixed port, a test database or device) take turns across every Workstream on the host.
@@ -806,6 +899,11 @@ Checkouts sit beside the caches so installs clone instead of copying ([Manual](h
 - Mechanical Verification and `prove-red` clone into `<root HERMES_HOME>/plugin-data/factonio/work/` (`0700`, owner-`flock`ed run directories), Mechanical Verification reusing `mv-slots/<id>/slot-<n>/`.
 - It shares a filesystem with `{cache_dir}`, so `uv`, `pnpm`, `bun` and `yarn` link or clone from their caches.
 - A symlinked, foreign, group/other-accessible or unwritable `work/` (or `plugin-data/factonio/`) falls back to the system temp directory, with one warning and `checkout_root: "temp_fallback"`.
+- A Mechanical Verification run with a failed required or optional hook keeps one private failure log at `<root HERMES_HOME>/plugin-data/factonio/mv-failures/<failure_log_ref>.json`.
+  - The log holds the exact `head_sha` and, per failed hook, its command, exit code or timeout and complete `stdout` and `stderr`. Passing hooks add nothing.
+  - The receipt and its Decision Trail row carry only the opaque `failure_log_ref` (32 hex characters). Read the log as the owner, for example `jq . <that path>`.
+  - The directory is `0700` and each file `0600`. The newest 20 logs are kept, and an expired reference simply finds no file.
+  - An unsafe or unwritable directory is never replaced by another location. The receipt then says `failure_log_ref: "unavailable"`, and the verification outcome is unchanged.
 - `hermes factonio harness setup .` runs the owner-approved `setup_steps` once in a linked Worktree, with the registered Repository's caches, slots and runtime.
 - `eval "$(hermes factonio harness env .)"` exports that approved `cache_env` for ad hoc installs, minus slotted names and `null` opt-outs.
 - `hermes factonio cache status` is read-only: cache roots, `cache_env` and `deps/` logical bytes, busy slots, orphan roots and stale `work/` entries.
@@ -962,3 +1060,4 @@ Where Factonio keeps state ([Manual](https://factonio.omnim.ai/docs/guides/upgra
 - Registered Repositories in `<HERMES_HOME>/plugin-data/factonio/repos.json`, per-Workstream Specifications (`spec.md`), designs and reports under `<HERMES_HOME>/plugin-data/factonio/runs/`, the append-only Decision Trail in `<HERMES_HOME>/plugin-data/factonio/trail.db`.
 - `hermes factonio add` clones a Repository (unless `--no-clone`) to `--path` or `<repos_root>/<path>`, e.g. `<repos_root>/<owner>/<name>` or `<repos_root>/group/subgroup/repo` (default `~/dev`). Build works in git Worktrees under that checkout.
 - An existing `<repos_root>/<name>` checkout whose `origin` is the same Repository is reused. A path claimed by another registered Repository or occupied by an unrelated checkout fails closed.
+- Derived `/v2` sidebar projections in `${XDG_CACHE_HOME:-$HOME/.cache}/factonio/projections/<home digest>/` (`0700`, one `0600` strict-JSON file per Workstream view, never under `HERMES_HOME`), so a restarted dashboard reuses every unchanged Workstream's projection. Entries are used only at the exact source, Python, store schema, store files and home they were written for. Anything else is rejected, deleted and recomputed. Delete the directory to reset it.

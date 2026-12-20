@@ -40,10 +40,22 @@ def leaked_threads(before: set[Any], timeout: float = 10.0) -> list[str]:
     return sorted(t.name for t in new if t.name != ANYIO_WORKER or t.is_alive())
 
 
+def profile_free_temp_root() -> Path:
+    """A temp root with no ``profiles`` path segment: a HERMES_HOME under ``<hermes-root>/profiles/<name>/...``
+    (e.g. a worker's scratch TMPDIR) can resolve to that live root, so fresh-profile tests must not use one."""
+    for root in (Path(tempfile.gettempdir()), Path.home() / ".cache"):
+        if root.is_dir() and "profiles" not in root.resolve().parts:
+            return root
+    raise RuntimeError("no temp root without a `profiles` path segment; set TMPDIR to one")
+
+
 @contextlib.contextmanager
-def isolated_hermes_home() -> Iterator[Path]:
-    """Run inside a brand-new temporary HERMES_HOME with isolated Kanban env vars."""
-    with tempfile.TemporaryDirectory(prefix="factonio-test-home-") as tmp:
+def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fresh: bool = False) -> Iterator[Path]:
+    """Run inside a brand-new temporary HERMES_HOME (under ``root`` when given) with isolated Kanban env vars: a home
+    whose empty `trail.db` exists (Trail writers append only to an existing one; only Workstream start creates it),
+    with ``stores`` an installed one whose empty `kanban.db` exists too (Factonio creates a Card only on both), or with
+    ``fresh`` a fresh install with neither store."""
+    with tempfile.TemporaryDirectory(prefix="factonio-test-home-", dir=root) as tmp:
         fake_user_home = Path(tmp)
         home = fake_user_home / ".hermes"
         home.mkdir(parents=True, exist_ok=True)
@@ -61,6 +73,7 @@ def isolated_hermes_home() -> Iterator[Path]:
             "HERMES_KANBAN_TASK",
             "HERMES_KANBAN_WORKSPACE",
             "HERMES_KANBAN_RUN_ID",
+            "XDG_CACHE_HOME",  # the projection store then lives under the fake HOME, never a real user cache
             *(k for k in os.environ if k.startswith("HERMES_SESSION_")),
         ]
         saved = {k: os.environ.get(k) for k in keys}
@@ -73,6 +86,7 @@ def isolated_hermes_home() -> Iterator[Path]:
         os.environ.pop("HERMES_KANBAN_TASK", None)
         os.environ.pop("HERMES_KANBAN_WORKSPACE", None)
         os.environ.pop("HERMES_KANBAN_RUN_ID", None)
+        os.environ.pop("XDG_CACHE_HOME", None)
         for k in list(os.environ):
             if k.startswith("HERMES_SESSION_"):
                 os.environ.pop(k, None)
@@ -94,6 +108,10 @@ def isolated_hermes_home() -> Iterator[Path]:
         # Test seam: the owner-only `/proc` ancestry probe would see the Kanban worker running this suite.
         try:
             with mock.patch("factonio.config.config._ancestor_environs", return_value=[]):
+                if stores:
+                    init_land_stores()
+                elif not fresh:
+                    init_trail_store()
                 yield home
         finally:
             _join_gate_refresher()
@@ -102,3 +120,37 @@ def isolated_hermes_home() -> Iterator[Path]:
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+
+def init_trail_store(db_path: Path | None = None, *, absent: bool = False) -> Path:
+    """Create the active home's (or ``db_path``'s) empty `trail.db` (schema only), as Workstream start does on a
+    fresh install, and return its path; an existing store is left as it is, unless ``absent`` (nothing before created
+    one) makes it an ``AssertionError``."""
+    from factonio.trail.store import connect, resolve_db_path
+
+    path = resolve_db_path(db_path)
+    if absent and os.path.lexists(path):
+        raise AssertionError(f"{path.name} already exists: a read or refused write created it")
+    connect(db_path, create=True).close()
+    return path
+
+
+def init_land_stores() -> None:
+    """Create the active home's empty `kanban.db` and `trail.db` (schemas only)."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing():
+        pass
+    init_trail_store()
+
+
+def write_spec(*workstreams: str) -> list[Path]:
+    """Supply each Workstream's `spec.md` in the current HERMES_HOME: Verify refuses a round whose linked Specification
+    is missing, so a fixture requesting a valid round writes the document a Define or direct start would have."""
+    from factonio.config.config import spec_file_path
+
+    paths = [spec_file_path(ws) for ws in workstreams]
+    for path in paths:
+        path.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- The fixture's change behaves.\n",
+                        encoding="utf-8")
+    return paths

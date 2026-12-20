@@ -28,7 +28,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from ...config.config import PLUGIN_ID, get_root_hermes_home_path, resolve_host_resources
-from ...foundation.sqlite_store import ensure_schema, immediate, open_ro, open_rw, table_columns
+from ...foundation.sqlite_store import ensure_schema, immediate, open_ro, open_rw
+from ...foundation.store_kanban import table_columns
 
 DB_NAME = "resources.db"
 RESOURCE_ENV_PREFIX = "FACTONIO_RESOURCE_"

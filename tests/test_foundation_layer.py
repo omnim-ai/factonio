@@ -61,9 +61,25 @@ class TestVocabulary(unittest.TestCase):
             (trail._GATE_LOOSENING_TOKENS, vocabulary.GATE_LOOSENING_TOKENS),
             (trail.scrub_public, vocabulary.scrub_public),
             (trail.contains_holdout_reference, vocabulary.contains_holdout_reference),
+            (trail._parse_iso, vocabulary.parse_iso),
         ]
         for legacy, canonical in pairs:
             self.assertIs(legacy, canonical)
+
+    def test_parse_iso_returns_aware_utc_and_rejects_unrepresentable(self):
+        from datetime import datetime, timezone
+
+        from factonio.foundation.vocabulary import parse_iso
+
+        expected = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        for text in ("2026-01-02T03:04:05Z", " 2026-01-02T03:04:05z ", "2026-01-02T03:04:05", "2026-01-02T04:04:05+01:00"):
+            with self.subTest(text=text):
+                parsed = parse_iso(text)
+                self.assertEqual(parsed, expected)
+                self.assertIs(parsed.tzinfo, timezone.utc)
+        for text in ("", "not-a-date", "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_iso(text)
 
     def test_holdout_detection_and_public_scrub(self):
         from factonio.foundation.vocabulary import contains_holdout_reference, redact_holdout_text, scrub_public
@@ -77,6 +93,68 @@ class TestVocabulary(unittest.TestCase):
             scrub_public({"holdout_path": "x", "why": "read holdout/a", "n": float("inf"), "ok": ["plain"]}),
             {"why": "[redacted]", "n": None, "ok": ["plain"]},
         )
+
+    def test_barrier_withholds_whole_quoted_paths_and_unquoted_ones_to_their_line_end(self):
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W, barrier_text
+
+        cases = [('see "/home/me/Customer export.csv" ok', f'see "{W}" ok'), ("'/data/p/a b.txt' ok", f"'{W}' ok"),
+                 ("`C:\\Users\\me\\My Docs\\a b.txt` ok", f"`{W}` ok"), ('"\\\\h\\s\\a b.txt" ok', f'"{W}" ok'),
+                 ('"~/a b" ok', f'"{W}" ok'), ("x /home/me/Customer export.csv y\nnext", f"x {W}\nnext"),
+                 ("x /data/p/a b.txt, GET /v2/cards ok", f"x {W} GET /v2/cards ok"), ('open "/srv/a b', f'open "{W}'),
+                 ("C:\\My Docs\\a b.txt\r\nnext", f"{W}\r\nnext"), ("../My Docs/a b\nok", f"{W}\nok"),
+                 ("GET /v2/cards?x=1 then POST /login", "GET /v2/cards?x=1 then POST /login"),
+                 ('a "quoted" and/or 3/4 src/a.py:3', 'a "quoted" and/or 3/4 src/a.py:3')]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(barrier_text(text), expected)
+        self.assertEqual(barrier_text("see LOGIN.md", frozenset({"login.md"})), B)
+        self.assertEqual(barrier_text("see login.md", frozenset({"other.md"})), "see login.md")
+        self.assertEqual((barrier_text("safe", None), barrier_text("holdout/u1/a.md")), (B, B))
+        start = time.monotonic()
+        for long in ('"/' * 100000, "'/a " * 50000, " /a" * 100000, "x ../" * 50000, "\\" * 100000):  # linear time
+            barrier_text(long)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_names_any_matches_on_the_text_alone_whatever_else_withholds_it(self):
+        from factonio.foundation.vocabulary import names_any
+
+        marks = frozenset({"t_beh#"})
+        for text in ("t_beh#1", "T_BEH#2 ok", "t_beh\u200b#1", "t_beh#1 holdout/u1/a.md", "t_beh#1 /home/me/x",
+                     "t_beh#1 token=abc", "t_beh#1 login.md"):
+            with self.subTest(text=text):
+                self.assertTrue(names_any(text, marks))
+        for text, names in (("t_beh1 holdout/u1/a.md", marks), ("t_beh#1", frozenset()), ("t_beh#1", ())):
+            with self.subTest(text=text, names=names):
+                self.assertFalse(names_any(text, names))
+
+    def test_hidden_names_are_the_casefolded_listing_plus_holdout_basenames(self):
+        from factonio.foundation.vocabulary import hidden_names
+
+        item = {"a": ["see holdout/u1/Deep/Login.MD.", {"holdout/x/b.feature": "x"}], "b": "holdout/"}
+        self.assertEqual(hidden_names(item, [" Top.MD ", "", "holdout"]), frozenset({"top.md", "login.md",
+                                                                                      "b.feature"}))
+        for listing in (None, "a.md", [1], ["a.md", None]):
+            with self.subTest(listing=listing):
+                self.assertIsNone(hidden_names(item, listing))
+        self.assertEqual(hidden_names("plain", ()), frozenset())
+
+    def test_restricted_names_match_every_folded_reading_of_either_side(self):
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W, barrier_text, \
+            hidden_names
+
+        listed = ("Login.md", "Lo\u200bgin.md", "ＬＯＧＩＮ.md", "\x1b[1mLogin\x1b[0m.md", " LOGIN.MD ")
+        derived = ("see holdout/u1/Login.md", "see holdout／u1／Ｌogin.md", "see holdout/u1/\x1b[1mLo\u200bgin.md\x1b[0m")
+        fields = ("see login.md", "see LO\u200bGIN.md", "see ＬＯＧＩＮ．ｍｄ", "see \x1b[31mlog\x1b[0min.md",
+                  "see lo\x1b]8;;\x07gin.md", "x" * 900 + "\nlate Lo\u2060gin.MD tail")
+        safe = ("café naïve ＦＵＬＬ\u200b \x1b[1mbold\x1b[0m login-other.md ok", "logi n.md and log.md\tkept")
+        for hidden in [hidden_names({}, [n]) for n in listed] + [hidden_names(d, []) for d in derived]:
+            with self.subTest(hidden=hidden):
+                self.assertIn("login.md", hidden or ())
+                self.assertEqual([barrier_text(f, hidden) for f in fields], [B] * len(fields))
+                self.assertEqual([barrier_text(s, hidden) for s in safe], list(safe))  # verbatim, never folded
+                self.assertEqual(barrier_text("ok /home/me/x \u200b", hidden), f"ok {W}")  # redaction kept
+        self.assertEqual(hidden_names("holdout/u1/\x1b[1mA.md", ["\u200b", "\x1b"]), frozenset({"a.md", "u1"}))
+        self.assertEqual([barrier_text(f, None) for f in safe], [B, B])  # an unreadable listing withholds all
 
     def test_gate_loosening_hint_scrub(self):
         from factonio.foundation.vocabulary import norm_token_text, scrub_loosening_hints
@@ -419,6 +497,105 @@ class TestGitCli(unittest.TestCase):
         text = "R  new.txt\0old.txt\0 M a b.py\0?? x\0!! build/\0"
         self.assertEqual(git_cli.parse_status_z(text), [("R ", "new.txt"), (" M", "a b.py"), ("??", "x"), ("!!", "build/")])
 
+    def test_hidden_index_entries_flags_gitlinks_and_status_hiding_flags(self):
+        from factonio.foundation.git_cli import hidden_index_entries
+
+        oid = "0" * 40
+        raw = (f"H 100644 {oid} 0\ta b.py\0H 160000 {oid} 0\tnested\0h 100644 {oid} 0\tassumed\0"
+               f"S 100644 {oid} 0\tskipped\0H 120000 {oid} 0\tlink\0garbage\0").encode()
+        self.assertEqual(hidden_index_entries(raw), ["nested", "assumed", "skipped", "garbage"])
+        self.assertEqual(hidden_index_entries(f"H 100644 {oid} 0\tok\0".encode()), [])
+        self.assertEqual(hidden_index_entries(b""), [])
+
+    def test_pinned_git_env_drops_every_inherited_git_variable_and_pins_the_storage(self):
+        from factonio.foundation.git_cli import pinned_git_env
+
+        base = {"PATH": "/bin", "GIT_DIR": "/evil", "GIT_INDEX_FILE": "/evil/i", "GIT_TRACE": "1",
+                "GIT_CONFIG_GLOBAL": "/evil/cfg", "GIT_EXEC_PATH": "/evil/x", "GH_TOKEN": "t"}
+        env = pinned_git_env("/r", "/r/.git/worktrees/w", "/r/.git", base=base)
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("GIT_")}, {
+            "GIT_DIR": "/r/.git/worktrees/w", "GIT_WORK_TREE": "/r", "GIT_COMMON_DIR": "/r/.git",
+            "GIT_INDEX_FILE": "/r/.git/worktrees/w/index", "GIT_OBJECT_DIRECTORY": "/r/.git/objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+            "GIT_CEILING_DIRECTORIES": "/"})
+        self.assertEqual((env["PATH"], "GH_TOKEN" in env), ("/bin", False))
+
+    def test_prove_storage_accepts_only_self_contained_real_storage(self):
+        from factonio.foundation import git_storage as gs
+        from tests._harness_fixtures import _commit_all, _git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(os.path.realpath(tmp))
+            root = top / "r"
+            root.mkdir()
+            _git(root, "init", "-q")
+            (root / "a").write_text("a\n")
+            _commit_all(root, "i")
+            tree = root / ".worktrees" / "w"
+            _git(root, "worktree", "add", "-q", str(tree))
+            r, t, common = str(root), str(tree), str(root / ".git")
+            self.assertEqual(gs.prove_storage(r, r), (r, common, common))
+            self.assertEqual(gs.prove_storage(t, r), (t, str(root / ".git" / "worktrees" / "w"), common))
+            for checkout, base in ((r + "/", r), ("r", "r"), (t, t), (str(top), r)):
+                self.assertIsNone(gs.prove_storage(checkout, base), (checkout, base))
+            entry = root / ".git" / "worktrees" / "w"
+            for rel, text in (("gitdir", "/elsewhere/.git\n"), ("commondir", "/elsewhere\n")):
+                saved = (entry / rel).read_text()
+                (entry / rel).write_text(text)
+                self.assertIsNone(gs.prove_storage(t, r), rel)
+                (entry / rel).write_text(saved)
+            (tree / ".git").write_text("gitdir: /elsewhere\n")
+            self.assertIsNone(gs.prove_storage(t, r))
+            (top / "alias").symlink_to(root)
+            self.assertIsNone(gs.prove_storage(str(top / "alias"), str(top / "alias")))
+            self.assertTrue(gs.symlink_free(r + "/missing/tail"))
+            self.assertFalse(gs.symlink_free(str(top / "alias" / "x")))
+            with mock.patch.object(gs, "MAX_STORAGE_ENTRIES", 5):
+                self.assertIsNone(gs.prove_storage(r, r))
+            (root / ".git" / "config.worktree").write_text('[includeIf "gitdir:/"]\n\tpath = /x\n')
+            self.assertIsNone(gs.prove_storage(r, r))
+            (root / ".git" / "config.worktree").unlink()
+            with mock.patch("os.scandir", side_effect=PermissionError):
+                self.assertIsNone(gs.prove_storage(r, r))
+            self.assertEqual(gs.prove_storage(r, r), (r, common, common))
+            (tree / ".git").write_text(f"gitdir: {root / '.git' / 'worktrees' / 'w'}\n")
+            self.assertEqual(gs.prove_storage(t, r), (t, str(root / ".git" / "worktrees" / "w"), common))
+            outside = top / "outside"
+            (root / ".git" / "worktrees").rename(outside)
+            (root / ".git" / "worktrees").symlink_to(outside)
+            with mock.patch("builtins.open", wraps=open) as opened:
+                self.assertIsNone(gs.prove_storage(t, r))
+            self.assertEqual([c.args[0] for c in opened.call_args_list if str(c.args[0]).startswith(common)], [])
+
+    def test_inert_status_paths_keeps_raw_names_distinct_and_refuses_a_staged_gitlink_deletion(self):
+        from factonio.foundation.git_cli import head_gitlinks, inert_status_paths
+        from tests._harness_fixtures import _commit_all, _git
+
+        oid = "0" * 40
+        raw = f"100644 blob {oid}\ta\x00160000 commit {oid}\tsub\x00120000 blob {oid}\tl\0garbage\0".encode()
+        self.assertEqual(head_gitlinks(raw), ["sub", "garbage"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp)) / "r"
+            root.mkdir()
+            _git(root, "init", "-q")
+            names = [os.fsdecode(b"a\xffb"), os.fsdecode(b"a\xfeb"), "a\\xffb", "c\\d"]
+            for name in names:
+                (root / name).write_text("x\n")
+            _commit_all(root, "i")
+            for name in names:
+                (root / name).write_text("y\n")
+            r, common = str(root), str(root / ".git")
+            self.assertEqual(inert_status_paths(r, common, common), (b"a\\xffb", b"a\xfeb", b"a\xffb", b"c\\d"))
+            _commit_all(root, "j")
+            self.assertEqual(inert_status_paths(r, common, common), ())
+            _git(root, "update-index", "--add", "--cacheinfo",
+                 f"160000,{_git(root, 'rev-parse', 'HEAD')},sub")
+            _git(root, "commit", "-q", "-m", "gitlink")
+            _git(root, "rm", "-q", "--cached", "sub")  # staged: status --ignore-submodules=all would show nothing
+            with self.assertRaises(RuntimeError):
+                inert_status_paths(r, common, common)
+
     def test_dirty_status_entries_tolerates_only_untracked_top_level_worktrees(self):
         from factonio.foundation.git_cli import MANAGED_WORKTREES_DIR, dirty_status_entries
 
@@ -519,6 +696,24 @@ def _make_db(path: Path, rows: int = 0) -> None:
 
 
 class TestStoreKanban(unittest.TestCase):
+    def test_read_only_uri_survives_question_mark_and_hash_in_path(self):
+        from factonio.foundation.store_kanban import open_kanban_ro
+
+        with tempfile.TemporaryDirectory() as tmp:
+            weird = Path(tmp) / "board?x=1#frag dir"
+            weird.mkdir()
+            db = weird / "kanban.db"
+            _make_db(db, rows=3)
+            conn = open_kanban_ro(db)
+            self.assertIsNotNone(conn)
+            assert conn is not None
+            with conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM items").fetchone()["n"], 3)
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("INSERT INTO items VALUES ('z', 9)")
+            conn.close()
+            self.assertEqual(sorted(p.name for p in weird.iterdir()), ["kanban.db"], "nothing created beside the db")
+
     def test_absent_and_non_regular_paths(self):
         from factonio.foundation.store_kanban import open_kanban_ro
 
@@ -566,7 +761,7 @@ class TestStoreKanban(unittest.TestCase):
     def test_resolve_kanban_db_path_honors_pinned_env(self):
         from factonio.foundation.store_kanban import resolve_kanban_db_path
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             pinned = home / "pinned" / "board.db"
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(pinned)}):
                 self.assertEqual(resolve_kanban_db_path(), pinned)
@@ -609,9 +804,14 @@ class TestStoreKanban(unittest.TestCase):
             self.assertEqual(query_workstream_cards(db, workstream="t2", conn=shared)[1][0]["status"], "archived")
             self.assertNotIn("session_id", query_workstreams_cards(db, workstreams=["t1"])[1]["t1"][0])
             self.assertEqual(shared.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 4, "reused conn stays open")
-            with read_snapshot(shared):  # a query on a lent connection joins the caller's snapshot
-                query_workstreams_cards(db, workstreams=["t1"], conn=shared)
+            with read_snapshot(shared):
                 self.assertTrue(shared.in_transaction)
+                with read_snapshot(shared):  # nested: reuses the outer transaction
+                    query_workstreams_cards(db, workstreams=["t1"], conn=shared)
+                self.assertTrue(shared.in_transaction)
+            self.assertFalse(shared.in_transaction)
+            with self.assertRaises(RuntimeError), read_snapshot(shared):
+                raise RuntimeError
             self.assertFalse(shared.in_transaction)
             shared.close()
             self.assertEqual(query_workstreams_cards(db, workstreams=[]), ("ok", {}, {}))
@@ -624,14 +824,18 @@ class TestStoreKanban(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "workstreams must be strings"):
                 query_workstreams_cards(db, workstreams=["t1", []])  # type: ignore[list-item]
 
-    def test_select_list_fills_missing_columns_with_null(self):
-        from factonio.foundation.store_kanban import select_list
+    def test_table_columns_and_select_list(self):
+        from factonio.foundation.store_kanban import select_list, table_columns
 
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t (a, b)")
+        self.assertEqual(table_columns(conn, "t"), {"a", "b"})
+        self.assertEqual(table_columns(conn, "missing"), set())
         self.assertEqual(select_list(("a", "c"), {"a", "b"}), "a, NULL AS c")
+        conn.close()
 
     def test_hermes_tenant_contract_translates_to_workstream(self):
-        from hermes_cli.kanban_db_connect import connect_closing
-
+        from factonio.config.config import kanban_spawn_lock
         from factonio.foundation import store_kanban as sk
 
         self.assertEqual(sk.select_list(("id", "workstream"), {"id", "tenant"}), "id, tenant AS workstream")
@@ -644,9 +848,9 @@ class TestStoreKanban(unittest.TestCase):
             self.assertEqual(sk.resolve_env_workstream(), "ws-env")
         with mock.patch.dict(os.environ, {"HERMES_TENANT": ""}):
             self.assertIsNone(sk.resolve_env_workstream())
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            with connect_closing(db_path=db) as conn:
+            with kanban_spawn_lock(db), sk.open_board() as conn:
                 tid = sk.create_workstream_task(conn, workstream="ws-a", title="[build] x", assignee="factonio")
             with contextlib.closing(sqlite3.connect(db)) as raw:
                 self.assertEqual(raw.execute("SELECT tenant FROM tasks WHERE id = ?", (tid,)).fetchone(), ("ws-a",))
@@ -657,13 +861,13 @@ class TestStoreKanban(unittest.TestCase):
 
     def test_create_workstream_task_forwards_reasoning_effort_strictly(self):
         from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
 
+        from factonio.config.config import kanban_spawn_lock
         from factonio.foundation import store_kanban as sk
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            with connect_closing(db_path=db) as conn:
+            with kanban_spawn_lock(db), sk.open_board() as conn:
                 set_id = sk.create_workstream_task(conn, workstream="ws", title="a", reasoning_effort=" XHigh ")
                 unset_id = sk.create_workstream_task(conn, workstream="ws", title="b", reasoning_effort="  ")
                 for bad in ("hgih", True, 0, ["high"]):
@@ -672,7 +876,9 @@ class TestStoreKanban(unittest.TestCase):
                 self.assertEqual((kb.get_task(conn, set_id).reasoning_effort, kb.get_task(conn, unset_id).reasoning_effort),
                                  ("xhigh", None))
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 2)
+                self._old_and_new_hermes(kb, sk, conn)
 
+    def _old_and_new_hermes(self, kb: Any, sk: Any, conn: Any) -> None:
         calls: list[dict[str, Any]] = []
 
         def old_create_task(conn: Any, *, tenant: str, title: str) -> str:  # a Hermes without reasoning_effort
@@ -684,14 +890,14 @@ class TestStoreKanban(unittest.TestCase):
             return "t_new"
 
         with mock.patch.object(kb, "create_task", old_create_task):
-            self.assertEqual(sk.create_workstream_task(None, workstream="ws", title="x", reasoning_effort=None), "t_old")
+            self.assertEqual(sk.create_workstream_task(conn, workstream="ws", title="x", reasoning_effort=None), "t_old")
             with self.assertRaisesRegex(ValueError, "upgrade Hermes or unset reasoning_effort"):
-                sk.create_workstream_task(None, workstream="ws", title="y", reasoning_effort="high")
+                sk.create_workstream_task(conn, workstream="ws", title="y", reasoning_effort="high")
             with self.assertRaisesRegex(ValueError, "upgrade Hermes"):
                 sk.require_reasoning_effort_support([None, "low"])
             sk.require_reasoning_effort_support([None, ""])
         with mock.patch.object(kb, "create_task", new_create_task):
-            sk.create_workstream_task(None, workstream="ws", title="z", reasoning_effort="MAX")
+            sk.create_workstream_task(conn, workstream="ws", title="z", reasoning_effort="MAX")
         self.assertEqual(calls, [{"tenant": "ws", "title": "x"},
                                  {"tenant": "ws", "title": "z", "reasoning_effort": "max"}])
 
@@ -708,7 +914,7 @@ class TestAutoSubscribe(unittest.TestCase):
 
         gateway = {"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "c1",
                    "HERMES_SESSION_THREAD_ID": "7", "HERMES_SESSION_PROFILE": "owner"}
-        with isolated_hermes_home() as home, mock.patch.dict(sys.modules, {"tools.kanban_tools": None}), \
+        with isolated_hermes_home(stores=True) as home, mock.patch.dict(sys.modules, {"tools.kanban_tools": None}), \
                 connect_closing(db_path=home / "kanban.db") as conn:
             conn.execute("INSERT INTO tasks (id, title, assignee, status, created_at) VALUES ('t_1', 'x', 'a', 'ready', 1)")
             self.assertFalse(auto_subscribe_task(conn, "t_1"), "CLI / cron: no session, no row")
@@ -747,7 +953,7 @@ class TestVerificationExtract(unittest.TestCase):
     def test_acceptance_file_path_sits_beside_spec_md(self):
         from factonio.config.config import acceptance_file_path, run_data_dir, spec_file_path
 
-        with isolated_hermes_home():
+        with isolated_hermes_home(stores=True):
             path = acceptance_file_path("acme-svc-i7")
             self.assertEqual(path, run_data_dir("acme-svc-i7") / "acceptance.md")
             self.assertEqual(path.parent, spec_file_path("acme-svc-i7").parent)
@@ -786,7 +992,7 @@ class TestVerificationExtract(unittest.TestCase):
     def test_chunked_metrics_runs_query_over_many_cards(self):
         from factonio.metrics import compute_metrics
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             db = home / "big.db"
             conn = sqlite3.connect(db)
             conn.execute(
@@ -867,7 +1073,7 @@ class TestWatchdogBatchedQueries(unittest.TestCase):
 
     def test_query_count_is_independent_of_card_count(self):
         now = time.time()
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             small, big = home / "small.db", home / "big.db"
             _seed_board(small, now, 4)
             _seed_board(big, now, 40)
@@ -885,7 +1091,7 @@ class TestWatchdogBatchedQueries(unittest.TestCase):
         from factonio.runtime import watchdog
 
         now = time.time()
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             db = home / "k.db"
             _seed_board(db, now, 2)
             conn = watchdog.open_kanban_ro(db)
@@ -935,6 +1141,20 @@ class TestValidatorBarrierDiagnostics(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             validators.validate_retry_limit("abc")
         self.assertIn("'abc'", str(ctx.exception))
+
+
+class TestNamedRowId(unittest.TestCase):
+    def test_a_written_row_takes_the_named_id_and_a_malformed_id_writes_nothing(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            named = trail.new_decision_id()
+            row, status = trail.log_decision_once("note", existing=lambda conn: None, why="named", row_id=named)
+            self.assertEqual((row["id"], status), (named, "written"))
+            for bad in ("", " d_0123456789ab", "d_0123456789AB", "d_0123456789a", "d_0123456789ab\x00", 7):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "row_id must be a decision id"):
+                    trail.log_decision_once("note", existing=lambda conn: None, row_id=bad)
+            self.assertEqual([r["id"] for r in trail.query_decisions(limit=10)], [named])
 
 
 class TestReportAndFormalPorts(unittest.TestCase):

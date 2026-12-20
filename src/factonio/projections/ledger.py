@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ..config.config import get_root_hermes_home_path
-from ..foundation.store_kanban import chunked_in_query, table_columns
+from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
@@ -466,7 +466,7 @@ def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapp
     any ``sqlite3.Error`` propagates)."""
     if conn is None or not has_table(conn, "decisions"):
         return []
-    present = table_columns(conn, "decisions", strict=True)
+    present = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)")}
     if not {c for c in COLUMNS if c != "workstream"} | {trail.workstream_column(conn, "decisions")} <= present:
         raise sqlite3.DatabaseError("trail.db decisions lacks a column the audit reads")
     flags = _audit_flags(conn)
@@ -629,3 +629,17 @@ def load_override_target(decision_id: str) -> Optional[bool]:
         return None
     row = row_to_dict(raw)
     return is_override_row(row["decision"], row["evidence"])
+
+
+def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+    """The `flagged_on` rows grouped by their valid workstream slug (rows without one are global-only)."""
+    out: dict[str, list[Mapping[str, Any]]] = {}
+    for row in flagged:
+        name = row.get("workstream")
+        try:
+            slug = validate_workstream_slug(name) if isinstance(name, str) else None
+        except ValueError:
+            slug = None
+        if slug is not None:
+            out.setdefault(slug, []).append(row)
+    return out

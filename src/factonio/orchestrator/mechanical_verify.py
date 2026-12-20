@@ -31,12 +31,12 @@ from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decisi
 from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNING
 from .common import facade, mapping_or_empty, optional_unit, unit_field
-from .verify_cards import resolve_verify_target, verification_mode, verify_task_ids
+from .verify_cards import receipt_behavior_rule, resolve_verify_target, verification_mode, verify_task_ids
 
 MV_RECEIPT_FIELDS = (
     "harness_present", "mechanical_checks", "formal_spec", "gate_loosening", "required_hooks", "hook_results",
     "optional_hook_results", "scenarios", "changed_files", "pure_core_globs", "has_ui", "public_errors",
-    "checkout_root",
+    "checkout_root", "failure_log_ref",
 )
 
 
@@ -171,6 +171,9 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
         **{k: fields[k] for k in MV_RECEIPT_FIELDS if k in fields},
     )
     receipt["unit"] = t["unit"]
+    names = fields.get("not_run_hooks")  # additive, only on a schema-v5 batch stop: never results, so never evidence
+    if isinstance(names, list) and (blocked := list(dict.fromkeys(n for n in names if isinstance(n, str) and n))):
+        receipt["not_run_hooks"] = [str(scrub_public(name)) for name in blocked]
     receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
     receipt["watched_file_changes"] = public_watched_files(fields.get("watched_file_changes"))
     return with_journey_acceptance(with_journey_fields(receipt, fields), fields)
@@ -342,14 +345,15 @@ def mv_pr_metadata(t: dict[str, Any], pr_gate_fn: Any) -> tuple[Optional[dict[st
 
 
 def mv_head_drift(t: dict[str, Any]) -> Optional[str]:
-    """For a local target: an error unless ``refs/heads/<branch>`` is exactly ``head_sha``."""
+    """Error unless a local target's ``refs/heads/<branch>`` (resume ``exact_commit``: the commit) is ``head_sha``."""
     if not t["local"]:
         return None
-    tip = git_ok(t["path"], ["rev-parse", "--verify", "-q", f"refs/heads/{t['branch']}^{{commit}}"]) \
-        if t["path"] and Path(t["path"]).is_dir() else None
+    ref = f"{t['head_sha']}^{{commit}}" if t.get("exact_commit") else f"refs/heads/{t['branch']}^{{commit}}"
+    tip = git_ok(t["path"], ["rev-parse", "--verify", "-q", ref]) if t["path"] and Path(t["path"]).is_dir() else None
     if tip is not None and tip.lower() == t["head_sha"]:
         return None
-    return f"head_drift: refs/heads/{t['branch']} is not at the expected head_sha {t['head_sha'][:12]}"
+    where = "the recorded commit" if t.get("exact_commit") else f"refs/heads/{t['branch']}"
+    return f"head_drift: {where} is not at the expected head_sha {t['head_sha'][:12]}"
 
 
 def mv_unpinned(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
@@ -383,7 +387,7 @@ def run_mechanical_verify(
     actor: str = "orchestrator",
     run_mechanical_checks_fn: Any = None,
     pr_gate_fn: Any = None,
-    unit: Optional[str] = None,
+    unit: Optional[str] = None, exact_commit: bool = False,
 ) -> dict[str, Any]:
     """Mechanical Verification: the synchronous, zero-LLM, fail-closed gate before any AI Verification card.
 
@@ -410,6 +414,7 @@ def run_mechanical_verify(
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit)
+    t["exact_commit"] = exact_commit is True
     live = mv_live_tracker(t)
     try:
         return mv_run(t, live, head_sha=head_sha, impl_card_id=impl_card_id, has_ui=has_ui,
@@ -511,10 +516,10 @@ def watched_files_line(receipt: Mapping[str, Any]) -> str:
             + ", ".join(f"`{p}`" for p in changed[:MAX_INLINE_WATCHED_FILES]) + suffix + "\n")
 
 
-def mechanical_verify_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, str]:
+def mechanical_verify_sections(gate: Optional[Mapping[str, Any]], *, zero_scope: bool = False) -> tuple[str, str]:
     """``(diff_stamp, blackbox_stamp)`` for a passing pinned Mechanical Verification receipt; the Diff stamp never names the harness
     directory or hidden scenarios, and lists any non-blocking ``watched_file_changes`` for review. ``("", "")`` when
-    Mechanical Verification did not pass with a recorded receipt."""
+    Mechanical Verification did not pass with a recorded receipt. ``zero_scope``: see `verify_cards.receipt_behavior_rule`."""
     if not gate or gate.get("status") != "pass" or not gate.get("decision_id") or not gate.get("receipt"):
         return "", ""
     receipt, did = gate["receipt"], stamp_token(gate["decision_id"], "unknown")
@@ -524,20 +529,17 @@ def mechanical_verify_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, 
     watched = watched_files_line(receipt)
     if receipt.get("harness_present") is not True:
         diff = title + pin + "- No verification harness: Mechanical Verification proved no tests, lint or type checks here; run the full Code Check.\n" + watched
-        bb_rule = "- Nothing deterministic was proven locally; run Mechanical Checks and Exploratory Checks as usual. "
+        bb_rule = receipt_behavior_rule(zero_scope, proven=False)[1]
         return diff, title + pin + bb_rule + record
     proven = mv_proven_line(receipt)
     diff = (title + "### Mechanical Verification (Passed — Do Not Re-Run)\n" + pin + proven
             + "- Do NOT re-run unit tests, `ruff`, `mypy`, hooks, formal specs or other deterministic checks already "
               "proven on this head. Run a targeted command ONLY to reproduce a specific new bug or counterexample you "
               "found in the diff.\n" + acceptance_stamp_line(receipt) + watched)
-    bb = (title + "### Mechanical Verification (Passed — Exploratory Checks Only)\n" + pin + proven
+    focus, run = receipt_behavior_rule(zero_scope, proven=True)
+    bb = (title + f"### Mechanical Verification (Passed — {focus})\n" + pin + proven
           + "- Do NOT re-run the baseline already proven on this head: the declared Doctor, `.factonio/` hook, read-only probe "
-            "and formal-spec commands, run as declared. Execute Exploratory Checks: run EVERY prose scenario, including scenarios "
-            "that run tests or Repository commands with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, "
-            "`-shuffle`), injected faults or isolated inputs (a scenario is never `inconclusive` merely because it runs a test "
-            "command), plus interactive, exploratory and UI scenarios. "
-          + record)
+            "and formal-spec commands, run as declared. " + run + record)
     return diff, bb
 
 

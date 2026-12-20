@@ -10,8 +10,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional, TypeGuard
 
 from ..reports import declared_journeys, journey_loosening, pinned_paths, report_loosening
 from ..schema import (
-    any_match, frozen_baseline_globs, normalize_setup_steps, positive_int, str_list, valid_flake_runs, valid_max_diff,
-    valid_percent, valid_positive_number, validate_runtime,
+    any_match, frozen_baseline_globs, lost_batch_prerequisites, normalize_setup_steps, positive_int, str_list,
+    valid_flake_runs, valid_max_diff, valid_percent, valid_positive_number, validate_runtime,
 )
 
 
@@ -367,6 +367,16 @@ def resource_claim_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any
 def gate_resource_claim_findings(result: dict[str, Any], baseline_hooks: list[Any],
                                  live_by_name: dict[str, Any], short: str) -> None:
     _hook_floor_findings(result, baseline_hooks, live_by_name, short, resource_claim_loosening)
+
+
+def gate_batch_findings(result: dict[str, Any], baseline_hooks: list[Any], live_hooks: list[Any], short: str) -> None:
+    """A committed schema-v5 schedule may not lose a prerequisite: for each retained hook, every hook the base
+    required to pass in a strictly earlier batch must stay required and strictly earlier (`lost_batch_prerequisites`,
+    by hook name, never raw numbers), one finding per affected hook naming its lost prerequisite; removal and
+    downgrade findings stay independent."""
+    for prerequisite, hook in lost_batch_prerequisites(baseline_hooks, live_hooks):
+        result["findings"].append(f"Gate loosening: required hook {prerequisite!r} no longer has to pass before hook "
+                                  f"{hook!r} can start (batch order at {short})")
 
 
 def probe_names(probes: Any) -> list[str]:

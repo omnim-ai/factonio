@@ -145,8 +145,8 @@ class TestTaxonomy(unittest.TestCase):
     def test_payload_closed_lists_and_content_version(self):
         payload = taxonomy.taxonomy_payload()
         self.assertEqual(list(payload), ["version", "decision_types", "results", "categories", "stages",
-                                         "workstream_statuses", "inbox_kinds", "inbox_lanes", "intervention_types",
-                                         "phases", "card_phases", "evidence_keys"])
+                                         "workstream_statuses", "inbox_kinds", "inbox_lanes", "merge_states",
+                                         "intervention_types", "phases", "card_phases", "evidence_keys"])
 
         def pairs(key: str) -> list[tuple[str, str]]:
             return [(e["code"], e["label"]) for e in payload[key]]
@@ -159,7 +159,10 @@ class TestTaxonomy(unittest.TestCase):
                                                         ("done", "Done")])
         self.assertEqual([c for c, _ in pairs("inbox_kinds")], [
             "land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection", "publish_change",
-            "audit_finding"])
+            "audit_finding", "specialist_rejection", "retry_limit_decision"])
+        self.assertEqual(dict(pairs("inbox_kinds"))["review_rejection"], "Rejected")
+        self.assertEqual(pairs("merge_states"), [("not_started", "Not started"), ("checking", "Checking"),
+                                                 ("held", "Held"), ("ready", "Ready to merge"), ("merged", "Merged")])
         self.assertEqual(pairs("categories"), list(taxonomy.CATEGORIES))
         self.assertEqual(pairs("phases"), [
             ("define", "Define"), ("design", "Design"), ("build", "Build"), ("verify", "Verify"), ("publish", "Publish"),
@@ -168,7 +171,7 @@ class TestTaxonomy(unittest.TestCase):
         self.assertEqual(pairs("card_phases"), [
             ("define", "Define"), ("design", "Design"), ("build", "Build"), ("verify-code", "Code Check"),
             ("verify-behavior", "Behavior Check"), ("verify-formal", "Formal Check"),
-            ("verify-specialist", "Specialist review")])
+            ("verify-specialist", "Specialist review"), ("assess", "Retry assessment")])
         self.assertEqual(payload["decision_types"][0], {"code": "change_gate", "label": "Merge Gate check",
                                                         "category": "gate", "importance": "routine",
                                                         "aliases": ["pr_gate"]})

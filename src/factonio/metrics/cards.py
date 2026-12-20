@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import time
 from contextlib import closing, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
@@ -31,14 +32,14 @@ from ..foundation.store_kanban import (
     query_workstreams_cards,
     read_snapshot,
 )
-from ..trail import merge_live_gates
+from ..trail import merge_live_gates, workstream_closure_marks_from_trail
 from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 from ..foundation.validators import is_full_sha
 from ..verification.panel_parts.stamps import card_header_block
+from .workstream_closure import workstream_closure
 from ..verification.panel import (
     card_verdict,
     classify_phase,
-    evaluate_workstream_closure,
     parse_arena_tag,
     parse_json_dict,
     parse_panel_tag,
@@ -47,8 +48,8 @@ from ..verification.panel import (
     text_or_none,
 )
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
-from .card_memo import (CardMemo, decode_run_metadata, header_once, known_cards, remember_cards, targets_once,
-                        with_units, workstream_mode_once)
+from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, header_once, known_cards, remember_cards,
+                        targets_once, with_units, workstream_mode_once)
 from .card_summaries import WorkstreamKeys, enrich_with_summaries, latest_run_starts
 from .workstream_summary import (
     barrier_str,
@@ -117,7 +118,8 @@ def _unresolved_attention_count(
     governing_by_workstream: Optional[Mapping[str, Optional[Sequence[Mapping[str, Any]]]]] = None,
     coverage_by_workstream: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
 ) -> int:
-    """Cards that are blocked, in triage, or carry an unresolved reject / inconclusive (each counted once).
+    """Unit and Framing Cards (`raises_attention`) that are blocked, in triage, or carry an unresolved reject /
+    inconclusive (each counted once).
 
     Cards are grouped by ``workstream or ""``; ``cards`` are already non-archived (filtered in SQL). A
     non-``needs_input`` block or triage card superseded inside its unit is resolved, every card of a
@@ -276,16 +278,25 @@ def _unit_projection(
     max_retries: Optional[int],
     merged_prs: Sequence[Mapping[str, Any]],
     memo: Optional[CardMemo] = None,
+    planned_units: Optional[int] = None,
+    marks: Optional[Mapping[str, Any]] = None,
+    inputs_sink: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """``{closed, closed_reason, units}`` over a full workstream snapshot; ``None`` fails closed (never ``closed``)."""
+    """``{closed, closed_reason, waiting_reason, units}`` over a full workstream snapshot (`workstream_closure` of the
+    trail ``marks``; its exact keyword inputs fill ``inputs_sink``); ``None`` fails closed (never ``closed``)."""
     if snapshot is None:
-        return {"closed": False, "closed_reason": None, "units": {}}
+        return {"closed": False, "closed_reason": None, "waiting_reason": None, "units": {}}
     rows, runs = with_units(snapshot[0], memo), snapshot[1]
-    closure = evaluate_workstream_closure(mode, rows, merged_prs, report_exists=report_exists)
+    inputs: dict[str, Any] = {"mode": mode, "cards": rows, "merged_prs": merged_prs, "planned_units": planned_units,
+                              "marks": marks, "report_exists": report_exists}
+    closure = workstream_closure(**inputs)
+    if inputs_sink is not None:
+        inputs_sink.update(inputs)
     by_unit = summarize_unit_retries(rows, runs, max_retries=max_retries)["by_unit"]
     return {
         "closed": closure["closed"] is True,
         "closed_reason": closure["reason"],
+        "waiting_reason": closure["waiting_reason"],
         "units": {str(slug): {k: entry[k] for k in _UNIT_FIELDS} for slug, entry in by_unit.items()},
     }
 
@@ -301,7 +312,7 @@ def _workstream_card_mode(snapshot: WorkstreamSnapshot, page_mode: Optional[Mapp
     return next(iter(_stamp_card_modes(live_newest_first, runs, memo).values()), {})
 
 
-def _define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str], memo: Optional[CardMemo] = None
+def define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str], memo: Optional[CardMemo] = None
                           ) -> Optional[int]:
     """``planned_units`` from the latest done canonical (non-Arena-candidate) ``define`` card's latest run;
     ``None`` fails closed (unreadable snapshot, ``investigate``, or an absent / non-positive-int value)."""
@@ -317,6 +328,7 @@ def _define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str], mem
 
 
 GateTargets = dict[str, list[dict[str, Any]]]
+ClosureInputs = dict[str, dict[str, Any]]
 
 
 def _resolve_workstreams(
@@ -332,15 +344,16 @@ def _resolve_workstreams(
     trail_conn: Optional[sqlite3.Connection] = None,
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
     memo: Optional[CardMemo] = None,
+    closure_inputs: Optional[ClosureInputs] = None,
 ) -> dict[str, dict[str, Any]]:
-    """``{workstream: {mode, read_only, report_exists, repo, max_retries, merged_prs,
-    mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail, change_gates}}``;
-    ``change_gates`` holds the stored public Merge Gate snapshot of each registered remote Change on the workstream's
-    cards (`change_gate_targets`, `trail.read_gate_snapshots_for_targets`), whose targets also fill the optional
-    ``gate_targets`` sink per workstream; ``mechanical_verifications`` merges completed receipts with
-    active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail``
-    is every panel, design and merged-PR `trail.db` row of the workstream, unwindowed and projected to its allowlisted
-    public shape (`public_governing_row`; ``None``: `trail.db` unreadable).
+    """``{workstream: {mode, read_only, report_exists, repo, max_retries, merged_prs, mechanical_verifications, closed,
+    closed_reason, waiting_reason, units, planned_units, governing_trail, change_gates}}``; ``change_gates`` holds the
+    stored public Merge Gate snapshot of each registered remote Change on the workstream's cards (`change_gate_targets`,
+    `trail.read_gate_snapshots_for_targets`), whose targets also fill the optional ``gate_targets`` sink per workstream;
+    ``mechanical_verifications`` merges completed receipts with active live Mechanical Verification progress per
+    ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail`` is every panel, design and merged-PR `trail.db`
+    row of the workstream, unwindowed and projected to its allowlisted public shape (`public_governing_row`; ``None``:
+    `trail.db` unreadable). ``closure_inputs`` receives each workstream's `_unit_projection` closure inputs.
 
     ``snapshots`` are the workstreams' full snapshots preloaded on the caller's connection; when omitted they are
     batch-loaded over one fresh connection. A lent ``trail_conn`` serves every `trail.db` read (`lent_trail_conn`); a lent
@@ -368,6 +381,7 @@ def _resolve_workstreams(
     )
     gates = _facade().mechanical_verify_from_trail(workstream_ids, db_path=trail_db, **lent)
     governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db, **lent)
+    marks = workstream_closure_marks_from_trail(workstream_ids, db_path=trail_db, **lent)
     live = _facade().read_live_check_progress(workstream_ids) if live_checks is None else live_checks
     page_by_workstream: dict[Any, list[Mapping[str, Any]]] = {}
     for c in cards:
@@ -393,11 +407,12 @@ def _resolve_workstreams(
         )
         entry["merged_prs"] = merged.get(workstream, [])
         entry["mechanical_verifications"] = merge_live_gates(gates.get(workstream, []), live.get(workstream, []))
+        entry["planned_units"] = define_planned_units(snapshot, mode, memo)
         entry.update(_unit_projection(
-            snapshot, mode=mode, report_exists=entry["report_exists"],
-            max_retries=entry["max_retries"], merged_prs=entry["merged_prs"], memo=memo,
+            snapshot, mode=mode, report_exists=entry["report_exists"], max_retries=entry["max_retries"],
+            merged_prs=entry["merged_prs"], memo=memo, planned_units=entry["planned_units"], marks=marks.get(workstream),
+            inputs_sink=None if closure_inputs is None else closure_inputs.setdefault(workstream, {}),
         ))
-        entry["planned_units"] = _define_planned_units(snapshot, mode, memo)
         rows = governing.get(workstream, [])
         entry["governing_trail"] = None if rows is None else [public_governing_row(r) for r in rows]
         gate_cards = [*page_by_workstream.get(workstream, []), *(snapshot[0] if snapshot is not None else [])]
@@ -459,6 +474,7 @@ def _load_thread_cards(
     conn: Optional[sqlite3.Connection] = None,
     trail_conn: Optional[sqlite3.Connection] = None,
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
+    closure_inputs: Optional[ClosureInputs] = None,
 ) -> Loaded:
     """``({cards, counts}, workstreams, workstream ids, run starts, complete live cards per workstream)`` read over
     ONE `kanban.db` connection and read transaction (the caller's lent ``conn`` when given: never closed, and any
@@ -487,6 +503,7 @@ def _load_thread_cards(
     metas = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
         snapshots=snapshots, gate_targets=gate_targets, trail_conn=trail_conn, live_checks=live_checks, memo=memo,
+        closure_inputs=closure_inputs,
     )
     return result, metas, workstream_ids, run_starts, complete
 
@@ -507,6 +524,7 @@ def thread_cards(
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
     summary_keys: Optional[dict[str, WorkstreamKeys]] = None,
     status_shares: Optional[dict[str, StatusShare]] = None,
+    closure_inputs: Optional[ClosureInputs] = None,
 ) -> dict[str, Any]:
     """Return Factonio Kanban cards for a chat session, one ``workstream`` (or all active cards if omitted).
 
@@ -524,12 +542,11 @@ def thread_cards(
     ``summary_keys`` dict receives each workstream's `summaries.db` keys (`enrich_with_summaries` ``keys_out``), and an
     optional ``status_shares`` dict each named workstream's `GET /status` `StatusShare` (``unresolved_attention`` with
     merged PR units settled and no countersign coverage, then the verdict tallies: exactly `status_counts` on the same
-    live cards and merged PRs).
-    """
+    live cards and merged PRs); ``closure_inputs`` the exact `workstream_closure` inputs of each served ``closed``."""
     result, metas, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
         trail_db=trail_db, gate_targets=gate_targets, workstreams=workstreams, conn=conn, trail_conn=trail_conn,
-        live_checks=live_checks,
+        live_checks=live_checks, closure_inputs=closure_inputs,
     )
     for card in result["cards"]:
         card["workstream_mode"] = (metas.get(str(card.get("workstream") or "")) or {}).get("mode")
@@ -603,7 +620,7 @@ def _workstream_key_cards(conn: sqlite3.Connection, keys: list[str], assignee: s
         )]
     ids = [r["id"] for r in rows]
     runs = decode_run_metadata(load_runs_by_task(conn, ids), memo) if ids else {}
-    parents = _card_parents(conn, ids) if ids else {}
+    parents = load_card_parents(conn, ids) if ids else {}
     cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, parents, memo)["cards"]
     return cards
 
@@ -623,17 +640,18 @@ def _strict_trail(trail_db: Optional[Path], strict: bool) -> Iterator[Optional[s
 def _status_unresolved(
     conn: sqlite3.Connection, db_path: Path, keys: list[str], *, assignee: str,
     repos: Optional[Mapping[str, Any]], trail_db: Optional[Path], strict: bool,
-    known: Optional[Mapping[str, StatusShare]] = None,
+    known: Optional[Mapping[str, StatusShare]] = None, memo: Optional[CardMemo] = None,
 ) -> int:
     """`_unresolved_attention_count` over every live card of the attention ``keys`` groups, merged PR units settled
     from `trail.db` (read only when a named workstream needs attention). ``strict`` raises where a nested store read
     (workstream snapshots, `trail.db`, `repos.json`) would otherwise degrade. ``known``: named workstreams' shares
-    already decided on this exact store state (`thread_cards` ``status_shares``); only the other keys are read."""
+    already decided on this exact store state (`thread_cards` ``status_shares``); only the other keys are read.
+    ``memo``: the read's `CardMemo`."""
     known = known or {}
     named = [k for k in keys if k]
     fresh = [k for k in keys if not k or k not in known]  # every group no `known` share decides
     fresh_named = [k for k in fresh if k]
-    memo: CardMemo = {}
+    memo = {} if memo is None else memo
     cards = _workstream_key_cards(conn, fresh, assignee, memo) if fresh else []
     merged: Mapping[str, Sequence[Any]] = {}
     if named:  # the same store reads fail closed whether or not a share is reused
@@ -660,13 +678,15 @@ def _status_counts_on_conn(
     counts = status_tally(conn, assignee)
     if not counts["total"]:
         return counts
-    rejected, inconclusive, keys = verdict_tally(conn, assignee, known)
+    memo: CardMemo = {}  # one read transaction: run metadata the verdicts decode is decoded once
+    rejected, inconclusive, keys = verdict_tally(conn, assignee, known, partial(decoded_metadata, memo=memo))
     counts["rejected"], counts["inconclusive"] = rejected, inconclusive
     counts["attention"] = counts["blocked"] + counts["triage"] + rejected + inconclusive
     keys |= held_workstream_keys(conn, assignee)
     if keys:
         counts["unresolved_attention"] = _status_unresolved(
-            conn, db_path, sorted(keys), assignee=assignee, repos=repos, trail_db=trail_db, strict=strict, known=known
+            conn, db_path, sorted(keys), assignee=assignee, repos=repos, trail_db=trail_db, strict=strict, known=known,
+            memo=memo,
         )
     return counts
 
@@ -733,24 +753,24 @@ def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], 
         f"SELECT {_task_columns(conn)} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC", params)]
     ids = [r["id"] for r in rows]
     runs = decode_run_metadata(load_runs_by_task(conn, ids)) if ids else {}
-    cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, _card_parents(conn, ids) if ids else {})["cards"]
+    cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, load_card_parents(conn, ids) if ids else {})["cards"]
     return cards
 
 
-def _card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
-    parents_by_child: dict[str, list[str]] = {}
+def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: bool = False) -> dict[str, list[str]]:
+    """Parent ids of ``task_ids`` from ``task_links`` (else legacy ``task_deps``); ``{}`` when neither is readable.
+    ``strict`` skips only a missing ``task_links`` and raises any other read error: ``{}`` means the read succeeded."""
     for link_table in ("task_links", "task_deps"):
         try:
-            for edge in chunked_in_query(
-                conn,
-                f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})",
-                task_ids,
-            ):
+            parents_by_child: dict[str, list[str]] = {}
+            query = f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})"
+            for edge in chunked_in_query(conn, query, task_ids):
                 parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
-            break
-        except sqlite3.Error:
-            continue
-    return parents_by_child
+            return parents_by_child
+        except sqlite3.Error as exc:
+            if strict and (link_table == "task_deps" or str(exc) != "no such table: task_links"):
+                raise
+    return {}
 
 
 def _stamp_card_modes(
@@ -969,7 +989,7 @@ def _thread_card_page(
         parents_by_child: dict[str, list[str]] = {}
         if task_ids:
             runs_by_task = decode_run_metadata(load_runs_by_task(conn, task_ids), memo)
-            parents_by_child = _card_parents(conn, task_ids)
+            parents_by_child = load_card_parents(conn, task_ids)
             remember_cards(rows, runs_by_task, memo)
         card_modes = _stamp_card_modes(rows, runs_by_task, memo)
         built = _build_thread_cards(rows, runs_by_task, parents_by_child, memo)

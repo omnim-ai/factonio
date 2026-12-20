@@ -8,7 +8,7 @@ const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; 
   pending: { glyph: 'ring', tone: 'muted', word: 'waiting' },
   running: { glyph: 'spin', tone: 'info', word: 'running' },
   pass: { glyph: 'dot', tone: 'ok', word: 'passed' },
-  fail: { glyph: 'x', tone: 'bad', word: 'failed' },
+  fail: { glyph: 'x', tone: 'bad', word: 'rejected' },
   warn: { glyph: 'dia', tone: 'warn', word: 'needs attention' },
   skipped: { glyph: 'dash', tone: 'muted', word: 'skipped' },
 }
@@ -60,7 +60,7 @@ export function FramingGlyph({ status, label }: { status: string; label: string 
 export function StateGlyph({ state, label }: { state: StageState; label?: string | undefined }) {
   const v = STATE_VIEW[state] ?? STATE_VIEW.pending
   return <span className="fc2-spine-step" data-tone={v.tone} data-state={state}>
-    <Glyph kind={v.glyph} label={label} />
+    <Glyph kind={v.glyph} label={label ?? null} />
   </span>
 }
 

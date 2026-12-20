@@ -31,7 +31,7 @@ from typing import Any
 from unittest import mock
 
 from tests import test_verify_harness
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._harness_fixtures import approve_test_repo
 from tests.test_verify_harness import (
     _commit_all,
@@ -85,11 +85,12 @@ def _jsonl(*records: Any) -> str:
 # `tools/formal_trace_check.py` plus the production modules its `_load` imports, `adapters/` included (the checkout is
 # never the cwd).
 _FIXTURE_FILES = ("tools/formal_trace_check.py", *(f"src/factonio/foundation/{m}.py" for m in (
-    "vocabulary", "validators", "sqlite_store", "store_kanban", "journey_contract", "ports", "registries", "git_cli")),
+    "vocabulary", "validators", "sqlite_store", "store_kanban", "kanban_subscribe", "journey_contract", "ports", "registries",
+    "git_cli")),
     "src/factonio/verification/panel.py", "src/factonio/verification/formal.py",
     *(f"src/factonio/verification/{m}.py" for m in (
         "formal_parts/__init__", "formal_parts/contracts", "panel_parts/__init__", "panel_parts/stamps",
-        "panel_parts/consensus", "panel_parts/refs", "land_gate")))
+        "panel_parts/consensus", "panel_parts/refs", "land_gate", "deferred_criteria")))
 
 
 def _formal_fixture(root: Path) -> Path:
@@ -157,7 +158,7 @@ def _harness_manifest() -> dict[str, Any]:
 def _live_audit() -> dict[str, Any]:
     from factonio.harness import audit_harness
 
-    with isolated_hermes_home():
+    with isolated_hermes_home(stores=True):
         return audit_harness(str(PLUGIN_ROOT), record_trail=False)
 
 
@@ -270,6 +271,7 @@ def _publish_merge_jobs() -> dict[str, tuple[str, ...]]:
         "pm_never_lands": (*cfg, "--invariant", "never_lands"),
         "pm_never_publishes": (*cfg, "--invariant", "never_publishes"),
         "pm_never_lands_untracked": (*cfg, "--invariant", "never_lands_untracked"),
+        "pm_never_lands_with_specialist_pass": (*cfg, "--invariant", "never_lands_with_specialist_pass"),
     }
 
 
@@ -1101,7 +1103,7 @@ class TestTraceConfigHookMetadata(unittest.TestCase):
     def test_verify_md_round_trip_and_hook_env(self):
         from factonio.harness import bootstrap_verify_harness, discover_harness, run_harness_hooks
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _make_repo(home)
             sha = _git(repo, "rev-parse", "HEAD")
             hook = {**_formal("m", ["api/**"], sha, trace_config=TRACE_CFG),
@@ -1121,7 +1123,7 @@ class TestTraceConfigHookMetadata(unittest.TestCase):
     def test_changing_or_removing_a_committed_trace_config_is_gate_loosening(self):
         from factonio.harness import bootstrap_verify_harness, detect_harness_gate_loosening
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _make_repo(home)
             sha = _git(repo, "rev-parse", "HEAD")
             committed_hook = _formal("m", ["api/**"], sha, trace_config=TRACE_CFG)
@@ -1178,7 +1180,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
         from factonio.harness import verify_formal_trace
 
         config = {"backend": "moduleless", "spec_path": ".factonio/formal/m.fk"}
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _formal_repo(home)
             _write(repo, ".factonio/formal/m.fk", "ok\n")
             _write(repo, ".factonio/formal/moduleless.json", json.dumps(config))
@@ -1209,7 +1211,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
     def test_invalid_inputs_fail_closed_without_running_quint(self):
         from factonio.harness import verify_formal_trace
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _formal_repo(home)
             _write(repo, "traces/bad.jsonl", _jsonl(_rec(1), _rec(1, "add_lane")))
             with mock.patch("factonio.adapters.formal.quint.run_process_captured") as run:
@@ -1260,7 +1262,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
         from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
         from factonio.harness import verify_formal_trace
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _formal_repo(home)
             before = _git(repo, "status", "--porcelain")
             # Runs alone first: it installs Quint into this isolated HOME's npx cache, which later runs then share.
@@ -1311,18 +1313,21 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
 
     def _spawn(self, home: Path, *, register: bool = True, pr: int = 5,
                **kwargs: Any) -> tuple[dict[str, Any], Any, Any]:
+        from factonio.config.config import holdout_dir_path
         from factonio.orchestrator import spawn_verification_pair
         from tests._repo_fixtures import _get_task, _register
 
         if register:
             _register(home)
         kwargs.setdefault("pr_gate_fn", lambda repo, pr, **kw: {"ok": True, "head_sha": SHA, "base_branch": "main"})
+        write_spec("t-fast")
+        (holdout_dir_path("t-fast") / "s1.md").write_text("Replay the export.\n", encoding="utf-8")  # a nonempty scope
         res = spawn_verification_pair("acme/svc", "t-fast", pr, head_sha=SHA, **kwargs)
         bb_id = res["verify_behavior_task_id"]
         return res, _get_task(res["verify_code_task_id"]), _get_task(bb_id) if bb_id else None
 
     def test_default_is_byte_identical_full_verification(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             res, diff, bb = self._spawn(home)
             self.assertNotIn("verification_mode", res)
             self.assertNotIn("## Verification Mode", diff.body)
@@ -1332,7 +1337,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             self.assertEqual((diff.body, bb.body), (diff_none.body, bb_none.body))
 
     def test_fast_path_stamps_modes_without_leaking_blackbox_reasons(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             evidence = _eligible(holdout_scenarios=[{"executable": False, "name": "secret-scenario"}])
             res, diff, bb = self._spawn(home, fast_path=evidence)
             mode = res["verification_mode"]
@@ -1348,21 +1353,21 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
                           "required\n- Exploratory Checks (prose / exploratory scenarios): required", bb.body)
 
     def test_escalation_and_rigor_override(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             res, diff, bb = self._spawn(home, fast_path={**_eligible(), "rigor": "standard",
                                                          "changed_files": ["commands.py"]})
             self.assertEqual(res["verification_mode"]["diff_mode"], "full")
             self.assertIn("- Diff mode: `full` (run the full Code Check)", diff.body)
             self.assertIn("Escalation: 1 high-risk file(s) touched (public_api)", diff.body)
             self.assertIn("Exploratory Checks (prose / exploratory scenarios): required", bb.body)
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             # A Mechanical Checks receipt naming holdout earns Exploratory Checks skipped, but never the deterministic single card.
             leaky = {**dict.fromkeys(fv.MECHANICAL_CHECKS_FLAGS, True), "detail": "holdout/s1.md"}
             res, _, bb = self._spawn(home, fast_path=_eligible(mechanical_checks_result=leaky))
             self.assertEqual(res["verification_mode"]["exploratory_checks_required"], False)
             self.assertEqual(res["blackbox_mode"], "full")
             self.assertIn("Exploratory Checks (prose / exploratory scenarios): skipped", bb.body)
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             from factonio.orchestrator import spawn_verification_pair
             from tests._repo_fixtures import _register
 
@@ -1376,7 +1381,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
         from tests._repo_fixtures import _register, _set_repo_field, _task_count
         from tests.test_verify_panel import SPECIALISTS
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _register(home)
             _set_repo_field("acme-svc", specialist_reviewers=SPECIALISTS)
             for pr, changed in ((5, ["validators.py"]), (6, ["docs/guide.md"])):
@@ -1391,7 +1396,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
 
     def test_malformed_or_conflicting_hook_evidence_never_stamps_the_fast_path(self):
         # One isolated home (a fresh Kanban DB costs ~2s); each case spawns its own PR's cards.
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             for pr, (label, over) in enumerate(_BAD_HOOK_EVIDENCE.items(), start=100):
                 with self.subTest(label):
                     res, diff, bb = self._spawn(home, register=pr == 100, pr=pr, fast_path=_eligible(**over))
@@ -1634,6 +1639,12 @@ PUBLISH_MERGE_CHECKS = {
         ("merge_policy", "local_verification"), ("ok", "local_verification"), ("panel_consensus", "local_verification"),
         ("panel_consensus", "local_verification"), ("panel_consensus", "local_verification"),
         ("ok", "local_verification"), ("verify_state", "local_verification")],
+    "blocked_specialist_review_refuses_both_gates": [
+        ("merge_gate", "local_verification"), ("merge_gate", "local_verification"), ("verify_state", "local_verification"),
+        ("ok", "ok"), ("specialist_review", "specialist_review"), ("specialist_review", "specialist_review"),
+        ("ok", "ok"), ("ok", "ok"), ("verify_state", "local_verification"), ("verify_state", "local_verification"),
+        ("specialist_review", "specialist_review"), ("specialist_review", "specialist_review"),
+        ("specialist_review", "specialist_review"), ("merge_policy", "publish_policy")],
 }
 
 
@@ -1646,7 +1657,7 @@ class TestPublishMergeTraces(unittest.TestCase):
         cfg = fv.validate_trace_config(json.loads((PLUGIN_ROOT / PUBLISH_MERGE_CONFIG_REL).read_text(encoding="utf-8")))
         text = tool.emit_publish_merge_traces()
         parsed = fv.parse_and_validate_trace(text, allowed_events=cfg["event_actions"], state_vars=cfg["state_vars"])
-        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (6, 56))
+        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (7, 70))
         records = [json.loads(line) for line in text.splitlines()]
         checks: dict[str, list[tuple[str, str]]] = {}
         for record in records:
@@ -1696,7 +1707,7 @@ class TestPublishMergeTraces(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), tool.emit_publish_merge_traces())
         receipt = json.loads(out.getvalue())
         self.assertEqual((receipt["module"], receipt["trace_count"], receipt["record_count"]),
-                         ("verification.land_gate", 6, 56))
+                         ("verification.land_gate", 7, 70))
 
 
 @unittest.skipUnless(HAS_NPX, "npx (Node 22) is required to run Quint")
@@ -1708,7 +1719,7 @@ class TestPublishMergeQuint(unittest.TestCase):
                          (".factonio/formal/publish_merge.qnt", "publish_merge", True, ["safety_inv"]))
         tv = res["trace_validation"]
         self.assertEqual((tv["ok"], tv["trace_path"], tv["trace_count"], tv["record_count"]),
-                         (True, "<self-trace-publish-merge>", 6, 56))
+                         (True, "<self-trace-publish-merge>", 7, 70))
         self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
         self.assertEqual(leftovers, [])
 
@@ -1723,7 +1734,8 @@ class TestPublishMergeQuint(unittest.TestCase):
                             for e in res["errors"]), res["errors"])
 
     def test_simulation_reaches_allowed_landings_and_publishes(self):
-        for name in ("pm_never_lands", "pm_never_publishes", "pm_never_lands_untracked"):
+        for name in ("pm_never_lands", "pm_never_publishes", "pm_never_lands_untracked",
+                     "pm_never_lands_with_specialist_pass"):
             code, res, _ = _quint(name)
             self.assertEqual((code, res["model_check"]["exit_code"]), (1, 1), (name, res))
 
@@ -1790,7 +1802,7 @@ class TestFormalCoversCommittedRename(unittest.TestCase):
         self.assertIn(f"drops covers glob(s) `{glob}`", " ".join(res["findings"]))
 
     def _rename(self, live_covers: list[str], *, commit: bool = True) -> tuple[Path, str]:
-        home = Path(self.enterContext(isolated_hermes_home()))
+        home = Path(self.enterContext(isolated_hermes_home(stores=True)))
         repo, base = self._repo(home, ["api/server.py"])
         (repo / "pkg").mkdir()
         _git(repo, "mv", "api/server.py", "pkg/server.py")
@@ -1822,7 +1834,7 @@ class TestFormalCoversCommittedRename(unittest.TestCase):
             self._assert_drops(self._gate(repo, base))
 
     def test_deleted_copied_and_glob_covers_fail_closed(self):
-        home = Path(self.enterContext(isolated_hermes_home()))
+        home = Path(self.enterContext(isolated_hermes_home(stores=True)))
         repo, base = self._repo(home / "deleted", ["api/server.py"])
         _git(repo, "rm", "-q", "api/server.py")
         _write(repo, "pkg/server.py", "UNRELATED = [1, 2, 3]\n" * 20)

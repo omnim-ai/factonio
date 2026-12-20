@@ -33,6 +33,9 @@ from ..trail import (
     query_decisions as _trail_query_decisions, query_decisions as query_decisions,
     query_decisions_by_name_safe as query_decisions_by_name_safe, query_decisions_safe as query_decisions_safe,
 )
+from .deferred_criteria import (
+    deferral_ci_status as deferral_ci_status, deferred_kinds as deferred_kinds, superseded_card_ids,
+)
 from .panel_parts.stamps import (
     ARENA_ROLES as _ARENA_ROLES, ARENA_TAG_RE as _ARENA_TAG_RE, BEHAVIOR_TASK_KEYS as _BEHAVIOR_TASK_KEYS,
     card_header_block as _card_header_block, classify_phase, CODE_TASK_KEYS as _CODE_TASK_KEYS,
@@ -53,7 +56,9 @@ from .panel_parts.refs import (
     card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
     closure as _closure, counted_cards as _counted_cards, extract_pr_ref,
     merged_keys as _merged_keys, parse_json_dict,
-    positive_int as _positive_int, pr_ref_from_text, retry_entry as _retry_entry, task_run_count as _run_count,
+    positive_int as _positive_int, pr_ref_from_text, retry_entry as _retry_entry, run_spends_retry as run_spends_retry,
+    task_budgeted_runs as task_budgeted_runs,
+    task_run_count as _run_count,
 )
 
 
@@ -137,7 +142,8 @@ def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str,
     body = str(task.get("body") or "")
     header = _card_header_block(body) if header is None else header
     mode: Optional[str] = None
-    m = _MODE_LINE_RE.search(header)
+    # A `^`-anchored MULTILINE search tries every line start; the literal test skips stamp-less headers in one scan.
+    m = _MODE_LINE_RE.search(header) if "Mode: `" in header else None
     if m and m.group(1) in WORKSTREAM_MODES:
         mode = m.group(1)
     elif "[define] [investigate]" in str(task.get("title") or "").lower():
@@ -266,7 +272,7 @@ def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
 
 def local_target_from_body(body: Any) -> Optional[dict[str, Any]]:
     text = _card_header_block(body)
-    m = _LOCAL_TARGET_RE.search(text)
+    m = _LOCAL_TARGET_RE.search(text) if "- Local branch target: `" in text else None  # see parse_workstream_mode
     if not m:
         return None
     repo = _REPO_LINE_RE.search(text)
@@ -595,8 +601,10 @@ def local_branch_verification_status(
     a ``spawn_verify`` row recording passing Mechanical Checks receipt for that exact target and
     ``verify-code`` card stands in for it (``blackbox_mode: mechanical_only``); a missing, malformed,
     mismatched or failing receipt refuses. Any rejecting or inconclusive standard card at that SHA refuses in
-    both modes. Returns ``{verified, mode, consensus, reason, panel_id, base_branch, lanes}`` (plus
-    ``blackbox_mode`` for Mechanical Checks only); `kanban.db` is opened ``mode=ro`` and never created.
+    both modes, except a deferral-only Behavior Check a later passing one supersedes (`superseded_card_ids`): it
+    stays in ``lanes`` but neither blocks nor counts as a card that must pass. Returns ``{verified, mode, consensus,
+    reason, panel_id, base_branch, lanes}`` (plus ``blackbox_mode`` for Mechanical Checks only); `kanban.db` is
+    opened ``mode=ro`` and never created.
     """
     sha = head_sha.strip().lower() if isinstance(head_sha, str) else ""
     repo_key = repo.strip().lower() if isinstance(repo, str) else ""
@@ -617,7 +625,10 @@ def local_branch_verification_status(
     if len(bases) != 1:
         return _status_result(lanes=lanes, reason=f"Conflicting verified base branches: {', '.join(bases)}.")
     out = _status_result(lanes=lanes, base_branch=bases[0])
-    standard = [lane for lane in lanes if not lane["panel_id"]]
+    superseded = superseded_card_ids([{**lane, "base": lane["_base"], "created_at": task.get("created_at"),
+                                       "metadata": parse_json_dict((runs[-1] if runs else {}).get("metadata"))}
+                                      for task, runs, lane in matched])
+    standard = [lane for lane in lanes if not lane["panel_id"] and lane["task_id"] not in superseded]
     blockers = [lane for lane in standard if verdict_bucket(lane["verdict"]) in ("reject", "inconclusive")]
     blocker_note = (
         f"{len(blockers)} standard verification card(s) rejected or were inconclusive at this SHA: "
@@ -666,24 +677,29 @@ def summarize_unit_retries(
     runs_by_task: Any,
     *,
     max_retries: Optional[int] = None,
+    implicit_unit: bool = False,
 ) -> dict[str, Any]:
     """Unified `Retry` accounting: ``task_runs`` attempts plus repeat Build cards on one ``(workstream, unit)``.
 
     Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one
-    Unit per ``(workstream, unit)``; ``executions = sum(max(runs, 1))`` and ``retries = max(0, executions - 1)``, budgeted
-    against a
+    Unit per ``(workstream, unit)``; ``executions`` sums each card's `task_budgeted_runs` (proven provider and operator
+    interruptions spend nothing; ``run_count`` stays raw) and ``retries = max(0, executions - 1)``, budgeted against a
     positive-int ``max_retries`` (else ``None``). ``by_unit`` is keyed by slug when every Unit shares one
     workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own ``max(0, runs - 1)``.
-    Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order.
+    Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order. ``implicit_unit``
+    also groups unstamped Build cards into their workstream's implicit Unit (``unit: None``); stamped Units are
+    unchanged either way.
     """
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     limit = _positive_int(max_retries)
-    groups: dict[tuple[str, str], list[Any]] = {}
+    groups: dict[tuple[str, Optional[str]], list[Any]] = {}
     by_card: dict[str, int] = {}
     for task in _counted_cards(tasks, runs):
         by_card[str(task["id"])] = max(0, _run_count(runs, task["id"]) - 1)
-        unit = _card_unit(task) if classify_phase_from_card(task) == "build" else None
-        if unit is not None:
+        if classify_phase_from_card(task) != "build":
+            continue
+        unit = _card_unit(task)
+        if unit is not None or implicit_unit is True:
             groups.setdefault((str(task.get("workstream") or ""), unit), []).append(task["id"])
     single_workstream = len({workstream for workstream, _ in groups}) <= 1
     by_unit: dict[Any, dict[str, Any]] = {

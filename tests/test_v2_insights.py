@@ -296,7 +296,7 @@ def _check_agreement(case: unittest.TestCase, facts: list[Fact], range_key: str,
         else:
             case.assertIsNone(tile["delta"])
     lo, hi = spans[0][0], spans[-1][1]
-    code_in_window = [f for f in facts if f.kind == "code" and lo <= f.ts_ms < hi]
+    code_in_window = [f for f in facts if f.kind == "code" and lo <= f.ts_ms < hi and f.ts_ms <= now_ms]
     case.assertEqual(sum(b["code_check"]["total"] for b in buckets), len(code_in_window))
     if range_key == "all":
         case.assertTrue(all(t["previous"] is None for t in payload["tiles"]))
@@ -323,6 +323,16 @@ class TestTilesAgreeWithSeries(unittest.TestCase):
         def test_hypothesis_arbitrary_fixtures(self, seed: int, range_key: str, offset: int) -> None:
             _check_agreement(self, _random_facts(random.Random(seed)), range_key, NOW_MS + offset)
 
+    def test_facts_after_now_in_todays_bucket_are_not_counted(self):
+        today_end = (NOW_MS // DAY_MS + 1) * DAY_MS
+        for range_key in insights.RANGES:
+            for later in (NOW_MS + 1, NOW_MS + 68 * 60_000, today_end - 1):
+                facts = [Fact("code", NOW_MS - 1, "ws-a", 1.0), Fact("code", later, "ws-a", 1.0)]
+                with self.subTest(range_key=range_key, later=later):
+                    payload = insights.project(facts, range_key=range_key, repo=None, now_ms=NOW_MS)
+                    self.assertEqual(sum(b["code_check"]["total"] for b in payload["buckets"]), 1)
+                    _check_agreement(self, facts, range_key, NOW_MS)
+
     def test_repo_partition_is_additive(self):
         rng = random.Random(7)
         ws_repos = {"ws-a": "acme/api", "ws-b": "acme/web"}
@@ -332,7 +342,7 @@ class TestTilesAgreeWithSeries(unittest.TestCase):
             parts = [insights.project(insights.for_repo(facts, ws_repos, r), range_key="30d", repo=None,
                                       now_ms=NOW_MS) for r in ("acme/api", "acme/web")]
             lo, hi = whole["buckets"][0]["start_ms"], whole["buckets"][-1]["end_ms"]
-            loose = [f for f in facts if f.workstream is None and lo <= f.ts_ms < hi]
+            loose = [f for f in facts if f.workstream is None and lo <= f.ts_ms < hi and f.ts_ms <= NOW_MS]
             unassigned = {"code_check_pass_rate": sum(1 for f in loose if f.kind == "code" and f.value == 1.0),
                           "workstreams_count": sum(1 for f in loose if f.kind == "started")}
             for key, extra in unassigned.items():
@@ -504,7 +514,7 @@ class TestInsightsRoute(unittest.TestCase):
 
         from factonio import trail
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             _seed_unit_cards(home / "kanban.db", [{"id": "a1", "workstream": "ws-one", "runs": [{}]}], time.time())
             path = trail.trail_db_path()

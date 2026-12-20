@@ -48,7 +48,7 @@ Completion metadata adds `"repro_test_path"` (the artifact), `"repro_command"`, 
 
 ## Direction and trade-offs
 
-The Technical approach states the proposed direction, its boundaries and each material trade-off. When a real alternative was weighed, record it in one line with why it lost, so Build does not rediscover it. Do not invent an alternative for an already-decided or small change.
+The Technical approach states the proposed direction, its boundaries and each material trade-off. When a real alternative was weighed, record it briefly with why it lost, so Build does not rediscover it. Do not invent an alternative for an already-decided or small change.
 
 ## Mode-specific contracts (long form)
 
@@ -90,6 +90,10 @@ Write a concise, concrete Markdown file at the exact `spec.md` path named in the
 - [ ] <Observable, testable outcome 1>
 - [ ] <Observable, testable outcome 2>
 
+### Use cases
+- Starting state: a signed-out visitor on the login page. Action: they submit a wrong password. Expected: the page says the password is wrong.
+- Starting state: an edge case's state. Action: what the user or system does. Expected: the observable result.
+
 ## Non-goals
 - <Explicit exclusion>
 
@@ -118,6 +122,8 @@ Write a concise, concrete Markdown file at the exact `spec.md` path named in the
 
 A small change is one Unit; the three lines only show the shape.
 
+**Use cases (required in `spec.md` and `acceptance.md`):** `## Goals and acceptance criteria` is plain text: from the top of the file to the end of that section, write no code fences, HTML or entities (no ``` or ~~~, `<` or `&`; replace every `<placeholder>` above). Inside it, a `### Use cases` heading (or `#### Use cases` under each per-Unit `### Unit ...` heading) is followed, up to the next heading, by unindented one-line entries `- Starting state: the state before. Action: what happens. Expected: the observable result.`: each label once, in this case and order, each value with a letter or digit. Together they cover the promise's edge cases; split an entry with two actions into two entries. Any other line there counts for nothing. The Define handoff gate refuses `kanban_complete` with `use_cases_missing: <file> ...`, naming that shape, unless at least one entry is complete.
+
 **API & Client Contract (conditional):** when the Workstream adds or modifies an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, fill the `### API & Client Contract` slot using the template in [references/api-and-client-design.md](api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add a matching observable check to `acceptance.md` for each contract rule, and author prose edge-case Holdouts for its failure modes. Omit the slot otherwise.
 
 ### Task DAG (long form)
@@ -133,7 +139,7 @@ Rigor: when a Unit touches security, authentication, data migrations, money move
 
 When the Card lists an `acceptance.md` output path, also write it next to `spec.md`. Behavior Check reads `acceptance.md` instead of `spec.md`, so it must contain only:
 
-- `## Goals and acceptance criteria` (copied from `spec.md`, observable outcomes only)
+- `## Goals and acceptance criteria` (copied from `spec.md`, observable outcomes and their use cases only)
 - `## Non-goals`
 - `## Verification commands` (public build/run/test commands and runnable contracts: CLI flags, HTTP routes, exit codes)
 
@@ -143,6 +149,28 @@ Scoped test criteria: acceptance test criteria scope to the affected packages / 
 
 - Compliant: `go test ./pkg/locate/...` passes, plus every declared Harness hook passes.
 - Non-compliant: run `cargo test --workspace` on base and on the PR and require the two failure sets to match.
+
+## Merge Gate criteria (long form)
+
+Local Verify runs before the Change is published, so it can never observe forge CI or review state. Declare each criterion that needs a published Change, so Behavior Check defers it instead of returning `inconclusive`, and the land gate enforces it on the published Change.
+
+- Put each one on its own line under a `### Merge Gate criteria` subsection of `## Goals and acceptance criteria`, in both `spec.md` and `acceptance.md`:
+
+  ```markdown
+  ### Merge Gate criteria
+
+  - [ ] `forge_checks`: forge CI at the PR head: at least one check concludes SUCCESS and none failed or pending
+  - [ ] `forge_review`: no unresolved review threads and no outstanding change request
+  ```
+
+- Use only these kinds, because the gates parse no prose: they read the kind from the Verdict's `deferred_criteria` metadata and refuse any other value.
+  - `forge_checks`: at the exact head, the forge reports at least one check whose raw result is SUCCESS, and none failed or pending.
+  - `forge_review`: the Merge Gate's review rules pass at the exact head: no unresolved review threads, no `CHANGES_REQUESTED` / `REVIEW_REQUIRED` decision, not a draft, and no approval gate.
+- A `forge_checks` deferral guarantees only that aggregate: the gates never read the criterion text, so word it as the aggregate. A requirement that a specific named check or workflow (for example `ci.yml`) succeeds belongs to the forge's required-check / branch-protection configuration, not to `### Merge Gate criteria`: write it as an owner note (ask the Repository owner to require it in branch protection), never as a criterion: Behavior Check returns a deferral-only `inconclusive` for it until the contract is amended.
+- Declare them only for GitHub / GitLab Repositories. A `local` Repository has no forge evidence, so any deferral refuses its landing.
+- Keep every other criterion locally checkable: Build runs it, Code Check reads it, or Behavior Check drives it before publication.
+- With no such criterion, omit the subsection or write `None`.
+- An undeclared criterion that needs publication makes Behavior Check return `inconclusive` with `inconclusive_cause: "deferred_criteria"`, and the Orchestrator must amend the acceptance contract and re-verify.
 
 ## Hidden scenario authoring (long form)
 

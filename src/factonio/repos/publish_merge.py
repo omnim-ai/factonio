@@ -45,15 +45,21 @@ from .git_ops import (
     sync_local_default_branch,
 )
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
+from .pause_gate import forge_pause_refusal
 from .pr_gate import (
     enqueue_gate_hold,
     inspect_forge_gate,
     inspect_pr_gate,
     record_change_gate,
     record_gate_row,
+    split_conclusions,
 )
-from .registry import registered_checkout
+from .specialist_gate import (
+    deferral_gate, land_store_health, land_store_refusal, review_applies, specialist_review,
+    specialist_row_evidence,
+)
 from .worktrees import WorktreeCleanup, guarded_cleanup, housekeep_branch, release_local_cleanup
+from ..verification.deferred_criteria import store_loss_refusal
 from ..verification.land_gate import VerifyOutcome as VerifyOutcome
 from ..verification.land_gate import (
     GATE_CHECKS,
@@ -155,6 +161,7 @@ def record_land(
            if countersign_decision_id else {}),
         **({"reconciled": True} if reconciled else {}),
         **({"worktree_cleanup": res["worktree_cleanup"]} if "worktree_cleanup" in res else {}),
+        **specialist_row_evidence(res.get("specialist_review")),
     }
     context: dict[str, Any] = {"result": result, "workstream": workstream, "card_id": card_id, "actor": actor}
     if reconciled:
@@ -225,6 +232,12 @@ def merge_pr(
         expected_head_sha = outcome
         outcome = _resolve_merge_method_or_refuse(repo_spec, method)
     resolved = outcome if isinstance(outcome, str) else None
+    health = land_store_health()
+    record_trail = record_trail and health["trail.db"] is None  # a refusal never creates a lost trail.db
+    lost = store_loss_refusal(health)
+    if lost is not None and not isinstance(outcome, dict):
+        outcome = {"ok": False, "merged": False, "queued": False, "refused": True, "check": "verify_state",
+                   "blocked_by": "state_unknown", "error": f"PR #{pr_number} failed the Verify gate: {lost}"}
     res = outcome if isinstance(outcome, dict) else _merge_pr(
         repo_spec, pr_number, expected_head_sha=expected_head_sha, method=resolved, delete_branch=delete_branch,
         workstream=workstream, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
@@ -480,7 +493,9 @@ def _merge_pr(
         record_trail=False,
         merge_pinned=bool(expected_head_sha),
         source="land_change",
+        raw_conclusions=True,
     )
+    conclusions, gate = split_conclusions(gate)
     if not gate.get("ok"):
         # A local-only repository is a deliberate refusal; gh/network gate failures stay errors.
         refused = {"refused": True} if gate.get("local_only") else {}
@@ -491,23 +506,42 @@ def _merge_pr(
     facts = {**pr_gate_facts(gate, expected_head_sha=expected_head_sha, allow_patch_continuity=allow_patch_continuity),
              "merge_policy": merge_policy,
              "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
+    gate, verify_refusal = deferral_gate(facts, gate, str(gate["repo"]), {"pr_number": int(pr_number)},
+                                         forge=str(gate.get("forge") or "github"), conclusions=conclusions)
     decision = land_authorization(**facts, **UNREAD_VERIFY)
-    countersign_id = verify_refusal = None
-    if decision.check not in GATE_CHECKS:
-        _entry, cwd = registered_checkout(str(gate["repo"]))
+    countersign_id = None
+    review: Optional[dict[str, Any]] = None
+    if decision.check not in GATE_CHECKS and verify_refusal is None:
+        cwd = entry_checkout(get_repo(str(gate["repo"])))
         countersign_id, outcome = verify_gate(
             str(gate["repo"]), int(pr_number), live_head=str(gate["head_sha"]),
             allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=gate.get("base_branch"),
         )
         verify_refusal = held_refusal(outcome)
-        decision = land_authorization(**facts, **verify_facts(outcome, countersigned=countersign_id is not None))
+        review = specialist_review(str(gate["repo"]), {"pr_number": int(pr_number)}, live_head=gate["head_sha"],
+                                   target_base=gate.get("base_branch"), verify_round_id=outcome.round_id)
+        decision = land_authorization(**facts, **verify_facts(outcome, countersigned=countersign_id is not None),
+                                      specialist_state=review["state"])
     refusal = merge_refusal(decision, gate, pr_number, expected_head_sha=expected_head_sha,
-                            allow_patch_continuity=allow_patch_continuity, verify_refusal=verify_refusal)
+                            allow_patch_continuity=allow_patch_continuity, verify_refusal=verify_refusal,
+                            specialist_reason=_specialist_reason(review))
+    if refusal is None and (lost := land_store_refusal(str(gate["repo"]), {"pr_number": int(pr_number)})):
+        refusal = {"ok": False, "merged": False, "queued": False, "refused": True, "check": "verify_state",
+                   "gate": gate, "error": f"PR #{int(pr_number)} failed the Verify gate: {lost}"}
     if refusal is not None:
-        return refusal
-    return _run_merge_and_readback(repo_spec, gate, pr_number, resolved, delete_branch=delete_branch,
-                                   expected_head_sha=expected_head_sha, countersign_id=countersign_id,
-                                   workstream=workstream)
+        return _with_review(refusal, review)
+    return _with_review(_run_merge_and_readback(repo_spec, gate, pr_number, resolved, delete_branch=delete_branch,
+                                                expected_head_sha=expected_head_sha, countersign_id=countersign_id,
+                                                workstream=workstream), review)
+
+
+def _specialist_reason(review: Optional[dict[str, Any]]) -> Optional[str]:
+    return None if review is None else f"specialist review blocks landing: {review['reason']}"
+
+
+def _with_review(res: dict[str, Any], review: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """``res`` with the specialist review it was decided on (recorded in its ``land_change`` row)."""
+    return {**res, "specialist_review": review} if review_applies(review) else res
 
 
 def _run_merge_and_readback(
@@ -590,7 +624,7 @@ def _local_gate(full_repo: str, branch: str, sha: str, base: Optional[str],
                 workstream: Optional[str]) -> tuple[Optional[str], VerifyOutcome]:
     """``(countersign id, outcome)`` of a local branch's verification at exactly ``sha`` against ``base``, refused
     first (no countersign covers it) by a stale journey receipt at ``sha`` (`journey_receipt_refusal`)."""
-    journey = journey_receipt_refusal(full_repo, branch, [sha], base, registered_checkout(full_repo)[1])
+    journey = journey_receipt_refusal(full_repo, branch, [sha], base, entry_checkout(get_repo(full_repo)))
     if journey is not None:
         return None, VerifyOutcome(journey)
     outcome = local_verify_outcome(full_repo, branch, sha, base, workstream)
@@ -624,10 +658,19 @@ def _authorization_refusal(
     """Why `land_authorization` over the gate / consent ``facts`` and the Verify state at exactly ``sha`` refuses the
     landing (``None``: it allows); an owner countersign covering the failing set marks ``res`` ``countersigned``."""
     accepted, outcome = _verify_outcome(entry, gate, sha, res["workstream"])
-    decision = land_authorization(**facts, **verify_facts(outcome, countersigned=bool(accepted)))
+    target: dict[str, Any] = {"branch": str(gate["change_id"])} if gate.get("forge") == "local" else \
+        {"pr_number": int(gate["change_id"])}
+    review = specialist_review(str(entry["repo"]), target, live_head=gate.get("head_sha"),
+                               target_base=gate.get("base_branch"), verify_round_id=outcome.round_id)
+    if review_applies(review):
+        res["specialist_review"] = review
+    decision = land_authorization(**facts, **verify_facts(outcome, countersigned=bool(accepted)),
+                                  specialist_state=review["state"])
     if accepted and decision.allowed:
         res.update(countersigned=True, countersign_decision_id=accepted)
-    return decision_refusal(decision, held_refusal(outcome))
+    if decision.check == "specialist_review":
+        res["check"] = "specialist_review"
+    return decision_refusal(decision, held_refusal(outcome), _specialist_reason(review))
 
 
 def _bind_local_workstream(res: dict[str, Any], entry: dict[str, Any], gate: dict[str, Any], sha: str) -> Optional[str]:
@@ -689,8 +732,9 @@ def _land_via_forge(
     except ValueError as exc:
         return _refusal(res, str(exc))
     res.update(expected_head_sha=sha, method=resolved)
-    gate = inspect_forge_gate(repo_spec, entry, cid, verified_head_sha=sha, check_trunk_drift=check_trunk_drift, fetch=fetch,
-                               remote="origin", merge_pinned=True, source="land_change")
+    conclusions, gate = split_conclusions(inspect_forge_gate(
+        repo_spec, entry, cid, verified_head_sha=sha, check_trunk_drift=check_trunk_drift, fetch=fetch, remote="origin",
+        merge_pinned=True, source="land_change", raw_conclusions=True))
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"))
     local = forge == "local"
     if local and str(cid) == gate.get("base_branch"):  # before the MERGED shortcut, which would skip this refusal
@@ -701,9 +745,15 @@ def _land_via_forge(
                          and gate.get("head_sha") == sha)
     facts = {**forge_gate_facts(gate, sha, landed=landed_before), "merge_policy": merge_policy,
              "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
+    unreadable = None
+    target: dict[str, Any] = {"branch": str(cid)} if local else {"pr_number": int(cid)}
+    if not landed_before:  # an already-landed head is never landed again: it only finishes its release
+        gate, unreadable = deferral_gate(facts, gate, str(entry["repo"]), target, forge=forge, conclusions=conclusions)
+        res["gate"] = gate
     refusal = base_refusal(gate, expected_base_branch) or gate_refusal(
         land_authorization(**facts, **UNREAD_VERIFY), gate, sha, allow_stacked_merge, landed=landed_before,
-    ) or _bind_local_workstream(res, entry, gate, sha) or _authorization_refusal(res, entry, gate, sha, facts)
+    ) or _bind_local_workstream(res, entry, gate, sha) or _authorization_refusal(res, entry, gate, sha, facts) \
+        or unreadable or (None if landed_before else land_store_refusal(str(entry["repo"]), target))
     if refusal is not None:
         return _refusal(res, refusal)
     if landed_before:
@@ -734,6 +784,25 @@ def _release_landed(res: dict[str, Any], entry: dict[str, Any], cid: Any, sha: s
         res["release_notes"] = notes
     if warning:
         res["error"] = f"{res['error']}; {warning}" if res["error"] else f"landed, but {warning}"
+
+
+def _paused_land(repo_spec: str, cid: Any, paused: dict[str, Any], *, forge: str, entry: Optional[dict[str, Any]],
+                 delete_branch: bool, record_trail: bool, card_id: Optional[str], actor: str) -> dict[str, Any]:
+    """A landing refused by the pause gate (`forge_pause_refusal`) before any Git or forge call, with its one
+    refused ``land_change`` row against the paused Workstream (never written into a missing or broken Trail, nor for
+    a ``state_unknown`` refusal, whose row would become the Workstream's Trail history and read as known)."""
+    res: dict[str, Any] = {
+        "ok": False, "merged": False, "queued": False, "refused": True, "forge": forge, "change_id": cid,
+        "repo": (entry or {}).get("repo") or _canonical_repo(repo_spec), "head_sha": None, "landed_sha": None,
+        "method": None, "delete_branch": delete_branch, "url": None, "error": paused["error"],
+        "workstream": paused["workstream"], "check": paused.get("blocked_by") or "workstream_paused",
+        **({"blocked_by": paused["blocked_by"]} if "blocked_by" in paused else {}),
+    }
+    if record_trail and "blocked_by" not in paused and land_store_health()["trail.db"] is None:
+        record_land(repo_spec, cid, res, expected_head_sha=None, method=None, delete_branch=delete_branch,
+                    allow_patch_continuity=False, allow_stacked_merge=False, workstream=paused["workstream"],
+                    card_id=card_id, actor=actor)
+    return res
 
 
 def land_change(
@@ -767,10 +836,19 @@ def land_change(
     ``expected_base_branch`` (GitLab / local only) refuses landing onto any other destination. A local branch is
     refused before any Git update while ``trail.db`` is unwritable, and a landing whose row then fails to record
     returns ``merged`` with ``ok: False`` and ``trail_recorded: False`` (settlement pending, never re-land).
-    ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge."""
+    ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge. While the Workstream
+    (``workstream``, else each one that recorded or published the Change: `recording_workstreams`) is paused, or its
+    state is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``)."""
     entry = get_repo(repo_spec)
     forge = repo_forge_id(entry)
     cid = validate_change_id(change_id, forge=forge)
+    # A lost store refuses below as unknown state (`store_loss_refusal`); otherwise the pause is checked first.
+    lost_store = any(land_store_health().values())
+    paused = None if lost_store else forge_pause_refusal(
+        workstream, (entry or {}).get("repo") or _canonical_repo(repo_spec), cid, "landing")
+    if paused is not None:
+        return _paused_land(repo_spec, cid, paused, forge=forge, entry=entry, delete_branch=bool(delete_branch),
+                            record_trail=record_trail, card_id=card_id, actor=actor)
     if forge == "github":
         if expected_base_branch is not None:
             raise ValueError("expected_base_branch is not supported on the github forge")
@@ -787,7 +865,13 @@ def land_change(
         "change_id": cid, "head_sha": None, "landed_sha": None,
         "method": None, "delete_branch": bool(delete_branch), "url": None, "error": None, "workstream": workstream,
     }
-    if allow_patch_continuity:
+    health = land_store_health()
+    record_trail = record_trail and health["trail.db"] is None  # a refusal never creates a lost trail.db
+    lost = store_loss_refusal(health)
+    if lost is not None:
+        _refusal(res, lost)
+        res.update(check="verify_state", blocked_by="state_unknown")
+    elif allow_patch_continuity:
         _refusal(res, f"allow_patch_continuity is not supported on the {forge} forge; re-verify the live head")
     elif forge == "local" and record_trail and not trail_writable():
         # A local landing settles only through its land_change row, so never move the base unrecordably.

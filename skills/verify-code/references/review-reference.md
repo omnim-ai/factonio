@@ -58,7 +58,7 @@ A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) car
 - **Specification fidelity:** check every requirement and non-goal in `spec.md` against the diff. Flag missing requirements or unrequested scope creep.
 - **Correctness and edge cases:** trace boundary values, error paths, concurrency/race conditions, resource cleanup, and backwards compatibility.
 - **Security and hygiene:** check for secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, or bypassed validation.
-- **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths. Also flag test bloat:
+- **Test substance:** confirm tests verify real behavior (not mocked tautologies) and cover both happy and failure paths. Also note test bloat (non-blocking):
   - a gratuitous per-PR test file when an owning domain suite already covers the subsystem (unless `spec.md` names a new file for a new subsystem or a `repro/` destination);
   - duplicated fixtures or setup copied instead of reusing the Repository's shared fixtures;
   - cross-layer re-testing: the same pure-core rule asserted again through a thin shell (CLI, HTTP, UI) when the core already pins it; shell tests should prove wiring only.
@@ -92,7 +92,7 @@ For every defect, check whether it exists on the base branch: check out `origin/
 
 ### Comment-slop and lint-suppression audit
 
-Flag added comments that narrate code, retell debugging history, or describe removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a one-line justification.
+Flag added comments that narrate code, retell debugging history, or describe removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a justification.
 
 `MUST KILL` rule: a comment that explains a surprise in *our own* code, or claims `IMPORTANT` / `do not remove`, is a finding tagged `MUST KILL`. The fix is to reshape the code so the surprise disappears, or to encode the invariant structurally (a type, a test, or a lint rule that fails when it is broken) and only then delete the comment. Deleting the comment alone is not a fix. Keep only license headers, public API contracts, issue/RFC links, and external constraints we cannot reshape.
 
@@ -189,11 +189,22 @@ Apply when the PR touches API routes, wire projections, or client data fetchers 
 - **Scale and cache discipline:** no per-row scan over another growing collection (index it once by the scope key); deduplicate before expensive per-row transforms (scrubbing, parsing); per-entity cache keys hold only that entity's inputs, never a global store/directory fingerprint that an unrelated write invalidates; shared read caches behind polling or live feeds coalesce concurrent misses (singleflight) and never cache exceptions; scoped UI reads never wait on a heavy global status/bootstrap aggregate. Prove each finding with a seeded growing-history fixture and a call or recompute count, not a wall-clock guess.
 - **Brownfield guardrail:** apply these checks idiomatically to the target Repository's stack and conventions (its router, ORM, data-fetching library, and cache); never reject an idiomatic framework pattern because Factonio would lay it out differently.
 
+## Declared Merge Gate criteria
+
+A criterion under `### Merge Gate criteria` (`forge_checks`, `forge_review`) needs a published Change. Behavior Check defers it in `deferred_criteria`, and every land path enforces it at the exact head. It is therefore neither a Code Check finding nor a disclosed limit: never `reject` because its forge evidence (CI, review) is absent before publication. Still review the diff that implements its behavior.
+
 ## Run-proven findings (long form)
 
 - Every blocking finding includes an executable repro or test command and its observed output (exit code, assertion, stderr). When the code path genuinely cannot be run in your workspace, give the exact trace instead (input -> `file:line` -> `file:line` -> wrong result) and say why it was unrunnable.
 - Speculative findings ("might", "could potentially") and style nits you cannot tie to a concrete failure, Specification requirement, or Repository convention are not blocking and should not pad the report.
 - Every hypothesis you investigated and cleared goes in `metadata.dropped` as `{"hypothesis": "...", "cleared_because": "..."}`, citing the command, trace, or Specification line that cleared it, so the Orchestrator and later panel lanes can see what was checked rather than only what was found.
+
+## Complete report and rechecks (long form)
+
+- **Depth follows risk.** Ask what could break each promise the Change makes: interacting states (empty, concurrent, legacy, rerun), sibling paths that implement the same rule and analogous consumers of the changed data. A one-line isolated change may need one probe; a shared policy needs its callers and combinations. A blocker settles the verdict, not the scope of discovery: keep checking the broken rule elsewhere before you hand off.
+- **Shared cause, separate sites.** Violations with one mechanism share the same `cause` text; each keeps its own `location`, proof, `attribution`, `severity` and `regression` (what a test or probe shows once it is fixed). Distinct mechanisms get distinct causes, even under one rule label. The Retry ledger shows each finding beside the others of its report with the same cause.
+- **Coverage on pass and reject.** Each `coverage.checked` entry names a guarantee, how you checked it and the result (for example `"empty body -> 400: ran tests/test_api.py -k empty -> 3 passed"`). `unchecked` names material omissions and why. There is no quota: a narrow, well-supported pass with nothing unchecked is valid, and an unchecked area is never a finding.
+- **Rechecks judge the class.** On a Retry, judge whether the whole affected class now meets `spec.md`, and whether earlier fixes still hold. An equivalent fix that differs from the suggested one passes; a copied patch that leaves a sibling broken fails. `## Prior Review History` (fixed findings, earlier coverage limits and, for Code Check, the Build's `corrections` claims) is evidence to retest, never a verdict: an earlier pass, another reviewer's conclusion or a Build's claim certifies nothing. Missing evidence is a gap to establish, not by itself a blocking finding.
 
 ## Full metadata example
 
@@ -202,7 +213,7 @@ For example, a Python Repository (cite the Repository's own runner, such as `npm
 ```json
 {
   "phase": "verify-code",
-  "verdict": "pass",
+  "verdict": "reject",
   "repo": "owner/repo",
   "pr_number": 42,
   "head_sha": "<40-char commit sha>",
@@ -215,13 +226,21 @@ For example, a Python Repository (cite the Repository's own runner, such as `npm
   ],
   "findings": [
     {
+      "rule": "retries back off up to max_delay_seconds",
+      "kind": "code",
       "severity": "blocking",
       "location": "src/webhooks.py:84",
       "issue": "Retry delay overflows when attempt > 30.",
       "repro": "python3 -c 'from webhooks import backoff; backoff(31)' -> OverflowError",
       "attribution": "introduced by PR",
-      "fix": "Cap backoff at max_delay_seconds before exponentiation."
+      "fix": "Cap backoff at max_delay_seconds before exponentiation.",
+      "cause": "backoff() exponentiates before applying the cap",
+      "regression": "backoff(31) returns max_delay_seconds"
     }
+  ],
+  "coverage": {"checked": ["backoff() for attempts 0-40", "send_webhook retry path"], "unchecked": ["live forge delivery"]},
+  "prior_findings": [
+    {"id": "t_a1b2c3#1", "status": "fixed", "evidence": "python3 -m pytest tests/test_webhooks.py -k timeout -q -> 3 passed"}
   ]
 }
 ```

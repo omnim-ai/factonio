@@ -13,12 +13,12 @@ from ..foundation.vocabulary import CARD_PHASE_ALIASES
 
 PHASES: tuple[str, ...] = (
     "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist", "orchestrator",
-    "onboard",
+    "onboard", "assess",
 )
 
 # Canonical (`build`, `verify-code`, `verify-behavior`) and legacy spellings share one alias table onto `PHASES`.
 _PHASE_ALIASES = CARD_PHASE_ALIASES
-HOLDOUT_PHASES = frozenset({"build", "design", "verify-code", "verify-formal", "verify-specialist", "onboard"})
+HOLDOUT_PHASES = frozenset({"build", "design", "verify-code", "verify-formal", "verify-specialist", "onboard", "assess"})
 
 
 def normalize_phase(phase: Any) -> str:
@@ -271,6 +271,20 @@ def _gh(args: list[str], canon: str, cmd: str) -> list[Finding]:
             return []
         return [("diff_inspection", None, f"gh {' '.join(args[:2])} is not a black-box gh command")]
     return _holdout_args(args, canon)
+
+
+# Read-only GitLab review commands, classified exactly like their GitHub equivalents; any other glab use fails closed.
+GLAB_AS_GH = {("mr", "diff"): ("pr", "diff"), ("mr", "view"): ("pr", "view"), ("mr", "list"): ("pr", "list"),
+              ("ci", "status"): ("pr", "checks"), ("ci", "list"): ("run", "list"), ("ci", "get"): ("run", "view")}
+# The read-only `gh` / `glab` subcommand pairs: the only forge CLI calls a paused Workstream's worker may still run.
+FORGE_CLI_READ_ONLY = {"gh": _GH_BB_SAFE | frozenset(GLAB_AS_GH.values()), "glab": frozenset(GLAB_AS_GH)}
+
+
+def _glab(args: list[str], canon: str, cmd: str) -> list[Finding]:
+    gh = GLAB_AS_GH.get((args[0], args[1])) if len(args) > 1 else None
+    if gh is None:
+        return [fail(canon, cmd, f"glab {' '.join(args[:2])} is not allowlisted".rstrip())]
+    return _gh([*gh, *args[2:]], canon, cmd)
 
 
 def _hermes(args: list[str], canon: str, cmd: str) -> list[Finding]:
@@ -559,7 +573,7 @@ def _viewer(prog: str, args: list[str], canon: str, cmd: str, workdir: Optional[
 
 TRUSTED_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
 _ARGV_CHECKERS: dict[str, Callable[[list[str], str, str], list[Finding]]] = {
-    "git": _git, "gh": _gh, "hermes": _hermes, "node": _node,
+    "git": _git, "gh": _gh, "glab": _glab, "hermes": _hermes, "node": _node,
 }
 
 

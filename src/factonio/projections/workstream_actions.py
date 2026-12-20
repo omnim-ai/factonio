@@ -20,7 +20,7 @@ from ..metrics.workstream_summary import (
 )
 from . import actions
 from .served import served_text
-from .workstream_units import Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id
+from .workstream_units import Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold
 
 
 _PENDING_STATUSES = frozenset({"running", "ready", "todo"})
@@ -43,6 +43,8 @@ def land_block_reason(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]
         return "The Merge Gate snapshot is not pinned to the unit's current head."
     if not gate_green(gate):
         return "The Merge Gate is not green."
+    if specialist_hold(unit):
+        return "A required specialist review blocks landing."
     if merge_policy != "ask":
         return "merge_policy is auto: Factonio lands this change itself."
     return None
@@ -85,9 +87,10 @@ def _publish(unit: Mapping[str, Any], cards: Sequence[Card], facts: WorkstreamFa
     return []
 
 
-def retry_round(cards: Sequence[Card]) -> Optional[int]:
-    """The 1-based round index of a unit's automatic Build retry that is queued or running, else ``None``."""
-    rounds = unit_rounds(cards)
+def retry_round(cards: Sequence[Card], rounds: Optional[Sequence[Sequence[Card]]] = None) -> Optional[int]:
+    """The 1-based round index of a unit's automatic Build retry that is queued or running, else ``None``
+    (``rounds``: the cards' `unit_rounds`, when the caller already has them)."""
+    rounds = unit_rounds(cards) if rounds is None else rounds
     last = rounds[-1][0] if len(rounds) > 1 else None
     return len(rounds) if last is not None and norm_phase(last) == "build" and last.get("status") in \
         _PENDING_STATUSES else None
@@ -103,9 +106,10 @@ def retry_reason(round_index: int, max_retries: Any) -> str:
     return f"Retry {round_index}{'' if total is None else f' of {total}'} is running"
 
 
-def retry_view(cards: Sequence[Card], max_retries: Any) -> Optional[dict[str, Optional[int]]]:
+def retry_view(cards: Sequence[Card], max_retries: Any, rounds: Optional[Sequence[Sequence[Card]]] = None
+               ) -> Optional[dict[str, Optional[int]]]:
     """``{round, max_rounds}`` of the unit's queued or running Build retry (`retry_round`), else ``None``."""
-    index = retry_round(cards)
+    index = retry_round(cards, rounds)
     return None if index is None else {"round": index, "max_rounds": max_rounds(max_retries)}
 
 
@@ -115,14 +119,16 @@ def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
     return unit_policy({"repo": repo}, facts)[2] if repo.strip() else None
 
 
-def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
+def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
+                 rounds: Optional[Sequence[Sequence[Card]]] = None) -> list[dict[str, Any]]:
     """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge),
     pinned to the registered slug of the target's repository (none when it is unregistered); while a Build retry is
     queued or running it pins the previous rounds and is disabled."""
     if unit["countersigned"]:
         return []
-    retry = retry_round(unit["cards"])
-    rounds = unit_rounds(unit["cards"])[:-1] if retry is not None else [unit["cards"]]
+    rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
+    retry = retry_round(unit["cards"], rounds)
+    rounds = rounds[:-1] if retry is not None else [unit["cards"]]
     target = countersign_target(unit["key"], [c for rnd in rounds for c in rnd], panels)
     slug = _change_slug(target["repo"], facts) if target is not None else None
     if target is None or slug is None:
@@ -166,12 +172,13 @@ def _recheck_panel(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any)
 
 
 def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: WorkstreamFacts,
-                 panels: Any) -> list[dict[str, Any]]:
+                 panels: Any, rounds: Optional[Sequence[Sequence[Card]]] = None) -> list[dict[str, Any]]:
     """The unit's `ActionV2` list: land, publish, countersign (disabled while a Build retry runs), revoke, refresh
-    gate and re-check panel; none once merged."""
+    gate and re-check panel; none once merged (``rounds``: the unit's `unit_rounds`, when already computed)."""
     if unit["merged"]:
         return []
-    return [*_land(unit, gate, facts), *_publish(unit, facts.cards, facts, panels), *_countersign(unit, facts, panels),
+    return [*_land(unit, gate, facts), *_publish(unit, facts.cards, facts, panels),
+            *_countersign(unit, facts, panels, rounds),
             *_revoke(unit, facts), *_refresh_gate(unit, facts), *_recheck_panel(unit, facts, panels)]
 
 

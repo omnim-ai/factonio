@@ -25,7 +25,7 @@ from tests.test_mechanical_verify_dashboard import GATE_HEAD, _gate_result
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.projections import actions, inbox, memo, taxonomy  # noqa: E402
+from factonio.projections import actions, inbox, interventions, memo, taxonomy  # noqa: E402
 from factonio.projections import repos as proj_repos  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
@@ -92,12 +92,15 @@ class TestWorkstreamItems(unittest.TestCase):
                          ("reply_blocked", True, "Which queue should retries use?", [], "t_b1"))
         self.assertEqual((item["unit_key"], item["workstream"], item["repo"], item["deep_link"]),
                          (view[0]["units"][0]["key"], "ws-a", "acme/api", "/v2/workstreams/ws-a"))
-        self.assertEqual((item["title"], item["created_ms"]), ("t_b1", int(T0 * 1000)))
+        self.assertEqual((item["title"], item["created_ms"], item["reason"]), ("t_b1", int(T0 * 1000), "Message · Build"))
         transient = [fx._card("t_b1", "build", "blocked", T0, block_kind="transient", pr=fx._pr())]
         self.assertNotIn("reply_blocked", _kinds(self.assert_parity(_view(transient))))
         landed = [*cards, fx._card("t_b0", "build", "done", T0 - 5, pr=fx._pr())]
         merged = _view(landed, meta={"merged_prs": [{"repo": "acme/api", "number": 7}]})
         self.assertEqual(self.assert_parity(merged), [])
+        forge = _view(landed, meta={"change_gates": [fx._gate() | {"state": "merged"}]})  # merged outside Factonio
+        self.assertNotIn("reply_blocked", _kinds(self.assert_parity(forge)))
+        self.assertEqual(forge[0]["needs_you_count"], 0)
 
     def test_a_triaged_needs_input_card_is_a_reply_and_makes_the_workstream_need_you(self):
         cards = [fx._card("t_t1", "build", "triage", T0, block_kind="needs_input", block_reason="Which owner?")]
@@ -110,7 +113,8 @@ class TestWorkstreamItems(unittest.TestCase):
 
     def test_approve_design_reuses_the_workstream_design_actions(self):
         [item] = self.assert_parity(_view([fx._card("t_ds", "design", "done", T0)]))
-        self.assertEqual((item["kind"], item["needs_you"], item["card_id"]), ("approve_design", True, "t_ds"))
+        self.assertEqual((item["kind"], item["needs_you"], item["card_id"], item["reason"]),
+                         ("approve_design", True, "t_ds", "Design waits for your approval"))
         self.assertEqual([a["kind"] for a in item["actions"]], ["approve_design", "request_design_revision"])
         self.assertEqual({a["pins"]["card_id"] for a in item["actions"]}, {"t_ds"})
         row = {"id": "d_ok", "decision": "approve_design", "card_id": "t_ds", "is_superseded": False}
@@ -124,14 +128,15 @@ class TestWorkstreamItems(unittest.TestCase):
                  fx._card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
                           verdict="pass")]
         [item] = self.assert_parity(_view(cards))
-        self.assertEqual((item["kind"], item["needs_you"], item["unit_key"]), ("publish_change", True, "local:feat-x"))
+        self.assertEqual((item["kind"], item["needs_you"], item["unit_key"], item["reason"]),
+                         ("publish_change", True, "local:feat-x", "Verified branch ready to publish"))
         [publish] = item["actions"]
         self.assertEqual((publish["kind"], publish["pins"]["branch"], publish["pins"]["expected_head_sha"]),
                          ("publish_change", "feat-x", SHA))
 
     def test_land_change_only_when_policy_is_ask_and_the_gate_is_green(self):
         [item] = self.assert_parity(_view(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]}))
-        self.assertEqual((item["kind"], item["needs_you"]), ("land_change", True))
+        self.assertEqual((item["kind"], item["needs_you"], item["reason"]), ("land_change", True, "Merge Gate ready: land #7"))
         [land] = item["actions"]
         self.assertEqual((land["enabled"], land["pins"]), (True, {"repo": "acme-api", "change_id": 7,
                                                                   "expected_head_sha": SHA, "method": "squash",
@@ -147,14 +152,14 @@ class TestWorkstreamItems(unittest.TestCase):
         [item] = self.assert_parity(_view(_rejected(), meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["lane"], item["lane_reason"], item["context"]),
                          ("review_rejection", True, "needs_you", None, "Rejected"))
-        self.assertEqual(item["sentence"], inbox.SENTENCES["review_rejection"])
+        self.assertEqual((item["sentence"], item["reason"]), (inbox.SENTENCES["review_rejection"], "AI review rejected"))
         [sign] = item["actions"]
         self.assertEqual((sign["kind"], sign["enabled"]), ("countersign", True))
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
         [item] = self.assert_parity(_view(retry, meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["context"], item["sentence"]),
                          ("review_rejection", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
-        self.assertEqual((item["lane"], item["lane_reason"]), ("handled", "Retry 2 of 4 is running."))
+        self.assertEqual((item["lane"], item["lane_reason"], item["reason"]), ("handled", "Retry 2 of 4 is running.", None))
         [sign] = item["actions"]
         self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
         [unknown] = inbox.workstream_items(_view(retry, meta={"max_retries": None}))
@@ -168,7 +173,8 @@ class TestWorkstreamItems(unittest.TestCase):
             with self.subTest(name):
                 view = _view(_rejected(), meta={"change_gates": gates})
                 [item] = self.assert_parity(view)
-                self.assertEqual((item["needs_you"], item["lane"], item["lane_reason"]), (False, "maintenance", reason))
+                self.assertEqual((item["needs_you"], item["lane"], item["lane_reason"], item["reason"]),
+                                 (False, "maintenance", reason, None))
                 self.assertEqual([(a["kind"], a["enabled"]) for a in item["actions"]], [("countersign", True)])
                 self.assertEqual((view[0]["status"], view[0]["needs_you_count"]), ("attention", 0))
                 self.assertEqual(ws.with_attention(view[0], inbox.workstream_refs(view)["units"])["units"][0][
@@ -178,8 +184,33 @@ class TestWorkstreamItems(unittest.TestCase):
         self.assertEqual(item["lane"], "needs_you")
         closed = _view(_rejected(), meta={**fx.OPEN, "closed": True})
         [item] = self.assert_parity(closed)
-        self.assertEqual((item["lane"], item["lane_reason"], closed[0]["active"]),
-                         ("maintenance", inbox.CLOSED_REASON, False))
+        self.assertEqual((item["lane"], item["lane_reason"], item["reason"], closed[0]["active"]),
+                         ("maintenance", inbox.CLOSED_REASON, None, False))
+
+    def test_a_review_rejection_reason_names_vendor_verdict_buckets_never_worker_text(self):
+        def unit(consensus: str, *lanes: tuple[Any, str], disagree: bool = True, badge: str = "Rejected") -> Any:
+            return {"badge": badge, "panel": {"consensus": consensus, "has_disagreement": disagree,
+                                              "dissent_lead": "/srv/secret worker text",
+                                              "lanes": [{"vendor": v, "verdict": verdict} for v, verdict in lanes]}}
+
+        split = (("openai", "reject"), ("anthropic", "pass"))
+        reason = inbox.rejection_reason
+        self.assertEqual(reason(unit("reject", *split)), "AI review rejected: openai reject vs anthropic pass")
+        self.assertEqual(reason(unit("inconclusive", ("grok", "inconclusive"), (None, "pass"))),
+                         "AI review inconclusive: grok inconclusive vs unknown pass")
+        self.assertEqual(reason(unit("reject", *split, disagree=False)), "AI review rejected")
+        self.assertEqual(reason(unit("pass", *split)), "AI review rejected")
+        self.assertEqual(reason(unit("reject", *((f"vendor{i}", "reject") for i in range(9)), ("x", "pass"))),
+                         "AI review rejected")  # a lead over 80 characters falls back to the bare word
+        self.assertEqual(reason({"badge": "Inconclusive", "panel": None}), "AI review inconclusive")
+        item = {"id": "land_change-0123456789abcdef", "kind": "land_change", "needs_you": False, "lane": "handled",
+                "title": "T", "sentence": "S", "context": None, "workstream": None, "unit_key": None, "repo": None,
+                "card_id": None, "created_ms": None, "deep_link": "/v2/inbox", "actions": [], "in_session": None}
+        _schemas().InboxItemV2.model_validate({**item, "reason": None})
+        for bad in ({"reason": "Merge Gate ready"}, {"needs_you": True, "lane": "needs_you", "reason": "x" * 81},
+                    {"needs_you": True, "lane": "needs_you", "reason": " "}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                _schemas().InboxItemV2.model_validate({**item, **bad})
 
     def test_an_unregistered_repository_has_no_review_rejection_item(self):
         self.assertEqual(self.assert_parity(_view(_rejected(), registered_repo=None)), [])
@@ -204,6 +235,64 @@ class TestWorkstreamItems(unittest.TestCase):
         self.assertRegex(first[0]["id"], r"^review_rejection-[0-9a-f]{16}$")
         land = _items(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]})
         self.assertNotEqual(land[0]["id"], first[0]["id"])
+
+
+class TestRequestKey(unittest.TestCase):
+    """`interventions.request_key`: one opaque key per request, derived from facts the inbox already loaded."""
+
+    @staticmethod
+    def _brief(event: Any, rows: Sequence[dict[str, Any]] = (), card: str = "t_k1", **kw: Any) -> dict[str, Any]:
+        block = {"event": event, "rows": list(rows), "replies_since": kw.pop("replies", 0)}
+        return interventions.reply_brief("blocked", card, "Define: k", block, kw.pop("reason", "Which?"), "Which?")
+
+    def test_one_block_keeps_its_key_and_every_other_request_differs(self):
+        request = {"schema": 1, "run_id": 3, "kind": "decision", "headline": "Which?", "why": "w", "options": [
+            {"id": "reply", "label": "Keep private", "consequence": "c"}, {"id": "b", "label": "Wait", "consequence": "c"}],
+            "recommendation": {"option_id": "b", "why": "w"}, "attempts": [], "evidence": []}
+        row = {"id": "d_q1", "decision": "intervention_request", "evidence": request, "superseded": False}
+        event = {"id": 40, "run_id": 3, "kind": "blocked", "payload": {}}
+        key = self._brief(event, [row])["request_key"]
+        self.assertRegex(key, r"\Ak[0-9a-f]{20}\Z")
+        # Wording, comments since and the message never move it: the same request, read again.
+        self.assertEqual({self._brief(event, [row], replies=4, reason="Other words")["request_key"]}, {key})
+        others = [self._brief({**event, "id": 41}, [row]), self._brief({**event, "run_id": 4},
+                  [{**row, "evidence": {**request, "run_id": 4}}]), self._brief(event, [{**row, "id": "d_q2"}]),
+                  self._brief(event, [row], card="t_k2"), self._brief(event)]
+        self.assertEqual(len({key, *(o["request_key"] for o in others)}), 6)
+        for event_ in (None, {**event, "id": "40"}):  # no block event with an integer id: no identity, null
+            self.assertIsNone(self._brief(event_, [row])["request_key"])
+        self.assertIsNone(self._brief(event, [row], card=None)["request_key"])
+        # A decision serves its option drafts, then the one generic draft (its id never an option's).
+        drafts = [(r["id"], r["generic"]) for r in self._brief(event, [row])["responses"]]
+        self.assertEqual(drafts, [("reply", False), ("b", False), ("_reply", True)])
+        self.assertEqual([r["generic"] for r in self._brief(event)["responses"]], [True])  # a legacy message
+
+    def test_run_less_blocks_each_get_their_own_key(self):
+        """A run-less (legacy) block still has an identity: its card and block event, so blocks 40 and 41 differ."""
+        keys = [self._brief({"id": i, "run_id": None, "kind": "blocked", "payload": {}})["request_key"]
+                for i in (40, 41)]
+        for k in keys:
+            self.assertRegex(k, r"\Ak[0-9a-f]{20}\Z")
+        self.assertNotEqual(*keys)
+        again = self._brief({"id": 40, "run_id": None, "kind": "blocked", "payload": {}}, replies=2, reason="x")
+        self.assertEqual(again["request_key"], keys[0])
+        # The documented `null` example is a block lacking a card id or an integer block event id, never a run-less one.
+        doc = (PLUGIN_ROOT / "docs" / "cli-and-tools.md").read_text(encoding="utf-8")
+        self.assertIn("`null` without a stable identity, e.g. a block lacking a card id or an integer block event id:", doc)
+        self.assertNotIn("block without a run", doc)
+
+    def test_a_gate_key_moves_with_its_pinned_version_and_the_brief_reads_no_store(self):
+        with mock.patch("sqlite3.connect", side_effect=AssertionError("no I/O")):
+            [land] = _items(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]})
+            moved = inbox.make_item("land_change", ("ws-a", "pr:7"), title="t", deep_link="/v2/workstreams/ws-a",
+                                    actions_=[{**land["actions"][0], "pins": {"expected_head_sha": "f" * 40}}])
+        again = _items(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]})[0]["intervention"]
+        keys = [land["intervention"]["request_key"], again["request_key"], moved["intervention"]["request_key"]]
+        self.assertEqual((keys[0] == keys[1], keys[0] == keys[2], land["intervention"]["responses"]), (True, False, []))
+        twice = {**land["intervention"], "responses": [{"id": i, "label": "l", "effect": "e", "draft": "d",
+                                                        "generic": True} for i in ("x", "y")]}
+        with self.assertRaises(ValueError):
+            _schemas().InterventionV2.model_validate(twice)
 
 
 class TestHarnessItems(unittest.TestCase):
@@ -749,7 +838,7 @@ class TestV2InboxRoutes(unittest.TestCase):
             body = self._get(client).json()
             context = {i["card_id"]: i["context"] for i in body["items"] if i["kind"] == "reply_blocked"}
             self.assertEqual(context["t_k1"], reasons["t_k1"])
-            self.assertEqual(context["t_k2"], "See [path] first")
+            self.assertIsNone(context["t_k2"])  # a line naming a host path is withheld whole, as in the detail
             self.assertIsNone(context["t_k3"])
             self.assertNotIn(str(home), json.dumps(body))
             self.assertNotIn("holdout", json.dumps(body).lower())
@@ -829,6 +918,58 @@ class TestV2InboxRoutes(unittest.TestCase):
                 with mock.patch.object(ws, "_stat_token", side_effect=lambda _p: str(next(tokens))):
                     self.assertEqual([audits(), audits(), len(calls)], [2, 2, 4])
             self.assertEqual(len([k for k in memo._ENTRIES if k[0] == "v2_flagged"]), 1)
+
+    def test_scope_sql_is_read_once_per_exact_store_state_and_unshared_once_a_file_moved(self):
+        from factonio import trail
+
+        with _home() as home:
+            _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
+                                    "offset": 0}])
+            real, calls = ws._scope_reads, []
+
+            def scope_reads(*args: Any) -> Any:
+                calls.append(args[3:])
+                return real(*args)
+
+            def names() -> list[str]:
+                views: list[Any] = ws.load_scope(None).views
+                return [v[0]["workstream"] for v in views]
+
+            with mock.patch.object(ws, "_scope_reads", side_effect=scope_reads):
+                self.assertEqual([names(), names(), len(calls)], [["ws-a"], ["ws-a"], 1])
+                _insert(home, "ws-b", [{"id": "t_c", "title": "[build] Done", "status": "done",
+                                        "skill": "factonio:build", "offset": 1}])
+                self.assertEqual([names(), len(calls)], [["ws-a", "ws-b"], 2])
+                trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+                self.assertEqual([names(), len(calls)], [["ws-a", "ws-b"], 3])
+                ws.load_scope("sess_none"), ws.load_scope(None, only="ws-a")  # session / detail scopes: never stored
+                self.assertEqual(len(calls), 5)
+                tokens = iter(range(10**6))
+                with mock.patch.object(ws, "_stat_token", side_effect=lambda _p: str(next(tokens))):
+                    self.assertEqual([names(), names(), len(calls)], [["ws-a", "ws-b"], ["ws-a", "ws-b"], 7])
+            self.assertEqual(len([k for k in memo._ENTRIES if k[0] == "v2_scope"]), 1)
+
+    def test_the_global_inbox_is_built_once_per_exact_inputs(self):
+        with _home() as home:
+            _seed_mixed(home)
+            api, client = fx._client()
+            real, sessions = api._projection_inbox.scope_inbox, []
+
+            def build(read: Any, session: bool, *args: Any) -> Any:
+                sessions.append(session)
+                return real(read, session, *args)
+
+            with mock.patch.object(api._projection_inbox, "scope_inbox", side_effect=build):
+                first = self._get(client).json()
+                self.assertEqual(self._get(client, "/status").json()["attention"], first["summary"])
+                self.assertEqual([self._get(client).json(), sessions], [first, [False]])
+                _insert(home, "", [{"id": "t_loose", "title": "[build] Loose", "status": "running",
+                                    "skill": "factonio:build", "offset": 3}])  # a workstream-less change
+                self.assertEqual(self._get(client).json()["summary"]["running_count"], 2)
+                _insert(home, "ws-new", [_blocked("t_n", offset=4)])  # a new view
+                self.assertEqual(self._get(client).json()["summary"]["need_you_count"], 3)
+                self._get(client, scope="session", session_id="sess_repro"), self._get(client, focus_session="sess_x")
+                self.assertEqual(sessions, [False, False, False, True, False])  # session / focus reads: never shared
 
     def test_running_count_includes_workstream_less_running_cards(self):
         from hermes_cli.kanban_db_connect import connect_closing

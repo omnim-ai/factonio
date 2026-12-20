@@ -24,7 +24,6 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
     chunked_in_query,
-    has_table,
     open_kanban_ro,
     resolve_kanban_db_path,
     select_list,
@@ -33,7 +32,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import (
     normalize_repo, validate_default_branch, validate_full_sha, validate_workstream_slug,
 )
-from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, WORKER_PROFILE, scrub_loosening_hints
+from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, scrub_loosening_hints
 from ..foundation.ports import CloseChangeReq, CloseChangeResult
 from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, is_github, repo_forge, repo_identity
 from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
@@ -239,6 +238,11 @@ def _db_path(db_path: Optional[Path], board: Optional[str]) -> Path:
     return Path(db_path) if db_path is not None else resolve_kanban_db_path(board)
 
 
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    # Unlike `table_columns`, this raises on a corrupt file instead of reading it as empty.
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
 def _read_worker_cards(db_path: Path, *, workstream: Optional[str]) -> Optional[list[tuple[dict[str, Any], list[dict[str, Any]]]]]:
     """Strict read-only ``(task, runs)`` pairs of ``WORKER_PROFILE`` cards; ``None`` when ``kanban.db`` is absent.
 
@@ -248,7 +252,7 @@ def _read_worker_cards(db_path: Path, *, workstream: Optional[str]) -> Optional[
     if conn is None:
         return None
     with closing(conn):
-        if not has_table(conn, "tasks"):
+        if not _has_table(conn, "tasks"):
             return []
         cols = select_list(_TASK_COLUMNS, table_columns(conn, "tasks"))
         where, params = "assignee = ?", [WORKER_PROFILE]
@@ -256,7 +260,7 @@ def _read_worker_cards(db_path: Path, *, workstream: Optional[str]) -> Optional[
             where, params = where + f" AND {KANBAN_WORKSTREAM_COLUMN} = ?", [*params, workstream]
         tasks = [dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks WHERE {where}", params).fetchall()]
         runs: dict[str, list[dict[str, Any]]] = {}
-        if tasks and has_table(conn, "task_runs"):
+        if tasks and _has_table(conn, "task_runs"):
             for r in chunked_in_query(
                 conn, "SELECT task_id, metadata FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id ASC",
                 [t["id"] for t in tasks],
@@ -334,6 +338,19 @@ def _archive_owned(
     return []
 
 
+def _archive_holds(kanban_db: ModuleType, conn: sqlite3.Connection, workstream: str) -> list[str]:
+    """Archive the Workstream's open pause hold Cards (unassigned, keyed `PAUSE_HOLD_KEY_PREFIX`), returning them.
+    Run only after every other Card of the Workstream is archived: archiving a hold first would release the Cards it
+    holds, so a dispatcher tick could start one before its own archive."""
+    rows = conn.execute(f"SELECT id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND COALESCE(assignee, '') = '' "
+                        "AND substr(idempotency_key, 1, ?) = ? AND status NOT IN ('done', 'archived') ORDER BY rowid",
+                        (workstream, len(PAUSE_HOLD_KEY_PREFIX), PAUSE_HOLD_KEY_PREFIX)).fetchall()
+    archived: list[str] = []
+    for row in rows:
+        _archive_one(kanban_db, conn, str(row["id"]), archived)
+    return archived
+
+
 def _archive_cards(
     db_path: Path, *, workstream: Optional[str], card_workstreams: Optional[Mapping[str, str]],
 ) -> dict[str, Any]:
@@ -370,6 +387,8 @@ def _archive_cards(
         if not running:
             try:
                 running = _archive_owned(kanban_db, conn, owners, archived)
+                if not running and card_workstreams is None:
+                    out["archived_hold_ids"] = _archive_holds(kanban_db, conn, str(workstream or ""))
             except _DB_ERRORS as exc:
                 return {**out, "archived_card_ids": archived, "db_error": True, "error": str(exc)}
     if running:
@@ -497,6 +516,7 @@ def _record_archive(res: dict[str, Any], *, result: str, why: Optional[str], act
         evidence=_with_cleanup({
             "workstream": res["workstream"], "archived_card_ids": res["archived_card_ids"], "archived_count": count,
             "running_card_ids": res["running_card_ids"], "change_ids": res["pr_numbers"],
+            **({"archived_hold_ids": res["archived_hold_ids"]} if res.get("archived_hold_ids") else {}),
             "gate": {"check": "no_running_cards", "archived_count": count, "running_count": len(res["running_card_ids"])},
         }, res),
         result=result, workstream=res["workstream"], card_id=None, actor=actor,
@@ -523,16 +543,14 @@ def _archive_cleanup(res: Mapping[str, Any], cards: TaskRuns, path: Path, board:
 
 
 def _archive_planned(
-    res: dict[str, Any], path: Path, plan: dict[str, Any], sweep: Callable[[Mapping[str, Any]], WorktreeCleanup], *,
+    res: dict[str, Any], path: Path, sweep: Callable[[Mapping[str, Any]], WorktreeCleanup], *,
     why: Optional[str], actor: str, record_trail: bool,
 ) -> dict[str, Any]:
-    if plan["already_archived"]:
-        res.update(ok=True, archived=True, already_archived=True)
-        res["worktree_cleanup"] = _isolated_cleanup(lambda: sweep(res))
-        return res
-    outcome = _archive_outcome(path, workstream=res["workstream"], card_workstreams=None)
+    outcome = _archive_outcome(path, workstream=res["workstream"], card_workstreams=None)  # a pause hold goes last
     archived = outcome["archived_card_ids"]
     res.update(archived_card_ids=archived, archived_count=len(archived))
+    if outcome.get("archived_hold_ids"):
+        res["archived_hold_ids"] = outcome["archived_hold_ids"]
     if outcome["db_error"]:
         res.update(db_error=True, error=f"kanban.db archive failed after {len(archived)} card(s): {outcome['error']}")
         if record_trail:
@@ -542,7 +560,7 @@ def _archive_planned(
         return _refuse_running(res, outcome["running_card_ids"], why=why, actor=actor, record_trail=record_trail)
     res.update(ok=True, archived=True, already_archived=not archived)
     res["worktree_cleanup"] = _isolated_cleanup(lambda: sweep(res))
-    if archived and record_trail:
+    if (archived or res.get("archived_hold_ids")) and record_trail:
         _record_archive(res, result="archived", why=why, actor=actor)
     return res
 
@@ -563,7 +581,8 @@ def archive_workstream(
     ``db_error`` when it is unreadable or corrupt; idempotent ``already_archived`` when nothing is left.
     Archiving, running-card refusals and mid-archive ``db_error`` failures (reporting the cards archived
     so far) append one ``archive_workstream`` row (phase ``gate``). Once archived (or already archived) the
-    workstream's archived cards are swept (`sweep_archived_cards`) into ``worktree_cleanup``, also in that row.
+    workstream's archived cards are swept (`sweep_archived_cards`) into ``worktree_cleanup``, also in that row. A
+    paused Workstream's open hold Card is archived last, once every other Card is (``archived_hold_ids``).
     """
     res = _archive_result(workstream)
     try:
@@ -587,7 +606,7 @@ def archive_workstream(
     def sweep(done: Mapping[str, Any]) -> WorktreeCleanup:
         return _archive_cleanup(done, cards or [], path, board)
 
-    return _archive_planned(res, path, plan, sweep, why=clean_why, actor=clean_actor, record_trail=record_trail)
+    return _archive_planned(res, path, sweep, why=clean_why, actor=clean_actor, record_trail=record_trail)
 
 
 # --- close_pr -------------------------------------------------------------------------------------------

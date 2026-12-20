@@ -18,17 +18,11 @@ from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
 from .journey_acceptance import accept_journey_loosening, accepted_digests
 from .journey_receipt import journey_receipt_fields
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
+from .failure_log import collect_hook_runs, failed_hook_runs, failure_log_fields, with_full_streams
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
-    classify_scenarios,
-    first_output_line,
-    harness_flags,
-    hook_evidence,
-    optional_hook_evidence,
-    public_error,
-    public_gate as _gate,
-    remove_temp_dir,
-    resolve_holdout_scope,
+    classify_scenarios, first_output_line, harness_flags, hook_evidence, host_suffix, NOT_RUN_ERROR, not_run_fields, not_run_hooks,
+    optional_hook_evidence, public_error, public_gate as _gate, remove_temp_dir, resolve_holdout_scope,
     supported_kwargs,
 )
 from .loosening import accepted_head, committed_text, existed_at
@@ -41,6 +35,7 @@ from .runtime import (
     execution_approval_kwargs,
     facade,
     git_common_dir,
+    harness_plan_errors,
     open_runner_session,
     path_is_file,
     resolve_commit,
@@ -66,7 +61,6 @@ from .schema import (
     sanitize_mutation_paths,
     scrub_worktree_paths,
     str_feature_map,
-    validate_manifest,
     validate_setup_timeout,
     validate_timeout,
 )
@@ -121,7 +115,7 @@ def _commit_available(root: Path, sha: str) -> bool:
     return facade()._git_ro(root, ["cat-file", "-e", f"{sha}^{{commit}}"]).returncode == 0
 
 
-def _scenarios(holdout_dir: Any, *, unit: Optional[str] = None
+def scenario_inventory(holdout_dir: Any, *, unit: Optional[str] = None
                ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
     """``(scenarios, hidden)`` from a read-only listing (nothing is executed): an absent directory has no
     scenarios (``[]``); an invalid directory, an unresolvable ``unit`` scope (`resolve_holdout_scope`) or a walk error
@@ -517,8 +511,8 @@ def _removed_harness_files(work: Path, base_ref: str) -> list[str]:
 
 def failing_hook_error(entry: Mapping[str, Any]) -> Optional[str]:
     """The public error line of one failing ``hook_results`` entry (with its `failing_hook_diagnostics`), ``None``
-    for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``), ending
-    ``; report: <first violation or error_code>`` when the hook has a failing report."""
+    for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``), then
+    ``; report: <first violation or error_code>`` when the hook has a failing report, ending with its `host_suffix`."""
     if entry.get("ok") is not False:
         return None
     if entry.get("timed_out") is True:
@@ -530,7 +524,7 @@ def failing_hook_error(entry: Mapping[str, Any]) -> Optional[str]:
     excerpt = entry.get("output_excerpt")
     line = f"Required hook '{entry['name']}' {why}" + (f": {excerpt}" if excerpt else "")
     report = next(iter(entry.get("report_violations") or []), None) or entry.get("report_error_code")
-    return line + (f"; report: {report}" if report else "")
+    return line + (f"; report: {report}" if report else "") + host_suffix(entry.get("host"))
 
 
 def _raw_failure_text(chk: dict[str, Any]) -> list[str]:
@@ -544,21 +538,25 @@ def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, Path
                     runner_session: Optional[EnvSession] = None, cache_root: Optional[str] = None) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, read-only probes, formal specs, gate loosening vs ``base_ref``) in ``work``,
     approved under the registered checkout's ``approval_key`` (never the throwaway clone's path), in ``runner_session``
-    with the run's shared ``cache_root``. ``public`` is ``(worktree_paths, hidden)``; ``_raw_failure_text`` is private
-    and stripped by `_run_in_worktree`."""
+    with the run's shared ``cache_root``. ``public`` is ``(worktree_paths, hidden)``; the private ``_raw_failure_text``
+    and ``_failed_hook_runs`` (`failure_log`) are popped before anything is published."""
     hidden = public[1]
     checker = facade().check_harness
-    chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
-                  progress_cb=progress[0], **supported_kwargs(checker, parallel_hooks=True, approval_key=progress[1],
-                                                              run_setup=False, runner_session=runner_session,
-                                                              cache_root=cache_root,
-                                                              **({"accepted_journey_loosening": progress[2]}
-                                                                 if progress[2] else {})))
+    with collect_hook_runs() as runs:
+        chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
+                      progress_cb=progress[0], **supported_kwargs(checker, parallel_hooks=True, approval_key=progress[1],
+                                                                  run_setup=False, runner_session=runner_session,
+                                                                  cache_root=cache_root,
+                                                                  **({"accepted_journey_loosening": progress[2]}
+                                                                     if progress[2] else {})))
+    failed = failed_hook_runs(runs, chk)  # private: selects each excerpt from the whole output, then the failure log
     flags = harness_flags(chk)
-    required, results = hook_evidence(chk, timings=True, worktree_paths=public[0], hidden=hidden)
+    required, results = hook_evidence(with_full_streams(chk, failed), timings=True, worktree_paths=public[0], hidden=hidden)
     removed = _removed_harness_files(work, base_ref)
+    blocked = not_run_hooks(chk)  # also named in public_errors, so older receipt readers still see why it failed
     errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or []),
-              *(public_error(line, hidden) for line in map(failing_hook_error, results) if line)]
+              *(public_error(line, hidden) for line in map(failing_hook_error, results) if line),
+              *([public_error(f"{NOT_RUN_ERROR}: {', '.join(blocked)}", hidden)] if blocked else [])]
     return {
         "flags": flags,
         "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
@@ -567,9 +565,11 @@ def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, Path
         "required_hooks": required,
         "hook_results": results,
         "optional_hook_results": optional_hook_evidence(chk),
+        **not_run_fields(chk),
         "public_errors": errors,
         "_raw_failure_text": _raw_failure_text(chk),
         "_hook_results": (chk.get("hook_results") or {}).get("results"),
+        "_failed_hook_runs": failed,
     }
 
 
@@ -835,10 +835,9 @@ def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Op
 
 
 def _valid_manifest(info: dict[str, Any]) -> bool:
-    """Whether ``info`` carries a present, readable, schema-valid manifest (host-side, before any runner opens)."""
-    manifest = info.get("manifest")
-    return bool(info.get("present") and not info.get("manifest_error") and isinstance(manifest, dict)
-                and not validate_manifest(manifest))
+    """Whether ``info`` carries a present, readable, schema-valid manifest whose effective hooks (verify.md-sourced
+    ones included) validate too (host-side, before any runner opens or setup runs)."""
+    return bool(info.get("present") and isinstance(info.get("manifest"), dict) and not any(harness_plan_errors(info)))
 
 
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
@@ -920,7 +919,7 @@ def run_mechanical_verify_local(
     validate_timeout(timeout)
     root: Path = resolve_repo(repo_spec)["path"]
     approval_key = resolve_approval_key(repo_spec)
-    scenario_info = _scenarios(holdout_dir, unit=clean_unit)
+    scenario_info = scenario_inventory(holdout_dir, unit=clean_unit)
     scenarios = scenario_info[0]
     is_git = _git_toplevel(root)
     if head_sha is None:
@@ -956,6 +955,7 @@ def run_mechanical_verify_local(
         cleaned = remove_private_checkout(run)
     result = _with_checkout_root(result, run)
     result.update(journey_receipt_fields(result.pop("_hook_results", None), base_sha))
+    result.update(failure_log_fields(sha, result.pop("_failed_hook_runs", [])))
     result["mechanical_checks"]["duration_s"] = round(time.monotonic() - started, 3)
     if not cleaned:
         result["public_errors"].append("Mechanical Verification worktree cleanup failed.")

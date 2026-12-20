@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import os
 import re
 import stat
@@ -13,11 +14,13 @@ from ..foundation.ports import EnvSession
 from ..foundation.vocabulary import redact_holdout_text
 from .approval import resolve_approval_key
 from .check import check_harness
+from .failure_log import collect_hook_runs, failed_hook_runs, with_full_streams
 from .journey_acceptance import ACCEPTED_KEY, valid_acceptance
 from .runtime_parts.fs_primitives import facade, make_tree_writable
 from .runtime_parts.git_repo import resolve_repo
 from .schema import (
     BAD_SCENARIO_ENTRIES_ERROR,
+    BATCH_KEY,
     DEFAULT_HOOK_TIMEOUT,
     is_ignored_scenario_dir,
     optional_unit_slug,
@@ -197,19 +200,43 @@ def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths:
     """``(required_hooks, hook_results)`` fast-path evidence from a `check_harness` result; with ``timings`` (the
     Mechanical Verification receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known.
     A failing result also carries its barrier-safe `failing_hook_diagnostics` (sanitized with ``worktree_paths`` and
-    ``hidden``); a passing one is unchanged."""
+    ``hidden``), plus with ``timings`` its path-free ``host`` facts (`host_hook_lock`); a passing one is unchanged."""
     required = [{"name": h["name"], "kind": h["kind"], "optional": False} for h in (chk.get("hooks") or [])
                 if isinstance(h, dict) and not h.get("optional", False) and h.get("name") and h.get("kind")]
     results = [{"name": r["name"], "ok": bool(r.get("ok")), **(_hook_timing(r) if timings else {}),
-                **({} if r.get("ok") else failing_hook_diagnostics(r, worktree_paths, hidden))}
+                **({} if r.get("ok") else {**failing_hook_diagnostics(r, worktree_paths, hidden),
+                                            **({"host": dict(r["host"])} if timings and isinstance(r.get("host"), dict)
+                                               else {})})}
                for r in ((chk.get("hook_results") or {}).get("results") or [])
                if isinstance(r, dict) and not r.get("optional", False) and r.get("name")]
     return required, results
 
 
+NOT_RUN_ERROR = "Not run (a required hook failed in an earlier batch)"
+
+
+def not_run_hooks(chk: Mapping[str, Any]) -> list[str]:
+    """The hook names a required failure in an earlier schema-v5 batch kept from starting (`run_harness_hooks`
+    ``not_run``, manifest order), ``[]`` when nothing was blocked: never results, so never evidence."""
+    names = (chk.get("hook_results") or {}).get("not_run")
+    return [str(name) for name in names] if isinstance(names, list) else []
+
+
+def not_run_fields(chk: Mapping[str, Any]) -> dict[str, Any]:
+    """``{"not_run_hooks": [...]}`` only on a batch stop (`not_run_hooks`), else ``{}`` (unchanged legacy result)."""
+    names = not_run_hooks(chk)
+    return {"not_run_hooks": names} if names else {}
+
+
 MAX_REPORT_VIOLATIONS = 5
 
 
+# A concrete diagnostic: a located `error` (mypy, gcc / clang, tsc pretty), a Rust or TypeScript error code, a Ruff
+# concise or standalone rule line, or a pytest failing node / collection error. Ranked above any count or footer.
+SPECIFIC_FAILURE_RE = re.compile(r"[^\s:]+(?::\d+)+:?\s+(?:-\s+)?(?:fatal\s+)?error\b|\berror(\[E\d+\]| TS\d+)"
+                                 r"|^[^\s:]+:\d+:\d+: [A-Z]+\d+ |^[A-Z]{1,6}\d{3,4} (\[\*\] )?\S"
+                                 r"|^(FAILED|ERROR) \S+(::|\.py\b)")
+UNLOCATED_ERROR_RE = re.compile(r"^(?:fatal\s+)?error\b(?:\[[^\]]*\])?:\s*\S", re.IGNORECASE)
 STRONG_FAILURE_RE = re.compile(r"--- FAIL:|\bFAILED\b|::error\b|\bpanic:|\bAssertionError\b|\berror(\[E\d+\]| TS\d+)"
                                r"|\(fail\)|^[✗✖×] ")
 WEAK_FAILURE_RE = re.compile(r"\bFAIL\b|\berrors?\b|\bfail(ed|ures?)?\b", re.IGNORECASE)
@@ -225,11 +252,13 @@ def _stream_lines(stream: Any) -> list[str]:
 
 
 def first_output_line(res: Mapping[str, Any]) -> str:
-    """The most relevant failure line of a hook result (raw: callers sanitize it), chosen bottom-up: the last strong
-    failure marker line, else the last weak one ignoring zero counts, else the last non-blank line; each tier searches
-    stderr before stdout. ``""`` when both streams are blank."""
+    """The most relevant failure line of a hook result (raw: callers sanitize it), chosen bottom-up: the last
+    `SPECIFIC_FAILURE_RE` diagnostic, else the last unlocated ``error:`` line, else the last strong failure marker
+    line, else the last weak one ignoring zero counts, else the last non-blank line; each tier searches stderr before
+    stdout, so a count or footer never displaces a concrete diagnostic. ``""`` when both streams are blank."""
     streams = [_stream_lines(res.get("stderr")), _stream_lines(res.get("stdout"))]
-    tiers = (STRONG_FAILURE_RE.search, lambda ln: WEAK_FAILURE_RE.search(ZERO_COUNT_RE.sub("", ln)), bool)
+    tiers = (SPECIFIC_FAILURE_RE.search, UNLOCATED_ERROR_RE.search, STRONG_FAILURE_RE.search,
+             lambda ln: WEAK_FAILURE_RE.search(ZERO_COUNT_RE.sub("", ln)), bool)
     for matches in tiers:
         for lines in streams:
             line = next((ln for ln in reversed(lines) if matches(ln)), "")
@@ -259,6 +288,24 @@ def failing_hook_diagnostics(result: Mapping[str, Any], worktree_paths: Sequence
     return out
 
 
+def _one_decimal(value: Any) -> str:
+    finite = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return f"{value:.1f}" if finite else "?"
+
+
+def host_suffix(host: Any) -> str:
+    """``; host: load 1m <start>→<end> on <cpus> CPUs, <lock> lock after <wait> s wait`` of a hook's ``host`` facts
+    (`host_hook_lock`), ``""`` when it has none."""
+    if not isinstance(host, Mapping):
+        return ""
+    load = host.get("load_1m")
+    start, end = (load[0], load[-1]) if isinstance(load, list) and load else (None, None)
+    cpus = host.get("cpus")
+    lock = host.get("lock") if host.get("lock") in ("exclusive", "shared", "inherited") else "?"
+    return (f"; host: load 1m {_one_decimal(start)}→{_one_decimal(end)} on "
+            f"{cpus if type(cpus) is int else '?'} CPUs, {lock} lock after {_one_decimal(host.get('lock_wait_s'))} s wait")
+
+
 def _hook_timing(result: dict[str, Any]) -> dict[str, Any]:
     """The public ``kind`` / ``duration_s`` / ``timeout_s`` of one hook result, each only when present."""
     return {k: result[k] for k in ("kind", "duration_s", "timeout_s") if result.get(k) is not None}
@@ -270,6 +317,16 @@ def optional_hook_evidence(chk: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"name": r["name"], "ok": bool(r.get("ok")), **_hook_timing(r)}
             for r in ((chk.get("hook_results") or {}).get("results") or [])
             if isinstance(r, dict) and r.get("optional") is True and r.get("name")]
+
+
+def batched_optional_fields(chk: Mapping[str, Any]) -> dict[str, Any]:
+    """``{"optional_hook_results": [...]}`` (`optional_hook_evidence`) when the run's hooks declare a schema-v5
+    ``batch`` and an optional hook completed, else ``{}``: display-only and apart from ``hook_results``, so an optional
+    failure stays visible without gating the next batch or the result, and an unbatched result keeps its legacy
+    bytes."""
+    batched = any(isinstance(h, Mapping) and BATCH_KEY in h for h in chk.get("hooks") or [])
+    optional = optional_hook_evidence(dict(chk)) if batched else []
+    return {"optional_hook_results": optional} if optional else {}
 
 
 def _path_spellings(path: Path) -> tuple[str, ...]:
@@ -340,13 +397,15 @@ def run_mechanical_checks(
     clean_unit = optional_unit_slug(unit)
     target = resolve_repo(repo_spec)
     scenarios, hidden = _inventory(holdout_dir, clean_unit)
-    chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
-                        **supported_kwargs(check_harness, parallel_hooks=True,
-                                           approval_key=resolve_approval_key(repo_spec),
-                                           **({} if runner_session is None else {"runner_session": runner_session})))
+    with collect_hook_runs() as runs:  # each excerpt is selected from the complete output, never persisted here
+        chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
+                            **supported_kwargs(check_harness, parallel_hooks=True,
+                                               approval_key=resolve_approval_key(repo_spec),
+                                               **({} if runner_session is None else {"runner_session": runner_session})))
     flags = harness_flags(chk)
     ok = all(flags.values())
-    required_hooks, hook_results = hook_evidence(chk, worktree_paths=_path_spellings(target["path"]), hidden=hidden)
+    required_hooks, hook_results = hook_evidence(with_full_streams(chk, failed_hook_runs(runs, chk)),
+                                                 worktree_paths=_path_spellings(target["path"]), hidden=hidden)
     gate = public_gate(chk.get("gate_loosening") or {}, (), hidden)
     return {
         "ok": ok,
@@ -360,4 +419,6 @@ def run_mechanical_checks(
         "errors": [public_error(str(e), hidden) for e in chk.get("errors") or []],
         **({} if clean_unit is None else {"unit": clean_unit}),
         **({"gate_loosening": gate} if "loosened_journeys" in gate else {}),
+        **batched_optional_fields(chk),
+        **not_run_fields(chk),
     }

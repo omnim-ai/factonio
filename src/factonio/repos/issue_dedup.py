@@ -8,9 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns,
-)
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, open_kanban_ro, resolve_kanban_db_path, select_list
 from ..foundation.validators import make_workstream, normalize_repo
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
 from .issue_text import issue_number_of, same_repo
@@ -75,7 +73,7 @@ def _active_workstream_cards(kanban_db_path: Optional[Path], workstream: str) ->
         return [], None
     try:
         with closing(conn):
-            cols = table_columns(conn, "tasks", strict=True)
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
             if not {"id", "status", KANBAN_WORKSTREAM_COLUMN} <= cols:
                 return [], f"{path} has no Kanban tasks table"
             select = select_list(("id", "status", "title", "workstream", "assignee"), cols)

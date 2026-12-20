@@ -13,7 +13,6 @@ callers patch on this module (`_yaml_loader`, `MAX_CI_EXPANDED`, `_starter_repor
 
 from __future__ import annotations
 
-import json
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ..foundation.registries import (
@@ -57,8 +56,9 @@ from .profiles_parts.manifest_deps import (
     uv_install_steps as uv_install_steps,
 )
 from .profiles_parts.arch_baseline import (
-    ARCHITECTURE_BASELINE, ARCHITECTURE_CHECK, ARCHITECTURE_COMMAND, ARCHITECTURE_SARIF, ARCHITECTURE_TEST,
-    compute_python_architecture_baseline, cycles, from_targets, imports, is_pure_core, module_of, resolve,
+    ARCHITECTURE_CHECK, ARCHITECTURE_COMMAND, ARCHITECTURE_SARIF, ARCHITECTURE_TEST, cycles, from_targets, imports,
+    is_pure_core, module_of, plan_python_architecture, resolve, ARCHITECTURE_BASELINE as ARCHITECTURE_BASELINE,
+    compute_python_architecture_baseline as compute_python_architecture_baseline,
     DEFAULT_IO_IMPORTS as DEFAULT_IO_IMPORTS, PURE_CORE_NAMES as PURE_CORE_NAMES, sdp_violations as sdp_violations,
 )
 from .profiles_parts.scaffold_rows import (
@@ -67,7 +67,7 @@ from .profiles_parts.scaffold_rows import (
     MUTATION_MANIFEST, NODE_TEST_COMMANDS, NON_TOOLKIT_CAPABILITY_CATEGORIES, REPORT_DIR, RUST_COVERAGE,
     RUST_WORKSPACE_HINT, STACK_DOC_NAMES, cap_ready, capability, ci_lines, declares, dir_markers, dir_names,
     glob_match, has_text, just_recipe, mentions, node_installs, path_matches, pep503, placeholder, plan_starter,
-    validate_starter_name, GO_STARTERS as GO_STARTERS, JS_STARTERS as JS_STARTERS,
+    validate_starter_name, classify_hook_references as classify_hook_references, GO_STARTERS as GO_STARTERS, JS_STARTERS as JS_STARTERS,
     MAX_WORKSPACE_PACKAGES as MAX_WORKSPACE_PACKAGES, PYTHON_STARTERS as PYTHON_STARTERS,
     RESERVED_STARTER_NAMES as RESERVED_STARTER_NAMES, RUST_STARTERS as RUST_STARTERS,
     STACK_STARTERS as STACK_STARTERS, STARTER_NAME_RE as STARTER_NAME_RE, TEST_DIR_MARKERS as TEST_DIR_MARKERS,
@@ -556,9 +556,7 @@ def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[
     else:
         if template is None:
             raise ValueError("src/factonio/harness/templates/python_architecture_invariants.py is required to scaffold a Python harness")
-        planned[ARCHITECTURE_CHECK] = template
-        baseline = compute_python_architecture_baseline(sources)
-        planned[ARCHITECTURE_BASELINE] = json.dumps(baseline, indent=2, sort_keys=True) + "\n"
+        plan_python_architecture(planned, sources, template)
         arch = _hook("architecture", "architecture", ARCHITECTURE_COMMAND, True,
                      "Ratcheted ADP (no new cycles) + Pure Core (no new I/O imports) + optional layers / forbidden "
                      "edges vs architecture_baseline.json, which may only shrink vs FACTONIO_BASE_REF (SARIF report).")
@@ -591,10 +589,11 @@ def _python_starter_hooks(profile: Mapping[str, Any], planned: dict[str, str],
                    "ruff lint (SARIF).")
     typecheck = _native("typecheck-python", "static_check", "uvx mypy" if mypy.get("configured") else "uvx mypy .",
                         cap_ready(mypy), "mypy type check.")
-    tests = _native("tests-python", "custom", f"{mkdir}rm -f {out}/coverage-python.json && python3 -m coverage run -m "
-                    f"pytest --junitxml={out}/junit.xml && python3 -m coverage json -o {out}/coverage.json && "
-                    f"cp {out}/coverage.json {out}/coverage-python.json", cap_ready(pytest),
-                    "pytest under coverage.py (JUnit XML + coverage JSON).") | {"exclusive": True}
+    tests: dict[str, Any] = _native(
+        "tests-python", "custom", f"{mkdir}rm -f {out}/coverage-python.json && python3 -m coverage run -m "
+        f"pytest --junitxml={out}/junit.xml && python3 -m coverage json -o {out}/coverage.json && "
+        f"cp {out}/coverage.json {out}/coverage-python.json", cap_ready(pytest),
+        "pytest under coverage.py (JUnit XML + coverage JSON).") | {"exclusive": True}
     if health.get("configured"):
         command = f"python3 tools/code_health_check.py --no-dry --json > {out}/code-health-python.json"
     else:
@@ -603,9 +602,9 @@ def _python_starter_hooks(profile: Mapping[str, Any], planned: dict[str, str],
                    f"--output-file {out}/complexity-python.sarif --exit-zero . && test -f {out}/coverage-python.json "
                    f"&& python3 {crap} --complexity {out}/complexity-python.sarif --coverage-json "
                    f"{out}/coverage-python.json --out {out}/code-health-python.json")
-    code_health = _native("code-health-python", "code_health", mkdir + command, cap_ready(health),
-                          "Changed-function CRAP (complexity x coverage) check.") | {"max_crap": 10,
-                                                                                     "changed_only": True}
+    code_health: dict[str, Any] = _native(
+        "code-health-python", "code_health", mkdir + command, cap_ready(health),
+        "Changed-function CRAP (complexity x coverage) check.") | {"max_crap": 10, "changed_only": True}
     for hook, parser, path in ((lint, "sarif", f"{out}/ruff.sarif"), (tests, "coverage_py", f"{out}/coverage.json"),
                                (code_health, "code_health", f"{out}/code-health-python.json")):
         report = _starter_report(parser, path, hook["kind"])

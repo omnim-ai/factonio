@@ -3,14 +3,15 @@
 // cockpit. The Beacon and `::your-turn` live in v2-ambient.test.tsx. No JSX: views load after ./harness mocks the
 // jsx-runtime.
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
+import type { PluginContext, QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, patchHost, setLocation, tick } from './harness'
+import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, setLocation, tick } from './harness'
 
 const { liveSeconds } = await import('../views/rail/railData')
 const { readRailFocus, revealItem } = await import('../api/host')
 const { focusInside } = await import('../views/rail/NeedsStack')
+const { InboxItem } = await import('../views/inbox/InboxItem')
 const { STYLES } = await import('../styles/styles')
 const { WATERMARK_MASK } = await import('../styles/watermark.generated')
 
@@ -138,19 +139,19 @@ const segBtn = (tree: unknown, v: string) => hit(tree, n => n.props['className']
 const toggleUnit = (m: Mounted, key: string) => fire(find(section(m.render(), 'alpha'), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key))
 
 describe('session watch rail', () => {
-  test('top bar: Active · All, This chat · All with served counts and Open page ↗ in one sticky row, never the session id; Active · All persists', async () => {
+  test('top bar: Active · All, This chat · All chats with served counts and Dashboard ↗ in one sticky row, never the session id; Active · All persists', async () => {
     const storage = makeStorage()
     const m = mountRail({ storage })
     let tree = m.render()
     // One bar: no Factonio heading, no Workstreams section bar; the filter, the quiet scope, then the only way out (↗).
     const head = get(tree, hasCls('fc2-rail-head'))
-    expect([normText(head), find(tree, n => ['h2', 'h3'].includes(String(n.type)) && normText(n) === 'Factonio'), find(tree, n => normText(n) === 'Workstreams')]).toEqual(['Active 2 All 3 This chat 2 All 5 Open page ↗', null, null])
+    expect([normText(head), find(tree, n => ['h2', 'h3'].includes(String(n.type)) && normText(n) === 'Factonio'), find(tree, n => normText(n) === 'Workstreams')]).toEqual(['Active 2 All 3 This chat 2 All chats 5 Dashboard ↗', null, null])
     expect(findAll(head, byAttr('role', 'group')).map(h => h.node.props['aria-label'])).toEqual(['Workstreams shown', 'Scope'])
     expect(normText(head)).not.toContain(S)
-    expect(link(tree, 'Open page').props['href']).toBe('/factonio')
+    expect(link(tree, 'Dashboard').props['href']).toBe('/factonio')
     // This chat = the session's served need-you count, All = /status attention (no client arithmetic).
     expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label'], segBtn(tree, v).node.props['aria-pressed']]))
-      .toEqual([['This chat 2', 'This chat, 2 need you', 'true'], ['All 5', 'All, 5 need you', 'false']])
+      .toEqual([['This chat 2', 'This chat, 2 need you', 'true'], ['All chats 5', 'All chats, 5 need you', 'false']])
     expect(findAll(get(tree, hasCls('fc2-rail-scope')), byAttr('data-glyph', 'dia')).length).toBe(2)
     expect(['active', 'all'].map(v => normText(segBtn(tree, v).node))).toEqual(['Active 2', 'All 3'])
     expect(wsIds(tree)).toEqual(['alpha', 'beta'])
@@ -175,13 +176,13 @@ describe('session watch rail', () => {
     // V1: collapsed, the head is the title alone; the repository shows nowhere in the item until it opens.
     expect(items.map(n => normText(get(n, byAttr('data-action', 'toggle-item'))))).toEqual(['Item land:1', 'Item design:a'])
     expect(items.map(n => normText(n).includes('acme'))).toEqual([false, false])
-    // Expanded, the body carries sentence, context, kind · repository · age and the way out; the repository once.
+    // Expanded, the body carries the intervention card (sentence, context, kind · repository · age) and the way out; the repository once.
     fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'toggle-item')))
     const open = stackItem(m.render(), 'land:1')
     expect([normText(get(open, byAttr('data-action', 'toggle-item'))), normText(open).split('acme').length - 1]).toEqual(['Item land:1', 1])
     expect(normText(get(open, hasCls('fc2-item-body')))).toContain('ctx land:1')
-    expect(normText(get(open, hasCls('fc2-item-body')))).toContain('Open in Work')
-    expect(normText(get(open, byAttr('data-chip', 'repo')))).toBe('acme')
+    expect(normText(get(open, hasCls('fc2-item-body')))).toContain('Action in dashboard')
+    expect(normText(get(open, hasCls('fc2-iv-meta')))).toMatch(/^land_change · acme · \d+d ago$/)
     expect(get(items[0], byAttr('data-action', 'hold')).props['aria-label']).toBe('Land #41: Item land:1')
     // V2: the typed SHA hides behind "Type SHA instead": one button high, no text field yet.
     expect([normText(get(items[0], byAttr('data-action', 'type-sha'))), findAll(needs, n => n.type === 'input' || n.type === 'textarea').length]).toEqual(['Type SHA instead', 0])
@@ -206,29 +207,34 @@ describe('session watch rail', () => {
     expect([find(none, byAttr('data-note', 'needs')), wsIds(get(none, hasCls('fc2-rail-list')))]).toEqual([null, ['alpha', 'beta']])
   })
 
-  test('unit disclosure rows from the summary alone: chevron, title, right slot and ↗, then line 2 (spine, served status_line, #N); the stock spinner while running', () => {
+  test('unit disclosure rows from the summary alone: chevron, title and right slot, then line 2 on every row (spine, served badge, #N); the stock spinner while running', () => {
     const now = spyOn(performance, 'now').mockReturnValue(3_700)
     const m = mountRail()
     const tree = m.render()
     const alpha = section(tree, 'alpha')
     const row = (key: string) => get(alpha, n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key)
-    expect(get(row('pr:1'), byAttr('role', 'img')).props['aria-label']).toBe('Build passed, Mechanical Verification passed, AI Verification waiting, Merge Gate waiting')
-    // A served need: the `Needs you` cue in the slot; line 2 is the served status_line (full text in `title`), then #N.
-    expect([normText(row('pr:1')), row('pr:1').props['aria-expanded'], find(row('pr:1'), hasCls('fc2-chev')) !== null]).toEqual(['Land me Needs you Ready to land #41 #41', 'false', true])
-    expect(get(row('pr:1'), hasCls('fc2-urow-phase')).props['title']).toBe('Ready to land #41')
-    // Running: spinner + live active time from the summary's served active_seconds + live anchors, then its status_line.
-    expect(normText(row('pr:2'))).toBe('Busy one 1h 0m AI Verification · Code 0/1 · Behavior 1/1')
+    const line2 = (scope: unknown, key: string) => get(get(scope, n => n.type === 'li' && n.props['data-unit'] === key), hasCls('fc2-urow-sub'))
+    expect(get(line2(alpha, 'pr:1'), byAttr('role', 'img')).props['aria-label']).toBe('Build passed, Mechanical Verification passed, AI Verification waiting, Merge Gate waiting')
+    // A served need: the `Needs you` cue in the slot; line 2 (outside the toggle) is the served badge word, then #N.
+    expect([normText(row('pr:1')), row('pr:1').props['aria-expanded'], find(row('pr:1'), hasCls('fc2-chev')) !== null, find(row('pr:1'), hasCls('fc2-spine'))]).toEqual(['Land me Needs you', 'false', true, null])
+    // The cue is a flat diamond and word (the amber head is the chip), never the bordered badge.
+    const cue = get(row('pr:1'), hasCls('fc2-urow-need'))
+    expect([cue.props['data-tone'], get(cue, n => n.type === 'svg').props['data-glyph'], normText(cue), find(row('pr:1'), hasCls('fc2-badge'))]).toEqual(['warn', 'dia', 'Needs you', null])
+    expect([normText(line2(alpha, 'pr:1')), get(line2(alpha, 'pr:1'), hasCls('fc2-urow-badge')).props['title']]).toEqual(['Waiting on CI #41', 'Ready to land #41'])
+    // Running: spinner + live active time from the summary's served active_seconds + live anchors.
+    expect([normText(row('pr:2')), normText(line2(alpha, 'pr:2'))]).toEqual(['Busy one 1h 0m', 'Running'])
     // Nothing reads the workstream detail while every unit is closed.
     expect(env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled)).toEqual([])
-    // Queued and merged rows are one line: the served badge, no spine.
-    const beta = get(section(tree, 'beta'), n => n.props['data-unit'] === 'pr:9' && n.props['data-action'] === 'toggle-unit')
-    expect([normText(beta), find(beta, hasCls('fc2-spine'))]).toEqual(['Unit pr:9 Queued', null])
-    // Only the ↗ changes the canvas: Inspector on that unit and its served featured stage.
-    const open = get(alpha, n => n.type === 'a' && n.props['className'] === 'fc2-u-open')
-    expect([open.props['href'], open.props['aria-label'], normText(open), open.props['aria-current']]).toEqual(['/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate', 'Open Land me in the Inspector', '↗', undefined])
-    // Every spinner (the spine's running step and the right slot) is an image named "Running"; the spine keeps its aggregate name.
-    expect(findAll(alpha, byAttr('data-glyph', 'spinner')).map(h => [h.node.props['role'], h.node.props['aria-label'], h.node.props['aria-hidden']])).toEqual(Array(2).fill(['img', 'Running', undefined]))
-    expect(get(row('pr:2'), hasCls('fc2-spine')).props['aria-label']).toContain('running')
+    // Queued and merged rows keep line 2 too: the spine and the served badge.
+    const beta = section(tree, 'beta')
+    expect(['pr:9', 'm1'].map(k => [normText(get(beta, n => n.props['data-unit'] === k && n.props['data-action'] === 'toggle-unit')), normText(line2(beta, k)), find(line2(beta, k), hasCls('fc2-spine')) !== null]))
+      .toEqual([['Unit pr:9', 'Queued', true], ['Unit m1', 'Merged', true]])
+    // A folded unit's line 2 ends in its one dashboard icon (no text, no foot, no extra row).
+    expect([find(alpha, hasCls('fc2-u-open')), find(alpha, hasCls('fc2-u-foot')), findAll(alpha, byAttr('data-action', 'open-dashboard')).map(h => [h.node.props['href'], h.node.props['aria-label'], normText(h.node)])])
+      .toEqual([null, null, [['/factonio?tab=work&ws=alpha&unit=pr%3A1', 'Open Land me in dashboard', ''], ['/factonio?tab=work&ws=alpha&unit=pr%3A2', 'Open Busy one in dashboard', '']]])
+    // The right slot spinner is an image named "Running"; the spine's running step spins too, decorative (no still mark).
+    expect(findAll(alpha, byAttr('data-glyph', 'spinner')).map(h => [h.node.props['role'], h.node.props['aria-label'], h.node.props['aria-hidden']])).toEqual([['img', 'Running', undefined], [undefined, undefined, 'true']])
+    expect([get(line2(alpha, 'pr:2'), hasCls('fc2-spine')).props['aria-label'], findAll(line2(alpha, 'pr:2'), byAttr('data-glyph', 'spinner')).length, findAll(alpha, byAttr('data-glyph', 'run'))]).toEqual([expect.stringContaining('running'), 1, []])
     const spin = findAll(row('pr:2'), byAttr('aria-label', 'Running'))[0]!.node
     expect([spin.props['className'], spin.props['viewBox'], spin.props['role'], spin.props['style']]).toEqual(['fc2-g fc2-spin', '0 0 10 10', 'img', { animationDelay: '-100ms' }])
     expect(findAll(spin, n => n.type === 'circle' || n.type === 'path').map(h => h.node.props)).toEqual([
@@ -241,12 +247,16 @@ describe('session watch rail', () => {
     now.mockRestore()
     expect(normText(get(alpha, hasCls('fc2-frame')))).toBe('Define · done Design · done 2 units')
     expect(liveSeconds({ active_seconds: 10, live_anchors_ms: [1_000, 3_000] }, 5_000)).toBe(16)
-    // ↗ is marked current while the Inspector shows that unit.
+    // The unit's dashboard icon is marked current while the Inspector shows that unit.
+    const unitLink = () => get(get(section(m.render(), 'alpha'), n => n.type === 'li' && n.props['data-unit'] === 'pr:1'), byAttr('data-action', 'open-dashboard'))
+    toggleUnit(m, 'pr:1')
+    expect([unitLink().props['href'], unitLink().props['aria-label'], unitLink().props['aria-current']])
+      .toEqual(['/factonio?tab=work&ws=alpha&unit=pr%3A1', 'Open Land me in dashboard', undefined])
     setLocation('#/factonio?tab=work&ws=alpha&unit=pr%3A1')
-    expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['aria-current']).toBe('page')
+    expect(unitLink().props['aria-current']).toBe('page')
     // A routed gate (`item`) is the detail then, even with the same `ws`+`unit` in the URL.
     setLocation('#/factonio?tab=work&item=land_change-1&ws=alpha&unit=pr%3A1')
-    expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['aria-current']).toBeUndefined()
+    expect(unitLink().props['aria-current']).toBeUndefined()
   })
 
   test('styles: the spinner turns 1.2s and stops for reduced motion or paused renderers; idle states carry the watermark', () => {
@@ -255,9 +265,8 @@ describe('session watch rail', () => {
     expect(rule(':root[data-renderer-animations-paused] .fc2-spin')).toContain('animation: none !important;')
     expect(STYLES).toMatch(/@media \(prefers-reduced-motion: reduce\) \{[^@]*\n {2}\.fc2-spin \{ animation: none; \}/)
     expect(STYLES).not.toMatch(/fc2-rs\b/)
-    // No rail-level side pane any more: from 560px only an open unit goes two columns.
-    expect(STYLES).not.toMatch(/fc2-rd\b|fc2-rd-|fc2-rail-body/)
-    expect(rule('.fc2-u-body[data-layout="side"]')).toContain('grid-template-columns: minmax(0, 300px) minmax(0, 1fr);')
+    // One layout at every width: no rail-level side pane and no two-column unit.
+    expect(STYLES).not.toMatch(/fc2-rd\b|fc2-rd-|fc2-rail-body|data-layout|fc2-u-main|fc2-u-side/)
     expect(STYLES).toContain('--fc2-fg-2: color-mix(in srgb, var(--ui-text-primary) 70%, transparent);')
     expect(STYLES).toContain('--fc2-ok: var(--ui-success, var(--ui-green, var(--ui-text-secondary)));')
     // The mask is the generated inline PNG: no request, and it is painted in a theme colour, never a literal.
@@ -271,11 +280,11 @@ describe('session watch rail', () => {
     expect(STYLES).toContain(`@media (forced-colors: active) {\n  ${idle}::after { display: none; }\n}`)
   })
 
-  test('styles: a unit status line wraps (never cut); Maintenance is one step quieter; the pointer is one 24px line; one filled action', () => {
+  test('styles: line 2 wraps (never cut); Maintenance is one step quieter; the need line is one 24px line; one filled action', () => {
     const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
-    expect(rule('.fc2-urow-phase')).not.toMatch(/ellipsis|nowrap|overflow: hidden/)
-    expect(rule('.fc2-urow-phase')).toContain('overflow-wrap: anywhere;')
-    expect(rule('.fc2-urow-sub')).toContain('align-items: flex-start;')
+    expect(rule('.fc2-urow-sub')).not.toMatch(/ellipsis|nowrap|overflow: hidden/)
+    expect([rule('.fc2-urow-sub'), rule('.fc2-urow-meta')]).toEqual([expect.stringContaining('grid-template-columns: minmax(0, 1fr) auto;'), expect.stringContaining('flex-wrap: wrap;')])
+    expect(rule('.fc2-urow-badge')).toContain('overflow-wrap: anywhere;')
     expect(rule('.fc2-handled[data-lane="maintenance"] .fc2-disc-btn')).toContain('color: var(--fc2-fg-2); font-weight: 500;')
     expect(rule('.fc2-u-pointer')).toContain('min-height: 24px;')
     expect(rule('.fc2-pop-row .fc2-nav-title')).toContain('-webkit-line-clamp: 2;')
@@ -283,21 +292,36 @@ describe('session watch rail', () => {
     expect([primary.length, primary[0]]).toEqual([3, expect.stringContaining('background: var(--fc2-fg-0); border-color: var(--fc2-fg-0);')])
   })
 
-  test('styles: workstream Decisions sit flush with the unit rows (chevron ±2px, rows at most 24px in); no merged fold', () => {
+  test('styles: the worker message prose rule wins over the report rule wherever both match', () => {
+    // Each declaration on a `.fc2-report fc2-report--prose` element: the highest specificity (class count), then the later rule.
+    const rules = [...STYLES.matchAll(/^((?:\.fc2-report(?:--prose)?)+) \{([^}]*)\}/gm)].map((r, order) => ({ classes: (r[1] ?? '').split('.').length - 1, order, body: r[2] ?? '' }))
+    const won = new Map<string, { classes: number; order: number; value: string }>()
+    for (const r of rules) for (const d of r.body.split(';')) {
+      const [prop = '', ...v] = d.split(':')
+      const cur = won.get(prop.trim())
+      if (prop.trim() && (!cur || r.classes > cur.classes || (r.classes === cur.classes && r.order > cur.order))) won.set(prop.trim(), { classes: r.classes, order: r.order, value: v.join(':').trim() })
+    }
+    expect(['max-height', 'font-family', 'font-size', 'line-height'].map(p => won.get(p)?.value)).toEqual(['70vh', 'inherit', 'var(--fc2-t13)', '20px'])
+  })
+
+  test('styles: the Decisions foot spans the card under a hairline, its chevron flush with the unit rows (±2px, rows at most 24px in); no merged fold', () => {
     const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
     const left = (sel: string, side: 'padding' | 'padding-left') => {
       // CSS shorthand: the left value is the 4th of four, the only one of one, else the 2nd.
       const v = must(rule(sel).match(new RegExp(`(?:^|[ ;{])${side}: ([^;]+);`))?.[1], sel).split(' ')
       return Number.parseInt(must(side === 'padding-left' ? v[0] : v[v.length === 4 ? 3 : v.length === 1 ? 0 : 1], sel), 10)
     }
-    // The Signal Spine's `.fc2-urow` grid rule (the later of two) puts a unit row's chevron 6px in.
-    expect(STYLES).toContain('.fc2-urow { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 0 6px; padding: 4px 2px 4px 6px; }')
-    const unitChevron = left('.fc2-rws-units', 'padding') + 6
+    // The Signal Spine's `.fc2-urow` grid rule (the later of two) puts a unit row's chevron 6px inside its card's 1px outline.
+    expect(STYLES).toContain('.fc2-urow { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: start; gap: 0 5px; padding: 2px 6px; min-height: 24px; font-weight: 600; }')
+    expect(rule('.fc2-u')).toContain('border: 1px solid var(--fc2-edge);')
+    const unitChevron = left('.fc2-rws-body', 'padding') + 1 + 6
     const decChevron = left('.fc2-rws-dec', 'padding') + left('.fc2-disc-btn', 'padding')
     expect(Math.abs(decChevron - unitChevron)).toBeLessThanOrEqual(2)
-    expect(left('.fc2-rws-dec', 'padding') + left('.fc2-rws-dec .fc2-disc-body', 'padding-left')).toBeLessThanOrEqual(24)
+    expect(left('.fc2-rws-dec', 'padding') + left('.fc2-rws-dec .fc2-disc-body', 'padding')).toBeLessThanOrEqual(24)
+    // Full width: the foot's negative side margins cancel the body's padding exactly, under the one hairline.
+    expect([rule('.fc2-rws-body'), rule('.fc2-rws-dec')]).toEqual(['.fc2-rws-body { padding: 3px 3px 6px; }', expect.stringContaining('margin: 6px -3px -6px; padding: 1px 3px 2px 6px; border-top: 1px solid var(--fc2-hair);')])
+    expect(rule('.fc2-rws-dec .fc2-disc-btn')).toBe('.fc2-rws-dec .fc2-disc-btn { width: 100%; min-height: 26px; }')
     expect(STYLES).not.toContain('fc2-rws-fold')
-    expect(rule('.fc2-rws-meta')).toContain('flex: none;')
   })
 
   test('merged units render inline in served order at any count; the header shows the served status and x/y, open or collapsed', () => {
@@ -311,59 +335,77 @@ describe('session watch rail', () => {
     // beta is open, gamma (done) is collapsed: both headers carry the toned status and the count.
     expect(['beta', 'gamma'].map(w => [get(section(tree, w), byAttr('data-action', 'toggle-ws')).props['aria-expanded'], normText(meta(tree, w)),
       get(meta(tree, w), hasCls('fc2-badge')).props['data-tone'], count(tree, w)?.node.props['aria-label']]))
-      .toEqual([['true', 'in_progress 0/4', 'info', '0 of 4 units done'], ['false', 'done 0/2', 'ok', '0 of 2 units done']])
+      .toEqual([['true', 'in_progress Units 0/4', 'info', '0 of 4 units done'], ['false', 'done Units 0/2', 'ok', '0 of 2 units done']])
     // The collapsed-only summary line is gone.
     expect(find(section(tree, 'gamma'), hasCls('fc2-rws-sum'))).toBeNull()
     fire(find(section(tree, 'gamma'), byAttr('data-action', 'toggle-ws')))
     tree = m.render()
-    expect([normText(meta(tree, 'gamma')), rows(section(tree, 'gamma'))]).toEqual(['done 0/2', ['m4', 'm5']])
+    expect([normText(meta(tree, 'gamma')), rows(section(tree, 'gamma'))]).toEqual(['done Units 0/2', ['m4', 'm5']])
   })
 
-  test('header badge: one decorative stock spinner left of the served label only while served in_progress, open or collapsed', () => {
+  test('status-line spinner: one decorative stock spinner for a collapsed workstream with served running work and no tone glyph; open, its children carry it', () => {
     const now = spyOn(performance, 'now').mockReturnValue(3_700)
+    const runningSteps = [{ phase: 'define', label: 'Define', status: 'running', card_count: 1, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0 },
+      { phase: 'design', label: 'Design', status: 'pending', card_count: 0, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0 }]
     const list = { ...WORKSTREAMS, workstreams: [
       ws('alpha', 'in_progress', [unit('a1', 'queued')], { status_label: 'In progress' }),
-      ws('beta', 'in_progress', [unit('b1', 'merged')], { status_label: 'In progress' }),
-      // Label and child activity never drive it: a running unit under `waiting`, an `In progress` label on `attention`.
+      ws('beta', 'in_progress', [unit('b1', 'running'), unit('b2', 'running')], { status_label: 'In progress', running_count: 2 }),
+      // Served running work drives it, never the label: a running unit under `waiting`; a running card alone; Define running.
       ws('gamma', 'waiting', [unit('g1', 'running')], { status_label: 'In progress', running_count: 1 }),
-      ws('delta', 'attention', [unit('d1', 'queued')], { status_label: 'In progress' }),
-      ws('eps', 'needs_you', [unit('e1', 'queued')]), ws('zeta', 'done', [unit('z1', 'merged')]),
+      ws('theta', 'in_progress', [unit('t1', 'gate_wait')], { running_count: 1 }),
+      ws('iota', 'in_progress', [], { planned_units: null, framing_steps: runningSteps }),
+      // A tone glyph wins over the spinner.
+      ws('delta', 'attention', [unit('d1', 'running')], { status_label: 'In progress', running_count: 1 }),
+      ws('eps', 'needs_you', [unit('e1', 'running')], { running_count: 1 }), ws('zeta', 'done', [unit('z1', 'merged')]),
     ] }
     const m = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: list }) })
     let tree = m.render()
     fire(segBtn(tree, 'all'))
     tree = m.render()
-    fire(find(section(tree, 'beta'), byAttr('data-action', 'toggle-ws')))
-    tree = m.render()
     const head = (w: string) => get(section(tree, w), hasCls('fc2-rws-head'))
-    const badge = (w: string) => get(head(w), hasCls('fc2-badge'))
-    expect(['alpha', 'beta'].map(w => get(section(tree, w), byAttr('data-action', 'toggle-ws')).props['aria-expanded'])).toEqual(['true', 'false'])
-    // Exactly one spinner, first in the badge (before the text); decorative, so the header reads only the label and count.
-    expect(['alpha', 'beta'].map(w => [findAll(head(w), byAttr('data-glyph', 'spinner')).length, normText(get(head(w), hasCls('fc2-rws-meta')))])).toEqual([[1, 'In progress 0/1'], [1, 'In progress 0/1']])
-    const spin = get(badge('alpha'), byAttr('data-glyph', 'spinner'))
-    expect([badge('alpha').props['data-tone'], spin.type, spin.props['className'], spin.props['role'], spin.props['aria-label'], spin.props['aria-hidden'], spin.props['style']])
+    const metaRow = (w: string) => get(section(tree, w), hasCls('fc2-rws-meta'))
+    const badge = (w: string) => get(metaRow(w), hasCls('fc2-badge'))
+    const spinners = (n: unknown) => findAll(n, byAttr('data-glyph', 'spinner')).length
+    const toggleWs = (w: string) => { fire(find(section(tree, w), byAttr('data-action', 'toggle-ws'))); tree = m.render() }
+    const all = ['alpha', 'beta', 'gamma', 'theta', 'iota', 'delta', 'eps']
+    // Open: no status-line spinner anywhere; beta's two running units each carry theirs in their header and
+    // on their spine's running step.
+    expect(all.map(w => [w, spinners(metaRow(w))])).toEqual(all.map(w => [w, 0]))
+    expect([spinners(section(tree, 'beta')), normText(metaRow('beta'))]).toEqual([4, 'In progress Units 0/2'])
+    for (const w of all) toggleWs(w)
+    expect(all.map(w => get(section(tree, w), byAttr('data-action', 'toggle-ws')).props['aria-expanded'])).toEqual(all.map(() => 'false'))
+    // Collapsed: one spinner replaces the unit spinners; the status and Units count stay.
+    expect([spinners(section(tree, 'beta')), normText(metaRow('beta'))]).toEqual([1, 'In progress Units 0/2'])
+    expect(all.map(w => [w, spinners(metaRow(w))])).toEqual([['alpha', 0], ['beta', 1], ['gamma', 1], ['theta', 1], ['iota', 1], ['delta', 0], ['eps', 0]])
+    expect(['delta', 'eps', 'zeta'].map(w => find(badge(w), n => n.type === 'svg')?.node.props['data-glyph'] ?? null)).toEqual(['x', 'dia', 'dot'])
+    const spin = get(badge('beta'), byAttr('data-glyph', 'spinner'))
+    expect([badge('beta').props['data-tone'], spin.type, spin.props['className'], spin.props['role'], spin.props['aria-label'], spin.props['aria-hidden'], spin.props['style']])
       .toEqual(['info', 'svg', 'fc2-g fc2-spin', undefined, undefined, 'true', { animationDelay: '-100ms' }])
-    expect(findAll(head('alpha'), byAttr('role', 'img'))).toEqual([])
-    // Badge order: spinner, then text; count and menu stay after the badge.
-    const meta = get(head('alpha'), hasCls('fc2-rws-meta'))
-    expect(normText(badge('alpha'))).toBe('In progress')
-    expect(findAll(meta, n => n.props['className'] === 'fc2-badge fc2-badge--sm' || n.props['className'] === 'fc2-rws-count').map(h => h.node.props['className'])).toEqual(['fc2-badge fc2-badge--sm', 'fc2-rws-count'])
-    expect(find(head('alpha'), byAttr('data-action', 'ws-menu'))).not.toBeNull()
-    // Every other served status keeps its badge as before: no spinner (gamma's running unit row keeps its own).
-    expect(['gamma', 'delta', 'eps', 'zeta'].map(w => find(badge(w), byAttr('data-glyph', 'spinner')))).toEqual([null, null, null, null])
-    expect(['gamma', 'delta', 'eps', 'zeta'].map(w => find(badge(w), n => n.type === 'svg')?.node.props['data-glyph'] ?? null)).toEqual([null, 'x', 'dia', 'dot'])
-    // Only a running title ellipsizes (real-browser geometry: tests/test_cli_and_tools.py), so only it carries the full title on hover.
-    expect(['alpha', 'gamma', 'zeta'].map(w => get(head(w), hasCls('fc2-rws-name')).props['title'])).toEqual(['WS alpha', undefined, undefined])
+    expect(findAll(metaRow('beta'), byAttr('role', 'img'))).toEqual([])
+    // The cap holds the title row (toggle, then menu) over the status row: glyph, text, then the count.
+    expect(find(head('beta'), hasCls('fc2-rws-meta'))).toBeNull()
+    expect(normText(badge('beta'))).toBe('In progress')
+    expect(findAll(metaRow('beta'), n => n.props['className'] === 'fc2-badge fc2-badge--sm' || n.props['className'] === 'fc2-rws-count').map(h => h.node.props['className'])).toEqual(['fc2-badge fc2-badge--sm', 'fc2-rws-count'])
+    expect(find(head('beta'), byAttr('data-action', 'ws-menu'))).not.toBeNull()
+    // No title ellipsizes now that the status sits under it (real-browser geometry: tests/test_cli_and_tools.py): no hover title.
+    expect(['alpha', 'gamma', 'zeta'].map(w => get(head(w), hasCls('fc2-rws-name')).props['title'])).toEqual([undefined, undefined, undefined])
     // Synchronized: a later render keeps the mount phase; the shared .fc2-spin rule owns pause and reduced motion.
     now.mockReturnValue(5_000)
     tree = m.render()
-    expect(get(badge('alpha'), byAttr('data-glyph', 'spinner')).props['style']).toEqual({ animationDelay: '-100ms' })
+    expect(get(badge('beta'), byAttr('data-glyph', 'spinner')).props['style']).toEqual({ animationDelay: '-100ms' })
     now.mockRestore()
+    // Reopened, the status line drops its spinner again and the running units carry theirs.
+    toggleWs('beta')
+    expect([spinners(metaRow('beta')), spinners(section(tree, 'beta'))]).toEqual([0, 4])
     const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
-    // Layout (rule shape only; the geometry runs in Chromium): the badge keeps its 20px height with its 4px glyph gap; the
-    // title shrinks while meta never does.
-    expect([rule('.fc2-badge'), rule('.fc2-g'), rule('.fc2-rws-title'), rule('.fc2-rws-meta')].map(r => [r.includes('height: 20px;'), r.includes('gap: 4px;'), r.includes('min-width: 0;'), r.includes('flex: none;')]))
-      .toEqual([[true, true, false, true], [false, false, false, true], [false, false, true, false], [false, false, false, true]])
+    // Layout (rule shape only; the geometry runs in Chromium): the shared badge keeps its 20px pill; in the status row it is
+    // a flat 12px word that may wrap, its glyph hangs in the gutter under the chevron, and Units x/y sits at the row's end.
+    expect([rule('.fc2-badge'), rule('.fc2-g'), rule('.fc2-rws-title'), rule('.fc2-rws-meta > .fc2-badge')].map(r => [r.includes('height: 20px;'), r.includes('gap: 4px;'), r.includes('min-width: 0;'), r.includes('flex: none;')]))
+      .toEqual([[true, true, false, true], [false, false, false, true], [false, false, true, false], [false, false, true, false]])
+    expect([rule('.fc2-rws-meta > .fc2-badge'), rule('.fc2-rws-count'), rule('.fc2-rws-meta > .fc2-badge > .fc2-g'), rule('.fc2-rws-meta')])
+      .toEqual([expect.stringContaining('border: 0; background: none; color: color-mix(in srgb, var(--fc2-tone) 40%, var(--fc2-fg-0)); font-size: inherit;'), expect.stringContaining('margin-left: auto;'),
+        '.fc2-rws-meta > .fc2-badge > .fc2-g { position: absolute; left: 7.5px; top: 2.5px; }', expect.stringContaining('position: relative;')])
+    expect(rule('.fc2-rws-meta')).toContain('font-size: var(--fc2-t12);')
   })
 
   test('x/y reads done_units over planned_units (else the served unit count) and is omitted when y is 0', () => {
@@ -376,7 +418,9 @@ describe('session watch rail', () => {
     const tree = m.render()
     const meta = (w: string) => get(section(tree, w), hasCls('fc2-rws-meta'))
     expect(['alpha', 'beta', 'gamma'].map(w => [normText(meta(w)), find(meta(w), hasCls('fc2-rws-count'))?.node.props['aria-label'] ?? null]))
-      .toEqual([['in_progress 1/5', '1 of 5 units done'], ['in_progress 2/3', '2 of 3 units done'], ['in_progress', null]])
+      .toEqual([['in_progress Units 1/5', '1 of 5 units done'], ['in_progress Units 2/3', '2 of 3 units done'], ['in_progress', null]])
+    // The numbers read at full strength after their quiet word.
+    expect(normText(get(get(meta('beta'), hasCls('fc2-rws-count')), n => n.type === 'b'))).toBe('2/3')
   })
 
   test('the overflow menu opens the workstream or archives it after an inline confirmation', async () => {
@@ -442,7 +486,7 @@ describe('session watch rail', () => {
     expect(m.posts().length).toBe(1)
     settle({ ok: true, archived: true })
     await tick()
-    fire(at('ws-menu'))
+    // The reopened menu stays open: a settling request closes only the confirmation that started it.
     const done = must(at('ws-archive'), 'archive item').node
     expect([normText(done), done.props['disabled'], m.posts().length]).toEqual(['Archive', false, 1])
   })
@@ -455,8 +499,8 @@ describe('session watch rail', () => {
     fire(at('ws-menu'))
     fire(at('ws-archive'))
     fire(at('confirm-archive'))
-    // A background refresh moves alpha to waiting: the Active filter drops its row, unmounting its menu.
-    answers[`workstreams/session/${S}`] = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream === 'alpha' ? { ...w, status: 'waiting' } : w)) }
+    // A background refresh moves alpha to done: the Active filter drops its row, unmounting its menu.
+    answers[`workstreams/session/${S}`] = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream === 'alpha' ? { ...w, status: 'done' } : w)) }
     expect(wsIds(m.render())).toEqual(['beta'])
     fire(segBtn(m.render(), 'all'))
     fire(at('ws-menu'))
@@ -486,7 +530,7 @@ describe('session watch rail', () => {
     const keys = env.queries.map(q => (q.key as QueryKey).slice(2).join('/'))
     expect(keys).toEqual(expect.arrayContaining(['status', `workstreams/session/${S}`, `inbox/session/${S}`, 'meta/taxonomy']))
     expect([wsIds(tree), find(tree, byAttr('data-state', 'unsupported'))]).toEqual([['alpha', 'beta'], null])
-    expect([normText(segBtn(tree, 'global').node), normText(segBtn(tree, 'session').node)]).toEqual(['All', 'This chat 2'])
+    expect([normText(segBtn(tree, 'global').node), normText(segBtn(tree, 'session').node)]).toEqual(['All chats', 'This chat 2'])
   })
 
   test('a rail read refused with 404 / 405 is the capability notice; a 5xx or network error never is', () => {
@@ -596,7 +640,7 @@ describe('sidebar cockpit', () => {
     }
   })
 
-  test('more than 3 fold behind N more (in place); V1 expands the served sentence, context and Open in Work ↗', () => {
+  test('more than 3 fold behind N more (in place); V1 expands the served sentence, context and Action in dashboard ↗', () => {
     const m = mountRail({ width: 320, answers: cockpit() })
     let tree = m.render()
     expect(ids(tree)).toEqual(['land:1', 'design:a', 'reply:1'])
@@ -605,12 +649,14 @@ describe('sidebar cockpit', () => {
     fire(find(tree, byAttr('data-action', 'fold-needs')))
     tree = m.render()
     expect([ids(tree), normText(get(tree, byAttr('data-action', 'fold-needs')))]).toEqual([['land:1', 'design:a', 'reply:1', 'pub:1', 'land:5'], 'Show fewer'])
-    // Expanding an item opens its body in place: the served sentence and context, the chips and the one ↗.
+    // Closed, an older backend's blocked card reads its title and served sentence; expanding it opens its intervention
+    // card in place (its notice, sentence, draft and message start; the head keeps the title), then the one ↗.
+    expect(normText(get(stackItem(tree, 'reply:1'), byAttr('data-action', 'toggle-item')))).toBe('Pick a key store s')
     fire(find(stackItem(tree, 'reply:1'), byAttr('data-action', 'toggle-item')))
     tree = m.render()
     const reply = stackItem(tree, 'reply:1')
-    expect(get(reply, byAttr('data-action', 'toggle-item')).props['aria-expanded']).toBe('true')
-    expect(normText(get(reply, hasCls('fc2-item-body')))).toMatch(/^s Which store holds the keys\? reply_blocked acme \d+d ago Show unit Open in Work ↗$/)
+    expect([get(reply, byAttr('data-action', 'toggle-item')).props['aria-expanded'], normText(get(reply, byAttr('data-action', 'toggle-item')))]).toEqual(['true', 'Pick a key store'])
+    expect(normText(get(reply, hasCls('fc2-item-body')))).toMatch(/^Message · acme · \d+d ago This Factonio backend does not serve decision details\. Update Factonio, then reload Hermes\. Below is what it did serve\. s Draft a reply Puts this draft in the chat composer\. Nothing is sent or changed until you send it\. Worker message Which store holds the keys\? Technical details Show unit Action in dashboard ↗$/)
     expect(get(reply, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&item=reply%3A1')
     expect(env.navigations).toEqual([])
     fire(find(reply, n => n.type === 'a'))
@@ -663,19 +709,81 @@ describe('sidebar cockpit', () => {
     expect(env.navigations).toEqual([])
   })
 
-  test('Reply in chat prefills and focuses the composer beside the sidebar; the chat never moves', async () => {
+  test('a blocked card\'s draft sits in the opened item (never the closed row): it prefills and focuses the composer; nothing is sent, the chat never moves', async () => {
     const drafts: unknown[] = []
     const focused: unknown[] = []
     const restore = patchHost({ composer: { insertText: (_s: unknown, text: string) => { drafts.push(text); return true }, focus: (s: unknown) => { focused.push(s) } } })
     try {
       const m = mountRail({ width: 320, answers: cockpit() })
-      const btn = get(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'reply-in-chat'))
-      expect([normText(btn), btn.props['aria-label'], btn.props['className']]).toEqual(['Reply in chat', 'Reply in chat: Pick a key store', 'fc2-btn fc2-btn--sm'])
-      fire(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'reply-in-chat')))
+      expect(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'draft-response'))).toBeNull()
+      fire(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'toggle-item')))
+      const btn = get(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'draft-response'))
+      expect([normText(btn), btn.props['aria-label'], btn.props['className']]).toEqual(['Draft a reply', 'Draft a reply: Pick a key store', 'fc2-btn fc2-btn--sm'])
+      expect(normText(stackItem(m.render(), 'reply:1'))).not.toContain('Reply in chat')
+      fire(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'draft-response')))
       await settle()
-      expect([drafts, focused, env.navigations]).toEqual([['Re: Factonio card t_77 (Pick a key store)\n> Which store holds the keys?\n\nMy answer: '], [null], []])
-      expect(normText(get(stackItem(m.render(), 'reply:1'), byAttr('role', 'status')))).toBe('Reply started in the chat composer. Finish it there and send it.')
+      expect([drafts, focused, env.navigations, m.posts()]).toEqual([['Re: Factonio card t_77 (Pick a key store)\n\nMy reply: '], [null], [], []])
+      expect(normText(get(stackItem(m.render(), 'reply:1'), n => n.props['data-placed'] !== undefined))).toBe('In the chat composer. Not sent.')
     } finally { restore() }
+  })
+
+  test('an opened decision shows its full brief before its drafts at 320 and 260 px, with one detail read; closed, none', async () => {
+    const opt = (id: string, label: string, consequence: string, recommended = false) => ({ id, label, consequence, recommended })
+    const options = [opt('one', 'Restart at 1x only', 'One contract per run.'), opt('two', 'Restart at 1x and 2x', 'Two contracts per run.', true), opt('all', 'Restart and rebuild', 'The gate fails until rebuild is faster.')]
+    const intervention = { type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which cold cases must stay under 2 seconds?', why: 'The journey contract gates only the cases it names.',
+      who_can_act: 'The Repository owner.', options, recommendation: { option_id: 'two', why: 'It covers the cases people meet most.' }, condition: null, parked: null, replies_since: 0, message_clipped: false,
+      responses: options.map(o => ({ id: o.id, label: `Draft answer: ${o.label}`, effect: 'Puts this draft in the chat composer.', draft: `Decision: ${o.label}` })) }
+    const decision = item('dec:1', 'reply_blocked', true, { title: 'Define: cold budget', card_id: 't_88', intervention })
+    const answers = sessionAnswers({ status: status(ATT(1), [...CAPS, 'v2_interventions']), [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [decision] } })
+    const reads = () => [...new Set(env.queries.filter(q => q.key[3] === 'item' && q.enabled).map(q => JSON.stringify(q.key)))]
+    for (const width of [320, 260]) {
+      const m = mountRail({ width, answers })
+      const closed = find(stackItem(m.render(), 'dec:1'), byAttr('data-action', 'draft-response'))
+      expect([reads(), closed]).toEqual([[], null])
+      // Closed, the head is the question in full and what can be read before opening (the recommended option).
+      expect(normText(get(stackItem(m.render(), 'dec:1'), byAttr('data-action', 'toggle-item')))).toBe(`${intervention.headline} decision · Recommended: Restart at 1x and 2x`)
+      fire(find(stackItem(m.render(), 'dec:1'), byAttr('data-action', 'toggle-item')))
+      // Opened, the head keeps the question alone (the card never repeats it); the card's meta names the item.
+      expect([normText(get(stackItem(m.render(), 'dec:1'), byAttr('data-action', 'toggle-item'))), find(stackItem(m.render(), 'dec:1'), hasCls('fc2-iv-headline'))]).toEqual([intervention.headline, null])
+      const body = normText(stackItem(m.render(), 'dec:1'))
+      const at = [intervention.headline, 'Define: cold budget', intervention.why, intervention.recommendation.why, ...options.map(o => o.consequence), 'Draft answer:'].map(t => body.indexOf(t))
+      expect([at.every(i => i >= 0), at.every((i, k) => k === 0 || i > (at[k - 1] ?? 0))]).toEqual([true, true])
+      expect(findAll(stackItem(m.render(), 'dec:1'), byAttr('data-action', 'draft-response')).length).toBe(3)
+      expect(reads()).toEqual([JSON.stringify(['factonio', 'v2', 'inbox', 'item', 'dec:1', '', ''])])
+      m.rests.length = 0
+      await env.queries.find(q => q.key[3] === 'item')?.fn?.({} as never)
+      expect(m.rests.map(r => r.path)).toEqual(['/v2/inbox/dec%3A1'])
+      m.unmount()
+    }
+  })
+
+  test('each served action renders exactly once, on its row, whether the item is closed or opened (rail and page items)', () => {
+    const RECHECK = { ...LAND, kind: 'recheck_blocker', label: 'Check again', consequence_label: 'Reads git status. Changes nothing.', endpoint: '/v2/recheck', pins: {}, confirmation: 'none', accepts_idempotency_key: false }
+    const intervention = { type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Pick one', why: 'w', who_can_act: 'The owner.', options: [], recommendation: null,
+      condition: null, parked: null, replies_since: 0, message_clipped: false, responses: [] }
+    const dec = item('dec:2', 'reply_blocked', true, { title: 'Decide', card_id: 't_89', intervention, actions: [RECHECK, APPROVE] })
+    const inbox = { ...COCKPIT_INBOX, items: [dec, ...COCKPIT_INBOX.items.filter(i => i.needs_you).slice(0, 2)] }
+    const answers = cockpit({ status: status(ATT(3), [...CAPS, 'v2_interventions']), [`inbox/session/${S}`]: inbox })
+    const counts = (n: unknown, it: { actions: readonly Rec[] }) => it.actions.map(a => findAll(n, n2 => hasCls('fc2-act')(n2) && n2.props['data-kind'] === a['kind']).length)
+    const m = mountRail({ width: 320, answers })
+    for (const it of inbox.items) {
+      expect([it.id, counts(stackItem(m.render(), it.id), it)]).toEqual([it.id, it.actions.map(() => 1)])
+      fire(find(stackItem(m.render(), it.id), byAttr('data-action', 'toggle-item')))
+      const open = stackItem(m.render(), it.id)
+      expect([it.id, open.props['data-open'], counts(open, it)]).toEqual([it.id, 'true', it.actions.map(() => 1)])
+    }
+    m.unmount()
+    // The page item applies the same rule: its opened card offers none of the row's served actions.
+    serve(answers)
+    const hooks = new Hooks()
+    env.hooks = hooks
+    env.client = makeClient()
+    const ctx = { rest: () => Promise.resolve({}), onDispose: () => undefined, storage: makeStorage() } as unknown as PluginContext
+    for (const open of [false, true]) {
+      const tree = expand({ type: InboxItem, props: { ctx, item: dec, open, onToggle: () => undefined, taxonomy: TAXONOMY }, key: null })
+      expect([open, counts(tree, dec), find(tree, hasCls('fc2-item-body')) !== null]).toEqual([open, [1, 1], open])
+    }
+    hooks.unmount()
   })
 
   test('Being handled · N is a closed disclosure under the stack: served sentence per item, no action control', () => {
@@ -953,7 +1061,7 @@ describe('sidebar cockpit', () => {
     const quiet = () => get(m.render(), n => hasCls('fc2-handled')(n) && n.props['data-lane'] === 'maintenance')
     expect([find(tree, byAttr('data-note', 'needs')), find(tree, hasCls('fc2-needs')), findAll(tree, byAttr('data-tone', 'warn')).length, findAll(tree, hasCls('fc2-hold')).length]).toEqual([null, null, 0, 0])
     expect(normText(tree)).not.toContain('Nothing needs you')
-    expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label']])).toEqual([['This chat', undefined], ['All', undefined]])
+    expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label']])).toEqual([['This chat', undefined], ['All chats', undefined]])
     // The workstreams start right under the quiet lanes: no calm line and no section bar between.
     const list = get(tree, hasCls('fc2-rail-list'))
     expect(findAll(list, n => typeof n.props['data-note'] === 'string' && n.type !== 'li').map(h => h.node.props['data-note']).slice(0, 2)).toEqual(['handled', 'maintenance'])
@@ -964,33 +1072,26 @@ describe('sidebar cockpit', () => {
     const row = () => get(quiet(), byAttr('data-id', 'rej:0'))
     expect([row().props['data-lane'], normText(row()), findAll(quiet(), byAttr('data-glyph', 'dash')).length, findAll(quiet(), hasCls('fc2-item-act')), findAll(quiet(), hasCls('fc2-act'))])
       .toEqual(['maintenance', 'Merged 0 Change #300 was merged on the forge without a countersign.', 5, [], []])
-    // Opened: its chips and its gate in Work (where its actions live); never an action control in the sidebar.
+    // Opened: its intervention card (kind · repository · age, its lane reason) and its gate in Work (where its actions
+    // live); never an action control or a draft in the sidebar.
     fire(find(row(), byAttr('data-action', 'toggle-item')))
     tree = m.render()
-    expect([link(row(), 'Open in Work').props['href'], find(row(), byAttr('data-action', 'show-unit')), findAll(row(), hasCls('fc2-chip')).length, findAll(tree, hasCls('fc2-act')), env.navigations]).toEqual(['/factonio?tab=work&item=rej%3A0', null, 2, [], []])
+    expect([link(row(), 'Action in dashboard').props['href'], find(row(), byAttr('data-action', 'show-unit')), findAll(tree, hasCls('fc2-act')), findAll(tree, byAttr('data-action', 'draft-response')), env.navigations]).toEqual(['/factonio?tab=work&item=rej%3A0', null, [], [], []])
+    expect([normText(get(row(), byAttr('data-action', 'toggle-item'))), normText(get(row(), hasCls('fc2-iv-meta'))), normText(get(row(), hasCls('fc2-lane-reason')))])
+      .toEqual(['Merged 0', expect.stringMatching(/^review_rejection · acme · \d+d ago$/), 'Change #300 was merged on the forge without a countersign.'])
     // An older gateway (no lane): the stack and Being handled only, no Maintenance block.
     expect(find(mountRail({ width: 320, answers: cockpit() }).render(), n => n.props['data-note'] === 'maintenance')).toBeNull()
   })
 
-  test('blocking: one hold control in the whole sidebar at 320 and 560 px; the open unit points at its stack item, Jump to action reveals it', async () => {
+  test('blocking: one hold control in the whole sidebar at 320 and 560 px; the open unit has no pointer row to its stack item', () => {
     for (const width of [320, 560]) {
-      const storage = makeStorage()
-      const m = mountRail({ width, storage, answers: cockpit() })
+      const m = mountRail({ width, answers: cockpit() })
       m.render()
       toggleUnit(m, 'pr:1')
       const tree = m.render()
-      const pointer = get(section(tree, 'alpha'), hasCls('fc2-u-pointer'))
-      expect([width, findAll(tree, hasCls('fc2-hold')).map(h => h.node.props['aria-label']), normText(pointer), get(pointer, byAttr('data-action', 'jump-to-need')).props['aria-label']])
-        .toEqual([width, ['Land #41: Item land:1'], 'In Needs you above · Jump to action', 'Jump to Land #41 in Needs you'])
-      // `Jump to action` reveals the stack item in this scope and focuses its hold; nothing navigates.
-      const reveals: unknown[] = []
-      const restore = patchHost({ revealPane: (id: unknown) => { reveals.push(id) } })
-      try { fire(find(pointer, byAttr('data-action', 'jump-to-need'))) } finally { restore() }
-      expect([reveals, storage.data['rail.focus'], env.navigations]).toEqual([['factonio:pane'], { itemId: 'land:1', scope: 'session', at: expect.any(Number) }, []])
-      m.render()
-      m.render()
-      await settle()
-      expect(m.focusLog.at(-1)).toBe('Land #41: Item land:1')
+      const alpha = section(tree, 'alpha')
+      expect([width, findAll(tree, hasCls('fc2-hold')).map(h => h.node.props['aria-label']), find(alpha, hasCls('fc2-u-pointer')), find(alpha, byAttr('data-action', 'jump-to-need')), normText(alpha).includes('Needs you above')])
+        .toEqual([width, ['Land #41: Item land:1'], null, null, false])
       m.unmount()
     }
   })
@@ -1007,8 +1108,143 @@ describe('sidebar cockpit', () => {
     fire(segBtn(m.render(), 'session'))
     const tree = m.render()
     expect(env.navigations).toEqual([])
-    const anchors = findAll(tree, n => n.type === 'a').map(h => normText(h.node))
-    expect(anchors.length).toBeGreaterThan(5)
-    expect(anchors.filter(t => !t.endsWith('↗'))).toEqual([])
+    // Text links end in ↗; a dashboard icon is a named open-in-box arrow instead (the name is its tooltip).
+    const anchors = findAll(tree, n => n.type === 'a').map(h => h.node)
+    const icon = (n: HostNode) => n.props['data-action'] === 'open-dashboard'
+    expect([anchors.filter(n => !icon(n)).length > 4, anchors.filter(icon).length > 5, anchors.filter(n => (icon(n) ? !/^Open .+ in dashboard$/u.test(String(n.props['title'])) || n.props['title'] !== n.props['aria-label'] || find(n, hasCls('fc2-dash-svg')) === null : !normText(n).endsWith('↗')))]).toEqual([true, true, []])
+  })
+})
+
+const IV_TAXONOMY = { ...TAXONOMY, intervention_types: [{ code: 'decision', label: 'Decision' }, { code: 'blocker', label: 'Blocker' }, { code: 'message', label: 'Message' }] }
+const iv = (o: Rec = {}) => ({ type: 'message', provenance: 'legacy', unavailable_reason: null, headline: null, why: null, who_can_act: 'The Repository owner.', options: [],
+  recommendation: null, condition: null, parked: null, replies_since: 0, message_clipped: false, request_key: 'rk', responses: [], ...o })
+const cond = (check: string, o: Rec = {}) => ({ code: 'role_drift', reported_ms: Date.now() - 5 * 60_000, check, checked_ms: check === 'not_checked' ? null : Date.now(), repo: 'acme', facts: ['AGENTS.md'], facts_withheld: 0, ...o })
+const blocker = (o: Rec = {}) => iv({ type: 'blocker', provenance: 'structured', headline: 'Role drift stopped this card', why: 'Files outside the Unit were modified.', ...o })
+const DECISION_IV = iv({ type: 'decision', provenance: 'structured', headline: 'Which cold cases must stay under 2 seconds, at 1x and 2x scale, for every journey the owner named in the contract?',
+  why: 'w', options: [{ id: 'a', label: 'Restart only', consequence: 'c', recommended: true }, { id: 'b', label: 'Rebuild', consequence: 'd', recommended: false }], recommendation: { option_id: 'a', why: 'r' } })
+const ROWS: readonly (readonly [string, Rec, string])[] = [
+  ['dec', DECISION_IV, `${String(DECISION_IV['headline'])} Decision · Recommended: Restart only`],
+  ['rep', blocker({ condition: cond('not_checked') }), 'Role drift stopped this card Blocker · Reported 5m ago, not checked since'],
+  ['pre', blocker({ condition: cond('present'), parked: { code: 'block_loop', recurrences: 3, limit: 3 }, replies_since: 2 }), 'Role drift stopped this card Blocker · Still present · 2 comments since this was raised · Parked after 3 blocks'],
+  ['clr', blocker({ condition: cond('cleared') }), 'Role drift stopped this card Blocker · Cleared, report out of date'],
+  ['una', blocker({ condition: cond('unavailable') }), 'Role drift stopped this card Blocker · The checkout could not be read'],
+  // No registered Repository: nothing was or can be checked, so it reads as reported.
+  ['nor', blocker({ condition: cond('present', { repo: null }) }), 'Role drift stopped this card Blocker · Reported 5m ago, not checked since'],
+  ['msg', iv({ replies_since: 1 }), 'Item msg Message · 1 comment since this was raised'],
+  // An unknown open-enum value presents the card as a message: the title, no recommendation, no parked.
+  ['unk', iv({ type: 'survey', headline: 'Never shown', parked: { code: 'block_loop', recurrences: 2, limit: null } }), 'Item unk Message'],
+  ['bidi', iv({ type: 'decision', provenance: 'structured', headline: 'Ship \u202eit?' }), 'Ship U+202E it? Decision'],
+]
+
+describe('sidebar intervention rows', () => {
+  const reads = () => [...new Set(env.queries.filter(q => q.key[3] === 'item' && q.enabled).map(q => String(q.key[4])))]
+  const head = (tree: unknown, id: string) => normText(get(stackItem(tree, id), byAttr('data-action', 'toggle-item')))
+  const blocked = ROWS.map(([id, intervention]) => item(id, 'reply_blocked', true, { title: `Item ${id}`, card_id: `t_${id}`, intervention }))
+  const quiet = [{ ...item('hdl', 'land_change', false, { intervention: iv({ type: 'gate', provenance: 'projected', headline: 'Land #12 once CI is green' }) }), lane: 'handled', lane_reason: null },
+    { ...item('mnt', 'review_rejection', false, { intervention: iv({ type: 'gate', provenance: 'projected', headline: 'Countersign the merged #9' }) }), lane: 'maintenance', lane_reason: 'Merged without a countersign.' }]
+  const answers = (items: Rec[]) => sessionAnswers({ status: status(ATT(items.length), [...CAPS, 'v2_interventions']), 'meta/taxonomy': IV_TAXONOMY, [`inbox/session/${S}`]: { ...SESSION_INBOX, items } })
+
+  test('closed rows at 560, 320 and 260 px: the headline in full, then what can be read before opening; nothing reads a detail until a row opens', () => {
+    for (const width of [560, 320, 260]) {
+      const m = mountRail({ width, answers: answers([...blocked, ...quiet]) })
+      fire(find(m.render(), byAttr('data-action', 'fold-needs')))
+      for (const disc of findAll(m.render(), n => hasCls('fc2-disc-btn')(n) && n.props['aria-controls'] !== undefined && String(n.props['aria-controls']).endsWith('-list'))) fire(disc)
+      const tree = m.render()
+      expect(ROWS.map(([id]) => [id, head(tree, id)])).toEqual(ROWS.map(([id, , text]) => [id, text]))
+      // The question is never cut: the full served headline, wrapping; a hidden character shows as its marker.
+      expect(find(get(stackItem(tree, 'bidi'), hasCls('fc2-item-title')), byAttr('data-mark', 'U+202E'))).not.toBeNull()
+      // A blocker never reads as a reply; drafts sit only in an opened card; no filled button anywhere in the rail.
+      for (const [id] of ROWS.filter(([, v]) => v['type'] === 'blocker')) expect(head(tree, id)).not.toMatch(/repl/i)
+      expect([findAll(tree, byAttr('data-action', 'draft-response')).length, findAll(tree, hasCls('fc2-btn--pri')).length]).toEqual([0, 0])
+      // Being handled and Maintenance rows: their headline and served lane wording.
+      expect(['hdl', 'mnt'].map(id => normText(get(get(tree, n => n.type === 'li' && n.props['data-id'] === id), byAttr('data-action', 'toggle-item')))))
+        .toEqual(['Land #12 once CI is green s', 'Countersign the merged #9 Merged without a countersign.'])
+      expect(reads()).toEqual([])
+      m.unmount()
+    }
+  })
+
+  test('opening a row reads its detail once; an opened blocker reads its condition, never reply wording; any lane opens the shared card', async () => {
+    const m = mountRail({ width: 320, answers: answers([...blocked.slice(1, 3), ...quiet]) })
+    fire(find(stackItem(m.render(), 'pre'), byAttr('data-action', 'toggle-item')))
+    let row = stackItem(m.render(), 'pre')
+    expect([reads(), head(m.render(), 'pre'), find(row, hasCls('fc2-iv')) !== null]).toEqual([['pre'], 'Role drift stopped this card', true])
+    expect(normText(get(row, hasCls('fc2-iv-lead')))).toBe('2 comments since this was raised Parked after 3 blocks')
+    expect(normText(row)).not.toMatch(/repl/i)
+    m.render()
+    expect(reads()).toEqual(['pre'])
+    for (const disc of findAll(m.render(), n => hasCls('fc2-disc-btn')(n) && String(n.props['aria-controls'] ?? '').endsWith('-list'))) fire(disc)
+    fire(find(get(m.render(), n => n.type === 'li' && n.props['data-id'] === 'mnt'), byAttr('data-action', 'toggle-item')))
+    row = get(m.render(), n => n.type === 'li' && n.props['data-id'] === 'mnt')
+    expect([reads(), find(row, hasCls('fc2-iv')) !== null, findAll(row, byAttr('data-action', 'draft-response')).length]).toEqual([['pre', 'mnt'], true, 0])
+    m.unmount()
+  })
+
+  const RECHECK = { ...LAND, kind: 'recheck_blocker', label: 'Check again', consequence_label: 'Reads git status. Changes nothing.', endpoint: '/v2/inbox/rep/recheck', pins: {}, confirmation: 'none', accepts_idempotency_key: false }
+  const lane = (id: string) => (tree: unknown) => get(tree, n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
+  const rowActs = (row: HostNode) => findAll(row, hasCls('fc2-item-main')).flatMap(h => findAll(h.node, hasCls('fc2-item-act')))
+
+  test('an opened blocker\'s served action sits in its card after the brief, before the disclosures; its closed row keeps it; never filled (560, 320, 260 px)', () => {
+    const rep = { ...item('rep', 'reply_blocked', true, { title: 'Item rep', card_id: 't_rep', actions: [RECHECK], intervention: ROWS[1]?.[1] }) }
+    for (const width of [560, 320, 260]) {
+      const m = mountRail({ width, answers: answers([rep]) })
+      const row = () => lane('rep')(m.render())
+      expect([width, rowActs(row()).map(h => normText(h.node)), find(row(), hasCls('fc2-iv'))]).toEqual([width, ['Check again'], null])
+      fire(find(row(), byAttr('data-action', 'toggle-item')))
+      const text = normText(get(row(), hasCls('fc2-iv')))
+      const at = ['Reported', 'Why it matters', 'Who can act', 'Check again', 'Reads git status. Changes nothing.', 'Technical details'].map(t => text.indexOf(t))
+      expect([width, rowActs(row()), at.every((i, k) => i >= 0 && (k === 0 || i > (at[k - 1] ?? 0)))]).toEqual([width, [], true])
+      const acts = get(get(row(), hasCls('fc2-iv')), byAttr('data-part', 'actions'))
+      expect([acts.props['data-emphasis'], findAll(row(), hasCls('fc2-btn--pri')).length, findAll(row(), byAttr('data-action', 'run')).length]).toEqual([undefined, 0, 1])
+      fire(find(row(), byAttr('data-action', 'toggle-item')))
+      expect([width, rowActs(row()).map(h => normText(h.node))]).toEqual([width, ['Check again']])
+      m.unmount()
+    }
+  })
+
+  test('an opened card in any lane stays open through a list refresh, a settled detail, a list reload, a lane move and a remount; Being handled reads who can act, never an action (560, 320, 260 px)', async () => {
+    const hdl = quiet[0] as Rec
+    const items = [blocked[2] as Rec, ...quiet]
+    const detail = (it: Rec) => ({ item: it, message: null, attempts: [], evidence: [], runs: [], meta: {}, version: 'v', comments: [], comments_total: 0, prior: [], prior_total: 0, prior_next: null, request_key: 'rk' })
+    const settled = Object.fromEntries(items.map(it => [`inbox/item/${String(it['id'])}//`, detail(it)]))
+    const open = (m: Mounted) => ['pre', 'hdl', 'mnt'].map(id => lane(id)(m.render()).props['data-open'])
+    for (const width of [560, 320, 260]) {
+      const storage = makeStorage()
+      const m = mountRail({ width, storage, answers: answers(items) })
+      for (const disc of findAll(m.render(), n => hasCls('fc2-disc-btn')(n) && String(n.props['aria-controls'] ?? '').endsWith('-list'))) fire(disc)
+      for (const id of ['pre', 'hdl', 'mnt']) fire(find(lane(id)(m.render()), byAttr('data-action', 'toggle-item')))
+      expect([width, open(m), reads()]).toEqual([width, ['true', 'true', 'true'], ['pre', 'hdl', 'mnt']])
+      serve(answers(items.map(it => ({ ...it }))))
+      m.render()
+      serve({ ...answers(items), ...settled })
+      m.render()
+      await settle()
+      const row = lane('hdl')(m.render())
+      expect([width, open(m), get(row, hasCls('fc2-iv')).props['data-read'], normText(get(row, byAttr('data-sec', 'Who can act'))), findAll(row, hasCls('fc2-act')), findAll(row, byAttr('data-action', 'draft-response'))])
+        .toEqual([width, ['true', 'true', 'true'], 'settled', 'Who can act The Repository owner.', [], []])
+      // The list reloads from empty (a host that drops cached data): the cockpit remounts, the cards stay open.
+      serve({ ...answers(items), [`inbox/session/${S}`]: undefined })
+      m.render()
+      serve({ ...answers(items), ...settled })
+      expect([width, open(m)]).toEqual([width, ['true', 'true', 'true']])
+      // A card that moves lane (Being handled now needs you) stays open.
+      serve({ ...answers([...items, { ...hdl, id: 'mv', lane: 'needs_you', needs_you: true }]), ...settled })
+      fire(find(lane('mv')(m.render()), byAttr('data-action', 'toggle-item')))
+      serve({ ...answers([...items, { ...hdl, id: 'mv', lane: 'handled', needs_you: false }]), ...settled })
+      expect([width, lane('mv')(m.render()).props['data-open']]).toEqual([width, 'true'])
+      m.unmount()
+      const again = mountRail({ width, storage, answers: { ...answers(items), ...settled } })
+      expect([width, open(again)]).toEqual([width, ['true', 'true', 'true']])
+      again.unmount()
+    }
+  })
+
+  test('styles: a rail row\'s headline and summary wrap in full (no clamp, ellipsis or nowrap); an open row is one tinted block', () => {
+    const rules = STYLES.split('\n').filter(l => /\.fc2-item(?:\[[^\]]*\])*[^{]*\.fc2-item-(?:title|sub|text)\b/.test(l) || /^\.fc2-item-(?:title|sub|text)\b/.test(l))
+    expect(rules.length).toBeGreaterThan(0)
+    for (const r of rules) expect([r, /line-clamp|ellipsis|nowrap|overflow: hidden/.test(r)]).toEqual([r, false])
+    expect(STYLES).toContain('.fc2-item[data-variant="rail"] :is(.fc2-item-title, .fc2-item-sub, .fc2-item-context, .fc2-help, .fc2-err) { overflow-wrap: anywhere; }')
+    expect(STYLES).toContain('.fc2-item[data-variant="rail"][data-open="true"] {')
+    expect(STYLES).toContain('.fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }')
   })
 })

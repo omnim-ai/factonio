@@ -17,6 +17,15 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
     _fcntl = None  # type: ignore[assignment]
 
 from ...foundation.store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
+from ...foundation.store_kanban import BoardUnavailable, mark_spawn_lock_held
+from ...foundation.store_kanban import (  # re-exports for the Decision Trail, which sits on config, not on the board
+    KANBAN_WORKSTREAM_COLUMN as KANBAN_WORKSTREAM_COLUMN,
+    StoreProblem as StoreProblem,
+    open_kanban_ro as open_kanban_ro,
+    resolve_kanban_db_path as resolve_kanban_db_path,
+    sqlite_problem as sqlite_problem,
+    store_health as store_health,
+)
 from ...foundation.store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
 from ...foundation.store_kanban import normalize_reasoning_effort as normalize_reasoning_effort  # re-export
 from ...foundation.validators import compact_host_resources, is_local_only_entry, normalize_repo, validate_host_resources
@@ -85,6 +94,7 @@ from .settings import (
     design_dir_path as design_dir_path,
     holdout_dir_path as holdout_dir_path,
     investigation_report_path as investigation_report_path,
+    load_yaml_text,
     read_plugin_settings_strict as read_plugin_settings_strict,
     registered_entry,
     repos_store_file,
@@ -248,19 +258,28 @@ def kanban_spawn_lock(kanban_db: Path) -> Iterator[None]:
     """Serialize guarded card spawns on one board across threads and processes (not re-entrant).
 
     An in-process lock per board plus an exclusive ``fcntl.flock`` on the sibling
-    ``<kanban.db>.factonio-spawn.lock``; never creates or opens ``kanban.db`` itself.
+    ``<kanban.db>.factonio-spawn.lock``; never creates or opens ``kanban.db`` itself. While held, the board is marked
+    for this thread: `store_kanban.create_workstream_task` creates a Card only then. A lock file that cannot be opened
+    or locked is `BoardUnavailable` (``state_unknown``).
     """
     lock_path = kanban_db.with_name(kanban_db.name + ".factonio-spawn.lock")
     key = str(lock_path)
     with _SPAWN_THREAD_LOCKS_GUARD:
         thread_lock = _SPAWN_THREAD_LOCKS.setdefault(key, threading.Lock())
     with thread_lock:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(key, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(key, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as exc:  # state_unknown: Factonio cannot serialize its Card creation on this board
+            raise BoardUnavailable(f"the board's spawn lock {lock_path.name} is unreadable ({exc})") from None
         try:
             if _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_EX)
-            yield
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise BoardUnavailable(f"the board's spawn lock {lock_path.name} is unreadable ({exc})") from None
+            with mark_spawn_lock_held(kanban_db):
+                yield
         finally:
             os.close(fd)  # closing the only descriptor releases the flock
 
@@ -406,8 +425,6 @@ def registered_repo_for_path(path: str | os.PathLike[str]) -> Optional[dict[str,
 
 def _profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str]:
     """Read (provider, model) from a named profile's config.yaml, falling back to root."""
-    from hermes_yaml import safe_load
-
     candidates = [
         get_root_hermes_home_path() / "profiles" / profile_name / "config.yaml",
         get_root_hermes_home_path() / "config.yaml",
@@ -416,7 +433,7 @@ def _profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str
         if not path.is_file():
             continue
         try:
-            data = safe_load(path.read_text(encoding="utf-8")) or {}
+            data = load_yaml_text(path, path.read_text(encoding="utf-8")) or {}
             model_cfg = data.get("model") if isinstance(data, dict) else None
             if isinstance(model_cfg, dict):
                 provider = str(model_cfg.get("provider") or "").strip()

@@ -12,7 +12,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..foundation.sqlite_store import has_table
 from ..foundation.vocabulary import canonical_or_legacy
 from .store import (
     DEFAULT_LIMIT,
@@ -178,7 +177,8 @@ def record_metric_snapshot(
 
     ``metrics`` is a `compute_metrics` result (stored whole in ``payload_json.metrics``);
     ``extra`` is free-form trigger context (``payload_json.extra``). ``ts`` (ISO-8601) defaults
-    to now. Raises ``ValueError`` for non-mapping input or an invalid ``ts``.
+    to now. Raises ``ValueError`` for non-mapping input or an invalid ``ts``. A Workstream's snapshot appends only to an
+    existing `trail.db` (`log_decision`); one with no Workstream creates a missing store.
     """
     if metrics is not None and not isinstance(metrics, Mapping):
         raise ValueError("metrics must be a mapping (a compute_metrics result)")
@@ -207,7 +207,7 @@ def record_metric_snapshot(
     marks = ", ".join("?" for _ in SNAPSHOT_COLUMNS)
 
     def _append() -> dict[str, Any]:
-        with closing(facade()._connect(db_path, retry=False)) as conn:
+        with closing(facade()._connect(db_path, retry=False, create=not values["workstream"])) as conn:
             # Idempotent under retry: a commit that landed before a transient error is not duplicated.
             if conn.execute("SELECT 1 FROM metric_snapshots WHERE id = ?", (row_id,)).fetchone() is None:
                 conn.execute(
@@ -250,7 +250,8 @@ def _snapshot_store(db_path: Optional[Path]) -> Optional[Path]:
 
 def _has_snapshot_table(conn: sqlite3.Connection) -> bool:
     """A pre-v2 store has no `metric_snapshots` yet; read paths never migrate it, they read it as empty."""
-    return has_table(conn, "metric_snapshots")
+    sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metric_snapshots'"
+    return conn.execute(sql).fetchone() is not None
 
 
 def _snapshot_where(conn: sqlite3.Connection, f: Mapping[str, Any]) -> tuple[str, list[Any]]:

@@ -47,12 +47,8 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
             "the run's repro/ directory is linked automatically when it holds files.",
         },
         "unit": {**UNIT_SCHEMA, "description": UNIT_SCHEMA["description"] + " Enforces the unified Retry "
-                 "budget (max_retries) for repeat Build Cards on the same Unit."},
-        "allow_retry_overflow": {
-            "type": "boolean",
-            "default": False,
-            "description": "Spawn another Build Card for `unit` past its Retry budget (logged as retry_overflow_override).",
-        },
+                 "budget (max_retries) for repeat Build Cards on the same Unit; at the limit no Build is created and "
+                 "the refusal carries `retry_limit` (one assessment Card, then the owner's recorded decision)."},
         "allow_closed_workstream": ALLOW_CLOSED_SCHEMA,
     },
     "required": ["repo", "workstream", "title", "body"],
@@ -177,8 +173,9 @@ PUBLISH_CHANGE_PARAMETERS: dict[str, Any] = {
 
 BOOTSTRAP_VERIFY_DESCRIPTION = (
     "Manage a Repository's git-tracked Harness under `.factonio/` (`verify.md` "
-    "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2, v3 or v4; "
-    "live schema v1 / `invariant` hooks fail closed with a migration error; action=migrate upgrades v2/v3 to v4, "
+    "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2, v3, v4 or v5 (v5: ordered hook `batch` "
+    "groups); live schema v1 / `invariant` hooks fail closed with a migration error; action=migrate upgrades v2/v3 to v4 "
+    "and keeps v5, "
     "owner-only unless dry_run). action=init auto-detects "
     "stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run previews; prove runs Doctor, "
     "required hooks, every formal_spec mutation_proof and an evidence-survival probe and fails closed with "
@@ -233,7 +230,14 @@ BOOTSTRAP_VERIFY_PARAMETERS: dict[str, Any] = {
                         "additionalProperties": {"type": "integer", "minimum": 1},
                         "description": "Shared host slots the hook holds while it runs, e.g. {\"browser\": 1, \"port\": 1}: "
                         "hooks with the same claim take turns across Workstreams, and the command reads the slots it got "
-                        "from FACTONIO_RESOURCE_<NAME>. Names must match the owner's settings.resources.",
+                        "from FACTONIO_RESOURCE_<NAME>. Names must match the owner's settings.resources; "
+                        "a claim writes a schema v5 harness.",
+                    },
+                    "batch": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Opt-in ordered batch (writes a schema v5 harness): give every hook one; equal "
+                        "numbers run together, batches run 1..N in order and a required failure stops later batches.",
                     },
                     "covers": {
                         "type": "array",
@@ -361,9 +365,10 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
 
 LOG_DECISION_DESCRIPTION = (
     "Append a decision to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
-    "Attack the Premise probes, gate countersigns, and corrections. Rows are immutable; to correct one, "
+    "verification fixes, gate countersigns, and corrections. Rows are immutable; to correct one, "
     "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (land_change, "
-    "spawn_verify, mechanical_verify, ...) are reserved, and the actor comes from the runtime context."
+    "spawn_verify, mechanical_verify, the owner's retry_limit_decision, ...) are reserved, and the actor comes from "
+    "the runtime context."
 )
 
 

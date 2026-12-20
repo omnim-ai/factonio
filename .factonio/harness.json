@@ -107,7 +107,14 @@
         "src/factonio/foundation/**",
         "src/factonio/verification/__init__.py",
         "src/factonio/verification/panel.py",
-        "src/factonio/verification/panel_parts/**"
+        "src/factonio/verification/panel_parts/**",
+        "src/factonio/verification/deferred_criteria.py",
+        "src/factonio/verification/findings_ledger.py",
+        "src/factonio/verification/pause.py",
+        "src/factonio/verification/rounds.py",
+        "src/factonio/verification/retry_assessment.py",
+        "src/factonio/verification/review_correction.py",
+        "src/factonio/verification/use_cases.py"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v",
@@ -490,16 +497,16 @@
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**"
       ],
-      "sync_commit": "2eb4eefdba50b44aaa36458022163394e6c49efd",
+      "sync_commit": "6b12172f17795e31dcee0dbe655f8db9a6b9f02e",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "2eb4eefdba50b44aaa36458022163394e6c49efd",
-        "verified_at": "2026-12-14T06:29:13Z",
+        "verified_commit": "6b12172f17795e31dcee0dbe655f8db9a6b9f02e",
+        "verified_at": "2026-12-16T17:27:45Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json",
-      "covered_sha256": "5b41923c400c6695c3077689ea7f156561afbccf32668db5bcbfcf184daff43a"
+      "covered_sha256": "28528c0c581dd32ac318bd73524db916c7eb72ec7dc14ccce1549f54e3f8082d"
     },
     {
       "name": "fast-path-formal",
@@ -512,16 +519,16 @@
         "src/factonio/verification/formal.py",
         "src/factonio/verification/formal_parts/**"
       ],
-      "sync_commit": "0dbc4f43f3a0b349f6389bdf83dcc464c508cf23",
+      "sync_commit": "f519a917d7abb2e3febea3e077b864553d27ab79",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "0dbc4f43f3a0b349f6389bdf83dcc464c508cf23",
-        "verified_at": "2026-12-11T08:47:42Z",
+        "verified_commit": "f519a917d7abb2e3febea3e077b864553d27ab79",
+        "verified_at": "2026-12-16T07:35:20Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json",
-      "covered_sha256": "1f23b73ff7be76272bd3595b5ba5e7dd2a194061b2ac22f30e5fc1f6898775de"
+      "covered_sha256": "d71e2f98c5ac7470100e48b8370da71195aea3f99e2003b9e3d1069328872cf8"
     },
     {
       "name": "publish-merge-formal",
@@ -533,16 +540,16 @@
       "covers": [
         "src/factonio/verification/land_gate.py"
       ],
-      "sync_commit": "4eaed71c1b7143c787b506e710426a0439ad8c62",
+      "sync_commit": "001f4c5e5c5fbefe4296836ba3f50a42dcdb1d00",
       "bounds": "Merge Gate CI green/pending/failing/error x conflict; head exact/stale; Verify verdict pass/countersigned/untracked/missing/pending/reject/inconclusive/stale_head; rigor standard/high/bogus x Panel consensus pass/reject/inconclusive/pending/none; merge and publish policy auto/ask/bogus; land and publish approval none/exact_head/stale_head; local verification true/false; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/publish_merge_trace.json --spec .factonio/formal/publish_merge_broken.qnt --module publish_merge_broken --json",
-        "verified_commit": "4eaed71c1b7143c787b506e710426a0439ad8c62",
-        "verified_at": "2026-12-11T10:20:56Z",
+        "verified_commit": "001f4c5e5c5fbefe4296836ba3f50a42dcdb1d00",
+        "verified_at": "2026-12-14T15:42:56Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/publish_merge_trace.json",
-      "covered_sha256": "dd6e333aeefd3d47901727d5b52618c9f944d52cf7323fba5919e45a23ab31da"
+      "covered_sha256": "d6419e83856423b8d3e178e128dc215fbcaca61e970331556212b31f93c353d2"
     },
     {
       "name": "desktop-syntax",
@@ -650,136 +657,6 @@
       "command": "python3 tools/run_tests.py tests.test_foundation_layer tests.test_report_parser_contracts tests.test_harness_schema_v4_core tests.test_starter_helpers",
       "optional": false,
       "description": "Fast clean-room Python unit-test gate via tools/run_tests.py over foundation, report-parser contracts, harness schema v4 core and starter kits (full sharded suite runs in CI)."
-    },
-    {
-      "name": "tests-js",
-      "kind": "custom",
-      "command": "bun run desktop:test",
-      "optional": false,
-      "description": "Desktop TypeScript unit, property and rendered UI test gate via tools/desktop/desktop-gate.ts (staged out-of-tree when node_modules is absent)."
-    },
-    {
-      "name": "journeys-cold-sidebar",
-      "kind": "custom",
-      "command": "python3 tools/journeys/cold_sidebar_probe.py --scale proposal --out build/factonio/journeys/cold-sidebar.json",
-      "optional": false,
-      "description": "Active, merge-blocking Factonio cold sidebar journeys: a synthetic proxy of the dashboard API reads the Desktop sidebar cold open mounts with (177 x 6 cards, 2,000 trail rows), neither a real-history nor an Electron render guarantee, every sample strictly under 2 s max per decisions d_27e321e9ff39 and d_0947798e1a78.",
-      "exclusive": true,
-      "timeout": 600,
-      "report": {
-        "parser": "journey_perf",
-        "path": "build/factonio/journeys/cold-sidebar.json",
-        "journeys": [
-          {
-            "trigger": "the owner opens the Factonio Desktop sidebar on a freshly started dashboard API",
-            "scope": "proxy",
-            "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)",
-            "provider": "none",
-            "cache": "cold",
-            "metric": "latency",
-            "statistic": "max",
-            "unit": "ms",
-            "target": 2000,
-            "target_comparison": "lt",
-            "workload": {
-              "description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows",
-              "scale": {
-                "workstreams": 177,
-                "cards-per-workstream": 6,
-                "trail-rows": 2000
-              }
-            },
-            "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
-            "samples": {
-              "min": 10,
-              "warmup": 1,
-              "max_failures": 0,
-              "timeout_ms": 30000
-            },
-            "probe": "tools/journeys/cold_sidebar_probe.py",
-            "fixtures": [],
-            "id": "factonio.sidebar.cold.first-useful",
-            "phase": "first_useful_result",
-            "concurrency": 1,
-            "end_boundary": {
-              "description": "GET /status and the first GET /v2/workstreams page both 200 with at least one workstream row",
-              "signal": "sidebar.workstreams"
-            }
-          },
-          {
-            "trigger": "the owner opens the Factonio Desktop sidebar on a freshly started dashboard API",
-            "scope": "proxy",
-            "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)",
-            "provider": "none",
-            "cache": "cold",
-            "metric": "latency",
-            "statistic": "max",
-            "unit": "ms",
-            "target": 2000,
-            "target_comparison": "lt",
-            "workload": {
-              "description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows",
-              "scale": {
-                "workstreams": 177,
-                "cards-per-workstream": 6,
-                "trail-rows": 2000
-              }
-            },
-            "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
-            "samples": {
-              "min": 10,
-              "warmup": 1,
-              "max_failures": 0,
-              "timeout_ms": 30000
-            },
-            "probe": "tools/journeys/cold_sidebar_probe.py",
-            "fixtures": [],
-            "id": "factonio.sidebar.cold.complete",
-            "phase": "completion",
-            "concurrency": 1,
-            "end_boundary": {
-              "description": "GET /status, every GET /v2/workstreams page listing every seeded workstream and GET /v2/inbox holding every seeded needs-you item, all 200",
-              "signal": "sidebar.inbox"
-            }
-          },
-          {
-            "trigger": "8 sidebar clients open at once on a freshly started dashboard API",
-            "scope": "proxy",
-            "proxy_of": "Desktop sidebar cold open (dashboard API reads only; excludes Desktop render)",
-            "provider": "none",
-            "cache": "cold",
-            "metric": "latency",
-            "statistic": "max",
-            "unit": "ms",
-            "target": 2000,
-            "target_comparison": "lt",
-            "workload": {
-              "description": "deterministic synthetic Hermes home: Workstreams of Kanban cards (done Define and Builds with Changes, one Build blocked needs_input each) plus Decision Trail rows",
-              "scale": {
-                "workstreams": 177,
-                "cards-per-workstream": 6,
-                "trail-rows": 2000
-              }
-            },
-            "environment": "Linux host, CPython 3.12+, fresh interpreter and home copy per sample, router import untimed, OS page cache not dropped",
-            "samples": {
-              "min": 10,
-              "warmup": 1,
-              "max_failures": 0,
-              "timeout_ms": 30000
-            },
-            "probe": "tools/journeys/cold_sidebar_probe.py",
-            "fixtures": [],
-            "id": "factonio.sidebar.cold.concurrent-batch",
-            "phase": "completion",
-            "concurrency": 8,
-            "end_boundary": {
-              "description": "whole batch: every client's complete sidebar read set parsed, from the first request start to the last response; any failed response fails the batch",
-              "signal": "sidebar.batch"
-            }
-          }
-        ]
-      }
     }
   ],
   "sensitivity_probes": [
@@ -860,7 +737,9 @@
       "GET /trail/{decision_id}",
       "GET /v2/events",
       "GET /v2/inbox",
+      "GET /v2/inbox/{item_id}",
       "GET /v2/insights",
+      "GET /v2/insights/detail",
       "GET /v2/meta/taxonomy",
       "GET /v2/policy",
       "GET /v2/repos",
@@ -881,11 +760,16 @@
       "POST /publish-change",
       "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
+      "POST /retry-decision",
       "POST /trail/decisions",
+      "POST /v2/inbox/{item_id}/recheck",
       "POST /v2/refresh",
       "POST /v2/trail/decisions",
       "POST /v2/trail/evidence-draft",
       "POST /workstreams/{workstream}/archive",
+      "POST /workstreams/{workstream}/done",
+      "POST /workstreams/{workstream}/pause",
+      "POST /workstreams/{workstream}/resume",
       "PUT /v2/resources"
     ],
     "cli_commands": [
@@ -897,6 +781,7 @@
       "close-change",
       "countersign",
       "doctor",
+      "done",
       "eval",
       "harness",
       "init",
@@ -906,9 +791,12 @@
       "metrics",
       "models",
       "panel",
+      "pause",
       "publish-change",
       "remove",
       "restack-change",
+      "resume",
+      "retry-decision",
       "specialists",
       "start",
       "status",

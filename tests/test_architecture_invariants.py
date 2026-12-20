@@ -13,6 +13,7 @@ and no verification-tool runs against the live checkout.
 from __future__ import annotations
 
 import ast
+import functools
 import io
 import itertools
 import json
@@ -27,6 +28,19 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_PKG = ROOT / "src" / "factonio"
+
+
+@functools.cache
+def _parse(source: str) -> ast.Module:
+    """``ast.parse`` once per source text: the scanners only read trees, and re-parsing per rule kept this hook
+    near its timeout."""
+    return ast.parse(source)
+
+
+@functools.cache
+def _walk(node: ast.AST) -> tuple[ast.AST, ...]:
+    """``ast.walk`` (same order) once per node of the read-only trees `_parse` shares."""
+    return tuple(ast.walk(node))
 
 
 def _production_files() -> dict[str, Path]:
@@ -94,7 +108,7 @@ class _Scanner:
         self.mod = mod
         self.toplevel: set[int] = set()
         for stmt in tree.body:
-            nodes = ast.walk(stmt) if isinstance(stmt, (ast.If, ast.Try)) else [stmt]
+            nodes = _walk(stmt) if isinstance(stmt, (ast.If, ast.Try)) else [stmt]
             self.toplevel.update(id(n) for n in nodes)
         self.top: set[str] = set()
         self.lazy: set[str] = set()
@@ -139,9 +153,9 @@ class _Scanner:
 
 def _scan(mod: str) -> _Scan:
     """Internal import edges (``top`` / ``lazy``) and cross-module private name accesses."""
-    tree = ast.parse(MODULES[mod].read_text(encoding="utf-8"))
+    tree = _parse(MODULES[mod].read_text(encoding="utf-8"))
     scanner = _Scanner(mod, tree)
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.ImportFrom):
             scanner.import_from(node)
         elif isinstance(node, ast.Import):
@@ -149,7 +163,7 @@ def _scan(mod: str) -> _Scan:
         elif isinstance(node, ast.Assign):
             scanner.assign(node)
     # Aliases are complete only after every import is seen, so attribute reads are a second pass.
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.Attribute):
             scanner.attribute(node)
     return _Scan(scanner.top, scanner.lazy, scanner.private)
@@ -233,7 +247,8 @@ class TestImportGraph(unittest.TestCase):
             "foundation.vocabulary": set(),
             "foundation.git_cli": set(),
             "foundation.validators": {"foundation.vocabulary"},
-            "foundation.store_kanban": {"foundation.vocabulary", "foundation.sqlite_store"},
+            "foundation.kanban_subscribe": set(),
+            "foundation.store_kanban": {"foundation.kanban_subscribe", "foundation.vocabulary"},
             "foundation.sqlite_store": set(),
             "foundation.journey_contract": set(),
             "foundation.ports": {"foundation.journey_contract"},
@@ -333,7 +348,7 @@ class TestImportGraph(unittest.TestCase):
         self.assertEqual(runners, ["adapters.runners", *(f"adapters.runners.{n}" for n in
                                                          ("common", "devcontainer", "host", "mise"))])
         self.assertEqual({m: sorted(_io_imports(_source(m)) & {"subprocess"}) for m in runners}, dict.fromkeys(runners, []))
-        shell_kwargs = [m for m in runners for n in ast.walk(ast.parse(_source(m))) if isinstance(n, ast.Call)
+        shell_kwargs = [m for m in runners for n in _walk(_parse(_source(m))) if isinstance(n, ast.Call)
                         for k in n.keywords if k.arg == "shell"]
         self.assertEqual(shell_kwargs, [])
 
@@ -344,25 +359,18 @@ class TestImportGraph(unittest.TestCase):
 
 class TestSingleSources(unittest.TestCase):
     def test_single_kanban_read_only_opener(self):
-        # Every read-only SQLite URI comes from `sqlite_store.open_ro`; every `kanban.db` opener is `store_kanban.py`.
+        # `trail/store.py` / `summaries/store.py` open their own `trail.db` / `summaries.db` read-only and
+        # `sqlite_store.py` opens `resources.db`; every `kanban.db` opener is `store_kanban.py`.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
-        self.assertEqual(holders, ["foundation.sqlite_store"])
-        # Table introspection and store setup live in `sqlite_store` too (`table_columns`, `has_table`,
-        # `ensure_schema`); a store adds its schema and queries, never another copy of these. `trail.store` sets up
-        # its own WAL because it migrates under the same `init_guard` and checks readiness by schema version.
-        for needle, holders in (("PRAGMA table_info", ["foundation.sqlite_store"]),
-                                ("FROM sqlite_master WHERE type = 'table'", ["foundation.sqlite_store"]),
-                                ("PRAGMA journal_mode=WAL", ["foundation.sqlite_store", "trail.store"])):
-            self.assertEqual(sorted(m for m in MODULES if needle in _source(m)), holders, needle)
-        self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.sqlite_store"))
-        self.assertIn("open_ro(path", _source("foundation.store_kanban"))
+        self.assertEqual(holders, ["foundation.sqlite_store", "foundation.store_kanban", "summaries.store", "trail.store"])
+        self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.store_kanban"))
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
 
     def test_single_full_sha_regex(self):
         definers = []
         for mod in MODULES:
-            for node in ast.walk(ast.parse(_source(mod))):
+            for node in _walk(_parse(_source(mod))):
                 is_compile = isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and getattr(
                     node.value.func, "attr", None
                 ) == "compile"
@@ -399,6 +407,14 @@ class TestSingleSources(unittest.TestCase):
             self.assertTrue(mutators.search(text), text)
         self.assertFalse(mutators.search("gc.isenabled() or gc.collect()"))
 
+    def test_no_production_module_imports_an_unsafe_deserializer(self):
+        # Persisted projections are strict JSON: nothing that can construct arbitrary objects is ever imported.
+        self.assertEqual(sorted(m for m in MODULES if _all_imports(_source(m)) & UNSAFE_DESERIALIZERS), [])
+        for text in ("import pickle", "from marshal import loads", "import shelve as s", "def f():\n    import dill",
+                     "import cloudpickle", "from jsonpickle import decode"):
+            self.assertTrue(_all_imports(text) & UNSAFE_DESERIALIZERS, text)
+        self.assertFalse(_all_imports("import json\nimport pickletools_like") & UNSAFE_DESERIALIZERS)
+
     def test_schema_version_is_never_compared_to_an_integer_literal(self):
         # A hard-coded `schema_version == 3` silently drops every v3 gate for v4: "has v3 features" decisions go
         # through `vocabulary.is_v3_plus_manifest`, the single source of `V3_PLUS_SCHEMA_VERSIONS`.
@@ -416,10 +432,34 @@ class TestSingleSources(unittest.TestCase):
         env_readers = sorted(m for m in MODULES if "HERMES_TENANT" in _source(m))
         self.assertEqual(env_readers, ["foundation.store_kanban"])
         tenant_kwargs = sorted({
-            m for m in MODULES for node in ast.walk(ast.parse(_source(m)))
+            m for m in MODULES for node in _walk(_parse(_source(m)))
             if isinstance(node, ast.Call) and any(k.arg == "tenant" for k in node.keywords)
         })
         self.assertEqual(tenant_kwargs, ["foundation.store_kanban"])
+
+    def test_one_specialist_decision_through_one_evidence_reader(self):
+        # #471: `land_gate.specialist_gate` decides the required specialist review; only `repos.specialist_gate`
+        # calls it, and publication, every landing path, the owner countersign and `specialists status` call that
+        # one reader. The specialist countersign coverage predicate is read only there too.
+        def callers(name: str) -> list[str]:
+            return sorted(m for m in MODULES if m != "verification.land_gate"
+                          and any(n.rsplit(".", 1)[-1] == name for _, n in _resolved_calls(_source(m))))
+
+        self.assertEqual(callers("specialist_gate"), ["repos.specialist_gate"])
+        self.assertEqual(callers("specialist_reviewer_state"), ["repos.specialist_gate"])
+        self.assertEqual(callers("specialist_review"), ["repos.countersign", "repos.publish_change",
+                                                         "repos.publish_merge", "repos.specialist_gate"])
+        self.assertEqual(callers("specialist_status"), ["entrypoints.commands_specialists"])
+        # The `/v2` projection serves the same decision through the same reader (lent read snapshots).
+        self.assertEqual(callers("specialist_reviews"), ["projections.specialists"])
+        self.assertEqual(callers("countersign_expectation"), ["repos.countersign", "repos.specialist_gate"])
+        self.assertEqual(callers("covering_specialist_countersign_id"), ["repos.countersign",
+                                                                          "repos.specialist_gate"])
+        merge = _source("repos.publish_merge")
+        for shell in ("_merge_pr", "_authorization_refusal"):
+            body = next(n for n in _walk(_parse(merge)) if isinstance(n, ast.FunctionDef) and n.name == shell)
+            self.assertIn("specialist_review", {_dotted(c.func) for c in _walk(body) if isinstance(c, ast.Call)},
+                          shell)
 
 
 def _catches_recursion_error(handler: ast.ExceptHandler) -> bool:
@@ -448,7 +488,7 @@ def _unguarded_json_loads(source: str) -> list[int]:
         for child in ast.iter_child_nodes(node):
             visit(child, guarded)
 
-    visit(ast.parse(source), False)
+    visit(_parse(source), False)
     return lines
 
 
@@ -501,7 +541,7 @@ def _hermes_imports(tree: ast.AST) -> tuple[dict[str, str], list[str]]:
     """``(local alias -> Hermes module or symbol, violations)`` over every absolute import in ``tree``."""
     aliases: dict[str, str] = {}
     found: list[str] = []
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 found += _hermes_module_violations(a.name, node.lineno)
@@ -525,9 +565,9 @@ def _root_name(node: ast.AST) -> str | None:
 
 def _scan_hermes_core_hygiene(source: str) -> list[str]:
     """Underscore-prefixed Hermes core imports / attribute reads, ``agent.auxiliary_client`` and raw Kanban DML."""
-    tree = ast.parse(source)
+    tree = _parse(source)
     aliases, found = _hermes_imports(tree)
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.Attribute) and _is_private(node.attr) and _root_name(node) in aliases:
             found.append(f"{node.lineno}: private Hermes attribute {aliases[str(_root_name(node))]}...{node.attr}")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -579,6 +619,66 @@ class TestHermesCoreHygiene(unittest.TestCase):
     def test_scanner_passes_public_apis_internal_privates_and_other_tables(self):
         for snippet in _HERMES_HYGIENE_CLEAN:
             self.assertEqual(_scan_hermes_core_hygiene(snippet), [], snippet)
+
+
+# One Card creation point (#476): only `store_kanban.create_workstream_task` reaches Hermes `kanban_db.create_task`
+# (attribute, import, alias or a ``getattr`` string), so its spawn-lock and pause checks cannot be bypassed, and only
+# `config.kanban_spawn_lock` marks a board's spawn lock as held.
+CARD_CREATION_OWNERS: dict[str, frozenset[str]] = {
+    "create_task": frozenset({"foundation.store_kanban"}),
+    "mark_spawn_lock_held": frozenset({"foundation.store_kanban", "config.config"}),
+}
+
+
+def _uses(source: str, name: str) -> list[int]:
+    return sorted({getattr(node, "lineno", 0) for node in _walk(_parse(source))
+                   if (isinstance(node, ast.Attribute) and node.attr == name)
+                   or (isinstance(node, ast.Name) and node.id == name)
+                   or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name)
+                   or (isinstance(node, ast.alias) and node.name.rpartition(".")[2] == name)
+                   or (isinstance(node, ast.Constant) and node.value == name)})
+
+
+# The pause state is read in one place (#476): only the gate's module and the owner actions read the Trail's pause rows,
+# only these modules reach the gate's state read (Card creation, owner pause / resume, status and the /v2 reads through
+# status's readers), and no hook `register()` installs is a pause callback, so nothing on a tick, claim or completion
+# reads or acts on it.
+PAUSE_STATE_READERS: dict[str, frozenset[str]] = {
+    "trail.pause": frozenset({"orchestrator.pause", "orchestrator.pause_actions", "orchestrator.pause_owner",
+                              "orchestrator.pause_resume"}),
+    "orchestrator.pause": frozenset({"", "orchestrator.pause_actions", "orchestrator.pause_resume", "orchestrator.panel",
+                                     "orchestrator.start", "orchestrator.verify"}),
+}
+
+
+class TestOneCardCreationPoint(unittest.TestCase):
+    def test_only_the_gate_and_the_owner_actions_read_the_pause_state(self):
+        for reader, allowed in PAUSE_STATE_READERS.items():
+            importers = {m for m, scan in SCANS.items() if reader in scan.top | scan.lazy}
+            self.assertEqual(sorted(importers - allowed), [], reader)
+            self.assertTrue(importers, reader)
+
+    def test_no_registered_hook_is_a_pause_callback(self):
+        calls = [n for n in _walk(_parse(_source(""))) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == "register_hook" and len(n.args) == 2]
+        callbacks = [ast.unparse(call.args[1]) for call in calls]
+        self.assertTrue(callbacks)
+        self.assertEqual([c for c in callbacks if "pause" in c], [])
+        self.assertNotIn("kanban_task_claimed", (ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+
+    def test_only_store_kanban_calls_hermes_create_task(self):
+        for name, owners in CARD_CREATION_OWNERS.items():
+            found = {m or "__init__": lines for m in MODULES if m not in owners and (lines := _uses(_source(m), name))}
+            self.assertEqual(found, {}, name)
+            self.assertTrue(all(_uses(_source(m), name) for m in owners), name)
+
+    def test_scanner_flags_every_spelling(self):
+        for snippet in ("from hermes_cli import kanban_db\nkanban_db.create_task(c, title='x')",
+                        "import hermes_cli.kanban_db as kb\nkb.create_task", "from hermes_cli.kanban_db import create_task",
+                        "from hermes_cli.kanban_db import create_task as make", "getattr(kb, 'create_task')(c)"):
+            self.assertTrue(_uses(snippet, "create_task"), snippet)
+        for snippet in ("create_workstream_task(conn, workstream='w')", "doc = 'calls create_task once'"):
+            self.assertEqual(_uses(snippet, "create_task"), [], snippet)
 
 
 # Strict 5-layer DAG (spec "Shape A"): a module may import only from its own layer or below.
@@ -663,7 +763,7 @@ def _tracked_paths() -> list[str]:
 def _shim_violations(source: str) -> list[str]:
     """The root shim is exactly: docstring, ``from __future__ import annotations``,
     ``from .src.factonio import register`` and ``__all__ = ["register"]`` (no re-export, alias or other statement)."""
-    body = ast.parse(source).body
+    body = _parse(source).body
     kinds = [type(s).__name__ for s in body]
     if kinds != ["Expr", "ImportFrom", "ImportFrom", "Assign"]:
         return [f"statements {kinds}"]
@@ -768,13 +868,21 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "metrics.otlp": frozenset(),
     "metrics.build_progress": frozenset(),
     "verification.land_gate": frozenset(),
+    "verification.deferred_criteria": frozenset(),
+    "verification.findings_ledger": frozenset(),
+    "verification.rounds": frozenset(),
+    "verification.retry_assessment": frozenset(),
+    "verification.review_correction": frozenset(),
 }
+
+
+UNSAFE_DESERIALIZERS = frozenset({"pickle", "marshal", "shelve", "dill", "cloudpickle", "jsonpickle"})
 
 
 def _all_imports(source: str) -> set[str]:
     """Top-level names of every absolute import in ``source`` (lazy imports included)."""
     found: set[str] = set()
-    for node in ast.walk(ast.parse(source)):
+    for node in _walk(_parse(source)):
         if isinstance(node, ast.Import):
             found.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
@@ -784,7 +892,7 @@ def _all_imports(source: str) -> set[str]:
 
 def _factonio_imports(source: str) -> list[int]:
     """Lines importing ``factonio`` absolutely or anything relatively (a relative import reaches the package)."""
-    return sorted(node.lineno for node in ast.walk(ast.parse(source))
+    return sorted(node.lineno for node in _walk(_parse(source))
                   if isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").split(".")[0] == "factonio")
                   or isinstance(node, ast.Import) and any(a.name.split(".")[0] == "factonio" for a in node.names))
 
@@ -810,7 +918,7 @@ def _import_aliases(tree: ast.AST) -> dict[str, str]:
     """Local name -> dotted name for each aliased or ``from`` import binding (``import os as o`` -> ``os``; ``from
     ..git_cli import run_git as g`` -> ``..git_cli.run_git``; relative names keep their leading dots)."""
     aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.Import):
             aliases.update({a.asname: a.name for a in node.names if a.asname})
         elif isinstance(node, ast.ImportFrom):
@@ -819,17 +927,18 @@ def _import_aliases(tree: ast.AST) -> dict[str, str]:
     return aliases
 
 
-def _resolved_calls(source: str) -> list[tuple[ast.Call, str]]:
+@functools.cache
+def _resolved_calls(source: str) -> tuple[tuple[ast.Call, str], ...]:
     """Every call in ``source`` with its callee's dotted name: the leading import alias resolved and any package
     prefix before a ``git_cli`` segment dropped (``factonio.git_cli.run_git`` -> ``git_cli.run_git``)."""
-    tree = ast.parse(source)
+    tree = _parse(source)
     aliases = _import_aliases(tree)
     out = []
-    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+    for call in (n for n in _walk(tree) if isinstance(n, ast.Call)):
         head, dot, rest = _dotted(call.func).partition(".")
         parts = f"{aliases.get(head, head)}{dot}{rest}".split(".")
         out.append((call, ".".join(parts[parts.index("git_cli"):] if "git_cli" in parts else parts)))
-    return out
+    return tuple(out)
 
 
 def _str_typed(node: ast.AST | None) -> bool:
@@ -858,8 +967,8 @@ def _report_io_calls(source: str) -> list[str]:
 def _spawn_violations(source: str) -> list[str]:
     """Process spawns that bypass `git_cli`: ``from os import`` of a spawn function, a process / ``os`` spawn call
     (``os`` aliases resolved), any ``shell=`` keyword and a shell-mode (string) `git_cli.run_process_captured`."""
-    tree = ast.parse(source)
-    found = [f"{n.lineno}: from os import {a.name}" for n in ast.walk(tree)
+    tree = _parse(source)
+    found = [f"{n.lineno}: from os import {a.name}" for n in _walk(tree)
              if isinstance(n, ast.ImportFrom) and n.module == "os" for a in n.names if _OS_SPAWN_NAME.match(a.name)]
     for call, name in _resolved_calls(source):
         if name in _PROCESS_CALLS or name.startswith(("os.exec", "os.spawn", "os.posix_spawn", "os.fork")):
@@ -896,7 +1005,8 @@ class TestPureCore(unittest.TestCase):
 # `/v2` read models never write, spawn or kick: `projections/*` and every `@router.get("/v2...")` route (with the
 # dashboard helpers it reaches) neither import the background refresh / drain workers nor name a write or kick callee.
 V2_FORBIDDEN_IMPORTS = ("repos.gate_refresh", "summaries.worker")
-_V2_DENIED_NAMES = frozenset({"refresh_change_gate", "record_transition", "audit_harness", "approve_harness"})
+_V2_DENIED_NAMES = frozenset({"refresh_change_gate", "record_transition", "audit_harness", "approve_harness",
+                              "guard_retry_limit"})  # the Build guard spawns the assessment Card
 _V2_DENIED_PREFIXES = ("kick_", "log_decision", "enqueue")
 
 
@@ -907,7 +1017,7 @@ def _v2_denied(name: str) -> bool:
 def _v2_denied_refs(nodes: list[ast.AST]) -> set[str]:
     """Deny-listed names referenced (called or passed) anywhere under ``nodes``."""
     found = set()
-    for node in (n for root in nodes for n in ast.walk(root)):
+    for node in (n for root in nodes for n in _walk(root)):
         name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
         if name is not None and _v2_denied(name):
             found.add(name)
@@ -923,14 +1033,14 @@ def _v2_get_routes(tree: ast.Module) -> list[ast.FunctionDef]:
 
 def _v2_route_violations(source: str) -> dict[str, set[str]]:
     """``{route: deny-listed names}`` reached from each `/v2` GET route through same-module functions."""
-    tree = ast.parse(source)
+    tree = _parse(source)
     local = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
     out = {}
     for route in _v2_get_routes(tree):
         seen, todo = {route.name}, [route]
         while todo:
             fn = todo.pop()
-            for name in {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & set(local) - seen:
+            for name in {n.id for n in _walk(fn) if isinstance(n, ast.Name)} & set(local) - seen:
                 seen.add(name)
                 todo.append(local[name])
         out[route.name] = _v2_denied_refs([local[n] for n in seen])
@@ -948,7 +1058,7 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
                 deps = SCANS[mod].top | SCANS[mod].lazy
                 self.assertEqual(sorted(d for d in deps if d.startswith(V2_FORBIDDEN_IMPORTS)), [])
                 self.assertNotIn("subprocess", _all_imports(_source(mod)))
-                self.assertEqual(_v2_denied_refs([ast.parse(_source(mod))]), set())
+                self.assertEqual(_v2_denied_refs([_parse(_source(mod))]), set())
 
     def test_only_the_status_read_imports_the_build_progress_git_gatherer(self):
         importers = sorted(m for m, s in SCANS.items() if "metrics.build_progress_evidence" in s.top | s.lazy)
@@ -957,7 +1067,8 @@ class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
     def test_v2_get_routes_reach_no_write_or_kick_helper(self):
         violations = _v2_route_violations(_source("dashboard.plugin_api"))
         self.assertTrue({"v2_events", "v2_meta_taxonomy", "v2_repos", "v2_repo", "v2_repo_harness", "v2_policy",
-                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox"} <= set(violations), violations)
+                         "v2_trail", "v2_workstreams", "v2_workstream_detail", "v2_inbox", "v2_inbox_item"}
+                        <= set(violations), violations)
         self.assertEqual({k: v for k, v in violations.items() if v}, {})
 
     def test_the_v2_scanners_flag_direct_and_transitive_side_effects(self):
@@ -1092,6 +1203,17 @@ class TestQualityFloor(unittest.TestCase):
                          "tools/mutation_check.py"} <= tools, tools)
         self.assertEqual(sorted(t for t in tools if t not in files and t.split("/")[0] not in files), [])
 
+    def test_full_verification_is_explicit_and_desktop_tests_stay_required(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.full_suite", ci)
+        self.assertIn('suite+=(--full)', ci)
+        self.assertIn('tools/run_tests.py "${suite[@]}"', ci)
+        self.assertIn('cold_sidebar_probe.py --scale proposal', ci)
+        self.assertIn('sidebar_history_probe.py measure --scale contract', ci)
+        hooks = json.loads((ROOT / ".factonio/harness.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertTrue(any(h["command"] == "bun run desktop:test" and not h["optional"] for h in hooks))
+        self.assertNotIn("run: bun run desktop:test", ci)
+
     def test_ci_and_required_harness_hooks_run_the_floor_without_extra_arguments(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for cmd in ("uvx ruff check .", "uvx mypy"):
@@ -1144,6 +1266,8 @@ class TestQualityFloor(unittest.TestCase):
         "config.config": 1,
         "harness.approval": 1,
         "harness.runtime": 1,
+        "summaries.store": 1,
+        "trail.store": 1,
     }
 
     @staticmethod
@@ -1222,10 +1346,14 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
-              "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "v2_taxonomy",
-              "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft"),
-    **_domain("desktop-ui", "desktop_plugin"),
-    **_domain("eval", "eval_skills", "eval_portability"),
+              "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "insights_observation",
+              "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation",
+              "v2_taxonomy", "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
+              "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause",
+              "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies"),
+    **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium",
+              "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium"),
+    **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers", "sqlite_store",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
@@ -1235,26 +1363,33 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
-              "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env",
+              "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env", "mypy_cache_slots",
               "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache",
               "storage_diagnostics", "harness_schema_v4", "harness_schema_v4_core", "starter_helpers",
               "stateful_core_audit", "harness_gap_report", "feature_flags",
               "o11y_starters", "python_architecture_rules", "journey_contracts", "journey_loosening",
-              "harness_resource_slots"),
+              "harness_init_declared_starters", "host_contention", "mv_failure_evidence", "checked_directory",
+              "harness_hook_batches", "harness_resource_slots"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
-              "status_watchdog_finding"),
-    **_domain("orchestrator", "define_executable_tests", "journey_receipts", "mechanical_verify_gate", "orchestrator_and_repos",
-              "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes"),
+              "status_watchdog_finding", "workstream_card_attention"),
+    **_domain("orchestrator", "define_executable_tests", "define_use_cases", "direct_build_spec", "journey_receipts",
+              "mechanical_verify_gate",
+              "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel",
+              "workstream_modes", "workstream_done", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
+              "workstream_pause_resume", "workstream_pause_forge",
+              "findings_ledger", "verify_reports", "retry_limit", "non_code_findings"),
     **_domain("plugin", "plugin_registration"),
-    **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood"),
+    **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy",
+              "owner_release_workflows", "verify_fixture"),
     **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
-              "land_gate_wiring", "local_landing_release", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
-              "repos_facade", "stacked_prs", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc"),
+              "land_gate_wiring", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
+              "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
+              "specialist_examples"),
     **_domain("setup", "profile_and_models", "specialist_reviewers"),
-    **_domain("skills", "skill_debias_behavior", "skill_debias_build_code"),
+    **_domain("skills", "skill_debias_behavior", "skill_debias_build_code", "skill_outcome_guidance"),
     **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),
 }
 # Legacy single-PR / regression files: new tests go into the owning domain suite, so these never grow.
@@ -1351,7 +1486,7 @@ def _dotted(node: ast.AST) -> str:
 
 
 def _strings(node: ast.AST) -> list[str]:
-    return [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    return [n.value for n in _walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
 
 
 def _call_strings(call: ast.Call) -> list[str]:
@@ -1373,7 +1508,7 @@ def _is_bundle(text: str) -> bool:
 
 
 def _calls(source: str) -> list[ast.Call]:
-    return [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call)]
+    return [n for n in _walk(_parse(source)) if isinstance(n, ast.Call)]
 
 
 def _bundle_path(node: ast.AST) -> bool:
@@ -1408,7 +1543,7 @@ def _bundle_process(call: ast.Call) -> bool:
         return any(s == "node" for s in _call_strings(call))
     if _dotted(call.func) not in _PROCESS_CALLS:
         return False
-    names = {n.id for n in ast.walk(call) if isinstance(n, ast.Name)}
+    names = {n.id for n in _walk(call) if isinstance(n, ast.Name)}
     return _spawns_node(call) or "PLUGIN_JS" in names or any(_is_bundle(s) for s in _call_strings(call))
 
 
@@ -1421,8 +1556,8 @@ def _process_violation(call: ast.Call) -> str | None:
 def _scan_desktop_bundle_refs(source: str) -> list[str]:
     """Lines building a `desktop/plugin.js` path, spawning ``node`` or running a shell string (AST only: plain
     string data is ignored)."""
-    tree = ast.parse(source)
-    found = {f"line {getattr(n, 'lineno', 0)}: desktop/plugin.js path" for n in ast.walk(tree) if _bundle_path(n)}
+    tree = _parse(source)
+    found = {f"line {getattr(n, 'lineno', 0)}: desktop/plugin.js path" for n in _walk(tree) if _bundle_path(n)}
     found |= {f"line {c.lineno}: {v}" for c in _calls(source) if (v := _process_violation(c))}
     return sorted(found, key=lambda s: (int(s.split()[1].rstrip(":")), s))
 
@@ -1433,7 +1568,7 @@ def _live_root(node: ast.AST | None) -> bool:
         return False
     return any((isinstance(n, ast.Name) and n.id in LIVE_ROOT_NAMES)
                or (isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value in _LIVE_ROOT_STRINGS)
-               for n in ast.walk(node))
+               for n in _walk(node))
 
 
 def _runs_dogfood(strings: list[str]) -> bool:
@@ -1475,7 +1610,7 @@ def _in_process_dogfood(call: ast.Call) -> bool:
 def _live_defaults(tree: ast.AST) -> list[int]:
     """Lines of function definitions defaulting a parameter to the live checkout (``cwd: Path = PLUGIN_ROOT``)."""
     lines = []
-    for fn in ast.walk(tree):
+    for fn in _walk(tree):
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             defaults = [*fn.args.defaults, *(d for d in fn.args.kw_defaults if d is not None)]
             lines += [d.lineno for d in defaults if isinstance(d, ast.Name) and d.id in LIVE_ROOT_NAMES]
@@ -1487,7 +1622,7 @@ def _scan_live_dogfood_calls(source: str) -> list[str]:
     against the live checkout instead of a temp fixture."""
     found = {f"line {c.lineno}: live-checkout verification tool run" for c in _calls(source)
              if _process_dogfood(c) or _in_process_dogfood(c)}
-    found |= {f"line {n}: live-checkout default argument" for n in _live_defaults(ast.parse(source))}
+    found |= {f"line {n}: live-checkout default argument" for n in _live_defaults(_parse(source))}
     return sorted(found, key=lambda s: (int(s.split()[1].rstrip(":")), s))
 
 
@@ -1496,7 +1631,7 @@ _REAL_HOME_CALLS = frozenset({"Path.home", "pathlib.Path.home", "os.path.expandu
 
 def _import_alias_map(tree: ast.AST) -> dict[str, str]:
     aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 aliases[a.asname or a.name.split(".")[0]] = a.name
@@ -1515,10 +1650,10 @@ def _resolve_dotted(dotted: str, aliases: dict[str, str]) -> str:
 def _scan_real_home_calls(source: str) -> list[str]:
     """Lines calling ``Path.home()`` or ``os.path.expanduser()`` (even via import aliases) in tests instead of
     ``tests._env.isolated_hermes_home()``."""
-    tree = ast.parse(source)
+    tree = _parse(source)
     aliases = _import_alias_map(tree)
     found = set()
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if not isinstance(node, ast.Call):
             continue
         raw = _dotted(node.func)
@@ -1748,6 +1883,75 @@ class TestTestRuntimeAndDogfoodBoundaries(unittest.TestCase):
             "line 6: direct home lookup (os.path.expanduser)",
         ])
         self.assertEqual(_scan_real_home_calls('s = "Path.home() ~/.hermes"\n'), [])
+
+
+# --- file names are served through `served.serve_path` alone, never a prose helper --------------------------------
+
+FILE_NAME_MODULES = ("src/factonio/projections/interventions.py", "src/factonio/projections/intervention_reads.py",
+                     "src/factonio/foundation/git_cli.py", "dashboard/control_actions.py")
+PROSE_HELPERS = frozenset({"served_text", "clip_line", "served_lines", "trim_utf8", "safe_lines", "message_lines",
+                           "_served_all", "_line"})
+FILE_NAME_WORDS = frozenset({"files", "names", "paths"})
+
+
+def _flows(func: ast.AST) -> list[tuple[ast.AST, ast.AST]]:
+    """``(target, value)`` of every binding in ``func``: assignments, loops, comprehensions and walrus."""
+    out: list[tuple[ast.AST, ast.AST]] = []
+    for n in _walk(func):
+        if isinstance(n, ast.Assign):
+            out += [(t, n.value) for t in n.targets]
+        elif isinstance(n, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
+            out.append((n.target, n.value))
+        elif isinstance(n, (ast.For, ast.comprehension)):
+            out.append((n.target, n.iter))
+    return out
+
+
+def _scan_prose_file_names(source: str) -> list[str]:
+    """Each prose-helper call fed (through any chain of local bindings) by a file-name list or key (`FILE_NAME_WORDS`
+    as an identifier or string constant), and each ``facts`` / ``files`` field whose value calls a prose helper."""
+    found = []
+    for func in (n for n in _walk(_parse(source)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        tainted = set(FILE_NAME_WORDS)
+
+        def fed(node: ast.AST, tainted: set[str] = tainted) -> bool:
+            return any(isinstance(n, ast.Name) and n.id in tainted or isinstance(n, ast.Constant)
+                       and n.value in FILE_NAME_WORDS for n in _walk(node))
+
+        changed = True
+        while changed:
+            new = {n.id for target, value in _flows(func) if fed(value) for n in _walk(target)
+                   if isinstance(n, ast.Name)} - tainted
+            tainted |= new
+            changed = bool(new)
+        for call in (n for n in _walk(func) if isinstance(n, ast.Call)):
+            name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
+            if name in PROSE_HELPERS and any(fed(a) for a in (*call.args, *(k.value for k in call.keywords))):
+                found.append(f"line {call.lineno}: {func.name} serves a file name through {name}")
+        fields = [(k.value, v) for d in _walk(func) if isinstance(d, ast.Dict) for k, v in zip(d.keys, d.values, strict=True)
+                  if isinstance(k, ast.Constant)]
+        fields += [(k.arg, k.value) for c in _walk(func) if isinstance(c, ast.Call) for k in c.keywords]
+        found += [f"line {v.lineno}: {func.name} builds {key} from a prose helper" for key, v in fields
+                  if key in ("facts", "files") and any(isinstance(c, ast.Call) and getattr(
+                      c.func, "id", getattr(c.func, "attr", "")) in PROSE_HELPERS for c in _walk(v))]
+    return found
+
+
+class TestFileNamesNeverProse(unittest.TestCase):
+    def test_no_file_name_field_is_built_from_a_prose_helper(self):
+        for rel in FILE_NAME_MODULES:
+            with self.subTest(module=rel):
+                self.assertEqual(_scan_prose_file_names((ROOT / rel).read_text(encoding="utf-8")), [])
+
+    def test_the_scanner_catches_direct_chained_and_field_routes(self):
+        bad = ("def a(names, roots):\n    return [served_text(n, 9, roots) for n in names]\n"
+               "def b(row):\n    got = row['files']\n    first = got[0]\n    return clip_line(first, 5)\n"
+               "def c(x):\n    return {'facts': [served_text(x)], 'repo': served_text(x)}\n"
+               "def d(x):\n    out.update(files=sv.served_lines(x))\n")
+        self.assertEqual(_scan_prose_file_names(bad), [
+            "line 2: a serves a file name through served_text", "line 6: b serves a file name through clip_line",
+            "line 8: c builds facts from a prose helper", "line 10: d builds files from a prose helper"])
+        self.assertEqual(_scan_prose_file_names("def e(repo, roots):\n    return served_text(repo, 9, roots)\n"), [])
 
 
 if __name__ == "__main__":

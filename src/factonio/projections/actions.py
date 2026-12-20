@@ -13,7 +13,8 @@ from typing import Any, Optional
 CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
-    "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel",
+    "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
+    "recheck_blocker", "record_retry_decision",
 )
 WHY_MAX_LENGTH = 4000
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
@@ -22,6 +23,8 @@ RESERVED_TARGET_REASON = "A reserved system decision cannot be corrected; record
 IDEMPOTENT_ENDPOINTS: frozenset[str] = frozenset({"/trail/decisions", "/countersign", "/v2/trail/decisions"})
 _PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")  # what `POST /panels/evaluate` accepts as ``panel_id``
+ITEM_ID_RE = re.compile(r"\A[a-z_]+-[0-9a-f]{16}\Z")  # an inbox item id (`inbox.item_id`)
+RECHECK_BLOCKER_BODY: tuple[str, ...] = ("confirmed",)  # what `POST /v2/inbox/{item_id}/recheck` accepts
 
 Pin = Any  # str | int | bool | list[str]; None-valued pins are dropped
 
@@ -104,6 +107,25 @@ def countersign_action(*, repo: str, change_id: Any, expected_head_sha: str, ver
     )
 
 
+def countersign_specialists_action(*, repo: str, change_id: Any, expected_head_sha: str,
+                                   specialist_reviewer_ids: list[str], policy_revision: str,
+                                   base_branch: Optional[str] = None, disabled_reason: Optional[str] = None
+                                   ) -> dict[str, Any]:
+    """The owner countersign of exactly the failing required specialist reviewers of ``change_id`` (a Change number
+    or a branch) at ``expected_head_sha`` under ``policy_revision`` (`POST /countersign` specialist fields)."""
+    ids = list(specialist_reviewer_ids)
+    target = f"branch {change_id}" if isinstance(change_id, str) else f"change {change_id}"
+    return action(
+        "countersign_specialists", f"Countersign {len(ids)} specialist review{'s' if len(ids) != 1 else ''}",
+        f"Accepts the failing required specialist reviews ({', '.join(ids)}) of {target} at "
+        f"{_short(expected_head_sha)} under required revision {policy_revision[:12]}. It covers only this {target}; "
+        "it is not publish approval and never covers a built-in check.", "/countersign",
+        pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha,
+              "specialist_reviewer_ids": ids, "policy_revision": policy_revision, "base_branch": base_branch},
+        inputs=[_why()], disabled_reason=disabled_reason,
+    )
+
+
 def revoke_countersign_action(*, repo: str, change_id: Any, countersign_id: str,
                        disabled_reason: Optional[str] = None) -> dict[str, Any]:
     return action(
@@ -171,7 +193,8 @@ def recheck_panel_action(*, panel_id: str, workstream: Optional[str] = None, dis
     if not isinstance(panel_id, str) or not PANEL_ID_RE.fullmatch(panel_id):
         raise ValueError("panel_id must look like vp_<6-32 lowercase hex>")
     return action(
-        "recheck_panel", "Re-check panel", "Re-aggregates the verification panel from its lanes' current verdicts.",
+        "recheck_panel", "Re-evaluate panel",
+        "Recomputes consensus from the lanes' current verdicts. Starts no new checks.",
         "/panels/evaluate", pins={"panel_id": panel_id, "workstream": workstream}, confirmation="none",
         disabled_reason=disabled_reason,
     )
@@ -194,3 +217,27 @@ def add_evidence_action(*, supersedes_id: str, phase: str, workstream: Optional[
               "repo": repo, "card_id": card_id},
         inputs=[_why()], disabled_reason=disabled_reason,
     )
+
+
+def recheck_blocker_action(*, item_id: str) -> dict[str, Any]:
+    """A read-only re-check of the condition a guard reported on inbox item ``item_id`` (records one Trail row and
+    changes nothing else); ``ValueError`` unless ``item_id`` has the inbox item id shape."""
+    if not isinstance(item_id, str) or not ITEM_ID_RE.fullmatch(item_id):
+        raise ValueError("item_id must be an inbox item id")
+    return action(
+        "recheck_blocker", "Check again", "Reads git status in the reported checkout. Changes nothing.",
+        f"/v2/inbox/{item_id}/recheck", pins={}, confirmation="none",
+    )
+
+
+def record_retry_decision_action(*, repo: str, workstream: str, unit: Optional[str], assessment_card_id: str,
+                                 expected_run_id: int, choice: str, label: str, consequence: str,
+                                 disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """The owner's Retry-limit ``choice`` on run ``expected_run_id`` of assessment Card ``assessment_card_id`` (`POST
+    /retry-decision`); no typed reason: the server records that run's recommendation as the why. The ``unit`` pin is
+    served even when ``None`` (the implicit Unit), so the client posts it as ``null``."""
+    pins = {"repo": repo, "workstream": workstream, "unit": unit, "assessment_card_id": assessment_card_id,
+            "expected_run_id": expected_run_id, "choice": choice}
+    out = action("record_retry_decision", label, consequence, "/retry-decision", pins=pins,
+                 disabled_reason=disabled_reason)
+    return {**out, "pins": pins}

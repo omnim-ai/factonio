@@ -10,14 +10,15 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from ..markdown import effective_hooks_and_phases, split_sections
+from ..markdown import effective_hooks_and_phases, md_batch_errors, split_sections
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, hook_report_version_errors, is_str_list,
-    schema_deprecation_error, validate_hooks, validate_sensitivity_probes, sanitize_mutation_paths,
-    setup_command_errors, version_key_errors,
+    DuplicateBatchError, reject_duplicate_batch, schema_deprecation_error, validate_hooks, validate_manifest,
+    validate_sensitivity_probes, sanitize_mutation_paths, setup_command_errors, version_key_errors,
 )
 from .fs_primitives import ABSENT_ERRNOS, path_is_file, read_confined_file
+from .git_repo import verify_md_hook_errors
 
 
 def read_text(path: Path, limit: int = MAX_FILE_BYTES) -> str:
@@ -39,11 +40,15 @@ def harness_paths(repo_path: Path) -> tuple[Path, Path, Path]:
     return hdir, hdir / VERIFY_MD_NAME, hdir / HARNESS_JSON_NAME
 
 
-def load_json(path: Path) -> dict[str, Any]:
+def load_json(path: Path, *, strict_batch: bool = False) -> dict[str, Any]:
+    """The JSON object at ``path`` (``{}`` when absent, unreadable, malformed or not an object). ``strict_batch`` (a
+    harness.json) raises `DuplicateBatchError` on a repeated hook ``batch`` instead of reading it last-wins."""
     if not path_is_file(path):
         return {}
     try:
-        data = json.loads(read_text(path))
+        data = json.loads(read_text(path), object_pairs_hook=reject_duplicate_batch if strict_batch else None)
+    except DuplicateBatchError:
+        raise
     except (ValueError, OSError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -147,7 +152,7 @@ def read_harness_file(root: Path, name: str) -> Optional[str]:
 
 def _load_manifest(text: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     try:
-        loaded = json.loads(text)
+        loaded = json.loads(text, object_pairs_hook=reject_duplicate_batch)
     except (ValueError, RecursionError) as exc:
         return None, f"harness.json is not valid JSON: {exc}"
     if isinstance(loaded, dict):
@@ -218,6 +223,9 @@ def discover_harness_dir(repo_path: str | Path,
         "unreadable": files["unreadable"],
         "phases": phases,
         "hooks": hooks,
+        # verify.md hook lines declaring `batch` (schedules live only in harness.json); `verify_md_hook_errors` and
+        # `harness_plan_errors` refuse them whichever file the hooks come from
+        "md_batch_errors": md_batch_errors(sections_map.get("Hooks", "")),
         "sensitivity_probes": discovered_probes(manifest),
     }
 
@@ -292,22 +300,72 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
     return summary
 
 
+def harness_plan_errors(info: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """The complete-plan preflight of a `discover_harness_dir` result ``info`` that Check (so Mechanical Checks),
+    Mechanical Verification, audit and init share before anything runs or is written: ``(harness.json errors,
+    verify.md hook errors)``. It judges the ORIGINAL declaration, never discovery's tolerant projection: a corrupt
+    harness.json, `validate_manifest` (a JSON-string ``hooks`` list decoded duplicate-aware, the whole batch schedule
+    included) and `verify_md_hook_errors`; when those pass, the hook runner's own `hook_plan_errors` must pass too, so
+    no entry point is more permissive than the runner."""
+    manifest = info.get("manifest")
+    if info.get("manifest_error"):
+        manifest_errors = [str(info["manifest_error"])]
+    else:
+        manifest_errors = validate_manifest(manifest) if isinstance(manifest, dict) else []
+    md_errors = verify_md_hook_errors(dict(info))
+    return manifest_errors, md_errors if manifest_errors or md_errors else hook_plan_errors(info)
+
+
+def hook_plan_errors(info: Mapping[str, Any]) -> list[str]:
+    """Errors of the complete ORIGINAL hook plan of a `discover_harness_dir` result ``info``: every verify.md
+    ``batch`` key, then the effective declaration (harness.json's raw ``hooks``, a JSON-string list decoded
+    duplicate-aware, else the verify.md hooks) under the manifest's schema version: version-gated keys
+    (`hook_report_version_errors`), then `validate_hooks` (the whole dense batch schedule). The hook runner refuses
+    on it before any selection and `harness_plan_errors` includes it; the manifest's other fields are not judged
+    here (explicit hooks may run against a harness whose remaining fields are invalid)."""
+    errors = [f"{VERIFY_MD_NAME} {e}" for e in info.get("md_batch_errors") or []]
+    manifest = info.get("manifest")
+    declared = manifest.get("hooks") if isinstance(manifest, dict) and manifest.get("hooks") is not None \
+        else info.get("hooks")
+    if declared is None or (isinstance(declared, list) and not declared):
+        return errors
+    errors += hook_report_version_errors(manifest, declared)
+    try:
+        validate_hooks(declared)
+    except ValueError as exc:
+        errors.append(str(exc))
+    return errors
+
+
+def refuse_invalid_plan(info: Mapping[str, Any]) -> None:
+    """``ValueError`` listing every `hook_plan_errors` of ``info``: no hook runs from an invalid plan, whatever subset
+    a caller selects."""
+    errors = hook_plan_errors(info)
+    if errors:
+        raise ValueError("; ".join(errors))
+
+
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
                     kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
-    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``. A hook
-    declaring ``report``, ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else
-    ``manifest``: explicit ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json
-    (`hook_report_version_errors`)."""
+    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds`` after the whole
+    plan validated (each keeps its ``batch``, so `batch_groups` omits emptied batches). A hook declaring ``report``,
+    ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else ``manifest``: explicit
+    ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json, and ``batch`` unless it is
+    schema v5 (`hook_report_version_errors`). Explicit ``hooks`` may be a subset of the approved schedule (owner
+    approval binds each one's batch membership), selected only once the discovered complete plan passed
+    `refuse_invalid_plan`."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
+    explicit = hooks is not None
+    info = discover_harness_dir(root)
+    if hooks is None and info["schema_error"]:
+        raise ValueError(info["schema_error"])
+    refuse_invalid_plan(info)
     if hooks is None:
-        info = discover_harness_dir(root)
-        if info["schema_error"]:
-            raise ValueError(info["schema_error"])
         hooks, manifest = info["hooks"], info["manifest"]
     version_errors = hook_report_version_errors(manifest, hooks)
     if version_errors:
         raise ValueError(version_errors[0])
-    hook_list = validate_hooks(hooks)
+    hook_list = validate_hooks(hooks, subset=explicit)
     return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]

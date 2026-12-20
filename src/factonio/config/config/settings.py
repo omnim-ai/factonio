@@ -7,6 +7,8 @@ import copy
 import os
 import stat
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -207,6 +209,62 @@ def investigation_report_path(workstream: str) -> Path:
     return run_data_dir(workstream) / "investigation.md"
 
 
+_YAML_PARSES: OrderedDict[tuple[str, str], Any] = OrderedDict()
+_YAML_PARSES_LOCK = threading.Lock()
+_YAML_PARSES_MAX = 8
+
+
+_SCALARS = (str, int, float, bool, type(None))
+
+
+class _NotPlainTree(Exception):
+    pass
+
+
+def _copy_tree(value: Any, seen: set[int]) -> Any:
+    kind = type(value)
+    if kind in _SCALARS:
+        return value
+    if (kind is not dict and kind is not list) or id(value) in seen:
+        raise _NotPlainTree  # a set/date/... node, or an alias (shared or recursive): deepcopy's graph semantics
+    seen.add(id(value))
+    if kind is list:
+        return [_copy_tree(item, seen) for item in value]
+    if not all(type(key) in _SCALARS for key in value):
+        raise _NotPlainTree
+    return {key: _copy_tree(item, seen) for key, item in value.items()}
+
+
+def _fresh(value: Any) -> Any:
+    """``copy.deepcopy(value)`` of a parsed YAML value: a tree of plain dicts, lists and immutable scalars is copied
+    directly (no memo walk); anything else (any alias, recursive or shared, or a non-plain node) by `copy.deepcopy`,
+    so cycles and sharing are kept exactly as before."""
+    try:
+        return _copy_tree(value, set())
+    except _NotPlainTree:
+        return copy.deepcopy(value)
+
+
+def load_yaml_text(path: Path, text: str) -> Any:
+    """``hermes_yaml.safe_load(text)`` of the file ``path`` as a fresh deep copy, parsed once per exact ``(path,
+    text)`` (a small LRU): callers still read the file every time, so an edit is a new key and never a stale value,
+    while the many reads of one unchanged ``config.yaml`` per sidebar request stop re-parsing it. A parse error is
+    never cached."""
+    from hermes_yaml import safe_load
+
+    key = (str(path), text)
+    with _YAML_PARSES_LOCK:
+        if key in _YAML_PARSES:
+            _YAML_PARSES.move_to_end(key)
+            return _fresh(_YAML_PARSES[key])
+    value = safe_load(text)
+    with _YAML_PARSES_LOCK:
+        _YAML_PARSES[key] = value
+        while len(_YAML_PARSES) > _YAML_PARSES_MAX:
+            _YAML_PARSES.popitem(last=False)
+    return _fresh(value)
+
+
 def read_plugin_settings_strict(config_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """Raw Factonio plugin settings from ``config_path`` (default: root ``config.yaml``), strictly read-only.
 
@@ -218,14 +276,12 @@ def read_plugin_settings_strict(config_path: Optional[Path] = None) -> Optional[
     if not os.path.lexists(path):
         return {}
     try:
-        from hermes_yaml import safe_load
-
         text = path.read_text(encoding="utf-8")
-    except (ImportError, OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError):
         return None
     try:
-        node: Any = safe_load(text)
-    except Exception:  # YAMLError is not public plugin API; safe constructors also raise ValueError
+        node: Any = load_yaml_text(path, text)
+    except Exception:  # YAMLError is not public plugin API; safe constructors raise ValueError; no hermes_yaml
         return None
     if node is None:
         return {}
@@ -235,7 +291,7 @@ def read_plugin_settings_strict(config_path: Optional[Path] = None) -> Optional[
         node = node.get(key)
         if node is None:
             return {}
-    return copy.deepcopy(node) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else None
 
 
 UNSET: Any = object()

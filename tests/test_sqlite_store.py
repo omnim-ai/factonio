@@ -1,5 +1,5 @@
-"""`foundation.sqlite_store`: the SQLite mechanics Factonio's own stores share (read-only opens, the one-time setup
-guard, ``BEGIN IMMEDIATE`` transactions). Store tests cover their schemas and queries, not these mechanics."""
+"""`foundation.sqlite_store`: the SQLite mechanics of `resources.db` (read-only opens, the one-time setup guard,
+``BEGIN IMMEDIATE`` transactions). The resource slot tests cover its schema and queries, not these mechanics."""
 
 import contextlib
 import fcntl
@@ -11,9 +11,7 @@ import unittest
 from pathlib import Path
 from typing import Iterator
 
-from factonio.foundation.sqlite_store import (
-    ensure_schema, has_table, immediate, init_guard, open_ro, open_rw, read_snapshot, sqlite_idle, table_columns,
-)
+from factonio.foundation.sqlite_store import ensure_schema, immediate, init_guard, open_ro, open_rw
 
 _FAST_S = 1.0
 
@@ -30,6 +28,10 @@ def _db() -> Iterator[Path]:
 def _values(path: Path) -> list[int]:
     with contextlib.closing(sqlite3.connect(path)) as conn:
         return [r[0] for r in conn.execute("SELECT v FROM t ORDER BY v")]
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (name,)).fetchone() is not None
 
 
 class _Boom(Exception):
@@ -62,32 +64,6 @@ class TestOpenRo(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 open_ro(missing, timeout_s=1).execute("SELECT 1")
             self.assertFalse(missing.exists())
-
-    def test_immutable_read_leaves_no_sidecars(self):
-        with _db() as path:
-            for sidecar in ("-wal", "-shm"):
-                path.with_name(path.name + sidecar).unlink(missing_ok=True)
-            with contextlib.closing(open_ro(path, timeout_s=1, immutable=True)) as conn:
-                self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone()[0], 1)
-            self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["store.db"])
-
-
-class TestSqliteIdle(unittest.TestCase):
-    def test_idle_only_without_wal_or_shm_beside_the_resolved_file(self):
-        with _db() as path:
-            for sidecar in ("-wal", "-shm"):
-                path.with_name(path.name + sidecar).unlink(missing_ok=True)
-            self.assertTrue(sqlite_idle(path))
-            link = path.with_name("link.db")
-            link.symlink_to(path)
-            self.assertTrue(sqlite_idle(link))
-            for sidecar in ("-wal", "-shm"):
-                with self.subTest(sidecar=sidecar):
-                    beside = path.with_name(path.name + sidecar)
-                    beside.write_bytes(b"")
-                    self.assertEqual((sqlite_idle(path), sqlite_idle(link)), (False, False))
-                    beside.unlink()
-
 
 class TestImmediate(unittest.TestCase):
     def test_commits_on_success_and_rolls_back_on_error(self):
@@ -196,7 +172,7 @@ class TestEnsureSchema(unittest.TestCase):
             with contextlib.closing(open_rw(path, busy_ms=100)) as conn:
                 self._ensure(conn, path, ready, lock)
                 self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
-                self.assertTrue(has_table(conn, "s"))
+                self.assertTrue(_has_table(conn, "s"))
             self.assertEqual(ready, {str(path.resolve())})
             with contextlib.closing(open(path.with_name("new.db.lock"), "a")) as fh, \
                     contextlib.closing(open_rw(path, busy_ms=100)) as conn:
@@ -212,7 +188,7 @@ class TestEnsureSchema(unittest.TestCase):
                 leftover.unlink(missing_ok=True)
             with contextlib.closing(open_rw(path, busy_ms=100)) as conn:
                 self._ensure(conn, path, ready, lock)
-                self.assertTrue(has_table(conn, "s"))
+                self.assertTrue(_has_table(conn, "s"))
 
     def test_a_held_setup_lock_times_out_and_marks_nothing_ready(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,40 +198,3 @@ class TestEnsureSchema(unittest.TestCase):
                     ensure_schema(conn, path, _SCHEMA, ready=ready, thread_lock=lock,
                                   deadline=time.monotonic() + 0.05, on_timeout=TimeoutError)
             self.assertEqual(ready, set())
-
-
-class TestReadHelpers(unittest.TestCase):
-    def test_read_snapshot_holds_one_read_transaction_and_always_rolls_back(self):
-        with _db() as path, contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
-            with read_snapshot(conn):
-                self.assertTrue(conn.in_transaction)
-                with read_snapshot(conn):  # nested: joins the outer snapshot
-                    self.assertTrue(conn.in_transaction)
-                self.assertTrue(conn.in_transaction)
-            self.assertFalse(conn.in_transaction)
-            with self.assertRaises(_Boom), read_snapshot(conn):
-                raise _Boom
-            self.assertFalse(conn.in_transaction)
-            with read_snapshot(None):
-                pass
-
-    def test_table_columns_and_has_table(self):
-        with _db() as path, contextlib.closing(sqlite3.connect(path)) as conn:
-            self.assertEqual(table_columns(conn, "t"), {"v"})
-            self.assertEqual(table_columns(conn, "absent"), set())
-            self.assertEqual((has_table(conn, "t"), has_table(conn, "absent")), (True, False))
-
-    def test_a_corrupt_store_reads_as_empty_columns_unless_strict(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            garbage = Path(tmp) / "garbage.db"
-            garbage.write_bytes(b"not sqlite" * 50)
-            with contextlib.closing(sqlite3.connect(garbage)) as conn:
-                self.assertEqual(table_columns(conn, "t"), set())
-                with self.assertRaises(sqlite3.DatabaseError):
-                    table_columns(conn, "t", strict=True)
-                with self.assertRaises(sqlite3.DatabaseError):
-                    has_table(conn, "t")
-
-
-if __name__ == "__main__":
-    unittest.main()

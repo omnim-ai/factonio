@@ -28,10 +28,12 @@ provides_tools:
   - factonio_spawn_build
   - factonio_spawn_verify
   - factonio_status
+  - factonio_mark_done
   - factonio_change_gate
   - factonio_land_change
   - factonio_publish_change
   - factonio_log_decision
+  - factonio_record_retry_decision
   - factonio_bootstrap_verify
   - factonio_restack_change
   - factonio_evaluate_panel
@@ -46,6 +48,9 @@ provides_hooks:
   - on_kanban_worker_exited
   - pre_tool_call
   - post_approval_response
+  - pre_llm_call
+  - post_compaction
+  - post_api_request
 config_schema:
   repos_root:
     type: str
@@ -79,7 +84,7 @@ config_schema:
     type: int
     default: 3
     label: "Default max retries"
-    description: "Maximum Retries per Unit (after a rejected Verdict, CI failure, crash, or timeout) before escalating to the user."
+    description: "Maximum Retries per Unit (after a rejected Verdict, CI failure, crash, or timeout); at the limit one read-only assessment Card decides an outcome and nothing proceeds until the owner records a Retry-limit decision."
   design_provider:
     type: str
     choices: [hermes, claude-design, "off"]

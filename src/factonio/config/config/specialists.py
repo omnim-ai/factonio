@@ -212,6 +212,40 @@ def resolve_reviewer_model(reviewer: SpecialistReviewer, code_check_model: Mappi
     return {**chosen, "source": f"specialist:{reviewer['id']}"}
 
 
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _roster_row_ok(row: Any) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    rid, digest, card = row.get("id"), row.get("brief_sha256"), row.get("card_id")
+    return (isinstance(rid, str) and ID_RE.fullmatch(rid) is not None and row.get("role") in ROLES
+            and isinstance(digest, str) and _HEX64_RE.fullmatch(digest) is not None
+            and (card is None or isinstance(card, str) and bool(card.strip())))
+
+
+def parse_roster(raw: Any) -> Optional[dict[str, Any]]:
+    """The ``spawn_verify`` roster ``raw`` (``{policy_revision, base_branch, reviewers}``) when it has the exact
+    Unit 2 shape: the integer schema 1, a 64-hex revision (``null`` only without a required reviewer), and reviewers
+    with unique valid ids, a role, a 64-hex brief digest and a non-blank or null ``card_id``; else ``None`` (callers
+    refuse it). An absent roster (``None``) is the empty roster of a policy-free round. ``base_branch`` is returned as
+    recorded (``null`` is never a wildcard)."""
+    if raw is None:
+        return {"policy_revision": None, "base_branch": None, "reviewers": []}
+    version = raw.get("schema_version") if isinstance(raw, Mapping) else None
+    if type(version) is not int or version != ROSTER_SCHEMA_VERSION:  # `True` / `1.0` are not the schema 1
+        return None
+    revision, rows = raw.get("policy_revision"), raw.get("reviewers")
+    if revision is not None and not (isinstance(revision, str) and _HEX64_RE.fullmatch(revision)):
+        return None
+    if not isinstance(rows, list) or not all(_roster_row_ok(r) for r in rows) \
+            or len({r["id"] for r in rows}) != len(rows):
+        return None
+    if revision is None and any(r["role"] == "required" for r in rows):
+        return None
+    return {"policy_revision": revision, "base_branch": raw.get("base_branch"), "reviewers": [dict(r) for r in rows]}
+
+
 def specialist_policy_view(raw: Any, code_check_model: Mapping[str, Any]) -> dict[str, Any]:
     """The read view of a stored policy (``specialists list``): ``valid`` / ``error``, both digests and every reviewer
     with its brief digest, model selection and resolved model. An invalid policy is ``valid: False`` with its
@@ -229,3 +263,56 @@ def specialist_policy_view(raw: Any, code_check_model: Mapping[str, Any]) -> dic
                        "brief_sha256": brief_sha256(r["brief"]), "model": model_selection(r),
                        "resolved_model": resolve_reviewer_model(r, code_check_model)} for r in reviewers],
     }
+
+
+_EDIT_FIELDS = frozenset({"name", "role", "brief", "model"})
+
+
+def upsert_reviewer(current: list[SpecialistReviewer], rid: Any, fields: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The raw list with reviewer ``rid`` edited in place (only the given ``fields`` change; the ``id`` never does)
+    or, when absent, appended (it then needs ``name``, ``role`` and ``brief``; an omitted ``model`` inherits). The
+    caller validates the result with `validate_policy`."""
+    unknown = sorted(str(k) for k in fields if k not in _EDIT_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown reviewer field(s); allowed: {', '.join(sorted(_EDIT_FIELDS))}")
+    out: list[dict[str, Any]] = [dict(r) for r in current]
+    for reviewer in out:
+        if reviewer["id"] == rid:
+            if not fields:
+                raise ValueError(f"nothing to change for reviewer {rid!r}: pass at least one field")
+            reviewer.update(fields)
+            return out
+    missing = [k for k in ("name", "role", "brief") if k not in fields]
+    if missing:
+        raise ValueError(f"a new reviewer needs {', '.join(missing)}")
+    return [*out, {"id": rid, "model": None, **fields}]
+
+
+def remove_reviewer(current: list[SpecialistReviewer], rid: Any) -> list[dict[str, Any]]:
+    """The raw list without reviewer ``rid``; ``ValueError`` when no reviewer has that id."""
+    if all(r["id"] != rid for r in current):
+        raise ValueError(f"no specialist reviewer has id {rid!r}")
+    return [dict(r) for r in current if r["id"] != rid]
+
+
+def _audit_row(reviewer: Optional[SpecialistReviewer]) -> Optional[dict[str, Any]]:
+    if reviewer is None:
+        return None
+    return {"role": reviewer["role"], "brief_sha256": brief_sha256(reviewer["brief"]),
+            "model": model_selection(reviewer)}
+
+
+def policy_change(old: list[SpecialistReviewer], new: list[SpecialistReviewer]) -> dict[str, Any]:
+    """The Decision Trail evidence of one policy write: each added, removed or edited reviewer (by ``id``) with its
+    old and new role, brief digest and model selection, and the old and new ``required_policy_revision``. Brief
+    text and names are never included."""
+    before, after = {r["id"]: r for r in old}, {r["id"]: r for r in new}
+    changed = []
+    for rid in sorted(before.keys() | after.keys()):
+        if before.get(rid) == after.get(rid):
+            continue
+        kind = "added" if rid not in before else "removed" if rid not in after else "edited"
+        changed.append({"id": rid, "change": kind, "old": _audit_row(before.get(rid)),
+                        "new": _audit_row(after.get(rid))})
+    return {"changed_reviewers": changed, "old_required_policy_revision": required_policy_revision(old),
+            "new_required_policy_revision": required_policy_revision(new)}

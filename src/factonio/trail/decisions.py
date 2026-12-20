@@ -18,6 +18,7 @@ from ..config.config import WORKSTREAM_MODES
 from ..foundation.validators import (
     decision_request_fingerprint,
     is_full_sha,
+    validate_decision_id,
     validate_idempotency_key,
 )
 from ..foundation.vocabulary import (
@@ -27,14 +28,16 @@ from ..foundation.vocabulary import (
     JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
     TRAIL_SIGNALS,
+    WORKSTREAM_BOARD_DECISION,
+    WORKSTREAM_PAUSE_DECISIONS,
     canonical_or_legacy,
     contains_holdout_reference,
     scrub_public,
 )
 from .audit import (
     ACTIVE_DV_SQL,
-    RECEIPT_DECISIONS,
     GateKey,
+    active_receipt_rows,
     audit_trail_evidence,
     audit_trail_on_conn,
     extract_merged_pr,
@@ -55,6 +58,7 @@ from .store import (
     now_iso,
     query_trail_ro,
     read_trail_snapshot,
+    require_board_history,
     resolve_db_path,
     resolve_repo_slug,
     trail_db_exists,
@@ -76,13 +80,15 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     *MECHANICAL_VERIFY_DECISIONS, "phase_3a", "spawn_verify", "verify_panel",
     "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "close_change",
     # Retired system decision names stay reserved so no note can forge or supersede a historical system row.
-    "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr",
-    "close_workstream",
+    "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "close_workstream",
     "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_build", "spawn_design",
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
     # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
-    "countersign_rejection",
+    "countersign_rejection", "countersign_specialist",
+    # Owner-only: `repos.registry.write_specialist_policy` (`specialists set|remove`, `PATCH /repos/{slug}`), the
+    # `retry-decision` CLI / approval-gated `factonio_record_retry_decision`; the Retry-limit Card spawns.
+    "update_specialist_policy", "retry_limit_decision", "spawn_assessment", "spawn_amendment",
     # Owner-only: written by `hermes factonio harness approve --accept-journey-loosening`, never by an agent tool.
     JOURNEY_ACCEPTANCE_DECISION,
     # Written only by the role-drift guard in the worker's `pre_tool_call` hook (`entrypoints.agent_tools`).
@@ -90,6 +96,10 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Bound to a Card's current block by run id (`projections.interventions`): only Factonio's own request tool and
     # the read-only blocker re-check write them, so no note can forge or supersede an owner-facing intervention.
     "intervention_request", "blocker_recheck",
+    # Owner-only: written by `hermes factonio pause` / `resume` (`orchestrator.pause`); the newest decides the pause.
+    *WORKSTREAM_PAUSE_DECISIONS,
+    # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
+    WORKSTREAM_BOARD_DECISION,
 })
 
 
@@ -122,20 +132,10 @@ def _check_supersedes_target(conn: sqlite3.Connection, sup: str, *, reject_reser
 
 
 def log_decision(
-    decision: str,
-    *,
-    workstream: Optional[str] = None,
-    repo_slug: Optional[str] = None,
-    phase: Optional[str] = None,
-    card_id: Optional[str] = None,
-    actor: Optional[str] = None,
-    why: Optional[str] = None,
-    evidence: Optional[Mapping[str, Any]] = None,
-    result: Optional[str] = None,
-    supersedes_id: Optional[str] = None,
-    db_path: Optional[Path] = None,
-    reject_reserved: bool = False,
-    idempotency_key: Optional[str] = None,
+    decision: str, *, workstream: Optional[str] = None, repo_slug: Optional[str] = None, phase: Optional[str] = None,
+    card_id: Optional[str] = None, actor: Optional[str] = None, why: Optional[str] = None,
+    evidence: Optional[Mapping[str, Any]] = None, result: Optional[str] = None, supersedes_id: Optional[str] = None,
+    db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Append one decision row and return it (enriched like `query_decisions`).
 
@@ -143,7 +143,10 @@ def log_decision(
     reference an existing row (`DecisionNotFoundError`), or (``reject_reserved``: user- and agent-facing surfaces) a
     reserved system decision either logged or targeted by ``supersedes_id``. Every free-text field (including
     ``repo_slug`` and ``phase``) and the evidence pass through `scrub_public` before they are persisted. With an
-    ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row).
+    ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row). A Workstream's row appends
+    only to an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one for
+    a Workstream): a missing or damaged store is `TrailUnavailable` (``state_unknown``). A row with no Workstream (a
+    Repository-level owner write such as the specialist policy) creates a missing store, as before pause existed.
     """
     row, _ = _append_decision(
         decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,
@@ -164,6 +167,11 @@ def log_decision_idempotent(decision: str, **kwargs: Any) -> tuple[dict[str, Any
     return row, status == "replayed"
 
 
+def new_decision_id() -> str:
+    """A fresh decision row id, for a caller that must name its row before it is appended (``row_id``)."""
+    return f"d_{uuid.uuid4().hex[:12]}"
+
+
 def log_decision_once(
     decision: str, *, existing: Callable[[sqlite3.Connection], Optional[str]],
     request_evidence: Optional[Mapping[str, Any]] = None, **kwargs: Any,
@@ -172,13 +180,17 @@ def log_decision_once(
 
     In the same ``BEGIN IMMEDIATE`` transaction as the append: a committed ``idempotency_key`` replays
     (``"replayed"``); else ``existing(conn)`` names an already recorded row id, which is returned (``"existing"``)
-    and the key, if any, is bound to it; else the row is appended (``"written"``). ``request_evidence`` (default:
-    the evidence) is what the key's request fingerprint covers, so mutable observations can stay out of it.
+    and the key, if any, is bound to it; else the row is appended (``"written"``) with the ``repo_slug`` and
+    ``evidence`` an optional ``late()`` returns then (what ``existing`` observed), else the given ones. The key's
+    request fingerprint covers ``request_evidence`` (default: the evidence), so mutable observations can stay out of
+    it. An exception from ``existing`` or ``late`` writes nothing.
+    ``row_id`` (a fresh `new_decision_id`) is the id a written row gets.
     """
     return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
 
 
 Chain = Callable[[list[dict[str, Any]]], Optional[str]]
+Late = Callable[[], Mapping[str, Any]]
 
 
 def log_decision_superseding(decision: str, *, chain: Chain, card_id: str, **kwargs: Any) -> dict[str, Any]:
@@ -211,28 +223,29 @@ def _decision_evidence(evidence: Optional[Mapping[str, Any]]) -> Any:
     return json.loads(json.dumps(dict(evidence), default=str))
 
 
+def _evidence_json(plain: Any) -> str:
+    # Round-trip first so non-JSON values (paths, ...) are scrubbed in the exact text form they are stored in.
+    return json.dumps(scrub_public(plain), sort_keys=True)
+
+
+def _late_values(values: tuple[Any, ...], fields: Mapping[str, Any]) -> tuple[Any, ...]:
+    """``values`` with the ``repo_slug`` and ``evidence`` a `log_decision_once` ``late`` callable decided."""
+    return (*values[:3], _public(resolve_repo_slug(fields.get("repo_slug"))), *values[4:9],
+            _evidence_json(_decision_evidence(fields.get("evidence"))), *values[10:])
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _append_decision(
-    decision: str,
-    *,
-    workstream: Optional[str] = None,
-    repo_slug: Optional[str] = None,
-    phase: Optional[str] = None,
-    card_id: Optional[str] = None,
-    actor: Optional[str] = None,
-    why: Optional[str] = None,
-    evidence: Optional[Mapping[str, Any]] = None,
-    result: Optional[str] = None,
-    supersedes_id: Optional[str] = None,
-    db_path: Optional[Path] = None,
-    reject_reserved: bool = False,
-    idempotency_key: Optional[str] = None,
+    decision: str, *, workstream: Optional[str] = None, repo_slug: Optional[str] = None, phase: Optional[str] = None,
+    card_id: Optional[str] = None, actor: Optional[str] = None, why: Optional[str] = None,
+    evidence: Optional[Mapping[str, Any]] = None, result: Optional[str] = None, supersedes_id: Optional[str] = None,
+    db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
     existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
-    request_evidence: Optional[Mapping[str, Any]] = None,
-    chain: Optional[Chain] = None,
+    request_evidence: Optional[Mapping[str, Any]] = None, chain: Optional[Chain] = None, late: Optional[Late] = None,
+    row_id: Optional[str] = None,
 ) -> tuple[dict[str, Any], str]:
     text = str(decision or "").strip()
     if not text:
@@ -240,8 +253,7 @@ def _append_decision(
     if reject_reserved:
         validate_user_decision(text)
     plain_evidence = _decision_evidence(evidence)
-    # Round-trip first so non-JSON values (paths, ...) are scrubbed in the exact text form they are stored in.
-    evidence_json = json.dumps(scrub_public(plain_evidence), sort_keys=True)
+    evidence_json = _evidence_json(plain_evidence)
     sup = str(supersedes_id).strip() if supersedes_id else None
     repo = resolve_repo_slug(repo_slug)
     idem: Optional[tuple[str, str]] = None
@@ -255,19 +267,19 @@ def _append_decision(
         idem = (_sha256(key), request_hash)
     if sup is not None and not trail_db_exists(resolve_db_path(db_path)):
         raise DecisionNotFoundError(f"supersedes_id {sup!r} does not reference an existing decision")
-    row_id = f"d_{uuid.uuid4().hex[:12]}"
+    row_id = new_decision_id() if row_id is None else validate_decision_id(row_id, "row_id")
     values = (
         row_id, now_iso(), _public(workstream), _public(repo), _public(phase), _public(card_id),
         _public(actor) or "orchestrator", _public(text), _public(why), evidence_json, _public(result), sup,
     )
 
     def _append() -> tuple[dict[str, Any], str]:
-        with closing(facade()._connect(db_path, retry=False)) as conn:
+        with closing(facade()._connect(db_path, retry=False, create=not values[2])) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row_values = values if chain is None else _chain_head(conn, values, chain)
                 stored_id, status = _append_in_transaction(conn, row_values, idem, reject_reserved=reject_reserved,
-                                                           existing=existing)
+                                                           existing=existing, late=late)
                 stored = conn.execute("SELECT * FROM decisions WHERE id = ?", (stored_id,)).fetchone()
                 row = enrich(conn, [stored])[0]
                 # A replay wrote nothing: release the write lock without a commit.
@@ -280,7 +292,7 @@ def _append_decision(
                 raise
             return row, status
 
-    row, status = with_retry(_append)
+    row, status = with_retry(_append, workstream=workstream or None)
     if status == "written":
         _notify_written(row)
     return row, status
@@ -315,6 +327,7 @@ _APPEND_SQL = (
 def _append_in_transaction(
     conn: sqlite3.Connection, values: tuple[Any, ...], idem: Optional[tuple[str, str]], *, reject_reserved: bool,
     existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
+    late: Optional[Late] = None,
 ) -> tuple[str, str]:
     """Inside one write transaction: ``(row id, "written" | "replayed" | "existing")`` (nothing appended unless
     ``"written"``; an ``"existing"`` row gets the idempotency key bound)."""
@@ -330,12 +343,14 @@ def _append_in_transaction(
             return str(known[1]), "written" if known[1] == row_id else "replayed"
     if sup is not None:
         _check_supersedes_target(conn, sup, reject_reserved=reject_reserved)
+    if reject_reserved and values[2]:  # a user or agent note never stands in for a Workstream's lost history
+        require_board_history(conn, str(values[2]))
     # Idempotent under retry: a commit that landed before a transient error is not duplicated.
     if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is not None:
         return str(row_id), "written"
     found = existing(conn) if existing is not None else None
     if found is None:
-        conn.execute(_APPEND_SQL, values)
+        conn.execute(_APPEND_SQL, values if late is None else _late_values(values, late()))
     if idem is not None:
         conn.execute(
             "INSERT INTO decision_idempotency(key_hash, request_hash, decision_id, created_at) VALUES (?, ?, ?, ?)",
@@ -615,6 +630,27 @@ def query_decisions_by_name_safe(
         return None
 
 
+def query_decisions_in_append_order(decisions: tuple[str, ...], *, workstream: str,
+                                    db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """Every ``workstream`` row named in ``decisions`` (superseded too, never windowed) in Decision Trail append order
+    (``rowid``, oldest first, whatever its ``ts``), read-only like `query_decisions_by_name`; ``ValueError`` for an
+    empty ``decisions`` or a blank / non-string name."""
+    if not decisions or not all(isinstance(d, str) and d.strip() for d in decisions):
+        raise ValueError("decisions must be non-empty strings")
+    path = resolve_db_path(db_path)
+    if not trail_db_exists(path):
+        return []
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        where_sql, params = filter_sql(
+            workstream=workstream, repo=None, phase=None, card_id=None, since=None, include_superseded=True,
+            workstream_col=workstream_column(conn, "decisions"),
+        )
+        names = f"decision IN ({','.join('?' for _ in decisions)})"
+        clause = f"{where_sql} AND {names}" if where_sql else f" WHERE {names}"
+        rows = conn.execute(f"SELECT * FROM decisions{clause} ORDER BY rowid", [*params, *decisions]).fetchall()
+        return enrich(conn, rows)
+
+
 def get_decision(decision_id: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """One decision by id (enriched like `query_decisions`), or ``None`` when absent. Read-only."""
     key = str(decision_id or "").strip()
@@ -881,9 +917,12 @@ def _governing_by_workstream(out: dict[str, Optional[list[dict[str, Any]]]], ite
 
 
 def mechanical_verify_from_trail(
-    workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None,
+    keep: Optional[Callable[[str, Mapping[str, Any], Any], bool]] = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{workstream: [gate summary, ...]}``: the newest active Mechanical Verification receipt per repository and target.
+    """``{workstream: [gate summary, ...]}``: the newest active Mechanical Verification receipt per repository and target
+    (``keep``: instead each active one ``keep(workstream, evidence, ts)`` admits, oldest first by ``ts`` then trail
+    order, each with its own earned fast path; no other receipt is summarized).
 
     Same-number PRs (or same-name branches) in distinct repositories keep separate receipts and fast-path
     spawns, keyed by the canonical ``owner-repo`` slug (``repo_slug`` on each summary).
@@ -892,18 +931,10 @@ def mechanical_verify_from_trail(
     names) and `scrub_public`-cleaned; barrier-tainted workstreams are omitted and tainted values redacted.
     Strictly read-only (``mode=ro``): an absent or unreadable `trail.db` yields ``{}`` and is never created.
     """
-    wanted = [t for t in wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
-    if not wanted:
-        return {}
     path = resolve_db_path(db_path)
-    rows = read_rows_ro(
-        path,
-        ACTIVE_DV_SQL.format(decisions=RECEIPT_DECISIONS,
-                              where=f"AND d.{{ws}} IN ({','.join('?' for _ in wanted)})"),
-        [*MECHANICAL_VERIFY_DECISIONS, *wanted], conn,
-    )
-    if rows is None:
-        return {}
+    wanted, rows = active_receipt_rows(workstreams, path, conn)
+    if not wanted or not rows:
+        return {} if not wanted or rows is None else {t: [] for t in wanted}
     spawns = _fast_path_spawns(path, wanted, conn)
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     seen: set[GateKey] = set()
@@ -914,7 +945,7 @@ def mechanical_verify_from_trail(
         # Dedupe before scrubbing; `seen` grows only on acceptance, so a newer rejected receipt falls through.
         repo = repo_key(row["repo_slug"])
         ev = row_to_dict(row)["evidence"]
-        if (workstream, repo, gate_target(ev)) in seen:
+        if (workstream, repo, gate_target(ev)) in seen if keep is None else not keep(workstream, ev, row["ts"]):
             continue
         gate = public_gate(row, ev)
         if gate is None:
@@ -924,7 +955,7 @@ def mechanical_verify_from_trail(
         if _earned_fast_path(gate[1], spawns.get(key)):
             gate[1]["blackbox_mode"] = BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
         out[workstream].append(gate[1])
-    return out
+    return out if keep is None else {t: v[::-1] for t, v in out.items()}
 
 
 def _fast_path_spawns(path: Path, workstreams: list[str],
@@ -960,3 +991,10 @@ def _earned_fast_path(gate: Mapping[str, Any], spawn: Optional[Mapping[str, Any]
         return bool(spawn["mechanical_verify_decision_id"] == gate["decision_id"])
     sha = spawn["head_sha"]
     return is_full_sha(sha) and str(sha).lower() == gate["head_sha"] and spawn["ts"] >= gate["ts"]
+
+
+def receipt_history_from_trail(workstreams: Iterable[str], *, conn: Optional[sqlite3.Connection],
+                               keep: Callable[[str, Mapping[str, Any], Any], bool]) -> dict[str, list[dict[str, Any]]]:
+    """Active public receipts `keep(ws, ev, ts)` admits on lent ``conn``, oldest first (read-only)."""
+    has = conn is not None and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone()
+    return mechanical_verify_from_trail(workstreams, conn=conn, keep=keep) if has else {}

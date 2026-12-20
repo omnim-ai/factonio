@@ -22,15 +22,19 @@ export const STYLES = `
   --fc2-bad: var(--dt-destructive);
   --fc2-warn: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success))));
   --fc2-info: var(--ui-info, var(--ui-accent));
+  /* Small accent text: the raw host accent reads below 4.5:1 on light surfaces, so light mixes it toward the text
+     colour; dark keeps the raw accent. Borders, fills and focus rings keep the raw tones above. */
+  --fc2-accent-text: light-dark(color-mix(in srgb, var(--ui-accent, var(--fc2-fg-0)) 60%, var(--fc2-fg-0)), var(--ui-accent, var(--fc2-fg-0)));
+  --fc2-info-text: var(--ui-info, var(--fc2-accent-text));
   --fc2-muted: var(--ui-text-secondary);
-  --fc2-tone: var(--fc2-muted);
+  --fc2-tone: var(--fc2-muted); --fc2-ink: var(--fc2-muted);
 }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="ok"] { --fc2-tone: var(--fc2-ok); }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="info"] { --fc2-tone: var(--fc2-info); }
-:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="muted"] { --fc2-tone: var(--fc2-muted); }
-.fc2-tone, .fc2-spine-step { display: inline-flex; align-items: center; color: color-mix(in srgb, var(--fc2-tone) 82%, var(--fc2-fg-0)); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="ok"] { --fc2-tone: var(--fc2-ok); --fc2-ink: var(--fc2-ok); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="bad"] { --fc2-tone: var(--fc2-bad); --fc2-ink: var(--fc2-bad); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="warn"] { --fc2-tone: var(--fc2-warn); --fc2-ink: var(--fc2-warn); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="info"] { --fc2-tone: var(--fc2-info); --fc2-ink: var(--fc2-info-text); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="muted"] { --fc2-tone: var(--fc2-muted); --fc2-ink: var(--fc2-muted); }
+.fc2-tone, .fc2-spine-step { display: inline-flex; align-items: center; color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
 .fc2-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .fc2-mono, .fc2-cmd code { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); font-variant-ligatures: none; }
 .fc2-g { width: 11px; height: 11px; flex: none; fill: currentColor; overflow: visible; }
@@ -40,7 +44,7 @@ export const STYLES = `
 :root[data-renderer-animations-paused] .fc2-spin { animation: none !important; }
 .fc2-chev { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--fc2-dur) var(--fc2-ease); }
 [aria-expanded="true"] > .fc2-chev { transform: rotate(90deg); }
-.fc2-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none; border: 1px solid color-mix(in srgb, var(--fc2-tone) 40%, transparent); border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-tone) 12%, transparent); color: color-mix(in srgb, var(--fc2-tone) 82%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 500; line-height: 16px; white-space: nowrap; }
+.fc2-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none; border: 1px solid color-mix(in srgb, var(--fc2-tone) 40%, transparent); border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-tone) 12%, transparent); color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 500; line-height: 16px; white-space: nowrap; }
 .fc2-badge--md { height: 24px; padding: 0 8px; font-size: var(--fc2-t12); }
 .fc2-spine { display: inline-flex; align-items: center; gap: 3px; flex: none; }
 .fc2-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; min-width: 28px; padding: 3px 10px; flex: none; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); font-weight: 500; line-height: 20px; white-space: nowrap; cursor: pointer; user-select: none; transition: background-color var(--fc2-dur) var(--fc2-ease), border-color var(--fc2-dur) var(--fc2-ease); }
@@ -86,7 +90,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-act-consequence { margin: 0; color: var(--fc2-fg-0); }
 .fc2-act-reason { margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-1); }
 /* One hover / press vocabulary: colour only, nothing moves. :not(:disabled) outranks the later per-row :hover. */
-:is(.fc2-disc-btn, .fc2-seg-btn, .fc2-rws-toggle, .fc2-rws-menu-item, .fc2-led-main, .fc2-tab, .fc2-u-open) { transition: background-color var(--fc2-dur) var(--fc2-ease), color var(--fc2-dur) var(--fc2-ease); }
+:is(.fc2-disc-btn, .fc2-seg-btn, .fc2-rws-toggle, .fc2-rws-menu-item, .fc2-led-main, .fc2-tab) { transition: background-color var(--fc2-dur) var(--fc2-ease), color var(--fc2-dur) var(--fc2-ease); }
 .fc2-btn:active:not(:disabled) { background: var(--fc2-sel); }
 .fc2-btn--pri:active:not(:disabled) { background: var(--fc2-fg-0); opacity: .82; }
 :is(.fc2-pick, .fc2-unit-row, .fc2-urow, .fc2-sp-row, .fc2-item-head, .fc2-nav-row, .fc2-led-main, .fc2-rws-toggle, .fc2-disc-btn, .fc2-step, .fc2-rws-menu-item):active:not(:disabled) { background: var(--fc2-sel); }
@@ -140,7 +144,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* == fc2:inbox == */
 .fc2-view-head { margin: 8px 0 16px; }
 .fc2-view-title { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; text-wrap: balance; }
-.fc2-link { display: inline-flex; align-items: center; min-height: 24px; padding: 0; border: 0; background: none; color: var(--ui-accent, var(--fc2-fg-0)); font: inherit; font-weight: 500; text-align: left; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 3px; cursor: pointer; }
+.fc2-link { display: inline-flex; align-items: center; min-height: 24px; padding: 0; border: 0; background: none; color: var(--fc2-accent-text); font: inherit; font-weight: 500; text-align: left; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 3px; cursor: pointer; }
 .fc2-link:hover { text-decoration-color: currentColor; }
 .fc2-link:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; border-radius: var(--fc2-r1); }
 .fc2-chip { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r1); background: var(--fc2-bg-1); color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; white-space: nowrap; }
@@ -169,8 +173,6 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-item-act { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 400px; padding: 6px 8px; }
 .fc2-item-body { display: flex; flex-direction: column; gap: 12px; margin: 4px 4px 0; padding: 12px 8px 8px 33px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); }
 .fc2-item-context { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; }
-.fc2-reply { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
-.fc2-reply > p { margin: 0; }
 .fc2-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 /* The one filled action of a page detail: the first served action of the selected needs-you item. */
 :is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] > .fc2-act:first-child:not(.fc2-confirm) .fc2-btn:is([data-action="run"], [data-action="hold"], [data-action="open-confirm"]) { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
@@ -183,6 +185,60 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
   .fc2-item-main { grid-template-columns: minmax(0, 1fr); }
   .fc2-item-act { align-items: flex-start; max-width: none; padding-left: 37px; }
 }
+
+/* == fc2:intervention == The shared intervention card (Work tab detail, Inspector owner action block): every served
+   text wraps in full at any width (no ellipsis, clamp or horizontal scroll); at most one filled button. */
+.fc2-iv { display: flex; flex-direction: column; gap: 20px; min-width: 0; font-size: var(--fc2-t13); }
+.fc2-iv :is(p, ul, ol, dl, h2, h3) { margin: 0; }
+.fc2-iv :is(ul, ol) { padding: 0; list-style: none; }
+.fc2-iv > * { max-width: 72ch; }
+.fc2-iv-head { display: flex; flex-direction: column; gap: 4px; }
+.fc2-iv-headline { font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; text-wrap: balance; overflow-wrap: anywhere; }
+.fc2-iv-meta { color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; text-wrap: pretty; }
+.fc2-iv-lead { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-iv-lead .fc2-link { min-height: 24px; font-size: var(--fc2-t12); font-weight: 400; }
+.fc2-iv-lead > span { display: inline-flex; align-items: center; min-height: 24px; }
+.fc2-iv .fc2-link { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.fc2-iv-sec { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fc2-iv-text { color: var(--fc2-fg-0); text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-iv-text strong { font-weight: 600; }
+.fc2-iv-pre { white-space: pre-wrap; }
+.fc2-iv-opts { display: flex; flex-direction: column; gap: 10px; }
+.fc2-iv-opt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fc2-iv-opt-h { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-weight: 600; overflow-wrap: anywhere; }
+.fc2-iv-rec { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 400; line-height: 16px; }
+.fc2-iv-opt-c { color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-iv-state { display: flex; align-items: flex-start; gap: 8px; color: var(--fc2-fg-0); font-weight: 500; overflow-wrap: anywhere; }
+.fc2-iv-state > .fc2-tone { height: 20px; }
+.fc2-iv-files { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding-left: 19px; color: var(--fc2-fg-1); }
+/* A served file name: verbatim text, spaces kept, isolated from its neighbours; a format character shows as a marker. */
+.fc2-iv-file { padding: 0 4px; border-radius: var(--fc2-r1); background: var(--fc2-bg-2); white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.fc2-iv-mark { margin: 0 1px; padding: 0 3px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r1); color: var(--fc2-fg-1); font-size: var(--fc2-t11); unicode-bidi: isolate; }
+.fc2-iv .fc2-kv { align-items: baseline; }
+.fc2-iv .fc2-kv dd { overflow-wrap: anywhere; }
+.fc2-iv-act { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+/* One column, every button as wide as the widest (never wider than the card); a long label wraps inside its button. */
+.fc2-iv-resp { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; width: fit-content; max-width: 100%; min-width: 0; }
+.fc2-iv-resp .fc2-btn { min-width: 0; white-space: normal; overflow-wrap: anywhere; text-wrap: balance; }
+.fc2-iv-act > p { margin: 0; }
+.fc2-iv-status:empty { display: none; }
+.fc2-iv .fc2-item-act { align-items: flex-start; max-width: none; padding: 0; }
+.fc2-iv .fc2-act .fc2-btn { white-space: normal; overflow-wrap: anywhere; }
+.fc2-iv-more { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fc2-iv-more .fc2-disc-btn { margin-left: -4px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 500; }
+.fc2-iv-more .fc2-disc-body:not([hidden]) { display: flex; flex-direction: column; gap: 8px; padding: 4px 0 10px 16px; }
+.fc2-iv .fc2-state { padding: 4px 0; text-align: left; font-size: var(--fc2-t12); }
+.fc2-iv .fc2-note { margin: 0; text-wrap: pretty; overflow-wrap: anywhere; }
+/* The worker's own words: the report block with the UI font; in full up to 70% of the window height, then it scrolls. */
+.fc2-report.fc2-report--prose { max-height: 70vh; font-family: inherit; font-size: var(--fc2-t13); line-height: 20px; }
+.fc2-iv-rows { display: flex; flex-direction: column; gap: 8px; }
+.fc2-iv-row { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.fc2-iv-row > .fc2-help { margin: 0; }
+.fc2-iv-prior { display: flex; flex-direction: column; gap: 6px; padding-left: 10px; border-left: 2px solid var(--fc2-line); }
+.fc2-iv-prior > :is(.fc2-iv-opt-c, .fc2-help, .fc2-iv-row) { padding-left: 19px; }
+.fc2-iv-prior > .fc2-link { align-self: flex-start; margin-left: 19px; }
+.fc2-insp-act > .fc2-iv { align-self: stretch; }
+@media (forced-colors: active) { .fc2-iv-prior, .fc2-iv-mark { border-color: CanvasText; } }
 
 /* == fc2:workstreams == */
 .fc2-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; }
@@ -204,7 +260,43 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-unit-row:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-unit-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-unit-state { flex: none; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
+.fc2-ws .fc2-done, .fc2-sec .fc2-done { border-top: 1px solid var(--fc2-line); }
+:is(.fc2-ws, .fc2-sec) .fc2-done .fc2-disc-btn { width: 100%; min-height: 28px; padding: 0 8px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; }
+:is(.fc2-ws, .fc2-sec) .fc2-done .fc2-disc-body { padding: 0; }
 .fc2-more { align-self: center; margin-top: 4px; }
+
+/* == fc2:work-deps == A Queued unit's served reason line, and the selected workstream's plan table (Unit dependencies). */
+.fc2-unit-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+/* A row with a reason line: spine, title and state share the first 20px line. */
+.fc2-unit-row:has(> .fc2-unit-text) { align-items: flex-start; }
+.fc2-unit-row:has(> .fc2-unit-text) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
+.fc2-unit-text > .fc2-unit-title { line-height: 20px; }
+.fc2-unit-reason { display: block; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); white-space: normal; overflow-wrap: anywhere; }
+.fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
+.fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
+.fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
+.fc2-deps td { padding: 4px 8px; border-top: 1px solid var(--fc2-line); line-height: 24px; vertical-align: top; }
+.fc2-dep-row:focus { outline: 2px solid var(--fc2-focus); outline-offset: -2px; background: var(--fc2-sel); }
+.fc2-dep-num, .fc2-dep-change, .fc2-dep-state { white-space: nowrap; }
+.fc2-dep-num { color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
+.fc2-dep-change, .fc2-dep-state { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
+.fc2-dep-title { width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.fc2-dep-lead { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.fc2-dep-open { min-width: 24px; color: var(--fc2-fg-0); font-weight: 400; text-decoration: none; }
+.fc2-dep-open:hover { text-decoration: underline; }
+.fc2-dep-change > .fc2-link { min-width: 24px; }
+.fc2-dep-plain { color: var(--fc2-fg-2); }
+.fc2-dep-on { min-width: 104px; }
+.fc2-dep-none { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
+.fc2-dep-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 0; }
+.fc2-dep-chip { min-width: 24px; min-height: 24px; padding: 0 6px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r1); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t12); line-height: 22px; font-variant-numeric: tabular-nums; cursor: pointer; }
+.fc2-dep-chip:hover { background: var(--fc2-bg-2); }
+.fc2-dep-chip:focus-visible, .fc2-dep-open:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 1px; }
+.fc2-dep-outside { margin: 16px 0 4px; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
+@media (forced-colors: active) {
+  .fc2-dep-chip { border-color: CanvasText; }
+  .fc2-dep-row:focus { outline-color: Highlight; }
+}
 
 /* == fc2:inspector == */
 .fc2-bc { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-bottom: 8px; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
@@ -234,7 +326,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-card-status { min-width: 56px; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-card-title { flex: 1 1 200px; min-width: 0; }
 .fc2-timer { font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
-.fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
+.fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-recap { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-recap-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--fc2-fg-1); }
 .fc2-decision { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 28px; }
@@ -256,7 +348,23 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* The hold help sits tight under its button, and Type SHA instead beside the hold button, at every density. */
 .fc2-act > .fc2-help { margin: 0; }
 .fc2-act > .fc2-act-row { align-items: center; gap: 4px 12px; }
+/* A unit's Specialist reviews: a compact state badge beside its sentence, toned reviewer rows, earlier rounds. */
+.fc2-sr-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 8px; }
+.fc2-sr-why { flex: 1 1 240px; min-width: 0; text-wrap: pretty; }
+.fc2-sr-list { display: flex; flex-direction: column; gap: 14px; margin: 8px 0 0; padding: 0; list-style: none; }
+.fc2-sr { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fc2-sr .fc2-card-status.fc2-tone { gap: 6px; min-width: 96px; color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
+.fc2-sr-body { display: flex; flex-direction: column; gap: 4px; padding-left: 10px; }
+.fc2-sr-body > p { margin: 0; text-wrap: pretty; }
+.fc2-sr-reason { color: var(--fc2-fg-1); }
+.fc2-sr-findings { display: flex; flex-direction: column; gap: 2px; margin: 0; padding-left: 18px; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
+.fc2-sr-round { display: flex; flex-direction: column; gap: 6px; margin-top: 16px; }
+.fc2-sr-acts { margin-top: 12px; }
+.fc2-sr .fc2-chip, .fc2-sr-acts .fc2-btn { max-width: 100%; }
+.fc2-sr .fc2-chip { overflow: hidden; text-overflow: ellipsis; }
+.fc2-sr-acts .fc2-btn { white-space: normal; text-align: left; }
 @container (max-width: 640px) {
+  .fc2-sr .fc2-card-status.fc2-tone { min-width: 0; }
   .fc2-stepper { grid-auto-flow: row; }
   .fc2-step { border-left: 0; border-top: 1px solid var(--fc2-line); min-height: 44px; }
   .fc2-step:first-child { border-top: 0; }
@@ -397,9 +505,11 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-policy .fc2-link { display: inline; min-height: 0; }
 .fc2-ins-scope { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); }
 .fc2-ins-scope > .fc2-content { display: flex; flex-direction: column; gap: 16px; }
+.fc2-ins-scope > .fc2-btn { align-self: flex-start; }
 .fc2-ins-scope-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .fc2-ins-scope-head .fc2-ins-h { flex: 1 1 auto; }
-.fc2-ins-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(176px, 1fr)); gap: 12px; }
+.fc2-ins-scope-head > .fc2-seg { flex-wrap: wrap; }
+.fc2-ins-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(176px, 100%), 1fr)); gap: 12px; }
 .fc2-ins-tile { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 12px 14px 10px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-ins-tile-h { margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; }
 .fc2-ins-val { margin: 0; font-size: var(--fc2-t18); font-weight: 600; line-height: 24px; letter-spacing: -.012em; font-variant-numeric: tabular-nums; }
@@ -410,12 +520,95 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-dot { fill: currentColor; }
 .fc2-ins-sec { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .fc2-ins-sec > div { align-self: stretch; overflow-x: auto; }
+.fc2-ins-sec > .fc2-btn { white-space: normal; text-align: left; }
 .fc2-ins-table { width: 100%; border-collapse: collapse; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-ins-table th, .fc2-ins-table td { padding: 6px 10px; border-bottom: 1px solid var(--fc2-line); text-align: left; white-space: nowrap; }
 .fc2-ins-table thead th { color: var(--fc2-fg-2); font-weight: 500; }
 .fc2-ins-table tbody th { font-weight: 500; }
 .fc2-ins-table .fc2-num { text-align: right; font-variant-numeric: tabular-nums; }
 @media (forced-colors: active) { .fc2-ins-tile, .fc2-ins-scope { border-color: CanvasText; } .fc2-ins-line { stroke: CanvasText; } .fc2-ins-dot { fill: CanvasText; } }
+.fc2-ins-perf { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding-top: 12px; border-top: 1px solid var(--fc2-line); }
+.fc2-ins-pgroup { display: flex; flex-direction: column; min-width: 0; }
+.fc2-ins-pgroup-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.fc2-ins-pgroup-head > .fc2-ins-h { flex: 1 1 auto; }
+.fc2-ins-pgroup-head .fc2-in { max-width: 100%; }
+.fc2-ins-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; font-size: var(--fc2-t12); color: var(--fc2-fg-1); }
+.fc2-ins-key { display: inline-flex; align-items: center; gap: 6px; }
+.fc2-ins-key > svg { flex: none; overflow: visible; }
+.fc2-ins-trace[data-trace="median"] { --fc2-ins-c: var(--fc2-fg-0); }
+.fc2-ins-trace[data-trace="p90"] { --fc2-ins-c: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
+.fc2-ins-p90 { --fc2-ins-c: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
+.fc2-ins-period { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; }
+.fc2-ins-detail { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0 0 10px; padding: 12px 14px; border: 1px solid var(--fc2-line); border-left: 3px solid var(--fc2-focus); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); font-size: var(--fc2-t12); }
+.fc2-ins-detail p { margin: 0; }
+.fc2-ins-detail .fc2-btn { white-space: normal; text-align: left; }
+.fc2-ins-dhead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.fc2-ins-dhead > .fc2-ins-h { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.fc2-ins-dhead > .fc2-ins-h:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-ins-dstate { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.fc2-ins-dsum { font-size: var(--fc2-t13); font-weight: 600; font-variant-numeric: tabular-nums; }
+.fc2-ins-dgroups { display: flex; flex-direction: column; gap: 14px; min-width: 0; overflow-x: auto; }
+.fc2-ins-groups { table-layout: fixed; }
+.fc2-ins-groups th:first-child { width: 46%; white-space: normal; overflow-wrap: anywhere; }
+.fc2-ins-groups th:nth-child(2) { width: 12%; }
+.fc2-ins-contrib { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.fc2-ins-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.fc2-ins-clist { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.fc2-ins-crow { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; min-width: 0; padding: 4px 0; border-top: 1px solid var(--fc2-line); }
+.fc2-ins-crow > .fc2-help { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.fc2-ins-crow > div { flex: 1 0 100%; min-width: 0; }
+.fc2-ins-cbtn { display: inline-flex; align-items: center; gap: 8px 12px; min-width: 0; max-width: 100%; font-variant-numeric: tabular-nums; }
+.fc2-ins-cbtn > .fc2-chev { color: var(--fc2-fg-2); }
+.fc2-ins-cbtn > .fc2-mono { overflow-wrap: anywhere; }
+.fc2-ins-cbody { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin: 4px 0 6px 14px; padding: 4px 0 4px 12px; border-left: 2px solid var(--fc2-line); overflow-x: auto; }
+.fc2-ins-cell { min-height: 0; padding: 0 4px; font-variant-numeric: tabular-nums; }
+@container (max-width: 420px) {
+  .fc2-ins-detail { padding: 8px; }
+  .fc2-ins-groups { table-layout: auto; min-width: 280px; }
+  .fc2-ins-groups th:first-child, .fc2-ins-groups th:nth-child(2) { width: auto; white-space: nowrap; }
+  .fc2-ins-cbtn { flex-wrap: wrap; }
+  .fc2-ins-cbody { margin-left: 0; padding-left: 8px; }
+  .fc2-ins-cbody .fc2-kv { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .fc2-ins-cbody .fc2-kv dd { margin-bottom: 6px; }
+}
+.fc2-ins-prow { display: grid; grid-template-columns: minmax(180px, 230px) minmax(0, 1fr); align-items: start; gap: 4px 16px; padding: 10px 0; border-top: 1px solid var(--fc2-line); }
+.fc2-ins-pstat { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fc2-ins-pstat > p { margin: 0; }
+.fc2-ins-pval { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; font-variant-numeric: tabular-nums; }
+.fc2-ins-p90 { color: var(--fc2-ins-c); font-size: var(--fc2-t12); font-weight: 500; }
+.fc2-ins-def { text-wrap: pretty; }
+.fc2-ins-pplot { display: grid; grid-template-columns: 76px minmax(0, 1fr); column-gap: 6px; min-width: 0; }
+.fc2-ins-pplot > .fc2-ins-none { grid-column: 1 / -1; }
+.fc2-ins-pplot > .fc2-ins-axis { grid-column: 2; }
+.fc2-ins-readout { grid-column: 2; height: 16px; margin: 2px 0 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; }
+.fc2-ins-scale { position: relative; height: 72px; color: var(--fc2-fg-2); font-size: var(--fc2-t11); line-height: 14px; font-variant-numeric: tabular-nums; }
+.fc2-ins-scale > span { position: absolute; right: 0; transform: translateY(-50%); white-space: nowrap; }
+.fc2-ins-plot { display: block; width: 100%; height: 72px; overflow: visible; border-radius: var(--fc2-r1); }
+.fc2-ins-plot:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-ins-trace { color: var(--fc2-ins-c); }
+.fc2-ins-tline { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.fc2-ins-trace[data-trace="p90"] .fc2-ins-tline { stroke-dasharray: 5 4; }
+.fc2-ins-tdot { fill: none; stroke: currentColor; stroke-width: 6; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.fc2-ins-trace[data-trace="p90"] .fc2-ins-tdot { stroke-width: 5; stroke-linecap: square; }
+.fc2-ins-trace .fc2-ins-tdot[data-active] { stroke-width: 10; }
+.fc2-ins-trace[data-trace="p90"] .fc2-ins-tdot[data-active] { stroke-width: 9; }
+.fc2-ins-grid { stroke: var(--fc2-line); stroke-width: 1; stroke-dasharray: 2 4; vector-effect: non-scaling-stroke; }
+.fc2-ins-gap { fill: none; stroke: var(--fc2-fg-2); stroke-width: 2; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
+.fc2-ins-selband { fill: var(--fc2-sel); stroke: var(--fc2-focus); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.fc2-ins-hit { fill: transparent; cursor: pointer; }
+.fc2-ins-hoverband { fill: var(--fc2-bg-2); }
+.fc2-ins-axis { position: relative; height: 16px; margin-top: 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t11); line-height: 16px; font-variant-numeric: tabular-nums; }
+.fc2-ins-axis > span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+.fc2-ins-axis > span[data-edge="start"] { transform: none; }
+.fc2-ins-axis > span[data-edge="end"] { transform: translateX(-100%); }
+.fc2-ins-none { margin: 0; }
+@container (max-width: 640px) { .fc2-ins-prow { grid-template-columns: minmax(0, 1fr); } }
+@container (max-width: 420px) {
+  .fc2-ins-axis > span:not([data-edge]), .fc2-ins-scale-u { display: none; }
+  .fc2-ins-pplot { grid-template-columns: 40px minmax(0, 1fr); }
+  .fc2-ins-readout { grid-column: 1 / -1; }
+}
+@media (forced-colors: active) { .fc2-ins-trace { color: CanvasText; } .fc2-ins-selband { fill: Highlight; } }
 
 /* == fc2:repos == */
 .fc2-repos-tab { display: flex; flex-direction: column; gap: 16px; padding-top: 12px; font-size: var(--fc2-t13); color: var(--fc2-fg-0); }
@@ -423,7 +616,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-repos-tab .fc2-sub { margin: 0; }
 .fc2-repos { display: flex; flex-direction: column; gap: 12px; }
 .fc2-repos > .fc2-content { display: flex; flex-direction: column; gap: 12px; }
-.fc2-repos-tab .fc2-link { display: inline; padding: 0; border: 0; background: none; color: var(--fc2-info); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.fc2-repos-tab .fc2-link { display: inline; padding: 0; border: 0; background: none; color: var(--fc2-info-text); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .fc2-repos-tab .fc2-link:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 :is(.fc2-repo, .fc2-repos-tab .fc2-card) { border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-repo-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px; border-bottom: 1px solid var(--fc2-line); }
@@ -438,7 +631,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pol-v { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
 .fc2-pol-eff { font-weight: 500; overflow-wrap: anywhere; }
 .fc2-pol-src { font-size: var(--fc2-t11); color: var(--fc2-fg-2); }
-.fc2-pol-v[data-source="repo"] .fc2-pol-src { color: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
+.fc2-pol-v[data-source="repo"] .fc2-pol-src { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-repos-tab .fc2-drawer { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 12px 16px; border: 0; border-top: 1px solid var(--fc2-line); }
 .fc2-repos-tab .fc2-drawer-head { display: flex; align-items: center; gap: 8px; }
 .fc2-repos-tab .fc2-drawer-t { flex: 1; margin: 0; font-size: var(--fc2-t13); font-weight: 600; }
@@ -482,6 +675,28 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-repos-tab .fc2-vp-members li, .fc2-repos-tab .fc2-doc li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .fc2-repos-tab .fc2-doc-tally { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
 .fc2-repos-tab .fc2-doc li { min-height: 24px; }
+/* A card's Specialist reviewers drawer: reviewer rows, the inline form, the save confirmation. */
+.fc2-rv-editor, .fc2-rv-set { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.fc2-repos-tab .fc2-drawer :is(.fc2-help, .fc2-err) { margin: 0; }
+.fc2-rv-list { display: flex; flex-direction: column; gap: 16px; margin: 0; padding: 0; list-style: none; }
+.fc2-rv { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fc2-rv-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; min-height: 24px; }
+.fc2-rv-name { font-weight: 600; overflow-wrap: anywhere; }
+.fc2-rv-role { color: var(--fc2-fg-1); }
+.fc2-rv-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.fc2-rv-brief { margin: 0; color: var(--fc2-fg-1); white-space: pre-wrap; overflow-wrap: anywhere; text-wrap: pretty; }
+.fc2-rv-brief[data-clamp="true"] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.fc2-rv[data-draft="removed"] .fc2-rv-name { color: var(--fc2-fg-2); text-decoration: line-through; }
+.fc2-rv-form { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.fc2-rv-form .fc2-in { box-sizing: border-box; width: 100%; }
+.fc2-rv-form textarea.fc2-in { min-height: 132px; }
+.fc2-rv-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 12px 16px; }
+.fc2-rv-id { min-height: 30px; display: flex; align-items: center; }
+.fc2-repos-tab .fc2-drawer .fc2-rv-conflict { flex-wrap: wrap; gap: 6px 8px; padding: 8px 12px; }
+.fc2-rv-conflict > p { flex: 1 1 100%; margin: 0; text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-rv-remote { font-weight: 600; white-space: nowrap; color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
+.fc2-rv-changes { display: flex; flex-direction: column; gap: 2px; flex: 1 1 100%; margin: 0; padding: 0; list-style: none; color: var(--fc2-fg-0); }
+.fc2-repos-tab .fc2-savebar[data-guard="true"] > p { flex: 1 1 100%; margin: 0; text-wrap: pretty; }
 @container (max-width: 640px) { .fc2-repo-head, .fc2-pol, .fc2-repos-tab .fc2-drawer { padding-left: 12px; padding-right: 12px; } }
 
 /* == fc2:resources == Settings → Shared resources (rows and the create/edit form) and the Resources tab board. */
@@ -550,7 +765,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-settings a.fc2-btn, .fc2-repos-tab a.fc2-btn { text-decoration: none; }
 
 /* == fc2:rail == */
-.fc2-nav-link { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--ui-accent); font-size: var(--fc2-t12); font-weight: 500; text-decoration: none; }
+.fc2-nav-link { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--fc2-accent-text); font-size: var(--fc2-t12); font-weight: 500; text-decoration: none; }
 .fc2-nav-link:hover { text-decoration: underline; }
 .fc2-nav-arrow { flex: none; font-size: var(--fc2-t12); line-height: 1; }
 .fc2-nav-row { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 4px 8px; border-radius: var(--fc2-r2); color: var(--fc2-fg-0); font-size: var(--fc2-t13); text-decoration: none; transition: background-color var(--fc2-dur) var(--fc2-ease); }
@@ -560,15 +775,33 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-nav-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
 :is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
-.fc2-rail { height: 100%; overflow: auto; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
+/* The gutter is reserved, so opening or closing a block never moves the header controls when the rail starts or stops
+   scrolling. */
+.fc2-rail { height: 100%; overflow: auto; scrollbar-gutter: stable; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
+/* Green only for passed or done: links, running timers and the spinner are neutral in the rail (a host info colour
+   still applies; the accent never stands in for it). */
+.fc2-rail { --fc2-info: var(--ui-info, var(--fc2-fg-1)); --fc2-info-text: var(--fc2-info); }
+/* Level shapes (owner-approved Workstream and Unit cards): neutral base-mix edges, rules, focus and head plate over
+   paper (the sidebar background). Only a head carries a status fill; bodies and stage trays stay paper. */
+.fc2-rail { --fc2-focus: var(--ui-base, var(--fc2-fg-0)); --fc2-edge: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 23%, transparent); --fc2-rail-bg: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
+.fc2-rail { --fc2-ws-edge: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 30%, var(--fc2-rail-bg)); --fc2-ws-head: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 8%, var(--fc2-rail-bg)); --fc2-ws-mark: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 65%, var(--fc2-rail-bg)); --fc2-hair: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 14%, transparent); }
+/* Rail words in a served tone read at AA on the light and dark hosts: about half tone, half text. */
+.fc2-rail .fc2-badge, .fc2-rail .fc2-seg-n[data-need="true"] { color: color-mix(in srgb, var(--fc2-tone) 53%, var(--fc2-fg-0)); }
+.fc2-rail .fc2-seg-n[data-need="true"] { --fc2-tone: var(--fc2-warn); }
+.fc2-rail .fc2-nav-link { text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 45%, transparent); text-underline-offset: 3px; }
+.fc2-rail :is(.fc2-link, .fc2-nav-link) { color: var(--fc2-fg-0); }
+.fc2-rail .fc2-timer[data-live="true"] { color: var(--fc2-fg-1); }
 .fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 6px 8px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
-.fc2-rail-list { min-width: 0; padding: 8px 4px 24px; }
-.fc2-rail-calm { margin: 0 4px 8px; padding: 8px 12px; color: var(--fc2-fg-1); }
+.fc2-rail-list { min-width: 0; padding: 7px 8px 24px; }
+.fc2-rail-calm { margin: 0 0 8px; padding: 8px 12px; color: var(--fc2-fg-1); }
 .fc2-rail-calm[data-note="needs"] { margin-bottom: 4px; padding: 2px 12px; font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-rail-more { margin: 4px 12px; }
+.fc2-rail-more { margin: 4px 8px; }
 .fc2-rail .fc2-state { padding: 24px 12px; }
-.fc2-needs { margin: 0 4px 8px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); }
-.fc2-needs-h { margin: 0; padding: 4px 8px 2px; color: color-mix(in srgb, var(--fc2-warn) 72%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
+/* Pinned, it masks what scrolls under it: a 7px rail-coloured ring, its rounded corners squared off by four sideways
+   copies so no card outline or head peeks out under its corners. */
+.fc2-needs { position: sticky; top: var(--fc2-head-h, 0px); z-index: 1; max-height: calc(var(--fc2-rail-h, 100vh) / 2); overflow-y: auto; overscroll-behavior: contain; margin: 0 0 7px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, var(--fc2-rail-bg)); box-shadow: 0 0 0 7px var(--fc2-rail-bg), -9px 0 0 7px var(--fc2-rail-bg), 9px 0 0 7px var(--fc2-rail-bg), -15px 0 0 7px var(--fc2-rail-bg), 15px 0 0 7px var(--fc2-rail-bg); }
+.fc2-rail-list :not(.fc2-needs, .fc2-needs *) { scroll-margin-top: calc(var(--fc2-head-h, 0px) + var(--fc2-needs-h, 0px) + 7px); }
+.fc2-needs-h { margin: 0; padding: 4px 8px 2px; color: color-mix(in srgb, var(--fc2-warn) 48%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
 .fc2-rail-head > .fc2-nav-link { margin-left: auto; flex: none; }
 .fc2-rail-scope { display: flex; min-width: 0; }
 .fc2-rail-scope > .fc2-seg { border-color: transparent; background: none; }
@@ -577,7 +810,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rail .fc2-seg-btn:disabled:hover { color: var(--fc2-fg-2); }
 .fc2-seg-n[data-need="true"] { display: inline-flex; align-items: center; gap: 3px; color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
 .fc2-rail-hint { flex: 1 0 100%; margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-rail-group { margin: 0; padding: 8px 12px 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; list-style: none; }
+.fc2-rail-group { margin: 0; padding: 8px 8px 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; list-style: none; }
 .fc2-needs .fc2-rail-group { padding: 6px 8px 0; font-weight: 500; }
 /* The shared inbox item, variant="rail": flat inside the Needs you stack; ActionControl density="compact". */
 .fc2-needs .fc2-items { gap: 6px; }
@@ -587,14 +820,24 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-item[data-variant="rail"] .fc2-item-head > .fc2-tone { margin-top: 5px; }
 .fc2-item[data-variant="rail"] :is(.fc2-item-title, .fc2-item-sub, .fc2-item-context, .fc2-help, .fc2-err) { overflow-wrap: anywhere; }
 .fc2-item[data-variant="rail"] .fc2-item-sub { font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
+.fc2-item-reason { margin: 0; padding: 0 8px 2px 27px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; }
 .fc2-item[data-variant="rail"] .fc2-item-act { flex-direction: row; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; min-width: 0; max-width: none; padding: 2px 8px 6px 27px; }
-.fc2-item[data-variant="rail"] .fc2-item-act > :is(.fc2-confirm, [data-confirmation="hold_or_sha"], [data-state="disabled"], .fc2-reply) { flex: 1 1 100%; }
-.fc2-item[data-variant="rail"] .fc2-item-body { gap: 6px; margin: 0; padding: 0 8px 6px 27px; border-top: 0; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-item[data-variant="rail"] .fc2-item-act > :is(.fc2-confirm, [data-confirmation="hold_or_sha"], [data-state="disabled"]) { flex: 1 1 100%; }
+.fc2-item[data-variant="rail"] .fc2-item-body { gap: 10px; margin: 0; padding: 0 8px 6px 27px; border-top: 0; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-item[data-variant="rail"] .fc2-item-context { margin: 0; }
 .fc2-item[data-variant="rail"] .fc2-item-meta { padding: 0; }
-.fc2-item[data-variant="rail"] .fc2-reply { flex-direction: column; align-items: flex-start; gap: 4px; }
-.fc2-item[data-variant="rail"] .fc2-reply > p:empty { display: none; }
 .fc2-item[data-variant="rail"] .fc2-confirm { padding: 2px 0 4px; border: 0; background: none; }
+/* An opened rail item: its intervention card (the row's head carries the headline in full), one step tighter. */
+.fc2-item[data-variant="rail"] .fc2-iv { gap: 14px; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-item[data-variant="rail"] .fc2-iv-opts { gap: 8px; }
+.fc2-item[data-variant="rail"] .fc2-iv-resp { gap: 6px; }
+/* An opened rail item's actions sit in its card, after the brief, aligned with it. */
+.fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }
+/* An open item reads as one block, as an open unit does: the same tint, nothing else. */
+.fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
+.fc2-item[data-variant="rail"] .fc2-iv-more .fc2-disc-body:not([hidden]) { padding: 2px 0 8px; }
+.fc2-item[data-variant="rail"] .fc2-report--prose { padding: 8px 10px; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-item[data-variant="rail"] .fc2-iv-state > .fc2-tone { height: 16px; }
 .fc2-act[data-density="compact"] { gap: 4px; align-items: stretch; }
 .fc2-act[data-density="compact"] > .fc2-btn { align-self: flex-start; }
 .fc2-act[data-density="compact"] > .fc2-act-row { align-items: center; gap: 4px 12px; }
@@ -606,26 +849,37 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rail .fc2-btn[aria-busy="true"] { cursor: progress; }
 .fc2-needs-fold { display: flex; flex-direction: column; align-items: flex-start; gap: 0; padding: 2px 8px 2px 27px; list-style: none; }
 .fc2-needs-fold .fc2-link { font-size: var(--fc2-t12); }
-.fc2-handled { margin: 0 4px 4px; padding: 0 4px; }
+.fc2-handled { margin: 0 0 4px; padding: 0 4px; }
 .fc2-handled .fc2-disc-btn { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 600; }
 .fc2-handled .fc2-disc-body { padding: 2px 0 4px; }
 .fc2-handled-list { gap: 2px; }
 /* Maintenance · N: the Being handled disclosure, one step quieter. */
 .fc2-handled[data-lane="maintenance"] .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 500; }
 .fc2-item[data-lane="maintenance"] .fc2-item-title { font-weight: 500; color: var(--fc2-fg-1); }
-.fc2-rws { padding: 2px 0; }
-.fc2-rws + .fc2-rws { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--fc2-line); }
-.fc2-rws-head { display: flex; align-items: flex-start; gap: 2px; padding: 0 4px; }
-.fc2-rws-title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: var(--fc2-t13); }
-.fc2-rws-toggle { display: flex; align-items: flex-start; gap: 6px; width: 100%; min-height: 28px; padding: 4px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-weight: 600; line-height: 20px; text-align: left; cursor: pointer; }
+/* A workstream card: a 10px outline spending 4px of the rail gutter (unit cards keep their width), 14px of clear rail
+   between cards, then a head plate with a neutral start mark over a paper body. */
+.fc2-rws { margin: 14px -4px 0; border: 1px solid var(--fc2-ws-edge); border-radius: var(--fc2-r3); }
+.fc2-rws-cap { position: relative; padding: 5px 5px 7px 4px; border-radius: 9px 9px 0 0; background: var(--fc2-ws-head); }
+.fc2-rws-cap:last-child { padding-block: 2px 5px; border-radius: 9px; }
+.fc2-rws-cap::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 4px; border-radius: 0 3px 3px 0; background: var(--fc2-ws-mark); }
+/* The head carries the served status (never derived): needs_you amber, attention red, done a quiet green; light / dark. */
+.fc2-rws[data-status="needs_you"] > .fc2-rws-cap { background: light-dark(color-mix(in srgb, var(--fc2-warn) 11%, var(--fc2-ws-head)), color-mix(in srgb, var(--fc2-warn) 14%, var(--fc2-ws-head))); }
+.fc2-rws[data-status="attention"] > .fc2-rws-cap { background: light-dark(color-mix(in srgb, var(--fc2-bad) 6%, var(--fc2-ws-head)), color-mix(in srgb, var(--fc2-bad) 10%, var(--fc2-ws-head))); }
+.fc2-rws[data-status="done"] > .fc2-rws-cap { background: light-dark(color-mix(in srgb, var(--fc2-ok) 5%, var(--fc2-ws-head)), color-mix(in srgb, var(--fc2-ok) 6%, var(--fc2-ws-head))); }
+.fc2-rws-head { display: flex; align-items: flex-start; gap: 2px; }
+.fc2-rws-title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 16px; }
+.fc2-rws-toggle { display: flex; align-items: flex-start; gap: 6px; width: 100%; min-height: 28px; padding: 4px 4px 4px 6px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-weight: 700; line-height: 21px; letter-spacing: -.25px; text-align: left; cursor: pointer; }
 .fc2-rws-toggle:hover { background: var(--fc2-bg-2); }
-.fc2-rws-toggle > .fc2-chev { margin-top: 3px; color: var(--fc2-fg-2); }
+.fc2-rws-toggle > .fc2-chev { margin-top: 4px; color: var(--fc2-fg-2); }
 .fc2-rws-name { min-width: 0; overflow-wrap: anywhere; }
-/* A running header keeps one line beside its wider spinner badge: the title shrinks and ellipsizes (full text stays
-   in the button's name and the hover title). */
-.fc2-rws[data-status="in_progress"] .fc2-rws-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* The served status and x/y units done sit beside the title, open or collapsed. */
-.fc2-rws-meta { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: 28px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
+/* The served status · reason (a flat word, its tone glyph or a collapsed workstream's one spinner in the gutter under
+   the chevron) and Units x/y at the end, open or collapsed; a long reason wraps in its row. Words on a tinted head mix
+   less tone than the rail's 53% so they stay AA (about 5.6:1 or more) over the amber, red and green plates. */
+.fc2-rws-meta { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-width: 0; min-height: 18px; padding: 0 5px 0 26px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; font-variant-numeric: tabular-nums; }
+.fc2-rws-meta > .fc2-badge { flex: 0 1 auto; min-width: 0; height: auto; padding: 0; border: 0; background: none; color: color-mix(in srgb, var(--fc2-tone) 40%, var(--fc2-fg-0)); font-size: inherit; font-weight: 600; white-space: normal; }
+.fc2-rws-meta > .fc2-badge > .fc2-g { position: absolute; left: 7.5px; top: 2.5px; }
+.fc2-rws-count { margin-left: auto; white-space: nowrap; }
+.fc2-rws-count > b { color: var(--fc2-fg-0); font-weight: 600; }
 .fc2-rws-menu-wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; flex: none; }
 .fc2-rws-menu-wrap:has(> .fc2-rws-confirm) { flex: 1 1 100%; }
 .fc2-rws-menu-btn { min-width: 28px; padding: 1px 4px; color: var(--fc2-fg-2); }
@@ -634,119 +888,242 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-menu-item:hover { background: var(--fc2-bg-2); }
 .fc2-rws-head:has(.fc2-rws-confirm) { flex-wrap: wrap; }
 .fc2-rws-confirm { align-self: stretch; margin: 4px 0; font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-rws-sum { margin: 0; padding: 0 8px 4px 34px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-frame { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 0; padding: 0 8px 4px 34px; list-style: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-rws-sum { margin: 0; padding: 0 8px 4px 30px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-frame { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 0; padding: 0 8px 4px 30px; list-style: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-frame li + li::before { content: "\\2192"; margin-right: 6px; }
-.fc2-rws-units { margin: 0; padding: 0 4px; list-style: none; }
+/* The paper body: unit cards 3px inside the outline (the gutter the card spent), the Decisions foot full width. */
+.fc2-rws-body { padding: 3px 3px 6px; }
+.fc2-rws-units { margin: 0; padding: 0; list-style: none; }
+/* Done · N: the trailing group of served merged / closed units, a quiet disclosure under the rest. */
+.fc2-rws-body .fc2-done { margin-top: 4px; }
+.fc2-rws-body .fc2-done .fc2-disc-btn { width: 100%; min-height: 26px; padding: 0 7px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; }
+.fc2-rws-body .fc2-done .fc2-disc-body { padding: 0; }
 .fc2-urow { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 32px; padding: 4px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-urow:hover { background: var(--fc2-bg-2); }
-.fc2-urow-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-urow-title { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .fc2-urow-run { display: inline-flex; align-items: center; gap: 6px; flex: none; }
-.fc2-urow-time, .fc2-urow-muted { flex: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
-/* Signal Spine (fc2 ROUND 2): a unit is a disclosure row (opens in place) plus one explicit "open in the Inspector" link. */
+.fc2-urow-time { flex: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
+/* Signal Spine (fc2 ROUND 2): a unit is a disclosure row (opens in place) with line 2 (its open-in-dashboard icon at
+   the right) and its retry line under it. */
 .fc2-rail { container: fc2rail / inline-size; }
-.fc2-u { border-radius: var(--fc2-r2); }
-.fc2-u[data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
-.fc2-u-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
-.fc2-urow { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 0 6px; padding: 4px 2px 4px 6px; }
+.fc2-u { margin-top: 7px; padding: 2px 0; border: 1px solid var(--fc2-edge); border-radius: var(--fc2-r2); background: var(--fc2-rail-bg); }
+/* A unit head (title row and line 2) carries its served activity (never its tone): needs_you amber (the Needs you
+   stack's fill), attention red, merged a quiet green; light / dark. The tray paints paper over the rest. */
+.fc2-u[data-activity="needs_you"] { background: color-mix(in srgb, var(--fc2-warn) 8%, var(--fc2-rail-bg)); }
+.fc2-u[data-activity="attention"] { background: light-dark(color-mix(in srgb, var(--fc2-bad) 5%, var(--fc2-rail-bg)), color-mix(in srgb, var(--fc2-bad) 8%, var(--fc2-rail-bg))); }
+.fc2-u[data-activity="merged"] { background: light-dark(color-mix(in srgb, var(--fc2-ok) 4%, var(--fc2-rail-bg)), color-mix(in srgb, var(--fc2-ok) 5%, var(--fc2-rail-bg))); }
+.fc2-urow-need { display: inline-flex; align-items: center; gap: 4px; flex: none; margin-top: 2px; color: color-mix(in srgb, var(--fc2-warn) 40%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 600; line-height: 16px; white-space: nowrap; }
+.fc2-urow-need > .fc2-g { width: 9px; height: 9px; }
+.fc2-urow { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: start; gap: 0 5px; padding: 2px 6px; min-height: 24px; font-weight: 600; }
 .fc2-urow > .fc2-chev { margin-top: 3px; color: var(--fc2-fg-2); }
-.fc2-u[data-open="true"] .fc2-urow-title { white-space: normal; overflow-wrap: anywhere; font-weight: 600; }
-.fc2-urow-time, .fc2-urow-muted { color: var(--fc2-fg-1); }
-/* The served status line wraps under itself; it is never cut. */
-.fc2-urow-sub { grid-column: 2 / -1; display: flex; align-items: flex-start; gap: 6px; min-width: 0; min-height: 20px; padding: 2px 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-urow-sub > .fc2-spine { height: 16px; }
-.fc2-urow-phase { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.fc2-urow-pr { flex: none; color: var(--fc2-fg-1); }
+.fc2-urow-time { color: var(--fc2-fg-1); }
+/* Line 2 on every unit, aligned under its title (outside the toggle): spine, served word, change, merge date. It wraps
+   within the row; it is never cut. */
+.fc2-urow-sub { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0 2px; min-width: 0; min-height: 24px; padding: 0 2px 0 25px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
+.fc2-urow-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; min-width: 0; min-height: 24px; }
+.fc2-urow-meta > .fc2-spine { height: 16px; }
+.fc2-urow-badge { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.fc2-urow-badge[data-tone="ok"] { color: color-mix(in srgb, var(--fc2-ok) 53%, var(--fc2-fg-0)); }
+.fc2-urow-badge[data-tone="bad"] { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); }
+.fc2-urow-badge[data-tone="warn"] { color: color-mix(in srgb, var(--fc2-warn) 53%, var(--fc2-fg-0)); }
+.fc2-urow-pr { flex: 0 1 auto; min-width: 0; color: var(--fc2-fg-1); overflow-wrap: anywhere; }
+.fc2-urow-meta > .fc2-link.fc2-urow-pr { justify-content: center; min-width: 24px; min-height: 24px; font-size: var(--fc2-t11); }
+.fc2-urow-date { flex: none; font-variant-numeric: tabular-nums; }
 /* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
 .fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
-/* The merge icon (row right slot, footer facts): the 11px glyph box in the surrounding text colour. */
-.fc2-merge { display: inline-flex; align-items: center; color: inherit; }
-.fc2-merge .fc2-g-s { stroke-width: 1.2; }
-.fc2-u-open { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 2px 2px 0 0; border-radius: var(--fc2-r2); color: var(--fc2-fg-1); text-decoration: none; }
-.fc2-u-open:hover { background: var(--fc2-bg-2); color: var(--fc2-fg-0); }
-.fc2-u-open[aria-current="page"] { background: var(--fc2-sel); color: var(--fc2-fg-0); }
-:is(.fc2-u-open, .fc2-sp-row):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
-.fc2-u-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 2px 4px 8px; }
+.fc2-sp-row:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-u-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 3px 0 -2px; padding: 2px 5px; border-top: 1px solid var(--fc2-edge); border-radius: 0 0 5px 5px; background: var(--fc2-rail-bg); }
+.fc2-u-body .fc2-sp-row { grid-template-columns: 12px minmax(0, 1fr) 10px; gap: 0 4px; min-height: 24px; padding: 2px 0; font-size: var(--fc2-t11); letter-spacing: -.15px; }
+.fc2-u-body .fc2-sp-row > .fc2-chev { width: 10px; height: 10px; margin-top: 5px; }
+.fc2-u-body .fc2-sp-row[aria-expanded="true"] { background: none; box-shadow: none; }
+.fc2-u-body .fc2-sp-row[aria-expanded="true"] .fc2-sp-name { color: var(--fc2-fg-0); font-weight: 600; }
+.fc2-u-body .fc2-sp-state { font-size: inherit; }
+.fc2-u-body .fc2-sp-stage[data-tone="pass"] .fc2-sp-state { color: color-mix(in srgb, var(--fc2-ok) 53%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-u-body .fc2-sp-live:empty { display: none; }
+/* A shut stage is one line: its cells and settled time show with its detail. */
+.fc2-u-body .fc2-sp-row[aria-expanded="false"] > .fc2-sp-cells { display: none; }
+.fc2-u-body :is(.fc2-sp-live, .fc2-sp-peek) { margin: 0 0 4px 16px; }
+.fc2-u-body :is(.fc2-sp-cells, .fc2-sp-live, .fc2-sp-peek, .fc2-lanes, .fc2-ln, .fc2-ck, .fc2-sp-more, .fc2-facts, .fc2-nav-link, .fc2-pn, .fc2-ctx) { font-size: var(--fc2-t11); }
 .fc2-u-need { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0 2px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r2); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-need > p { margin: 0; }
-.fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 34px; }
-/* Flush with the unit rows: the toggle chevron at 10px (6px + the button's 4px), as a unit row's; rows at 20px. */
-.fc2-rws-dec { padding: 2px 8px 4px 6px; font-size: var(--fc2-t12); }
-.fc2-rws-dec .fc2-disc-body { padding-left: 14px; }
+.fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 30px; }
+/* The card's foot under a full-width hairline; its chevron flush with the unit rows' (6px + the button's 4px, as 3px +
+   a unit's 1px outline + its row's 6px); rows at 16px. */
+.fc2-rws-dec { margin: 6px -3px -6px; padding: 1px 3px 2px 6px; border-top: 1px solid var(--fc2-hair); font-size: var(--fc2-t12); }
+.fc2-rws-dec .fc2-disc-btn { width: 100%; min-height: 26px; }
+.fc2-rws-dec .fc2-disc-body { padding: 0 0 4px 14px; }
 .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+/* Unit dependencies (served plan and reasons): the quiet Dependencies row under Define and Design, each card's lines
+   under line 2 (before its tray), the dashed Planned · No card yet group, the Queued badge as its reason's control. */
+.fc2-rws-deps { margin: 3px -3px 0; padding: 1px 3px 1px 6px; border-block: 1px solid var(--fc2-hair); font-size: var(--fc2-t12); }
+.fc2-rws-deps .fc2-disc-btn { width: 100%; min-height: 26px; color: var(--fc2-fg-1); font-weight: 500; }
+.fc2-rws-deps-n { color: var(--fc2-fg-1); font-weight: 400; white-space: pre; }
+:is(.fc2-dep, .fc2-dep-planned) { color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 17px; text-wrap: pretty; }
+:is(.fc2-dep, .fc2-dep-node) { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.fc2-dep { margin: 2px 7px 3px 25px; padding-top: 3px; border-top: 1px solid var(--fc2-hair); }
+:is(.fc2-dep, .fc2-dep-node, .fc2-dep-planned) p { margin: 0; }
+.fc2-dep-why { color: var(--fc2-fg-0); }
+.fc2-dep-note { padding: 3px 0 1px; }
+.fc2-dep-ref { max-width: 100%; padding: 3px 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
+.fc2-rail .fc2-link.fc2-dep-ref { min-width: 24px; min-height: 24px; font-weight: 400; text-decoration-color: var(--fc2-edge); }
+.fc2-rail .fc2-link.fc2-dep-ref:hover { text-decoration-color: currentColor; }
+.fc2-dep-planned { margin: 9px 0 1px; padding: 7px 7px 3px 25px; border-top: 1px dashed var(--fc2-edge); }
+.fc2-dep-nodes { margin: 0; padding: 0; list-style: none; }
+.fc2-dep-node { padding: 2px 0 4px; }
+.fc2-dep-title { margin: 2px 0 1px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); overflow-wrap: anywhere; }
+/* A Queued badge with a served reason is its reason's control: the badge word, solidly underlined, 24 by 24 px. */
+.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-badge { justify-content: center; min-width: 24px; min-height: 24px; font-weight: 600; text-decoration-color: currentColor; text-underline-offset: 2px; }
+.fc2-rail .fc2-urow-meta > .fc2-link.fc2-urow-badge:not([data-tone]) { color: inherit; }
+.fc2-rws-units > .fc2-u[data-lit="true"] { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 7%, var(--fc2-rail-bg)); box-shadow: inset 3px 0 0 var(--fc2-ws-mark); }
+@media (prefers-reduced-motion: no-preference) { .fc2-rws-units > .fc2-u[data-lit="true"] { animation: fc2-lit 1.2s var(--fc2-ease); } }
+@keyframes fc2-lit { from { background: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 18%, var(--fc2-rail-bg)); } }
+@media (forced-colors: active) { .fc2-rws-units > .fc2-u[data-lit="true"] { outline: 2px solid Highlight; } .fc2-rws-deps, .fc2-dep { border-color: CanvasText; } }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
-.fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
-.fc2-sp-row { display: grid; grid-template-columns: 11px minmax(0, 1fr) auto 14px; gap: 0 8px; align-items: center; width: 100%; min-height: 28px; padding: 2px 4px 2px 5px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-sp--framing .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
+.fc2-sp-row { display: grid; grid-template-columns: 11px minmax(0, 1fr) 14px; gap: 0 8px; align-items: start; width: 100%; min-height: 28px; padding: 4px 4px 4px 5px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-sp-row > .fc2-spine-step { height: 20px; }
+.fc2-sp-row[aria-expanded="true"] { background: var(--fc2-bg-2); box-shadow: inset 0 0 0 1px var(--fc2-line); }
 .fc2-sp-row:hover { background: var(--fc2-bg-2); }
-.fc2-sp-row > .fc2-chev { color: var(--fc2-fg-2); }
-.fc2-sp-name { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 500; line-height: 20px; }
-.fc2-sp-name > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-sp-row > .fc2-chev { margin-top: 3px; color: var(--fc2-fg-2); }
+/* Title, served chips, then the state word at the end of the line; chips and the word wrap as whole items. */
+.fc2-sp-name { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; min-width: 0; font-weight: 500; line-height: 20px; }
+.fc2-sp-name > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.fc2-sp-state { margin-left: auto; color: var(--fc2-fg-0); font-size: var(--fc2-t12); font-weight: 500; white-space: nowrap; }
+.fc2-sp-stage[data-tone="pass"] .fc2-sp-state, .fc2-sp-stage[data-tone="skipped"] .fc2-sp-state { color: var(--fc2-fg-1); font-weight: 400; }
+.fc2-sp-stage[data-tone="hold"] .fc2-sp-state { font-weight: 600; }
+.fc2-sp-stage[data-tone="fail"] .fc2-sp-state { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); }
+.fc2-sp-stage[data-tone="warn"] .fc2-sp-state { color: color-mix(in srgb, var(--fc2-warn) 53%, var(--fc2-fg-0)); }
 .fc2-sp-stage:is([data-status="pending"], [data-status="skipped"]) .fc2-sp-name { color: var(--fc2-fg-1); font-weight: 400; }
-.fc2-sp-time { justify-self: end; font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
-.fc2-sp-cells { grid-column: 2 / 4; display: flex; flex-wrap: wrap; gap: 0 10px; min-width: 0; padding-bottom: 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
+/* A waiting stage (something served, nothing running) keeps full-strength text; only a stage with nothing yet mutes. */
+.fc2-sp-stage[data-tone="hold"] .fc2-sp-name { color: var(--fc2-fg-0); font-weight: 500; }
+.fc2-sp-stage[data-tone="idle"] .fc2-sp-state { color: var(--fc2-fg-1); font-weight: 400; }
+.fc2-sp-time { margin-left: auto; font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
+.fc2-sp-cells { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; min-width: 0; padding: 0 2px 2px 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 18px; font-variant-numeric: tabular-nums; }
+/* The Merge Gate evidence: label above its word, three columns; only a served ok cell's word is green. */
+.fc2-sp-cells[data-stage="merge_gate"] { align-items: start; gap: 2px 12px; }
+.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell { display: grid; grid-template-columns: auto minmax(0, auto); column-gap: 4px; align-items: center; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > span:not(.fc2-tone):not(.fc2-cell-v) { grid-row: 1; grid-column: 1 / -1; }
+.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > .fc2-tone { grid-row: 2; }
+.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell > .fc2-cell-v { grid-row: 2; }
+.fc2-sp-cells[data-stage="merge_gate"] > .fc2-cell[data-tone="ok"] > .fc2-cell-v { color: color-mix(in srgb, var(--fc2-ok) 53%, var(--fc2-fg-0)); }
 .fc2-sp-cells:empty { display: none; }
 .fc2-cell { display: inline-flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; }
 .fc2-cell-v { color: var(--fc2-fg-0); font-variant-numeric: tabular-nums; }
 .fc2-sp-live, .fc2-sp-peek { min-width: 0; margin: 0 4px 4px 24px; }
 .fc2-sp-peek { display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 2px 0 6px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-sp-peek > :is(p, ul, ol) { margin: 0; }
-.fc2-sp-peek-h { margin: 0; font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
 .fc2-sp-more { margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 20px; }
 .fc2-facts > span + span::before { content: "\\00b7"; margin-right: 6px; color: var(--fc2-fg-2); }
-.fc2-lanes { display: grid; gap: 2px 0; }
-.fc2-lanes-g { display: grid; grid-template-columns: 60px minmax(0, 1fr); gap: 0 6px; align-items: start; }
-.fc2-lanes-k { color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 20px; }
+/* Lanes: one grid across every check group (glyph / name / word / end-aligned duration), so durations line up. */
+.fc2-lanes { display: grid; grid-template-columns: 11px minmax(0, 1fr) fit-content(40%) max-content; gap: 0 6px; align-items: center; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-lanes > .fc2-lanes-l { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; }
 .fc2-lanes-l, .fc2-ck-list { min-width: 0; margin: 0; padding: 0; list-style: none; }
 .fc2-ln { display: grid; grid-template-columns: 11px minmax(0, 1fr) auto auto; gap: 0 6px; align-items: center; min-height: 20px; font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-ln-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc2-ln-verdict { color: var(--fc2-fg-1); }
+.fc2-lanes .fc2-ln { grid-column: 1 / -1; grid-template-columns: subgrid; }
+.fc2-ln-name { padding-block: 2px; overflow-wrap: anywhere; }
+.fc2-ln-model { padding-block: 2px; font: 400 var(--fc2-t12)/16px var(--dt-font-mono, ui-monospace, monospace); overflow-wrap: anywhere; }
+.fc2-ln-word { color: var(--fc2-fg-1); overflow-wrap: anywhere; }
+.fc2-ln-word:is([data-tone="ok"], [data-tone="bad"], [data-tone="warn"]) { color: color-mix(in srgb, var(--fc2-tone, var(--fc2-fg-1)) 53%, var(--fc2-fg-0)); }
+.fc2-ln-word[data-tone="ok"] { --fc2-tone: var(--fc2-ok); }
+.fc2-ln-word[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
+.fc2-ln-word[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
+.fc2-ln-word[data-tone="info"] { color: var(--fc2-fg-0); font-weight: 600; }
+.fc2-ln > .fc2-timer { justify-self: end; white-space: nowrap; }
+.fc2-sp-peek .fc2-item-act { align-items: flex-start; max-width: none; padding: 0; }
+.fc2-sp-peek .fc2-act > .fc2-help { color: var(--fc2-fg-1); }
 .fc2-ck { display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; gap: 0 6px; align-items: center; min-height: 20px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-ck > code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-ck-x { display: inline-flex; align-items: center; gap: 6px; color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
 .fc2-ck-x .fc2-link { min-height: 20px; font-size: var(--fc2-t12); }
 .fc2-sp-peek .fc2-cmd { align-self: flex-start; }
-.fc2-u-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px; padding: 0 4px 0 24px; }
-.fc2-u-foot .fc2-link { min-height: 20px; font-size: var(--fc2-t12); }
-.fc2-rws-need { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 0; padding: 0 8px 6px 34px; }
-/* An item that already sits in the pinned stack: one pointer line, never a second control. First child of the unit
-   body at both layouts; from 560 px it spans the two columns. */
+.fc2-rws-need { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 0; padding: 0 8px 6px 30px; }
+/* A need the pinned stack does not hold: one "Action in dashboard" line, never a second control. First child of the
+   unit body. */
 .fc2-u-pointer { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; min-height: 24px; margin: 0 2px; padding: 0 8px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-pointer .fc2-link { min-height: 24px; font-size: var(--fc2-t12); }
-.fc2-rws-body > .fc2-u-pointer { margin: 0 8px 2px 26px; }
-.fc2-u-body > .fc2-u-pointer { grid-column: 1 / -1; }
-.fc2-rws-live { padding: 0 8px 4px 34px; }
-.fc2-u-body[data-layout="side"] { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); column-gap: 16px; align-items: start; }
-/* The spine column clips its own overflow, so a long check list never paints over the side column. */
-.fc2-u-main { min-width: 0; overflow: hidden; }
-.fc2-u-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px 4px 0 0; }
-.fc2-u-side .fc2-u-need { margin: 0; }
-.fc2-u-side .fc2-sp-peek { margin: 0; padding: 0 0 8px; border-bottom: 1px solid var(--fc2-line); }
-.fc2-u-side .fc2-u-foot { padding-left: 0; }
+.fc2-rws-body > .fc2-u-pointer { margin: 0 8px 2px 22px; }
+.fc2-rws-live { padding: 0 8px 4px 30px; }
+/* == fc2:rail-history == One home for a unit's round and retry counts (its head's third line), one row grammar for
+   Build, Mechanical Verification and AI Verification (current rows, a quiet rerun line, earlier rounds under one
+   hairline), Specialist reviews, and 24×24 open-in-dashboard icons that add no row. */
+.fc2-dash-ic { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; border-radius: var(--fc2-r1); color: var(--fc2-fg-1); }
+.fc2-dash-ic:hover, .fc2-dash-ic:focus-visible { color: var(--fc2-fg-0); background: var(--fc2-bg-2); }
+.fc2-dash-ic:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-dash-ic[aria-current="page"] { color: var(--fc2-fg-0); }
+.fc2-dash-svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round; }
+.fc2-sp-hd { display: flex; align-items: flex-start; gap: 2px; min-width: 0; }
+.fc2-sp-hd > .fc2-sp-row { flex: 1 1 auto; min-width: 0; }
+.fc2-sp-stage[data-open="false"] > .fc2-sp-hd > .fc2-dash-ic { visibility: hidden; }
+.fc2-sp-stage[data-open="false"] > .fc2-sp-hd:is(:hover, :focus-within) > .fc2-dash-ic { visibility: visible; }
+.fc2-rt { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-height: 18px; margin: -2px 0 0; padding: 0 6px 3px 25px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
+.fc2-rt b { color: var(--fc2-fg-0); font-weight: 600; font-variant-numeric: tabular-nums; }
+.fc2-rt-marks { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; min-height: 16px; }
+.fc2-rt-marks .fc2-g { width: 10px; height: 10px; }
+.fc2-u-body .fc2-lanes { grid-template-columns: 11px minmax(0, 1fr) max-content max-content; }
+.fc2-u-body .fc2-lanes[data-timed="false"] { grid-template-columns: 11px minmax(0, 1fr) max-content; }
+.fc2-u-body .fc2-ln-word { justify-self: end; text-align: right; font-variant-numeric: tabular-nums; }
+.fc2-u-body .fc2-ln-word[data-span="end"] { grid-column: 3 / -1; }
+.fc2-ln-sub { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0 5px; margin-top: -3px; padding-bottom: 3px; min-width: 0; color: var(--fc2-fg-1); line-height: 16px; }
+.fc2-ln-sub > b { color: var(--fc2-fg-0); font-weight: 600; }
+.fc2-was { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+:is(.fc2-was, .fc2-hc) .fc2-g { width: 9px; height: 9px; }
+.fc2-ln-grp { grid-column: 1 / -1; padding-top: 1px; color: var(--fc2-fg-1); font-weight: 500; line-height: 17px; }
+.fc2-ln-grp[data-tone="bad"] { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); font-weight: 600; }
+.fc2-fnd { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.fc2-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; margin: 0; color: var(--fc2-fg-1); line-height: 16px; }
+.fc2-pn { display: flex; flex-wrap: wrap; gap: 0 8px; margin: 0; color: var(--fc2-fg-1); line-height: 18px; }
+.fc2-pn-cons { color: var(--fc2-fg-0); font-weight: 600; white-space: nowrap; }
+.fc2-pn-cons:is([data-tone="ok"], [data-tone="bad"], [data-tone="warn"]) { color: color-mix(in srgb, var(--fc2-tone) 53%, var(--fc2-fg-0)); }
+.fc2-pn-cons[data-tone="ok"] { --fc2-tone: var(--fc2-ok); }
+.fc2-pn-cons[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
+.fc2-pn-cons[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
+.fc2-pn-note { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
+.fc2-hist { margin-top: 2px; padding-top: 4px; border-top: 1px solid var(--fc2-hair); }
+.fc2-hist-more { margin: 0; color: var(--fc2-fg-1); line-height: 18px; }
+.fc2-hist-t { width: 100%; border-collapse: collapse; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 18px; font-variant-numeric: tabular-nums; }
+.fc2-hist-t :is(th, td) { padding: 0 10px 0 0; font-weight: 400; text-align: left; vertical-align: top; }
+.fc2-hist-t :is(th, td):last-child { padding-right: 0; }
+.fc2-hist-t :is(th, td):first-child { width: 1%; white-space: nowrap; }
+.fc2-hist-t thead th { font-weight: 500; white-space: nowrap; }
+.fc2-hist-t tbody th { color: var(--fc2-fg-0); font-weight: 600; }
+.fc2-hist-t[data-eq="true"] :is(th, td):nth-child(2) { width: 46%; }
+.fc2-hist-t [data-kind="time"] { text-align: right; white-space: nowrap; }
+.fc2-hist-t [data-kind="names"] { overflow-wrap: anywhere; }
+.fc2-hc { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+@media (forced-colors: active) { .fc2-hist { border-color: CanvasText; } }
 @container fc2rail (max-width: 299px) {
-  .fc2-lanes-g { grid-template-columns: minmax(0, 1fr); }
-  .fc2-lanes-k { line-height: 16px; }
+  .fc2-sp-cells { column-gap: 6px; }
+  .fc2-sp-cells[data-stage="merge_gate"] { column-gap: 6px; font-size: var(--fc2-t11); }
 }
-@media (forced-colors: active) { .fc2-u-need { border-color: CanvasText; } .fc2-sp-stage:not(:last-child)::before { background: CanvasText; } }
+@media (forced-colors: active) { :is(.fc2-u-need, .fc2-u, .fc2-u-body, .fc2-rws, .fc2-rws-dec) { border-color: CanvasText; } :is(.fc2-sp-stage:not(:last-child), .fc2-rws-cap)::before { background: CanvasText; } }
 .fc2-rail-empty { display: flex; flex-direction: column; gap: 12px; margin: 8px; padding: 28px 16px; }
 .fc2-rail-empty .fc2-help { margin: 4px 0 0; }
 
 /* == fc2:rail-framing == Define and Design as a two-row Signal Spine (the unit stage-row geometry, reused). */
-.fc2-sp--framing { padding: 0 4px 2px 10px; }
+.fc2-sp--framing { padding: 0 0 0 6px; }
 /* The chip follows the state word while it fits and drops to a second line when it does not; glyph, time and
    chevron stay on the first line either way. */
-.fc2-sp--framing .fc2-sp-row { align-content: center; align-items: start; }
+.fc2-sp--framing .fc2-sp-row { grid-template-columns: 11px minmax(0, 1fr) auto 14px; align-content: center; align-items: start; padding-block: 2px; }
 .fc2-sp--framing .fc2-sp-row > .fc2-spine-step { height: 20px; }
 /* The time column is as wide as its longest reading (23h 59m), so a tick never re-wraps the row. */
 .fc2-sp--framing .fc2-sp-row > .fc2-sp-time { min-width: 7.5ch; line-height: 20px; text-align: right; }
 .fc2-sp--framing .fc2-sp-row > .fc2-chev { margin-top: 3px; }
 .fc2-sp--framing .fc2-sp-name { flex-wrap: wrap; gap: 0 6px; }
-.fc2-sp--framing .fc2-sp-name .fc2-chip { margin: 0 0 2px; }
 .fc2-sp-word { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 400; white-space: nowrap; }
-/* vendor · model: the vendor half folds away in a narrow sidebar; the full text stays in the chip's title. */
+/* Settled Define and Design: one line of two controls (label, then its glyph; a skipped step says so), the opened
+   step's detail under the whole line. */
+.fc2-sp--pair { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 0 0 2px 3px; }
+.fc2-sp--pair .fc2-sp-stage:not(:last-child)::before { content: none; }
+.fc2-sp--pair .fc2-sp-row { display: inline-flex; align-items: center; gap: 5px; width: auto; min-height: 26px; padding: 3px 4px; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-sp--pair .fc2-sp-row > .fc2-spine-step { order: 1; height: 16px; }
+.fc2-sp--pair .fc2-sp-row > .fc2-sp-word { order: 2; }
+.fc2-sp--pair .fc2-sp-name { display: inline; color: var(--fc2-fg-1); font-weight: 500; line-height: 16px; text-decoration: underline; text-decoration-color: var(--fc2-edge); text-underline-offset: 3px; }
+.fc2-sp--pair .fc2-sp-row[aria-expanded="true"] { background: none; box-shadow: none; }
+.fc2-sp--pair .fc2-sp-row[aria-expanded="true"] > .fc2-sp-name { color: var(--fc2-fg-0); text-decoration-color: currentColor; }
+/* vendor · model: the full text stays in the chip's title. */
 .fc2-chip-vendor { white-space: pre; }
-@container fc2rail (max-width: 399px) { .fc2-sp--framing .fc2-chip-vendor { display: none; } }
 /* Decisions: subordinate to the Define and Design rows and to the workstream chevron. */
 .fc2-rws-dec .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
 
@@ -775,6 +1152,103 @@ ${IDLE}::after {
 .fc2-yt-step { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
 .fc2-yt-items { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--fc2-line); padding-top: 6px; }
 .fc2-yt .fc2-state { padding: 8px 0 0; text-align: left; }
+
+/* == fc2:pause == Pause and resume of a workstream: the confirmation and outcome boxes reuse .fc2-act.fc2-confirm.fc2-rws-confirm. */
+.fc2-rws-confirm > .fc2-act-row { align-items: center; }
+.fc2-rws-confirm > .fc2-kv { align-self: stretch; grid-template-columns: minmax(0, max-content) max-content; color: var(--fc2-fg-1); }
+.fc2-rws-confirm > .fc2-kv dd { color: var(--fc2-fg-0); font-variant-numeric: tabular-nums; }
+/* Lists inside an outcome or a result (out-of-date reasons, next steps). */
+.fc2-pause-list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0 0 0 16px; color: var(--fc2-fg-1); overflow-wrap: anywhere; }
+/* Dashboard: the pause summary and the resume result, under the Workstream header, above the owner action block. */
+.fc2-pause { display: flex; flex-direction: column; gap: 12px; margin: 0 0 12px; padding: 12px 16px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); font-size: var(--fc2-t13); }
+.fc2-pause > p { margin: 0; text-wrap: pretty; }
+/* Short helper lines break evenly, so no line ends in one stray word. */
+.fc2-pause .fc2-help, .fc2-pause-reason { text-wrap: balance; }
+/* The full review link closes the box; the rule keeps it from reading as part of the last group. */
+.fc2-pause-foot { display: flex; padding-top: 10px; border-top: 1px solid var(--fc2-line); }
+.fc2-pause-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.fc2-pause-head > .fc2-btn { margin-left: auto; }
+.fc2-pause > .fc2-rws-confirm { margin: 0; font-size: var(--fc2-t13); line-height: 20px; }
+/* The pause confirmation alone (nothing is paused yet): its own box is the frame. */
+.fc2-pause[data-state="confirm"] { padding: 0; border: 0; background: none; }
+.fc2-pause[data-state="confirm"] > .fc2-rws-confirm { padding: 12px 16px; border-radius: var(--fc2-r3); }
+.fc2-pause-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; }
+.fc2-pause-groups > * { min-width: 0; }
+.fc2-pause .fc2-card { align-items: baseline; }
+.fc2-pause .fc2-card-title { flex: 1 1 160px; overflow-wrap: anywhere; }
+.fc2-pause-reason { flex: 1 1 100%; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
+/* A running card's branch and commit always sit on their own line under the title, at every width. */
+.fc2-pause-ref { flex: 1 1 100%; overflow-wrap: anywhere; }
+/* Dashboard header: Pause sits at the end of the line, beside the menu. */
+.fc2-insp-meta > [data-action="pause"] { margin-left: auto; }
+.fc2-insp-meta > [data-action="pause"] + .fc2-rws-menu-wrap { margin-left: 0; }
+/* The unit page's one-line pointer to the pause summary: the existing .fc2-note with an inline link. */
+.fc2-note[data-note="paused"] { margin: 0 0 12px; }
+.fc2-note[data-note="paused"] .fc2-link { display: inline; min-height: 0; margin-left: 4px; }
+@container (max-width: 640px) { .fc2-pause-groups { grid-template-columns: minmax(0, 1fr); } }
+@media (forced-colors: active) { .fc2-pause { border-color: CanvasText; } }
+
+/* == fc2:retry-limit == The Retry assessment step (a served retry_limit): its rail stage row (a recorded decision
+   reads primary, never a status colour; a closed row's hidden dashboard icon takes no width and, from a 300 px rail,
+   name and state keep one 24 px line, a state too long for it cut with an ellipsis; narrower, it wraps under the name), the closed Unit's 18 px head line
+   and the opened row's blocks; the Inspector panel, History entry and the owner's decision rows (232 px buttons). */
+.fc2-item[data-variant="rail"] .fc2-item-main > .fc2-links { padding: 0 8px 4px 27px; }
+.fc2-sp-stage[data-tone="said"] .fc2-sp-name, .fc2-sp-stage:is([data-tone="said"], [data-tone="live"]) .fc2-sp-state { color: var(--fc2-fg-0); font-weight: 500; }
+.fc2-sp-stage[data-stage="retry_limit"] .fc2-sp-state { white-space: normal; text-align: right; overflow-wrap: anywhere; }
+.fc2-sp-stage[data-stage="retry_limit"][data-open="false"] > .fc2-sp-hd:not(:hover, :focus-within) > .fc2-dash-ic { display: none; }
+@container fc2rail (min-width: 300px) {
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-name { flex-wrap: nowrap; column-gap: 2px; }
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-name > span:first-child { flex: none; }
+  .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-state { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
+.fc2-sp-stage[data-stage="retry_limit"][data-tone="warn"] .fc2-sp-state, .fc2-rl[data-tone="warn"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-warn) 45%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
+.fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
+.fc2-rl > .fc2-spine-step { justify-self: center; height: 16px; }
+.fc2-rl-l { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fc2-rl b { color: var(--fc2-fg-0); font-weight: 500; }
+.fc2-rl-w { color: var(--fc2-fg-0); }
+.fc2-rl[data-tone="idle"] .fc2-rl-w { color: var(--fc2-fg-1); }
+.fc2-rl:is([data-tone="said"], [data-tone="live"]) .fc2-rl-w { font-weight: 500; }
+.fc2-rl-b { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.fc2-rl-k { margin: 0; color: var(--fc2-fg-1); font-weight: 500; line-height: 17px; }
+.fc2-rl-t { margin: 0; color: var(--fc2-fg-0); line-height: 16px; overflow-wrap: anywhere; text-wrap: pretty; }
+:is(.fc2-rl-t, .fc2-rl-inv span)[data-clamp] { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
+:is(.fc2-rl-t, .fc2-rl-inv span)[data-clamp="2"] { -webkit-line-clamp: 2; }
+.fc2-rl-t[data-clamp="3"] { -webkit-line-clamp: 3; }
+.fc2-rl-t[data-clamp="6"] { -webkit-line-clamp: 6; }
+.fc2-rl-inv { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; list-style: none; color: var(--fc2-fg-0); line-height: 16px; }
+.fc2-rl-inv li { display: grid; grid-template-columns: 7px minmax(0, 1fr); gap: 0 4px; overflow-wrap: anywhere; }
+.fc2-rl-inv li::before { content: "•"; color: var(--fc2-fg-1); }
+.fc2-rl-inv b { font-weight: 600; }
+.fc2-step[data-stage="retry_limit"] :is(.fc2-step-sub, .fc2-timer) { color: var(--fc2-fg-1); }
+.fc2-ra-lead, .fc2-ra-text { margin: 0; max-width: 72ch; text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-iv > .fc2-ra-decide-sec { max-width: none; gap: 8px; }
+.fc2-ra-decide { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.fc2-ra-decide > .fc2-ra-act { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 0 16px; align-items: start; }
+.fc2-ra-act > .fc2-btn { width: 100%; }
+.fc2-ra-cons { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-top: 4px; max-width: 66ch; }
+.fc2-ra-cons > p { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-ra-cons .fc2-iv-rec { color: var(--fc2-fg-0); font-size: inherit; font-weight: 600; line-height: inherit; }
+.fc2-ra-decide > .fc2-confirm { width: min(72ch, 100%); }
+.fc2-ra-decide > .fc2-confirm > .fc2-field { align-self: stretch; }
+.fc2-ra-decide > :is(.fc2-help, .fc2-err) { margin: 0; }
+.fc2-iv > .fc2-ra-other { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; width: 100%; max-width: none; padding-top: 12px; border-top: 1px solid var(--fc2-line); }
+.fc2-ra-inv { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); line-height: 20px; }
+.fc2-ra-inv th { padding: 2px 20px 4px 0; border-bottom: 1px solid var(--fc2-line); color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 500; text-align: left; white-space: nowrap; }
+.fc2-ra-inv td { padding: 6px 20px 6px 0; border-bottom: 1px solid var(--fc2-line); vertical-align: top; overflow-wrap: anywhere; }
+.fc2-ra-inv tr:last-child td { border-bottom: 0; }
+.fc2-ra-inv :is(th, td):last-child { padding-right: 0; }
+.fc2-ra-inv :is(th, td):first-child { width: 1%; white-space: nowrap; color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
+.fc2-ra-ids { display: flex; flex-direction: column; gap: 2px; margin: 0; padding-left: 22px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 18px; overflow-wrap: anywhere; }
+.fc2-ra-outs { display: flex; flex-direction: column; gap: 8px; max-width: 72ch; margin: 0; padding: 0; list-style: none; }
+.fc2-ra-outs li { display: flex; flex-direction: column; gap: 1px; }
+.fc2-ra-outs b { font-weight: 600; }
+.fc2-ra-outs span { color: var(--fc2-fg-1); text-wrap: pretty; }
+.fc2-ra-entry .fc2-round-name { font-weight: 600; }
+:is(.fc2-stage-panel[data-stage="retry_limit"], .fc2-ra-entry) .fc2-timer[data-live="true"] { color: var(--fc2-fg-0); }
+@container (max-width: 640px) { .fc2-ra-decide > .fc2-ra-act { grid-template-columns: minmax(0, 1fr); } }
+@media (forced-colors: active) { .fc2-iv > .fc2-ra-other, .fc2-ra-inv th, .fc2-ra-inv td { border-color: CanvasText; } }
 
 /* == fc2:a11y == */
 @media (forced-colors: active) {

@@ -26,7 +26,7 @@ from .barrier_argv import (
 # action is clean only when it matches an explicitly safe shape; anything opaque, dynamic or
 # unrecognized is a finding. This is a static transcript check, not a sandbox.
 
-_MENTION_RE = re.compile(r"holdout|git\s+diff|git\s+show|gh\s+pr\s+diff", re.IGNORECASE)
+_MENTION_RE = re.compile(r"holdout|git\s+diff|git\s+show|gh\s+pr\s+diff|glab\s+mr\s+diff", re.IGNORECASE)
 _COMMAND_TOOL_HINTS = ("terminal", "shell", "bash", "exec", "run_command", "command")
 _PATH_KEYS = ("path", "file_path", "filepath", "file", "filename", "paths", "files", "target_path",
               "dir", "directory", "relative_path", "absolute_path", "notebook_path", "_raw")
@@ -499,6 +499,20 @@ def _event_findings(event: Mapping[str, Any], canon: str) -> tuple[str, Optional
     kind = "file" if _file_tool_kind(name) else _tool_kind(name, args)
     evidence = _command_of(args) if kind == "command" else args.get("code") if kind == "code" else name
     return "tool_call", name, str(evidence), _tool_findings(name, args, canon)
+
+
+def executed_actions(transcript: Any) -> Iterator[dict[str, Any]]:
+    """Executed actions only, with batching wrappers expanded; quoted mentions and non-action roles never appear.
+
+    Each item is ``{"index", "tool", "command", "code"}``: ``tool`` is None for a ``$ <command>`` trace line or a
+    command field, ``command`` is the command operand (any type, as transcribed) and ``code`` an execute_code body.
+    """
+    for event in (e for top in _iter_events(transcript) for e in _expand_wrappers(top)):
+        if event["kind"] == "command":
+            yield {"index": event["index"], "tool": None, "command": event["command"], "code": None}
+        elif event["kind"] == "tool":
+            args = event["args"]
+            yield {"index": event["index"], "tool": event["name"], "command": _command_of(args), "code": args.get("code")}
 
 
 def audit_barrier_leaks(transcript: Any, *, phase: str) -> dict[str, Any]:

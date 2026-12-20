@@ -924,7 +924,7 @@ class TestProveRedSetup(unittest.TestCase):
             marker = home / "setup-ran"
             repo = _harnessed_repo(home)
             v2 = {k: v for k, v in _load(repo).items() if k != "schema_version"}
-            for version in (1, 5, "2", None):
+            for version in (1, 6, "2", None):
                 with self.subTest(version=version):
                     base = {**v2, "setup_command": _py(f"open({str(marker)!r}, 'w')")}
                     _save(repo, base if version is None else {**base, "schema_version": version})
@@ -1894,7 +1894,7 @@ class TestReportSchema(unittest.TestCase):
                 "mutation_proof": {"command": "y", "verified_commit": "a" * 40}, "trace_config": "t.json"}
         self.assertEqual(sorted(hs.validate_hooks([full])[0]), sorted(full))
         self.assertEqual(set(hs.HOOK_KEYS), {"name", "kind", "command", "optional", "timeout", "description",
-                                              "report", "exclusive", "resources", *hs.HOOK_META_KEYS})
+                                              "report", "exclusive", "batch", "resources", *hs.HOOK_META_KEYS})
 
     def test_invalid_report_configs_are_schema_errors(self) -> None:
         bad: list[tuple[Any, str]] = [

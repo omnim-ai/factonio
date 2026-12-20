@@ -32,7 +32,7 @@ PY = sys.executable
 DEP_CACHE_OFF = {"status": "disabled", "reason": None, "trees": 0, "hydrated": 0, "sealed": 0}
 SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0,
            "dep_cache": DEP_CACHE_OFF}
-V2_RETIRED = ("harness.json schema_version 2 is retired (schema_version must be 3 or 4): "
+V2_RETIRED = ("harness.json schema_version 2 is retired (schema_version must be 3, 4 or 5): "
               "run `hermes factonio harness migrate <repo>`")
 INVALID_COMMANDS: tuple[Any, ...] = (
     None, "pip install -r requirements.txt", True, 3, 1.5, {"argv": ["true"]}, [], ["true", 1], ["true", None],
@@ -525,10 +525,11 @@ def _set_required_hooks(repo: Path, hooks: list[dict[str, Any]]) -> None:
 
 
 def _private_parent(home: Path) -> Path:
-    """Create ``<P>`` (``plugin-data/factonio``) ``0700`` before anything else does, independent of the umask."""
+    """Make ``<P>`` (``plugin-data/factonio``, where the installed `trail.db` already lives) ``0700`` before
+    anything else uses it, independent of the umask."""
     parent = home / "plugin-data" / "factonio"
     parent.parent.mkdir(parents=True, exist_ok=True)
-    parent.mkdir(mode=0o700)
+    parent.mkdir(mode=0o700, exist_ok=True)
     parent.chmod(0o700)
     return parent
 
@@ -1403,9 +1404,9 @@ class TestReceipt(unittest.TestCase):
 
         cli = ("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--mechanical-only")
         for parent_bits, kind, warnings in ((0o775, "temp_fallback", [WORK_ROOT_WARNING]), (0o755, "work", [])):
-            with self.subTest(kind=kind), isolated_hermes_home() as home:
+            with self.subTest(kind=kind), isolated_hermes_home(stores=True) as home:
                 parent = home / "plugin-data" / "factonio"  # 0755 is the default other writers create first
-                parent.mkdir(parents=True)
+                parent.mkdir(parents=True, exist_ok=True)
                 parent.chmod(parent_bits)
                 res = self._verify(home / "a")
                 head = res["head_sha"]

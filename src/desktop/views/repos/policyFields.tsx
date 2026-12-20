@@ -62,13 +62,14 @@ export function PolicyValue({ field, level }: { field: PolicyFieldV2; level: Lev
   </span>
 }
 
-/** A `<dl>` of every policy field `fields` serves. */
-export function PolicyList({ fields, level }: { fields: PolicyDefaultsV2; level: Level }) {
+/** A `<dl>` of every policy field `fields` serves, then `extra` items (a repository's reviewer summary). */
+export function PolicyList({ fields, level, extra }: { fields: PolicyDefaultsV2; level: Level; extra?: ReactNode }) {
   return <dl className="fc2-pol">
     {servedPolicyFields(fields).map(([f, field]) => <div key={f.key} className="fc2-pol-item" data-field={f.key}>
       <dt key="t">{f.label}</dt>
       <dd key="d"><PolicyValue field={field} level={level} /></dd>
     </div>)}
+    {extra}
   </dl>
 }
 

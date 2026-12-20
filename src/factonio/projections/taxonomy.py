@@ -49,9 +49,12 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("issue_intake_verify_fix", "Issue fix verified", "verification", "key"),
     DecisionType("skill_eval", "Skill evaluation", "verification", "routine"),
     DecisionType("start_workstream", "Workstream started", "lifecycle", "key"),
+    DecisionType("workstream_board", "Workstream board recorded", "lifecycle", "routine"),
     DecisionType("workstream_completed", "Workstream completed", "lifecycle", "key"),
     DecisionType("close_workstream", "Workstream closed", "lifecycle", "key"),
     DecisionType("archive_workstream", "Workstream archived", "lifecycle", "key"),
+    DecisionType("pause_workstream", "Workstream paused", "lifecycle", "key"),
+    DecisionType("resume_workstream", "Workstream resumed", "lifecycle", "key"),
     DecisionType("spawn_build", "Build spawned", "lifecycle", "routine", ("spawn_implement",)),
     DecisionType("spawn_verify", "Verification spawned", "lifecycle", "routine"),
     DecisionType("spawn_design", "Design spawned", "lifecycle", "routine"),
@@ -87,7 +90,7 @@ RESULTS: tuple[tuple[str, str], ...] = (
     ("inconclusive", "warn"), ("escalated", "warn"), ("needs_input", "warn"), ("pending", "warn"),
     ("pivot", "warn"), ("escape", "warn"), ("flaky", "warn"), ("not_reproduced", "warn"), ("tie", "warn"),
     ("harness_gap", "warn"), ("doc_drift", "warn"), ("revoked", "warn"), ("abandoned", "warn"),
-    ("spawned", "info"), ("recorded", "info"), ("queued", "info"), ("countersigned", "info"),
+    ("spawned", "info"), ("recorded", "info"), ("paused", "info"), ("resumed", "info"), ("queued", "info"), ("countersigned", "info"),
     ("actionable", "info"), ("no_action", "info"), ("superseded", "info"), ("archived", "info"),
     ("skipped", "muted"),
 )
@@ -104,12 +107,17 @@ WORKSTREAM_STATUSES: tuple[tuple[str, str], ...] = (
 PHASES: tuple[tuple[str, str], ...] = tuple((code, code.title()) for code in TRAIL_PHASES)
 _CARD_PHASE_WORDS = {"define": "Define", "design": "Design", "build": "Build", "verify-code": "Code Check",
                      "verify-behavior": "Behavior Check", "verify-formal": "Formal Check",
-                     "verify-specialist": "Specialist review"}
+                     "verify-specialist": "Specialist review", "assess": "Retry assessment"}
 CARD_PHASES_LABELS: tuple[tuple[str, str], ...] = tuple((code, _CARD_PHASE_WORDS[code]) for code in CARD_PHASES)
 INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve harness"),
-    ("reply_blocked", "Blocked card"), ("review_rejection", "Review rejection"),
+    ("reply_blocked", "Blocked card"), ("review_rejection", "Rejected"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
+    ("specialist_rejection", "Specialist rejection"), ("retry_limit_decision", "Retry-limit decision"),
+)
+MERGE_STATES: tuple[tuple[str, str], ...] = (  # a unit's served ``merge_state`` (`workstream_units.merge_state`)
+    ("not_started", "Not started"), ("checking", "Checking"), ("held", "Held"), ("ready", "Ready to merge"),
+    ("merged", "Merged"),
 )
 INBOX_LANES: tuple[tuple[str, str], ...] = (  # `GET /v2/inbox` item ``lane``, in inbox order
     ("needs_you", "Needs you"), ("handled", "Being handled"), ("maintenance", "Maintenance"),
@@ -210,6 +218,7 @@ def _payload_body() -> dict[str, Any]:
         "workstream_statuses": _labelled(WORKSTREAM_STATUSES),
         "inbox_kinds": _labelled(INBOX_KINDS),
         "inbox_lanes": _labelled(INBOX_LANES),
+        "merge_states": _labelled(MERGE_STATES),
         "intervention_types": _labelled(INTERVENTION_TYPES),
         "phases": _labelled(PHASES),
         "card_phases": _labelled(CARD_PHASES_LABELS),

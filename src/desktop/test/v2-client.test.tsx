@@ -22,7 +22,7 @@ const { ROUTE } = await import('../api/host')
 const { PAUSED_NOTE, ScreenState } = await import('../components/ScreenState')
 const { BACKOFF_CAP_MS, EVENTS_TIMEOUT_MS, FALLBACK_REFETCH_MS, IDLE_MIN_CYCLE_MS, LiveFeed, backoffMs, invalidationKeys, isEventsResponse } = await import('../api/live')
 const {
-  REFRESH_WORKSTREAM_MS, getEvents, getInbox, getInsights, getPolicy, getRepo, getRepoHarness, getRepos, getStatus, getTaxonomy, getTrail,
+  REFRESH_WORKSTREAM_MS, getEvents, getInbox, getInboxItem, getInsights, getPolicy, getRepo, getRepoHarness, getRepos, getStatus, getTaxonomy, getTrail,
   getWorkstream, getWorkstreams, hasCapability, missingCapabilities, parseV2Error, postRefresh, postTrailDecision, refreshOnOpen,
   refreshWorkstream, taxonomyLabel, taxonomyOnce, withQuery,
 } = await import('../api/v2')
@@ -62,6 +62,14 @@ describe('parseV2Error', () => {
     expect(parseV2Error(hostError(502, '<html>bad gateway</html>'))).toEqual({ status: 502, code: 'server_error', message: 'Factonio answered HTTP 502.' })
     expect(parseV2Error(hostError(418, ''))).toEqual({ status: 418, code: 'http_error', message: 'Factonio answered HTTP 418.' })
     expect(parseV2Error(hostError(409, '{"detail":{"code":"conflict","message":"   "}}')).code).toBe('conflict')
+  })
+
+  test('the Electron IPC wrapper around the host Error message still yields the HTTP status and detail', () => {
+    const ipc = (message: string) => new Error(`Error invoking remote method 'hermes:api': Error: ${message}`)
+    expect(parseV2Error(ipc(`422: ${v2}`))).toEqual({ status: 422, code: 'invalid_request', message: 'Unknown query parameter; allowed: scope.' })
+    expect(parseV2Error(ipc('404: {"detail":"Not Found"}'))).toEqual({ status: 404, code: 'not_found', message: 'Not Found' })
+    expect(parseV2Error(ipc('connect ECONNREFUSED 127.0.0.1:9119')))
+      .toEqual({ status: null, code: 'network', message: 'Factonio could not be reached. Check that Hermes is running.' })
   })
 
   test('the capture / Bun harness `{status, body: {detail}}` rejection', () => {
@@ -132,6 +140,33 @@ describe('typed wrappers send only documented query parameters', () => {
     expect(calls.slice(-3).map(c => c.opts)).toEqual([
       { method: 'POST', body: { kind: 'note' } }, { method: 'POST', body: {} }, { method: 'POST', body: { workstream: 'ws-a' } },
     ])
+  })
+
+  test('GET /v2/inbox/{item_id}: the id as one path segment, only served cursors (blank or null dropped), in documented order', async () => {
+    const { ctx, calls } = fakeCtx()
+    await getInboxItem(ctx, 'reply_blocked-00000000000000b1')
+    await getInboxItem(ctx, 'x/../y z', { prior_before: null, decisions_before: '  ' })
+    await getInboxItem(ctx, 'reply_blocked-00000000000000b1', { decisions_before: 'd:2', prior_before: 'p:1', item: 'x' } as never)
+    expect(calls.map(c => [c.path, c.opts])).toEqual([
+      ['/v2/inbox/reply_blocked-00000000000000b1', null], ['/v2/inbox/x%2F..%2Fy%20z', null],
+      ['/v2/inbox/reply_blocked-00000000000000b1?prior_before=p%3A1&decisions_before=d%3A2', null],
+    ])
+  })
+
+  test('GET /v2/inbox/{item_id}: a served message whose text is not a string is no message; a valid one keeps its served fields', async () => {
+    const MSG = { text: 'Line 1\nline 2', truncated: true, withheld_lines: 2, author: 'w', created_ms: 5 }
+    const read = async (message: unknown) => ((await getInboxItem(fakeCtx(() => ({ item: {}, message, comments: [] })).ctx, 'i')) as unknown as Rec)['message']
+    for (const bad of [{ ...MSG, text: 42 }, { ...MSG, text: null }, { ...MSG, text: ['a'] }, { truncated: false }, 'text', 7, null, undefined, ['text']]) {
+      expect(await read(bad)).toBeNull()
+    }
+    expect(await read(MSG)).toEqual(MSG)
+    expect(await read({ text: '', truncated: 'yes', withheld_lines: Number.NaN, author: 7, created_ms: Number.POSITIVE_INFINITY }))
+      .toEqual({ text: '', truncated: false, withheld_lines: 0, author: null, created_ms: null })
+    expect(await read({ ...MSG, withheld_lines: -1 })).toEqual({ ...MSG, withheld_lines: 0 })
+    expect(await read({ ...MSG, withheld_lines: 1.5 })).toEqual({ ...MSG, withheld_lines: 0 })
+    // The rest of the body is untouched; a body that is not an object passes through for the caller's own state.
+    expect(await getInboxItem(fakeCtx(() => ({ item: { id: 'i' }, message: MSG, comments: [1] })).ctx, 'i')).toEqual({ item: { id: 'i' }, message: MSG, comments: [1] } as never)
+    expect(await getInboxItem(fakeCtx(() => null).ctx, 'i')).toBeNull()
   })
 })
 
@@ -452,6 +487,7 @@ describe('/factonio URL scheme', () => {
     env.navigations.length = 0
     navigatePage({ tab: 'insights', range: '7d', repo: 'acme' })
     expect(env.navigations).toEqual(['/factonio?tab=insights&repo=acme&range=7d'])
+    env.navigations.length = 0
   })
 
   test('inbox items navigate from their fields: Inspector, harness drawer, flagged Ledger, else the gate in Work', () => {
@@ -512,7 +548,7 @@ describe('design-system primitives', () => {
   test('Spine: one shape glyph per served stage state, named as one image', () => {
     const tree = renderOnce(() => h(Spine, { states: ['pass', 'running', 'pending', 'fail'], labels: ['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'] }))
     const spine = get(tree, byAttr('role', 'img'))
-    expect(spine.props['aria-label']).toBe('Build passed, Mechanical Verification running, AI Verification waiting, Merge Gate failed')
+    expect(spine.props['aria-label']).toBe('Build passed, Mechanical Verification running, AI Verification waiting, Merge Gate rejected')
     expect(findAll(spine, n => n.type === 'svg').map(x => x.node.props['data-glyph'])).toEqual(['dot', 'spinner', 'ring', 'x'])
     expect(get(renderOnce(() => h(Spine, { states: ['warn', 'skipped'], labels: [] })), byAttr('role', 'img')).props['aria-label']).toBe('Stage 1 needs attention, Stage 2 skipped')
   })

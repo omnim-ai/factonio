@@ -1,7 +1,7 @@
 import type { HostComposer, PluginContext, ReadableAtom } from '@hermes/plugin-sdk'
 import { canonicalParam, safeHttpsUrl } from '../pure/formatters'
 import { PANE_ID, ROUTE_PATH } from '../pure/constants'
-import { host, useEffect, useRef, useState } from './runtime'
+import { host, useEffect, useMemo, useRef, useState } from './runtime'
 
 const NO_FOCUSED_SESSION: ReadableAtom<string | null> = { get: () => null, subscribe: () => () => undefined }
 
@@ -116,19 +116,53 @@ export function revealItem(ctx: PluginContext, itemId: string, scope: RailScope)
   return 'revealed'
 }
 
-/** A ref whose element scrolls into view and takes focus each time `trigger` (or `also`) changes to a truthy value. */
-export function useFocusWhen<T extends { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOptions) => void }>(trigger: unknown, also?: unknown) {
+type Revealable = { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOptions) => void }
+
+const reveal = (el: Revealable | null, on: unknown, focus: boolean) => {
+  if (!on) return
+  try {
+    el?.scrollIntoView?.({ block: 'nearest' })
+    if (focus) el?.focus?.()
+  } catch { /* focus is best-effort */ }
+}
+
+/** A ref whose element scrolls into view, and takes focus unless `focus` is false, each time `trigger` (or `also`)
+ * changes to a truthy value. */
+export function useRevealWhen<T extends Revealable>(trigger: unknown, { also, focus = true }: { also?: unknown; focus?: boolean } = {}) {
   const ref = useRef<T | null>(null)
-  const take = (on: unknown) => {
-    if (!on) return
-    try {
-      ref.current?.scrollIntoView?.({ block: 'nearest' })
-      ref.current?.focus?.()
-    } catch { /* focus is best-effort */ }
-  }
-  useEffect(() => { take(trigger) }, [trigger])
-  useEffect(() => { take(also) }, [also])
+  useEffect(() => { reveal(ref.current, trigger, focus) }, [trigger, focus])
+  useEffect(() => { reveal(ref.current, also, focus) }, [also, focus])
   return ref
+}
+
+/** `useRevealWhen` that also takes focus. */
+export const useFocusWhen = <T extends Revealable>(trigger: unknown, also?: unknown) => useRevealWhen<T>(trigger, { also })
+
+/**
+ * A callback ref that publishes its element's rendered height (`offsetHeight`, or `clientHeight` for `inner`) as the
+ * CSS property `name` on the enclosing `.fc2-rail`, kept current while it resizes and removed when it goes, so the
+ * rail's sticky offsets, caps and scroll margins follow the real wrapped sizes instead of constants.
+ */
+export function usePinnedHeight(name: string, box: 'outer' | 'inner' = 'outer') {
+  const stop = useRef<(() => void) | null>(null)
+  return useMemo(() => (el: HTMLElement | null) => {
+    stop.current?.()
+    stop.current = null
+    if (typeof el?.closest !== 'function' || typeof ResizeObserver !== 'function') return
+    // Resolved on every publish: a renderer may hand over the element before attaching it to the rail.
+    let rail: HTMLElement | null = null
+    const publish = () => {
+      rail = el.closest<HTMLElement>('.fc2-rail') ?? rail
+      rail?.style.setProperty(name, `${box === 'inner' ? el.clientHeight : el.offsetHeight}px`)
+    }
+    const watch = new ResizeObserver(publish)
+    watch.observe(el)
+    publish()
+    stop.current = () => {
+      watch.disconnect()
+      rail?.style.removeProperty(name)
+    }
+  }, [name, box])
 }
 
 // Only a barrier-clean `https:` URL (`safeHttpsUrl`) is ever opened; anything else is dropped silently.
@@ -268,47 +302,92 @@ function readIds(storage: PluginContext['storage'] | undefined, key: string, cap
   } catch { return [] }
 }
 
-/** A set of ids persisted through the same ctx.storage door (the `cap` most recently opened kept), read at mount. */
+/** A set of ids persisted through the same ctx.storage door (the `cap` most recently opened kept), read at mount.
+ * Each change applies to the latest set, so two changes before the next render both land. */
 export function usePersistedSet(ctx: PluginContext, key: string, cap: number) {
   const storage = ctx?.storage
   const [ids, setIds] = useState<readonly string[]>(() => readIds(storage, key, cap))
+  const latestRef = useRef(ids)
   const toggle = (id: string) => {
-    const next = ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id].slice(-cap)
+    const cur = latestRef.current
+    const next = cur.includes(id) ? cur.filter(x => x !== id) : [...cur, id].slice(-cap)
+    latestRef.current = next
     setIds(next)
     try {
       if (typeof storage?.set === 'function') storage.set(key, next)
     } catch { /* storage is best-effort */ }
   }
-  const add = (id: string) => { if (!ids.includes(id)) toggle(id) }
+  const add = (id: string) => { if (!latestRef.current.includes(id)) toggle(id) }
   return { has: (id: string) => ids.includes(id), toggle, add }
 }
 
-type Entry<T> = readonly [string, T | null]
+/** One manual open/closed choice, made while the item's served status was `status_at_toggle`. */
+interface DisclosureEntry { readonly id: string; readonly open: boolean; readonly status_at_toggle: string }
 
-/** The stored `[id, choice | null]` pairs under `key`: non-blank ids and allowed choices only, the `cap` most recent. */
-function readEntries<T extends string>(storage: PluginContext['storage'] | undefined, key: string, cap: number, allowed: readonly T[]): readonly Entry<T>[] {
+const isDisclosureEntry = (e: unknown): e is DisclosureEntry => {
+  const r = e as Partial<DisclosureEntry> | null
+  return typeof r === 'object' && r !== null && typeof r.id === 'string' && r.id.trim() !== '' && typeof r.open === 'boolean'
+    && typeof r.status_at_toggle === 'string'
+}
+
+/** The stored entries under `key`: well-formed ones only, one per id, at most `cap` (a corruption guard). */
+function readDisclosures(storage: PluginContext['storage'] | undefined, key: string, cap: number): readonly DisclosureEntry[] {
   try {
     const v: unknown = typeof storage?.get === 'function' ? storage.get<unknown>(key, []) : []
     if (!Array.isArray(v)) return []
-    return v.filter((e: unknown): e is Entry<T> => Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && e[0].trim() !== ''
-      && (e[1] === null || isAllowedChoice(e[1], allowed))).slice(-cap)
+    const valid = v.filter(isDisclosureEntry)
+    return valid.filter((e, i) => valid.findIndex(x => x.id === e.id) === i).slice(-cap)
   } catch { return [] }
 }
 
+/** The status-keyed open/closed overrides of `useDisclosure`. */
+export interface Disclosure {
+  /** The stored choice while `status` equals the status it was made at, else `fallback` (the default rule). */
+  isOpen(id: string, status: string, fallback: boolean): boolean
+  /** Store `open` at `status`; choosing `fallback` (the default) deletes the entry. */
+  set(id: string, status: string, fallback: boolean, open: boolean): void
+  /** Record that `id` is served at `status` (whether or not it renders): a mismatched entry is deleted. */
+  observe(id: string, status: string): void
+}
+
 /**
- * One id's choice (or `null`: chosen none) in a map persisted through the same ctx.storage door as `[id, choice]`
- * pairs, the `cap` most recently set kept; `undefined` while nothing is stored. Writes re-read storage, so the
- * components sharing `key` never overwrite each other; setting `undefined` forgets the id.
+ * Manual open/closed overrides persisted through ctx.storage under `key` as `{id, open, status_at_toggle}` and read
+ * at mount, so they survive a remount and a chat switch. An entry applies only while the item's served status equals
+ * `status_at_toggle`; a mismatched entry is deleted after the render that `observe`d it (reading never reconciles). No expiry and no recency:
+ * `cap` only bounds a corrupt or runaway store.
  */
-export function usePersistedEntry<T extends string>(ctx: PluginContext, key: string, id: string, cap: number, allowed: readonly T[]) {
+export function useDisclosure(ctx: PluginContext, key: string, cap: number): Disclosure {
   const storage = ctx?.storage
-  const [value, setValue] = useState<T | null | undefined>(() => readEntries(storage, key, cap, allowed).find(e => e[0] === id)?.[1])
-  const update = (next: T | null | undefined) => {
-    setValue(next)
-    const rest = readEntries(storage, key, cap, allowed).filter(e => e[0] !== id)
+  const [entries, setEntries] = useState<readonly DisclosureEntry[]>(() => readDisclosures(storage, key, cap))
+  const latestRef = useRef(entries)
+  const staleRef = useRef(new Map<string, string>())
+  const write = (next: readonly DisclosureEntry[]) => {
+    latestRef.current = next
+    setEntries(next)
     try {
-      if (typeof storage?.set === 'function') storage.set(key, next === undefined ? rest : [...rest, [id, next]].slice(-cap))
+      if (typeof storage?.set === 'function') storage.set(key, next)
     } catch { /* storage is best-effort */ }
   }
-  return [value, update] as const
+  useEffect(() => {
+    if (staleRef.current.size === 0) return
+    const seen = staleRef.current
+    staleRef.current = new Map()
+    const next = latestRef.current.filter(e => seen.get(e.id) !== e.status_at_toggle)
+    if (next.length !== latestRef.current.length) write(next)
+  })
+  const observe = (id: string, status: string) => {
+    const entry = entries.find(e => e.id === id)
+    if (entry !== undefined && entry.status_at_toggle !== status) staleRef.current.set(id, entry.status_at_toggle)
+  }
+  return {
+    observe,
+    isOpen(id, status, fallback) {
+      const entry = entries.find(e => e.id === id)
+      return entry === undefined || entry.status_at_toggle !== status ? fallback : entry.open
+    },
+    set(id, status, fallback, open) {
+      const rest = latestRef.current.filter(e => e.id !== id)
+      write(open === fallback ? rest : [...rest, { id, open, status_at_toggle: status }].slice(-cap))
+    },
+  }
 }

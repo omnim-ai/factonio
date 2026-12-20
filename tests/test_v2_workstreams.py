@@ -22,7 +22,7 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -30,6 +30,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.metrics.workstream_summary import change_lifecycle  # noqa: E402
 from factonio.projections import framing, inbox, memo  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
+from factonio.projections import workstream_units as wu  # noqa: E402
 
 try:
     from hypothesis import configuration, given, settings
@@ -135,17 +136,18 @@ class TestTitlesVendorsTimers(unittest.TestCase):
         self.assertEqual(ws.vendor_of(card), {"vendor": "anthropic", "model_short": "claude-opus-5"})
         self.assertEqual(ws.vendor_of(_card("t", "build", "done", T0)), {"vendor": None, "model_short": None})
 
-    def test_run_timer_is_integer_and_anchors_only_a_running_cards_open_run(self):
+    def test_current_attempt_is_integer_and_anchors_only_a_running_cards_open_run(self):
         runs = [(T0, T0 + 10.9), (T0 + 20, T0 + 25), (T0 + 30, None)]
-        self.assertEqual(ws.run_timer(runs, running=True), (15, int((T0 + 30) * 1000)))
-        self.assertEqual(ws.run_timer(runs, running=False), (15, None))
-        self.assertEqual(ws.run_timer([], running=True), (None, None))
-        self.assertEqual(ws.run_timer([(None, None), ("x", 1), (True, None)], running=True), (None, None))
-        self.assertEqual(ws.run_timer([(T0, T0 - 5)], running=False), (0, None))
+        self.assertEqual(ws.current_attempt(runs, "running"), (int((T0 + 30) * 1000), None))
+        self.assertEqual(ws.current_attempt(runs[:2], "done"), (int((T0 + 20) * 1000), int((T0 + 25) * 1000)))
+        self.assertEqual(ws.current_attempt(runs, "done"), (None, None))
+        self.assertEqual(ws.current_attempt([], "running"), (None, None))
+        self.assertEqual(ws.current_attempt([(None, None), ("x", 1), (True, None)], "running"), (None, None))
+        self.assertEqual(ws.current_attempt([(T0, T0 - 5)], "done"), (None, None))
         card = _card("t_b1", "build", "running", T0, completed_at=None)
-        detail = ws.project_workstream(_facts([card], timers={"t_b1": ws.run_timer(runs, True)}))
+        detail = ws.project_workstream(_facts([card], attempts=ws.card_attempts([card], {"t_b1": runs})))
         unit = detail["units"][0]
-        self.assertEqual((unit["active_seconds"], unit["anchor_epoch_ms"]), (15, int((T0 + 30) * 1000)))
+        self.assertEqual((unit["active_seconds"], unit["anchor_epoch_ms"]), (0, int((T0 + 30) * 1000)))
         self.assertEqual(unit["rounds"][0]["cards"][0]["anchor_epoch_ms"], int((T0 + 30) * 1000))
         self.assertEqual(detail["status"], "in_progress")
 
@@ -159,9 +161,12 @@ class TestStatusAndActions(unittest.TestCase):
         self.assertEqual((land["enabled"], land["disabled_reason"], land["endpoint"]), (True, None, "/land-change"))
         self.assertEqual(land["pins"], {"repo": "acme-api", "change_id": 7, "expected_head_sha": SHA,
                                         "method": "squash", "workstream": "ws-a"})
-        self.assertEqual(unit["spine"], ["pass", "pending", "pass", "pass"])
-        self.assertEqual(unit["merge_gate"]["state"], "pass")
-        self.assertEqual(unit["change"], {"forge": None, "change_id": 7, "url": None, "head_sha": SHA, "state": "open"})
+        self.assertEqual(unit["spine"], ["pass", "pending", "pass", "pending"])  # green but unmerged: never pass
+        self.assertEqual((unit["merge_gate"]["state"], unit["merge_gate"]["ready_to_land"]), ("pending", True))
+        self.assertEqual((unit["merge_state"], unit["badge"], unit["tone"], unit["activity"]),
+                         ("ready", "Ready to merge", "info", "waiting"))
+        self.assertEqual(unit["change"], {"forge": None, "change_id": 7, "url": None, "head_sha": SHA, "state": "open",
+                                          "merged_ms": None})
 
     def test_land_is_disabled_with_a_reason_unless_every_condition_holds(self):
         cases = {
@@ -233,7 +238,7 @@ class TestStatusAndActions(unittest.TestCase):
 
     def test_an_open_audit_finding_never_needs_you_and_is_served_as_audit_count(self):
         audit = [{"id": "d_1", "workstream": "ws-a"}, {"id": "d_2", "workstream": "ws-a"}]
-        merged = {"merged_prs": [{"repo": "acme/api", "number": 7}]}
+        merged = {"merged_prs": [{"repo": "acme/api", "number": 7}], "closed": True}  # closure: planned count reached
         for cards, meta in (([_card("t_b", "build", "done", T0, pr=_pr())], {}), (_verified_pr_unit(), merged)):
             clean = ws.project_workstream(_facts(cards, meta=meta))
             detail = ws.project_workstream(_facts(cards, meta=meta, audit=audit))
@@ -265,11 +270,17 @@ class TestStatusAndActions(unittest.TestCase):
         self.assertEqual([a["kind"] for a in detail["actions"]], ["approve_design", "request_design_revision"])
         self.assertEqual((detail["status"], detail["needs_you_count"]), ("needs_you", 1))
 
-        merged = ws.project_workstream(_facts(_verified_pr_unit(), meta={"merged_prs": [{"repo": "acme/api",
-                                                                                         "number": 7}]}))
+        landed = {"merged_prs": [{"repo": "acme/api", "number": 7}]}
+        merged = ws.project_workstream(_facts(_verified_pr_unit(), meta={**landed, "closed": True}))
         unit = merged["units"][0]
-        self.assertEqual((merged["status"], unit["state"], unit["actions"], unit["spine"][-1], merged["done_units"]),
-                         ("done", "merged", [], "pass", 1))
+        self.assertEqual((merged["status"], merged["status_reason"], unit["state"], unit["actions"], unit["spine"][-1],
+                          merged["done_units"]), ("done", None, "merged", [], "pass", 1))
+        # Every unit merged but the closure is open (planned count not reached or unknown): waiting, between units.
+        between = ws.project_workstream(_facts(_verified_pr_unit(), meta={**landed, "waiting_reason": "between_units"}))
+        self.assertEqual((between["status"], between["status_label"], between["status_reason"]),
+                         ("waiting", ws.STATUS_LABELS["waiting"], "Between units"))
+        self.assertEqual(ws.summary_of(between, [])["status_reason"], "Between units")
+        _schemas().WorkstreamDetailResponse.model_validate(between)
 
     def test_a_merged_unit_serves_the_settled_merge_gate_without_changing_its_holds(self):
         landed = {"merged_prs": [{"repo": "acme/api", "number": 7}]}
@@ -279,7 +290,7 @@ class TestStatusAndActions(unittest.TestCase):
                                                 meta={**landed, "change_gates": list(gates)}))
 
         bare = {"state": "pass", "method": "squash", "head_sha": SHA, "cells": [], "snapshot_ms": None,
-                "stale": False}
+                "stale": False, "ready_to_land": True}
         failing, closed = _gate(check="fail"), {**_gate(), "state": "merged"}
         for name, gates in (("no snapshot", ()), ("other head", (_gate(OTHER_SHA),)), ("short head", (_gate("a" * 7),)),
                             ("forge error", (_gate(ok=False),)), ("other change", ({**_gate(), "change_id": 8},))):
@@ -289,7 +300,7 @@ class TestStatusAndActions(unittest.TestCase):
         gate = pinned["units"][0]["merge_gate"]
         self.assertEqual({k: gate[k] for k in ("state", "head_sha", "snapshot_ms", "stale")},
                          {"state": "pass", "head_sha": SHA, "snapshot_ms": 1_798_761_600_000, "stale": False})
-        self.assertEqual([c["value"] for c in gate["cells"]], ["Failed", "Approved", "Up to date"])
+        self.assertEqual([c["value"] for c in gate["cells"]], ["Rejected", "Approved", "Up to date"])
         self.assertEqual(merged(closed)["units"][0]["merge_gate"]["cells"][0]["value"], "Passed")
         newer_error = _gate(ok=False, at="2027-01-02T00:00:00+00:00")  # the newest usable snapshot decides
         self.assertEqual(merged(_gate(), newer_error)["units"][0]["merge_gate"], bare)
@@ -403,6 +414,8 @@ class TestChangeLifecycleAndActive(unittest.TestCase):
         detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [merged]}))
         unit = detail["units"][0]
         self.assertEqual(unit["change"]["state"], "merged")
+        self.assertEqual((unit["merge_state"], unit["spine"][-1], unit["badge"], unit["activity"], unit["change"]["merged_ms"]),
+                         ("merged", "pass", "Merged", "merged", None))  # no landing row: no date is guessed
         land = _kinds(unit)["land_change"]
         self.assertEqual((land["enabled"], land["disabled_reason"]), (False, "The Change was merged on the forge."))
         self.assertEqual((detail["needs_you_count"], detail["active"]), (0, False))
@@ -410,6 +423,16 @@ class TestChangeLifecycleAndActive(unittest.TestCase):
         local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
         branch = ws.project_workstream(_facts([_card("t_b1", "build", "done", T0, local_target=local)]))
         self.assertEqual(branch["units"][0]["change"]["state"], "open")
+
+    def test_a_reply_on_a_forge_merged_change_is_settled_and_never_needs_you(self):
+        merged = _gate() | {"state": "merged"}
+        asking = [*_verified_pr_unit(), _card("t_q", "build", "blocked", T0 + 20, block_kind="needs_input", pr=_pr())]
+        detail, attention = ws.project_view(_facts(asking, meta={"change_gates": [merged]}))
+        self.assertEqual((detail["needs_you_count"], attention["reply"]), (0, []))
+        self.assertNotEqual(detail["status"], "needs_you")
+        self.assertEqual(_kinds(detail["units"][0])["land_change"]["enabled"], False)
+        open_ = ws.project_view(_facts(asking, meta={"change_gates": [_gate()]}))
+        self.assertEqual((open_[0]["needs_you_count"], len(open_[1]["reply"])), (1, 1))
 
     def test_active_needs_a_live_card_on_an_open_workstream_and_closed_needs_nothing(self):
         for status in ("running", "ready", "todo", "blocked", "triage"):
@@ -425,6 +448,18 @@ class TestChangeLifecycleAndActive(unittest.TestCase):
         self.assertEqual((closed["active"], closed["needs_you_count"]), (False, 0))
         self.assertNotEqual(closed["status"], "needs_you")
         self.assertEqual(ws.needs_you_counts([], waiting, [], closed=True), dict.fromkeys(ws.NEEDS_YOU_KINDS, 0))
+
+    def test_a_trail_merged_unit_without_a_servable_change_stays_settled_and_never_actionable(self):
+        from factonio.projections.workstream_units import lifecycle_unit
+
+        asking = _card("t_q", "build", "blocked", T0, block_kind="needs_input", pr=_pr())
+        facts = _facts([asking])
+        row = {"key": "pr:acme/api#?", "kind": "pr", "number": None, "repo": "acme/api", "merged": True,
+               "state": "merged", "cards": [asking], "actions": [], "specialist_review": None}
+        self.assertFalse(lifecycle_unit(row, facts)["merged"])  # served non-merged: no Change to rest it on
+        self.assertEqual(ws.needs_you_counts([row], [asking], [])["reply_blocked"], 0)
+        self.assertEqual(ws.attention_facts(facts, [row], [])["reply"], [])
+        self.assertEqual(ws.needs_you_counts([{**row, "merged": False}], [asking], [])["reply_blocked"], 1)
 
 
 class TestListQueryAndPaging(unittest.TestCase):
@@ -595,7 +630,7 @@ class TestFailClosedVerdictsAndCountersign(unittest.TestCase):
                 self.assertEqual(ws.rounds_view(cards, {})[0]["verdicts"], {"verify-code": want})
         rerun = [_card("t_b1", "build", "done", T0), _card("t_v1", "verify-code", "done", T0 + 1, verdict="reject"),
                  _card("t_v2", "verify-code", "done", T0 + 2, verdict="pass")]  # a re-run supersedes, a lane never
-        self.assertEqual(ws.round_verdicts(rerun, rerun), {"verify-code": "pass"})
+        self.assertEqual(ws.round_verdicts(rerun), {"verify-code": "pass"})
 
     def test_each_round_keeps_its_own_verdicts_after_a_retry(self):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
@@ -648,14 +683,12 @@ class TestUnitTimersAndHostRoots(unittest.TestCase):
         cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
                  _card("t_vc", "verify-code", "running", T0 + 100, pr=_pr(), parents=["t_b1"], completed_at=None),
                  _card("t_vb", "verify-behavior", "running", T0 + 100, pr=_pr(), parents=["t_b1"], completed_at=None)]
-        runs = {"t_b1": ([(T0, T0 + 100)], False), "t_vc": ([(T0, T0 + 30), (T0 + 150, None)], True),
-                "t_vb": ([(T0 + 160, None)], True)}
-        timers = {cid: ws.run_timer(r, running) for cid, (r, running) in runs.items()}
-        detail = ws.project_workstream(_facts(cards, timers=timers))
+        runs = {"t_b1": [(T0, T0 + 100)], "t_vc": [(T0, T0 + 30), (T0 + 150, None)], "t_vb": [(T0 + 160, None)]}
+        detail = ws.project_workstream(_facts(cards, attempts=ws.card_attempts(cards, runs)))
         unit = detail["units"][0]
         anchors = [int((T0 + 150) * 1000), int((T0 + 160) * 1000)]
         self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"], unit["anchor_epoch_ms"]),
-                         (130, anchors, anchors[0]))
+                         (100, anchors, anchors[0]))
         now = int((T0 + 400) * 1000)
         card_total = sum(c["active_seconds"] + ((now - c["anchor_epoch_ms"]) // 1000 if c["anchor_epoch_ms"] else 0)
                          for c in unit["rounds"][0]["cards"])
@@ -717,6 +750,7 @@ class TestRejectedRoundsNeverLand(unittest.TestCase):
                     self.assertTrue(_kinds(unit)["revoke_countersign"]["enabled"])
                     land = _kinds(unit)["land_change"]
                     self.assertEqual(land["enabled"], bool(gates), land["disabled_reason"])
+                    self.assertEqual(unit["merge_state"], "ready" if gates else "not_started")
                     self.assertEqual(detail["status"] == "needs_you", bool(gates))
                     self.assertEqual(detail["needs_you_count"], 1 if gates else 0)
 
@@ -728,9 +762,124 @@ class TestRejectedRoundsNeverLand(unittest.TestCase):
                                                                        "mechanical_verifications": receipts}))["units"][0]
         self.assertEqual([(c["group"], c["name"], c["state"]) for c in unit["checks"]],
                          [("harness", "ruff", "pass"), ("ci", "CI / unit-tests", "pass"), ("ci", "CI / e2e", "fail")])
-        self.assertEqual(unit["merge_gate"]["cells"][0], {"key": "ci", "label": "CI", "state": "bad", "value": "Failed"})
+        self.assertEqual(unit["merge_gate"]["cells"][0], {"key": "ci", "label": "CI", "state": "bad", "value": "Rejected"})
         stale = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate(OTHER_SHA)]}))
         self.assertEqual(stale["units"][0]["checks"], [])
+
+
+class TestServedUnitTruth(unittest.TestCase):
+    """`merge_state`, the closed `badge` vocabulary, `activity` and `change.merged_ms` (`workstream_units`)."""
+
+    def test_a_green_forge_never_lifts_a_rejected_inconclusive_or_pending_ai_verification(self):
+        running, rejected, inconclusive = _verified_pr_unit(), _verified_pr_unit(), _verified_pr_unit()
+        running[2].update(status="running", verdict=None, completed_at=None)
+        rejected[1]["verdict"], inconclusive[1]["verdict"] = "reject", "inconclusive"
+        for name, cards, badge, activity in (
+                ("rejected", rejected, "Rejected", "attention"),
+                ("inconclusive", inconclusive, "Inconclusive", "attention"),
+                ("pending", running, "Verifying", "running")):
+            with self.subTest(name):
+                detail = ws.project_workstream(_facts(cards, meta={"change_gates": [_gate()]}))
+                unit = detail["units"][0]
+                self.assertEqual((unit["merge_state"], unit["spine"][-1], unit["merge_gate"]["state"]),
+                                 ("held", "pending", "pending"))
+                self.assertEqual((unit["badge"], unit["activity"], unit["merge_gate"]["ready_to_land"]),
+                                 (badge, activity, False))
+                _schemas().WorkstreamDetailResponse.model_validate(detail)
+
+    def test_merge_state_precedence(self):
+        def state(ai: str = "pass", landable: bool = True, change: bool = True, gate: Any = "green", **unit: Any) -> str:
+            gates = {"green": {"stale": False, "ci": "pass"}, "stale": {"stale": True, "ci": "pass"},
+                     "ci": {"stale": False, "ci": "running"}, None: None}
+            return ws.merge_state({"merged": False, "countersigned": False, **unit}, gates[gate], ai, landable, change)
+
+        self.assertEqual(state(merged=True, change=False, gate=None, ai="fail"), "merged")
+        self.assertEqual((state(change=False), state(gate=None)), ("not_started", "not_started"))
+        for ai in ("fail", "warn", "pending", "running"):
+            self.assertEqual(state(ai=ai, gate="ci"), "held", ai)
+        self.assertEqual((state(gate="ci"), state(gate="stale")), ("checking", "checking"))
+        self.assertEqual((state(landable=False), state(), state(ai="warn", countersigned=True)), ("held", "ready", "ready"))
+
+    def test_the_closed_badge_vocabulary_keeps_ok_for_merged_only(self):
+        word = wu.unit_word
+        self.assertEqual(word("Countersigned", "muted", "merged", "merged"), ("Merged", "ok"))
+        self.assertEqual(word("Passed", "ok", "ready", "open"), ("Ready to merge", "info"))
+        self.assertEqual(word("Countersigned", "muted", "held", "open"), ("Held", "warn"))
+        self.assertEqual(word("Waiting on CI", "warn", "checking", "open"), ("Checking", "info"))
+        self.assertEqual(word("Pending", None, "held", "open"), ("Verifying", "info"))
+        self.assertEqual(word("Passed", "ok", "not_started", None), ("Verifying", "info"))
+        self.assertEqual(word("Rejected", "bad", "held", "closed"), ("Closed", "muted"))
+        self.assertEqual(word("Needs reply", "warn", "not_started", "open"), ("Needs reply", "warn"))
+        self.assertEqual(set(wu.UNIT_BADGES), set(_schemas().UnitBadgeV2.__args__))
+        self.assertEqual(wu.UNIT_ACTIVITIES, _schemas().UnitActivityV2.__args__)
+
+    def test_merged_ms_is_the_recorded_landing_of_the_correlated_merged_change_only(self):
+        entry = {"repo": "acme/api", "number": 7, "ts": T0 + 100}
+
+        def landed(*entries: dict[str, Any], gates: Any = ()) -> dict[str, Any]:
+            meta = {"merged_prs": list(entries), "change_gates": list(gates)}
+            return ws.project_workstream(_facts(_verified_pr_unit(), meta=meta))
+
+        detail = landed(entry)
+        unit = detail["units"][0]
+        self.assertEqual(unit["change"]["merged_ms"], int((T0 + 100) * 1000))
+        self.assertEqual((unit["merge_state"], unit["spine"][-1], unit["badge"], unit["tone"], unit["activity"]),
+                         ("merged", "pass", "Merged", "ok", "merged"))
+        _schemas().WorkstreamDetailResponse.model_validate(detail)
+        self.assertEqual(landed({**entry, "ts": "2026-01-01T00:00:00Z"})["units"][0]["change"]["merged_ms"],
+                         1767225600000)
+        self.assertEqual(landed({**entry, "repo": None})["units"][0]["change"]["merged_ms"], int((T0 + 100) * 1000))
+        for other in ({**entry, "ts": None}, {**entry, "ts": "soon"}, {"repo": "acme/api", "number": 7}):
+            self.assertIsNone(landed(other)["units"][0]["change"]["merged_ms"], other)
+        for other in ({**entry, "number": 8}, {**entry, "repo": "acme/web"}):  # not this Change: never merged
+            unit = landed(other, gates=[_gate() | {"state": "merged"}])["units"][0]
+            self.assertEqual((unit["change"]["state"], unit["change"]["merged_ms"]), ("merged", None), other)
+
+    def test_merged_ms_of_a_local_branch_is_its_current_target_landing(self):
+        target = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        entry = {"repo": "acme/api", "number": None, "change_id": "feat-x", "head_sha": SHA, "base_branch": "main",
+                 "ts": T0 + 100}
+        cards = [_card("t_b1", "build", "done", T0, local_target=target)]
+        for entries, want in (([entry], int((T0 + 100) * 1000)), ([{**entry, "head_sha": OTHER_SHA}], None), ([], None)):
+            change = ws.project_workstream(_facts(cards, meta={"merged_prs": entries}))["units"][0]["change"]
+            self.assertEqual((change["state"], change["merged_ms"]), ("merged" if want else "open", want))
+
+    def test_a_late_card_for_an_older_landed_head_never_dates_the_current_head(self):
+        old = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        cards = [_card("t_b1", "build", "done", T0, local_target=old),
+                 _card("t_b2", "build", "done", T0 + 20, local_target={**old, "head_sha": OTHER_SHA}),
+                 _card("t_v1", "verify-code", "done", T0 + 30, local_target=old, parents=["t_b1"], verdict="pass")]
+        row = {"repo": "acme/api", "number": None, "change_id": "feat-x", "base_branch": "main"}
+        landed = [{**row, "head_sha": SHA, "ts": T0 + 10}, {**row, "head_sha": OTHER_SHA, "ts": T0 + 25}]
+        for entries, want in ((landed, ("merged", int((T0 + 25) * 1000))), (landed[:1], ("open", None))):
+            change = ws.project_workstream(_facts(cards, meta={"merged_prs": entries}))["units"][0]["change"]
+            self.assertEqual((change["head_sha"], change["state"], change["merged_ms"]), (OTHER_SHA, *want))
+
+    def test_live_running_and_gate_wait_activity_outrank_a_closed_change(self):
+        closed = {"change_gates": [_gate() | {"state": "closed"}]}
+        pending = {"repo": "acme/api", "target_mode": "pr", "pr_number": 7, "status": "pending", "ts": T0 + 100, "head_sha": SHA}
+        for state, cards, meta, want in (
+                ("running", [_card("t_b1", "build", "running", T0, pr=_pr())], closed, "running"),
+                ("gate_wait", _verified_pr_unit(), {**closed, "mechanical_verifications": [pending]}, "running"),
+                ("done", _verified_pr_unit(), closed, "closed")):
+            with self.subTest(state):
+                detail = ws.project_workstream(_facts(cards, meta=meta))
+                [listed] = ws.summary_of(ws.with_attention(detail, {}), [])["units"]
+                unit = detail["units"][0]
+                self.assertEqual((unit["state"], unit["change"]["state"]), (state, "closed"))
+                self.assertEqual((unit["activity"], listed["activity"]), (want, want))
+
+    def test_the_schema_fails_closed_on_an_untruthful_merge_gate(self):
+        detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]}))
+        unit = detail["units"][0]
+        passed = {"spine": [*unit["spine"][:3], "pass"], "stage_flow": [*unit["stage_flow"][:3],
+                                                                      {**unit["stage_flow"][3], "status": "pass"}]}
+        for bad in (passed, {"badge": "Merged"}, {"tone": "ok"},
+                    {"merge_state": "merged"}, {"activity": "merged"}, {"badge": "Passed"},
+                    {"change": {**unit["change"], "merged_ms": 1}},
+                    {"merge_gate": {**unit["merge_gate"], "state": "pass"}}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                _schemas().WorkstreamDetailResponse.model_validate({**detail, "units": [{**unit, **bad}]})
 
 
 def _flow(*statuses: str) -> list[dict[str, Any]]:
@@ -761,10 +910,12 @@ class TestUnitEnrichments(unittest.TestCase):
         self.assertEqual(mv(duration_s=68.4, ts="bogus")["started_ms"], None)
 
     def test_merge_gate_runs_from_ai_verification_end_to_its_settled_snapshot(self):
-        cards = _verified_pr_unit()  # AI Verification ends at T0 + 16 (t_vb completes 5s after it starts)
-        flow = ws.project_workstream(_facts(cards, meta={"change_gates": [_gate()]}))["units"][0]["stage_flow"]
+        cards = _verified_pr_unit()  # AI Verification ends at T0 + 16 (t_vb's current attempt runs 5s from T0 + 11)
+        runs = {c["id"]: [(c["created_at"], c["completed_at"])] for c in cards}
+        flow = ws.project_workstream(_facts(cards, meta={"change_gates": [_gate()]},
+                                            attempts=ws.card_attempts(cards, runs)))["units"][0]["stage_flow"]
         self.assertEqual((flow[3]["status"], flow[3]["started_ms"], flow[3]["ended_ms"]),
-                         ("pass", int((T0 + 16) * 1000), 1_798_761_600_000))
+                         ("pending", int((T0 + 16) * 1000), None))  # green but unmerged: not settled yet
         running = ws.project_workstream(_facts(cards, meta={"change_gates": [_gate(check="running")]}))
         self.assertEqual(running["units"][0]["stage_flow"][3]["ended_ms"], None)
         inverted = ws._stage("merge_gate", "Merge Gate", "pass", 2, 1)  # never served as ended < started
@@ -788,7 +939,7 @@ class TestUnitEnrichments(unittest.TestCase):
                          [("harness", "ruff", "pass", 1.25, None), ("formal", "Formal", "pass", 3.5, None),
                           ("ci", "e2e", "pass", 60.0, "https://ci.example/1"), ("ci", "lint", "fail", None, None)])
         self.assertEqual({c["repro_command"] for c in unit["checks"]}, {None})
-        self.assertEqual([c["value"] for c in unit["merge_gate"]["cells"]], ["Failed", "Changes requested", "Behind"])
+        self.assertEqual([c["value"] for c in unit["merge_gate"]["cells"]], ["Rejected", "Changes requested", "Behind"])
         self.assertIs(unit["fast_path"], True)
         _schemas().WorkstreamDetailResponse.model_validate(detail)
         plain = ws.project_workstream(_facts(_verified_pr_unit(), meta={
@@ -846,14 +997,16 @@ class TestUnitEnrichments(unittest.TestCase):
         detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]}))
         self.assertEqual(_kinds(detail["units"][0])["land_change"]["label"], "Land #7")
         [unit] = ws.summary_of(detail, [])["units"]
-        copied = ("badge", "tone", "change", "featured_stage", "status_line", "active_seconds", "live_anchors_ms", "need")
-        self.assertEqual(list(unit), ["key", "title", "state", "spine", *copied])
+        copied = ("badge", "tone", "change", "featured_stage", "merge_state", "activity", "status_line",
+                  "active_seconds", "live_anchors_ms", "need", "retry_summary", "queue_reason")
+        self.assertEqual(list(unit), ["key", "title", "state", "spine", *copied, "retry_limit"])
         self.assertEqual({k: unit[k] for k in copied}, {k: detail["units"][0][k] for k in copied})
-        self.assertEqual((unit["status_line"], unit["need"]), ("Passed", None))  # no inbox item attached: the badge
+        self.assertEqual((unit["status_line"], unit["need"]), ("Ready to merge", None))  # no inbox item: the badge
         item = {"id": "land_change-0123456789abcdef", "kind": "land_change", "needs_you": True, "context": "W"}
         attached = ws.with_attention(detail, {unit["key"]: item})
         [land] = ws.summary_of(attached, [])["units"]
-        self.assertEqual((land["status_line"], land["need"]), ("Land #7", {"item_id": item["id"], "kind": "land_change"}))
+        self.assertEqual((land["status_line"], land["need"], land["activity"]),
+                         ("Land #7", {"item_id": item["id"], "kind": "land_change"}, "needs_you"))
         self.assertEqual({k: land[k] for k in copied}, {k: attached["units"][0][k] for k in copied})
         self.assertEqual(ws.with_attention(detail, {"other": item}), detail)
         need = {"item_id": item["id"], "kind": "land_change", "title": "Unit", "unit_key": unit["key"]}
@@ -882,7 +1035,7 @@ class TestUnitEnrichments(unittest.TestCase):
             (unit("needs_input"), item("reply_blocked", context="Which queue?"), "Blocked card"),
             (unit("gate_wait", checks=ci), item("publish_change"), "Publish change"),
             (unit("attention"), item("review_rejection", False, "Retry 2 of 3 is running"), "Retry 2 of 3 is running"),
-            (unit("attention"), item("review_rejection", False), "Review rejection"),
+            (unit("attention"), item("review_rejection", False), "Rejected"),
             (unit("gate_wait", checks=ci), None, "Waiting on CI · CI 5/7"),
             (unit("gate_wait"), None, "Waiting on CI"),
             (unit("running", rounds=cards(("build", "running"))), None, "Build · opus"),
@@ -911,26 +1064,26 @@ class TestUnitEnrichments(unittest.TestCase):
     def test_framing_cards_are_the_unit_less_define_and_design_cards_oldest_first(self):
         cards = [_card("t_ds", "design", "running", T0 + 1), _card("t_df", "define", "done", T0),
                  *_verified_pr_unit()]
-        detail = ws.project_workstream(_facts(cards, timers={"t_ds": (12, 1_790_000_100_000)},
+        detail = ws.project_workstream(_facts(cards, attempts={"t_ds": (1_790_000_100_000, None)},
                                               arenas=[{"arena_id": "ar_1", "candidates": [{}, {}]}]))
         self.assertEqual([(c["id"], c["phase"], c["status"]) for c in detail["framing_cards"]],
                          [("t_df", "define", "done"), ("t_ds", "design", "running")])
         self.assertEqual((detail["framing_cards"][1]["active_seconds"], detail["framing_cards"][1]["anchor_epoch_ms"]),
-                         (12, 1_790_000_100_000))
+                         (0, 1_790_000_100_000))
         self.assertEqual(detail["arenas"][0]["candidate_count"], 2)
         _schemas().WorkstreamDetailResponse.model_validate(detail)
         need = {"item_id": "approve_design-0", "kind": "approve_design"}
         summary = ws.summary_of(detail, [], need, True)
         self.assertEqual((summary["framing_need"], summary["in_session"]), (need, True))
         self.assertEqual(summary["framing_active"], {"phase": "design", "label": "Design", "vendor": None,
-                                                     "model_short": None, "active_seconds": 12,
+                                                     "model_short": None, "active_seconds": 0,
                                                      "anchor_epoch_ms": 1_790_000_100_000})
         cards[0].update(status="done")
         idle = ws.summary_of(ws.project_workstream(_facts(cards)), [])
         self.assertEqual((idle["framing_active"], idle["framing_need"], idle["in_session"]), (None, None, None))
         fresh = ws.summary_of(ws.project_workstream(_facts([_card("t_df", "define", "running", T0, model="a/m")])), [])
         self.assertEqual(fresh["framing_active"], {"phase": "define", "label": "Define", "vendor": None,
-                                                   "model_short": "m", "active_seconds": 0, "anchor_epoch_ms": None})
+                                                   "model_short": "m", "active_seconds": None, "anchor_epoch_ms": None})
 
     def test_summary_needs_must_be_the_first_needs_you_items(self):
         cards = _verified_pr_unit()
@@ -987,17 +1140,17 @@ class TestFramingSteps(unittest.TestCase):
     def test_running_define_with_a_queued_design_keeps_both_latest_cards_and_live_timers(self):
         cards = [_card("t_df", "define", "running", T0, vendor="anthropic", model="anthropic/claude-opus-5-5"),
                  _card("t_ds", "design", "ready", T0 + 3, vendor="openai", model="openai/gpt-6.1")]
-        detail, _ = _attached(cards, timers={"t_df": (42, 1_790_000_007_000)})
+        detail, _ = _attached(cards, attempts={"t_df": (1_790_000_007_000, None)})
         define, design = detail["framing_steps"]
         self.assertEqual((define["status"], design["status"]), ("running", "pending"))
         self.assertEqual(define["latest"], {"card_id": "t_df", "title": "t_df", "status": "running",
                                             "vendor": "anthropic", "model_short": "claude-opus-5-5",
-                                            "active_seconds": 42, "anchor_epoch_ms": 1_790_000_007_000})
+                                            "active_seconds": 0, "anchor_epoch_ms": 1_790_000_007_000})
         self.assertEqual(design["latest"], {"card_id": "t_ds", "title": "t_ds", "status": "ready",
-                                            "vendor": "openai", "model_short": "gpt-6.1", "active_seconds": 0,
+                                            "vendor": "openai", "model_short": "gpt-6.1", "active_seconds": None,
                                             "anchor_epoch_ms": None})
         self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]),
-                         (int(T0 * 1000), None, None))
+                         (1_790_000_007_000, None, None))  # its open run, never its creation
         self.assertEqual((design["card_count"], design["need"]), (1, None))
 
     def test_card_counts_spans_and_arenas_per_phase(self):
@@ -1006,10 +1159,11 @@ class TestFramingSteps(unittest.TestCase):
         arenas = [{"arena_id": "ar_1", "target": "define", "candidates": [{}]},
                   {"arena_id": "ar_2", "target": "design", "candidates": []},
                   {"arena_id": "ar_3", "candidates": []}, {"arena_id": "../bad", "target": "design"}]
-        define, design = _attached(cards, arenas=arenas)[0]["framing_steps"]
+        attempts = {"t_d1": (int(T0 * 1000), int((T0 + 9) * 1000)), "t_d2": (int((T0 + 30) * 1000), int((T0 + 65) * 1000))}
+        define, design = _attached(cards, arenas=arenas, attempts=attempts)[0]["framing_steps"]
         self.assertEqual((define["card_count"], define["latest"]["card_id"], define["arena_count"]), (2, "t_d2", 2))
         self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]),
-                         (int(T0 * 1000), int((T0 + 65) * 1000), 65))
+                         (int((T0 + 30) * 1000), int((T0 + 65) * 1000), 35))  # the newest card's current attempt
         self.assertEqual((design["card_count"], design["arena_count"], design["wall_seconds"]), (1, 1, None))
 
     def test_each_step_links_its_own_first_needs_you_item(self):
@@ -1096,7 +1250,10 @@ class TestV2WorkstreamProperties(unittest.TestCase):
                 for key in ("status_line", "active_seconds", "live_anchors_ms", "need"):
                     self.assertEqual(row[key], unit[key], key)
                 self.assertTrue(unit["status_line"].strip() and len(unit["status_line"]) <= ws.STATUS_LINE_MAX)
-                self.assertGreaterEqual(unit["active_seconds"], 0)
+                if unit["active_seconds"] is None:  # unavailable (missing evidence): no clock at all
+                    self.assertEqual((unit["live_anchors_ms"], unit["anchor_epoch_ms"]), ([], None))
+                else:
+                    self.assertGreaterEqual(unit["active_seconds"], 0)
             for unit in detail["units"]:
                 self.assertEqual(unit["spine"], [s["status"] for s in unit["stage_flow"]])
                 self.assertEqual(len(unit["spine"]), 4)
@@ -1143,9 +1300,9 @@ def _client() -> tuple[Any, Any]:
 
 
 @contextlib.contextmanager
-def _home() -> Iterator[Any]:
+def _home(*, fresh: bool = False) -> Iterator[Any]:
     memo.clear()
-    with isolated_hermes_home() as home:
+    with isolated_hermes_home(fresh=fresh) as home:
         yield home
     memo.clear()
 
@@ -1191,12 +1348,13 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(names[enrichment.OTHER]["status"], "waiting")
             for name, summary in names.items():
                 with self.subTest(name=name):
-                    self.assertNotIn("rounds", json.dumps(summary))
+                    self.assertNotIn("rounds", json.dumps({**summary, "units": [{k: v for k, v in u.items() if k != "retry_summary"} for u in summary["units"]]}))
+                    self.assertTrue(all(u["retry_summary"] is None or set(u["retry_summary"]) == {"used", "limit", "rounds", "reruns"} for u in summary["units"]))
                     detail = self._get(client, f"/v2/workstreams/{name}").json()
                     for key in ("status", "title", "version", "framing_steps", "human_decision_count"):
                         self.assertEqual(detail[key], summary[key])
                     self.assertEqual(len(summary["framing_steps"]), 2)
-                    keys = ("key", "state", "status_line", "active_seconds", "live_anchors_ms", "need")
+                    keys = ("key", "state", "status_line", "active_seconds", "live_anchors_ms", "need", "retry_summary")
                     self.assertEqual([[u[k] for k in keys] for u in detail["units"]],
                                      [[u[k] for k in keys] for u in summary["units"]])
                     self.assertIsNone(summary["in_session"])
@@ -1245,6 +1403,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         with _home() as home:
             pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 152}
             _fixtures()[1]._insert_cards(home / "kanban.db", "ws-pr152", [
+                {"id": "t_d", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": -5,
+                 "meta": {"planned_units": 1}},
                 {"id": "t_i", "title": "[build] Retry 1", "status": "done", "skill": "factonio:build", "offset": 0,
                  "meta": pr_meta},
                 {"id": "t_c", "title": "[verify:code] #152", "status": "done", "skill": "factonio:verify-code",
@@ -1255,8 +1415,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             _, client = _client()
             detail = self._get(client, "/v2/workstreams/ws-pr152").json()
         unit = detail["units"][0]
-        self.assertEqual((detail["status"], unit["state"], unit["spine"][-1], unit["actions"]),
-                         ("done", "merged", "pass", []))
+        self.assertEqual((detail["status"], detail["status_reason"], unit["state"], unit["spine"][-1], unit["actions"]),
+                         ("done", None, "merged", "pass", []))
         self.assertEqual({k: unit["merge_gate"][k] for k in ("state", "head_sha", "cells", "snapshot_ms", "stale")},
                          {"state": "pass", "head_sha": None, "cells": [], "snapshot_ms": None, "stale": False})
         self.assertEqual([c["active_seconds"] for c in unit["rounds"][0]["cards"]], [5, 5])
@@ -1295,7 +1455,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}", limit="1")
             self.assertEqual(res.status_code, 422)
 
-    def test_unreadable_stores_fail_closed_with_503(self):
+    def test_unreadable_stores_fail_closed_with_503_and_an_unreadable_trail_reads_paused_null(self):
         for store in ("kanban", "trail", "repos"):
             with self.subTest(store=store), _home() as home:
                 enrichment = _seed(home)
@@ -1312,7 +1472,11 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     path.write_text("{not json", encoding="utf-8")
                 for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}"):
                     res = client.get(f"{API}{route}")
-                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                    if store == "trail":  # no readable Decision Trail: the Workstream renders, its pause state unknown
+                        view = res.json()["workstreams"][0] if route == "/v2/workstreams" else res.json()
+                        self.assertEqual((res.status_code, view["workstream"], view["paused"]), (200, enrichment.WORKSTREAM, None))
+                    else:
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                     self.assertNotIn(str(home), res.text)
 
     def test_barrier_terms_and_host_paths_never_leave(self):
@@ -1432,7 +1596,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         enrichment = _seed(home)
         trail.log_decision("start_workstream", workstream=enrichment.OTHER, why="Other work plan",
                            evidence={"spec": "spec.md"})  # audit-clean: no audit finding turns it needs_you
-        _, client = _client()
+        api, client = _client()
         path = f"/v2/workstreams/{enrichment.OTHER}"
         before = self._get(client, path).json()
         memo.clear()
@@ -1456,7 +1620,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             if holder is not None:
                 holder.execute("SELECT count(*) FROM tasks").fetchone()
             with mock.patch.object(ws.metrics, "thread_cards", side_effect=write_then_read), \
-                    mock.patch("sqlite3.connect", side_effect=counting):
+                    mock.patch.object(api._orchestrator, "detail_pause_fields", return_value={}), \
+                    mock.patch("sqlite3.connect", side_effect=counting):  # the read model's own reads (not owner status's)
                 during = self._get(client, path).json()
         after = self._get(client, path).json()
         self.assertNotEqual(after["version"], before["version"])
@@ -1480,13 +1645,13 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(sorted(str(p.relative_to(home)) for p in home.rglob("*")), before)
 
     def test_an_immutable_read_changed_by_every_attempt_fails_closed(self):
-        from factonio.projections import watermark
+        from factonio.foundation import store_kanban
 
-        with _home() as home:
+        with _home(fresh=True) as home:
             enrichment = _seed(home)
             _, client = _client()
             tokens = iter(range(100))  # every stat differs: a checkpoint lands under each immutable read attempt
-            with mock.patch.object(watermark, "_file_token", side_effect=lambda _path: next(tokens)):
+            with mock.patch.object(store_kanban, "_file_token", side_effect=lambda _path: next(tokens)):
                 res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}")
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
             self.assertEqual(memo.size(), 0)
@@ -1525,7 +1690,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
     def test_human_decision_count_matches_the_active_human_ledger_rows(self):
         from factonio import trail
 
-        with _home() as home:
+        with _home(fresh=True) as home:
             _fixtures()[1]._insert_cards(home / "kanban.db", "ws-hd", [
                 {"id": "t_d", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": 0}])
             _, client = _client()
@@ -1536,6 +1701,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     "human_decision_count"]
 
             self.assertEqual(counts(), (None, None))  # no trail.db yet
+            init_trail_store()  # its start creates it, with the Workstream's first row (a note never stands in)
+            trail.log_decision("start_workstream", workstream="ws-hd", actor="factonio", why="Plan")
             note = {"kind": "note", "phase": "define", "workstream": "ws-hd", "why": "checkpoint", "confirmed": True}
 
             def post(body: dict[str, Any]) -> str:
@@ -1837,8 +2004,7 @@ def enrichment_snapshot(home: Any) -> dict[str, bytes]:
 
 
 def _changed(before: dict[str, bytes], after: dict[str, bytes], ignore: tuple[str, ...] = ()) -> set[str]:
-    return {k for k in set(before) | set(after) if before.get(k) != after.get(k)
-            and not k.endswith(("-wal", "-shm")) and k not in ignore}
+    return {k for k in set(before) | set(after) if before.get(k) != after.get(k) and not k.endswith(("-wal", "-shm")) and k not in ignore}
 
 
 if __name__ == "__main__":

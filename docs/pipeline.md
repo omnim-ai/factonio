@@ -32,8 +32,10 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
 
 A rejected **Verdict** starts a bounded Retry, and a Change lands only at its exact verified head. The [Manual](https://factonio.omnim.ai/docs/learn/retries-panels-stacking-and-trail/#the-exact-head-merge-gate) explains both.
 
-- Retries stop at `max_retries` and report only observable symptoms.
-- Forge CI (none for `local`) and both checks must pass on the **exact live `head_sha`**. The Change then lands with `merge_method` (default `squash`) under `merge_policy: auto`, or waits under the default `merge_policy: ask`.
+- Retries stop at `max_retries` and report only observable symptoms. Each Retry Build Card and assessment Card carries the generated findings ledger, with every finding's complete safe evidence bound to the Verdict run or receipt that recorded it. A Retry Build completes only once its `corrections` cover every mandatory finding. A new Code Check report states its checked coverage and each blocker's cause.
+- Open `scenario` or `verification` findings never get a Build Retry. They go to a scenario fix (a Define amendment) or a verification fix. When a later Verdict reports one `open` again, Verify is refused until a `verification_fix` decision records the fix for that exact recurrence.
+- At the limit no Build is created. One read-only `[assess]` Card decides exactly one outcome (`complete_fix`, `different_approach`, `spec_conflict` or `verification_problem`) with a recommendation, and the orchestrator asks the owner once. Only the owner's recorded `retry_limit_decision` lets Builds continue: the Desktop Inbox (the dashboard's `POST /retry-decision`), `hermes factonio retry-decision` or the approval-gated `factonio_record_retry_decision` records it. Nothing proceeds on silence. The dashboard records the assessment's recommendation as the why, so there is no reason to type. It then asks the Workstream's driving session to continue when the Hermes host allows it. Otherwise it tells the owner to continue that session by hand.
+- Forge CI (none for `local`), both checks and every required [specialist reviewer](configuration.md#required-specialist-review-at-publication-and-landing) must pass on the **exact live `head_sha`** (a failing required reviewer only through its own [owner countersign](configuration.md#owner-countersign-of-failing-specialist-reviewers), never a built-in one). The Change then lands with `merge_method` (default `squash`) under `merge_policy: auto`, or waits under the default `merge_policy: ask`.
 - `factonio_change_gate` / `hermes factonio change-gate` read a Change's live HEAD SHA, mergeability, reviews and CI. `--stack` / `stack_change_ids` gate a stack bottom-to-top.
 - `factonio_land_change` / `hermes factonio land-change` land only at the verified HEAD SHA (see the [CLI reference](cli-and-tools.md#cli-subcommands-hermes-factonio-)).
 - **Forge:** with your `gh auth` / `glab auth` token Factonio reads metadata, CI and issues, and pushes, opens, closes and merges PRs / MRs per `publish_policy` and `merge_policy`. `local` only merges verified branches into its default branch.
@@ -57,6 +59,8 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 - **Refused Define handoff:** a Define Card carrying the `factonio:define` skill gets its `kanban_complete` refused, naming each failed check, until its declared outputs pass. The Card stays `running` meanwhile. The [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/#the-handoff-gate) explains the gate.
   - `spec_missing`, `spec_task_dag_missing`, `spec_references_hidden_scenarios`: `spec.md` with a `## Task DAG` Unit line naming no hidden scenario path or file.
   - `acceptance_missing`: a non-empty `acceptance.md`.
+  - `use_cases_missing`: `spec.md` and `acceptance.md` each need a plain-text `## Goals and acceptance criteria` holding a `### Use cases` heading (level 3 to 6). At least one unindented one-line entry `- Starting state: ... Action: ... Expected: ...` must follow it, each label once, in that case and order, each value with a letter or digit. Other lines are ignored. From the top of the file to the end of that section, no code fence, `<` or `&` is allowed. Headings are those the CommonMark parser markdown-it-py reports, and only the first Goals section counts. The line names the file and the expected shape.
+  - `use_cases_unverifiable`: markdown-it-py cannot be imported, so the use cases cannot be checked. The line names the missing module.
   - `scenarios_missing`, `scenarios_not_prose`: one or more non-empty prose `.md` scenarios and nothing else.
   - `report_missing`: `investigate` needs only the report.
   - `outputs_undeclared`: the Card header is malformed. Restart the Workstream.
@@ -64,6 +68,7 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 - **`role_drift` block:** a Define Card's tool calls except `kanban_block` are refused while its workspace, or a checkout within three levels of `<HERMES_HOME>/cache/scratch/<card id>`, has a modified or staged tracked file (`git status --porcelain --untracked-files=no`). Keep what you want on a Build branch, restore the listed checkout (`git restore --staged --worktree --recurse-submodules .`) and unblock. The [Manual](https://factonio.omnim.ai/docs/learn/safety-gates-and-threat-model/#the-role-drift-guard) explains the guard.
   - The worker blocks the Card `needs_input`, reason `role_drift:` plus each checkout and file. The first hit writes one reserved `role_drift` Trail row.
   - The guard reverts nothing. The restore resets listed submodules too, and the next call re-checks.
+  - Its Needs you card reads the report as is until you press `Check again` (see [intervention cards](#needs-you-intervention-cards)).
   - A workspace with no `.git` entry is walked like scratch: each checkout within three levels counts.
   - A copy also blocks: a directory in that walk with no `.git` entry that holds every root file of a registered Repository with four or more. Keep what you want from it, delete it or move it out, and unblock.
   - A registered path that exists but is no git checkout fails closed for every Define Card. Repair it or run `hermes factonio remove <slug>`.
@@ -72,6 +77,17 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
   - A worker ending its turn without `kanban_block` is respawned and refused. Three in a row park the Card `blocked` (sticky) with a `protocol_violation` error.
   - The `role_drift` row carries the worker's run id, so the block that follows is served as a guard `blocker`.
 - **`kanban_block` handoff check:** on a Card carrying a `factonio:*` skill, a worker's `kanban_block` with kind `needs_input` is refused, with instructions, until `factonio_request_intervention` recorded a request in the same run. It refuses at most twice per worker process (overlapping checks run one at a time, so the count and numbering stay exact), then the block proceeds. Hermes tells overlapping hook calls apart by their `tool_call_id`. Calls sent without one are one call to Hermes, and Hermes refuses the overlapping ones itself (`timed out or is still running`) before Factonio sees them. It never refuses other kinds, a run without `HERMES_KANBAN_RUN_ID`, a process whose calls the `role_drift` guard refused, or when its own read fails.
+
+## Needs you: intervention cards
+
+A blocked Card brings you a decision, not a log to read. Each inbox item renders as one intervention card in the Work tab, the Inspector and the sidebar `Needs you` stack. The card shows the fields the item serves in `intervention` and never reads the worker's prose for meaning.
+
+- **Brief:** the headline, why it matters, who can act, the worker's recommendation, then each option with its consequence, all in full at any width. `N comments since this was raised` counts comments by anyone but the assignee since the block (`replies_since`). A Card in `triage` reads `Parked after N blocks` (`parked`).
+- **Request:** a worker calls `factonio_request_intervention` before its `needs_input` `kanban_block` (the handoff check above). The request binds only to that run's block, so an answered question shows under `Earlier on this card`, never as the current one.
+- **Drafts only place text:** each response button shows its served `label`, and its served `effect` shows before you press it. A press puts the served `draft`, which names the Card (and the option of a decision), in the chat composer, or on the clipboard when no composer is open. Nothing is sent, unblocked or resumed until you send the draft yourself.
+- **Re-check:** a `role_drift` blocker first reads `Reported (age). Not checked since.` `Check again` (`POST /v2/inbox/{item_id}/recheck`) reads `git status` in the reported registered checkout and records one `blocker_recheck` Trail row. The card then reads `Still present` with the files modified now, `Cleared` with `Draft resume request`, or `The checkout could not be read`. It changes nothing in the checkout.
+- **Missing context:** a notice names what is missing for a block with no bound request (`legacy`), a request that cannot be served (`unavailable`: `invalid_request`, `unsupported_schema` or `withheld`) or an older backend's item. The worker message as served and one generic `Draft a reply` follow.
+- **Details on demand:** an opened sidebar item, the selected Work item and the Inspector read `GET /v2/inbox/{item_id}` for the whole worker message, comments, what the worker tried and earlier blocks. A closed sidebar item reads nothing.
 
 ## Local-first publishing (`publish_policy: ask`)
 
@@ -82,6 +98,7 @@ With `publish_policy: ask`, nothing reaches the forge until you approve. The [Ma
 - `publish_policy: ask`: Build only commits locally (no `git push`, `gh pr create` or `glab mr create`). Both checks (and `rigor="high"` panels) verify that `head_sha`.
 - On approval, `factonio_publish_change` (`hermes factonio publish-change`) publishes that SHA. Forge CI, the **Merge Gate** and `merge_policy` take over.
 - `local` never publishes: `factonio_land_change` (`hermes factonio land-change`) lands verified branches on its default branch.
+- A criterion that needs a published Change (forge CI or review) is declared under `### Merge Gate criteria` as `forge_checks` or `forge_review`, so Behavior Check defers it in `deferred_criteria` and local Verify can still pass. Every land path then refuses until the forge reports that evidence at the exact head.
 
 ## Verification Panels (`rigor: high`)
 
@@ -92,6 +109,17 @@ A high-Rigor Verify runs one isolated check pair per model of a multi-vendor `ve
 - `factonio_evaluate_panel` (or `hermes factonio panel`) folds the lanes into a fail-closed `pass` / `reject` / `inconclusive` / `pending`, with `merge_allowed` only on unanimous `pass`.
 - It adds a `disagreement_summary` and findings, and logs `verify_panel_consensus` to `trail.db`.
 - One multi-vendor router can supply every lane (see [Configuration](configuration.md#phase-models)).
+
+## Specialist reviewers
+
+A Repository owner can add reviewers for one concern each, such as SDK compatibility or maintainability. [Configuration](configuration.md#specialist-reviewers) documents the policy, its commands and the API.
+
+- The policy lives only in the Repository registry under the Hermes home. Only the owner writes it, never a worker, an agent tool or a checkout.
+- After Mechanical Verification passes, every Verify round spawns one isolated `factonio:verify-specialist` Card per reviewer beside the built-in checks. This includes a docs-only Change, an earned fast path and `rigor: high`.
+- A specialist Card reads the Code Check inputs and its own brief. It never reads `holdout/`, another reviewer's brief or other findings, and its Verdict never counts as a Code Check, Behavior Check or Panel lane.
+- A `required` reviewer gates publication and landing at the exact head, base and required policy revision. A `reject` or `inconclusive` passes only through its own owner countersign (`hermes factonio countersign --specialist`).
+- An `advisory` reviewer is shown and never waited for.
+- The [example briefs and offline walkthrough](examples/specialist-reviewers/README.md) show an advisory duplication finding, a countersigned intentional SDK break, a docs-only review and a missing baseline.
 
 ## Arena (opt-in)
 

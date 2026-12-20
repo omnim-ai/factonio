@@ -14,11 +14,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import ANY
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, seed_local_verification
 
@@ -391,7 +392,7 @@ class TestLocalPublishPolicy(unittest.TestCase):
     def test_local_only_is_always_ask(self):
         from factonio.config.config import resolve_publish_policy, save_settings
 
-        with isolated_hermes_home():
+        with isolated_hermes_home(stores=True):
             save_settings({"default_publish_policy": "auto"})
             entry = {"slug": "local-app", "local_only": True, "publish_policy": "auto"}
             self.assertEqual(resolve_publish_policy(repo=entry), "ask")
@@ -411,7 +412,7 @@ class TestLocalRegistration(unittest.TestCase):
     def test_register_named_derived_and_flagged(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home, "app", branch="trunk")
             other = _local_git(home, "My Tool", branch="main")
             third = _local_git(home, "third", branch="dev")
@@ -441,7 +442,7 @@ class TestLocalRegistration(unittest.TestCase):
         from factonio.config.config import save_settings
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             save_settings({"default_publish_policy": "auto"})
             repo = _local_git(home)
             self.assertEqual(add_repo("local/app", local_path=str(repo))["repo"]["publish_policy"], "ask")
@@ -449,7 +450,7 @@ class TestLocalRegistration(unittest.TestCase):
     def test_fails_closed_with_zero_writes(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
             plain = home / "plain"
             plain.mkdir()
@@ -484,7 +485,7 @@ class TestLocalRegistration(unittest.TestCase):
     def test_update_refuses_auto_before_any_write(self):
         from factonio.repos import add_repo, update_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             add_repo("local/app", local_path=str(_local_git(home)))
             before = _store(home)
             for value in ("auto", " AUTO "):
@@ -501,7 +502,7 @@ class TestLocalRegistration(unittest.TestCase):
                              ["default_branch", "publish_policy"])
 
     def test_cli_and_tool(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
             other = _local_git(home, "svc")
             run = _cli()
@@ -529,7 +530,7 @@ class TestLocalRegistration(unittest.TestCase):
     def test_path_only_refuses_a_malformed_network_origin_instead_of_downgrading(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             bare = home / "mirror.git"
             _git(home, "init", "-q", "--bare", str(bare))
             ok = {"none": None, "fs": str(bare), "gh": "https://github.com/acme/ok"}
@@ -557,7 +558,7 @@ class TestForgeIdentitySeparation(unittest.TestCase):
     def test_padded_repo_specs_fail_closed_on_every_registration_entrypoint(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
             gh, git = _NoGh(), mock.MagicMock(side_effect=AssertionError("unexpected git call"))
             run, handler = _cli(), _tools()["factonio_add_repo"]["handler"]
@@ -578,7 +579,7 @@ class TestForgeIdentitySeparation(unittest.TestCase):
     def test_remote_local_owner_never_overwrites_or_registers(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
             gh = _NoGh()
             with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.repos.inspect_github_repo", gh):
@@ -628,7 +629,7 @@ class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
             add_repo, close_pr, inspect_pr_gate, inspect_stack_gate, merge_pr, publish_pr, restack_pr, restack_stack,
         )
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
             with _git_env():
                 _git(repo, "checkout", "-q", "-b", "feat/x")
@@ -670,7 +671,7 @@ class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
     def test_worktree_audit_skips_pr_lookup(self):
         from factonio.repos import add_repo, audit_worktrees
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
             add_repo("local/app", local_path=str(repo))
             gh = _NoGh()
@@ -686,7 +687,7 @@ class TestForgeRouting(unittest.TestCase):
     def test_registration_persists_forge_and_fails_closed_on_ambiguity(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             offline = dict(clone=False, inspect_remote=False)
             gh = add_repo("acme/app", local_path=str(_local_git(home, "gh")), **offline)["repo"]
             local = add_repo("local/app", local_path=str(_local_git(home, "loc")))["repo"]
@@ -756,7 +757,7 @@ class TestForgeRouting(unittest.TestCase):
         sha = "a" * 40
         gate = {"ok": True, "forge": "gitlab", "repo": "grp/sub/app", "change_id": 3, "head_sha": sha,
                 "base_branch": "main", "default_branch": "main", "ready_to_merge": True, "url": None}
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             add_repo("https://gitlab.com/grp/sub/app", local_path=str(_local_git(home, "gl")), clone=False,
                      inspect_remote=False)
             with mock.patch("factonio.repos.publish_merge.inspect_forge_gate", return_value=gate) as gates, \
@@ -790,7 +791,7 @@ class TestForgeRouting(unittest.TestCase):
                            base_branch="main", mergeable=True, approved=True)
         drift = {"ok": True, "policy": "overlap_rebase_required", "rebase_required": True, "overlapping_files": ["a.py"],
                  "generated_attr_checked": True}
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             add_repo("https://gitlab.com/grp/sub/app", local_path=str(_local_git(home, "gl")), clone=False,
                      inspect_remote=False)
             outcomes = {}
@@ -810,7 +811,7 @@ class TestForgeRouting(unittest.TestCase):
         from factonio.repos import add_repo, get_repo, inspect_change_gate, land_change
         from factonio.repos.forge import change_head_refspec
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             remote, checkout = home / "remote.git", home / "work" / "gl"
             seed = _local_git(home, "seed", branch="main")
             _git(home, "init", "--bare", "-q", str(remote))
@@ -855,7 +856,7 @@ class TestForgeRouting(unittest.TestCase):
         from factonio.foundation.ports import ChangeState
         from factonio.repos import add_repo, inspect_pr_patch_id
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             remote, checkout = home / "remote.git", home / "work" / "gl"
             seed = _local_git(home, "seed", branch="main")
             _git(home, "init", "--bare", "-q", str(remote))
@@ -896,7 +897,7 @@ class TestForgeRouting(unittest.TestCase):
         from tests._repo_fixtures import _trail_rows
 
         url = "https://gitlab.com/grp/sub/app/-/merge_requests/4"
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _checkout, remote, sha = self._gitlab_publish_fixture(home)
             failure = ChangeCreatedError("glab mr create succeeded, but glab api failed: 503", url=url)
             with mock.patch.object(GitLabForgeAdapter, "create_change", side_effect=failure) as create:
@@ -917,7 +918,7 @@ class TestForgeRouting(unittest.TestCase):
         from factonio.repos import publish_pr
         from tests._repo_fixtures import _set_repo_field, _trail_rows
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _checkout, remote, sha = self._gitlab_publish_fixture(home)
             _set_repo_field("grp-sub-app", forge="bitbucket")
             with mock.patch("factonio.repos.publish_change._publish_push") as push:
@@ -935,7 +936,7 @@ class TestForgeRouting(unittest.TestCase):
         from factonio.repos import add_repo, pr_gate
         from factonio.repos.git_ops import verify_commit
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             remote, checkout = home / "remote.git", home / "work" / "gl"
             seed = _local_git(home, "seed", branch="main")
             _git(home, "init", "--bare", "-q", str(remote))
@@ -960,7 +961,7 @@ class TestForgeRouting(unittest.TestCase):
         from factonio import trail
         from factonio.repos import add_repo, land_change
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home, branch="main")
             with _git_env():
                 _git(repo, "checkout", "-q", "-b", "feat/x")
@@ -992,7 +993,7 @@ class TestForgeRouting(unittest.TestCase):
         from factonio.repos import add_repo, land_change
         from tests._repo_fixtures import _trail_rows
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home, branch="main")
             with _git_env():
                 _git(repo, "checkout", "-q", "-b", "feat/x")
@@ -1028,7 +1029,7 @@ class TestForgeRouting(unittest.TestCase):
         from factonio.repos import add_repo, land_change
         from factonio.trail import merged_prs_from_trail
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home, branch="main")
             shas = {}
             with _git_env():
@@ -1046,7 +1047,7 @@ class TestForgeRouting(unittest.TestCase):
             land_change("local-app", "feat/kept", expected_head_sha="b" * 40, workstream="t-pub")  # refused row
             self.assertEqual(merged_prs_from_trail(["t-pub", "other"]), {
                 "t-pub": [{"repo": "local/app", "number": None, "change_id": b, "head_sha": shas[b],
-                           "base_branch": "main"} for b in ("feat/gone", "feat/kept")],
+                           "base_branch": "main", "ts": ANY} for b in ("feat/gone", "feat/kept")],
                 "other": [],
             })
 
@@ -1080,7 +1081,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
         from factonio.trail import merged_prs_from_trail
         from tests._repo_fixtures import _trail_rows
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _repo, shas = self._fixture(home)
             seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", workstream="ws-a")
             seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", verdict="reject", workstream="ws-b")
@@ -1091,12 +1092,12 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
             self.assertEqual(row["workstream"], "ws-a")
             self.assertEqual(merged_prs_from_trail(["ws-a"])["ws-a"], [
                 {"repo": "local/app", "number": None, "change_id": "feat/x", "head_sha": shas["feat/x"],
-                 "base_branch": "main"}])
+                 "base_branch": "main", "ts": ANY}])
 
     def test_omitted_workstream_refuses_before_git_when_ambiguous_or_split_across_workstreams(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y", "feat/z"))
             main = self._main(repo)
             for ws in ("ws-a", "ws-b"):
@@ -1123,7 +1124,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
     def test_fast_forward_lands_linear_history_and_refuses_divergence_before_moving_the_base(self):
         from tests._repo_fixtures import _trail_rows
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y"))
             for branch in ("feat/x", "feat/y"):
                 seed_local_verification("local/app", branch, shas[branch], "main", workstream="ws-a")
@@ -1141,7 +1142,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
         from factonio.entrypoints.agent_tools import escalation_key
         from factonio.repos import add_repo, land_change
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _repo, shas = self._fixture(home)
             for spec in ("acme/sample", "https://gitlab.com/grp/app"):
                 path = home / "dev" / spec.rsplit("/", 1)[-1]
@@ -1170,7 +1171,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
         from dashboard import plugin_api
         from factonio.trail import merged_prs_from_trail
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, shas = self._fixture(home, ("feat/x", "feat/y", "feat/z"))
             for branch in shas:
                 for ws in ("ws-a", "ws-b") if branch == "feat/z" else ("ws-a",):
@@ -1202,9 +1203,10 @@ class TestOfflineLocalFlow(unittest.TestCase):
         from factonio.orchestrator import run_mechanical_verify, spawn_build_card, spawn_verification_pair
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
             add_repo("local/app", local_path=str(repo))
+            write_spec("t-off")
             argvs: list[list[str]] = []
 
             def runner(argv: list[str], **kw: Any) -> Any:
@@ -1256,7 +1258,7 @@ class TestGhesRegistration(unittest.TestCase):
     def test_url_registration_persists_host_and_routes_gh(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home, "app", origin=f"git@{GHE}:acme/app.git")
             gh = _RecordingGh({"repo view": {"defaultBranchRef": {"name": "trunk"}, "url": f"https://{GHE}/acme/app"}})
             with mock.patch("factonio.repos._run_gh", gh):
@@ -1277,7 +1279,7 @@ class TestGhesRegistration(unittest.TestCase):
     def test_explicit_host_offline_and_clone(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             entry = add_repo("acme/app", host=GHE, forge="github", local_path=str(_local_git(home, "app", origin=f"https://{GHE}/acme/app")),
                              clone=False, inspect_remote=False)["repo"]
             self.assertEqual((entry["host"], entry["url"]), (GHE, f"https://{GHE}/acme/app"))
@@ -1300,20 +1302,20 @@ class TestGhesRegistration(unittest.TestCase):
 
         ghe = "ghe.internal:8443"
         for form, spec, kw in (("url", f"https://{ghe}/acme/app", {}), ("host", "acme/app", {"host": ghe})):
-            with self.subTest(form=form), isolated_hermes_home() as home:
+            with self.subTest(form=form), isolated_hermes_home(stores=True) as home:
                 repo = _local_git(home, "app", origin=f"https://{ghe}/acme/app.git")
                 entry = add_repo(spec, forge="github", local_path=str(repo), clone=False, inspect_remote=False, **kw)
                 stored = _store(home)["acme-app"]
                 self.assertEqual({k: stored.get(k) for k in ("repo", "host", "forge", "url")},
                                  {"repo": "acme/app", "host": ghe, "forge": "github", "url": f"https://{ghe}/acme/app"})
                 self.assertEqual(entry["repo"]["host"], ghe)
-        with isolated_hermes_home(), self.assertRaisesRegex(ValueError, "repo must be a .* path"):
+        with isolated_hermes_home(stores=True), self.assertRaisesRegex(ValueError, "repo must be a .* path"):
             add_repo(f"https://{ghe}/grp/sub/app", forge="github", clone=False, inspect_remote=False)
 
     def test_github_com_is_unchanged(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home, "app", origin="https://github.com/acme/app.git")
             gh = _RecordingGh()
             with mock.patch("factonio.repos._run_gh", gh):
@@ -1330,7 +1332,7 @@ class TestGhesRegistration(unittest.TestCase):
     def test_fails_closed_on_conflicts_and_foreign_origins(self):
         from factonio.repos import add_repo
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             gh_origin = _local_git(home, "gh", origin="https://github.com/acme/app.git")
             ghe_origin = _local_git(home, "ghe", origin=f"https://{GHE}/acme/app.git")
             lookalike = _local_git(home, "evil", origin="https://github.com.evil/acme/app.git")
@@ -1359,7 +1361,7 @@ class TestGhesRegistration(unittest.TestCase):
                    f"git@{GHE}:acme/app.git", "git@github.com.evil:acme/app.git", "github.com.evil:acme/app.git",
                    "ssh://git@gitlab.com/acme/app", "ssh://github.com/acme/app", "https://github.com/acme",
                    "https://github.com/../app.git", "https://github.com/-acme/app.git", "https://github.com/acme/app?x")
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             good = _local_git(home, "good", origin="https://github.com/acme/app.git")
             mirror = _local_git(home, "mirror", origin=str(home / "bare.git"))
             bad = [_local_git(home, f"bad{i}", origin=url) for i, url in enumerate(foreign)]
@@ -1386,7 +1388,7 @@ class TestGhesRegistration(unittest.TestCase):
 
         ok = ("https://alice@github.com/acme/app.git", "https://alice:tok@GitHub.com/acme/app.git",
               "git://github.com/acme/app.git", "ssh://alice@github.com:22/acme/app", "github.com:acme/app.git")
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repos = [_local_git(home, f"ok{i}", origin=url) for i, url in enumerate(ok)]
             with mock.patch("factonio.repos._run_gh", _NoGh()):
                 for i, repo in enumerate(repos):
@@ -1410,7 +1412,7 @@ class TestGhesRegistration(unittest.TestCase):
                  (f"https://user:{secret}@github.com.evil/acme/app.git", None),
                  (f"https://user:{secret}@{GHE}/acme/other.git", GHE),
                  (f"https://user:{secret}@other.example.com/acme/app.git", GHE))
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repos = [_local_git(home, f"leak{i}", origin=url) for i, (url, _) in enumerate(cases)]
             run = _cli()
             with mock.patch("factonio.repos._run_gh", _NoGh()):
@@ -1426,7 +1428,7 @@ class TestGhesRegistration(unittest.TestCase):
             self.assertEqual(_store(home), {})
 
     def test_cli_host_flag(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home, "app", origin=f"git@{GHE}:acme/app.git")
             run = _cli()
             gh = _RecordingGh()
@@ -1460,7 +1462,7 @@ class TestGhesPropagation(unittest.TestCase):
     def test_pr_gate_and_merge(self):
         from factonio.repos import inspect_pr_gate, merge_pr
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             sha = _git(_ghes_entry(home), "rev-parse", "HEAD")  # a local head: the pinned gate never fetches
             pr = {"number": 4, "state": "OPEN", "headRefOid": sha, "headRefName": "feat", "baseRefName": "trunk",
                   "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False, "url": "u", "title": "t",
@@ -1486,7 +1488,7 @@ class TestGhesPropagation(unittest.TestCase):
         from factonio.repos import close_archive, close_pr, publish_pr, restack_stack
         from factonio.repos.worktrees import _list_prs_by_branch
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             origin = home / "origin.git"
             _git(home, "init", "-q", "--bare", "-b", "trunk", str(origin))
             repo = _local_git(home, "app", origin=str(origin))
@@ -1527,8 +1529,9 @@ class TestGhesPropagation(unittest.TestCase):
     def test_verify_card_uses_host_qualified_repo(self):
         from factonio.orchestrator import spawn_verification_pair
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _ghes_entry(home)
+            write_spec("t-ghe")
             start_legacy_gate_stub()
             try:
                 with mock.patch("factonio.repos._run_gh", _NoGh()):
@@ -1541,7 +1544,7 @@ class TestGhesPropagation(unittest.TestCase):
         from factonio.repos import inspect_pr_gate, publish_pr
         from factonio.repos.worktrees import _list_prs_by_branch
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _ghes_entry(home)
             _set_repo_field("acme-app", host="GHE.example.com:22")
             gh = _NoGh()

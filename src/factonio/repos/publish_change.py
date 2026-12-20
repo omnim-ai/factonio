@@ -36,7 +36,9 @@ from .git_ops import (
 )
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
 from .pr_gate import comment_id
-from .publish_verify import local_verification_refusal
+from .pause_gate import forge_pause_refusal
+from .publish_verify import local_round_id, local_verification_refusal
+from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 from ..verification.land_gate import approval_status, publish_authorization
 
 
@@ -76,6 +78,7 @@ def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_s
     from ..trail import record_transition
 
     evidence: dict[str, Any] = {k: result.get(k) for k in _PUBLISH_EVIDENCE_KEYS}
+    evidence.update(specialist_row_evidence(result.get("specialist_review")))
     # The `gate` artifact keeps every row (refusals included) auditable as a high-stakes decision.
     evidence["gate"] = {
         "check": reason,
@@ -227,12 +230,18 @@ def _publish_authorization_refusal(
     refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
     result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
                                                           "base_branch")}
+    review = specialist_review(full_repo, {"branch": branch}, live_head=result.get("head_sha"), target_base=target_base,
+                               verify_round_id=local_round_id(status, branch=branch, workstream=workstream))
+    if review_applies(review):
+        result["specialist_review"] = review
     decision = publish_authorization(head_status="exact" if result.get("head_sha") == sha else "stale",
-                                     local_verified=refusal is None, **consent)
+                                     local_verified=refusal is None, specialist_state=review["state"], **consent)
     if decision.allowed:
         return None
     if decision.check == "local_verification" and refusal is not None:
         return finish("refused", "local_verification", refusal)
+    if decision.check == "specialist_review":
+        return finish("refused", "specialist_review", f"Specialist review blocks publishing: {review['reason']}")
     return finish("refused", decision.check, decision.reason)
 
 
@@ -284,9 +293,11 @@ def _publish_check_local(
     if not local_head:
         return finish("refused", "missing_branch", f"Local branch refs/heads/{clean_branch} does not exist in {cwd}")
     result["head_sha"] = local_head.lower()
-    # Local verification is not read yet (``False``, fail closed): only a head drift, ordered first, decides here.
+    # Neither local verification nor the specialist review is read yet (fail closed): only a head drift, ordered
+    # first, decides here.
     head_status = "exact" if local_head.lower() == sha else "stale"
-    if publish_authorization(head_status=head_status, local_verified=False, **consent).check == "head_drift":
+    if publish_authorization(head_status=head_status, local_verified=False, specialist_state="blocked",
+                             **consent).check == "head_drift":
         return finish(
             "refused", "head_drift",
             f"HEAD drift: refs/heads/{clean_branch} is at {local_head}, expected verified {sha}",
@@ -407,6 +418,31 @@ def _publish_finisher(
                         workstream=workstream, card_id=card_id, actor=actor)
         return result
     return finish
+
+
+def _paused_refusal(result: dict[str, Any], paused: dict[str, Any], slug: list[str], *, card_id: Optional[str],
+                    actor: Optional[str]) -> dict[str, Any]:
+    """A publish refused by the pause gate (`forge_pause_refusal`), recorded against the paused Workstream. A
+    ``state_unknown`` refusal records nothing: a row would become the Workstream's Trail history and read as known."""
+    result["workstream"] = paused["workstream"]
+    if "blocked_by" not in paused:
+        finish = _publish_finisher(result, slug, workstream=paused["workstream"], card_id=card_id, actor=actor)
+        return finish("refused", "workstream_paused", paused["error"])
+    result.update(blocked_by=paused["blocked_by"], check=paused["blocked_by"], refused=True, error=paused["error"])
+    return result
+
+
+def _admitted_checkout(
+    finish: _Finish, result: dict[str, Any], spec: str, slug: list[str], *, workstream: Optional[str], branch: str,
+    card_id: Optional[str], actor: Optional[str],
+) -> tuple[Any, Optional[Path], str, Optional[dict[str, Any]]]:
+    """`_resolve_publish_checkout`, then the pause gate (`forge_pause_refusal`) on the resolved Repository."""
+    entry, cwd, full_repo, stop = _resolve_publish_checkout(finish, result, spec, slug)
+    if stop is None and cwd is not None:
+        paused = forge_pause_refusal(workstream, full_repo, branch, "publishing")
+        if paused is not None:
+            stop = _paused_refusal(result, paused, slug, card_id=card_id, actor=actor)
+    return entry, cwd, full_repo, stop
 
 
 def _resolve_publish_checkout(
@@ -548,6 +584,8 @@ def publish_pr(
     ``publish_policy`` / ``approved_head_sha`` consent rules are `verification.land_gate.publish_authorization`'s
     decision (the owner CLI / Dashboard call is itself the approval: ``auto``; the policy-gated agent tool passes
     ``ask`` and the head its one-shot human approval names; any other policy refuses with ``check: publish_policy``).
+    While its Workstream (``workstream``, else each one whose Build Card recorded the branch) is paused, or its state
+    is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``).
     """
     result: dict[str, Any] = {
         "ok": False,
@@ -578,7 +616,8 @@ def publish_pr(
     except ValueError as exc:
         return finish("refused", "invalid_input", str(exc))
 
-    entry, cwd, full_repo, stop = _resolve_publish_checkout(finish, result, spec, slug)
+    entry, cwd, full_repo, stop = _admitted_checkout(finish, result, spec, slug, workstream=workstream,
+                                                     branch=clean_branch, card_id=card_id, actor=actor)
     if stop is not None or cwd is None:
         return stop or result
     body_text, stop = _publish_body_text(finish, body, body_file, cwd)

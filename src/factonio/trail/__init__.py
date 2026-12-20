@@ -18,7 +18,6 @@ patchable seam: the submodules look `_connect`, `_open`, `_open_trail_ro`, `log_
 from __future__ import annotations
 
 # Names the monolithic `trail.py` had at module scope; kept so `factonio.trail.<name>` stays importable.
-import fcntl as fcntl
 import json as json
 import logging as logging
 import os as os
@@ -86,11 +85,14 @@ from .decisions import (
     log_decision_once as log_decision_once,
     logger as logger,
     merged_prs_from_trail as merged_prs_from_trail,
+    new_decision_id as new_decision_id,
     published_changes_from_trail as published_changes_from_trail,
     query_decisions as query_decisions,
     query_decisions_by_name as query_decisions_by_name,
     query_decisions_by_name_safe as query_decisions_by_name_safe,
+    query_decisions_in_append_order as query_decisions_in_append_order,
     query_decisions_safe as query_decisions_safe,
+    receipt_history_from_trail as receipt_history_from_trail,
     record_transition as record_transition,
     summarize_trail as summarize_trail,
     trail_payload as trail_payload,
@@ -98,6 +100,8 @@ from .decisions import (
     workstream_modes_from_trail as workstream_modes_from_trail,
     workstream_repos_from_trail as workstream_repos_from_trail,
 )
+from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
+from .retry_decided import retry_decided_id as retry_decided_id, retry_decided_locked as retry_decided_locked
 from .gate_snapshots import (
     MAX_GATE_CHECKS as MAX_GATE_CHECKS,
     PENDING_TTL_S as PENDING_TTL_S,
@@ -154,6 +158,8 @@ from .store import (
 )
 
 from . import store as _store
+
+fcntl = _store.fcntl
 
 # Patchable seams and legacy private names (tests and older callers reach them through `trail`).
 _BUSY_TIMEOUT_MS = _store.BUSY_TIMEOUT_MS
@@ -231,6 +237,7 @@ __all__ = [
     "logger",
     "merge_live_gates",
     "merged_prs_from_trail",
+    "new_decision_id",
     "published_changes_from_trail",
     "metrics_history_payload",
     "norm_token_text",
@@ -241,6 +248,7 @@ __all__ = [
     "read_live_check_progress",
     "read_trail_snapshot",
     "recall_decisions",
+    "receipt_history_from_trail",
     "record_metric_snapshot",
     "record_transition",
     "redact_holdout_text",
@@ -261,6 +269,9 @@ __all__ = [
     "trail_writable",
     "validate_user_decision",
     "workstream_column",
+    "workstream_closure_marks_from_trail",
+    "retry_decided_id",
+    "retry_decided_locked",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",
 ]

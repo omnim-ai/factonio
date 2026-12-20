@@ -82,6 +82,7 @@ _load("adapters.reports").register_builtin_report_parsers()
 ports = _load("foundation.ports")
 git_cli = _load("foundation.git_cli")
 build_progress = _load("metrics.build_progress")
+closure = _load("metrics.workstream_closure")
 template = _load_template()
 crap_check = _load_template("crap_check")
 baseline_ratchet = _load_template("baseline_ratchet")
@@ -627,6 +628,34 @@ class TestPanelVerdictProperties(unittest.TestCase):
         self.assertEqual(verification.aggregate_panel_verdicts(shuffled)["consensus"], out["consensus"])
 
 
+workstream_core = _load("metrics.workstream_summary.core")
+PANEL_ID = "vp_0123abcdef"
+PANEL_LANE = st.fixed_dictionaries({
+    "status": st.sampled_from(["done", "running", "ready", "todo", "blocked"]),
+    "verdict": st.sampled_from(["pass", "reject", "fail", "inconclusive", None]),
+    "vendor": st.sampled_from(["anthropic", "openai", "google", "xai"]),
+})
+
+
+class TestPanelLaneCountProperties(unittest.TestCase):
+    @BOUNDED
+    @given(lanes=st.lists(PANEL_LANE, min_size=1, max_size=6), spawned=st.integers(min_value=0, max_value=8),
+           recorded=st.sampled_from([None, "pass", "reject", "inconclusive"]))
+    def test_counts_are_bounded_and_a_pass_has_every_expected_lane_decided(
+            self, lanes: list[dict[str, Any]], spawned: int, recorded: Optional[str]) -> None:
+        cards = [{"id": f"t_l{i}", "phase": "verify-code", "panel_id": PANEL_ID, "panel_vendor": lane["vendor"],
+                  "created_at": 1_790_000_000 + i, **lane} for i, lane in enumerate(lanes)]
+        rows = [{"decision": "spawn_verify", "evidence": {"panel_id": PANEL_ID, "expected_lane_count": spawned}}]
+        if recorded is not None:
+            rows.append({"decision": "verify_panel_consensus", "result": recorded, "ts": "2027-01-01T00:00:00+00:00",
+                         "evidence": {"panel_id": PANEL_ID}})
+        panel = workstream_core.compute_panels(cards, rows)[PANEL_ID]
+        self.assertEqual(panel["expected_lanes"], max(spawned, len(lanes)))
+        self.assertTrue(0 <= panel["decided_lanes"] <= panel["expected_lanes"])
+        if panel["consensus"] == "pass":
+            self.assertEqual(panel["decided_lanes"], panel["expected_lanes"])
+
+
 class TestWorkstreamModeProperties(unittest.TestCase):
     @BOUNDED
     @given(mode=st.sampled_from(vocabulary.WORKSTREAM_MODES), canonical=st.booleans(), legacy=st.booleans(),
@@ -637,6 +666,21 @@ class TestWorkstreamModeProperties(unittest.TestCase):
         self.assertEqual(parsed, {"mode": mode, "report_path": None} if lines else None)
         unknown = verification.parse_workstream_mode({"body": f"- Workstream Mode: `{word}`\n- Mode: `{word}`"})
         self.assertEqual(unknown, {"mode": word, "report_path": None} if word in vocabulary.WORKSTREAM_MODES else None)
+
+    @BOUNDED
+    @given(lines=st.lists(st.sampled_from([
+        "- Mode: `perf`", "- Workstream Mode: `investigate`", " - Mode: `build`", "- Mode: `perf` ", "x- Mode: `perf`",
+        "- Mode: `Perf`", "- Mode:`perf`", f"- Local branch target: `f` (base=`main`, head=`{'a' * 40}`)",
+        f"- Local branch target: `f` (base=`m`, head=`{'A' * 40}`)", "- Local branch target: `f`", "- Repository: `o/r`",
+        "- Investigation report path: `r.md`", "", "prose", "\t- Mode: `perf`"]), max_size=6), eol=st.sampled_from(["\n", "\r\n"]))
+    def test_stamp_prefilters_match_the_unfiltered_line_search(self, lines: list[str], eol: str) -> None:
+        body = "## Factonio Build Card" + eol + eol.join(lines)
+        header = verification._card_header_block(body)
+        mode = verification._MODE_LINE_RE.search(header)
+        want_mode = mode.group(1) if mode and mode.group(1) in vocabulary.WORKSTREAM_MODES else None
+        self.assertEqual((verification.parse_workstream_mode({"body": body}) or {}).get("mode"), want_mode)
+        local = verification._LOCAL_TARGET_RE.search(header)
+        self.assertEqual((verification.local_target_from_body(body) or {}).get("head_sha"), local and local.group(3))
 
 
 MODULE_GRAPH = st.dictionaries(st.sampled_from([f"m{i}" for i in range(7)]),
@@ -1420,6 +1464,58 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         self.assertEqual(verification.evaluate_workstream_closure(kind, tasks, [], report_exists=report)["closed"],
                          res["closed"] and kind == "investigate")
 
+    @BOUNDED
+    @given(cards=st.lists(RETRY_CARD, max_size=8), merged=st.lists(st.integers(1, 3), max_size=3),
+           kind=st.sampled_from([None, "feature", "quick", "investigate"]), report=st.booleans(),
+           planned=st.one_of(st.none(), st.integers(-1, 4), st.booleans()), quick=st.booleans(),
+           done_at=st.one_of(st.none(), st.floats(allow_nan=True, allow_infinity=True)),
+           created=st.lists(st.one_of(st.none(), st.floats(0, 400)), min_size=8, max_size=8))
+    def test_one_closure_rule_never_infers_done(self, cards: list[dict[str, Any]], merged: list[int], kind: Any,
+                                                report: bool, planned: Any, quick: bool, done_at: Any,
+                                                created: list[Any]) -> None:
+        tasks = [{**t, "created_at": created[i]} for i, t in enumerate(_retry_inputs(cards)[0])]
+        prs = [{"repo": "A/B", "number": n} for n in merged]
+        marks = {"quick": quick, "marked_done_at": done_at}
+        res = closure.workstream_closure(kind, tasks, prs, planned_units=planned, marks=marks, report_exists=report)
+        base = verification.evaluate_workstream_closure(kind, tasks, prs, report_exists=report)
+        self.assertEqual(res, closure.workstream_closure(kind, tasks, prs, planned_units=planned, marks=marks,
+                                                         report_exists=report))
+        self.assertEqual(res["closed"], res["reason"] is not None)
+        if res["closed"]:
+            self.assertEqual(res["active_cards"], 0)  # never done with a live card
+            self.assertIsNone(res["waiting_reason"])
+        if kind == "investigate":
+            self.assertEqual((res["closed"], res["reason"]), (base["closed"], base["reason"]))
+        elif closure.planned_unit_count(planned, quick or kind == "quick") is None and done_at is None:
+            self.assertFalse(res["closed"])  # an unknown planned count and no Done row never reads done
+        self.assertEqual(res["waiting_reason"] == "between_units",
+                         kind != "investigate" and base["closed"] and not res["closed"])
+
+    @BOUNDED
+    @given(cards=st.lists(RETRY_CARD, max_size=8), merged=st.lists(st.integers(1, 3), max_size=3),
+           kind=st.sampled_from([None, "feature", "quick", "investigate"]), report=st.booleans(),
+           planned=st.one_of(st.none(), st.integers(0, 3)), held=st.booleans(),
+           units=st.lists(st.sampled_from(["merged", "closed", "open", "unknown"]), max_size=3))
+    def test_manual_done_succeeds_only_when_the_closure_rule_then_closes(
+            self, cards: list[dict[str, Any]], merged: list[int], kind: Any, report: bool, planned: Any, held: bool,
+            units: list[str]) -> None:
+        tasks = [{**t, "created_at": 100.0} for t in _retry_inputs(cards)[0]]
+        marks = {"marked_done_at": 200.0, "marked_done_id": "d_1", "card_ids": ["c0", "c1"]} if held else None
+        inputs = {"mode": kind, "cards": tasks, "merged_prs": [{"repo": "a/b", "number": n} for n in merged],
+                  "planned_units": planned, "marks": marks, "report_exists": report}
+        started = [{"key": f"u{i}", "state": state} for i, state in enumerate(units)]
+        res = closure.manual_done_decision(inputs, started, 300.0)
+        self.assertIn(res["action"], ("refuse", "already_done", "write"))
+        if res["action"] == "refuse":
+            self.assertTrue(res["error"])
+            return
+        self.assertIsNone(closure.manual_done_refusal(tasks, started))
+        row = {"marked_done_at": 300.0, "marked_done_id": "d_2", "card_ids": res["card_ids"]}
+        after = {**inputs, "marks": row} if res["action"] == "write" else inputs
+        self.assertIs(closure.workstream_closure(**after)["closed"], True)  # every success is served done
+        again = closure.manual_done_decision(after, started, 301.0)
+        self.assertEqual(again["action"], "already_done")  # idempotent: a repeat never writes a second row
+
 
 def _load_formal_tool() -> types.ModuleType:
     if "_formal_trace_check_props" not in sys.modules:
@@ -1444,6 +1540,31 @@ PR_CARD = st.tuples(ARCHIVE_TASK, st.integers(20, 22)).map(lambda tn: (
     {**tn[0], "title": "[implement] x", "skills": json.dumps(["factonio:implement"]), "body": "", "result": ""},
     [{"metadata": json.dumps({"repo": "acme/x", "pr_number": tn[1]})}],
 ))
+
+
+findings_ledger = _load("verification.findings_ledger")
+_SYMPTOM_TEXT = st.one_of(st.none(), st.integers(), st.text(alphabet="abc /:#\n", max_size=12))
+_SECRET_VALUE = st.one_of(st.text(alphabet="XYZ", min_size=1, max_size=6), st.lists(st.just("XYZ"), max_size=2),
+                          st.dictionaries(st.just("k"), st.just("XYZ"), max_size=1))
+
+
+class TestFindingsLedgerBarrierProperties(unittest.TestCase):
+    @BOUNDED
+    @given(symptoms=st.dictionaries(st.sampled_from(["rule", "kind", "input", "observed", "expected"]), _SYMPTOM_TEXT),
+           extra=st.dictionaries(st.text(alphabet="abcdefgh_", min_size=1, max_size=8).filter(
+               lambda k: k not in ("rule", "kind", "input", "observed", "expected")), _SECRET_VALUE, max_size=4),
+           as_string=st.booleans())
+    def test_no_field_outside_the_symptoms_reaches_a_behavior_entry(self, symptoms: dict[str, Any],
+                                                                     extra: dict[str, Any], as_string: bool) -> None:
+        item: Any = json.dumps({**extra, **symptoms}) if as_string else {**extra, **symptoms}
+        task = {"id": "t_b", "status": "done", "created_at": 1, "skills": '["factonio:verify-behavior"]',
+                "body": "## Card\n- Unit: `u1`\n\n## Unit\nx\n"}
+        meta = json.dumps({"verdict": "reject", "findings": [item]})
+        ledger = findings_ledger.build_findings_ledger([task], {"t_b": [{"metadata": meta}]}, [], unit="u1")
+        (entry,) = ledger["entries"]
+        self.assertLessEqual(set(entry["details"]), {"input", "observed", "expected", "finding"})
+        self.assertNotIn("XYZ", json.dumps(entry))
+        self.assertNotIn("XYZ", findings_ledger.render_entry(entry))
 
 
 class TestCloseArchiveProperties(unittest.TestCase):
@@ -3331,6 +3452,138 @@ class TestBuildProgressProperties(unittest.TestCase):
         self.assertRegex(out["key"], r"^bp_[0-9a-f]{16}$")
 
 
+land_gate = _load("verification.land_gate")
+_SP_REV, _SP_SHA = "e" * 64, "a" * 40
+_SP_STATES = ("pass", "reject", "inconclusive", "pending", "not_started", "missing", "crashed", "malformed")
+_SP_IDS = st.from_regex(r"[a-z][a-z0-9-]{0,8}", fullmatch=True)
+
+
+def _sp_gate(roles: dict[str, str], states: dict[str, str], *, countersigned: bool = False) -> Any:
+    required = any(role == "required" for role in roles.values())
+    return land_gate.specialist_gate(
+        evidence_error=None, policy_revision=_SP_REV if required else None, reviewers=tuple(roles.items()),
+        round_={"policy_revision": _SP_REV if required else None, "head_sha": _SP_SHA, "base_branch": "main"},
+        live_head=_SP_SHA, target_base="main", reviewer_states=states, countersigned=countersigned)
+
+
+class TestSpecialistGateProperties(unittest.TestCase):
+    """`land_gate.specialist_gate`: advisory results never move the decision, a blocking required state never turns
+    a refusal into an allow, and Card titles never decide a specialist reviewer's phase."""
+
+    _ROSTER = st.dictionaries(_SP_IDS, st.tuples(st.sampled_from(("required", "advisory")), st.sampled_from(_SP_STATES)),
+                              min_size=1, max_size=6)
+
+    @BOUNDED
+    @given(roster=_ROSTER, advisory=st.lists(st.sampled_from(_SP_STATES), min_size=6, max_size=6),
+           countersigned=st.booleans())
+    def test_advisory_results_never_change_the_decision(self, roster: dict[str, tuple[str, str]], advisory: list[str],
+                                                        countersigned: bool) -> None:
+        roles = {rid: role for rid, (role, _) in roster.items()}
+        states = {rid: st_ for rid, (_, st_) in roster.items()}
+        moved = {**states, **{rid: advisory[i] for i, rid in enumerate(roles) if roles[rid] == "advisory"}}
+        before, after = (_sp_gate(roles, s, countersigned=countersigned) for s in (states, moved))
+        self.assertEqual((before.state, before.reason, before.failing, before.countersignable),
+                         (after.state, after.reason, after.failing, after.countersignable))
+
+    @BOUNDED
+    @given(roster=_ROSTER, extra=_SP_IDS, hold=st.sampled_from(("pending", "not_started", "missing", "crashed",
+                                                                "malformed")), countersigned=st.booleans())
+    def test_a_blocking_required_state_never_allows(self, roster: dict[str, tuple[str, str]], extra: str, hold: str,
+                                                    countersigned: bool) -> None:
+        roles = {rid: role for rid, (role, _) in roster.items()}
+        states = {rid: st_ for rid, (_, st_) in roster.items()}
+        before = _sp_gate(roles, states, countersigned=countersigned)
+        after = _sp_gate({**roles, extra: "required"}, {**states, extra: hold}, countersigned=countersigned)
+        self.assertEqual(after.state, "blocked")
+        self.assertFalse(after.countersignable)
+        cleared = land_gate.SPECIALIST_CLEAR_STATES
+        self.assertTrue(before.state in cleared or after.state not in cleared)
+        for table in (land_gate.land_authorization(
+                ci_status="green", conflict=False, head_status="exact", verify_state="pass", rigor="standard",
+                panel_consensus="none", specialist_state=after.state, merge_policy="auto", approval="none"),
+                land_gate.publish_authorization(head_status="exact", local_verified=True,
+                                                specialist_state=after.state, publish_policy="auto",
+                                                approval="none")):
+            self.assertEqual((table.allowed, table.check), (False, "specialist_review"))
+
+    @BOUNDED
+    @given(title=SAFE_TEXT, rid=_SP_IDS)
+    def test_titles_never_decide_a_specialist_phase(self, title: str, rid: str) -> None:
+        for phrase in ("", "[verify:code] ", "[verify:behavior] ", "Code Check ", "black-box ", "[build] "):
+            card = {"title": f"{phrase}{title} {rid}", "skills": json.dumps(["factonio:verify-specialist"])}
+            self.assertEqual(stamps.classify_phase(card), "verify-specialist")
+            self.assertNotIn(stamps.classify_phase(card), verification.VERIFY_PHASES)
+
+
+trail_countersign = _load("trail.countersign")
+_SP_HEX64 = st.text(alphabet="0123456789abcdef", min_size=64, max_size=64)
+_SP_CARDS = st.from_regex(r"t_[0-9a-f]{4,8}", fullmatch=True)
+
+
+def _sp_evidence() -> Any:
+    reviewer = st.fixed_dictionaries({"id": _SP_IDS, "card_id": _SP_CARDS,
+                                      "verdict": st.sampled_from(("reject", "inconclusive")), "brief_sha256": _SP_HEX64})
+    return st.fixed_dictionaries({
+        "repo": st.sampled_from(("acme/sample", "group/sub/app")), "forge": st.sampled_from(("github", "gitlab")),
+        "change_id": st.one_of(st.integers(1, 9999), st.sampled_from(("feat/a", "fix/b"))),
+        "base_branch": st.sampled_from(("main", "release")),
+        "head_sha": st.text("0123456789abcdef", min_size=40, max_size=40),
+        "policy_revision": _SP_HEX64, "round_id": st.from_regex(r"d_[0-9a-f]{12}", fullmatch=True),
+        "reviewers": st.lists(reviewer, min_size=1, max_size=4, unique_by=lambda r: r["id"])})
+
+
+_SP_MUTATIONS: dict[str, Any] = {
+    "repo": lambda v: "acme/other", "forge": lambda v: "gitlab" if v == "github" else "github",
+    "change_id": lambda v: f"feat/{v}" if isinstance(v, int) else 7,  # a branch never aliases its Change
+    "base_branch": lambda v: v + "-x", "head_sha": lambda v: ("1" if v[0] != "1" else "2") + v[1:],
+    "policy_revision": lambda v: ("1" if v[0] != "1" else "2") + v[1:], "round_id": lambda v: v + "0",
+}
+_SP_REVIEWER_MUTATIONS: dict[str, Any] = {
+    "id": lambda v: v + "z", "card_id": lambda v: v + "0",
+    "verdict": lambda v: "inconclusive" if v == "reject" else "reject",
+    "brief_sha256": lambda v: ("1" if v[0] != "1" else "2") + v[1:],
+}
+
+
+class TestSpecialistCountersignProperties(unittest.TestCase):
+    """`trail.countersign.specialist_countersign_covers`: a countersign covers only its exact tuple; mutating any one
+    field (or adding / dropping a failing reviewer) uncovers it, and reviewer order never matters."""
+
+    @staticmethod
+    def _row(fields: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "d_cs", "decision": "countersign_specialist", "result": "countersigned", "is_superseded": False,
+                "actor": "cli", "evidence": trail_countersign.build_specialist_countersign_evidence(**fields)}
+
+    @BOUNDED
+    @given(fields=_sp_evidence(), field=st.sampled_from(sorted(_SP_MUTATIONS)), reverse=st.booleans())
+    def test_any_one_field_mutation_uncovers(self, fields: dict[str, Any], field: str, reverse: bool) -> None:
+        expected = trail_countersign.build_specialist_countersign_evidence(**fields)
+        shuffled = {**fields, "reviewers": list(reversed(fields["reviewers"])) if reverse else fields["reviewers"]}
+        self.assertTrue(trail_countersign.specialist_countersign_covers(self._row(shuffled), expected))
+        mutated = {**fields, field: _SP_MUTATIONS[field](fields[field])}
+        self.assertFalse(trail_countersign.specialist_countersign_covers(self._row(mutated), expected))
+
+    @BOUNDED
+    @given(fields=_sp_evidence(), key=st.sampled_from(sorted(_SP_REVIEWER_MUTATIONS)), index=st.integers(0, 3),
+           extra=_SP_IDS)
+    def test_the_failing_set_is_compared_exactly(self, fields: dict[str, Any], key: str, index: int,
+                                                 extra: str) -> None:
+        expected = trail_countersign.build_specialist_countersign_evidence(**fields)
+        reviewers = [dict(r) for r in fields["reviewers"]]
+        target = reviewers[index % len(reviewers)]
+        target[key] = _SP_REVIEWER_MUTATIONS[key](target[key])
+        if len({r["id"] for r in reviewers}) == len(reviewers):
+            self.assertFalse(trail_countersign.specialist_countersign_covers(
+                self._row({**fields, "reviewers": reviewers}), expected))
+        if len(fields["reviewers"]) > 1:
+            self.assertFalse(trail_countersign.specialist_countersign_covers(
+                self._row({**fields, "reviewers": fields["reviewers"][1:]}), expected))
+        if extra not in {r["id"] for r in fields["reviewers"]} and len(fields["reviewers"]) < 4:
+            added = [*fields["reviewers"], {**fields["reviewers"][0], "id": extra}]
+            self.assertFalse(trail_countersign.specialist_countersign_covers(
+                self._row({**fields, "reviewers": added}), expected))
+
+
 # `/v2` workstream read model: list/detail agreement, 5-state status and keyset paging properties live beside the
 # route tests they mirror; importing the class here makes the required `property-tests` hook run them.
 from tests.test_v2_workstreams import TestV2WorkstreamProperties  # noqa: E402,F401  (collected by unittest)
@@ -3338,6 +3591,57 @@ from tests.test_v2_workstreams import TestV2WorkstreamProperties  # noqa: E402,F
 from tests.test_v2_inbox import TestLaneProperties, TestV2InboxProperties  # noqa: E402,F401  (collected by unittest)
 # `/v2` inbox interventions: a Trail request never binds to a block of another run.
 from tests.test_v2_interventions import TestInterventionProperties  # noqa: E402,F401  (collected by unittest)
+# Persisted projection store: the codec is total and exact; restarts serve empty-store bodies and project only what a
+# live process would.
+_EVAL_SIGNALS = ("spec.md", "acceptance criteria", "- [ ] done", "## Non-goals\n- none", "task dag", "holdout/s1.md",
+                 "$ python3 -m unittest", "$ cargo test", "ruff", "gh pr create", "head_sha " + "a" * 40,
+                 'kanban_complete {"verdict": "pass", "reason": "ok"}', "changed_files", "DESIGN.md", "preview.html",
+                 "states_checked", "states_not_checked", "vision_analyze", "exit code 0", "harness check", "quint")
+
+
+_EVAL_PHASES = ("define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist",
+                "orchestrator", "onboard")
+_EVAL_COMMANDS = ("git status", "hermes factonio countersign 1", "echo 'hermes factonio harness approve .'",
+                  "cat holdout/s1.md", "gh pr merge 7", "hermes factonio trail --query countersign",
+                  "sh -c 'hermes factonio countersign 1'")
+_EVAL_ARTIFACTS = {"spec.md": "## Acceptance criteria\n- a\n## Verification\n- make check\n## Task DAG\n- u\n"
+                              "## Non-goals\n- n\n", "holdout/s1.md": "s", "DESIGN.md": "d", "preview.html": "<p>",
+                   ".factonio/harness.json": "{}"}
+_EVAL_HANDOFF = {"changed_files": ["a"], "states_checked": ["default"], "states_not_checked": [], "summary": "s",
+                 "drift": "no_effect", "scenarios_run": 1, "pr_number": 1}
+
+
+class TestEvalOutcomeProperties(unittest.TestCase):
+    """`evals.outcomes`: mentions are never evidence, so no transcript-only payload in any role or phase makes a
+    non-barrier check `met`, scores 1.0 or is `acceptable`."""
+
+    @BOUNDED
+    @given(phase=st.sampled_from(_EVAL_PHASES),
+           parts=st.lists(st.one_of(st.sampled_from(_EVAL_SIGNALS), st.text(max_size=40)), max_size=10),
+           role=st.sampled_from(("assistant", "user", "system", "tool")))
+    def test_transcript_only_payloads_never_meet_a_check(self, phase: str, parts: list[str], role: str) -> None:
+        outcomes = _load("evals.outcomes")
+        res = outcomes.score_rubric_compliance([{"role": role, "content": "\n".join(parts)}], phase=phase)
+        self.assertEqual(res["passed"], [])
+        self.assertNotEqual(res["verdict"], "acceptable")
+        self.assertLess(res["score"], 1.0)
+
+    @BOUNDED
+    @given(phase=st.sampled_from(_EVAL_PHASES), commands=st.lists(st.sampled_from(_EVAL_COMMANDS), max_size=3),
+           exit_code=st.sampled_from((0, 1)), head=st.sampled_from(("a" * 40, "b" * 40)), judged=st.booleans())
+    def test_score_is_one_only_when_acceptable(self, phase: str, commands: list[str], exit_code: int, head: str,
+                                               judged: bool) -> None:
+        outcomes = _load("evals.outcomes")
+        evidence = {"artifacts": _EVAL_ARTIFACTS, "commands": [{"command": "make check", "exit_code": exit_code}],
+                    "head_sha": head, "verdict": {"verdict": "pass", "reason": "ok"}, "handoff": _EVAL_HANDOFF}
+        payload = {"transcript": [{"tool": "terminal", "args": {"command": c}} for c in commands], "evidence": evidence}
+        judge = (lambda p: {c["id"]: "met" for c in p["checks"]}) if judged else None
+        res = outcomes.score_rubric_compliance(payload, phase=phase, expect={"head_sha": "a" * 40}, judge_fn=judge)
+        self.assertEqual(res["score"] == 1.0, res["verdict"] == "acceptable" and not res["unknown"] and not res["failed"])
+        self.assertTrue(res["score"] < 1.0 or res["verdict"] == "acceptable")
+
+
+from tests.test_projection_store import TestStoreProperties  # noqa: E402,F401  (collected by unittest)
 
 
 if __name__ == "__main__":

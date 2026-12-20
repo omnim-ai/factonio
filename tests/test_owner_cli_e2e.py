@@ -1,4 +1,5 @@
-"""Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`).
+"""Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`,
+`specialists set|remove`, `pause`, `resume`).
 
 The worker-context refusal controls always run, Kanban workers included (the worker-ancestor ones need Linux
 `/proc`). The owner-context flows (register ->
@@ -175,7 +176,7 @@ class TestWorkerContextRefusal(unittest.TestCase):
     def _assert_refused(self, h: _Hermes, run: Any, name: str) -> None:
         before = (_tree(h.data), _tree(h.repo), h.approvals())
         for argv in (("harness", "approve", h.slug), ("cache", "prune", "--deps", "--orphans", "--work",
-                                                       "--tool-caches")):
+                                                       "--tool-caches"), ("pause", "acme-ws"), ("resume", "acme-ws")):
             code, res = run(*argv)
             self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))
             self.assertIn("owner-only", res["error"], (name, argv))
@@ -208,6 +209,47 @@ class TestWorkerContextRefusal(unittest.TestCase):
                                   capture_output=True, text=True, timeout=CLI_TIMEOUT, check=True)
             self.assertEqual(proc.stdout.strip(), "True")
 
+    def test_a_worker_marker_refuses_a_specialist_countersign_and_its_revoke_with_zero_mutations(self) -> None:
+        with _hermes() as h:
+            before = (_tree(h.data), _tree(h.repo))
+            sign = ("countersign", h.slug, "feat/x", "--expected-head-sha", "a" * 40, "--specialist", "sdk",
+                    "--policy-revision", "b" * 64, "--why", "accept", "--confirm")
+            for argv in (sign, ("countersign", h.slug, "feat/x", "--revoke", "d_0123456789ab", "--why", "no",
+                                "--confirm")):
+                code, res = h.run(*argv, HERMES_KANBAN_TASK="t_probe")
+                self.assertEqual((code, res["ok"]), (1, False), (argv, res))
+                self.assertIn("owner-only", res["error"], argv)
+            self.assertEqual((_tree(h.data), _tree(h.repo)), before)
+            self.assertFalse((h.data / "trail.db").exists())
+
+    def test_a_worker_marker_or_ancestor_refuses_specialist_policy_writes_with_zero_mutations(self) -> None:
+        with _hermes() as h:
+            before = (_tree(h.data), _tree(h.repo))
+            writes = (("specialists", "set", h.slug, "sdk", "--name", "SDK", "--role", "required", "--brief", "B",
+                       "--confirm"), ("specialists", "remove", h.slug, "sdk", "--confirm"))
+            runners: list[tuple[str, Any]] = [("env marker", lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe"))]
+            if os.path.isdir("/proc"):  # without /proc there is no ancestry to probe (see the skips above)
+                runners.append(("ancestor marker", h.via_worker_ancestor))
+            for name, run in runners:
+                for argv in writes:
+                    code, res = run(*argv)
+                    self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))
+                    self.assertIn("owner-only", res["error"], (name, argv))
+            self.assertEqual((_tree(h.data), _tree(h.repo)), before)
+            self.assertFalse((h.data / "trail.db").exists())
+
+    def test_a_worker_marker_or_ancestor_refuses_done_with_zero_mutations(self) -> None:
+        with _hermes() as h:
+            before = _tree(h.data)
+            runners: list[tuple[str, Any]] = [("env marker", lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe"))]
+            if os.path.isdir("/proc"):
+                runners.append(("ancestor marker", h.via_worker_ancestor))
+            for name, run in runners:
+                code, res = run("done", "acme-svc-ws", "--why", "scope complete")
+                self.assertEqual((code, res["ok"]), (1, False), (name, res))
+                self.assertIn("owner-only", res["error"], name)
+            self.assertEqual(_tree(h.data), before)
+            self.assertFalse((h.data / "trail.db").exists())
 
     def test_ci_never_skips_the_owner_context_flows(self) -> None:
         ci = (PLUGIN_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -227,6 +269,49 @@ class TestOwnerContextCli(unittest.TestCase):
         def git(*argv: str) -> str:
             return subprocess.run(["git", *argv], cwd=repo, capture_output=True, text=True, check=True).stdout
         return git("rev-parse", "HEAD"), git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+
+    def test_done_marks_a_between_units_workstream_done_once(self) -> None:
+        from factonio import trail
+        from factonio.trail.store import bootstrap_store
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _hermes() as h:
+            with connect_closing(db_path=h.home / "kanban.db") as conn:
+                conn.execute("INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at) VALUES "
+                             "('t_a', '[build] A', '', 'factonio', 'done', 'acme-svc-ws', '[\"factonio:build\"]', 100)")
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                             "VALUES ('t_a', 'factonio', 'completed', 100, 101, 'completed', ?)",
+                             (json.dumps({"pr_number": 5, "repo": "acme/svc"}),))
+                conn.commit()
+            db = h.data / "trail.db"
+            bootstrap_store(db)  # the Trail this Workstream's start created; Workstream writers never create it
+            trail.log_decision("land_change", workstream="acme-svc-ws", repo_slug="acme/svc", phase="merge",
+                               evidence={"change_id": 5}, result="merged", db_path=db)
+            code, res = h.run("done", "acme-svc-ws", "--why", "No more units planned")
+            self.assertEqual((code, res["ok"], res["done"], res["already_done"]), (0, True, True, False), res)
+            code, again = h.run("done", "acme-svc-ws")
+            self.assertEqual((code, again["already_done"], again["decision_id"]), (0, True, res["decision_id"]), again)
+            rows = trail.query_decisions(workstream="acme-svc-ws", db_path=db)
+            done = [r for r in rows if r["decision"] == "close_workstream"]
+            self.assertEqual([(r["id"], r["actor"], r["why"]) for r in done],
+                             [(res["decision_id"], "cli", "No more units planned")])
+            code, missing = h.run("done", "acme-svc-none")
+            self.assertEqual((code, missing["ok"], missing["not_found"]), (1, False, True), missing)
+
+    def test_specialist_policy_set_list_and_remove(self) -> None:
+        with _hermes() as h:
+            code, res = h.run("specialists", "set", h.slug, "sdk", "--name", "SDK", "--role", "required", "--brief",
+                              "Flag removed public methods.", "--confirm")
+            self.assertEqual((code, res["ok"], res["changed"]), (0, True, True), res)
+            revision = res["required_policy_revision"]
+            code, listed = h.run("specialists", "list", h.slug)
+            self.assertEqual((code, listed["specialist_policy"]["required_policy_revision"]), (0, revision), listed)
+            code, res = h.run("specialists", "remove", h.slug, "sdk", "--expected-policy-digest",
+                              listed["specialist_policy"]["policy_digest"], "--confirm")
+            self.assertEqual((code, res["old_required_policy_revision"], res["required_policy_revision"]),
+                             (0, revision, None), res)
+            code, listed = h.run("specialists", "list", h.slug)
+            self.assertEqual((code, listed["specialist_policy"]["reviewers"]), (0, []))
 
     def test_approve_setup_check_and_lock_safe_prune(self) -> None:
         with _hermes() as h:
@@ -283,6 +368,79 @@ class TestOwnerContextCli(unittest.TestCase):
             snapshots = [n for n in os.listdir(root / "deps") if len(n) == 64] if (root / "deps").is_dir() else []
             self.assertEqual(snapshots, [])
             self.assertEqual(sealed["status"] == "miss_sealed", any(kind == "deps" for kind, _ in removed))
+
+
+    def test_pause_holds_and_resume_releases_once_across_processes(self) -> None:
+        with _hermes() as h:
+            seed = ("from hermes_cli import kanban_db as kb\n"
+                    "from hermes_cli.kanban_db_connect import connect_closing\n"
+                    "from factonio import trail\n"  # as `start` does: create the Trail, its entry precedes the Card
+                    "from factonio.trail.store import bootstrap_store\n"
+                    "bootstrap_store()\n"
+                    "trail.log_decision('start_workstream', workstream='acme-ws', phase='build', result='spawned')\n"
+                    "with connect_closing() as c:\n"
+                    "    print(kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws',"
+                    " skills=['factonio:build']))\n")
+            card = subprocess.run([sys.executable, "-c", seed], env=h.env(), capture_output=True, text=True,
+                                  timeout=CLI_TIMEOUT, check=True).stdout.strip()
+            code, paused = h.run("pause", "acme-ws", "--why", "owner check")
+            self.assertEqual((code, paused["paused"], paused["held"]), (0, True, [card]), paused)
+            code, again = h.run("pause", "acme-ws")
+            self.assertEqual((code, again["already_paused"], again["decision_id"]), (0, True, paused["decision_id"]))
+            code, status = h.run("status", "--workstream", "acme-ws")
+            self.assertEqual((code, status["paused"], status["pause"]["held"]), (0, True, [card]), status)
+            code, resumed = h.run("resume", "acme-ws")
+            self.assertEqual((code, resumed["paused"], resumed["already_resumed"]), (0, False, False), resumed)
+            code, repeat = h.run("resume", "acme-ws")
+            self.assertEqual((code, repeat["already_resumed"], repeat["decision_id"]),
+                             (0, True, resumed["decision_id"]))
+            code, status = h.run("status", "--workstream", "acme-ws")
+            self.assertEqual((code, status["paused"]), (0, False), status)
+
+    def test_batched_schedule_approve_run_stop_edit_refuse_reapprove(self) -> None:
+        with _hermes() as h:
+            marks = h.home / "marks"
+            marks.mkdir()
+
+            def hook(name: str, batch: int, fail_if: str = "") -> dict[str, Any]:
+                code = (f"import os, sys; open({str(marks / name)!r}, 'w').close(); "
+                        f"sys.exit(1 if {fail_if!r} and os.path.exists({fail_if!r}) else 0)")
+                return {"name": name, "kind": "custom", "command": [sys.executable, "-c", code], "batch": batch}
+
+            path = h.repo / ".factonio" / "harness.json"
+            hooks = [hook("lint", 1, "fail-lint"), hook("db", 2), hook("pw", 2)]
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "schema_version": 5,
+                                        "hooks": hooks}, indent=2) + "\n", encoding="utf-8")
+            _commit_all(h.repo, "v5 schedule")
+            code, res = h.run("harness", "approve", h.slug)
+            self.assertEqual((code, res["approved"]), (0, True), res)
+            self.assertEqual([e["batch"] for e in res["commands"]["hook_batches"]], [1, 2, 2])
+            code, check = h.run("harness", "check", h.slug, "--run-hooks", "--parallel-hooks")
+            self.assertEqual((code, check["hook_results"]["ran"]), (0, 3), check)
+
+            (h.repo / "fail-lint").write_text("", encoding="utf-8")
+            for name in ("lint", "db", "pw"):
+                (marks / name).unlink()
+            code, check = h.run("harness", "check", h.slug, "--run-hooks", "--parallel-hooks")
+            hooks_res = check["hook_results"]
+            self.assertEqual((code, hooks_res["failed_required"], hooks_res["not_run"]), (1, ["lint"], ["db", "pw"]))
+            self.assertEqual(sorted(p.name for p in marks.iterdir()), ["lint"])
+            (h.repo / "fail-lint").unlink()
+
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")),
+                                        "hooks": [*hooks[:2], {**hooks[2], "batch": 3}]}, indent=2) + "\n",
+                            encoding="utf-8")
+            _commit_all(h.repo, "split suites")
+            (marks / "lint").unlink()
+            code, stale = h.run("harness", "check", h.slug, "--run-hooks")
+            self.assertEqual((code, stale["hook_results"]), (1, None), stale)
+            self.assertEqual(list(marks.iterdir()), [])
+            code, refused = h.via_worker_ancestor("harness", "approve", h.slug)
+            self.assertNotEqual(code, 0, refused)
+            code, res = h.run("harness", "approve", h.slug)
+            self.assertEqual((code, [e["batch"] for e in res["commands"]["hook_batches"]]), (0, [1, 2, 3]), res)
+            code, check = h.run("harness", "check", h.slug, "--run-hooks")
+            self.assertEqual((code, check["hook_results"]["ran"]), (0, 3), check)
 
 
 if __name__ == "__main__":

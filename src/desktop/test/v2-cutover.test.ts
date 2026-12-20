@@ -19,7 +19,7 @@ const RETIRED_READ_RES: readonly RegExp[] = [
 /** Every route literal production code may name; `method` (named on the same line) pins a route whose GET is retired. */
 const ALLOWED: readonly { re: RegExp; method?: string }[] = [
   { re: /^\/status$/ }, { re: /^\/v2(?:\/|$)/ }, { re: /^\/workstreams\/\{\}\/report$/ },
-  { re: /^\/workstreams\/\{\}\/archive$/ }, { re: /^\/repos\/\{\}\/harness\/audit$/ },
+  { re: /^\/workstreams\/\{\}\/(?:archive|done|pause|resume)$/ }, { re: /^\/repos\/\{\}\/harness\/audit$/ },
   // GET /repos/{slug} is a retired read; only the owner PATCH may name it.
   { re: /^\/repos\/\{\}$/, method: 'PATCH' },
   // Host navigation targets, never requested from the Factonio backend.
@@ -64,7 +64,7 @@ describe('v1 read-route cutover', () => {
   test('every retired v1 read route is recognised; the /v2, status, report and owner write routes are not', () => {
     const retired = ['/cards', '/cards?workstream=x', '/workstreams', '/workstreams?limit=5', '/trail', '/trail/audit', '/trail/${id}', '/metrics', '/metrics/history', '/models', '/repos', '/repos/${seg(slug)}', '/doctor']
     expect(retired.filter(p => !isRetiredRead(routeOf(p)))).toEqual([])
-    const kept = ['/status', '/v2/inbox', '/v2/workstreams', '/v2/trail', '/v2/trail/decisions', '/v2/refresh', '/v2/repos/${s}', '/workstreams/${ws}/report', '/workstreams/${ws}/archive', '/repos/${s}/harness/audit']
+    const kept = ['/status', '/v2/inbox', '/v2/workstreams', '/v2/trail', '/v2/trail/decisions', '/v2/refresh', '/v2/repos/${s}', '/workstreams/${ws}/report', '/workstreams/${ws}/archive', '/workstreams/${ws}/done', '/workstreams/${ws}/pause', '/workstreams/${ws}/resume', '/repos/${s}/harness/audit']
     expect(kept.filter(p => isRetiredRead(routeOf(p)))).toEqual([])
   })
 
@@ -78,6 +78,19 @@ describe('v1 read-route cutover', () => {
     expect(refs.length).toBeGreaterThan(10)
     expect(refs.filter(r => isRetiredRead(r.route) && !allowed(r))).toEqual([])
     expect(refs.filter(r => !allowed(r))).toEqual([])
+  })
+
+  test('the specialist policy write is sent only from the Specialist reviewers drawer, behind the specialist_reviewers capability', async () => {
+    const callers: string[] = []
+    for (const rel of new Bun.Glob('**/*.{ts,tsx}').scanSync({ cwd: SRC })) {
+      if (!isProduction(rel) || rel === 'api/repos.ts') continue
+      if ((await Bun.file(`${SRC}/${rel}`).text()).includes('patchSpecialistReviewers')) callers.push(rel)
+    }
+    expect(callers).toEqual(['views/repos/ReviewersDrawer.tsx'])
+    const drawer = await Bun.file(`${SRC}/views/repos/ReviewersDrawer.tsx`).text()
+    expect([drawer.includes("export const CAPABILITY = 'specialist_reviewers'"), drawer.includes('requires={[CAPABILITY]}')]).toEqual([true, true])
+    const api = await Bun.file(`${SRC}/api/repos.ts`).text()
+    expect(api.match(/specialist_reviewers|expected_specialist_policy_digest/g)?.length).toBe(2)
   })
 
   test('the retired pure/ mirror modules are gone; the harness sensitivity-probe targets remain', async () => {

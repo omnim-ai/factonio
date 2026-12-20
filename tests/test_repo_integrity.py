@@ -1,14 +1,17 @@
 """In-process tests for tools/check_repo_integrity.py manifest, skill-frontmatter, ARCHITECTURE.md, entrypoint and
-generated-API-type and watermark checks, and for tools/generate_arch_map.py, tools/generate_api_types.py and
-tools/generate_watermark.py on temp fixtures."""
+generated-API-type and watermark checks, and for tools/generate_arch_map.py, tools/generate_api_types.py,
+tools/generate_watermark.py and tools/pr_changed_files.py (with the workflow path gates using it) on temp fixtures."""
 
 from __future__ import annotations
 
 import base64
 import contextlib
 import io
+import itertools
 import json
 import os
+import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -19,6 +22,8 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
+from tests._repo_fixtures import _commit, _git, _git_env
+
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 sys.path.insert(0, str(PLUGIN_ROOT / "tools"))
@@ -27,6 +32,7 @@ try:
     import generate_api_types as apitypes
     import generate_arch_map as archmap
     import generate_watermark as watermark
+    import pr_changed_files as prfiles
 finally:
     sys.path.pop(0)
 
@@ -538,9 +544,7 @@ class TestCheckRepoProse(_TmpRepo):
         self.assertNotIn("Missing prose-checked doc", err.getvalue())
 
 
-API_TYPES_FILES = (*(p.relative_to(PLUGIN_ROOT).as_posix() for p in apitypes.schema_files(PLUGIN_ROOT)),
-                   apitypes.GENERATOR_REL, apitypes.OUTPUT_REL)
-SCHEMAS_INIT = f"{apitypes.SCHEMAS_REL}/__init__.py"
+API_TYPES_FILES = (*apitypes.INPUTS_REL, apitypes.OUTPUT_REL)
 
 
 class TestGeneratedApiTypes(_TmpRepo):
@@ -625,6 +629,8 @@ class TestGeneratedApiTypes(_TmpRepo):
 
     def test_digest_check_passes_on_fresh_copy(self) -> None:
         self.assertEqual(self.run_check(), [])
+        self.assertEqual(integrity.API_TYPES_INPUTS, apitypes.INPUTS_REL)
+        self.assertEqual(apitypes.INPUTS_REL, (*apitypes.SCHEMA_RELS, apitypes.GENERATOR_REL))
 
     def test_digest_check_fails_on_missing_hand_edited_or_stale_file(self) -> None:
         original = self.out.read_bytes()
@@ -644,7 +650,15 @@ class TestGeneratedApiTypes(_TmpRepo):
                 self.assertIn(reason, errors[0])
                 self.assertIn("run python3 tools/generate_api_types.py", errors[0])
                 self.out.write_bytes(original)
-                (self.root / SCHEMAS_INIT).write_bytes((PLUGIN_ROOT / SCHEMAS_INIT).read_bytes())
+                (self.root / apitypes.SCHEMAS_REL).write_bytes((PLUGIN_ROOT / apitypes.SCHEMAS_REL).read_bytes())
+        for rel in apitypes.SCHEMA_RELS[1:]:  # each sibling `dashboard/schemas.py` runs or loads is an input too
+            sibling = self.root / rel
+            sibling.write_bytes(sibling.read_bytes() + b"# changed\n")
+            errors = self.run_check()
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("inputs-sha256 does not match", errors[0])
+            sibling.write_bytes((PLUGIN_ROOT / rel).read_bytes())
+            self.assertEqual(self.run_check(), [])
         (self.root / apitypes.GENERATOR_REL).unlink()
         self.assertIn("cannot read", self.run_check()[0])
 
@@ -1095,6 +1109,388 @@ class TestArchMapDesktop(_ArchRepo):
         self.assert_fails("depcruise printed invalid JSON", "--require-desktop")
         (self.root / ".dependency-cruiser.cjs").unlink()
         self.assert_fails(".dependency-cruiser.cjs not found", "--require-desktop")
+
+
+SCAN_TOOL = PLUGIN_ROOT / "tools" / "check_hermes_security_scan.py"
+STUB_SCANNER = """import json, os
+from pathlib import Path
+from types import SimpleNamespace
+PLUGIN_SCANNER_VERSION = "stub-v1"
+def scan_plugin(plugin_dir):
+    seen = {"dir": str(plugin_dir), "files": sorted(p.relative_to(plugin_dir).as_posix() for p in plugin_dir.rglob("*"))}
+    Path(os.environ["STUB_SEEN"]).write_text(json.dumps(seen))
+    spec = json.loads((plugin_dir / "scan.json").read_text())
+    if "crash" in spec:
+        raise RuntimeError(spec["crash"])
+    return SimpleNamespace(verdict=spec["verdict"], findings=[SimpleNamespace(**f) for f in spec["findings"]])
+"""
+
+
+def _finding(severity: str, file: str, line: int, match: str = "m", category: str = "c") -> dict:
+    return {"severity": severity, "pattern_id": f"{severity}_id", "category": category, "file": file, "line": line,
+            "match": match}
+
+
+class TestHermesSecurityScan(unittest.TestCase):
+    """`tools/check_hermes_security_scan.py` end to end against a stub Hermes checkout and real temporary Git
+    history: the stub's verdict comes from the committed ``scan.json`` it is handed."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.hermes = self.tmp / "hermes"
+        (self.hermes / "hermes_cli").mkdir(parents=True)
+        (self.hermes / "hermes_cli" / "__init__.py").write_text("")
+        (self.hermes / "hermes_cli" / "plugins_install_scan.py").write_text(STUB_SCANNER)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.seen = self.tmp / "seen.json"
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(STUB_SEEN=str(self.seen), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                        TMPDIR=str(self.tmp))
+        self.git("init", "-q")
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=self.repo,
+                       env=self.env, check=True, capture_output=True)
+
+    def commit(self, verdict: str, findings: list[dict], **extra: str) -> None:
+        (self.repo / "scan.json").write_text(json.dumps({"verdict": verdict, "findings": findings, **extra}))
+        self.git("add", "-A")
+        self.git("commit", "-qm", "c")
+
+    def scan(self, *args: str, hermes: Path | None = None, env: dict | None = None) -> tuple[int, str, str]:
+        proc = subprocess.run([sys.executable, "-B", str(SCAN_TOOL), "--repo-dir", str(self.repo), "--hermes-dir",
+                               str(hermes or self.hermes), *args], env=env or self.env, capture_output=True,
+                              text=True, timeout=120)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def both(self) -> tuple[int, str, dict]:
+        """Text and JSON runs of one commit: same exit decision, JSON is one object."""
+        code, text, _ = self.scan()
+        json_code, out, err = self.scan("--json")
+        self.assertEqual((code, err), (json_code, ""))
+        return code, text, json.loads(out)
+
+    def assert_cleaned(self) -> None:
+        self.assertFalse(Path(json.loads(self.seen.read_text())["dir"]).parent.exists())
+
+    def test_safe_commit_passes_on_the_committed_snapshot_of_a_dirty_checkout(self) -> None:
+        self.commit("safe", [_finding("medium", "a.py", 3), _finding("low", "b.md", 1)])
+        (self.repo / "scan.json").write_text(json.dumps({"verdict": "dangerous", "findings": []}))
+        (self.repo / "staged.txt").write_text("x")
+        self.git("add", "staged.txt")
+        (self.repo / "untracked.txt").write_text("x")
+        code, text, report = self.both()
+        self.assertEqual(code, 0)
+        self.assertEqual(report, {"scanner_version": "stub-v1", "verdict": "safe",
+                                  "counts": {"critical": 0, "high": 0, "medium": 1, "low": 1}, "findings": []})
+        self.assertIn("Hermes install scan (stub-v1): safe\ncounts: critical=0 high=0 medium=1 low=1\n", text)
+        self.assertEqual(json.loads(self.seen.read_text())["files"], ["scan.json"])
+        self.assert_cleaned()
+
+    def test_caution_reports_high_findings_and_fails(self) -> None:
+        self.commit("caution", [_finding("medium", "m.py", 2), _finding("high", "src/x.py", 9, "chmod")])
+        code, text, report = self.both()
+        self.assertEqual((code, report["verdict"]), (1, "caution"))
+        self.assertEqual(report["counts"], {"critical": 0, "high": 1, "medium": 1, "low": 0})
+        self.assertEqual(report["findings"], [{"severity": "high", "pattern_id": "high_id", "file": "src/x.py",
+                                               "line": 9, "match": "chmod"}])
+        self.assertIn("HIGH high_id src/x.py:9: chmod", text)
+
+    def test_dangerous_lists_every_blocking_location_with_secrets_masked_and_controls_escaped(self) -> None:
+        self.commit("dangerous", [_finding("high", "h.py", 4, "a\x1b[31mb"),
+                                  _finding("critical", "k.py", 7, "ABCD" + "z" * 20, "credential_exposure")])
+        code, text, report = self.both()
+        self.assertEqual((code, report["verdict"]), (1, "dangerous"))
+        self.assertEqual([(f["severity"], f["file"], f["line"]) for f in report["findings"]],
+                         [("critical", "k.py", 7), ("high", "h.py", 4)])
+        self.assertIn("CRITICAL critical_id k.py:7: ABCD...[24 chars redacted]\n", text)
+        self.assertIn("HIGH high_id h.py:4: a\\x1b[31mb\n", text)
+        self.assertNotIn("z" * 20, text + json.dumps(report))
+        self.assertNotIn("\x1b", text)
+
+    def test_unknown_verdicts_fail_and_errors_fail_closed_with_cleanup(self) -> None:
+        self.commit("weird", [])
+        code, _, report = self.both()
+        self.assertEqual((code, report["verdict"]), (1, "weird"))
+        for spec, findings, needle in ((dict(crash="boom"), [], "scan failed: RuntimeError: boom"),
+                                       ({}, [_finding("bogus", "a", 1)], "unknown severity 'bogus'"),
+                                       ({}, [{**_finding("high", "a", 1), "severity": ["high"]}],
+                                        "unknown severity \"['high']\"")):
+            with self.subTest(needle=needle):
+                self.commit("safe", findings, **spec)
+                for args in ((), ("--json",)):
+                    code, out, err = self.scan(*args)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn(needle, err)
+                self.assert_cleaned()
+
+    def test_missing_head_repo_or_scanner_checkout_is_an_error(self) -> None:
+        code, out, err = self.scan("--json")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("error: git rev-parse failed", err)
+        self.commit("safe", [])
+        code, out, err = self.scan(hermes=self.tmp / "absent")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("has no hermes_cli/plugins_install_scan.py", err)
+        (self.hermes / "hermes_cli" / "plugins_install_scan.py").write_text("raise ImportError('no yaml')\n")
+        code, out, err = self.scan()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("cannot load the Hermes scanner: no yaml", err)
+
+    def test_archive_entries_escaping_the_staging_directory_are_refused(self) -> None:
+        (self.repo / "escape").symlink_to(self.tmp / "hermes")
+        self.commit("safe", [])
+        code, out, err = self.scan()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("cannot stage the HEAD archive", err)
+        self.assertFalse(self.seen.exists())
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith("hermes-scan-")], [])
+
+    def test_checkout_local_and_global_attributes_cannot_alter_the_committed_snapshot(self) -> None:
+        (self.repo / "hidden.py").write_text("x")
+        (self.repo / "meta.txt").write_text("x")
+        (self.repo / ".gitattributes").write_text("meta.txt export-ignore\n")
+        self.commit("$Format:safe$", [])
+        (self.repo / ".git" / "info" / "attributes").write_text("hidden.py export-ignore\nscan.json export-subst\n")
+        (self.tmp / "attrs").write_text("hidden.py export-ignore\n*.json export-subst\n")
+        (self.tmp / "gitconfig").write_text(f"[core]\n\tattributesFile = {self.tmp / 'attrs'}\n")
+        for env in (self.env, {**self.env, "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig")}):
+            code, out, err = self.scan("--json", env=env)
+            self.assertEqual((code, json.loads(out)["verdict"], err), (1, "$Format:safe$", ""))
+            self.assertEqual(json.loads(self.seen.read_text())["files"], [".gitattributes", "hidden.py", "scan.json"])
+            self.assert_cleaned()
+
+    def test_sha256_repository_scans_its_committed_snapshot(self) -> None:
+        shutil.rmtree(self.repo / ".git")
+        self.git("init", "-q", "--object-format=sha256")
+        self.commit("safe", [])
+        (self.repo / ".git" / "info").mkdir(exist_ok=True)
+        (self.repo / ".git" / "info" / "attributes").write_text("scan.json export-ignore\n")
+        (self.repo / "scan.json").write_text(json.dumps({"verdict": "dangerous", "findings": []}))
+        (self.repo / "dirty.txt").write_text("x")
+        code, text, report = self.both()
+        self.assertEqual((code, report["verdict"]), (0, "safe"))
+        self.assertIn("PASS: safe", text)
+        self.assertEqual(json.loads(self.seen.read_text())["files"], ["scan.json"])
+        self.assert_cleaned()
+
+    def test_inherited_git_environment_cannot_redirect_repo_dir(self) -> None:
+        self.commit("dangerous", [_finding("critical", "k.py", 1)])
+        other = self.tmp / "other"
+        subprocess.run(["git", "init", "-q", str(other)], env=self.env, check=True, capture_output=True)
+        (other / "scan.json").write_text(json.dumps({"verdict": "safe", "findings": []}))
+        for args in (("add", "scan.json"), ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "c")):
+            subprocess.run(["git", "-C", str(other), *args], env=self.env, check=True, capture_output=True)
+        git_dir = other / ".git"
+        env = {**self.env, "GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(other), "GIT_COMMON_DIR": str(git_dir),
+               "GIT_INDEX_FILE": str(git_dir / "index"), "GIT_OBJECT_DIRECTORY": str(git_dir / "objects"),
+               "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile", "GIT_CONFIG_VALUE_0": "/x"}
+        code, out, err = self.scan("--json", env=env)
+        report = json.loads(out)
+        self.assertEqual((code, report["verdict"], report["counts"]["critical"], err), (1, "dangerous", 1, ""))
+
+    def test_prose_code_span_pattern_is_unchanged(self) -> None:
+        tick = "\x60"
+        base = re.compile("(?<!X)(X+)(?!X)(.+?)(?<!X)\\1(?!X)".replace("X", tick))
+        self.assertEqual((integrity.PROSE_CODE_SPAN_RE.pattern, integrity.PROSE_CODE_SPAN_RE.flags),
+                         (base.pattern, base.flags))
+
+
+@unittest.skipUnless(getattr(os, "O_PATH", 0), "Linux O_PATH descriptor recovery")
+class TestDescriptorChmodRecovery(unittest.TestCase):
+    """The three ``O_PATH`` chmod paths recover a mode-0000 directory through its pinned descriptor and never change a
+    symlink's target or a directory swapped in after the scan."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.locked, self.target = self.root / "locked", self.root / "target"
+        for d in (self.locked, self.target):
+            d.mkdir()
+            d.chmod(0)
+            self.addCleanup(d.chmod, 0o700)
+        (self.root / "link").symlink_to(self.target)
+        self.fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.fd)
+
+    def modes(self) -> tuple[int, int]:
+        return stat.S_IMODE(self.locked.stat().st_mode), stat.S_IMODE(self.target.stat().st_mode)
+
+    def test_fs_primitives_fchmod_nofollow(self) -> None:
+        from factonio.harness.runtime_parts.fs_primitives import fchmod_nofollow
+
+        fchmod_nofollow(self.root, "link", 0o700, directory=True)
+        fchmod_nofollow(self.root, "locked", 0o700, directory=True)
+        self.assertEqual(self.modes(), (0o700, 0))
+
+    def test_work_root_owner_rwx_at(self) -> None:
+        from factonio.harness.work_root import _owner_rwx_at
+
+        self.assertIsNone(_owner_rwx_at(self.fd, "link", 0, None))
+        st = self.locked.lstat()
+        self.assertEqual(_owner_rwx_at(self.fd, "locked", 0, None), (st.st_dev, st.st_ino))
+        self.assertEqual(self.modes(), (0o700, 0))
+
+    def test_worktree_fs_owner_rwx(self) -> None:
+        from factonio.repos.worktree_fs import owner_rwx
+
+        st = self.target.lstat()
+        with self.assertRaises(OSError):  # "locked" is not the scanned directory: refused, left alone
+            owner_rwx(self.fd, "locked", (st.st_dev, st.st_ino))
+        self.assertEqual(self.modes(), (0, 0))
+        st = self.locked.lstat()
+        owner_rwx(self.fd, "locked", (st.st_dev, st.st_ino))
+        self.assertEqual(self.modes(), (0o700, 0))
+
+
+class TestPrChangedFiles(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(_git_env())
+        self.repo = Path(tmp.name).resolve()
+        _git(self.repo, "init", "-q", "-b", "main")
+        self.stale_base = _commit(self.repo, {"README.md": "r\n", "desktop/plugin.js": "a\n"}, "base")
+        _git(self.repo, "checkout", "-q", "-b", "pr")
+        self.pr_head = _commit(self.repo, {"src/factonio/x.py": "x = 1\n"}, "pr change")
+        _git(self.repo, "checkout", "-q", "main")
+        self.main_tip = _commit(self.repo, {"desktop/plugin.js": "b\n", "src/desktop/a.tsx": "a\n"}, "main only")
+        # The synthetic refs/pull/N/merge checkout: the PR head merged onto the current base tip.
+        _git(self.repo, "merge", "-q", "--no-ff", "-m", "merge pr", self.pr_head)
+        self.merge = _git(self.repo, "rev-parse", "HEAD")
+
+    def changed(self, base: str, head: str) -> list[str]:
+        return prfiles.pr_changed_files(self.repo, base, head)
+
+    def test_stale_base_excludes_base_branch_only_files(self) -> None:
+        # The retired `git diff BASE...HEAD` on the merge checkout attributes main's own Desktop commit to the PR.
+        old = _git(self.repo, "diff", "--name-only", f"{self.stale_base}...{self.merge}").splitlines()
+        self.assertIn("desktop/plugin.js", old)
+        self.assertEqual(self.changed(self.stale_base, self.pr_head), ["src/factonio/x.py"])
+
+    def test_up_to_date_base_gives_the_same_files(self) -> None:
+        self.assertEqual(self.changed(self.main_tip, self.pr_head), ["src/factonio/x.py"])
+
+    def test_pr_desktop_change_and_both_rename_paths_still_count(self) -> None:
+        _git(self.repo, "checkout", "-q", "pr")
+        _git(self.repo, "mv", "desktop/plugin.js", "desktop/renamed.js")
+        head = _commit(self.repo, {"docs/images/a.png": "p"}, "pr touches desktop")
+        self.assertEqual(self.changed(self.stale_base, head),
+                         ["desktop/plugin.js", "desktop/renamed.js", "docs/images/a.png", "src/factonio/x.py"])
+
+    def test_cli_prints_one_path_per_line_and_fails_closed(self) -> None:
+        out = io.StringIO()
+        with mock.patch.object(prfiles.Path, "cwd", return_value=self.repo), contextlib.redirect_stdout(out):
+            self.assertEqual(prfiles.main([self.stale_base, self.pr_head]), 0)
+        self.assertEqual(out.getvalue(), "src/factonio/x.py\n")
+        with mock.patch.object(prfiles.Path, "cwd", return_value=self.repo), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(prfiles.main(["deadbeef" * 5, self.pr_head]), 2)
+            self.assertEqual(prfiles.main(["--output=x", self.pr_head]), 2)
+            self.assertEqual(prfiles.main(["", self.pr_head]), 2)
+            self.assertEqual(prfiles.main([self.pr_head]), 2)
+        self.assertIn("pr_changed_files:", err.getvalue())
+
+    def test_newline_in_a_path_fails_closed(self) -> None:
+        _git(self.repo, "checkout", "-q", "pr")
+        head = _commit(self.repo, {"evil\nname.py": "e"}, "newline path")
+        with self.assertRaisesRegex(prfiles.ChangedFilesError, "newline"):
+            self.changed(self.stale_base, head)
+
+
+class TestWorkflowPathGatesUsePrChangedFiles(unittest.TestCase):
+    STEPS = {
+        "ci.yml": "Verify docs/images updated or no-visual-change label set",
+        "architecture.yml": "Verify ARCHITECTURE.md updated or no-arch-change label set",
+    }
+
+    def test_each_pr_path_gate_diffs_the_pr_head_not_the_merge_checkout(self) -> None:
+        for name, step in self.STEPS.items():
+            text = (PLUGIN_ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            body = text.split(f"- name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+            with self.subTest(workflow=name):
+                self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}", body)
+                self.assertIn('changed=$(python3 tools/pr_changed_files.py "$BASE" "$HEAD_SHA")', body)
+                self.assertIsNone(re.search(r"\.\.\.HEAD\b|git diff", body))
+        arch = (PLUGIN_ROOT / ".github/workflows/architecture.yml").read_text(encoding="utf-8")
+        self.assertIn('git show "$HEAD_SHA:tests/test_architecture_invariants.py" > "$head_src"', arch)
+        self.assertIn('python3 - "$base_src" "$head_src"', arch)
+
+
+class TestArchFreshnessStepOnGitFixtures(unittest.TestCase):
+    """Runs the real ARCHITECTURE.md freshness step under GitHub's `bash -eo pipefail` with a fixture `gh`."""
+
+    LAYER = "tests/test_architecture_invariants.py"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(_git_env())
+        self.tmp = Path(tmp.name).resolve()
+        text = (PLUGIN_ROOT / ".github/workflows/architecture.yml").read_text(encoding="utf-8")
+        body = text.split("- name: Verify ARCHITECTURE.md updated or no-arch-change label set\n", 1)[1]
+        lines = body.split("        run: |\n", 1)[1].splitlines()
+        run = itertools.takewhile(lambda line: not line.strip() or line.startswith(" " * 10), lines)
+        self.script = "\n".join(line[10:] for line in run) + "\n"
+        (self.tmp / "bin").mkdir()
+        gh = self.tmp / "bin/gh"
+        gh.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_LABEL"\n', encoding="utf-8")
+        gh.chmod(0o755)
+
+    def run_step(self, action: str, remedy: str) -> subprocess.CompletedProcess[str]:
+        repo = self.tmp / f"{action}-{remedy}"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        base = _commit(repo, {self.LAYER: 'LAYER_ORDER = ["foundation"]\nMODULE_LAYERS = {}\n',
+                              "docs/ARCHITECTURE.md": "before\n"}, "base")
+        if action == "delete":
+            _git(repo, "rm", "-q", self.LAYER)
+        elif action == "rename":
+            _git(repo, "mv", self.LAYER, "tests/test_architecture_layers.py")
+        elif action == "edit":
+            (repo / self.LAYER).write_text('LAYER_ORDER = ["foundation", "app"]\nMODULE_LAYERS = {}\n')
+        elif action == "reformat":
+            (repo / self.LAYER).write_text('LAYER_ORDER = [ "foundation" ]\nMODULE_LAYERS = {}\n# note\n')
+        head = _commit(repo, {"docs/ARCHITECTURE.md": "after\n"} if remedy == "docs" else {}, action)
+        (repo / "tools").mkdir()
+        shutil.copyfile(PLUGIN_ROOT / "tools/pr_changed_files.py", repo / "tools/pr_changed_files.py")
+        env = {**os.environ, "BASE": base, "HEAD_SHA": head, "RUNNER_TEMP": str(self.tmp), "PR": "1",
+               "GITHUB_REPOSITORY": "fixture/repo", "FIXTURE_LABEL": "no-arch-change" if remedy == "label" else "",
+               "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.script],
+                              cwd=repo, env=env, text=True, capture_output=True, check=False)
+
+    def test_deleting_or_moving_the_layer_spec_reaches_the_doc_and_label_checks(self) -> None:
+        for action in ("delete", "rename"):
+            for remedy, code in (("docs", 0), ("label", 0), ("none", 1)):
+                with self.subTest(action=action, remedy=remedy):
+                    proc = self.run_step(action, remedy)
+                    self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                    self.assertIn(f"Triggered: {self.LAYER} deleted or moved", proc.stdout)
+
+    def test_ordinary_layer_spec_edits_keep_their_results(self) -> None:
+        for remedy, code in (("docs", 0), ("label", 0), ("none", 1)):
+            with self.subTest(remedy=remedy):
+                proc = self.run_step("edit", remedy)
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                self.assertIn("Triggered: LAYER_ORDER or MODULE_LAYERS changed", proc.stdout)
+        proc = self.run_step("reformat", "none")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("No C4 Level 2 or layer-spec changes: skipped", proc.stdout)
+
+    def test_a_real_git_error_reading_the_head_tree_fails_closed(self) -> None:
+        real_git = shutil.which("git")
+        shim = self.tmp / "bin/git"
+        shim.write_text(f'#!/bin/sh\n[ "$1" = ls-tree ] && {{ echo "fatal: boom" >&2; exit 128; }}\nexec {real_git} "$@"\n',
+                        encoding="utf-8")
+        shim.chmod(0o755)
+        proc = self.run_step("delete", "label")
+        self.assertEqual(proc.returncode, 128, proc.stdout + proc.stderr)
+        self.assertNotIn("Triggered", proc.stdout)
 
 
 if __name__ == "__main__":

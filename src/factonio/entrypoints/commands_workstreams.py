@@ -1,5 +1,5 @@
 """Workstream and Change commands (`start`, `status`, `verify`, `change-gate`, `restack-change`,
-`publish-change`, `land-change`, `countersign`, `close-change`, `archive`, `worktrees`): argument builders,
+`publish-change`, `land-change`, `countersign`, `close-change`, `archive`, `done`, `worktrees`): argument builders,
 handlers and printers."""
 
 from __future__ import annotations
@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..repos.worktrees import SIZE_NOTE, human_size
-from ..orchestrator import WORKSTREAM_MODES, spawn_verification_pair, start_workstream, workstream_status
+from ..orchestrator import (
+    WORKSTREAM_MODES,
+    pause_workstream,
+    resume_workstream,
+    spawn_verification_pair,
+    start_workstream,
+    workstream_status,
+)
+from ..orchestrator.workstream_done import mark_workstream_done
 from ..repos import (
     RepoNotFoundError,
     archive_workstream,
@@ -187,36 +195,59 @@ def build_status_parser(p: Any) -> Any:
     return p
 
 
+def _settings_lines(res: dict[str, Any]) -> list[str]:
+    lines = [f"Warning: {res['settings_publish_policy_error']}"] if res.get("settings_publish_policy_error") else []
+    if res.get("settings_gate_verify_on_ci_error"):
+        lines.append(f"Warning: {res['settings_gate_verify_on_ci_error']}")
+    else:
+        lines.append(f"CI pre-gate (default_gate_verify_on_ci): {res.get('settings_gate_verify_on_ci')}")
+    if res.get("settings_merge_method_error"):
+        lines.append(f"Warning: {res['settings_merge_method_error']}")
+    else:
+        lines.append(f"Merge method (default_merge_method): {res.get('settings_merge_method')}")
+    return lines
+
+
+def _count(value: Any) -> Any:
+    """A served count, or ``unknown`` when the server could not read it (``None``); never shown as zero."""
+    return "unknown" if value is None else value
+
+
+def _pause_lines(res: dict[str, Any]) -> list[str]:
+    pause = res.get("pause")
+    if pause:
+        return [f"Paused (decision {pause['decision_id']}): {len(pause['running'])} running, "
+                f"{len(pause['held'])} held, {_count(pause['pending_decisions'])} waiting for your decision. Resume: hermes "
+                f"factonio resume {res['workstream']}"]
+    return [f"Warning: {res['pause_error']}"] if res.get("pause_error") else []
+
+
+def _card_line(card: dict[str, Any]) -> str:
+    badge = target_badge(card)
+    target = f" [{badge}]" if badge else ""
+    if card.get("build_progress"):
+        target += f" [{card['build_progress']['label']}]"
+    finding = card.get("watchdog_finding")
+    if finding:
+        target += f" [watchdog: {finding['kind']}]"
+    return (f"  {card['id']} | {card['status']:<7} | {canonical_glossary_phase(str(card['phase'])):<15} | "
+            f"{card['title']}{target}")
+
+
+def _panel_line(panel_summary: dict[str, Any]) -> str:
+    badge = target_badge(panel_summary)
+    return (f"  Panel {panel_summary['panel_id']}: {panel_summary['consensus']}"
+            f" ({panel_summary['completed_count']}/{panel_summary['lane_count']} lanes done)"
+            + (f" [{badge}]" if badge else ""))
+
+
 def _print_status(res: dict[str, Any]) -> None:
     c = res["counts"]
     print(f"Factonio Cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
-    if res.get("settings_publish_policy_error"):
-        print(f"Warning: {res['settings_publish_policy_error']}")
-    if res.get("settings_gate_verify_on_ci_error"):
-        print(f"Warning: {res['settings_gate_verify_on_ci_error']}")
-    else:
-        print(f"CI pre-gate (default_gate_verify_on_ci): {res.get('settings_gate_verify_on_ci')}")
-    if res.get("settings_merge_method_error"):
-        print(f"Warning: {res['settings_merge_method_error']}")
-    else:
-        print(f"Merge method (default_merge_method): {res.get('settings_merge_method')}")
-    for card in res["cards"][:20]:
-        badge = target_badge(card)
-        target = f" [{badge}]" if badge else ""
-        if card.get("build_progress"):
-            target += f" [{card['build_progress']['label']}]"
-        finding = card.get("watchdog_finding")
-        if finding:
-            target += f" [watchdog: {finding['kind']}]"
-        print(f"  {card['id']} | {card['status']:<7} | {canonical_glossary_phase(str(card['phase'])):<15} | "
-              f"{card['title']}{target}")
-    for panel_summary in res.get("panels") or []:
-        badge = target_badge(panel_summary)
-        print(
-            f"  Panel {panel_summary['panel_id']}: {panel_summary['consensus']}"
-            f" ({panel_summary['completed_count']}/{panel_summary['lane_count']} lanes done)"
-            + (f" [{badge}]" if badge else "")
-        )
+    lines = [*_settings_lines(res), *_pause_lines(res), *(_card_line(card) for card in res["cards"][:20]),
+             *(_panel_line(panel) for panel in res.get("panels") or [])]
+    for line in lines:
+        print(line)
 
 
 def handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
@@ -508,11 +539,17 @@ def print_land(res: dict[str, Any], repo: str, change_id: Any) -> None:
 
 def build_countersign_parser(p: Any) -> Any:
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
-    p.add_argument("change_id", help="Change id: PR / MR number, or the branch on a local-forge Repository.")
+    p.add_argument("change_id", help="Change id: PR / MR number, or the branch on a local-forge Repository (with "
+                                     "--specialist, also an unpublished branch on any forge).")
     p.add_argument("--expected-head-sha", default=None, help="Full commit SHA the rejected round ran on.")
     p.add_argument("--card", dest="cards", action="append", default=[],
                    help="A rejected / inconclusive Code Check or Behavior Check card id (repeat for each).")
     p.add_argument("--panel", default=None, help="The rejecting / inconclusive Verification Panel id.")
+    p.add_argument("--specialist", dest="specialists", action="append", default=[],
+                   help="A failing required specialist reviewer id (repeat for each; excludes --card / --panel).")
+    p.add_argument("--policy-revision", default=None,
+                   help="With --specialist: the required_policy_revision the failing round was reviewed under.")
+    p.add_argument("--base-branch", default=None, help="With --specialist: the expected target base branch.")
     p.add_argument("--revoke", default=None, metavar="DECISION_ID", help="Revoke this active countersign instead.")
     p.add_argument("--why", default=None, help="Required owner rationale recorded in the Decision Trail.")
     p.add_argument("--confirm", action="store_true", help="Required: confirm you accept the rejected round's risk.")
@@ -526,14 +563,25 @@ def countersign_preflight(args: Any) -> Optional[str]:
     if not isinstance(args.why, str) or not args.why.strip():
         return "countersign needs a non-empty --why rationale"
     if args.revoke is not None:
-        if args.cards or args.panel is not None or args.expected_head_sha is not None:
-            return "--revoke takes only --why and --confirm (no --card, --panel or --expected-head-sha)"
+        if args.cards or args.panel is not None or args.expected_head_sha is not None or _specialist_args(args):
+            return ("--revoke takes only --why and --confirm (no --card, --panel, --specialist, --policy-revision, "
+                    "--base-branch or --expected-head-sha)")
         return None
     if args.expected_head_sha is None:
         return "countersign needs --expected-head-sha"
+    if _specialist_args(args):
+        if args.cards or args.panel is not None:
+            return "--specialist excludes --card and --panel (a specialist countersign never covers a built-in check)"
+        if not args.specialists or args.policy_revision is None:
+            return "a specialist countersign needs the failing --specialist id(s) and --policy-revision"
+        return None
     if not args.cards and args.panel is None:
         return "countersign needs the failing --card id(s) and / or the failing --panel id"
     return None
+
+
+def _specialist_args(args: Any) -> bool:
+    return bool(args.specialists) or args.policy_revision is not None or args.base_branch is not None
 
 
 def print_countersign(res: dict[str, Any]) -> None:
@@ -623,6 +671,23 @@ def handle_archive(args: Any, as_json: bool, plugin_dir: Path) -> None:
     exit_unless(res.get("ok"))
 
 
+def build_done_parser(p: Any) -> Any:
+    p.add_argument("workstream", help="Workstream to mark Done.")
+    p.add_argument("--why", default=None, help="Rationale recorded in the Decision Trail.")
+    return p
+
+
+def handle_done(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    res = mark_workstream_done(args.workstream, why=args.why, actor="cli")
+    if as_json:
+        emit_json(res)
+    elif res.get("ok"):
+        print(f"Workstream {res['workstream']} is {'already ' if res['already_done'] else 'marked '}Done.")
+    else:
+        print(f"{'Refused' if res.get('refused') else 'Error'}: {res.get('error')}", file=sys.stderr)
+    exit_unless(res.get("ok"))
+
+
 def build_worktrees_parser(p: Any) -> Any:
     p.add_argument("repo", nargs="?", default=None, help="Repository slug, 'owner/repo', or local path (default: all registered).")
     p.add_argument("--base", default=None, help="Base ref for merged detection (default: origin/<default_branch>).")
@@ -678,3 +743,67 @@ def _print_strip(res: dict[str, Any]) -> None:
     for err in res["kanban_errors"]:
         print(f"Kanban      {err}")
     print(f"\n{'Reclaimable' if res['dry_run'] else 'Reclaimed'}: {res['reclaimed_human']} ({SIZE_NOTE})")
+
+
+# --- owner pause / resume ---------------------------------------------------------------------------------------
+
+
+def build_pause_resume_parser(p: Any, workstream_help: str) -> Any:
+    """The owner pause / resume arguments: one Workstream and an optional recorded rationale."""
+    p.add_argument("workstream", help=workstream_help)
+    p.add_argument("--why", default=None, help="Optional rationale recorded in the Decision Trail.")
+    return p
+
+
+def _ids(items: Any) -> str:
+    return ", ".join(str(i.get("card_id") if isinstance(i, dict) else i) for i in items or []) or "none"
+
+
+def _print_pause(res: dict[str, Any]) -> None:
+    head = "already paused" if res.get("already_paused") else "paused"
+    print(f"Workstream {res['workstream']} {head} (decision {res['decision_id']}).")
+    print(f"  still running: {_ids(res.get('running'))}")
+    print(f"  held: {_ids(res.get('held'))}")
+    print(f"  waiting for your decision: {_count(res.get('pending_decisions'))}")
+    sent = res.get("forge_operations") or []
+    print(f"  already sent to the forge: {len(sent)}")
+    for op in sent:
+        print(f"    {op.get('kind')} {op.get('url') or ''} (card {op.get('card_id') or '-'})".rstrip())
+    if sent:
+        print("  Factonio cannot recall what was already sent.")
+    print(f"  Not held: a Card Hermes restarts after its worker crashes, or one a running worker creates directly "
+          f"with Hermes; run `hermes factonio pause {res['workstream']}` again to hold them.")
+    print("  Known limit: a Hermes `unblock_task` run outside Factonio on a Card that was running at the pause can let "
+          "it start while paused (Factonio adds no claim-time hook); let `resume` unblock it.")
+
+
+def _print_resume(res: dict[str, Any]) -> None:
+    head = "was already resumed; nothing else was started" if res.get("already_resumed") else "resumed"
+    print(f"Workstream {res['workstream']} {head} (decision {res.get('decision_id') or '-'}). No approval was given.")
+    print(f"  released: {_ids(res.get('released'))}")
+    print(f"  not run (out of date): {_ids(res.get('invalidated'))}")
+    print(f"  started: {_ids(res.get('started'))}")
+    print(f"  unblocked: {_ids(res.get('unblocked'))}")
+    print(f"  waiting for your decision: {_count(res.get('pending_decisions'))}")
+    for step in res.get("next_steps") or []:
+        print(f"  next: {step}")
+    for warning in res.get("warnings") or []:
+        print(f"  warning: after the release, {warning.get('read')} failed: {warning.get('error')}")
+
+
+def _emit(res: dict[str, Any], as_json: bool, printer: Any) -> None:
+    if as_json:
+        emit_json(res)
+    elif res.get("ok"):
+        printer(res)
+    else:
+        print(f"Refused: {res.get('error')}", file=sys.stderr)
+    exit_unless(res.get("ok"))
+
+
+def handle_pause(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _emit(pause_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_pause)
+
+
+def handle_resume(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _emit(resume_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_resume)

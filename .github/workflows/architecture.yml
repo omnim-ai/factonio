@@ -37,9 +37,18 @@ jobs:
         with:
           node-version: "22"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
         with:
           bun-version: "1.4.4"
+      - name: Cache bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
       - name: Install Desktop TypeScript toolchain (devDependencies only)
         run: bun install --frozen-lockfile --ignore-scripts
       - name: Component map, stdlib only (python3 -S, no Desktop scan)
@@ -68,19 +77,28 @@ jobs:
       - name: Verify ARCHITECTURE.md updated or no-arch-change label set
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          changed=$(git diff --name-only "$BASE...HEAD")
+          changed=$(python3 tools/pr_changed_files.py "$BASE" "$HEAD_SHA")
           trigger=""
           if grep -qE '^(plugin\.yaml|__init__\.py|src/factonio/__init__\.py|dashboard/plugin_api\.py|src/factonio/foundation/(ports|registries|store_kanban)\.py|src/factonio/(trail|summaries)/store\.py|src/desktop/index\.tsx|\.dependency-cruiser\.cjs)$' <<<"$changed"; then
             trigger="a C4 Level 2 container, store or seam file changed"
           elif grep -qxF 'tests/test_architecture_invariants.py' <<<"$changed"; then
+            # ls-tree prints nothing when the path is absent at the PR head and fails the step on a real git error.
+            head_entry=$(git ls-tree "$HEAD_SHA" -- tests/test_architecture_invariants.py)
             base_src="$RUNNER_TEMP/arch-invariants-base.py"
-            git show "$BASE:tests/test_architecture_invariants.py" > "$base_src" 2>/dev/null || : > "$base_src"
+            head_src="$RUNNER_TEMP/arch-invariants-head.py"
+            git show "$(git merge-base "$BASE" "$HEAD_SHA"):tests/test_architecture_invariants.py" > "$base_src" 2>/dev/null || : > "$base_src"
+            if [ -z "$head_entry" ]; then
+              trigger="tests/test_architecture_invariants.py deleted or moved"
+            else
+              git show "$HEAD_SHA:tests/test_architecture_invariants.py" > "$head_src"
+            fi
             # Exit 0 only when the AST of every top-level LAYER_ORDER / MODULE_LAYERS binding is unchanged, so
             # formatting-only or unrelated test edits never trigger; any parse failure counts as a change.
-            if ! python3 - "$base_src" tests/test_architecture_invariants.py <<'PY'
+            if [ -z "$trigger" ] && ! python3 - "$base_src" "$head_src" <<'PY'
           import ast, sys
 
           def layer_spec(path):

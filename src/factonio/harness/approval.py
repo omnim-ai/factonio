@@ -47,6 +47,7 @@ APPROVALS_FILE = "harness_approvals.json"
 # `harness.schema` owns these names; they are repeated here to keep this module off the schema dependency.
 _HARNESS_JSON_REL = ".factonio/harness.json"
 _VERIFY_MD_REL = ".factonio/verify.md"
+BATCH_KEY = "batch"
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _ACTORS = ("cli", "human")
 _ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
@@ -147,6 +148,30 @@ def hook_flake_runs(hooks: Any) -> list[dict[str, Any]]:
     return [hook_flake_runs_entry(h) for h in items if isinstance(h, dict) and "flake_runs" in h]
 
 
+def hook_batch_entry(hook: dict[str, Any]) -> dict[str, Any]:
+    """The approval identity ``{"hook", "command", "optional", "batch"}`` of one hook's schema-v5 batch membership:
+    its name, (stripped) command, requiredness and raw declared batch."""
+    return {"hook": str(hook.get("name") or "").strip(), "command": _stripped(hook.get("command")),
+            "optional": hook.get("optional") is True, "batch": hook.get(BATCH_KEY)}
+
+
+def hook_batches(hooks: Any) -> list[dict[str, Any]]:
+    """`hook_batch_entry` of every dict hook in manifest order when any declares ``batch``, else ``[]`` (so a
+    batch-free digest is unchanged); the ordered list binds the whole schedule, membership and requiredness."""
+    items = [h for h in hooks if isinstance(h, dict)] if isinstance(hooks, list) else []
+    return [hook_batch_entry(h) for h in items] if any(BATCH_KEY in h for h in items) else []
+
+
+def unapproved_batch_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[str]:
+    """Names of the ``hooks`` about to run whose `hook_batch_entry` is not in the approved ``hook_batches``, checked
+    whenever the approval binds a schedule or the hook declares ``batch``: an omitted, reassigned or substituted
+    membership never runs on an approval of an identical command (a subset of the approved schedule does)."""
+    entries = commands.get("hook_batches") if isinstance(commands, dict) else None
+    approved = {command_key(e) for e in entries or [] if isinstance(e, dict)}
+    return [str(h.get("name")) for h in hooks or [] if isinstance(h, dict) and (approved or BATCH_KEY in h)
+            and command_key(hook_batch_entry(h)) not in approved]
+
+
 def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
                              ) -> dict[str, Any]:
     """The 6 auto-executed command sources of a harness: ``setup_command``, Doctor (``phases.doctor``), every hook
@@ -157,7 +182,8 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     ``dep_cache``-free digest is unchanged), so editing any of them invalidates the approval; when any hook declares a
     ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
     unchanged), and likewise ``hook_flake_runs`` each `hook_flake_runs_entry`; a declared ``gap_waivers`` adds its
-    raw value (absent otherwise), so adding, editing or removing a waiver needs re-approval. Hooks and Doctor follow the same per-field harness.json /
+    raw value (absent otherwise), so adding, editing or removing a waiver needs re-approval; a schema-v5 schedule adds
+    ``hook_batches`` (`hook_batches`, absent without one), so any batch assignment edit needs re-approval. Hooks and Doctor follow the same per-field harness.json /
     verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
     ``base_commit``, ``generated_at``, ``paths``, ``scenarios``, ``bounds``, ``discovered_surfaces``, Launch / Drive /
     Evidence / Cleanup prose, ...) is never part of the result."""
@@ -167,7 +193,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     data = raw or {}
     probes = data.get("sensitivity_probes")
     v3 = {key: data.get(key) for key in V3_COMMAND_SOURCES} if declares_v3_execution(raw) else {}
-    reports, flake_runs = hook_report_entries(hooks), hook_flake_runs(hooks)
+    reports, flake_runs, batches = hook_report_entries(hooks), hook_flake_runs(hooks), hook_batches(hooks)
     dep_cache = dep_cache_identity(data) if declares_v3_execution(raw) else None
     return {
         "setup_command": data.get("setup_command"),
@@ -182,6 +208,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
         **({"dep_cache": dep_cache} if dep_cache is not None else {}),
         **({"hook_reports": reports} if reports else {}),
         **({"hook_flake_runs": flake_runs} if flake_runs else {}),
+        **({"hook_batches": batches} if batches else {}),
         **({"gap_waivers": data["gap_waivers"]} if "gap_waivers" in data else {}),
     }
 
@@ -269,7 +296,8 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
     """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, the raw
     ``cache_env`` (when given as ``(value,)``; ``None`` = absent) must equal the approved one exactly, every one of
     ``required_commands`` (when given) must belong to the approved command set, and no hook of ``hooks`` may drop
-    the ``report`` / ``flake_runs`` its approved form declares (`omitted_report_hooks` / `omitted_flake_hooks`)."""
+    the ``report`` / ``flake_runs`` its approved form declares (`omitted_report_hooks` / `omitted_flake_hooks`) nor
+    run outside its approved batch membership (`unapproved_batch_hooks`)."""
     digest = record.get("digest") if isinstance(record, dict) else None
     if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
         return False, "no owner approval is recorded"
@@ -289,6 +317,9 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
     omitted = omitted_flake_hooks(record.get("commands"), hooks)
     if omitted:
         return False, f"hook(s) {', '.join(map(repr, omitted))} omit the `flake_runs` their approved form declares"
+    omitted = unapproved_batch_hooks(record.get("commands"), hooks)
+    if omitted:
+        return False, f"hook(s) {', '.join(map(repr, omitted))} do not match the approved batch schedule"
     return True, None
 
 

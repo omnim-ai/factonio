@@ -48,6 +48,8 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
 _projection_inbox = importlib.import_module(f"{_PKG_NAME}.projections.inbox")
+_projection_intervention_reads = importlib.import_module(f"{_PKG_NAME}.projections.intervention_reads")
+_projection_interventions = importlib.import_module(f"{_PKG_NAME}.projections.interventions")
 _projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
 _projection_repos = importlib.import_module(f"{_PKG_NAME}.projections.repos")
 _projection_insights = importlib.import_module(f"{_PKG_NAME}.projections.insights")
@@ -55,6 +57,7 @@ _projection_memo = importlib.import_module(f"{_PKG_NAME}.projections.memo")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
+_projection_workstream_pause = importlib.import_module(f"{_PKG_NAME}.projections.workstream_pause")
 _projection_status_shares = importlib.import_module(f"{_PKG_NAME}.projections.status_shares")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
@@ -67,6 +70,13 @@ _control_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.control_acti
 _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_actions")
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
+
+# The Hermes core modules every sidebar read resolves lazily (`resolve_kanban_db_path`, the worker-profile check),
+# imported once with the router so a cold first request never imports (or compiles) them under the import lock that
+# serializes concurrent readers; absent Hermes keeps the readers' own fallbacks.
+for _hermes_module in ("hermes_cli.kanban_db", "hermes_cli.profiles"):
+    with contextlib.suppress(ImportError):
+        importlib.import_module(_hermes_module)
 
 # Names tests (and older callers) reach on this module.
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
@@ -104,13 +114,21 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "record_decision": ("POST", "/trail/decisions"),
     "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),
     "repo_settings": ("PATCH", "/repos/{slug}"),
+    "retry_decision": ("POST", "/retry-decision"),
     "trail_audit": ("GET", "/trail/audit"),
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
+    "workstream_done": ("POST", "/workstreams/{workstream}/done"),
+    "workstream_pause": ("POST", "/workstreams/{workstream}/pause"),
+    "workstream_resume": ("POST", "/workstreams/{workstream}/resume"),
     "workstream_report": ("GET", "/workstreams/{workstream}/report"),
     "v2_events": ("GET", "/v2/events"),
     "v2_evidence_draft": ("POST", "/v2/trail/evidence-draft"),
     "v2_inbox": ("GET", "/v2/inbox"),
     "v2_insights": ("GET", "/v2/insights"),
+    "v2_insights_performance": ("GET", "/v2/insights"),
+    "v2_insights_detail": ("GET", "/v2/insights/detail"),
+    "v2_interventions": ("GET", "/v2/inbox/{item_id}"),
+    "v2_recheck_blocker": ("POST", "/v2/inbox/{item_id}/recheck"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
     "v2_refresh": ("POST", "/v2/refresh"),
@@ -120,14 +138,15 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_trail": ("GET", "/v2/trail"),
     "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
     "v2_workstreams": ("GET", "/v2/workstreams"),
+    "specialist_reviewers": ("PATCH", "/repos/{slug}"),
 }
 
 
 @router.get("/status")
 def status(profile: Optional[str] = Query(None)):
     """High-level status pill and readiness summary, validated through `schemas.StatusResponse`."""
-    attention = _status_attention()  # first: joins the cold sidebar read whose per-workstream shares `counts` reuses
-    counts, repos = _status_counts()
+    attention, mark = _status_attention()  # first: joins the cold sidebar read whose shares `counts` reuses
+    counts, repos = _status_counts(mark)
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
     payload = {
@@ -143,13 +162,13 @@ def status(profile: Optional[str] = Query(None)):
     return _schemas.StatusResponse.model_validate(payload).model_dump(mode="json")
 
 
-def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
+def _status_counts(mark: Any = None) -> tuple[dict[str, int], dict[str, Any]]:
     """``(counts, registered repos)``: `metrics.status_counts` memoized by the `kanban.db` / `trail.db` / `repos.json`
-    watermark, read first so a stored value is never older than its version. Any store read error (nested `trail.db`,
-    `repos.json` and snapshot reads included) or an unreadable watermark falls back to the unmemoized, fail-soft
-    read (never memoized)."""
+    watermark (``mark``, the same request's attention read, else read now), read first so a stored value is never
+    older than its version. Any store read error (nested `trail.db`, `repos.json` and snapshot reads included) or an
+    unreadable watermark falls back to the unmemoized, fail-soft read (never memoized)."""
     try:
-        mark = _projection_watermark.read_watermark()
+        mark = _projection_watermark.read_watermark() if mark is None else mark
     except _projection_watermark.StoreUnavailableError:
         repos = _validation.registered_repos()
         return _metrics.status_counts(_kanban_db(), repos=repos), repos
@@ -170,14 +189,15 @@ def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
     return dict(counts), repos
 
 
-def _status_attention() -> Optional[dict[str, Any]]:
-    """The `GET /v2/inbox?scope=global` ``summary`` (same memoized snapshot, validated and scrubbed the same way), or
-    ``None`` while a store it reads is unreadable: ``/status`` itself stays up, and never reports a false zero."""
+def _status_attention() -> tuple[Optional[dict[str, Any]], Any]:
+    """``(attention, watermark)``: the `GET /v2/inbox?scope=global` ``summary`` (same memoized snapshot, validated and
+    scrubbed the same way) and the watermark of that read, or ``(None, None)`` while a store it reads is unreadable:
+    ``/status`` itself stays up, and never reports a false zero."""
     try:
-        summary = _load_inbox(None)["summary"]
+        read, body = _inbox_read(None)
     except _projection_watermark.StoreUnavailableError:
-        return None
-    return _v2_public(_schemas.AttentionSummaryV2, summary)
+        return None, None
+    return _v2_public(_schemas.AttentionSummaryV2, body["summary"]), read.mark
 
 
 @router.get("/repos")
@@ -348,6 +368,28 @@ def workstream_report(workstream: str, profile: Optional[str] = Query(None)):
 def archive_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Archive every Factonio card of ``workstream`` (explicit human confirmation; refuses while any card runs)."""
     return _control_actions.archive_workstream(workstream, payload)
+
+
+@router.post("/workstreams/{workstream}/pause")
+def pause_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Pause ``workstream`` at its next transition (owner-only, ``{confirmed: true, why?}``, actor human; a repeat is
+    ``already_paused``): `orchestrator.pause_workstream`. ``409`` ``state_unknown`` / ``other_board`` when refused."""
+    return _control_actions.pause_workstream(workstream, payload)
+
+
+@router.post("/workstreams/{workstream}/resume")
+def resume_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Resume a paused ``workstream`` from its live state (owner-only, ``{confirmed: true, why?}``, actor human; a
+    repeat is ``already_resumed``): `orchestrator.resume_workstream`. ``409`` ``state_unknown`` / ``other_board``,
+    or ``resume_incomplete`` with the full resume result when it could not finish (still paused)."""
+    return _control_actions.resume_workstream(workstream, payload)
+
+
+@router.post("/workstreams/{workstream}/done")
+def mark_workstream_done_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Mark ``workstream`` Done (explicit human confirmation; refuses while a card is live or a started unit's Change
+    is neither merged nor closed; a repeat is ``already_done``)."""
+    return _control_actions.mark_workstream_done(workstream, payload)
 
 
 @router.post("/repos/{slug}/harness/audit")
@@ -541,7 +583,7 @@ def v2_repos(request: Request):
     """Registered repositories (policy fields with their inheritance source, phase models, harness trust) plus the
     global defaults; ``503`` when `config.yaml` or `repos.json` is corrupt (never an empty registry)."""
     _v2_query(request, ())
-    return _v2_public(_schemas.ReposResponse, _v2_store(_projection_repos.load_repos))
+    return _v2_public(_schemas.ReposResponse, _projection_repos.list_view(_v2_store(_projection_repos.load_repos)))
 
 
 def _v2_repo(request: Request, slug: str) -> dict[str, Any]:
@@ -554,8 +596,9 @@ def _v2_repo(request: Request, slug: str) -> dict[str, Any]:
 
 @router.get("/v2/repos/{slug}")
 def v2_repo(slug: str, request: Request):
-    """One registered repository (same shape as a `GET /v2/repos` item); ``404`` when not registered."""
-    return _v2_public(_schemas.RepoV2, _v2_repo(request, slug))
+    """One registered repository (a `GET /v2/repos` item plus its full ``specialist_policy``); ``404`` when not
+    registered."""
+    return _v2_public(_schemas.RepoDetailV2, _v2_repo(request, slug))
 
 
 @router.get("/v2/repos/{slug}/harness")
@@ -706,24 +749,8 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
     registered = _v2_registry()
     if decision == "correction":
         _v2_reject_override_target(str(fields["supersedes_id"]))
-    try:
-        row, replayed = _trail.log_decision_idempotent(
-            decision, actor="human", reject_reserved=True, idempotency_key=key, **fields,
-        )
-    except _trail.IdempotencyConflictError:
-        raise _v2_error(409, "conflict", "idempotency_key was already used for a different decision.") from None
-    except _trail.DecisionNotFoundError:
-        raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.") from None
-    except ValueError as exc:
-        raise _v2_error(422, "invalid_request", str(exc)) from None
-    except (sqlite3.Error, OSError):
-        raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the decision was not recorded.") from None
-    try:
-        item = _projection_ledger.load_item(str(row["id"]), registered)
-    except _projection_watermark.StoreUnavailableError as exc:
-        raise _v2_error(503, "store_unavailable", str(exc)) from None
-    if item is None:
-        raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
+    row, replayed = _v2_writes.log_human_decision(decision, fields, key, _v2_error)
+    item = _v2_writes.recorded_item(str(row["id"]), registered, _v2_error)
     response.status_code = 200 if replayed else 201
     return _v2_public(_schemas.TrailDecisionResponseV2, {"ok": True, "decision": item, "replayed": replayed})
 
@@ -789,19 +816,56 @@ def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
                       {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
 
 
+def _insights_request(request: Request, params: tuple[str, ...], parse: Callable[[Any, int], Any],
+                      build: Callable[[Any, int], Any]) -> tuple[Any, Any]:
+    """``(parsed query, payload)`` of one Insights read: a strict query, then ``build`` over the store; a bad query,
+    unknown repository or unserved selection is a ``422``, a stale snapshot ``409``, an unknown contributor ``404``."""
+    insights = _projection_insights
+    query = _v2_query(request, params)
+    now_ms = int(time.time() * 1000)
+    try:
+        parsed = parse(query, now_ms)
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    try:
+        return parsed, _v2_store(lambda: build(parsed, now_ms))
+    except insights.UnknownRepoError:
+        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
+    except (insights.InvalidSelectionError, insights.InvalidDetailError) as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    except insights.StaleSnapshotError:
+        raise _v2_error(409, "stale_snapshot", "The snapshot is stale: re-fetch the summary.") from None
+    except insights.NotFoundError:
+        raise _v2_error(404, "not_found", "No such contributor in this selection.") from None
+
+
 @router.get("/v2/insights")
 def v2_insights(request: Request):
-    """Daily bucket series, the KPI tiles folded from it and phase durations for ``range=7d|30d|all`` (default
-    ``30d``), optionally only the workstreams of one registered ``repo`` slug."""
-    query = _v2_query(request, ("range", "repo"))
-    range_key = query.get("range", _projection_insights.DEFAULT_RANGE)
-    if range_key not in _projection_insights.RANGES:
-        raise _v2_error(422, "invalid_request", f"range must be one of {', '.join(_projection_insights.RANGES)}.")
-    try:
-        payload = _v2_store(lambda: _projection_insights.insights(range_key, query.get("repo"), int(time.time() * 1000)))
-    except _projection_insights.UnknownRepoError:
-        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
-    return _v2_public(_schemas.InsightsResponse, payload)
+    """Bucket series, the KPI tiles folded from it and phase durations for ``range=24h|7d|30d|all`` (default
+    ``30d``; ``24h`` hourly, optionally the UTC ``day=YYYY-MM-DD``), optionally only the workstreams of one registered
+    ``repo`` slug. ``performance=1`` adds the worker and Mechanical Verification ``performance`` series, narrowed by
+    the optional worker ``phase`` / ``route`` choices; without it the legacy shape is unchanged."""
+    insights = _projection_insights
+    parsed, payload = _insights_request(request, insights.QUERY_PARAMS, insights.parse_query, lambda q, now_ms: (
+        insights.insights(q.range_key, q.repo, now_ms, query=q)))
+    model = _schemas.InsightsPerformanceResponse if parsed.performance else _schemas.InsightsResponse
+    return _v2_public(model, payload)
+
+
+@router.get("/v2/insights/detail")
+def v2_insights_detail(request: Request):
+    """One point of a ``performance`` series (statistics, breakdowns, a ``cursor`` page of contributors) or one
+    contributor (``key``) of the ``snapshot`` scope served by ``GET /v2/insights?performance=1``."""
+    insights = _projection_insights
+    parsed, payload = _insights_request(request, insights.DETAIL_PARAMS, insights.parse_detail_query, insights.detail)
+    model = _schemas.InsightsContributorResponse if parsed.key is not None else _schemas.InsightsDetailResponse
+    return _v2_public(model, payload)
+
+
+def _v2_openapi(model: Any) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI ``responses`` of a `/v2` read: ``model`` on 200 and the `V2Error` envelope (documentation only: the
+    route still validates its own body through `_v2_public`)."""
+    return {200: {"model": model}, **{code: {"model": _schemas.V2Error} for code in (404, 422, 503)}}
 
 
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -810,33 +874,47 @@ def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any
     return _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"]), refs
 
 
-@router.get("/v2/workstreams")
+@router.get("/v2/workstreams", responses=_v2_openapi(_schemas.WorkstreamListResponse))
 def v2_workstreams(request: Request):
     """Keyset page of workstream summaries (no cards, no rounds): ``scope=global|session`` (+ ``session_id``),
     ``limit`` 1..200, ``before`` cursor, ``status`` (5-state) and ``repo`` (registered slug) filters; with
-    ``scope=global``, ``focus_session`` marks each summary ``in_session``."""
+    ``scope=global``, ``focus_session`` marks each summary ``in_session``. Each serves ``paused`` (``null``: unknown);
+    a paused one shows ``Paused`` as its status label."""
     query = _v2_query(request, _projection_workstreams.LIST_PARAMS)
     registry = _v2_registry()
     try:
         parsed = _projection_workstreams.parse_list_query(query, registry)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id,
-                                                                focus_session=parsed.focus_session))
+    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id, focus_session=parsed.focus_session,
+                                                                unreadable_trail_absent=True))
     roots = _projection_workstreams.host_roots(registry)
 
-    def page() -> dict[str, Any]:
+    def rows() -> dict[str, Any]:
         summaries = []
         for view in read.views:
             detail, refs = _v2_attention_view(view, roots)
             member = None if read.focus is None else detail["workstream"] in read.focus.names
             summaries.append(_projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member))
-        return _v2_public(_schemas.WorkstreamListResponse, _projection_workstreams.page_summaries(summaries, parsed))
+        return _projection_workstreams.page_summaries(summaries, parsed)
+
+    # Equal view versions name the very same memoized views: one page build serves them all.
+    unpaused = rows() if read.focus is not None else \
+        _projection_memo.get_or_compute(("v2_workstreams_rows", parsed, roots), read.versions, rows)
+    # Read per request for the page's rows only, outside every memo: the pause state follows store health, which no
+    # view version keys.
+    paused = _orchestrator.listed_paused([s["workstream"] for s in unpaused["workstreams"]])
+
+    def page() -> dict[str, Any]:
+        listed = [_projection_workstream_pause.with_pause(s, paused.get(s["workstream"])) for s in unpaused["workstreams"]]
+        return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed})
 
     if read.focus is not None:
         return page()
-    # Equal view versions name the very same memoized views: one page build (and body) serves them all.
-    return JSONResponse(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots), read.versions, page))
+    # Equal view versions and pause states name the very same page: one rendered body serves them all.
+    return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
+                                                    read.versions, lambda: JSONResponse(page()).body),
+                    media_type="application/json")
 
 
 @router.get("/v2/inbox")
@@ -854,27 +932,113 @@ def v2_inbox(request: Request):
 
 
 def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) -> dict[str, Any]:
-    """The global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or chat-session inbox
-    from one global `workstreams.load_scope` read (memoized views, running counts, workstream-less replies and every
-    audit finding, all from one `trail.db` snapshot; a session is its focus) and the harness snapshot.
+    return _inbox_read(session_id, focus_session)[1]
+
+
+def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) -> tuple[Any, dict[str, Any]]:
+    """``(read, inbox)``: the global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or
+    chat-session inbox from one global `workstreams.load_scope` read (memoized views, running counts, workstream-less
+    replies and every audit finding, all from one `trail.db` snapshot; a session is its focus) and the harness snapshot.
     `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
     `repos.json` is unreadable or corrupt."""
     read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
     roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
-    return _projection_inbox.scope_inbox(read, session_id is not None, _projection_repos.load_repos(), roots)
+    repos_version, repos = _projection_repos.load_repos_versioned()
+    try:
+        rest = None if session_id is not None or read.focus is not None else \
+            json.dumps([read.flagged, read.running_count, read.loose_replies], sort_keys=True)
+    except (TypeError, ValueError):
+        rest = None
+    if rest is None:
+        return read, _projection_inbox.scope_inbox(read, session_id is not None, repos, roots)
+    # Equal view versions, open audit rows, running count, loose replies and repos version are every input of the
+    # pure `scope_inbox`: one global build serves them all (callers never mutate the shared body).
+    return read, _projection_memo.get_or_compute(("v2_inbox_global", roots), (read.versions, rest, repos_version),
+                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots))
 
 
-@router.get("/v2/workstreams/{workstream}")
+@router.get("/v2/inbox/{item_id}")
+def v2_inbox_item(item_id: str, request: Request):
+    """One served inbox item plus its full worker message (with ``truncated`` / ``withheld_lines``), the bound
+    request's attempts and evidence, the card's runs, the current block's comments, earlier blocks and ``meta``,
+    read on demand (never by `GET /v2/inbox`). ``prior`` is a page of the newest 20 earlier blocks with
+    ``prior_total`` and ``prior_next``; ``?prior_before=<prior_next>`` serves the next older page. Each served block has
+    its newest 20 decisions, ``decisions_total`` and ``decisions_next``; ``?decisions_before=<decisions_next>`` (with
+    the same ``prior_before``) pages that block to older ones. ``404`` for an unknown or closed item, ``422`` for a
+    malformed id, an unknown query parameter or a cursor off a current page boundary, ``503`` when a store is
+    unreadable."""
+    query = _v2_query(request, ("decisions_before", "prior_before"))
+    before, after = query.get("decisions_before"), query.get("prior_before")
+    if not _projection_inbox.is_item_id(item_id):
+        raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
+    registry = _v2_store(_projection_repos.read_registry)
+    roots = _projection_workstreams.host_roots(registry)
+    try:
+        if before is not None:
+            _projection_interventions.decode_decisions_cursor(before)
+        if after is not None:
+            _projection_interventions.decode_prior_cursor(after)
+        body = _v2_store(lambda: _projection_intervention_reads.load_detail(
+            item_id, lambda: _load_inbox(None)["items"], registry, roots, before, after))
+    except _projection_interventions.CursorError as exc:
+        raise _v2_error(422, "invalid_request", f"{exc}.") from None
+    if body is None:
+        raise _v2_error(404, "not_found", "No open inbox item has that id.")
+    return _v2_public(_schemas.InterventionDetailResponse, body)
+
+
+@router.post("/v2/inbox/{item_id}/recheck")
+def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_json_body)):
+    """Re-check the condition a guard reported on one ``blocker`` item: a read-only ``git status`` of each reported
+    checkout of its registered Repository, then one ``blocker_recheck`` Trail row; nothing else changes (no unblock,
+    resume, edit or clean). Within 10 s of the last re-check of the same report it returns that one with
+    ``throttled: true`` and writes nothing; concurrent calls write at most one row. ``{ok, check, checked_ms,
+    throttled}``; ``403`` worker context, ``404`` unknown or closed item, ``409 not_recheckable``, ``422`` malformed
+    id or any body key but ``confirmed``, ``503`` unreadable store."""
+    _v2_query(request, ())
+    if not _projection_inbox.is_item_id(item_id):
+        raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
+    registry = _v2_store(_projection_repos.read_registry)
+
+    def load_item(wanted: str) -> Optional[dict[str, Any]]:
+        return next((i for i in _load_inbox(None)["items"] if i.get("id") == wanted), None)
+
+    try:
+        with _as_v2_error():
+            body = _v2_store(lambda: _control_actions.recheck_blocker(item_id, payload, load_item, registry))
+    except _control_actions.RecheckRefused as exc:
+        raise _v2_error(exc.status, exc.code, exc.message) from None
+    return _v2_public(_schemas.InterventionRecheckResponse, body)
+
+
+@router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{
+    code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}},
+    dependencies=[Depends(lambda: _v2_writes.refuse_retry_worker(_v2_error))])  # 403 before the body is read
+def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)):
+    """The owner's one Retry-limit decision (`v2_writes.retry_decision`, actor ``human``): ``201``; ``403`` worker
+    (checked first), ``409`` decided, ``422`` malformed / unconfirmed / refused, ``503``; refusals write nothing."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        body = _v2_writes.retry_decision(payload, _v2_error)
+    model = _schemas.RetryDecisionResponseV2.model_validate(_validation.scrub_public(body))
+    return model.model_dump(mode="json", exclude_unset=True)
+
+
+@router.get("/v2/workstreams/{workstream}", responses=_v2_openapi(_schemas.WorkstreamDetailResponse))
 def v2_workstream_detail(workstream: str, request: Request):
     """One workstream's summary fields plus every unit's stage flow, checks, Merge Gate, rounds, panel, countersign
-    and `ActionV2` list, its arenas and design actions; ``404`` when it has no live card."""
+    and `ActionV2` list, its arenas and design actions, ``paused`` and the ``pause`` summary (``null`` unless paused);
+    ``404`` when it has no live card."""
     _v2_query(request, ())
     try:
         _validators.validate_workstream_slug(workstream)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
+    found = _v2_store(lambda: _projection_workstreams.load_scope(only=workstream, unreadable_trail_absent=True).views)
     if not found:
         raise _v2_error(404, "not_found", "No live workstream with that name.")
     roots = _projection_workstreams.host_roots(_v2_registry())
-    return _v2_public(_schemas.WorkstreamDetailResponse, _v2_attention_view(found[0], roots)[0])
+    detail = _v2_attention_view(found[0], roots)[0]
+    pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
+    return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
+        detail, pause.get("paused"), _control_actions.served_pause(pause.get("pause"))))

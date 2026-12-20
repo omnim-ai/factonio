@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
+from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -89,6 +89,7 @@ def _snapshot(home: Path) -> dict[str, bytes]:
 # --- ActionV2 builders (pure) ---------------------------------------------------------------------------------
 
 SHA = "a" * 40
+ITEM = "reply_blocked-0123456789abcdef"
 
 
 def _all_actions(**disabled: Any) -> list[dict[str, Any]]:
@@ -105,6 +106,9 @@ def _all_actions(**disabled: Any) -> list[dict[str, Any]]:
         actions.add_evidence_action(supersedes_id="d_9", phase="build", **disabled),
         actions.refresh_gate_action(slug="acme", change_id=7, expected_head_sha=SHA, workstream="ws-a", **disabled),
         actions.recheck_panel_action(panel_id="vp_0123abcdef", workstream="ws-a", **disabled),
+        actions.countersign_specialists_action(repo="acme", change_id=7, expected_head_sha=SHA,
+                                               specialist_reviewer_ids=["sdk"], policy_revision="e" * 64,
+                                               base_branch="main", **disabled),
     ]
 
 
@@ -116,8 +120,12 @@ class TestActions(unittest.TestCase):
                    "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS,
                    "/v2/trail/decisions": api._V2_DECISION_FIELDS,
                    "/repos/acme/harness/approve": ("confirmed", "expected_digest", "revoke"),
-                   "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS}
-        built = _all_actions()
+                   "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS,
+                   f"/v2/inbox/{ITEM}/recheck": actions.RECHECK_BLOCKER_BODY,
+                   "/retry-decision": api._v2_writes.RETRY_DECISION_FIELDS}
+        built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM), actions.record_retry_decision_action(
+            repo="acme", workstream="ws-a", unit=None, assessment_card_id="t_as", expected_run_id=4, choice="complete_fix",
+            label="L", consequence="C")]
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
         for act in built:
             with self.subTest(kind=act["kind"]):
@@ -125,7 +133,7 @@ class TestActions(unittest.TestCase):
                 self.assertEqual((act["enabled"], act["disabled_reason"], act["method"]), (True, None, "POST"))
                 self.assertIn(act["confirmation"], actions.CONFIRMATIONS)
                 path = act["endpoint"].replace("/repos/acme/", "/repos/{slug}/").replace(
-                    "/changes/acme/7/", "/changes/{slug}/{change_id}/")
+                    "/changes/acme/7/", "/changes/{slug}/{change_id}/").replace(ITEM, "{item_id}")
                 self.assertIn(("POST", path), routes)
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
@@ -133,7 +141,7 @@ class TestActions(unittest.TestCase):
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
-                         [False, False, True, True, True, True, False, False, True, False, False])
+                         [False, False, True, True, True, True, False, False, True, False, False, True, False, False])
         self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions"})
         for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
                                   ("/land-change", False), ("/publish-change", False), ("/trail/decisions/x", False),
@@ -158,8 +166,13 @@ class TestActions(unittest.TestCase):
                           "Refresh gate"))
         self.assertEqual((built[10]["endpoint"], built[10]["pins"], built[10]["confirmation"], built[10]["label"]),
                          ("/panels/evaluate", {"panel_id": "vp_0123abcdef", "workstream": "ws-a"}, "none",
-                          "Re-check panel"))
+                          "Re-evaluate panel"))
         self.assertEqual(api.PANEL_ID_RE, actions.PANEL_ID_RE)
+        self.assertEqual((built[12]["pins"], built[12]["confirmation"], built[12]["label"], built[12]["inputs"]),
+                         ({}, "none", "Check again", []))
+        for bad in ("reply_blocked-" + "A" * 16, "x", "../reply_blocked-" + "a" * 16, None):
+            with self.assertRaisesRegex(ValueError, "inbox item id"):
+                actions.recheck_blocker_action(item_id=bad)  # type: ignore[arg-type]
 
     def test_disabled_actions_carry_a_reason_and_bad_facts_fail(self):
         for act in _all_actions(disabled_reason="Retry 2 of 4 is running"):
@@ -303,18 +316,22 @@ class TestV2Schemas(unittest.TestCase):
 
         s = _schemas()
         unit = {"key": "pr:1", "title": "U", "state": "queued", "spine": ["pending"] * 4, "badge": "Queued", "tone": None,
-                "change": None, "featured_stage": "build", "status_line": "Queued", "active_seconds": 0,
-                "live_anchors_ms": [], "need": {"item_id": "land_change-0", "kind": "land_change"}}
+                "change": None, "featured_stage": "build", "merge_state": "not_started", "activity": "queued",
+                "status_line": "Queued", "active_seconds": 0, "live_anchors_ms": [],
+                "need": {"item_id": "land_change-0", "kind": "land_change"}}
         s.UnitSummaryV2.model_validate(unit)
-        for bad in ({"status_line": ""}, {"status_line": " "}, {"status_line": "x" * 81}, {"status_line": "a\x00b"},
+        for bad in ({"merge_state": "ready_to_land"}, {"activity": "idle"}, {"badge": "Passed"}, {"status_line": ""}, {"status_line": " "}, {"status_line": "x" * 81}, {"status_line": "a\x00b"},
                     {"active_seconds": -1}, {"active_seconds": 1.5}, {"live_anchors_ms": [2, 1]},
+                    {"active_seconds": None, "live_anchors_ms": [1]},
                     {"need": {"item_id": " ", "kind": "land_change"}}, {"need": {"item_id": "x", "kind": "nope"}}):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 s.UnitSummaryV2.model_validate({**unit, **bad})
         active = {"phase": "define", "label": "Define", "vendor": None, "model_short": None, "active_seconds": 0,
                   "anchor_epoch_ms": None}
         s.FramingActiveV2.model_validate(active)
-        for bad in ({"active_seconds": -1}, {"phase": "build"}, {"active_seconds": None}):
+        s.FramingActiveV2.model_validate({**active, "active_seconds": None})  # no recorded attempt: no clock
+        s.UnitSummaryV2.model_validate({**unit, "active_seconds": None})
+        for bad in ({"active_seconds": -1}, {"phase": "build"}, {"active_seconds": 1.5}, {"active_seconds": "0"}):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 s.FramingActiveV2.model_validate({**active, **bad})
         summary = {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
@@ -579,7 +596,7 @@ class TestWatermark(unittest.TestCase):
             self.assertGreater(m1.k, 0)
             _event(home, "t_1", "heartbeat")
             self.assertEqual(watermark.read_watermark(), m1)
-            _decide(client)
+            _decide(client, "ws-other")  # a Workstream with history: never one whose Cards have none (ws-a)
             m2 = watermark.read_watermark()
             self.assertEqual((m2.k, m2.t, m2.f), (m1.k, 1, m1.f))
             data = home / "plugin-data" / "factonio"
@@ -598,10 +615,10 @@ class TestWatermark(unittest.TestCase):
     def test_workstream_versions(self):
         with isolated_hermes_home() as home:
             _, client = _client()
+            _decide(client, "ws-b")  # its history first: a note never stands in for a lost one
             _card(home, "t_1", "ws-a")
             _card(home, "t_2", "ws-b")
             _event(home, "t_1", "heartbeat")
-            _decide(client, "ws-b")
             with watermark.open_kanban() as kconn, watermark.open_trail() as tconn:
                 both = {"until_k": 99, "until_t": 99}
                 self.assertEqual(watermark.workstream_versions(kconn, ["ws-a", "ws-b", "ws-z", "ws-a"], **both),
@@ -679,7 +696,7 @@ class TestWatermark(unittest.TestCase):
             with self.assertRaises(watermark.StoreUnavailableError) as ctx:
                 watermark.read_watermark()
             self.assertNotIn(str(home), str(ctx.exception))
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(fresh=True) as home:
             (home / "plugin-data" / "factonio" / "trail.db").mkdir(parents=True)
             with self.assertRaises(watermark.StoreUnavailableError):
                 watermark.read_watermark()
@@ -893,6 +910,8 @@ class TestV2Routes(unittest.TestCase):
                     path = home / "kanban.db" if store == "kanban" else home / "plugin-data/factonio/trail.db"
                     for suffix in ("", "-wal", "-shm"):
                         Path(f"{path}{suffix}").unlink(missing_ok=True)
+                    if store == "trail":
+                        init_trail_store()  # Trail writers never recreate a lost store
                     self._rows(store, home, client, "new", new_rows)
                     current = self._get(client, "/v2/events").json()["cursor"]
                     self.assertNotEqual(current, old)
@@ -911,11 +930,11 @@ class TestV2Routes(unittest.TestCase):
         with isolated_hermes_home() as home:
             _, client = _client()
             with _kanban(home):
-                pass  # an existing, empty kanban.db (k == 0); trail.db does not exist yet
+                pass  # existing, empty kanban.db and trail.db (k == 0)
             cursor = self._get(client, "/v2/events").json()["cursor"]
             for i in (1, 2, 3):
+                _decide(client, f"ws-{i}")  # its history first: a note never stands in for a lost one
                 _card(home, f"t_{i}", f"ws-{i}")
-                _decide(client, f"ws-{i}")
                 res = self._get(client, "/v2/events", params={"since": cursor},
                                 headers={"If-None-Match": f'"{cursor}"'})
                 body = res.json()
@@ -949,8 +968,8 @@ class TestV2Routes(unittest.TestCase):
     def test_v2_gets_write_nothing_spawn_nothing_and_kick_nothing(self):
         with isolated_hermes_home() as home:
             api, client = _client()
-            _card(home, "t_1", "ws-a")
             _decide(client)
+            _card(home, "t_1", "ws-a")
             data = home / "plugin-data" / "factonio"
             (data / "pr-gates").mkdir(parents=True, exist_ok=True)
             (data / "pr-gates" / "acme__1.json").write_text("{}", encoding="utf-8")

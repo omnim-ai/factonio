@@ -17,10 +17,17 @@ export const TAB_ALIASES: Readonly<Record<string, PageTab>> = {
 
 /** Inspector steps: Define and Design, then the four unit stages (an old `stage=framing` reads as absent). */
 export const INSPECTOR_STAGES = ['define', 'design', 'build', 'mechanical_verification', 'ai_verification', 'merge_gate'] as const
+/** The optional `Retry assessment` step (a served `retry_limit`): routable, never one of the four spine stages. */
+export const RETRY_STAGE = 'retry_limit'
+/** The inbox kind of the owner's Retry-limit decision, decided only in the Inspector's owner action block. */
+export const RETRY_KIND = 'retry_limit_decision'
+const ROUTED_STAGES = [...INSPECTOR_STAGES, RETRY_STAGE] as const
 export const LEDGER_PRESETS = ['mine', 'human', 'merges', 'overrides', 'flagged', 'all'] as const
 export const LEDGER_REPO_SCOPES = ['all', 'registered', 'other'] as const
-export const INSIGHT_RANGES = ['7d', '30d', 'all'] as const
+export const INSIGHT_RANGES = ['24h', '7d', '30d', 'all'] as const
 export const REPO_SECTIONS = ['list', 'policy'] as const
+/** `Work` sections an Inspector link can scroll to and focus once its unit mounts. */
+export const INSPECTOR_SECTIONS = ['specialist_reviews'] as const
 
 /** Every documented `/factonio` query parameter, in the order `pageHref` writes them. */
 export const ROUTE_PARAMS = [
@@ -60,7 +67,7 @@ export function readRoute() {
     status: p('status'),
     ws: p('ws'),
     unit: p('unit'),
-    stage: oneOf(INSPECTOR_STAGES, p('stage')),
+    stage: oneOf(ROUTED_STAGES, p('stage')),
     preset: oneOf(LEDGER_PRESETS, p('preset')),
     q: p('q'),
     repo: p('repo'),
@@ -68,7 +75,7 @@ export function readRoute() {
     since: p('since'),
     until: p('until'),
     range: oneOf(INSIGHT_RANGES, p('range')),
-    section: oneOf(REPO_SECTIONS, p('section')),
+    section: oneOf([...REPO_SECTIONS, ...INSPECTOR_SECTIONS], p('section')),
     harness: p('harness') === '1',
   }
 }
@@ -96,6 +103,9 @@ export const navigatePage = (params: RouteParams): void => host.navigate(pageHre
 /** The Inspector in `Work` on a workstream (and its unit and stage, when given). */
 export const inspectorHref = (ws: string, unit?: string | null, stage?: string | null): string => pageHref({ tab: 'work', ws, unit, stage })
 
+/** A unit's `Specialist reviews` section in the Inspector (scrolled to and focused once it mounts). */
+export const specialistsHref = (ws: string, unit: string): string => pageHref({ tab: 'work', ws, unit, section: 'specialist_reviews' })
+
 /** One gate selected in `Work`. */
 export const gateHref = (itemId: string): string => pageHref({ tab: 'work', item: itemId })
 
@@ -104,13 +114,13 @@ export const gateHref = (itemId: string): string => pageHref({ tab: 'work', item
  * `approve_harness` the repo's harness drawer, `audit_finding` the flagged Ledger; anything else its gate in `Work`.
  */
 export function inboxItemHref(item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo'>): string {
-  if (item.workstream) return inspectorHref(item.workstream, item.unit_key)
+  if (item.workstream) return inspectorHref(item.workstream, item.unit_key, item.kind === RETRY_KIND ? RETRY_STAGE : null)
   if (item.kind === 'approve_harness' && item.repo) return pageHref({ tab: 'settings', repo: item.repo, harness: '1' })
   if (item.kind === 'audit_finding') return pageHref({ tab: 'ledger', preset: 'flagged' })
   return gateHref(item.id)
 }
 
 /** The link rule: an item that needs you, or a maintenance item, opens its gate in `Work` (where its actions live);
- * a being-handled item opens where you watch it. */
+ * a being-handled item opens where you watch it; a Retry-limit decision opens its Unit's Inspector, where it is made. */
 export const itemHref = (item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo'> & LaneItem): string =>
-  (laneOf(item) === 'handled' ? inboxItemHref(item) : gateHref(item.id))
+  (laneOf(item) === 'handled' || item.kind === RETRY_KIND ? inboxItemHref(item) : gateHref(item.id))

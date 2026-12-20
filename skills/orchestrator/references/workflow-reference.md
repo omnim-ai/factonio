@@ -12,7 +12,7 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 
 ## Repository settings (§1)
 
-- `factonio_update_repo(repo, ...)` edits only the agent-editable fields: `merge_method`, max Retries (`max_retries`), default branch, and `design_provider`.
+- `factonio_update_repo(repo, ...)` edits only the agent-editable fields: `merge_method`, max Retries (`max_retries`), default branch, and `design_provider`. Pass only the changed fields; never re-add a Repository to change a setting.
 - **Owner-only fields:** `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor`, and `design_approval` are not in the `factonio_add_repo` / `factonio_update_repo` schemas and are refused (even `null`) by both tools and by `hermes factonio add|update` inside the `factonio` worker profile. Ask the owner to run `hermes factonio update <repo> --merge-policy ask --publish-policy ask ...` or edit them on the Dashboard (`PATCH /repos/{slug}`).
 - An omitted `publish_policy` / `merge_policy` inherits `default_publish_policy` / `default_merge_policy` (both default `ask`); a Repository that already persists `auto` keeps it. An explicit null, empty, or invalid `publish_policy` is refused.
 - `merge_method` (`squash` | `merge` | `rebase`) is the landing strategy on every forge (`gh pr merge`, the GitLab MR merge API, or a local git merge; `fast-forward` is a one-off `land-change --method` for `local` only); `null` or `"inherit"` clears it back to `default_merge_method` (default `squash`). `""`, `"default"` or an unknown value is refused, and an invalid stored or global method makes `factonio_land_change` refuse before any forge call.
@@ -82,9 +82,17 @@ When `factonio_bootstrap_verify(action="audit")` or `harness audit` reports `sta
 3. Report model drift separately from product bugs; a `bug_candidate` is a product bug only after live replay against real code (route it to a Build Retry).
 4. Advance `sync_commit` only after the model check, re-proof, and trace validation pass.
 
-### Retry spiral breaker (§4.8)
+### Retry limit (§4.7)
 
-Trigger Attack the Premise on round 3 when the same gate failed rounds 1 and 2 **or** 2 consecutive rejections landed in the same module/subsystem. The round-3 Card asks the Build worker to (a) state and probe the shared assumption and (b) fix the whole defect class across sibling inputs and code paths. If the probe points outside the Unit (base defect, wrong Specification), escalate with the evidence instead of spawning round 4.
+- Every Retry Build Card carries the generated `## Findings Ledger`; never summarise findings by hand.
+- Non-code findings (`scenario`, `verification`) never get a Build Retry: with no open `code` finding, `factonio_spawn_build` is refused. They go to a scenario fix (a Define amendment) or a verification fix. A non-code finding that a later Verdict of its lane reports `open` again (`F@C`) refuses Verify until `factonio_log_decision(decision="verification_fix", evidence={"unit": ..., "resolves": ["<F>@<C>"], "fix": "<what changed>"})` names that exact token (omit `unit` for the implicit Unit).
+- At the Repository's `max_retries`, `factonio_spawn_build` creates no Build and returns `retry_limit` with `awaiting`:
+  - `verify`: finish verifying the newest Build first.
+  - `assessment`: one read-only `[assess]` Card (`factonio:assess`) is deciding one outcome (`complete_fix`, `different_approach`, `spec_conflict`, `verification_problem`).
+  - `owner_decision`: ask the owner once with the assessment's `recommendation`; the owner records the choice (the Desktop Inbox, through the dashboard's `POST /retry-decision`, `hermes factonio retry-decision`, or `factonio_record_retry_decision` with a one-shot human approval). Nothing proceeds on silence. A Desktop Inbox choice may wake this session with a `[Factonio] The owner recorded Retry-limit decision ...` message (or the owner says "continue"): check that decision and the work already started, respect pause and every other gate, then resume only its action: the one Build of `complete_fix` (`factonio_spawn_build` once), the amendment Card stamped `- Amendment for decision:` for `different_approach` / `spec_conflict`, or a verification fix and no Build for `verification_problem`.
+  - `amendment`: a `different_approach` / `spec_conflict` decision waits for a `done` amendment Card stamped with it.
+  - `none`: `verification_problem`: fix the verification, not the code.
+- Builds spawned under a decision are stamped with it: `complete_fix` allows exactly one (with a `## Fix Inventory`); an amended approach gets a fresh `max_retries` budget over its stamped Builds (dispatcher re-runs spend it, interruptions do not). `complete_fix` needs the assessment's full inventory, whatever outcome it recommended.
 
 ### Mechanical Checks for Behavior Check (§4.3)
 
@@ -147,6 +155,8 @@ The full step-by-step wording behind the condensed `SKILL.md` sections (§1-§5,
 
 #### 1. Intake and Clarification
 
+Not for quick local edits: make those directly, without a Workstream.
+
 1. Confirm the Repository is registered with `factonio_status` (else `factonio_add_repo`).
 2. Ask at most one concise batch of clarifying questions when scope or acceptance criteria are genuinely ambiguous.
    - **"No is an acceptable answer":** when a request is unsafe, already solved, contradicted by prior decisions, or not worth its cost, push back with evidence and a recommended alternative instead of starting a Workstream.
@@ -190,11 +200,11 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
    - **Formal upkeep:** when `audit` reports `stale_formal_specs` (covered files changed since `sync_commit`), spawn a `factonio:verify-formal` upkeep pass (4-way drift loop) before trusting that formal spec as a gate.
    - **Earned fast path:** derived automatically from the passing Mechanical Verification receipt (pure-core PRs may still pass `run-mechanical-checks` evidence as `fast_path`); `evaluate_verification_fast_path` grants Diff `fast_path` only if every prerequisite holds; Mechanical Checks always run, only a clean pass with zero Holdouts skips Behavior Check, doubt escalates (keys: reference).
 4. **High-Rigor Verification Panel (opt-in):** pass `rigor: "high"` (or set `default_rigor: high`) for security, migrations, money movement, or public APIs. It **fails closed** unless `verify_panel` spans >= 2 distinct vendor families (one Diff + Behavior Check pair per model, one `panel_id`). Read `factonio_evaluate_panel(panel_id=...)`: only `consensus: pass` (`merge_allowed: true`) counts; `reject` routes `findings` to a Retry; `inconclusive` or `pending` blocks the merge. When `has_disagreement` is true, quote `disagreement_summary` to the user.
-5. On `verdict: reject`: within the Repository's `max_retries` (default `3`), spawn a Retry with the concrete findings (Behavior Check findings as observable symptoms only, never `holdout/` text); over budget, escalate to the user.
+5. On `verdict: reject`: spawn a Retry; its Card carries the generated findings ledger (Behavior Check findings as observable symptoms only, never `holdout/` text). At the Repository's `max_retries` (default `3`) follow the Retry limit flow (§4.7).
    - **Specialist reviewers:** a required specialist `reject` (a `specialist_cards` Card) feeds a bounded Retry like a Code Check `reject`; advisory results never do. Present a `specialist_review` refusal to the owner; never countersign it (Merge Gate step 1).
 6. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge exactly like a missing Verdict. Fix the gap in `disclosed_limits` and re-verify, or present the limits and wait for an explicit decision. Never round it up to `pass`.
 7. **Fresh worker by default:** spawn every Retry as a new Card carrying the findings; reuse a Session only for a purely mechanical fix.
-8. **Attack the Premise on Retry 3:** when round 3 targets the same gate that failed rounds 1 and 2, or follows 2 consecutive rejections in the same module/subsystem (subsystem spiral), the Card must tell the Build worker to write down and directly test the shared assumption and to sweep the whole defect class first (`factonio:build` §3c). If it still fails, escalate with the probe evidence.
+8. **Retry limit:** at `max_retries` no Build is spawned: one assessment Card, one owner question with its recommendation, the owner's recorded `retry_limit_decision`, and nothing on silence (§4.7).
 9. **Smart Retry re-Verify (`rigor: "high"`):** after a Retry on a panel-verified PR, pick the cheapest tier that still proves the new head and log it with `factonio_log_decision` (old/new `head_sha`, patch-ids, diff stat, tier):
    1. **Identical `git patch-id --stable`** (each diff against its merge-base with `origin/<base_branch>`): carry the panel Verdict over.
    2. **Minor non-behavioral fix or mechanical conflict resolution** (typo, comment, rename, logic-free conflict): spawn a single cross-vendor re-check (one Diff + Behavior Check pair, vendor other than Build's).
@@ -209,6 +219,13 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 4. When local Verify passes, present a Human Handoff (Ketchup) with `pr_title`, `pr_body`, verified `head_sha`, diff stat, and Verdicts; ask `publish` or `hold`.
 5. Only after explicit user approval, call `factonio_publish_change(repo, branch, expected_head_sha=<verified head_sha>, title=<pr_title>, body=<pr_body>, base_branch=<base_branch>)`; it fails closed on HEAD drift. Never publish on silence, implied consent, or an unverified SHA.
 6. Afterwards the normal flow resumes: CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).
+7. **Merge Gate criteria (`forge_checks`, `forge_review`):** Define declares each criterion that needs a published Change under `### Merge Gate criteria`. Behavior Check records it in `deferred_criteria` and still returns `pass`, and every land path refuses until the forge evidence exists at the exact head. Local Verify can never observe forge CI or review, so:
+   - A deferral is by rule: never add a `run_hint` or re-run Verify to make it pass.
+   - `forge_checks` enforces only the aggregate (at least one check SUCCESS, none failed or pending). A specific named check or workflow is the forge's required-check / branch-protection configuration; no deferral enforces it.
+   - A deferral-only `inconclusive` whose `disclosed_limits` list `named forge check: <criterion> - aggregate forge_checks only; named-check enforcement belongs to branch protection` means the contract names a check. Amend the acceptance contract: move that requirement to an owner note (ask the Repository owner to make that check required in branch protection) and declare the aggregate `forge_checks` criterion under `### Merge Gate criteria`, then re-verify the same SHA. The newer `pass` deferring `forge_checks` supersedes the earlier card, and the land gate still enforces the aggregate.
+   - A Behavior Check `inconclusive` with `inconclusive_cause: "deferred_criteria"` (deferral-only) means Define missed a declaration. Amend the acceptance contract (`spec.md` and `acceptance.md`) to declare the criterion, then re-verify the same SHA. The newer passing card supersedes the old one at that SHA only when it defers every kind the old one did.
+   - Never archive a `reject` or `inconclusive` Verify card to unblock publishing: archiving hides the evidence the gate decides on. Amend the acceptance contract and re-verify instead; any other `inconclusive` still needs its `disclosed_limits` fixed.
+   - Duplicate Verify rounds at the same head: archive the older round's Cards, never the newer's. The gate judges the newest recorded round and refuses it while archived; it never falls back to an older pass.
 
 #### 5. Merge Gate
 
@@ -233,12 +250,15 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 6. Follow `merge_policy` (default `ask`): `auto` calls `factonio_land_change(repo, change_id, expected_head_sha=...)` only when both Verdicts pass (omit `method` so the Repository's `merge_method` applies); `ask` presents PR, checks, Verdicts, and `disclosed_limits` and waits for the user.
    - **Code-enforced `ask`:** a `pre_tool_call` hook gates `factonio_land_change` and `factonio_publish_change`. It always blocks inside the `factonio` worker profile. Under `ask` it blocks when `approvals.mode` is `off`, YOLO is on, or no human can answer (cron, single-query, webhook / API sessions); otherwise it asks the user to approve the exact call (Repository, Change id or branch, `head_sha`, method, merge flags, or title, body, base branch, draft and remote). Only a human approval arms a one-shot authorization valid for 10 minutes; a denial, timeout or cancellation arms nothing, and every call prompts afresh (a `session` / `always` answer is never reused). A changed argument or a repeat call is refused before any `git` / `gh` / `glab` call; under `ask`, publish with an inline `body`, not `body_file`.
    - **Owner surfaces:** when the gate blocks, ask the owner to run `hermes factonio land-change <repo> <change_id> --expected-head-sha <sha> [--method M] [--keep-branch] [--allow-patch-continuity] [--allow-stacked-merge] [--fetch]` / `hermes factonio publish-change ...` (both refused in the worker profile), or use the Dashboard `POST /land-change` / `POST /publish-change` (`confirmed: true`).
-7. **Live merge readback:** report merged only when the live Change is merged (GitHub `MERGED` with `mergedAt`, GitLab `merged`, or the local base at the landed commit); report `queued` as queued. Report `local_synced`; never discard local work to sync.
+7. **Land refusals:**
+   - A refusal naming a deferred kind (`forge_checks`, `forge_review`) with pending or unreported evidence means wait for CI to report at least one passing check with none pending or failed, or clear the review state (resolve threads, get the review decision approved, leave draft); never Retry it. A `forge_checks` refusal with a failed check is a real CI failure: route it to a Build Retry as in step 3.3. Never countersign either away.
+   - A refusal naming a missing, unreadable or corrupt `kanban.db` / `trail.db` means restore that store from its backup or fix its permissions. Never recreate it empty to get past the refusal: an empty store erases the Verify evidence the gate decides on, and a tracked Change whose cards are gone still refuses.
+8. **Live merge readback:** report merged only when the live Change is merged (GitHub `MERGED` with `mergedAt`, GitLab `merged`, or the local base at the landed commit); report `queued` as queued. Report `local_synced`; never discard local work to sync.
 
 ### Decision Trail (Show Your Work)
 
 - Factory transitions (`start`, `escape`, `spawn_*`, `verify_panel_consensus`, `publish_change`, `change_gate`, `land_change`, `restack_change`, `close_change`) are recorded automatically in the append-only `trail.db`.
-- Log judgment calls (forks, pivots, Attack the Premise probes, unblocks, merge countersigns) with `factonio_log_decision` (checkable `evidence`; correct via `supersedes_id`). Read back with `hermes factonio trail --workstream <w> --markdown`.
+- Log judgment calls (forks, pivots, verification fixes, unblocks, merge countersigns) with `factonio_log_decision` (checkable `evidence`; correct via `supersedes_id`). Read back with `hermes factonio trail --workstream <w> --markdown`.
 - **Pre-Workstream recall:** `factonio_start` injects a bounded `## Prior Institutional Memory (Recall)` section into Define Cards and returns `recall_count`. For contested or repeated requests, run `hermes factonio trail --recall --repo <repo> --query "<request>"` first.
 - **Pre-handoff trail audit (multi-PR and `rigor: "high"` runs):** before a handoff or final summary, run `hermes factonio trail --audit --workstream <w> --json` (exit `1` means findings), ideally reviewed by a model from a different vendor family. Put every `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` finding in an **Attention** section with decision ids; fix it or say why it stays open.
 

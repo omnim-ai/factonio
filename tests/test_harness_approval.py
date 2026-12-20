@@ -215,13 +215,9 @@ class TestCommandDigest(unittest.TestCase):
         self.assertFalse(evaluate_approval_match(digest, record, required_commands=[["make", "arch"]])[0])
 
 
-# The live schema-v4 dogfood harness digest (its four report hooks included); update it only when `.factonio/`
+# The live schema-v4 dogfood harness digest (including report hooks); update it only when `.factonio/`
 # intentionally changes an auto-executed command or a hook `report`.
-DOGFOOD_DIGEST = "5815b84307cf6f71009c37ae5ba3d6b316733bf032f8c3859c1790009a638c2c"
-# The active cold sidebar journeys hook is the documented example verbatim (`tests/test_journey_dogfood.py` pins
-# live == example); the digest normalizes it to sorted journeys and empty thresholds.
-_COLD_SIDEBAR = json.loads((PLUGIN_ROOT / "docs" / "examples" / "journey-contracts" / "factonio-cold-sidebar.json")
-                           .read_text(encoding="utf-8"))
+DOGFOOD_DIGEST = "8a0039ae672a6b68b79075c9f80ba6773cc8a6b5b4c5e80234448350aabcd8aa"
 # The synthetic report-free `MANIFEST` digest, pinned so report support never moves report-free harnesses.
 REPORT_FREE_MANIFEST_DIGEST = "8a4810bb631642c3287bdd6658cdaea5d282353543b838dc0795582a5cd7b036"
 _SARIF_ZERO_ERRORS = {"max_error_count": 0.0, "max_note_count": None, "max_total_count": None, "max_warning_count": None}
@@ -237,10 +233,6 @@ DOGFOOD_HOOK_REPORTS = [
                 "thresholds": {"max_duration_ms": None, "max_error_spans": 0.0, "max_orphan_spans": 0.0,
                                "max_p95_duration_ms": None, "min_spans": 1.0},
                 "required_attributes": ["factonio.phase", "service.name"]}},
-    {"hook": "journeys-cold-sidebar",
-     "command": "python3 tools/journeys/cold_sidebar_probe.py --scale proposal --out build/factonio/journeys/cold-sidebar.json",
-     "report": {"parser": "journey_perf", "path": "build/factonio/journeys/cold-sidebar.json", "thresholds": {},
-                "journeys": sorted(_COLD_SIDEBAR["report"]["journeys"], key=lambda j: j["id"])}},
 ]
 REPORT = {"parser": "sarif", "path": "out/lint.sarif"}
 
@@ -1101,7 +1093,7 @@ class TestHardenedBoundaries(unittest.TestCase):
 
 
 def _worktree_harness(home: Path) -> tuple[Path, Path]:
-    """``(registered checkout, linked Worktree)``: a registered `acme/svc` with a v3 `node` harness
+    """``(registered checkout, linked Worktree)``: a registered `acme/svc` with a v3 `node` + `python` harness
     (``TURBO_CACHE_DIR`` opted out) whose one setup step drops ``setup-env.json`` (its environment) in the checkout."""
     from factonio.harness import bootstrap_verify_harness
     from factonio.harness.schema import migrate_manifest
@@ -1111,7 +1103,7 @@ def _worktree_harness(home: Path) -> tuple[Path, Path]:
     path = repo / ".factonio" / "harness.json"
     manifest = migrate_manifest(as_v2_manifest(json.loads(path.read_text(encoding="utf-8"))))
     dump = "import json, os; json.dump(dict(os.environ), open('setup-env.json', 'w'))"
-    manifest.update(stack=["node"], cache_env={"TURBO_CACHE_DIR": None},
+    manifest.update(stack=["node", "python"], cache_env={"TURBO_CACHE_DIR": None},
                     setup_steps=[{"cwd": ".", "argv": [sys.executable, "-c", dump]}])
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     _write(repo, ".gitignore", "setup-env.json\n")
@@ -1157,10 +1149,12 @@ class TestWorktreeHydration(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertEqual(set(env), {"ok", "repo", "approval_key", "cache_root", "env", "omitted", "warnings"})
             self.assertEqual((env["approval_key"], env["omitted"], env["warnings"]),
-                             ("repo:acme-svc", {"NPM_CONFIG_CACHE": "slotted", "TURBO_CACHE_DIR": "opt_out"}, []))
+                             ("repo:acme-svc", {"MYPY_CACHE_DIR": "slotted", "NPM_CONFIG_CACHE": "slotted",
+                                                "TURBO_CACHE_DIR": "opt_out"}, []))
             self.assertEqual(env["env"]["COREPACK_HOME"], os.path.join(env["cache_root"], "corepack"))
             self.assertTrue(Path(env["env"]["COREPACK_HOME"]).is_dir())
-            self.assertFalse({"NPM_CONFIG_CACHE", "TURBO_CACHE_DIR"} & set(env["env"]))
+            self.assertFalse({"MYPY_CACHE_DIR", "NPM_CONFIG_CACHE", "TURBO_CACHE_DIR"} & set(env["env"]))
+            self.assertEqual(env["env"]["RUFF_CACHE_DIR"], os.path.join(env["cache_root"], "ruff"))
             code, text, _ = run("harness", "env", str(wt))
             self.assertEqual(text.count("export "), len(env["env"]))
             shown = subprocess.run(["sh", "-c", 'eval "$1"; printf %s "$COREPACK_HOME"', "sh", text],
@@ -1173,6 +1167,8 @@ class TestWorktreeHydration(unittest.TestCase):
             seen = json.loads((wt / "setup-env.json").read_text(encoding="utf-8"))
             self.assertEqual(seen["COREPACK_HOME"], env["env"]["COREPACK_HOME"])
             self.assertEqual(seen["NPM_CONFIG_CACHE"], os.path.join(env["cache_root"], "npm", "slot-0"))
+            self.assertEqual(seen["MYPY_CACHE_DIR"], os.path.join(env["cache_root"], "mypy", "slot-0"))
+            self.assertEqual(seen["RUFF_CACHE_DIR"], env["env"]["RUFF_CACHE_DIR"])
             self.assertNotIn("TURBO_CACHE_DIR", seen)
             self.assertFalse((repo / "setup-env.json").exists())
 
@@ -1454,7 +1450,8 @@ class TestGapWaiverApproval(unittest.TestCase):
 class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
     """`hermes factonio harness approve --accept-journey-loosening` (owner context: `isolated_hermes_home`)."""
 
-    def _repo(self, home: Path) -> tuple[Path, str, str]:
+    def _repo(self, home: Path, companions: tuple[str, ...] = ()) -> tuple[Path, str, str]:
+        """``(repo, base, head)``: ``head`` raises the journey target and also changes each of ``companions``."""
         from tests._mechanical_verify import _register_repo
         from tests.test_journey_receipts import _journey_feature_repo
 
@@ -1463,6 +1460,8 @@ class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
         _git(repo, "checkout", "-q", "-b", "relax")
         path = repo / ".factonio/harness.json"
         path.write_text(path.read_text().replace('"target": 2000', '"target": 2500'))
+        for companion in companions:
+            _write(repo, companion, "pins the relaxed target\n")
         return repo, base, _commit_all(repo, "relax the target")
 
     def _rows(self) -> list[dict[str, Any]]:
@@ -1544,6 +1543,66 @@ class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
             self.assertEqual(get_harness_approval_status("acme/svc")["approved_digest"], approved)
             self.assertEqual(sorted(p.relative_to(home) for p in home.rglob("*") if "trail.db" not in p.name), before)
 
+    COMPANIONS = ("docs/contract.md", "tests/test_pin.py")
+
+    def test_accepts_a_change_naming_every_companion_file_exactly(self):
+        with isolated_hermes_home() as home:
+            _, base, head = self._repo(home, self.COMPANIONS)
+            run = harness_cli()
+            argv = ("harness", "approve", "acme/svc", "--ref", head, "--base", "main", "--accept-journey-loosening",
+                    "--why", "owner relaxes the bound", "--allow-path", "tests/test_pin.py", "--allow-path",
+                    "docs/contract.md", "--allow-path", "docs/contract.md")
+            code, out, err = run(*argv, "--json")
+            self.assertEqual(code, 0, out + err)
+            accepted = json.loads(out)["journey_acceptance"]
+            self.assertEqual((accepted["status"], accepted["allowed_paths"]), ("written", list(self.COMPANIONS)))
+            [row] = self._rows()
+            self.assertEqual((row["evidence"]["base_sha"], row["evidence"]["head_sha"],
+                              row["evidence"]["allowed_paths"]), (base, head, list(self.COMPANIONS)))
+            code, out, _ = run(*argv)
+            self.assertEqual(code, 0)
+            self.assertIn("allowed paths: docs/contract.md, tests/test_pin.py", out)
+            self.assertEqual(len(self._rows()), 1)
+
+    def test_companion_refusals_write_nothing(self):
+        from factonio.harness import get_harness_approval_status
+
+        with isolated_hermes_home() as home:
+            repo, _, head = self._repo(home, self.COMPANIONS)
+            _git(repo, "checkout", "-q", "main")
+            run = harness_cli()
+            accept = ("harness", "approve", "acme/svc", "--ref", head, "--base", "main", "--accept-journey-loosening",
+                      "--why", "w")
+            named = ("--allow-path", "docs/contract.md")
+            cases = {
+                "none named": (accept, "outside .factonio/"),
+                "one missing": ((*accept, *named), "tests/test_pin.py"),
+                "unchanged": ((*accept, *named, "--allow-path", "tests/test_pin.py", "--allow-path", "README.md"),
+                              "README.md"),
+                "harness file": ((*accept, *named, "--allow-path", "tests/test_pin.py", "--allow-path",
+                                  ".factonio/harness.json"), ".factonio"),
+                "pinned probe": ((*accept, *named, "--allow-path", "tests/test_pin.py", "--allow-path",
+                                  "tools/probe.py"), "tools/probe.py"),
+                "directory": ((*accept, *named, "--allow-path", "tests/test_pin.py", "--allow-path", "tests"), "names no file this Change changes"),
+                "directory slash": ((*accept, *named, "--allow-path", "tests/"), "normalized"),
+                "glob": ((*accept, *named, "--allow-path", "tests/*.py"), "normalized"),
+                "dot segment": ((*accept, *named, "--allow-path", "./tests/test_pin.py"), "normalized"),
+                "absolute": ((*accept, *named, "--allow-path", str(repo / "tests/test_pin.py")), "normalized"),
+                "nul": ((*accept, *named, "--allow-path", "tests/test_pin.py\x00"), "normalized"),
+                "blank": ((*accept, *named, "--allow-path", " "), "normalized"),
+                "without accept": (("harness", "approve", "acme/svc", *named), "--allow-path applies only"),
+            }
+            approved = get_harness_approval_status("acme/svc")["approved_digest"]
+            before = sorted(p.relative_to(home) for p in home.rglob("*") if "trail.db" not in p.name)
+            for label, (argv, why) in cases.items():
+                with self.subTest(label):
+                    code, out, err = run(*argv, "--json")
+                    self.assertEqual(code, 1, out + err)
+                    self.assertIn(why, json.loads(out)["error"])
+            self.assertEqual(self._rows(), [])
+            self.assertEqual(get_harness_approval_status("acme/svc")["approved_digest"], approved)
+            self.assertEqual(sorted(p.relative_to(home) for p in home.rglob("*") if "trail.db" not in p.name), before)
+
     def test_every_worker_origin_is_refused_with_zero_writes(self):
         from factonio.config import config
         from factonio.harness.approval import HarnessOwnerOnlyError
@@ -1563,8 +1622,16 @@ class TestJourneyLooseningAcceptanceCli(unittest.TestCase):
                                        "--accept-journey-loosening", "--why", "w", "--json")
                     self.assertEqual(code, 1)
                     self.assertIn("owner-only", json.loads(out)["error"])
+                    code, out, _ = run("harness", "approve", "acme/svc", "--ref", head, "--base", "main",
+                                       "--accept-journey-loosening", "--why", "w", "--allow-path", "README.md",
+                                       "--json")
+                    self.assertEqual(code, 1)
+                    self.assertIn("owner-only", json.loads(out)["error"])
                     with self.assertRaises(HarnessOwnerOnlyError):
                         accept_journey_loosening_change("acme/svc", ref=head, base_ref="main", why="w")
+                    with self.assertRaises(HarnessOwnerOnlyError):
+                        accept_journey_loosening_change("acme/svc", ref=head, base_ref="main", why="w",
+                                                        allowed_paths=["README.md"])
             self.assertEqual(sorted(p.relative_to(home) for p in home.rglob("*")), before)
             self.assertEqual(self._rows(), [])
 

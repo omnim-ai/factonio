@@ -174,7 +174,9 @@ export interface RecordedQuery {
 
 export interface FakeQueryClient {
   readonly invalidated: string[]
+  readonly removed: string[]
   invalidateQueries(filters: { queryKey: QueryKey }): Promise<void>
+  removeQueries(filters: { queryKey: QueryKey }): void
 }
 
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
@@ -195,9 +197,36 @@ export const env = {
   client: makeClient(),
 }
 
+type Row = Record<string, unknown>
+const rowsOf = (v: unknown): Row[] | null => (Array.isArray(v) ? v as Row[] : null)
+
+/**
+ * The server derives each list unit's `spine` from its detail `stage_flow`: answers whose `workstream/<ws>` detail
+ * serves a unit's `stage_flow` get that unit's list `spine` from it, so a fixture cannot serve the two inconsistently.
+ */
+export function servedSpines<T extends Record<string, unknown>>(answers: T): T {
+  const flowOf = (ws: unknown, key: unknown): string[] | null => {
+    const unit = rowsOf((answers[`workstream/${String(ws)}`] as Row | undefined)?.['units'])?.find(u => u['key'] === key)
+    return rowsOf(unit?.['stage_flow'])?.map(s => String(s['status'])) ?? null
+  }
+  const list = (v: unknown): unknown => {
+    const all = rowsOf((v as Row | null)?.['workstreams'])
+    return all === null ? v : { ...(v as Row), workstreams: all.map(w => ({ ...w, units: rowsOf(w['units'])?.map(u => {
+      const spine = flowOf(w['workstream'], u['key'])
+      return spine === null ? u : { ...u, spine }
+    }) ?? w['units'] })) }
+  }
+  return Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, k.startsWith('workstreams/') ? list(v) : v])) as T
+}
+
 export function makeClient(): FakeQueryClient {
   const invalidated: string[] = []
-  return { invalidated, invalidateQueries: ({ queryKey }) => { invalidated.push(queryKey.join('/')); return Promise.resolve() } }
+  const removed: string[] = []
+  return {
+    invalidated, removed,
+    invalidateQueries: ({ queryKey }) => { invalidated.push(queryKey.join('/')); return Promise.resolve() },
+    removeQueries: ({ queryKey }) => { removed.push(queryKey.join('/')) },
+  }
 }
 
 const atom = <T>(get: () => T) => ({ get, subscribe: () => () => undefined })
@@ -480,6 +509,11 @@ export type RestHandler = (path: string, opts?: PluginRestOptions) => unknown
 export interface Mounted {
   readonly rests: RestCall[]
   readonly focusLog: string[]
+  /**
+   * The control holding focus on a host that rebuilds every element on each render (the README capture shim): the
+   * last focus given after the latest pass attached its elements, else null (the document body).
+   */
+  focused(): string | null
   readonly client: FakeQueryClient
   /** Invocations per component name across this mount's renders. */
   readonly renderCounts: ReadonlyMap<string, number>
@@ -539,6 +573,7 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
   const client = makeClient()
   const focusLog: string[] = []
   const attached = new Set<unknown>()
+  let rebuilt = 0
   Object.defineProperty(globalThis, 'location', { value: { hash: '', search: '' }, configurable: true, writable: true })
   const pass = (dirtyOnly: boolean) => {
     env.hooks = hooks
@@ -550,11 +585,13 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
     try { tree = expand(areaRender()) } finally { dirtyPass = null }
     hooks.gc()
     attachRefs(tree, focusLog, attached)
+    rebuilt = focusLog.length
     hooks.flush()
     return tree
   }
   const posts = () => rests.filter(r => r.opts?.method === 'POST')
-  return { rests, focusLog, client, renderCounts: hooks.renderCounts, render: () => pass(false), renderDirty: () => pass(true), unmount: () => hooks.unmount(), posts }
+  const focused = () => (focusLog.length > rebuilt ? focusLog.at(-1) ?? null : null)
+  return { rests, focusLog, focused, client, renderCounts: hooks.renderCounts, render: () => pass(false), renderDirty: () => pass(true), unmount: () => hooks.unmount(), posts }
 }
 
 

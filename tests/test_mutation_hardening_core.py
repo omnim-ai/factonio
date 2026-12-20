@@ -2286,16 +2286,16 @@ class TestHarnessSchemaFeatureMapHardening(_HsBase):
         self.assertEqual(hs.schema_deprecation_error([1], inv), dep)
 
     def test_schema_version_errors(self) -> None:
-        self.assertEqual((hs.schema_version_errors(3), hs.schema_version_errors(4)), ([], []))
+        self.assertEqual([hs.schema_version_errors(v) for v in (3, 4, 5)], [[], [], []])
         self.assertEqual(hs.schema_version_errors(2), [V2_RETIRED])
         self.assertEqual(hs.schema_version_errors(2, allow_legacy_v2=True), [])
-        v1 = [f"harness.json schema_version 1 is deprecated (schema_version must be 3 or 4): {hs.V1_MIGRATION_HINT}"]
+        v1 = [f"harness.json schema_version 1 is deprecated (schema_version must be 3, 4 or 5): {hs.V1_MIGRATION_HINT}"]
         self.assertEqual(hs.schema_version_errors(1, allow_legacy_v2=True), v1)
         self.assertTrue(v1[0].endswith(", then run `hermes factonio harness migrate <repo>`"), v1)
-        for bad in (True, 5, "2", 2.0, None, 1.0, 0):
+        for bad in (True, 6, "2", 2.0, None, 1.0, 0):
             for allow in (False, True):
                 self.assertEqual(hs.schema_version_errors(bad, allow_legacy_v2=allow),
-                                 [f"harness.json schema_version must be 3 or 4; got {bad!r}"])
+                                 [f"harness.json schema_version must be 3, 4 or 5; got {bad!r}"])
 
 
 class TestHarnessSchemaManifestHardening(_HsBase):
@@ -2313,7 +2313,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
 
     def test_manifest_shape_errors(self) -> None:
         self.assertEqual(hs.validate_manifest({}), [
-            "harness.json schema_version must be 3 or 4; got None",
+            "harness.json schema_version must be 3, 4 or 5; got None",
             "harness.json `phases` must be an object with launch/doctor/drive/evidence/cleanup",
             "harness.json `feature_map` must be a list; got NoneType",
         ])
@@ -2333,7 +2333,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
         bad = self.manifest(schema_version=1, base_commit=5, stack="py", hooks=[5], sensitivity_probes=5,
                             discovered_surfaces=[])
         self.assertEqual(hs.validate_manifest(bad), [
-            f"harness.json schema_version 1 is deprecated (schema_version must be 3 or 4): {hs.V1_MIGRATION_HINT}",
+            f"harness.json schema_version 1 is deprecated (schema_version must be 3, 4 or 5): {hs.V1_MIGRATION_HINT}",
             "harness.json `discovered_surfaces` must be an object",
             "harness.json `base_commit` must be a full commit SHA or null: base_commit must be a full 40- or 64-character hex commit SHA; got 5",
             "harness.json `stack` must be a list of strings",
@@ -2574,6 +2574,12 @@ class TestHarnessMarkdownMetadataHardening(unittest.TestCase):
         bad: Any = "notadict"
         self.assertEqual(hm.hook_metadata_md({"mutation_proof": bad}), " [mutation_proof: `None`]")
         self.assertEqual(hm.hook_metadata_md({"max_mutants": 0}), " [max_mutants: `0`]")
+
+    def test_md_batch_errors_flags_each_hook_line_declaring_batch(self) -> None:
+        body = ("- **a** (`custom`): `x` [batch: `1`]\n- **b** (`custom`): `y` [microbatch: `1`]\nbatch: `2`\n"
+                "- **c** (`custom`): `batch: z` [covers: `c/**`]\n- **d** (`custom`): `w` [batch : `1`; batch: `2`]")
+        hint = "declares `batch`; declare batches in .factonio/harness.json hooks"
+        self.assertEqual(hm.md_batch_errors(body), [f"hook 'a' {hint}", f"hook 'd' {hint}"])
 
     def test_md_number(self) -> None:
         self.assertEqual(hm.md_number("12"), 12)
@@ -3273,6 +3279,16 @@ class TestMechanicalVerifyTimingHardening(unittest.TestCase):
                           "optional_hook_results[0] timeout_s must be a positive integer"])
         self.assertEqual(fv.validate_mechanical_verify_receipt({**r, "optional_hook_results": {}}, **kw),
                          (False, msg))
+
+    def test_failure_log_ref(self):
+        good = "0123456789abcdef" * 2
+        for value in (good, "unavailable"):
+            self.assertIs(fv.is_failure_log_ref(value), True)
+            self.assertEqual(_mv_receipt(failure_log_ref=value)["failure_log_ref"], value)
+        for bad in (None, 1, "", "Unavailable", "unavailable ", good[:-1], good.upper(), good + "a", f"/x/{good}"):
+            self.assertIs(fv.is_failure_log_ref(bad), False, bad)
+            self.assertNotIn("failure_log_ref", _mv_receipt(failure_log_ref=bad))
+        self.assertEqual(_mv_receipt(failure_log_ref=good)["status"], "pass")
 
 
 class TestMechanicalVerifyPublicHookNameHardening(unittest.TestCase):

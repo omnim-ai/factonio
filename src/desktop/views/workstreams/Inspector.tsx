@@ -1,31 +1,39 @@
 // The routed Unit Inspector (`?tab=work&ws=<ws>[&unit=<key>][&stage=<stage>]`, `GET /v2/workstreams/{ws}`): breadcrumb,
-// header, the owner action block, merged recap line, the stepper (Define, Design, then the unit's stages) and its
-// panel, an investigation's report, rounds history and unit decisions.
+// header, the owner action block, merged recap line, the stepper (Define, Design, then the unit's stages, with a served
+// Retry assessment before the Merge Gate) and its panel, an investigation's report, rounds history and unit decisions.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
-import { openExternalUrl } from '../../api/host'
+import { actionId } from '../../api/actions'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { useEffect } from '../../api/runtime'
-import { getReport, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
+import { RETRY_KIND, RETRY_STAGE, useRoute } from '../../api/routes'
+import { useEffect, useState } from '../../api/runtime'
+import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
 import type { ReportResponse } from '../../api/v2'
-import { Badge } from '../../components/Badge'
+import { Badge, pausedGlyph } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
-import { Glyph } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
 import { FramingGlyph, Spine, framingStepView, legacyFramingStatus } from '../../components/Spine'
 import { shortSha } from '../../pure/formatters'
 import type { ActionV2, FramingStepV2, InboxItemV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
-import { ReplyInChat } from '../inbox/InboxItem'
+import { LaneGlyph } from '../inbox/InboxItem'
+import { InterventionCard } from '../inbox/InterventionCard'
 import { UnitDecisionPages } from '../rail/Decisions'
 import { StepTime, framingStepsOf } from '../rail/FramingRows'
 import { AuditLink } from '../rail/NavLink'
-import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
+import { RETRY_NAME, servedRetryDetail } from '../rail/RetryStage'
+import { WorkstreamMenu } from '../rail/WorkstreamMenu'
 import { useTaxonomy, useWorkstreamDetail } from './data'
+import { PauseBlock, PauseButton, PausedNote, usePausePanel } from './PauseSummary'
+import type { PausePanel } from './PauseSummary'
 import type { Go, WsRoute } from './route'
+import { DECISION_KIND, RetryDecisionBlock, useRecordedResult } from './RetryDecision'
+import { RetryStepGlyph, RetryStepSub, retryHistory } from './RetryPanel'
 import { RoundsHistory } from './Rounds'
+import { SpecialistReviews } from './SpecialistReviews'
 import { Actions, STAGE_ACTION_KINDS, StagePanel, stageSub } from './StagePanels'
-import { UnitRow, unitStageLabels } from './UnitRow'
+import { unitStageLabels } from './UnitRow'
+import { ChangeLink, INVESTIGATE, UnitsSection } from './Units'
 
 interface Step { readonly stage: string; readonly label: string; readonly reached: boolean; readonly glyph: ReactNode; readonly sub: ReactNode }
 
@@ -49,15 +57,29 @@ function FramingSub({ step }: { step: FramingStepV2 }) {
   return timed ? [`${word} · `, <StepTime key="t" step={step} />] : word
 }
 
-/** Define, Design, then the unit's served `stage_flow` (oldest → newest). */
+/** The served Retry assessment step, when the unit serves one. */
+function retryStep(unit: UnitDetailV2 | null): Step[] {
+  const r = unit === null ? null : servedRetryDetail(unit)
+  if (r === null) return []
+  return [{ stage: RETRY_STAGE, label: RETRY_NAME, reached: !QUIET.has(r.status), sub: <RetryStepSub r={r} />, glyph: <RetryStepGlyph r={r} /> }]
+}
+
+/** Define, Design, then the unit's served `stage_flow` (oldest → newest), a served Retry assessment before the Merge
+ * Gate. */
 function stepsOf(framing: readonly FramingStepV2[], unit: UnitDetailV2 | null): Step[] {
   return [
     ...framing.map(s => ({ stage: s.phase, label: s.label, reached: !QUIET.has(s.status), sub: <FramingSub step={s} />,
       glyph: <span className="fc2-spine"><FramingGlyph status={s.status} label={s.label} /></span> })),
-    ...(unit?.stage_flow ?? []).map(s => ({ stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: stageSub(s),
-      glyph: <Spine states={[s.status]} labels={[s.label]} /> })),
+    ...(unit?.stage_flow ?? []).flatMap(s => [
+      ...(s.stage === 'merge_gate' ? retryStep(unit) : []),
+      { stage: s.stage, label: s.label, reached: !QUIET.has(s.status), sub: stageSub(s), glyph: <Spine states={[s.status]} labels={[s.label]} /> },
+    ]),
   ]
 }
+
+/** The step a unit features: its served Retry assessment while that is what it waits on, else `featured_stage`. */
+const featuredOf = (unit: UnitDetailV2 | null): string | undefined =>
+  (unit === null ? undefined : servedRetryDetail(unit)?.featured === true ? RETRY_STAGE : unit.featured_stage)
 
 /** The routed stage when it exists here; else the served `featured_stage`; else the last step reached; else Define. */
 function selectedStage(steps: readonly Step[], routed: string | null, featured: string | undefined): string {
@@ -84,15 +106,6 @@ function Stepper({ steps, stage, go }: { steps: readonly Step[]; stage: string; 
       <span key="s" className="fc2-step-sub">{s.sub}</span>
     </button>)}
   </div>
-}
-
-function ChangeLink({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
-  const change = unit.change
-  if (change === null) return null
-  const label = `#${String(change.change_id)}`
-  return change.url
-    ? <button type="button" className="fc2-link" data-action="open-change" onClick={() => openExternalUrl(ctx, change.url ?? '')}>{label}</button>
-    : <code className="fc2-mono">{label}</code>
 }
 
 /** The merged unit's one-line recap above its stepper: badge, change, merge method and head. */
@@ -161,40 +174,65 @@ const laneReason = (item: InboxItemV2 | undefined): string | null => {
   return typeof reason === 'string' && reason.trim() !== '' ? reason : null
 }
 
-interface ActProps { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined; tone: string | null }
+interface ActProps { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined; tone: string | null; onReviews: () => void }
 
 /** Not needed from you: a maintenance item's reason, then its served actions without emphasis (a disabled one shows its
  * served reason), else a being-handled item's sentence. */
 function QuietAct({ ctx, item, acts }: { ctx: PluginContext; item: InboxItemV2 | undefined; acts: readonly ActionV2[] }) {
   const reason = laneReason(item)
   return <div className="fc2-insp-act" data-lane={laneOf(item)} role="region" aria-label="Owner action">
-    {reason === null ? null : <p key="r" className="fc2-lane-reason"><span key="g" className="fc2-tone" data-tone="muted"><Glyph kind="dash" label="Maintenance" /></span><span key="t">{reason}</span></p>}
-    {acts.length === 0 && item !== undefined ? <p key="s">{item.sentence}</p> : null}
+    {reason === null || item === undefined ? null : <p key="r" className="fc2-lane-reason"><LaneGlyph key="g" item={item} /><span key="t">{reason}</span></p>}
+    {acts.length === 0 && item !== undefined && item.sentence !== reason ? <p key="s">{item.sentence}</p> : null}
     {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} /> : null}
   </div>
 }
 
 /**
- * The owner action block under the header: a needs-you item's served sentence alone, its actions (the first filled) and
- * `Reply in chat` for a blocked card; else `QuietAct`; with neither item nor action, "Nothing needed from you" unless
- * the served tone is `bad`/`warn` (a rejected unit without an action is not settled).
+ * The owner action block under the header: a needs-you item's intervention card with the unit's served actions; else
+ * `QuietAct`; with neither item nor action, "Nothing needed from you" unless the served tone is `bad`/`warn` (a
+ * rejected unit without an action is not settled).
  */
-function ActionBlock({ ctx, actions, item, tone }: ActProps) {
+function ActionBlock({ ctx, actions, item, tone, onReviews }: ActProps) {
   const acts = actions.filter(a => !IN_STAGE_PANEL.has(a.kind))
+  if (item?.needs_you === true && item.kind === SPECIALIST_KIND) return <ReviewsPointer ctx={ctx} item={item} acts={acts} onReviews={onReviews} />
   if (item?.needs_you === true) {
+    // A blocked card's own served action (`Check again`) is the shown item's, not the unit's.
+    const own = (it: InboxItemV2) => (it.kind === 'reply_blocked' ? it.actions.filter(a => !acts.some(b => actionId(b) === actionId(a))) : [])
     return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
-      <p key="t">{item.sentence}</p>
-      {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} emphasis /> : null}
-      {item.kind === 'reply_blocked' ? <ReplyInChat key="r" ctx={ctx} item={item} /> : null}
+      <InterventionCard key={item.id} ctx={ctx} item={item} variant="insp" actions={it => [...acts, ...own(it)]} />
     </div>
   }
   if (item !== undefined || acts.length > 0) return <QuietAct ctx={ctx} item={item} acts={acts} />
   return UNSETTLED.has(tone) ? null : <p className="fc2-insp-calm">{'Nothing needed from you'}</p>
 }
 
-/** The action block of a unit (its served actions) or of a workstream (whose served actions live in the Design step). */
-const UnitAction = ({ ctx, detail, unit, item }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined }) =>
-  <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} />
+const SPECIALIST_KIND = 'specialist_rejection'
+
+/**
+ * A failing specialist review needs you: its countersign lives in `Specialist reviews`, so the block shows the served
+ * sentence and leads there (never a second filled button), then any other served unit action.
+ */
+function ReviewsPointer({ ctx, item, acts, onReviews }: { ctx: PluginContext; item: InboxItemV2; acts: readonly ActionV2[]; onReviews: () => void }) {
+  return <div className="fc2-insp-act" data-lane="needs_you" role="region" aria-label="Owner action">
+    <p key="t">{item.sentence}</p>
+    <button key="g" type="button" className="fc2-link" data-action="open-specialist-reviews" onClick={onReviews}>{'Go to Specialist reviews'}</button>
+    {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} /> : null}
+  </div>
+}
+
+interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined
+  retry: InboxItemV2 | undefined; onReviews: () => void }
+
+/** The action block of a unit (its served actions; a Retry-limit decision, served on the unit or needing you in the
+ * inbox (`retry`): its own block, whatever the inbox read's state) or of a workstream (whose served actions live in
+ * the Design step). */
+function UnitAction({ ctx, detail, unit, item, retry, onReviews }: UnitActionProps) {
+  const recorded = useRecordedResult(ctx, unit) !== null  // a decision recorded here keeps its result
+  if (unit !== null && (recorded || retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
+    return <RetryDecisionBlock ctx={ctx} item={retry} unit={unit} actions={unit.actions.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
+  }
+  return <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} onReviews={onReviews} />
+}
 
 /** A design awaiting approval: its decision lives in the Design step; elsewhere the block points there. */
 function DesignPointer({ item, stage, go }: { item: InboxItemV2 | undefined; stage: string; go: Go }) {
@@ -231,39 +269,44 @@ function ChangeState({ unit }: { unit: UnitDetailV2 }) {
   return CLOSED_STATES.has(state) ? <span className="fc2-change-state">{String(state)}</span> : null
 }
 
-/** Unit header: badge, change (and its served `merged` / `closed` state), repo. Workstream header: badge, repo, audit
- * link and the workstream menu (Archive). */
-function Header({ ctx, detail, unit }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null }) {
+/** Unit header: badge (and, beside it, the served `Paused` workstream status while paused), change (and its served
+ * `merged` / `closed` state), repo. Workstream header: badge, repo, audit link, `Pause` and the workstream menu. */
+function Header({ ctx, detail, unit, panel }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; panel: PausePanel }) {
+  const repo = <span key="r" className="fc2-help">{detail.repo ?? 'No repository'}</span>
   return <header className="fc2-view-head fc2-insp-head">
     <h2 key="t" className="fc2-view-title">{unit?.title ?? detail.title}</h2>
-    <div key="m" className="fc2-insp-meta">
-      {unit === null ? <Badge key="b" tone={detail.tone}>{detail.status_label}</Badge> : <Badge key="b" tone={unit.tone ?? 'muted'}>{unit.badge}</Badge>}
-      {unit === null ? null : <ChangeLink key="c" ctx={ctx} unit={unit} />}
-      {unit === null ? null : <ChangeState key="cs" unit={unit} />}
-      <span key="r" className="fc2-help">{detail.repo ?? 'No repository'}</span>
-      {unit === null ? <AuditLink key="a" count={detail.audit_count} workstream={detail.workstream} /> : null}
-      {unit === null ? <WorkstreamMenu key={`menu:${detail.workstream}`} ctx={ctx} ws={detail} inWorkstreams /> : null}
-    </div>
+    {unit === null
+      ? <div key="m" className="fc2-insp-meta">
+        <Badge key="b" tone={detail.tone} glyph={pausedGlyph(detail.paused)}>{detail.status_label}</Badge>
+        {repo}
+        <AuditLink key="a" count={detail.audit_count} workstream={detail.workstream} />
+        <PauseButton key="p" ctx={ctx} detail={detail} panel={panel} />
+        <WorkstreamMenu key={`menu:${detail.workstream}`} ctx={ctx} ws={detail} inWorkstreams onPause={panel.open} />
+      </div>
+      : <div key="m" className="fc2-insp-meta">
+        <Badge key="b" tone={unit.tone ?? 'muted'}>{unit.badge}</Badge>
+        {detail.paused === true ? <Badge key="p" tone={detail.tone} glyph="pause">{detail.status_label}</Badge> : null}
+        <ChangeLink key="c" ctx={ctx} unit={unit} />
+        <ChangeState key="cs" unit={unit} />
+        {repo}
+      </div>}
   </header>
 }
 
-interface ContentProps { ctx: PluginContext; detail: WorkstreamDetailResponse; route: WsRoute; go: Go }
-
-const INVESTIGATE = 'investigate'
-
-function UnitsSection({ detail, go, labels }: { detail: WorkstreamDetailResponse; go: Go; labels: readonly string[] }) {
-  if (detail.units.length === 0) return detail.mode === INVESTIGATE ? null : <p className="fc2-help">{noUnitsCopy(detail.framing)}</p>
-  return <section className="fc2-sec" aria-labelledby="fc2-units-h" data-section="units">
-    <h3 key="h" id="fc2-units-h" className="fc2-sec-head">{'Units'}</h3>
-    <ul key="l" className="fc2-units">{detail.units.map(u => <UnitRow key={u.key} unit={u} labels={labels} onOpen={() => go({ unit: u.key, stage: null })} />)}</ul>
-  </section>
+/** Under the header: the workstream's pause block, or on a unit of a paused workstream the note leading to it. */
+function PauseArea({ ctx, detail, unit, panel, go }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; panel: PausePanel; go: Go }) {
+  const taxonomy = useTaxonomy(ctx)
+  if (unit === null) return <PauseBlock ctx={ctx} detail={detail} panel={panel} taxonomy={taxonomy} />
+  return detail.paused === true ? <PausedNote onOpen={() => go({ unit: null, stage: null })} /> : null
 }
+
+interface ContentProps { ctx: PluginContext; detail: WorkstreamDetailResponse; route: WsRoute; go: Go }
 
 /** Workstream level: an investigation's report, then its units. */
 function WorkstreamSections({ ctx, detail, go, labels }: { ctx: PluginContext; detail: WorkstreamDetailResponse; go: Go; labels: readonly string[] }) {
   return <>
     {detail.mode === INVESTIGATE ? <Report key="report" ctx={ctx} ws={detail.workstream} /> : null}
-    <UnitsSection key="units" detail={detail} go={go} labels={labels} />
+    <UnitsSection key="units" ctx={ctx} detail={detail} go={go} labels={labels} />
   </>
 }
 
@@ -279,9 +322,14 @@ function Stages({ ctx, detail, unit, go, steps, stage, framing, designItem }: St
   </>
 }
 
-function UnitSections({ ctx, detail, unit }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 }) {
+/** `Specialist reviews` (when the backend serves the capability and the unit a review), History, then decisions. */
+function UnitSections({ ctx, detail, unit, jump }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; jump: number }) {
+  const served = hasCapability(useStatusQuery(ctx).status.data, 'specialist_reviewers')
+  const routed = useRoute().section === 'specialist_reviews'
+  const review = served ? unit.specialist_review ?? null : null
   return <>
-    <RoundsHistory key="hist" rounds={unit.rounds} />
+    {review === null ? null : <SpecialistReviews key="sr" ctx={ctx} review={review} focus={jump} routed={routed} />}
+    <RoundsHistory key="hist" rounds={unit.rounds} entry={retryHistory(unit)} />
     <UnitDecisions key="dec" ctx={ctx} ws={detail.workstream} unit={unit} />
   </>
 }
@@ -302,20 +350,28 @@ function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, i
 function InspectorContent({ ctx, detail, route, go }: ContentProps) {
   const unit = detail.units.find(u => u.key === route.unit) ?? null
   const taxonomy = useTaxonomy(ctx)
+  // Counts `Go to Specialist reviews` presses: each one scrolls to and focuses the section.
+  const [jump, setJump] = useState(0)
   const items = useGlobalInbox(ctx).inbox.data?.items ?? []
+  const panel = usePausePanel()
   if (route.unit !== null && unit === null) return <NotHere title="That unit is not in this workstream" go={go} />
-  const item = items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
+  // The unit's served need names its item; else its first item in the served order.
+  const item = items.find(i => unit?.need != null && i.id === unit.need.item_id)
+    ?? items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
+  const retry = unit === null ? undefined : items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
   const steps = stepsOf(framing, unit)
-  const stage = selectedStage(steps, route.stage, unit === null ? undefined : unit.featured_stage)
+  const stage = selectedStage(steps, route.stage, featuredOf(unit))
+  const onReviews = () => setJump(n => n + 1)
   return <>
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
-    <Header key="h" ctx={ctx} detail={detail} unit={unit} />
-    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} />}
+    <Header key="h" ctx={ctx} detail={detail} unit={unit} panel={panel} />
+    <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
+    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} onReviews={onReviews} />}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
       ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} labels={unitStageLabels(taxonomy)} />
-      : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} />}
+      : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} jump={jump} />}
   </>
 }
 

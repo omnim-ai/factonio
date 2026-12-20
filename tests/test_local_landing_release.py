@@ -54,6 +54,24 @@ def _status_nested_repo(_repo: Path, path: Path) -> str:
     return f"contains nested repository {path.resolve() / 'vendor'}"
 
 
+def _rewrite_hidden_from_status(path: Path, data: str, *, backdate: bool = True) -> None:
+    """Same-size rewrite of ``x.txt`` with its mtime restored, asserted hidden from ``git status``. git compares the
+    cached ctime in whole seconds, so a write that crossed one shows as modified: restore the file and retry."""
+    f = path / "x.txt"
+    for _ in range(10):
+        if backdate:  # a settled (non-racy) index entry whose ctime is cached right now
+            st = f.stat()
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 5_000_000_000))
+            _git(path, "update-index", "--refresh")
+        st = f.stat()
+        f.write_text(data, encoding="utf-8")
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+        if _git(path, "status", "--porcelain") == "":
+            return
+        _git(path, "checkout", "--", "x.txt")
+    raise AssertionError(f"could not hide the rewrite of {f} from git status")
+
+
 class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
     """A deleting local landing removes the branch's clean, managed ``.worktrees/t_<hex>`` Build worktree before the
     compare-and-delete of the branch, holds the branch (untouched worktree) otherwise, and squashes / merges under the
@@ -90,7 +108,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
     def test_clean_managed_worktree_is_removed_and_the_build_title_is_the_squash_subject(self):
         from tests._repo_fixtures import _trail_rows
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._fixture(home)
             _build_run("local/app", "feat/x", "  feat: older title ")
             _build_run("local/app", "feat/x", "feat: add x  ")
@@ -152,7 +170,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                  ("skip-worktree edit", self.WT, hidden_edit("--skip-worktree")),
                  ("unmanaged name", ".worktrees/feature", None), ("outside .worktrees", "../elsewhere", None)]
         for label, wt, prepare in cases:
-            with self.subTest(label), isolated_hermes_home() as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 repo, path, sha = self._fixture(home, wt)
                 reason = prepare(repo, path) if prepare else "is not a managed .worktrees/<task> worktree"
                 sha = _git(path, "rev-parse", "HEAD").strip()
@@ -183,7 +201,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         if os.geteuid() != 0:  # root lists a mode-000 directory
             cases.append(("unlistable ignored dir", sealed_dir))
         for label, prepare in cases:
-            with self.subTest(label), isolated_hermes_home() as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 repo, path, _ = self._fixture(home)
                 with _git_env():
                     _commit(path, {".gitignore": "node_modules/\n"}, "ignore node_modules")
@@ -214,32 +232,20 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
     def test_tracked_edits_hidden_from_git_status_hold_the_worktree(self):
         """Edits `git status` and `git worktree remove` miss (stat-cache config, a same-size rewrite with restored
         mtime inside the cached ctime's second, a clean filter) hold the worktree; bytes checkout recreates release."""
-        def rewrite(path: Path, data: str, *, backdate: bool = True) -> None:
-            f = path / "x.txt"
-            if backdate:  # a settled (non-racy) index entry whose ctime is cached right now
-                st = f.stat()
-                os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 5_000_000_000))
-                _git(path, "update-index", "--refresh")
-            st = f.stat()
-            f.write_text(data, encoding="utf-8")
-            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
-
         def stat_cache(path: Path) -> str:
             _git(path, "config", "core.trustctime", "false")
             _git(path, "config", "core.checkStat", "minimal")
-            rewrite(path, "valuable\n")
-            self.assertEqual(_git(path, "status", "--porcelain"), "")
+            _rewrite_hidden_from_status(path, "valuable\n")
             return "valuable\n"
 
         def racy_ctime(path: Path) -> str:
-            rewrite(path, "valuable\n")
+            _rewrite_hidden_from_status(path, "valuable\n")
             return "valuable\n"
 
         def clean_filter(path: Path) -> str:
             _git(path, "config", "filter.lower.clean", "tr A-Z a-z")
             _commit(path, {".gitattributes": "x.txt filter=lower\n", "x.txt": "hello\n"}, "lower")
-            rewrite(path, "HELLO\n", backdate=False)
-            self.assertEqual(_git(path, "status", "--porcelain"), "")
+            _rewrite_hidden_from_status(path, "HELLO\n", backdate=False)
             return "HELLO\n"
 
         def recreatable_checkout(path: Path) -> None:  # eol=crlf, an executable and a symlink release
@@ -253,7 +259,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
 
         for label, prepare in [("stat cache", stat_cache), ("racy ctime", racy_ctime),
                                ("clean filter", clean_filter), ("recreatable checkout", recreatable_checkout)]:
-            with self.subTest(label), isolated_hermes_home() as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 repo, path, _ = self._fixture(home)
                 with _git_env():
                     _commit(path, {"x.txt": "original\n"}, "original")
@@ -290,7 +296,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             return f.read_bytes()
 
         for label, edited in [("clean", None), ("first batch edit", names[0]), ("last batch edit", names[-1])]:
-            with self.subTest(label), isolated_hermes_home() as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 repo, path, _ = self._fixture(home)
                 with _git_env():
                     _commit(path, {".gitattributes": "*.txt text eol=crlf\n",
@@ -324,7 +330,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             (Path(holders[0]["path"]) / ".env").write_text("SECRET=1\n", encoding="utf-8")
             return real_owners(holders, *args)
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._fixture(home)
             with mock.patch.object(worktrees, "_release_owners", owners_then_write):
                 out = self._land(sha)
@@ -335,7 +341,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             self.assertEqual(self._branch(repo), sha)
 
     def test_release_warning_joins_an_adapter_landing_problem(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             _repo, path, sha = self._fixture(home)
             (path / "notes.txt").write_text("scratch\n", encoding="utf-8")
             with mock.patch("factonio.adapters.forges.local._sync_checkout", return_value="sync failed"):
@@ -345,7 +351,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                                             f"'{path.resolve()}' has 1 untracked file(s), e.g. notes.txt")
 
     def test_keep_branch_never_touches_worktrees_and_titles_fall_back(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._fixture(home)
             _build_run("local/app", "feat/x", "feat: multi\nline")
             out = self._land(sha, delete_branch=False, method="merge")
@@ -365,7 +371,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         for label, prepare, why in (("empty", None, ""),
                                     ("unique local file", unique_file, "has tracked edits hidden from git status"),
                                     ("file in place", file_in_place, "has 1 uncommitted tracked change(s), e.g. sub")):
-            with self.subTest(label), isolated_hermes_home() as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 repo, path, sha = self._fixture(home)
                 with _git_env():  # an uninitialized submodule: a gitlink entry and its (empty) directory, no .git
                     _git(path, "update-index", "--add", "--cacheinfo", f"160000,{sha},sub")
@@ -473,7 +479,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
 
         if os.geteuid() == 0:
             self.skipTest("root reads mode-000 files")
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._fixture(home)
             main = _git(repo, "rev-parse", "main").strip()
             db = resolve_kanban_db_path()
@@ -487,8 +493,8 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             self.assertNotIn("Traceback", out + err)
             res = json.loads(out)
             self.assertEqual((code, res["ok"], res["merged"], res["refused"]), (1, False, False, True), res)
-            self.assertEqual(res["error"], f"Not locally verified at {sha}: kanban.db unreadable: local verification "
-                                           "cannot be confirmed.")
+            self.assertEqual(res["error"], "kanban.db is unreadable or corrupt; refusing to land any Change until "
+                                           "Factonio's kanban.db is restored")
             self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, sha))
             self.assertTrue(path.is_dir())
 
@@ -538,7 +544,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                        bind_card_then_vanish_kanban, hide_edit):
             if change is unreadable_kanban and os.geteuid() == 0:
                 continue
-            with self.subTest(change.__name__), isolated_hermes_home() as home:
+            with self.subTest(change.__name__), isolated_hermes_home(stores=True) as home:
                 self._assert_held_after_first_scan(home, change)
 
     def test_head_moving_during_the_live_recheck_holds_the_worktree(self):
@@ -553,14 +559,14 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             return "is locked"
 
         for change in (detach_and_commit, lock):  # after the live cleanliness scan, right before the removal
-            with self.subTest(change.__name__), isolated_hermes_home() as home:
+            with self.subTest(change.__name__), isolated_hermes_home(stores=True) as home:
                 self._assert_held_after_first_scan(home, change, call=2)
 
     def test_base_moving_off_the_landing_before_deletion_keeps_the_branch(self):
         from factonio import repos
 
         real_run_git = repos._run_git
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._fixture(home)
 
             def remove_then_rewind(args: list[str], **kw: Any) -> Any:
@@ -578,7 +584,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             self.assertEqual(self._branch(repo), sha)
 
     def test_inherited_git_location_variables_never_redirect_the_release(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._fixture(home)
             other = _local_git(home, "other", branch="main")
             with _git_env():
@@ -597,7 +603,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
     def test_landing_a_branch_onto_itself_is_refused_before_the_merged_shortcut(self):
         from factonio.repos import land_change
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, _sha = self._fixture(home)
             main = _git(repo, "rev-parse", "main").strip()
             seed_local_verification("local/app", "main", main, "main")
@@ -611,7 +617,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
     def test_filtered_files_are_compared_with_checkout_bytes_even_when_their_raw_hash_matches(self):
         for label, edit, held in [("smudged as checked out", None, False),
                                   ("edited back to the stored blob", b"lower\n", True)]:
-            with self.subTest(label), isolated_hermes_home() as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 repo, path, sha = self._fixture(home)
                 with _git_env():
                     _git(path, "config", "filter.upper.clean", "tr A-Z a-z")
@@ -697,7 +703,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         for method, diverged, later_main_commit in (("squash", False, False), ("squash", True, True),
                                                      ("merge", False, False), ("merge", True, False),
                                                      ("rebase", False, False), ("rebase", True, True)):
-            with self.subTest(method=method, diverged=diverged), isolated_hermes_home() as home:
+            with self.subTest(method=method, diverged=diverged), isolated_hermes_home(stores=True) as home:
                 repo, path, sha = self._fixture(home)
                 if diverged:
                     with _git_env():
@@ -720,7 +726,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 self.assertEqual([r["evidence"]["merged"] for r in _trail_rows("land_change")], [True, True])
 
     def test_replay_still_refuses_a_moved_missing_or_conflicting_branch(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._fixture(home)
             with _git_env():
                 _commit(repo, {"x.txt": "conflicting main\n"}, "main conflicts")
@@ -768,7 +774,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         self.assertEqual(self._branch(repo), "")
 
     def test_non_regenerable_ignored_files_detach_the_worktree_and_delete_the_branch(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, _ = self._fixture(home)
             sha = self._ignore_and_fill(path, ".env\n*.log\n__pycache__/\n", {
                 ".env": "SECRET=1\n", "logs/a.log": "x\n", "logs/b.log": "y\n", "__pycache__/m.pyc": "c\n"})
@@ -791,7 +797,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
              "2 ignored file(s) outside regenerable paths, e.g. gen/cache/"),
             ("unparsable manifest", "{not json", {}, "2 ignored file(s) outside regenerable paths, e.g. gen/cache/"),
         ]:
-            with self.subTest(label), isolated_hermes_home() as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 repo, path, _ = self._fixture(home)
                 sha = self._ignore_and_fill(path, ignore, {**regen, **extra}, manifest)
                 before = self._snapshot(path)
@@ -805,7 +811,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 self.assertEqual(self._branch(repo), "")
 
     def test_a_symlink_inside_a_regenerable_dir_is_never_removed_through(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, _ = self._fixture(home)
             outside = home / "precious"
             outside.mkdir()
@@ -829,7 +835,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
              lambda p, t: (p / "out" / "k" / "link").symlink_to(t, target_is_directory=True)),
             ("built-in dir, nested symlink", "dist/", lambda p, t: (p / "dist" / "k" / "link").symlink_to(t)),
         ]:
-            with self.subTest(label), isolated_hermes_home() as home:
+            with self.subTest(label), isolated_hermes_home(stores=True) as home:
                 repo, path, _ = self._fixture(home)
                 outside = home / "precious"
                 outside.mkdir()
@@ -870,7 +876,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         from factonio import repos
 
         real_run_git = repos._run_git
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, _ = self._fixture(home)
             sha = self._ignore_and_fill(path, ".env\n", {".env": "SECRET=1\n"})
             moved: list[str] = []
@@ -895,7 +901,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         from factonio.adapters.forges import local as local_forge
         from factonio.foundation.ports import ForgeError
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, _ = self._fixture(home)
             sha = self._ignore_and_fill(path, ".env\n", {".env": "SECRET=1\n"})
             with mock.patch.object(local_forge, "_delete_branch", side_effect=ForgeError("interrupted")):
@@ -1115,7 +1121,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
         from factonio.config.config import get_repo
         from factonio.repos.worktrees import release_local_cleanup
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._local_fixture(home)
             _dead_registration(repo)
             calls: list[list[str]] = []
@@ -1142,7 +1148,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
             self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/x"), sha)
 
     def test_a_raising_local_release_is_an_error_entry_never_a_failed_landing(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._local_fixture(home)
             boom = RuntimeError(f"release exploded in {repo}")
             with mock.patch("factonio.repos.worktrees._release_local_branch", side_effect=boom):
@@ -1155,7 +1161,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
             self.assertEqual((path.is_dir(), _git(repo, "rev-parse", "refs/heads/feat/x")), (True, sha))
 
     def test_an_io_failure_caught_inside_the_local_release_is_an_error_not_a_hold(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._local_fixture(home)
             before = self._snapshot(path)
             boom = OSError(f"release IO failed in {repo}")
@@ -1170,7 +1176,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
 
     def test_local_landing_reports_detached_and_held_worktrees_path_free(self):
         land = TestLocalLandingReleasesBuildWorktree
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, _ = self._local_fixture(home)
             sha = land._ignore_and_fill(self, path, ".env\n", {".env": "SECRET=1\n"})
             before = self._snapshot(path)
@@ -1182,7 +1188,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
                            "reason": "1 ignored file(s) outside regenerable paths, e.g. .env"}],
                 branches_deleted=[{"branch": "feat/x", "sha": sha}]))
             self.assertEqual(self._snapshot(path), before)
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._local_fixture(home)
             (path / "notes.txt").write_text("wip\n", encoding="utf-8")
             out = self._land_local(sha)
@@ -1196,7 +1202,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
     def test_local_keep_branch_or_refusal_touches_nothing_and_errors_never_flip_the_exit(self):
         from tests._repo_fixtures import _cli
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             repo, path, sha = self._local_fixture(home)
             _dead_registration(repo)
             for label, kw in (("keep branch", {"delete_branch": False}), ("refused", {"expected_head_sha": "c" * 40})):
@@ -1253,7 +1259,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
 
     def test_github_merge_releases_owned_worktrees_and_deletes_the_worker_branch(self):
         for ignored in (False, True):
-            with self.subTest(ignored=ignored), isolated_hermes_home() as home:
+            with self.subTest(ignored=ignored), isolated_hermes_home(stores=True) as home:
                 fx, path, sha = self._forge_fixture(home, ignored=ignored)
                 before = self._snapshot(path)
                 res = self._merge_github(_WORKER, sha)
@@ -1272,13 +1278,13 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
                 self._assert_recorded("land_change", res, home)
 
     def test_github_merge_holds_non_worker_or_moved_branches_and_skips_unconfirmed_merges(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             fx, path, sha = self._forge_fixture(home, "feature/custom")
             res = self._merge_github("feature/custom", sha)
             self.assertEqual(res["worktree_cleanup"]["held"],
                              [{"worktree": None, "branch": "feature/custom", "reason": "is not a Factonio worker branch"}])
             self.assertEqual(_git(fx.local, "rev-parse", "refs/heads/feature/custom"), sha)
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home(stores=True) as home:
             fx, path, sha = self._forge_fixture(home)
             with _git_env():
                 moved = _commit(path, {"later.txt": "l\n"}, "later")
@@ -1303,7 +1309,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
         from factonio.verification.land_gate import GateDecision
 
         for merged in (True, False):
-            with self.subTest(merged=merged), isolated_hermes_home() as home:
+            with self.subTest(merged=merged), isolated_hermes_home(stores=True) as home:
                 fx, path, sha = self._forge_fixture(home)
                 remove_repo("acme/sample")
                 add_repo("https://gitlab.com/grp/svc", local_path=str(fx.local), clone=False, inspect_remote=False)

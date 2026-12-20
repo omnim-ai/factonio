@@ -22,7 +22,7 @@ from factonio.harness import schema as hs
 
 PHASES = {k: ["true"] for k in hs.PHASE_KEYS}
 SARIF_REPORT: dict[str, Any] = {"parser": "sarif", "path": "reports/lint.sarif"}
-V2_RETIRED = ("harness.json schema_version 2 is retired (schema_version must be 3 or 4): "
+V2_RETIRED = ("harness.json schema_version 2 is retired (schema_version must be 3, 4 or 5): "
               "run `hermes factonio harness migrate <repo>`")
 
 
@@ -60,9 +60,10 @@ class TestVocabularyV4(unittest.TestCase):
         self.assertEqual(voc.V4_ONLY_HOOK_KINDS, {"o11y_check", "flag_audit"})
         self.assertEqual(voc.RESERVED_HOOK_KINDS, frozenset())
         self.assertEqual(voc.GAP_IDS, voc.HOOK_KINDS[:-1])
-        self.assertEqual(voc.V3_PLUS_SCHEMA_VERSIONS, (3, 4))
+        self.assertEqual(voc.V3_PLUS_SCHEMA_VERSIONS, (3, 4, 5))
         for manifest, want in (({"schema_version": 3}, True), ({"schema_version": 4}, True),
-                               ({"schema_version": 2}, False), ({"schema_version": 5}, False),
+                               ({"schema_version": 5}, True), ({"schema_version": 2}, False),
+                               ({"schema_version": 6}, False),
                                ({"schema_version": True}, False), ({"schema_version": 3.0}, False),
                                ({"schema_version": "4"}, False), ({}, False), (None, False), ([3], False)):
             with self.subTest(manifest=manifest):
@@ -253,7 +254,7 @@ class TestSchemaV4(unittest.TestCase):
                                      "runtime"])
         self.assertEqual((out["schema_version"], out["runtime"]), (4, {"runner": "host"}))
         for bad in ({**_v2(), "schema_version": 1}, _v3(setup_command=["x"]), _v3(toolkit=TOOLKIT), _v4(toolkit={}),
-                    _v2(toolkit=TOOLKIT), {**_v2(), "schema_version": 5}):
+                    _v2(toolkit=TOOLKIT), {**_v2(), "schema_version": 6}):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cannot migrate"):
                 hs.migrate_manifest(bad)
 

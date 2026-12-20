@@ -52,12 +52,25 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, laneScene, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, insightsScene, interventionScene, laneScene, qaOverflow, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
     // blockers, then the same five); calm lands on the Work list with nothing selected.
-    const lanes = laneScene(new URLSearchParams(location.search).get('scene'), 'dashboard');
+    // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards and lands on the Work tab with
+    // the first one selected (`interventionScene`; `&check=present|unavailable` on `recovery`, `&tab=work&item=<id>`).
+    const qs = new URLSearchParams(location.search);
+    // `?scene=dependencies|dependencies-no-plan|dependencies-stress|dependencies-legacy` serves Unit dependencies and
+    // selects their Workstream unless the URL names one (`workDepsScene`).
+    const cards = interventionScene(qs.get('scene'), 'dashboard', qs.get('check') ?? undefined);
+    // `?tab=insights&scene=insights-legacy|loading|empty|calls-unavailable|error|refresh-error`: Insights from an older backend,
+    // a pending, empty, call-less or failing (retryable) performance answer, or a live refresh that fails over loaded plots
+    // (`insightsScene`). Requests: `window.__harnessRequests`.
+    // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|decide|older|all` opens the Retry assessment Unit in the
+    // Inspector (`retryLimitScene`); the owner scene's `POST /retry-decision` succeeds once, then serves the decision.
+    const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard');
+    const deps = workDepsScene(qs.get('scene'));
+    const lanes = cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
     // drafts it (`ready` with a model, `partial` the model timed out, `unconfigured` no evidence model).
@@ -82,7 +95,8 @@ DASHBOARD_HTML = f"""<!doctype html>
 
     // dashboard.png is the Work tab with PR #352 open in the Inspector beside the list, unless the URL names a tab
     // (`?tab=work&item=` is inbox.png: the selected gate). The status-bar Beacon reads GET /status.attention.
-    if (!new URLSearchParams(location.search).has('tab')) history.replaceState(null, '', location.pathname + (lanes && location.search.includes('scene=calm') ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
+    if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards || qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
+    if (deps && !qs.has('ws')) history.replaceState(null, '', `${{location.pathname}}?${{new URLSearchParams({{ ...Object.fromEntries(qs), tab: 'work', ws: deps.ws }})}}`);
     if (drafting && !new URLSearchParams(location.search).has('preset')) history.replaceState(null, '', `${{location.pathname}}${{location.search}}&preset=flagged`);
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
@@ -92,6 +106,39 @@ DASHBOARD_HTML = f"""<!doctype html>
       await new Promise(r => setTimeout(r, 40));
       document.querySelector('[data-action="draft-evidence"]')?.click();
       await new Promise(r => setTimeout(r, 80));
+    }}
+    // Controls clipped by the Work columns, a horizontally scrolling column and clipped card text land in data-qa-overflow
+    // (no card rendered: `fc2-iv:missing`; a dependencies scene without its Units: `units:missing`); `?qa=1` measures
+    // every card disclosure open.
+    if (cards || deps) {{
+      const settle = () => new Promise(r => setTimeout(r, 80));
+      await settle();
+      const found = await qaOverflow(['.fc2-work-list', '.fc2-work-detail'], settle, qs.get('qa') === '1');
+      if (cards && !document.querySelector('.fc2-work-detail .fc2-iv')) found.push('fc2-iv:missing');
+      if (deps && !document.querySelector('.fc2-work-detail [data-section="units"]')) found.push('units:missing');
+      document.body.dataset.qaOverflow = found.join(',');
+    }} else if (qs.get('tab') === 'insights') {{
+      // `refresh-error`: ready once the failed refresh's note shows over the loaded plots (at most 5 s).
+      for (let i = 0; qs.get('scene') === 'insights-refresh-error' && i < 50 && !document.querySelector('.fc2-ins .fc2-content > .fc2-note'); i++) {{
+        await new Promise(r => setTimeout(r, 100));
+      }}
+      // `&inspect=<metric>`: select that metric's newest point from the keyboard (its inline comparison opens) and, with
+      // `&open=1`, open its first contributor in place.
+      const plot = qs.get('inspect') && document.querySelector(`.fc2-ins-prow[data-metric="${{qs.get('inspect')}}"] .fc2-ins-plot`);
+      if (plot) {{
+        plot.focus();
+        plot.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'End', bubbles: true }}));
+        for (let i = 0; i < 50 && !document.querySelector('.fc2-ins-detail [data-action="open-contributor"]'); i++) await new Promise(r => setTimeout(r, 40));
+        if (qs.get('open') === '1') document.querySelector('.fc2-ins-detail [data-action="open-contributor"]')?.click();
+        await new Promise(r => setTimeout(r, 120));
+      }}
+      // Insights: controls clipped by the view and a horizontally scrolling view or page (`fc2-ins:missing`: not rendered).
+      const found = await qaOverflow(['.fc2-ins'], () => new Promise(r => setTimeout(r, 80)));
+      if (!document.querySelector('.fc2-ins')) found.push('fc2-ins:missing');
+      if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1) found.push('page:scroll-x');
+      document.body.dataset.qaOverflow = found.join(',');
+      // Last, once nothing re-renders: the selected row at the top of the view (a re-render would reset the scroll).
+      document.querySelector(`.fc2-ins-prow[data-metric="${{qs.get('inspect')}}"]`)?.scrollIntoView({{ block: 'start' }});
     }}
     window.__ready = true;
   </script>
@@ -135,7 +182,7 @@ SIDEBAR_HTML = f"""<!doctype html>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · 4 units</div>
             <div>Definition and the approved design are shared by every unit. <strong>PR #352</strong> passed every gate and waits for you to land it; two more units are building.</div>
             <div class="hd-tool-chip"><span class="dot run"></span>PR #354 · AI Verification running · PR #355 · Build running</div>
-            <div>A design and a blocked question also wait on you. Land, approve or reply in the Factonio sidebar without leaving this chat; the Beacon below counts what needs you in every chat.</div>
+            <div>A design and a worker's question also wait on you. Land, approve or draft your answer in the Factonio sidebar without leaving this chat; the Beacon below counts what needs you in every chat.</div>
             <div class="hd-yt" id="yt-mount"></div>
           </div>
         </div>
@@ -158,7 +205,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, laneScene, railFault, RAIL_GLOBAL_INBOX, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, cardsScene, dependenciesScene, dependenciesQa, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -171,10 +218,27 @@ SIDEBAR_HTML = f"""<!doctype html>
     // Beacon; `?idle=1` focuses no session over an empty store (the idle watermark); `?session=none` focuses no chat;
     // `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items and nothing blocking, so no warn tone and
     // no hold control; blocking: the blockers, one hold control in the sidebar, then the same five);
+    // `?scene=verify-<name>` serves one Workstream whose Unit opens on its verification state (`verifyScene`);
+    // `?scene=cards` serves the Workstream and Unit card states the default sidebar never shows together (`cardsScene`);
+    // `?scene=retry-1`…`retry-7` serve the approved retry / rerun / Specialist reviews cases, `retry-all` all seven and
+    // `retry-fallback` Cases 1, 3 and 6 as an older backend serves them, `retry-reruns` Case 1 with Behavior Check run
+    // three times (`retryScene`); `?scene=retry-limit-all|owner|today|running|not-started|disabled|unknown|decide|older` serve the Retry
+    // assessment step's Cases (`retryLimitScene`);
+    // `?scene=dependencies|dependencies-open|dependencies-no-plan|dependencies-stress|dependencies-legacy|dependencies-ids` serves Unit
+    // dependencies and Queued reasons (`dependenciesScene`; `&deps=open|closed` overrides where the row starts);
+    // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
+    // (`interventionScene`; `&check=present|unavailable` on `recovery`);
+    // `?scene=mark-done` advertises `workstream_done`: the workstream menu offers `Mark Done`, whose POST succeeds, or
+    // with `&refuse=1` is refused inline (`markDoneScene`);
     // `?status=pending|legacy|error` and `?v2=missing|error` fail the `/status` and rail list reads (`railFault`).
     const qs = new URLSearchParams(location.search);
     window.__fcRestFault = railFault(qs.get('status'), qs.get('v2'));
-    const lanes = laneScene(qs.get('scene'), 'sidebar');
+    const verify = verifyScene(qs.get('scene'));
+    const cards = interventionScene(qs.get('scene'), 'sidebar', qs.get('check') ?? undefined);
+    const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
+    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene'));
+    const deps = dependenciesScene(qs.get('scene'));
+    const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{
       const base = window.__fcV2Scene;
       window.__fcV2Scene = (route, query) => lanes(route, query) ?? base(route, query);
@@ -186,8 +250,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     window.__fcMock = {{ sessionId: unfocused ? null : RAIL_SESSION, visible: true, __version: 1 }};
     const {{ regs }} = await bootPlugin((path) => {{
       if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
-      return {{}};
-    }}, {{ 'rail.open': RAIL_OPEN }});
+      return markDone?.rest(path) ?? {{}};
+    }}, verify?.stored ?? cards?.stored ?? qaCards?.stored ?? deps?.stored ?? {{ 'rail.disclosure': RAIL_OPEN, 'rail.items': RAIL_ITEMS_OPEN }});
 
     const paneW = Number(qs.get('pane'));
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
@@ -197,28 +261,33 @@ SIDEBAR_HTML = f"""<!doctype html>
     __mount(document.getElementById('yt-mount'), () => regs['your-turn'].data.render({{ attrs: yt, sessionId: RAIL_SESSION }}));
     const settle = (ms = 60) => new Promise(r => setTimeout(r, ms));
     await settle(120);
+    // A verify scene's Workstream is not Active (waiting / done): open its section so the stored Unit shows.
+    if (verify) document.querySelectorAll('[data-action="toggle-ws"][aria-expanded="false"]').forEach(b => b.click());
+    if (verify) await settle(120);
+    // An intervention scene opens more items than the stack's fold shows: unfold it.
+    if (cards?.unfold) document.querySelector('[data-action="fold-needs"][aria-expanded="false"]')?.click();
+    if (cards?.unfold) await settle(120);
     if (qs.get('archive') === '1') {{
       document.querySelector('[data-action="ws-menu"]')?.click();
       await settle();
       document.querySelector('[data-action="ws-archive"]')?.click();
       await settle();
     }}
-    // The first workstream's `Decisions` disclosure opens (its newest human Ledger rows).
-    document.querySelector('.fc2-rws-dec .fc2-disc-btn')?.click();
+    // The first workstream's `Decisions` disclosure opens (its newest human Ledger rows); a dependencies scene keeps
+    // it closed and opens each `Dependencies` row its preset (or `&deps=open`) starts open.
+    if (!deps) document.querySelector('.fc2-rws-dec .fc2-disc-btn')?.click();
+    if (deps && (qs.has('deps') ? qs.get('deps') === 'open' : deps.open)) document.querySelectorAll('[data-action="toggle-deps"][aria-expanded="false"]').forEach(b => b.click());
     await settle();
     if (qs.get('popover') === '1') {{
       document.querySelector('.fc2-beacon')?.click();
       await settle(120);
     }}
-    // Controls clipped by the pane edge, or a horizontally scrolling rail, land in data-qa-overflow.
-    const rail = document.querySelector('.fc2-rail');
-    const edge = rail?.getBoundingClientRect();
-    const clipped = edge ? [...rail.querySelectorAll('button, a')].filter(b => {{
-      const r = b.getBoundingClientRect();
-      return r.width > 0 && (r.left < edge.left - 0.5 || r.right > edge.right + 0.5);
-    }}).map(b => b.dataset.action || b.textContent.trim()) : [];
-    if (rail && rail.scrollWidth > rail.clientWidth + 1) clipped.push('fc2-rail:scroll-x');
-    document.body.dataset.qaOverflow = clipped.join(',');
+    // Controls clipped by the pane edge, a horizontally scrolling rail and clipped card text land in data-qa-overflow
+    // (an intervention scene with no card rendered: `fc2-iv:missing`); `?qa=1` measures every card disclosure open.
+    const found = await qaOverflow(['.fc2-rail'], settle, qs.get('qa') === '1');
+    if (cards && !document.querySelector('.fc2-rail .fc2-iv')) found.push('fc2-iv:missing');
+    if (deps) found.push(...dependenciesQa(document.querySelector('.fc2-rail')));
+    document.body.dataset.qaOverflow = found.join(',');
     window.__ready = true;
   </script>
 </body>
@@ -246,17 +315,19 @@ RAIL_LAYOUT_HTML = f"""<!doctype html>
     import {{ __mount }} from 'react';
     import {{ bootPlugin, railInbox, railList, railUnit, railWs, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
-    // Running headers (short, the Code Check `0/1` case, no units, long) beside the other statuses with the same titles.
+    // Running headers (short, the Code Check `0/1` case, no units, long; each with served running work) beside the
+    // other statuses with the same titles; the attention header's running card shows that its tone glyph wins.
     const LONG = 'Token-bucket rate limiting for /v1/events with Retry-After headers';
     const q = (k) => railUnit(k, `Unit ${{k}}`, 'queued', ['pending', 'pending', 'pending', 'pending']);
     const m = (k) => railUnit(k, `Unit ${{k}}`, 'merged', ['pass', 'pass', 'pass', 'pass']);
+    const running = {{ running_count: 1 }};
     const list = railList('session', [
-      railWs('run-short', 'Rail', 'in_progress', [q('a')]),
-      railWs('run-badge', 'Fix Workstream badge', 'in_progress', [q('b')]),
-      railWs('run-nounits', 'Assisted evidence drafting', 'in_progress', [], {{ planned_units: null }}),
-      railWs('run-long', LONG, 'in_progress', [m('c'), m('d'), m('e'), q('f')]),
-      railWs('wait-badge', 'Fix Workstream badge', 'waiting', [q('g')]),
-      railWs('attn-long', LONG, 'attention', [q('h')]),
+      railWs('run-short', 'Rail', 'in_progress', [q('a')], running),
+      railWs('run-badge', 'Fix Workstream badge', 'in_progress', [q('b')], running),
+      railWs('run-nounits', 'Assisted evidence drafting', 'in_progress', [], {{ planned_units: null, ...running }}),
+      railWs('run-long', LONG, 'in_progress', [m('c'), m('d'), m('e'), q('f')], running),
+      railWs('wait-badge', 'Fix Workstream badge', 'waiting', [q('g')], {{ status_reason: 'Between units' }}),
+      railWs('attn-long', LONG, 'attention', [q('h')], running),
       railWs('done-badge', 'Fix Workstream badge', 'done', [m('i')]),
     ]);
     window.__fcV2Scene = (route, query) => {{
@@ -267,7 +338,8 @@ RAIL_LAYOUT_HTML = f"""<!doctype html>
       return undefined;
     }};
     window.__fcMock = {{ sessionId: RAIL_SESSION, visible: true, __version: 1 }};
-    const {{ regs }} = await bootPlugin(() => ({{}}), {{ 'rail.filter': 'all' }});
+    // The waiting header starts closed (a stored override), so each flip leaves enough open to scroll at every width.
+    const {{ regs }} = await bootPlugin(() => ({{}}), {{ 'rail.filter': 'all', 'rail.disclosure': [{{ id: 'wait-badge', open: false, status_at_toggle: 'waiting' }}] }});
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     const settle = (ms = 80) => new Promise(r => setTimeout(r, ms));
     const box = (el) => {{
@@ -425,7 +497,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount, __rerender }} from 'react';
-    import {{ bootPlugin, railCard, railCi, railDesignActions, railDetail, railGate, railInbox, railItem, railList, railRound, railUnit, railWs, v2Action, RAIL_MECH_PASS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, railCard, railCi, railDesignActions, railDetail, railGate, railInbox, railItem, railList, railOpened, railRound, railUnit, railWs, v2Action, RAIL_MECH_PASS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     const SESSION = 'sess_demo';
     const WS = 'acme-payments-api-rate-limit-i42';
@@ -433,7 +505,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
     const TITLE = 'Token-bucket rate limiting for /v1/events';
     const P = 'pass', W = 'pending', R = 'running';
     const HEAD = 'f8b30d9a41c27e5b6d0f3a9c8e7b1d2f4a6c5e90';
-    const CHANGE = {{ forge: 'github', change_id: 42, url: null, head_sha: HEAD, state: 'open' }};
+    const CHANGE = {{ forge: 'github', change_id: 42, url: 'https://github.com/acme/payments-api/pull/42', head_sha: HEAD, state: 'open' }};
     const UNIT = 'Token-bucket middleware & UI quota badge';
     // Served framing cards (Define, then Design) and per-step detail of PR #42: its rounds, checks and Merge Gate.
     const DEFINE_RUN = railCard('t_def42', 'define', 'running', 'claude-opus-5-5', {{ title: 'spec.md', active_seconds: 95, agoSecs: 132 }});
@@ -509,7 +581,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
             <div><strong>PR #42 is ready to land.</strong> Merge policy is <code>ask</code>: press and hold <strong>Land #42</strong> in the Factonio sidebar (or type the first 7 characters of the head SHA).</div>`),
         status: 'needs_you', served: SERVED.merged, items: [LAND_ITEM], units: [railUnit('pr:42', UNIT, 'gate_wait', [P, P, P, P], {{ badge: 'Ready to land', tone: 'warn',
           active_seconds: 3749, status_line: 'Land #42', change: CHANGE, need: {{ item_id: LAND_ITEM.id, kind: 'land_change' }} }})] }},
-      {{ badge: 'STEP 8 / 8', caption: 'Landed: PR #42’s Signal Spine opens in place (two columns from 560 px); Open in Inspector ↗ for the full history', chat: bot(`
+      {{ badge: 'STEP 8 / 8', caption: 'Landed: PR #42’s Signal Spine opens in place, one column at any width; Unit in dashboard ↗ for the full history', chat: bot(`
             <div class="hd-tool-chip"><span class="dot"></span>Land #42 held · factonio_land_change → squash-merged acme/payments-api#42</div>
             <div><strong>Shipped!</strong> PR #42 passed CI, independent Code Check and hidden Behavior Check on commit <code>f8b30d9</code> and was squash-merged to <code>main</code>.</div>
             <div style="color:var(--ui-text-secondary);">Open any unit in the Factonio sidebar to read its stages, verdicts and timings in place.</div>`),
@@ -551,7 +623,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
     const stepParam = Number(new URLSearchParams(location.search).get('step') ?? '0');
     const stepAt = Number.isFinite(stepParam) ? Math.max(0, Math.min(STEPS.length - 1, stepParam)) : 0;
     // Each frame is its own page load: a step that shows PR #42's Signal Spine boots with that unit open.
-    const {{ regs }} = await bootPlugin(() => ({{}}), {{ 'rail.open': STEPS[stepAt].open ? [`${{WS}}\\u0000pr:42`] : [] }});
+    const {{ regs }} = await bootPlugin(() => ({{}}), {{ 'rail.disclosure': STEPS[stepAt].open ? railOpened(STEPS[stepAt].units.map(u => [WS, u])) : [] }});
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
 

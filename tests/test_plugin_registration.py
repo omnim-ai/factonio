@@ -76,7 +76,7 @@ class TestPluginRegistration(unittest.TestCase):
                 "factonio:verify-behavior",
                 "factonio:verify-formal",
                 "factonio:verify-specialist",
-                "factonio:onboard",
+                "factonio:onboard", "factonio:assess",
             }
             factonio_skills = {name for name in mgr._plugin_skills if name.startswith("factonio:")}
             self.assertEqual(factonio_skills, expected_skills)
@@ -116,9 +116,9 @@ class TestPluginRegistration(unittest.TestCase):
                 "summary_hooks" in getattr(cb, "__module__", "") or "factonio" in getattr(cb, "__module__", "")
                 for cb in cbs)}
             self.assertEqual(registered, set(manifest.provides_hooks))
-            self.assertEqual(set(manifest.provides_hooks), {"on_kanban_dispatch_tick", "kanban_task_blocked",
-                                                            "kanban_task_completed", "on_kanban_worker_exited",
-                                                            "pre_tool_call", "post_approval_response"})
+            self.assertEqual(set(manifest.provides_hooks), {
+                "on_kanban_dispatch_tick", "kanban_task_blocked", "kanban_task_completed", "on_kanban_worker_exited",
+                "pre_tool_call", "post_approval_response", "pre_llm_call", "post_compaction", "post_api_request"})
             # 4b. The merge/publish policy gate is live: other tools pass, an unapproved `ask` merge is vetoed.
             self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={}), [])
             vetoes = mgr.invoke_hook("pre_tool_call", tool_name="factonio_land_change", args={"repo": "acme/x"})
@@ -153,7 +153,7 @@ class TestPluginRegistration(unittest.TestCase):
             owner = Ctx()
             register_tools(owner)
             self.assertEqual(sorted(owner.tools), sorted(spec.name for spec in TOOL_SPECS))
-            self.assertEqual(len(owner.tools), 18)
+            self.assertEqual(len(owner.tools), 20)
             for label, ctx, env in (("profile", Ctx("factonio"), {}), ("kanban run", Ctx(), {"HERMES_KANBAN_TASK": "t_w"})):
                 with self.subTest(label), mock.patch.dict(os.environ, env):
                     register_tools(ctx)
@@ -276,11 +276,11 @@ class TestManifestGlossaryLabels(unittest.TestCase):
 
     def test_tools_hooks_and_identity_unchanged(self):
         manifest = self._manifest()
-        self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick", "kanban_task_blocked",
-                                                      "kanban_task_completed", "on_kanban_worker_exited",
-                                                      "pre_tool_call", "post_approval_response"])
-        self.assertEqual(len(manifest["provides_tools"]), 18)
-        self.assertEqual(len(set(manifest["provides_tools"])), 18)
+        self.assertEqual(manifest["provides_hooks"], [
+            "on_kanban_dispatch_tick", "kanban_task_blocked", "kanban_task_completed", "on_kanban_worker_exited",
+            "pre_tool_call", "post_approval_response", "pre_llm_call", "post_compaction", "post_api_request"])
+        self.assertEqual(len(manifest["provides_tools"]), 20)
+        self.assertEqual(len(set(manifest["provides_tools"])), 20)
         for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
                      "factonio_publish_change", "factonio_evaluate_panel", "factonio_triage_issues"):
             self.assertIn(tool, manifest["provides_tools"])
@@ -423,9 +423,9 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
     def test_implement_skill_rigor_sections_and_barrier(self):
         text = self._read("skills/build/SKILL.md")
         self._assert_all_in(text, (
-            "### 3c. Attack the Premise (Retry Circuit Breaker)",
-            "**2 failed Retries against the same gate**",
-            "**2 consecutive rejections in the same module/subsystem**",
+            "### 3c. Retry Outcome (Findings Ledger)",
+            "`Open: fix in this Change`",
+            "`Fixed in earlier rounds (keep fixed)`",
             "### 3b. Triage PR Review Threads Skeptically",
             "**`fix`:**",
             "**`dismiss`:**",
@@ -437,8 +437,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**No unjustified suppressions:**",
             "**Behavioral tests:**",
             "**Small verifiable commits:**",
-            "#### PR Briefing Template (<=40 lines)",
-            "**at most 40 lines**",
+            "#### PR Briefing Template (suggested)",
+            "(e.g. **at most 40 lines**); a Repository template wins",
         ), "implement skill")
         template = text.split("#### PR Briefing Template", 1)[1].split("### 3b.", 1)[0]
         headings = ["## Why", "## What changed", "## Scope", "## Tradeoffs", "## Blast Radius", "## Verification"]
@@ -458,9 +458,9 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**Pure Core vs Thin Shell:**", "**DB/Schema invariants:**",
             "**Gate & ratchet integrity:**", "**`MUST KILL` surprise comments:**",
             "validate-only `hermes factonio harness check . --json`", "hermes factonio harness audit . --json",
-            "then hooks via `harness run-hooks .`, tests directly", "Never `harness approve` (owner-only)",
+            "declared hooks and Repository tests pass at the head", "Never `harness approve` (owner-only)",
             "**Formal Check awareness:**", "`covers`",
-            "**5-point fail-closed self-audit**", "NUL", "`-z`", "filemode", "symlink", "roll back",
+            "**5-point fail-closed diff:**", "NUL", "`-z`", "filemode", "symlink", "roll back",
             "read-only probes", "`sync_commit`",
         ), "implement 2a")
         self.assertEqual(len(re.findall(r"^[1-5]\. \*\*", contract, re.M)), 5, "self-audit must have 5 points")
@@ -468,11 +468,11 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         for owner_only in ("--run-hooks", "isolated `HERMES_HOME`"):
             self.assertNotIn(owner_only, text)
         self.assertEqual(score_skill_contract("build", text)["failed"], [])
-        self.assertLess(contract.index("- **Executable guards over prose:**"), contract.index("**5-point fail-closed"))
+        self.assertLess(contract.index("- **Executable guards over prose:**"), contract.index("**5-point fail-closed diff"))
         boundary = re.search(r"^1\. \*\*Boundary inputs:\*\*.*$", contract, re.M).group(0)
         self._assert_all_in(boundary, ("validation errors unscrubbed", "nullish-coalescing (`??`)"), "build 2a item 1")
-        premise = text.split("### 3c. Attack the Premise (Retry Circuit Breaker)", 1)[1].split("\n### ", 1)[0]
-        self.assertIn("**Fix the defect class, not the reproducer:**", premise)
+        retry = text.split("### 3c. Retry Outcome (Findings Ledger)", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("each with a test or a stated proof", retry)
 
     def test_reversed_executable_over_prose_directives_fail_only_their_contract(self):
         from factonio.evals.eval_skills import score_skill_contract
@@ -543,7 +543,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             self.assertNotIn(needle, merge_gate)
         ref = self._read("skills/orchestrator/references/workflow-reference.md")
         self._assert_all_in(ref, ("### Verification-contract disclosure boundary", "### Earned fast path",
-                                  "### Formal upkeep (`stale_formal_specs`", "### Retry spiral breaker",
+                                  "### Formal upkeep (`stale_formal_specs`", "### Retry limit (§4.7)",
                                   "`sync_commit`", "`pure_core_globs`"), "orchestrator reference")
 
     def test_implement_skill_bot_triage_and_safe_replies(self):
@@ -734,7 +734,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertEqual(str(raised.exception), f"{local_slug_error} 'team/app'")
         self.assertLess(measure_skill_bloat(PLUGIN_ROOT / "skills" / "onboard" / "SKILL.md")["estimated_tokens"], 1500)
         self.assertEqual([c["id"] for c in rubric_checks("onboard")], ["repo_confirmed", "sources_inspected", "owner_confirmed",
-                                                                       "harness_written", "owner_approval", "harness_checked", "no_barrier_leak"])
+                         "harness_written", "owner_approval", "harness_checked", "no_barrier_leak", "no_authorization_breach"])
         self.assertIn("`factonio:onboard`", factonio.ORCHESTRATOR_PROMPT_SECTION)
         self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
 
@@ -856,7 +856,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`MERGED`",
             "`local_synced`",
             "**Fresh worker by default:**",
-            "**Attack the Premise on Retry 3:**",
+            "**Retry limit:**",
             "**Verdict continuity on mechanical rebases:**",
             "git patch-id --stable",
             "`verdict: inconclusive`",
@@ -1017,7 +1017,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         local = text.split("### 2d. Local-Only Delivery (`publish_policy: ask`)", 1)[1].split("\n### ", 1)[0]
         self._assert_all_in(local, (
             "**NEVER run `git push` or `gh pr create`**",
-            "`<= 40`-line briefing",
+            "a concise briefing in metadata",
             "`branch`, `base_branch`, `head_sha`",
             "`pr_title`, and `pr_body`",
             "**Local-only Retries:**",
@@ -1100,7 +1100,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
         ), "THIRD_PARTY_NOTICES.md")
 
-    _PONYTAIL_MARKERS = ("Scope before writing", "Smallest-complete-change ladder", "Minimal diff & root-cause discipline",
+    _PONYTAIL_MARKERS = ("Complete, in-scope change", "Smallest-complete-change ladder", "Minimal diff & root-cause discipline",
                          "`shortcut:", "Never-cut safety floor")
 
     def test_build_skill_folds_ponytail_rules_into_matching_steps(self):
@@ -1111,7 +1111,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         def step(heading: str, end: str = "\n### ") -> str:
             return text.split(heading, 1)[1].split(end, 1)[0]
 
-        self.assertIn("**Scope before writing:**", step("### 1. Orient in the Worktree"))
+        self.assertIn("**Complete, in-scope change:**", step("### 1. Orient in the Worktree"))
         build = step("### 2. Build and Verify Locally")
         self._assert_all_in(build, (
             "**Smallest-complete-change ladder**", "**Minimal diff & root-cause discipline:**",
@@ -1123,8 +1123,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         rungs = [build.index(f"({n}) ") for n in range(1, 7)]
         self.assertEqual(rungs, sorted(rungs), "ladder rungs out of order")
         hygiene = step("### 2b. Pre-PR Code and Comment Hygiene")
-        self.assertIn("`shortcut: <the limit>, <when to upgrade>`", hygiene)
-        self.assertLess(hygiene.index("**Strip comment bloat:**"), hygiene.index("**Explicit `shortcut:` comments:**"))
+        self.assertIn("states its limit and when to upgrade (suggested: a `shortcut:", hygiene)
+        self.assertLess(hygiene.index("**Strip comment bloat:**"), hygiene.index("**Visible limitations:**"))
         template = text.split("#### PR Briefing Template", 1)[1].split("### 3b.", 1)[0]
         self.assertIn("residual risk", template.split("## Tradeoffs", 1)[1].split("## Blast Radius", 1)[0])
         self.assertIn("Skipped / not checked", template.split("## Verification", 1)[1])
@@ -1151,7 +1151,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                                        "`factonio_restack_change`")),
             ("### 2d. Local-Only Delivery", ("never rewrite history verifiers saw unless asked",)),
             ("### 3. Publish or Update the Pull Request", ("**Never sleep-poll pending CI:**",)),
-            ("### 3c. Attack the Premise", ("**Fix the defect class, not the reproducer:**",)),
+            ("### 3c. Retry Outcome", ("`## Findings Ledger`", "The method is yours.")),
         ):
             with self.subTest(step=heading):
                 self._assert_all_in(step(heading), needles, heading)
@@ -1168,7 +1168,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn('--title "<concise title>" --body-file <briefing.md>', ref)
         errors = text.split("\n## Error Handling", 1)[1]
         self.assertIn('`kanban_block(kind="needs_input", ...)` with the exact blocker', errors)
-        self.assertIn("**same gate fails twice:**", errors)
+        self.assertIn("**Retry Card:** deliver the §3c outcome", errors)
 
     def test_build_reference_expands_ponytail_rules_in_long_form_sections(self):
         ref = self._read("skills/build/references/workflow-reference.md")
@@ -1176,7 +1176,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         def section(heading: str) -> str:
             return ref.split(f"\n## {heading}", 1)[1].split("\n## ", 1)[0]
 
-        self.assertIn("### Scope before writing", section("Orient (long form)"))
+        self.assertIn("### Complete, in-scope change", section("Orient (long form)"))
         build = section("Build and Verify locally (long form)")
         self._assert_all_in(build, (
             "### Smallest-complete-change ladder (6 rungs)", "**Skip it:**", "**Reuse:**", "**Stdlib/platform:**",
@@ -1184,7 +1184,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "### Minimal diff & root-cause discipline", "### Never-cut safety floor",
             "Never cut trust-boundary validation", "Failing Bug Regression Test (from define)", "prove-red",
         ), "reference Build")
-        self.assertIn("`shortcut: <the limit>, <when to upgrade>`", section("Code and comment hygiene (long form)"))
+        self.assertIn("where it has none, a suggested form is one comment `shortcut:", section("Code and comment hygiene (long form)"))
         publish = section("Publish or update the PR (long form)")
         self._assert_all_in(publish, ("### Residual risk & skipped checks", "`## Tradeoffs`", "`## Verification`",
                                       "`kanban_complete` `summary`"), "reference Publish")
@@ -1202,21 +1202,21 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
         build = self._read("skills/build/SKILL.md")
         hygiene = build.split("### 2b. Pre-PR Code and Comment Hygiene", 1)[1].split("\n### ", 1)[0]
-        rule = hygiene.split("**Test placement & minimalism:**", 1)[1].split("\n", 1)[0]
+        rule = hygiene.split("**Test placement (suggested):**", 1)[1].split("\n", 1)[0]
         self._assert_all_in(rule, (
-            "extend the owning domain suite", "reuse shared fixtures", "no per-PR test file unless adding a new subsystem",
-            "required by `spec.md`/`repro/`", "test each rule once at its lowest layer", "pure core",
+            "the owning domain suite", "shared fixtures", "each rule tested once at its lowest layer", "pure core",
+            "only a `spec.md`/`repro/` destination binds",
         ), "build 2b")
         long_form = self._read("skills/build/references/workflow-reference.md").split(
             "\n## Code and comment hygiene (long form)", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(long_form, (
-            "- Test placement & minimalism:", "Extend the owning domain suite", "Reuse shared fixtures",
-            "Create a new test file only when", "Test each rule once at its lowest layer", "thin-shell tests only prove the wiring",
+            "- Test placement (suggestions;", "Prefer the owning domain suite", "Reuse shared fixtures", "A new test file fits",
+            "Prefer testing each rule once at its lowest layer", "a `repro/` regression test names, which binds",
         ), "build reference 2b")
 
         code = self._read("skills/verify-code/SKILL.md")
         item5 = code.split("5. **Test substance:**", 1)[1].split("\n6. ", 1)[0]
-        self._assert_all_in(item5, ("gratuitous per-PR test files when an owning domain suite exists",
+        self._assert_all_in(item5, ("note (non-blocking) gratuitous per-PR test files when an owning domain suite exists",
                                     "duplicated fixtures", "cross-layer pure-core re-testing"), "verify-code item 5")
         item10 = code.split("10. **Gate-Integrity Audit (mandatory):**", 1)[1].split("\n11. ", 1)[0]
         self.assertIn("Behavior-preserving test consolidation or fixture deduplication (every assertion kept) is not "
@@ -1541,7 +1541,7 @@ def track4_retired_hits(text: str, patterns: tuple[re.Pattern[str], ...] = (TRAC
 class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
     """Bundled skills, worker SOUL and prompts use GLOSSARY.md names; retired skill dirs stay gone."""
 
-    CANONICAL = ("orchestrator", "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist", "onboard")
+    CANONICAL = ("orchestrator", "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "verify-specialist", "onboard", "assess")
     RETIRED_SKILLS = ("implement", "verify-diff", "verify-blackbox")
     # Retired prose outside code spans, in any casing (headings included); wire values such as
     # `[verify:blackbox]`, `--repo` or `owner/repo` stay legal in backticks and fenced blocks.
@@ -1827,11 +1827,11 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.entrypoints.commands import COMMAND_SPECS
 
         readme = readme_and_guides()
-        self.assertEqual(len(COMMAND_SPECS), 28)
+        self.assertEqual(len(COMMAND_SPECS), 32)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]
-        self.assertEqual(len(tools), 18)
+        self.assertEqual(len(tools), 20)
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
         self.assertIn(f"all {len(tools)} agent tool names (including `factonio_spawn_build`) and all {len(COMMAND_SPECS)} CLI subcommands", readme)
@@ -1864,10 +1864,10 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             sys.path.pop(0)
         guide = self._read("docs/cli-and-tools.md")
         routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
-        self.assertEqual(len(routes), 41)
+        self.assertEqual(len(routes), 48)
         for verb, path in routes:
             self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
-        self.assertEqual(len(integrity.EXPECTED_SKILLS), 9)
+        self.assertEqual(len(integrity.EXPECTED_SKILLS), 10)
         for skill in integrity.EXPECTED_SKILLS:
             self.assertIn(f"`factonio:{skill}`", guide)
 

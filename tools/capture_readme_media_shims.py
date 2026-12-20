@@ -24,7 +24,13 @@ let memoStore = new Map();
 let activePath = 'root';
 let hookIdx = 0;
 let pendingEffects = [];
+// Refs attach after the rebuilt tree is in the document (React's commit), children first.
+let pendingRefs = [];
 let rerenderQueued = false;
+// Host node identity, like React's: render path, tag and key. `built` maps each identity of the latest render to its
+// node (null when two nodes share one, so neither is guessed); `identity` reads a node's back.
+let built = new Map();
+const identity = new WeakMap();
 
 function scheduleRender() {
   if (rerenderQueued) return;
@@ -141,6 +147,9 @@ function applyProps(el, props, isSvg) {
     } else if (k === 'onChange') {
       const tag = el.tagName.toLowerCase();
       el.addEventListener(tag === 'select' ? 'change' : 'input', v);
+    } else if ((k === 'onFocus' || k === 'onBlur') && typeof v === 'function') {
+      // React's onFocus / onBlur bubble (focusin / focusout), so a container sees its descendants' focus.
+      el.addEventListener(k === 'onFocus' ? 'focusin' : 'focusout', v);
     } else if (k.startsWith('on') && typeof v === 'function') {
       el.addEventListener(k.slice(2).toLowerCase(), v);
     } else if (k === 'disabled' || k === 'checked' || k === 'selected' || k === 'readOnly') {
@@ -190,6 +199,9 @@ function buildDom(vnode, path, inSvg = false) {
   const tag = String(vnode.type);
   const isSvg = inSvg || SVG_TAGS.has(tag);
   const el = isSvg ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
+  const id = `${path}|${tag}${vnode.key != null ? `#${vnode.key}` : ''}`;
+  identity.set(el, id);
+  built.set(id, built.has(id) ? null : el);
   const props = vnode.props || {};
   applyProps(el, props, isSvg);
   if (props.children !== undefined) {
@@ -199,14 +211,56 @@ function buildDom(vnode, path, inSvg = false) {
   if (tag === 'select' && props.value !== undefined && props.value !== null) {
     el.value = String(props.value);
   }
-  if (props.ref) setRef(props.ref, el);
+  if (props.ref) pendingRefs.push([props.ref, el]);
   return el;
+}
+
+/**
+ * Every render rebuilds the DOM, which drops the focus; React instead keeps a node whose path, type and key survive,
+ * so its focus stays. Hand a focus the rebuild dropped to the new node of the same identity. A removed, re-keyed,
+ * re-parented or now disabled control stays unfocused (as in the browser), a focus elsewhere is left alone, and
+ * effects run after this, so their deliberate focus moves (Escape's return to the stage row) still win.
+ */
+function keepFocus(prev, id) {
+  const now = document.activeElement;
+  if (id === undefined || prev.isConnected || (now && now !== document.body)) return;
+  const next = built.get(id);
+  if (next && next.isConnected && !next.disabled) next.focus({ preventScroll: true });
+}
+
+/**
+ * React keeps a surviving node, so its scroll offsets and the CSS custom properties effects set on it (the rail's
+ * measured heights) survive a render; carry both from each old node to the new node of the same identity.
+ */
+function scrolledNodes(nodes) {
+  return [...nodes].filter(([, el]) => el && (el.scrollTop || el.scrollLeft)).map(([id, el]) => [id, el.scrollLeft, el.scrollTop]);
+}
+
+function keepCustomProperties(prev) {
+  for (const [id, el] of built) {
+    const old = prev.get(id);
+    if (!old || !el) continue;
+    for (const name of Array.from(old.style ?? [])) {
+      if (name.startsWith('--') && !el.style.getPropertyValue(name)) el.style.setProperty(name, old.style.getPropertyValue(name));
+    }
+  }
 }
 
 function renderNow() {
   if (!roots.length) return;
   pendingEffects = [];
+  const focused = document.activeElement;
+  const focusedId = focused ? identity.get(focused) : undefined;
+  const prev = built;
+  const scrolled = scrolledNodes(prev);
+  built = new Map();
+  pendingRefs = [];
   roots.forEach((r, i) => r.container.replaceChildren(buildDom(r.component(), i ? `root:${i}` : 'root', false)));
+  keepCustomProperties(prev);
+  for (const [ref, el] of pendingRefs) setRef(ref, el);
+  pendingRefs = [];
+  for (const [id, left, top] of scrolled) built.get(id)?.scrollTo(left, top);
+  keepFocus(focused, focusedId);
   const effects = pendingEffects;
   pendingEffects = [];
   for (const eff of effects) {
@@ -343,7 +397,9 @@ export function useQuery({ queryKey, queryFn, enabled = true }) {
     }
   }
   const hit = cache.get(key);
-  return { data: hit.data, isLoading: hit.isLoading, isError: hit.isError, error: hit.error ?? null, dataUpdatedAt: hit.updated };
+  // Like the host's `refetch`: run `queryFn` again on the next render, keeping the cached data meanwhile.
+  const refetch = () => { cache.set(key, { ...cache.get(key), version: -1 }); __rerender(); return Promise.resolve(); };
+  return { data: hit.data, isLoading: hit.isLoading, isError: hit.isError, error: hit.error ?? null, dataUpdatedAt: hit.updated, refetch };
 }
 
 export function useQueryClient() {
@@ -355,17 +411,22 @@ export function useQueryClient() {
       cache.set(key, { data: next, version: state.__version, isLoading: false, isError: false, updated: Date.now() });
       __rerender();
     },
+    // Like the host's: matching queries refetch on their next render and keep their cached data meanwhile.
     invalidateQueries({ queryKey } = {}) {
-      if (!queryKey) {
-        cache.clear();
-      } else {
-        const prefix = JSON.stringify(queryKey).slice(0, -1);
-        for (const k of [...cache.keys()]) {
-          if (k.startsWith(prefix)) cache.delete(k);
-        }
+      const prefix = queryKey ? JSON.stringify(queryKey).slice(0, -1) : '';
+      for (const [k, hit] of [...cache.entries()]) {
+        if (k.startsWith(prefix)) cache.set(k, { ...hit, version: -1 });
       }
       __rerender();
       return Promise.resolve();
+    },
+    // Like the host's: matching queries leave the cache, so their next read fetches anew.
+    removeQueries({ queryKey } = {}) {
+      const prefix = queryKey ? JSON.stringify(queryKey).slice(0, -1) : '';
+      for (const k of [...cache.keys()]) {
+        if (k.startsWith(prefix)) cache.delete(k);
+      }
+      __rerender();
     }
   };
 }
@@ -496,11 +557,13 @@ html, body {
   background: var(--ui-chat-surface-background);
 }
 
+/* The pane is exactly --hd-pane-w wide: like the host's zone seam, the hairline is painted outside it, never a border
+   that takes a pixel from the plugin. */
 .hd-right-pane {
   width: var(--hd-pane-w, 320px); flex: none;
   display: flex; flex-direction: column;
   background: var(--ui-bg-sidebar);
-  border-left: 1px solid var(--ui-stroke-secondary);
+  box-shadow: -1px 0 0 var(--ui-stroke-secondary);
 }
 
 .hd-tabs {

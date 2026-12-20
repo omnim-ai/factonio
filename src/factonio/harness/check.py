@@ -32,6 +32,7 @@ from .runtime import (
     facade,
     find_dead_globs,
     get_root_hermes_home_path,
+    harness_plan_errors,
     head_commit,
     invariant_files,
     is_git_repo_path,
@@ -45,7 +46,6 @@ from .runtime import (
     setup_mutation,
     setup_state_snapshot,
     snapshot_cache_env,
-    verify_md_hook_errors,
 )
 from .schema import (
     DEFAULT_SETUP_TIMEOUT,
@@ -60,7 +60,6 @@ from .schema import (
     normalize_setup_steps,
     str_feature_map,
     validate_hooks,
-    validate_manifest,
     watched_file_warnings,
 )
 
@@ -89,7 +88,7 @@ def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnin
     return doctor
 
 
-def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str], errors: list[str],
+def check_run_hooks(root: Path, info: dict[str, Any], errors: list[str],
                      warnings: list[str], base_ref: Optional[str] = None,
                      progress_cb: Optional[ProgressCallback] = None,
                      parallel_hooks: bool = False,
@@ -104,22 +103,19 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
     except ValueError as exc:
-        if not md_hook_errors:
-            errors.append(str(exc))
+        errors.append(str(exc))
     return hooks_res
 
 
 def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
                     warnings: list[str]) -> tuple[list[str], dict[str, Any]]:
     """Manifest schema errors and the `find_dead_globs` verdict on the discovered harness's feature_map globs."""
-    manifest_errors: list[str] = []
+    # The shared complete-plan preflight; a corrupt harness.json blocks, never falling back to verify.md's commands.
+    manifest_errors = harness_plan_errors(info)[0]
     globs = find_dead_globs(root, None)
     if info["manifest_error"]:
-        # Blocking: a corrupt harness.json must never fall back to running verify.md's commands.
-        manifest_errors = [info["manifest_error"]]
-        errors.append(info["manifest_error"])
+        errors.extend(manifest_errors)
     elif info["manifest"] is not None:
-        manifest_errors = validate_manifest(info["manifest"])
         manifest_errors += [] if manifest_errors else journey_probe_errors(root, info["hooks"])
         errors.extend(manifest_errors)
         globs = find_dead_globs(root, info["manifest"])
@@ -250,7 +246,7 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
             if run_doctor:
                 out["doctor"] = check_run_doctor(root, info, errors, warnings, opts["approval"], session)
             if run_hooks:
-                out["hooks"] = check_run_hooks(root, info, opts["md_hook_errors"], errors, warnings, opts["base_ref"],
+                out["hooks"] = check_run_hooks(root, info, errors, warnings, opts["base_ref"],
                                                opts["progress_cb"], opts["parallel_hooks"], opts["approval"], session,
                                                cache_root)
             if run_probes:
@@ -260,11 +256,14 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
     return out
 
 
-def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optional[str]:
-    """Why no repository command may run (checked before owner approval), or None: a malformed or corrupt
-    harness.json, or a gate loosened vs the base (a loosened gate executes zero commands)."""
+def execution_blocker(manifest_errors: list[str], gate: dict[str, Any], md_hook_errors: list[str]) -> Optional[str]:
+    """Why no repository command (setup, Doctor, hook or probe) may run (checked before owner approval), or None: a
+    malformed or corrupt harness.json, invalid verify.md-sourced hooks (the complete effective plan, batch schedule
+    included), or a gate loosened vs the base (a loosened gate executes zero commands)."""
     if manifest_errors:
         return "harness.json is malformed"
+    if md_hook_errors:
+        return f"{VERIFY_MD_NAME} hooks are invalid"
     return "the harness gate is loosened vs the base" if gate["loosened"] else None
 
 
@@ -294,7 +293,7 @@ def check_harness(
     warnings: list[str] = []
     check_sections(info, errors, warnings)
     manifest_errors, globs = check_manifest(root, info, errors, warnings)
-    md_hook_errors = verify_md_hook_errors(info)
+    md_hook_errors = harness_plan_errors(info)[1]
     errors.extend(md_hook_errors)
     harness_base = formal_base(root, info)
     formal = check_formal_invariants(root, info, harness_base)
@@ -302,7 +301,7 @@ def check_harness(
     warnings.extend(formal["warnings"])
 
     schema_invalid = bool(manifest_errors)
-    skipped = execution_blocker(manifest_errors, gate)
+    skipped = execution_blocker(manifest_errors, gate, md_hook_errors)
     if skipped and (run_doctor or run_hooks or run_read_only_probes):
         warnings.append(f"Skipped Doctor commands, hooks and read-only probes: {skipped}")
         run_doctor = run_hooks = run_read_only_probes = False
@@ -322,7 +321,7 @@ def check_harness(
     executes = run_doctor or run_hooks or run_read_only_probes
     pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
     ran = check_execute(root, info, (run_doctor, run_hooks, run_read_only_probes), steps,
-                        {"approval": approval, "md_hook_errors": md_hook_errors, "base_ref": base_ref,
+                        {"approval": approval, "base_ref": base_ref,
                          "progress_cb": progress_cb, "parallel_hooks": parallel_hooks, "cache_root": cache_root},
                         errors, warnings, runner_session)
     if executes:
@@ -376,7 +375,7 @@ def list_journeys(repo_spec: str, evidence: Optional[str] = None) -> dict[str, A
     errors: list[str] = []
     check_sections(info, errors, [])
     check_manifest(root, info, errors, [])
-    errors += verify_md_hook_errors(info)
+    errors += harness_plan_errors(info)[1]
     configs: list[tuple[str, ReportConfig]] = []
     if not errors:
         configs = [(hook["name"], config) for hook in validate_hooks(info["hooks"])

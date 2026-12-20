@@ -18,7 +18,8 @@ import json
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-from . import interventions, taxonomy
+from ..metrics.workstream_summary import dissent_lead, verdict_tone
+from . import actions, interventions, retry_limit, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
@@ -36,9 +37,18 @@ SENTENCES: dict[str, str] = {
     "review_rejection": "Verification did not pass this unit; countersign the round to accept it.",
     "approve_harness": "The live .factonio/ harness is not approved; Mechanical Verification waits for you.",
     "audit_finding": "The trail audit flagged this decision; add evidence to close it.",
+    "specialist_rejection": "A required specialist reviewer rejected this unit or was inconclusive; countersign the "
+                            "failing reviews to accept them.",
+    "retry_limit_decision": "Retry limit: choose what happens next",
 }
 CLOSED_REASON = "The workstream is closed."
 IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
+# One-line Needs-you ``reason`` of the gate kinds (`make_item`; `rejection_reason` and `reply_reason` decide theirs).
+PUBLISH_REASON = "Verified branch ready to publish"
+DESIGN_REASON = "Design waits for your approval"
+HARNESS_REASON = "Harness waits for your approval"
+_TYPE_LABELS: dict[str, str] = dict(taxonomy.INTERVENTION_TYPES)
+_PHASE_LABELS: dict[str, str] = dict(taxonomy.CARD_PHASES_LABELS)
 
 Item = dict[str, Any]
 WorkstreamView = tuple[Mapping[str, Any], Mapping[str, Any]]  # `workstreams.project_view`: (detail, attention facts)
@@ -53,25 +63,43 @@ def item_id(kind: str, ident: Sequence[Any]) -> str:
     return f"{kind}-{digest}"
 
 
+ITEM_ID_MAX = 64  # the longest `KINDS` code (16 chars) + "-" + 16 hex digits is 33; anything longer is malformed
+_KIND_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz_")
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def is_item_id(text: str) -> bool:
+    """Whether ``text`` has the `item_id` shape (``[a-z_]+-`` then 16 lowercase hex digits), checked without a regex
+    and bounded by `ITEM_ID_MAX` first, so an arbitrarily long request path costs constant time."""
+    if len(text) > ITEM_ID_MAX:
+        return False
+    kind, _, digest = text.rpartition("-")
+    return bool(kind) and set(kind) <= _KIND_CHARS and len(digest) == 16 and set(digest) <= _HEX_CHARS
+
+
 def make_item(kind: str, ident: Sequence[Any], *, title: Any, deep_link: str, lane: str = "needs_you",
               lane_reason: Optional[str] = None, roots: Sequence[str] = (), context: Any = None,
               actions_: Iterable[Mapping[str, Any]] = (), intervention: Optional[Mapping[str, Any]] = None,
-              **refs: Any) -> Item:
+              reason: Optional[str] = None, **refs: Any) -> Item:
     """One inbox item in ``lane`` (`LANES`; ``needs_you`` iff the lane is ``needs_you``, ``lane_reason`` says why it
     is not); served text is clipped and host-path / barrier-checked (`served.served_text`), and ``refs`` sets
     ``workstream``, ``unit_key``, ``repo``, ``card_id`` and ``created_ms`` (``None`` when absent). ``intervention``
-    defaults to the gate brief (`interventions.gate_brief`) of the served title and Repository."""
+    defaults to the gate brief (`interventions.gate_brief`) of the served title and Repository, keyed by the
+    item id and its actions' pins (a gate's version: its head SHA, digest or card). ``reason`` is the one-line
+    Needs-you reason, built by the caller from structured facts only (``None`` outside ``needs_you``)."""
     if lane not in LANES:
         raise ValueError(f"unknown inbox lane {lane!r}")
     title = served_text(title, TITLE_MAX_CHARS, roots) or KIND_LABELS[kind]
     out = {"id": item_id(kind, ident), "kind": kind, "needs_you": lane == "needs_you", "lane": lane,
            "lane_reason": served_text(lane_reason, roots=roots), "title": title,
-           "sentence": SENTENCES[kind], "context": served_text(context, roots=roots)}
+           "sentence": SENTENCES[kind], "context": served_text(context, roots=roots),
+           "reason": served_text(reason, REASON_MAX, roots) if lane == "needs_you" else None}
     out.update({key: refs.get(key) for key in ("workstream", "unit_key", "repo", "card_id", "created_ms")})
+    acts = [dict(a) for a in actions_]
+    key = interventions.request_key(kind, out["id"], [out["created_ms"], *(a.get("pins") for a in acts)])
     brief = dict(intervention) if intervention is not None else \
-        interventions.gate_brief(kind, title, served_text(refs.get("repo"), roots=roots))
-    return {**out, "deep_link": deep_link, "actions": [dict(a) for a in actions_], "in_session": None,
-            "intervention": brief}
+        interventions.gate_brief(kind, title, served_text(refs.get("repo"), roots=roots), key)
+    return {**out, "deep_link": deep_link, "actions": acts, "in_session": None, "intervention": brief}
 
 
 def _of_kind(unit: Mapping[str, Any], kind: str) -> list[Mapping[str, Any]]:
@@ -102,33 +130,103 @@ def rejection_lane(change: Optional[Mapping[str, Any]], retry: Optional[str]) ->
     return "needs_you", None
 
 
+REASON_MAX = 80
+_DISSENT_BUCKETS = {"reject": "reject", "warn": "inconclusive", "pass": "pass"}
+
+
+def rejection_reason(unit: Mapping[str, Any]) -> str:
+    """The one-line ``review_rejection`` reason of a served unit, from its served panel only (lane vendors and
+    verdicts in `dissent_lead` shape, never worker text): ``AI review rejected: <lead>`` while its rejecting or
+    inconclusive panel disagrees and the line fits `REASON_MAX`, else ``AI review rejected`` / ``inconclusive``."""
+    panel = _mapping(unit.get("panel"))
+    inconclusive = panel.get("consensus") == "inconclusive" or (not panel and unit.get("badge") == "Inconclusive")
+    head = f"AI review {'inconclusive' if inconclusive else 'rejected'}"
+    buckets: dict[str, list[Mapping[str, Any]]] = {"reject": [], "inconclusive": [], "pass": []}
+    lanes = panel.get("lanes") if panel.get("has_disagreement") is True else None
+    for lane in map(_mapping, lanes if isinstance(lanes, list) else ()):
+        bucket = _DISSENT_BUCKETS.get(str(verdict_tone(lane.get("verdict"))))
+        if bucket is not None:
+            buckets[bucket].append({"panel_vendor": lane.get("vendor")})
+    lead = dissent_lead(buckets) if panel.get("consensus") in ("reject", "inconclusive") else None
+    line = f"{head}: {lead}" if lead else head
+    return line if len(line) <= REASON_MAX and served_text(line, REASON_MAX) == line else head
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], common: Mapping[str, Any]
+               ) -> list[Item]:
+    """The Unit's ``retry_limit_decision`` item (Design §8.5) from its `retry_limit.unit_views` item ``facts``: while
+    the assessment runs, is queued or blocked a ``handled`` item without actions; once it is done, a needs-you
+    decision with the four ``record_retry_decision`` actions when one is enabled; else none."""
+    acts = [a for a in unit["actions"] if a["kind"] == "record_retry_decision"]
+    state = (facts or {}).get("state")
+    if facts is None or (state == "owner_decision" and not any(a["enabled"] for a in acts)):
+        return []
+    ident, reason = (common["workstream"], unit["key"], facts["card_id"]), retry_limit.LANE_REASONS[facts["status"]]
+    kw = {**common, "card_id": facts["card_id"], "created_ms": facts["created_ms"] or common["created_ms"]}
+    if state != "owner_decision":
+        item = make_item("retry_limit_decision", ident, lane="handled", lane_reason=reason, context=reason, **kw)
+        return [{**item, "sentence": reason}]
+    item = make_item("retry_limit_decision", ident, context=common["title"], actions_=acts,
+                     reason=SENTENCES["retry_limit_decision"], **kw)
+    why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
+    brief = {**item["intervention"], "type": "decision", "headline": retry_limit.HEADLINE,
+             "who_can_act": retry_limit.WHO_CAN_ACT, "options": [],
+             "why": f"{why} after {facts['used']} Retries; the Retry limit is {facts['limit']} Retries.",
+             "recommendation": {"option_id": facts["outcome"], "why": facts["recommendation"]}}
+    return [{**item, "intervention": brief}]
+
+
 def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
-               roots: Sequence[str] = ()) -> list[Item]:
+               roots: Sequence[str] = (), retry: Optional[Mapping[str, Any]] = None) -> list[Item]:
     """``publish_change`` (a publishable unit), ``land_change`` (an enabled land action: verified, Merge Gate green at
-    head, policy ``ask``) and ``review_rejection`` (a countersign action, in its `rejection_lane`: while a Build retry
-    runs, its disabled reason is the retry context and sentence)."""
+    head, policy ``ask``), ``review_rejection`` (a countersign action, in its `rejection_lane`: while a Build retry
+    runs, its disabled reason is the retry context and sentence) and ``specialist_rejection`` (the served
+    ``countersign_specialists`` action of its ``specialist_review``, in the same lanes; pending reviews have none)."""
     ident = (detail["workstream"], unit["key"])
     common: dict[str, Any] = {**base, "unit_key": unit["key"], "created_ms": _unit_ms(unit), "title": unit["title"], "roots": roots}
-    out = []
+    out = retry_item(unit, retry, common)
     if unit["state"] == "human":
-        out.append(make_item("publish_change", ident, context=detail["title"],
+        out.append(make_item("publish_change", ident, context=detail["title"], reason=PUBLISH_REASON,
                              actions_=_of_kind(unit, "publish_change"), **common))
     land = [a for a in _of_kind(unit, "land_change") if a["enabled"]]
     if land:
-        out.append(make_item("land_change", ident, context=detail["title"], actions_=land, **common))
+        number = (unit.get("change") or {}).get("change_id")
+        out.append(make_item("land_change", ident, context=detail["title"], actions_=land, **common,
+                             reason=f"Merge Gate ready: land #{number}" if type(number) is int else "Merge Gate ready"))
     sign = _of_kind(unit, "countersign")
     if sign:
         reason = sign[0]["disabled_reason"]
         lane, why = rejection_lane(unit.get("change"), None if sign[0]["enabled"] else reason)
         item = make_item("review_rejection", ident, lane=lane, lane_reason=why, context=reason or unit["badge"],
-                         actions_=[*sign, *_of_kind(unit, "revoke_countersign")], **common)
+                         reason=rejection_reason(unit), actions_=[*sign, *_of_kind(unit, "revoke_countersign")],
+                         **common)
+        out.append({**item, "sentence": f"{reason.rstrip('.')}."} if reason else item)
+    review = unit.get("specialist_review") or {}
+    sign = [a for a in review.get("actions", ()) if a["kind"] == "countersign_specialists"]
+    if sign:
+        reason = sign[0]["disabled_reason"]
+        lane, why = rejection_lane(unit.get("change"), None if sign[0]["enabled"] else reason)
+        item = make_item("specialist_rejection", ident, lane=lane, lane_reason=why, context=review["reason"],
+                         actions_=sign, **common)
         out.append({**item, "sentence": f"{reason.rstrip('.')}."} if reason else item)
     return out
 
 
+def reply_reason(brief: Mapping[str, Any], phase: Any) -> str:
+    """The ``reply_blocked`` reason: the intervention type label (unknown: ``Message``) and the card's phase word."""
+    label = _TYPE_LABELS.get(str(brief.get("type")), _TYPE_LABELS["message"])
+    word = _PHASE_LABELS.get(phase) if isinstance(phase, str) else None
+    return f"{label} · {word}" if word else label
+
+
 def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (), **base: Any) -> list[Item]:
-    """One ``reply_blocked`` item per `attention_facts` ``reply`` fact: ``actions: []``, the block reason as context,
-    its `interventions.reply_brief` and the sentence of that brief's type; ``base`` sets ``workstream``, ``repo`` and
+    """One ``reply_blocked`` item per `attention_facts` ``reply`` fact: the block reason as context, its
+    `interventions.reply_brief`, the sentence of that brief's type, its `reply_reason` and ``actions``
+    (``recheck_blocker`` iff `interventions.recheckable`, else none); ``base`` sets ``workstream``, ``repo`` and
     ``deep_link``."""
     out = []
     for card in replies:
@@ -137,13 +235,15 @@ def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (),
                          card_id=card["card_id"], created_ms=card["created_ms"], roots=roots, **base)
         brief = interventions.reply_brief(card.get("status"), card["card_id"], card["title"], card.get("block"),
                                           card.get("message"), item["context"], roots)
-        out.append({**item, "sentence": interventions.sentence(brief), "intervention": brief})
+        acts = [actions.recheck_blocker_action(item_id=item["id"])] if interventions.recheckable(brief) else []
+        out.append({**item, "sentence": interventions.sentence(brief), "intervention": brief, "actions": acts,
+                    "reason": reply_reason(brief, card.get("phase")) if item["needs_you"] else None})
     return out
 
 
 def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[Item]:
-    """Every inbox item of one workstream: replies to needs-input cards (``actions: []``, the block reason as
-    context), designs awaiting approval (with their approve / revision actions) and the unit items; all of them
+    """Every inbox item of one workstream: replies to needs-input cards (the block reason as context), designs
+    awaiting approval (with their approve / revision actions) and the unit items; all of them
     ``maintenance`` once the workstream is closed."""
     detail, facts = view
     name = detail["workstream"]
@@ -152,13 +252,14 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     for card in facts["designs"]:
         acts = [a for a in detail["actions"] if a["pins"].get("card_id") == card["card_id"]]
         out.append(make_item("approve_design", (name, card["card_id"]), title=card["title"] or card["card_id"],
-                             context=detail["title"], actions_=acts,
+                             context=detail["title"], actions_=acts, reason=DESIGN_REASON,
                              unit_key=card["unit_key"], card_id=card["card_id"], created_ms=card["created_ms"],
                              roots=roots, **base))
     for unit in detail["units"]:
-        out += unit_items(unit, detail, base, roots)
+        out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]))
     if facts.get("closed") is True:
-        return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON} for i in out]
+        return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
+                for i in out]
     return out
 
 
@@ -177,7 +278,7 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
     items = order_items(workstream_items(view, roots))
     needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
-    for item in items:
+    for item in sorted(items, key=lambda i: i["kind"] != "retry_limit_decision"):  # stable: the Retry item leads
         if item["unit_key"] is not None:
             units.setdefault(item["unit_key"], item)
     loose = [i for i in needs if i["unit_key"] is None]
@@ -206,7 +307,7 @@ def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]]
             waiting = bool(_repo_names(repo) & set(active))
             out.append(make_item("approve_harness", (slug, repo["harness"]["live_digest"]),
                                  lane="needs_you" if waiting else "maintenance",
-                                 lane_reason=None if waiting else IDLE_HARNESS_REASON,
+                                 lane_reason=None if waiting else IDLE_HARNESS_REASON, reason=HARNESS_REASON,
                                  title=f"Approve the harness of {slug}", context=repo["harness"]["reason"],
                                  repo=slug, deep_link=f"/v2/repos/{slug}/harness", actions_=approve, roots=roots))
     return out
@@ -292,6 +393,7 @@ def countersign_refresh_targets(views: Iterable[WorkstreamView]) -> list[Mapping
     out: list[Mapping[str, Any]] = []
     for view in views:
         pins = {(_lower(a["pins"]["repo"]), a["pins"]["change_id"]) for i in workstream_items(view)
-                if i["kind"] == "review_rejection" for a in i["actions"] if a["kind"] == "countersign"}
+                if i["kind"] in ("review_rejection", "specialist_rejection") for a in i["actions"]
+                if a["kind"] in ("countersign", "countersign_specialists")}
         out += [t for t in view[1]["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
     return out
