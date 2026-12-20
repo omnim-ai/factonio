@@ -26,11 +26,14 @@ ACTIONABLE = ("needs_you", True, True)
 HANDLED = ("handled", False, False)
 SHARED = "retry-from-main"
 _RESTART = """
-import json, sys
+import json, os, sys
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from dashboard.plugin_api import router
+fixture = dict(os.environ)
 from tests.test_rejection_retry_repos import API, _needs
+os.environ.clear()  # importing `tests` isolates this process (`tests._env`); read the parent's persisted stores
+os.environ.update(fixture)
 app = FastAPI()
 app.include_router(router, prefix=API)
 with TestClient(app) as client:
