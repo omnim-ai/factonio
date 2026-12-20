@@ -51,7 +51,7 @@ from .mechanical_verify import create_private_checkout, remove_private_checkout,
 from .work_root import WORK_ROOT_WARNING
 from .runtime import (
     CONTAINER_RUNNER, discover_harness, facade, git_common_dir, harness_paths, head_commit, list_repo_files,
-    open_runner_session, resolve_repo, runtime_runner, session_command, walk_files,
+    open_runner_session, refuse_verify_md_batches, resolve_repo, runtime_runner, session_command, walk_files,
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT, HARNESS_DIR_NAME, HARNESS_JSON_NAME, normalize_setup_receipt, validate_command,
@@ -239,6 +239,8 @@ def bootstrap_verify_harness(
     validate_sensitivity_probes(sensitivity_probes)
     require_real_harness_paths(hdir, (harness_json, verify_md), dry_run=dry_run)
     existing = [str(p) for p in (verify_md, harness_json) if p.exists()]
+    if existing:  # a verify.md schedule is refused (dry runs included), never regenerated away
+        refuse_verify_md_batches(discover_harness(repo_path))
     base = {
         "repo": target["repo"],
         "repo_path": str(repo_path),

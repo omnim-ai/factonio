@@ -8,6 +8,7 @@ Run the focused filter with ``python3 -m unittest discover -s tests -p 'test_har
 from __future__ import annotations
 
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -228,18 +229,21 @@ class TestHookBatchSchema(unittest.TestCase):
                                  (0, True, 5, False), res)
             self.assertEqual((repo / ".factonio" / "harness.json").read_bytes(), before)
 
-    def test_verify_md_renders_and_parses_back_the_batch(self) -> None:
-        from factonio.harness.markdown import parse_md_hooks, render_verify_md
+    def test_verify_md_never_renders_or_parses_a_batch(self) -> None:
+        from factonio.harness.markdown import md_batch_errors, parse_md_hooks, render_verify_md
 
         manifest = _manifest([_plain("lint", 1), _plain("db", 2, optional=True)], repo="r")
         text = render_verify_md(manifest)
         self.assertIn("(schema_version 5)", text)
-        self.assertIn("**lint** (`custom`, required): `run lint` [batch: `1`]", text)
-        parsed = parse_md_hooks(text.split("## Hooks", 1)[1])
-        self.assertEqual([(h["name"], h["batch"]) for h in parsed], [("lint", 1), ("db", 2)])
-        # a verify.md-only Harness cannot carry a schedule: the parsed batch fails the schema-v5 check
-        self.assertEqual(hs.hook_report_version_errors(None, parsed),
-                         [f"hooks[{i}].batch requires a schema_version 5 harness.json" for i in (0, 1)])
+        self.assertIn("- **lint** (`custom`, required): `run lint`\n", text)
+        self.assertNotIn("batch", text)
+        hooks = text.split("## Hooks", 1)[1]
+        self.assertEqual(md_batch_errors(hooks), [])
+        # a hand-written Markdown schedule is never parsed (so never normalized): it is refused instead
+        body = "- **lint** (`custom`, required): `true` [batch: `1`]\n- **suite** (`custom`): `true`\n"
+        self.assertEqual([sorted(h) for h in parse_md_hooks(body)], [["command", "kind", "name", "optional"]] * 2)
+        self.assertEqual(md_batch_errors(body),
+                         ["hook 'lint' declares `batch`; declare batches in .factonio/harness.json hooks"])
 
     def test_init_writes_v5_for_batched_hooks_keeps_it_on_force_and_refuses_a_broken_schedule(self) -> None:
         from factonio.harness import bootstrap_verify_harness
@@ -601,26 +605,35 @@ class TestHookBatchFlatV5(unittest.TestCase):
 
 
 class TestHookBatchMarkdownFallback(unittest.TestCase):
-    """A schema-v5 harness.json without ``hooks`` takes its schedule from verify.md: that effective plan validates
-    completely before setup, Doctor or any hook, on Check, Mechanical Checks and pinned Mechanical Verification."""
+    """Batch schedules live only in harness.json: any ``batch:`` on a verify.md hook line is refused before setup,
+    Doctor or any hook on every hook-reading surface, and init never regenerates it away; a flat verify.md fallback
+    of a schema-v5 harness.json without ``hooks`` still runs."""
 
-    PLANS = {"repeated": ("[batch: `2`; batch: `1`]", "[batch: `2`]"), "gap": ("[batch: `1`]", "[batch: `3`]"),
-             "partial": ("[batch: `1`]", ""), "bad-type": ("[batch: `1`]", "[batch: `oops`]"),
-             "valid": ("[batch: `1`]", "[batch: `2`]"), "schema-v4": ("[batch: `1`]", "[batch: `2`]")}
+    PLANS = {"single": ("[batch: `1`]", ""), "repeated": ("[batch: `2`; batch: `1`]", "[batch: `2`]"),
+             "equal-repeat": ("[batch: `1`; batch: `1`]", "[batch: `1`]"), "gap": ("[batch: `1`]", "[batch: `3`]"),
+             "bad-type": ("[batch: `1`]", "[batch: `oops`]"), "valid": ("[batch: `1`]", "[batch: `2`]"),
+             "schema-v4": ("[batch: `1`]", "[batch: `2`]"), "json-hooks": ("[batch: `1`]", "[batch: `2`]"),
+             "flat": ("", "")}
+    MARKERS = ("setup-ran", "doctor-ran", "lint-ran", "suite-ran")
+    REFUSAL = "verify.md hook 'lint' declares `batch`; declare batches in .factonio/harness.json hooks"
 
     def _repo(self, home: Path, plan: str) -> Path:
         repo = _harnessed_repo(home)
         hp, mp = repo / ".factonio" / "harness.json", repo / ".factonio" / "verify.md"
         data = json.loads(hp.read_text(encoding="utf-8"))
-        data.pop("hooks")
+        lint_cmd, suite_cmd = f"touch {home / 'lint-ran'}", f"touch {home / 'suite-ran'}"
+        if plan == "json-hooks":  # harness.json's own (flat) hooks are the effective plan; verify.md still refused
+            data["hooks"] = [{"name": n, "kind": "custom", "command": c} for n, c in (("lint", lint_cmd), ("suite", suite_cmd))]
+        else:
+            data.pop("hooks")
         touch = f"from pathlib import Path; Path({str(home / 'setup-ran')!r}).touch()"
         data.update(schema_version=4 if plan == "schema-v4" else 5, setup_steps=[{"cwd": ".", "argv": [sys.executable, "-c", touch]}])
         data["phases"]["doctor"] = [f"touch {home / 'doctor-ran'}"]
         hp.write_text(json.dumps(data), encoding="utf-8")
         lint, suite = self.PLANS[plan]
         mp.write_text(mp.read_text(encoding="utf-8").split("## Hooks", 1)[0] + "## Hooks\n\n"
-                      f"- **lint** (`custom`, required): `touch {home / 'lint-ran'}` {lint}\n"
-                      f"- **suite** (`custom`, required): `touch {home / 'suite-ran'}` {suite}\n", encoding="utf-8")
+                      f"- **lint** (`custom`, required): `{lint_cmd}` {lint}\n"
+                      f"- **suite** (`custom`, required): `{suite_cmd}` {suite}\n", encoding="utf-8")
         _commit_all(repo, f"verify.md {plan} schedule")
         approve_test_repo(repo)  # the real owner approval of this exact digest, never a stubbed match
         return repo
@@ -636,38 +649,57 @@ class TestHookBatchMarkdownFallback(unittest.TestCase):
         return {"check": lambda repo: check_harness(str(repo), run_doctor=True, run_hooks=True),
                 "mechanical-checks": lambda repo: run_mechanical_checks(str(repo)), "mechanical-verification": mv}
 
-    def test_an_invalid_verify_md_schedule_runs_nothing_on_every_surface(self) -> None:
-        markers = ("setup-ran", "doctor-ran", "lint-ran", "suite-ran")
+    def _ran(self, home: Path) -> list[str]:
+        return [m for m in self.MARKERS if (home / m).exists()]
+
+    def test_a_verify_md_batch_runs_nothing_on_check_and_mechanical_surfaces(self) -> None:
         for surface, run in self._surfaces().items():
-            for plan in ("repeated", "gap", "partial", "bad-type", "schema-v4"):
+            for plan in sorted(set(self.PLANS) - {"flat"}):
                 with self.subTest(surface=surface, plan=plan), isolated_hermes_home() as home:
                     res = run(self._repo(home, plan))
-                    self.assertEqual([m for m in markers if (home / m).exists()], [], res)
+                    self.assertEqual(self._ran(home), [], res)
                     self.assertIs(res.get("ok", (res.get("mechanical_checks") or {}).get("ok")), False, res)
                     self.assertFalse(res.get("hook_results"), res)
                     errors = " ".join(map(str, res.get("manifest_errors") or res.get("errors")
                                           or res.get("public_errors") or []))
-                    self.assertIn("verify.md", errors, res)
-                    if plan == "repeated":
-                        self.assertIn("declares `batch` more than once", errors, res)
+                    self.assertIn(self.REFUSAL, errors, res)
 
-    def test_a_valid_verify_md_schedule_still_runs_setup_doctor_and_every_hook(self) -> None:
+    def test_a_verify_md_batch_is_refused_by_the_hook_runner_and_selection(self) -> None:
+        for plan in ("single", "repeated", "equal-repeat", "valid", "json-hooks"):
+            with self.subTest(plan=plan), isolated_hermes_home() as home:
+                repo = self._repo(home, plan)
+                explicit = [{"name": "lint", "kind": "custom", "command": "true"}]
+                calls = ((hr.run_harness_hooks, (repo,), {}), (hr.run_harness_hooks, (repo,), {"parallel_hooks": True}),
+                         (hr.run_harness_hooks, (repo,), {"hooks": explicit}), (hr.selected_hooks, (repo, None, None), {}))
+                for call, args, kw in calls:
+                    with mock.patch.object(hr, "runner_session_scope", side_effect=AssertionError("runner opened")), \
+                            self.assertRaisesRegex(ValueError, re.escape(self.REFUSAL)):
+                        call(*args, **kw)
+                self.assertEqual(self._ran(home), [])
+
+    def test_init_refuses_a_verify_md_batch_and_writes_nothing(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        for plan in ("single", "repeated", "gap", "valid", "json-hooks"):
+            with self.subTest(plan=plan), isolated_hermes_home() as home:
+                repo = self._repo(home, plan)
+                hdir = repo / ".factonio"
+                before = {p.name: p.read_bytes() for p in hdir.iterdir() if p.is_file()}
+                for kw in ({}, {"dry_run": True}, {"force": True}, {"force": True, "dry_run": True},
+                           {"force": True, "hooks": [_plain("lint", 1)]}):
+                    with self.assertRaisesRegex(ValueError, re.escape(self.REFUSAL)):
+                        bootstrap_verify_harness(str(repo), **kw)
+                    self.assertEqual({p.name: p.read_bytes() for p in hdir.iterdir() if p.is_file()}, before, kw)
+                self.assertEqual(self._ran(home), [])
+
+    def test_a_flat_verify_md_fallback_on_schema_v5_still_runs_everything(self) -> None:
         for surface, run in self._surfaces().items():
             with self.subTest(surface=surface), isolated_hermes_home() as home:
-                res = run(self._repo(home, "valid"))
-                self.assertEqual([m for m in ("setup-ran", "doctor-ran", "lint-ran", "suite-ran")
-                                  if not (home / m).exists()], [], res)
-
-    def test_a_single_verify_md_batch_parses_and_a_repeated_one_is_reported(self) -> None:
-        from factonio.harness.markdown import md_hook_duplicate_errors, parse_md_hooks
-
-        body = "- **lint** (`custom`, required): `true` [batch: `1`]\n- **suite** (`custom`): `true` [batch: `2`]\n"
-        self.assertEqual([(h["name"], h["batch"]) for h in parse_md_hooks(body)], [("lint", 1), ("suite", 2)])
-        self.assertEqual(md_hook_duplicate_errors(body), [])
-        for repeat in ("[batch: `2`; batch: `1`]", "[batch: `1`; batch: `1`]"):
-            with self.subTest(repeat=repeat):
-                self.assertEqual(md_hook_duplicate_errors(f"- **lint** (`custom`, required): `true` {repeat}\n"),
-                                 ["hook 'lint' declares `batch` more than once"])
+                res = run(self._repo(home, "flat"))
+                self.assertEqual(self._ran(home), list(self.MARKERS), res)
+        with isolated_hermes_home() as home:
+            res = hr.run_harness_hooks(self._repo(home, "flat"))
+            self.assertEqual((res["ok"], res["ran"], "not_run" in res), (True, 2, False), res)
 
 
 class TestHookBatchApproval(unittest.TestCase):

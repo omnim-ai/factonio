@@ -63,8 +63,9 @@ from .runtime_parts.fs_primitives import (
     restore_entry as restore_entry, restore_tree as restore_tree,
 )
 from .runtime_parts.harness_files import (
-    SETUP_ENV_DEFAULTS, SETUP_MUTATION_ERROR, discover_harness_dir, read_harness_file, read_text, selected_hooks,
-    setup_mutation_message, setup_state_changes, tail, UNREADABLE_HARNESS_ERROR as UNREADABLE_HARNESS_ERROR,
+    SETUP_ENV_DEFAULTS, SETUP_MUTATION_ERROR, discover_harness_dir, read_harness_file, read_text,
+    refuse_verify_md_batches as refuse_verify_md_batches, selected_hooks, setup_mutation_message,
+    setup_state_changes, tail, UNREADABLE_HARNESS_ERROR as UNREADABLE_HARNESS_ERROR,
     UNREADABLE_MANIFEST_ERROR as UNREADABLE_MANIFEST_ERROR, discovered_probes as discovered_probes,
     harness_dir_bad as harness_dir_bad, harness_paths as harness_paths, load_json as load_json,
     summarize_harness_readonly as summarize_harness_readonly,
@@ -784,7 +785,9 @@ def run_harness_hooks(
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
     as_of = datetime.now(timezone.utc).date()  # the one host UTC day every quarantine of this run is judged on
-    manifest = discover_harness(root)["manifest"]
+    info = discover_harness(root)
+    refuse_verify_md_batches(info)  # explicit hooks too: nothing runs while verify.md declares a schedule
+    manifest = info["manifest"]
     if cache_env is None and hooks is None:
         effective = effective_stack_metadata(manifest)
         cache_env = effective["cache_env"]

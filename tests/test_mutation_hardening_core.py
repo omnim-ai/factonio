@@ -2575,11 +2575,11 @@ class TestHarnessMarkdownMetadataHardening(unittest.TestCase):
         self.assertEqual(hm.hook_metadata_md({"mutation_proof": bad}), " [mutation_proof: `None`]")
         self.assertEqual(hm.hook_metadata_md({"max_mutants": 0}), " [max_mutants: `0`]")
 
-    def test_md_hook_duplicate_errors_counts_batch_per_hook_line(self) -> None:
-        once = "- **a** (`custom`): `x` [batch: `1`]\n- **b** (`custom`): `y` [batch: `1`]"
-        self.assertEqual(hm.md_hook_duplicate_errors(once), [])
-        self.assertEqual(hm.md_hook_duplicate_errors("- **a** (`custom`): `x` [batch: `1`; batch: `1`]"),
-                         ["hook 'a' declares `batch` more than once"])
+    def test_md_batch_errors_flags_each_hook_line_declaring_batch(self) -> None:
+        body = ("- **a** (`custom`): `x` [batch: `1`]\n- **b** (`custom`): `y` [microbatch: `1`]\nbatch: `2`\n"
+                "- **c** (`custom`): `batch: z` [covers: `c/**`]\n- **d** (`custom`): `w` [batch : `1`; batch: `2`]")
+        hint = "declares `batch`; declare batches in .factonio/harness.json hooks"
+        self.assertEqual(hm.md_batch_errors(body), [f"hook 'a' {hint}", f"hook 'd' {hint}"])
 
     def test_md_number(self) -> None:
         self.assertEqual(hm.md_number("12"), 12)

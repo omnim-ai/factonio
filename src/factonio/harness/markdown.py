@@ -8,7 +8,6 @@ from typing import Any, Optional
 
 from ..foundation.vocabulary import HOOK_KINDS
 from .schema import (
-    BATCH_KEY,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
     HARNESS_SCHEMA_VERSION,
@@ -31,15 +30,10 @@ HOOK_LINE_RE = re.compile(
 )
 
 
-# The hook keys `verify.md` renders and parses back: kind metadata plus the schema-v5 `batch`, so a rendered schedule
-# is never silently dropped (a verify.md-only Harness then fails the schema-v5 `batch` version check).
-MD_META_KEYS: tuple[str, ...] = (*HOOK_META_KEYS, BATCH_KEY)
-
-
 def hook_metadata_md(hook: dict[str, Any]) -> str:
     """Trailing ` [covers: `a/**`; sync_commit: `abc`]` rendered after a hook's backticked command."""
     parts: list[str] = []
-    for key in MD_META_KEYS:
+    for key in HOOK_META_KEYS:
         value = hook.get(key)
         if value is None:
             continue
@@ -72,15 +66,14 @@ def parse_report_md(text: str) -> Any:
 
 # Built from every key `hook_metadata_md` renders, so a rendered key is never silently dropped on parse.
 HOOK_META_RE = re.compile(
-    r"\b(" + "|".join((*MD_META_KEYS, "report")) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"\b(" + "|".join((*HOOK_META_KEYS, "report")) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
 
 MD_LIST_KEYS = frozenset({"covers", "baseline_paths"})
 MD_BOOL_KEYS = frozenset({"frozen_baseline", "changed_only"})
-MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent", "min_kill_rate", "max_mutants", "flake_runs",
-                            BATCH_KEY})
+MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent", "min_kill_rate", "max_mutants", "flake_runs"})
 
 
 def md_number(text: str) -> Any:
@@ -236,16 +229,17 @@ def parse_md_hooks(body: str) -> list[dict[str, Any]]:
     return hooks
 
 
-def md_hook_duplicate_errors(body: str) -> list[str]:
-    """One error per `verify.md` hook line of the Hooks section ``body`` repeating ``batch`` (conflicting or equal),
-    which `parse_hook_metadata_md` would otherwise read last-wins, like the JSON readers' `reject_duplicate_batch`."""
+MD_BATCH_RE = re.compile(r"\bbatch\s*:")
+
+
+def md_batch_errors(body: str) -> list[str]:
+    """One error per hook line of the `verify.md` Hooks section ``body`` declaring ``batch``: a schema-v5 schedule
+    lives only in harness.json hooks, so a Markdown one is refused, never parsed, normalized or silently dropped."""
     errors: list[str] = []
     for m in HOOK_LINE_RE.finditer(body):
-        end = body.find("\n", m.end())
-        rest = body[m.end():end] if end != -1 else body[m.end():]
-        keys = [key for key, _ in HOOK_META_RE.findall(rest)]
-        if keys.count(BATCH_KEY) > 1:
-            errors.append(f"hook {m.group('name').strip()!r} declares `{BATCH_KEY}` more than once")
+        if MD_BATCH_RE.search(body[m.end():].split("\n", 1)[0]):
+            errors.append(f"hook {m.group('name').strip()!r} declares `batch`; declare batches in "
+                          f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME} hooks")
     return errors
 
 

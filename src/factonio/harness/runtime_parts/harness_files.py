@@ -10,7 +10,7 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from ..markdown import effective_hooks_and_phases, md_hook_duplicate_errors, split_sections
+from ..markdown import effective_hooks_and_phases, md_batch_errors, split_sections
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, hook_report_version_errors, is_str_list,
@@ -222,8 +222,9 @@ def discover_harness_dir(repo_path: str | Path,
         "unreadable": files["unreadable"],
         "phases": phases,
         "hooks": hooks,
-        # verify.md hook lines repeating `batch` (parsed last-wins above); `verify_md_hook_errors` reports them
-        "md_duplicate_batches": md_hook_duplicate_errors(sections_map.get("Hooks", "")),
+        # verify.md hook lines declaring `batch` (schedules live only in harness.json); `verify_md_hook_errors` and
+        # `refuse_verify_md_batches` refuse them whichever file the hooks come from
+        "md_batch_errors": md_batch_errors(sections_map.get("Hooks", "")),
         "sensitivity_probes": discovered_probes(manifest),
     }
 
@@ -298,6 +299,14 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
     return summary
 
 
+def refuse_verify_md_batches(info: Mapping[str, Any]) -> None:
+    """``ValueError`` naming every `verify.md` hook line declaring ``batch`` (`md_batch_errors` of ``info``, a
+    `discover_harness_dir` result), so no hook path runs a Markdown schedule."""
+    errors = info.get("md_batch_errors") or []
+    if errors:
+        raise ValueError("; ".join(f"{VERIFY_MD_NAME} {e}" for e in errors))
+
+
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
                     kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
     """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds`` after the whole
@@ -312,6 +321,7 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
     explicit = hooks is not None
     if hooks is None:
         info = discover_harness_dir(root)
+        refuse_verify_md_batches(info)
         if info["schema_error"]:
             raise ValueError(info["schema_error"])
         hooks, manifest = info["hooks"], info["manifest"]
