@@ -336,6 +336,7 @@ def register(ctx: Any) -> None:
     _register_prompt_section(ctx)
     register_tools(ctx)
     ctx.register_hook("pre_tool_call", make_pre_tool_call_hook(ctx))
+    ctx.register_hook("pre_llm_call", plan_gate.worker_input_hook)
     ctx.register_hook("post_approval_response", post_approval_response)
     register_cli(ctx, PLUGIN_DIR)
     _register_watchdog(ctx)

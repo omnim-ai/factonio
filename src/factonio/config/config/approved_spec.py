@@ -1,7 +1,8 @@
-"""The approved revision admitted work reads (#472): the read-only, content-addressed snapshot of the exact
+"""The approved revision admitted work reads (#472): the owner-only, content-addressed snapshot of the exact
 Specification bytes the owner approved (`runs/<workstream>/approved/<sha256>.md`, outside `holdout/`), written once and
-verified at the Card creation point (`orchestrator.plan_gate`), and `spec_link`, the one Specification link of every
-Design and Build producer (Build, Design, Arena Design candidates and judges)."""
+verified by `read_approved_spec` at the Card creation point and again when a stamped worker starts
+(`orchestrator.plan_gate`), and `spec_link`, the one Specification link of every Design and Build producer (Build,
+Design, Arena Design candidates and judges)."""
 
 from __future__ import annotations
 
@@ -33,14 +34,33 @@ def approved_spec_path(workstream: str, digest: str) -> Path:
     return run_data_dir(workstream) / APPROVED_DIR / f"{digest}.md"
 
 
-def approved_spec_valid(workstream: str, digest: str) -> bool:
-    """Whether `runs/<workstream>/approved/<digest>.md` is a regular file (no symlinked component) whose bytes hash to
-    ``digest``."""
+class ApprovedSpecRefused(ValueError):
+    """The approved snapshot is missing, symlinked, unreadable or not the stamped bytes: refused, never replaced by
+    `spec.md`."""
+
+
+def read_approved_spec(workstream: str, digest: str) -> bytes:
+    """The bytes of `runs/<workstream>/approved/<digest>.md`, read once through a confined descriptor (no symlinked
+    component, a regular file) and verified to hash to ``digest``; `ApprovedSpecRefused` otherwise."""
+    rel = _approved_rel(workstream, digest)
     try:
-        raw = read_confined(get_root_hermes_home_path(), _approved_rel(workstream, digest), PLAN_MAX_BYTES + 1)
-    except (OSError, ValueError):
+        raw = read_confined(get_root_hermes_home_path(), rel, PLAN_MAX_BYTES + 1)
+    except OSError as exc:
+        raise ApprovedSpecRefused(f"the approved Specification snapshot {APPROVED_DIR}/{digest}.md of workstream "
+                                  f"{workstream!r} is missing, symlinked or unreadable ({exc.strerror or exc})") from None
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ApprovedSpecRefused(f"the approved Specification snapshot {APPROVED_DIR}/{digest}.md of workstream "
+                                  f"{workstream!r} does not match its approved digest")
+    return raw
+
+
+def approved_spec_valid(workstream: str, digest: str) -> bool:
+    """Whether `read_approved_spec` accepts `runs/<workstream>/approved/<digest>.md`."""
+    try:
+        read_approved_spec(workstream, digest)
+    except ValueError:
         return False
-    return hashlib.sha256(raw).hexdigest() == digest
+    return True
 
 
 def snapshot_approved_spec(workstream: str, digest: str, data: bytes) -> Path:
@@ -51,7 +71,7 @@ def snapshot_approved_spec(workstream: str, digest: str, data: bytes) -> Path:
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("the approved Specification bytes do not match the approved digest")
     if not os.path.lexists(path):
-        path.parent.mkdir(mode=0o755, exist_ok=True)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
         if path.parent.is_symlink():
             raise ValueError(f"the approved Specification directory of workstream {workstream!r} is a symlink")
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".approved-", suffix=".tmp")
@@ -60,7 +80,7 @@ def snapshot_approved_spec(workstream: str, digest: str, data: bytes) -> Path:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.chmod(tmp, 0o444)
+            os.chmod(tmp, 0o400)
             try:
                 os.link(tmp, path)  # write once: a concurrent writer's identical snapshot wins
             except FileExistsError:

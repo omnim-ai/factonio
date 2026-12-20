@@ -441,6 +441,14 @@ def _linked_spec(body: str) -> Path:
     return Path(link)
 
 
+def _worker_turn(card_id: str, *, first: bool = True, parent: str = "") -> Any:
+    """The `pre_llm_call` worker-input hook at a worker turn of Card ``card_id``."""
+    from factonio.orchestrator.plan_gate import worker_input_hook
+
+    with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id}):
+        return worker_input_hook(session_id="s", is_first_turn=first, parent_session_id=parent, user_message="go")
+
+
 class TestApprovedSpecification(unittest.TestCase):
     """Queued admitted work reads the exact approved bytes, never a later edit of the canonical `spec.md` (#472)."""
 
@@ -487,7 +495,62 @@ class TestApprovedSpecification(unittest.TestCase):
                 self.assertEqual(link.read_bytes(), SPEC.encode(), kind)
                 self.assertEqual(core.parse_stamp(body)[1], hashlib.sha256(link.read_bytes()).hexdigest(), kind)
                 self.assertNotIn(f"`{path}`", body, kind)
-                self.assertFalse(os.access(link, os.W_OK) and link.stat().st_mode & 0o222, kind)
+                self.assertEqual(link.stat().st_mode & 0o777, 0o400, kind)
+                self.assertEqual(link.parent.stat().st_mode & 0o777, 0o700, kind)
+                supplied = _worker_turn(card_id)  # the worker's first turn receives exactly the approved bytes
+                self.assertEqual(set(supplied), {"context"}, kind)
+                self.assertIn(f"<approved-specification>\n{SPEC}\n</approved-specification>", supplied["context"])
+                self.assertIn(DIGEST, supplied["context"], kind)
+                self.assertNotIn("New unreviewed scope", supplied["context"], kind)
+                self.assertEqual(_task(card_id).status, "running", kind)
+
+    def test_queued_work_of_every_kind_refuses_a_replaced_removed_or_symlinked_snapshot_before_use(self):
+        from factonio.orchestrator.plan_decision import record_plan_decision
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        def replace(snapshot: Path, home: Path) -> None:
+            snapshot.unlink()
+            snapshot.write_text(SPEC + "\n## New unreviewed scope\n", encoding="utf-8")
+
+        def symlink(snapshot: Path, home: Path) -> None:
+            target = home / "elsewhere.md"
+            target.write_text(SPEC, encoding="utf-8")  # even the approved bytes, behind a symlink, refuse
+            snapshot.unlink()
+            snapshot.symlink_to(target)
+
+        for tamper in (replace, lambda snapshot, home: snapshot.unlink(), symlink):
+            with self.subTest(tamper=getattr(tamper, "__name__", "remove")), _owner_home() as home:
+                ws = _defined()["workstream"]
+                record_plan_decision(_pins(ws, "approve"))
+                cards = self._queue_every_kind(ws)
+                snapshot = _linked_spec(_task(cards[0][1]).body)
+                self.assertEqual(_view(ws)["state"], "approved")
+                for kind, card_id in cards:
+                    with connect_closing() as conn:
+                        self.assertIsNotNone(kb.claim_task(conn, card_id), kind)
+                    self.assertEqual(_linked_spec(_task(card_id).body), snapshot, kind)
+                tamper(snapshot, home)
+                for kind, card_id in cards:
+                    refused = _worker_turn(card_id)
+                    self.assertEqual(refused["action"], "block", kind)
+                    self.assertIn("cannot be verified", refused["message"], kind)
+                    self.assertIn("spec.md is never a substitute", refused["message"], kind)
+                    self.assertNotIn("context", refused, kind)
+                    self.assertEqual(_task(card_id).status, "blocked", kind)
+
+    def test_only_a_workers_first_turn_is_checked_so_running_work_continues(self):
+        from factonio.orchestrator.plan_decision import record_plan_decision
+
+        with _owner_home():
+            ws = _defined()["workstream"]
+            record_plan_decision(_pins(ws, "approve"))
+            card = _build(ws)["task_id"]
+            _linked_spec(_task(card).body).unlink()
+            self.assertIsNone(_worker_turn(card, first=False))
+            self.assertIsNone(_worker_turn(card, parent="parent-session"))
+            self.assertEqual(_task(card).status, "ready")
+            self.assertIsNone(_worker_turn(""))
 
     def test_a_tampered_missing_or_symlinked_snapshot_refuses_and_never_falls_back_to_spec_md(self):
         from factonio.arena.arena import spawn_arena
@@ -507,7 +570,7 @@ class TestApprovedSpecification(unittest.TestCase):
             before = _task_count()
             producers = (lambda: _build(ws, unit="migrate"), lambda: spawn_design_card("acme/sample", ws, title="UI"),
                          lambda: spawn_arena("acme/sample", ws, "UI", target="design", **_MODELS))
-            os.chmod(snapshot, 0o644)
+            os.chmod(snapshot, 0o600)
             snapshot.write_text(SPEC + "- tampered\n", encoding="utf-8")
             self.assertFalse(approved_spec_valid(ws, DIGEST))
             for produce in producers:
@@ -539,9 +602,10 @@ class TestApprovedSpecification(unittest.TestCase):
 
         with _owner_home(policy=None):
             ws = _defined()["workstream"]
-            body = _task(_build(ws)["task_id"]).body
-            self.assertEqual(_linked_spec(body), spec_file_path(ws))
+            card = _build(ws)["task_id"]
+            self.assertEqual(_linked_spec(_task(card).body), spec_file_path(ws))
             self.assertFalse((run_data_dir(ws) / "approved").exists())
+            self.assertIsNone(_worker_turn(card))  # an unstamped Build works from spec.md as before
 
     def test_an_idempotent_build_replay_keeps_the_cards_original_plan_binding(self):
         from factonio.config.config import spec_file_path

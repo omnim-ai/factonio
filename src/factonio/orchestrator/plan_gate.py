@@ -5,20 +5,23 @@ Every decision is `metrics.plan_review`'s; this module gathers the facts (`metri
 the Decision Trail, the strict policy and the confined `spec.md` read). The gate runs before a producer's first side
 effect and again at `foundation.store_kanban.create_workstream_task` (registered after the pause gate), where the Card
 must carry the ``- Plan approval:`` stamp of the current approval and link the content-addressed snapshot of the
-approved bytes, written once there (`config.config.approved_spec`): queued work never receives a silently substituted
-plan. The owner's write is `orchestrator.plan_decision`.
+approved bytes, written once there (`config.config.approved_spec`). A stamped worker's first turn reads that snapshot
+once more and receives only its verified bytes, else is refused (`worker_input_hook`): queued work never receives a
+silently substituted plan. The owner's write is `orchestrator.plan_decision`.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import list_repos, read_plugin_settings_strict, registered_entry, spec_file_path
-from ..config.config.approved_spec import snapshot_approved_spec
+from ..config.config.approved_spec import ApprovedSpecRefused, read_approved_spec, snapshot_approved_spec
 from ..config.config.plan import PlanPolicyUnavailable, resolve_plan_approval
-from ..foundation.store_kanban import StateUnknown, open_board_ro
+from ..foundation.store_kanban import (StateUnknown, open_board, open_board_ro, read_task_row, resolve_kanban_db_path,
+                                       task_workstream)
 from ..foundation.validators import validate_workstream_slug
 from ..metrics.plan_facts import load_one, trail_ro
 from ..metrics.plan_review import PlanFacts, admission, parse_stamp, stamp_line
@@ -31,6 +34,7 @@ GATED_PHASES = frozenset({"build", "design"})
 OWNER_ONLY = ("Plan decisions and the plan approval policy are owner-only: they cannot be set or recorded from the "
               "factonio worker profile or a Kanban worker run.")
 _REPO_LINE_RE = re.compile(r"^- Repository: `(?P<repo>[^`]+)`", re.MULTILINE)
+_STAMP_PREFIX_RE = re.compile(r"^- Plan approval:", re.MULTILINE)
 
 
 class PlanApprovalRequired(ValueError):
@@ -215,3 +219,60 @@ def generic_create_refusal(args: Any, env_workstream: Optional[str]) -> Optional
         return GENERIC_CREATE_GUIDANCE if _policy(repo) != "auto" else None
     except (ValueError, PlanStoreUnavailable, TypeError, OSError):  # PlanApprovalRequired: an unreadable policy
         return GENERIC_CREATE_GUIDANCE if factonio else None
+
+
+# --- the worker-input boundary of stamped Design and Build work -----------------------------------------------------
+
+
+def approved_worker_input(card: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+    """``(digest, text)`` of the verified approved Specification a Design or Build ``card`` works from (``None``: it
+    carries no plan approval stamp, plan ``auto``): one confined read of its stamped snapshot (`read_approved_spec`).
+    ``ValueError`` when the snapshot is missing, symlinked or not the stamped bytes, or the stamp is malformed; never
+    `spec.md`."""
+    if card_phase(dict(card)) not in GATED_PHASES:
+        return None
+    body = str(card.get("body") or "")
+    stamp = parse_stamp(body)
+    if stamp is None:
+        if _STAMP_PREFIX_RE.search(body):
+            raise ApprovedSpecRefused("the Card's plan approval stamp does not parse")
+        return None
+    return stamp[1], read_approved_spec(task_workstream(card), stamp[1]).decode("utf-8")
+
+
+def _block_card(card_id: str, reason: str) -> None:
+    """Park the refused Card for the owner (best effort: the turn is refused regardless)."""
+    from hermes_cli import kanban_db as kb
+
+    try:
+        with open_board(None) as conn:
+            kb.block_task(conn, card_id, reason=reason, kind="needs_input")
+    except (sqlite3.Error, OSError, ValueError, StateUnknown):
+        pass
+
+
+def worker_input_hook(**kwargs: Any) -> Optional[dict[str, str]]:
+    """``pre_llm_call``: on the first turn of a Kanban worker (never a subagent's or a later turn, so running work is
+    never cancelled), a stamped Design or Build Card receives exactly the approved bytes it was admitted with, verified
+    now; a missing, symlinked or changed snapshot refuses the turn and blocks the Card for the owner."""
+    card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not card_id or not kwargs.get("is_first_turn") or kwargs.get("parent_session_id"):
+        return None
+    try:
+        card = read_task_row(resolve_kanban_db_path(None), card_id, "id, title, body, skills, tenant AS workstream")
+        if card is None:
+            raise ApprovedSpecRefused(f"Card {card_id} is not on the board")
+        verified = approved_worker_input(card)
+    except Exception as exc:  # fail closed: Hermes skips a raising hook, which would hand over unverified input
+        reason = (f"Plan approval: the approved Specification of this Card cannot be verified ({exc}). It was not "
+                  "used and spec.md is never a substitute. Remove the bad snapshot (the next admitted Card rewrites it "
+                  "from the approved bytes), then unblock this Card.")
+        _block_card(card_id, reason)
+        return {"action": "block", "message": reason}
+    if verified is None:
+        return None
+    digest, text = verified
+    return {"context": (f"## Approved Specification (verified)\nFactonio read the approved Specification snapshot this "
+                        f"Card links and verified its SHA-256 `{digest}` against the Card's plan approval stamp. Work "
+                        "from exactly this text; never from spec.md.\n\n<approved-specification>\n"
+                        f"{text}\n</approved-specification>")}
